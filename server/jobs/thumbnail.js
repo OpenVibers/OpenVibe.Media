@@ -150,6 +150,14 @@ function dbTimeMs(value) {
 }
 
 /** The stored thumbnail's file is on disk: a URL whose file is gone is not a picture (it answers 1×1). */
+/** Whether a thumbnail's name says its average colour is near black (luminance under 14, as frameIsBlack). */
+function isBlackName(url) {
+    const hex = require('../thumbnails/thumbnail-service').colourFromName(path.basename(String(url || '').split('?')[0]));
+    if (!hex) return false;
+    const r = parseInt(hex.slice(1, 3), 16), g = parseInt(hex.slice(3, 5), 16), b = parseInt(hex.slice(5, 7), 16);
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) < 14;
+}
+
 function hasPicture(row) {
     const url = String((row && row.thumbnail_url) || '');
     if (!url) return false;
@@ -223,11 +231,18 @@ async function sweepKind(app, kind, { now, batch, minAgeMs }) {
     for (const row of rows) {
         examined++;
         lastId = Number(row.id);
-        if (hasPicture(row)) continue;
+        // A black picture is a missing one too, once (the owner, 12-05: openvibe.video's cards were black; their names end
+        // in -000000, a frame from the black start of a stream still live). After one regeneration of the finished
+        // recording, a black picture stays: that recording really is dark.
+        const pic = hasPicture(row);
+        const dark = pic && isBlackName(row.thumbnail_url);
+        if (pic && !dark) continue;
         const created = dbTimeMs(row.created_at);
         if (Number.isFinite(created) && now - created < minAgeMs) continue;   // finalize/cut may still make it
+        const last = await lastAttempt(app, kind, row.id);
+        if (dark && last && !['failed', 'queued', 'running'].includes(last.status)) continue;
         missing++;
-        if (now < dueAt(await lastAttempt(app, kind, row.id))) continue;
+        if (now < dueAt(last)) continue;
         try {
             const out = await require('./queue').enqueue({
                 appId: app, type: TYPE, params: { kind, id: row.id },
@@ -253,5 +268,6 @@ module.exports = {
     GIVE_UP_AFTER,
     sweepMissing,
     hasPicture,
+    isBlackName,
     dueAt,
 };
