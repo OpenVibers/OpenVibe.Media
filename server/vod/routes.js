@@ -434,6 +434,18 @@ router.put('/:id', tenantAuth({ verb: 'write' }), async (req, res) => {
         if (title !== undefined) { updates.push('title = ?'); params.push(String(title).slice(0, 300)); }
         if (description !== undefined) { updates.push('description = ?'); params.push(String(description)); }
         if (nextLabels !== undefined) { updates.push('content_labels = ?'); params.push(JSON.stringify(labels.confirmed(vod.content_labels, nextLabels))); }
+        // The app's own stream id, set once by the app (never a person): a recording another service started before the
+        // app had a stream row for it (OpenRestream's robot and WHIP sessions, 12-05: Live listed 47 of 90 recordings
+        // under no stream, so their streams read "Not recorded"). A VOD already filed under a stream keeps it.
+        const linkStream = req.body && req.body.stream_id !== undefined ? Number(req.body.stream_id) : undefined;
+        if (linkStream !== undefined) {
+            if (req.authType !== 'app') return res.status(403).json({ error: 'stream_id is set by the app' });
+            if (!Number.isInteger(linkStream) || linkStream <= 0) return res.status(400).json({ error: 'stream_id must be a positive integer' });
+            if (vod.stream_id != null && Number(vod.stream_id) !== linkStream) {
+                return res.status(409).json({ error: 'VOD is already filed under another stream', code: 'media.vod.stream_linked' });
+            }
+            if (vod.stream_id == null) { updates.push('stream_id = ?'); params.push(linkStream); }
+        }
         // Title, description and visibility, and the object, in one transaction.
         await objects.withObject('vod', vod.id, async () => {
             if (updates.length) {
