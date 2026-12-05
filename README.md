@@ -251,7 +251,7 @@ and in `scripts/smoke-test.sh`.
 | POST | `/vods/:id/finalize` | close recording; remux, probe, thumbnail, event |
 | GET | `/vods/:id` | `{ id, watch_id, title, status, duration, playback_url, hls_url, thumbnail_url, storage_provider, readiness, … }` (`watch_id`: the item's 11-character id on openvibe.video's `/watch?v=` page, [below](#watch-ids); `readiness`: [below](#readiness); `hls_url`, with `hls_expires_at` when signed: the object's master playlist with `MEDIA_HLS_ENABLED`, docs/media-fabric.md §3) |
 | GET | `/vods?limit&offset&user_id&stream_id&managed_stream_id&include_private&order&since` | list; `include_private` app-key only; `order` = newest\|oldest\|views; `since` = created at or after (ISO 8601 or `YYYY-MM-DD HH:MM:SS`, UTC) |
-| PUT | `/vods/:id` | `{ title?, description?, visibility? }` |
+| PUT | `/vods/:id` | `{ title?, description?, visibility?, stream_id? }` (`stream_id`: the app only, once: files a VOD another service recorded under the app's stream; 409 `media.vod.stream_linked` if it is filed under another) |
 | DELETE | `/vods/:id` | deletes local + B2 + R2 objects + row |
 
 `status`: `pending → recording → ready | failed` (derived; failures come from
