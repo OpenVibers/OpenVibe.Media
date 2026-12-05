@@ -49,6 +49,8 @@ const { spawnSync } = require('child_process');
 
     // A picture file that is really there.
     fs.writeFileSync(path.join(THUMB_DIR, 'vod-present-1.jpg'), Buffer.from('not-a-real-jpeg-but-a-file'));
+    // A picture that is there but black (its name carries its colour, 000000): a frame from a stream's black start.
+    fs.writeFileSync(path.join(THUMB_DIR, 'vod-dark-1796485436700-000000.jpg'), Buffer.from('a-black-frame'));
 
     const noPicture = await insert({ title: 'no picture yet' });
     const lostFile = await insert({ title: 'picture file gone', thumb: '/t/vod-lost-file-1.jpg' });
@@ -58,6 +60,7 @@ const { spawnSync } = require('child_process');
     const tooNew = await insert({ title: 'just finalized', created_at: new Date().toISOString() });
     const privateVod = await insert({ title: 'private', isPublic: false });
     const broken = await insert({ title: 'missing file', health: 'missing_file' });
+    const dark = await insert({ title: 'black picture', thumb: '/t/vod-dark-1796485436700-000000.jpg' });
 
     // The newest recording per slot wins deterministically (same created_at: the newer id), and it says
     // when it has no frame to show, so Live's card can carry the flag instead of a 1×1 fallback.
@@ -74,15 +77,20 @@ const { spawnSync } = require('child_process');
     // ── 1. A small, due batch: missing pictures only, not recordings/new/private/broken ones ──
     const now = Date.now();
     const first = await jobs.sweepMissing({ appId: 'live', now, limit: 10 });
-    assert.deepStrictEqual(first, { missing: 3, queued: 3 }, 'no picture, lost file, audio-only');
+    assert.deepStrictEqual(first, { missing: 4, queued: 4 }, 'no picture, lost file, audio-only, and the black picture (12-05)');
     const queued = (await db.all("SELECT params FROM media_jobs WHERE app_id = 'live' AND job_type = 'thumbnail.regenerate' ORDER BY id"))
         .map((r) => JSON.parse(r.params).id).sort((a, b) => a - b);
-    assert.deepStrictEqual(queued, [noPicture, lostFile, audioOnly].sort((a, b) => a - b),
+    assert.deepStrictEqual(queued, [noPicture, lostFile, audioOnly, dark].sort((a, b) => a - b),
         `only the missing ones were queued (saw ${JSON.stringify(queued)}; ${present}/${recording}/${tooNew}/${privateVod}/${broken} were skipped)`);
 
     // ── 2. Due based: an active job is not queued twice, and a failed one waits ──
     const again = await jobs.sweepMissing({ appId: 'live', now: now + 60 * 1000, limit: 10 });
-    assert.deepStrictEqual(again, { missing: 3, queued: 0 }, 'active jobs are not queued again');
+    assert.deepStrictEqual(again, { missing: 4, queued: 0 }, 'active jobs are not queued again');
+    // A black picture is redone once: after a finished regeneration it stays (that recording really is dark).
+    assert.strictEqual(jobs.isBlackName('/t/vod-dark-1796485436700-000000.jpg'), true);
+    assert.strictEqual(jobs.isBlackName('/t/vod-x-1796485436700-8a6b4c.jpg'), false);
+    await db.run(`UPDATE media_jobs SET status = 'succeeded', created_at = ? WHERE job_type = 'thumbnail.regenerate' AND params = ?`,
+        [new Date(now - 60 * 60 * 1000).toISOString(), JSON.stringify({ kind: 'vod', id: dark })]);
     await db.run(`UPDATE media_jobs SET status = 'failed', error_code = 'generate_failed', created_at = ? WHERE job_type = 'thumbnail.regenerate' AND params = ?`,
         [new Date(now - 60 * 60 * 1000).toISOString(), JSON.stringify({ kind: 'vod', id: noPicture })]);
     const third = await jobs.sweepMissing({ appId: 'live', now: now + 2 * 60 * 1000, limit: 10 });

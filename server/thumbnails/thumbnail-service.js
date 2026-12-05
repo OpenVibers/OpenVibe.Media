@@ -155,7 +155,7 @@ function frameSeekCandidates(duration, { liveEdge = false, lastPts = 0, seekSeco
         else points = [0.5, 0.2, 0];
     } else if (dur > 20) {
         // A few seconds in, not the very first frame: the start is often a fade-in or a black leader.
-        points = [Math.max(3, Math.min(dur * 0.1, dur - 1)), Math.max(3, Math.min(dur * 0.25, dur - 1)), 5, 1, 0.5];
+        points = [Math.max(3, Math.min(dur * 0.1, dur - 1)), Math.max(3, Math.min(dur * 0.25, dur - 1)), dur * 0.5, dur * 0.75, 5, 1, 0.5];
     } else if (dur >= 6) {
         points = [Math.max(2, dur * 0.15), Math.max(1, dur * 0.5), 0.5];
     } else if (dur >= 2) {
