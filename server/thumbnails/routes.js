@@ -119,7 +119,8 @@ router.post('/:kind/:id', tenantAuth({ verb: 'write', allowUser: true }), upload
         const done = await queue.waitFor(r.job.id, 90 * 1000);
         if (!done || done.status === 'queued' || done.status === 'running') return res.status(202).json({ job: queue.jobPublic(done || r.job) });
         if (done.status === 'succeeded') return res.json({ url: queue.parseJson(done.result, {}).url, job_id: done.id });
-        if (done.error_code === 'media_unavailable') return res.status(404).json({ error: 'Media file unavailable', job_id: done.id });
+        // the code lets a caller keep the answer for a day, like no_video (12-06: Live asked hourly, 172 jobs for one gone file)
+        if (done.error_code === 'media_unavailable') return res.status(404).json({ error: 'Media file unavailable', code: 'media.unavailable', job_id: done.id });
         if (done.error_code === 'no_video') return res.status(404).json({ error: 'The recording has no video', code: 'media.no_video', job_id: done.id });
         res.status(500).json({ error: 'Failed to generate thumbnail', job_id: done.id });
     } catch (err) {

@@ -52,6 +52,7 @@ const express = require('express');
             const r = await post(`/api/v1/live/thumbnails/vod/${id}`);
             assert.strictEqual(r.status, 404, `vod ${id}: ${JSON.stringify(r.body)}`);
             assert.strictEqual(r.body.error, 'Media file unavailable');
+            assert.strictEqual(r.body.code, 'media.unavailable', 'a code the caller can keep the answer by (a day, like no_video)');
             const job = await queue.get(r.body.job_id);
             assert.deepStrictEqual([job.status, job.error_code, job.attempts], ['failed', 'media_unavailable', 1], `vod ${id}`);
             assert.ok(Date.now() - t0 < 5000, 'refused before any ffmpeg run');
