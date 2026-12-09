@@ -290,6 +290,9 @@ const http = require('http');
             assert.ok(r.text.includes('<progress max="100" value="50"'), 'upload progress without JavaScript');
             for (const b of benIds) assert.ok(!r.text.includes(b));
             assert.ok(/<label for="f-q">/.test(r.text) && /<caption class="sr">/.test(r.text), 'labelled filters, captioned tables');
+            // UI note #190 (12-08): a hidden button stays hidden (an empty list showed Next page), and the page says app, not tenant.
+            assert.ok(/\[hidden\] \{ display: none !important; \}/.test(r.text), 'hidden wins over .btn');
+            assert.ok(r.text.includes('<label for="f-app">App</label>') && r.text.includes('All apps') && !/>Tenant</.test(r.text) && !r.text.includes('All tenants'), 'app, not tenant');
             assert.ok(!/\bfree\b(?!\s+tools)/i.test(r.text), 'no cost claims in served HTML (the shared footer\'s "Free tools" group is a place, not a price)');
             assert.ok(r.text.includes('"menu":{"before":[{"id":"media-mine","label":"Your media","href":"/me"'), 'the account menu links /me');
             assert.ok(!r.text.includes('href="/me/ops"'), 'no operator link for a user');
