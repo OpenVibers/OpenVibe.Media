@@ -220,7 +220,7 @@ function renderCard(c) {
     ${c.text ? `<div class="desc">${esc(c.text)}</div>` : ''}
     <div class="foot">
       <span>${esc(String(c.date || '').slice(0, 16))}${c.lang ? ` · ${esc(c.lang)}` : ''}${c.app ? ` · ${esc(c.app)}` : ''}</span>
-      <span class="links"><a href="${esc(c.view)}">view</a>${c.source ? ` · <a href="${esc(c.source)}" title="${esc(c.sourceLabel || 'source')}">source ${kit.icon('open')}</a>` : ''}</span>
+      <span class="links"><a href="${esc(c.view)}">Open</a>${c.source ? `<a href="${esc(c.source)}" title="${esc(c.sourceLabel || 'source')}">Source ${kit.icon('open')}</a>` : ''}</span>
     </div>
   </div>
 </div>`;
@@ -257,8 +257,14 @@ nav.tabs a .n{opacity:.75;font-size:.78rem;margin-left:.3rem}nav.tabs a.on .n{op
 .card .meta{margin:0;padding:.7rem .8rem;display:flex;flex-direction:column;flex-wrap:nowrap;align-items:stretch;gap:.35rem;flex:1;color:var(--text);font-size:inherit;line-height:1.5}
 .card .title{font-weight:600;font-size:.92rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .card .desc{color:var(--muted);font-size:.8rem;white-space:normal;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
-.card .foot{margin-top:auto;display:flex;justify-content:space-between;gap:.6rem;color:var(--muted);font-size:.74rem;flex-wrap:wrap}
-.card .foot a{color:var(--acc);text-decoration:none}.card .foot a:hover{text-decoration:underline}
+/* The card's last row: when and where on the left, Open and Source as two small pills on the right (UI note #105, Codex
+   12-08: the source link's icon drew at its default SVG size, a black file shape in a blank band, beside tiny links). */
+.card .foot{margin-top:auto;display:flex;justify-content:space-between;align-items:center;gap:.5rem .6rem;color:var(--muted);font-size:.8rem;flex-wrap:wrap}
+.card .foot .links{display:inline-flex;gap:6px}
+.card .foot .links a{display:inline-flex;align-items:center;gap:4px;min-height:28px;padding:0 10px;border-radius:999px;color:var(--acc);text-decoration:none;font-weight:600;background:color-mix(in srgb,var(--acc) 12%,transparent)}
+.card .foot .links a:hover{background:color-mix(in srgb,var(--acc) 22%,transparent)}
+.card .foot .ovk-i{width:13px;height:13px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+@media (pointer:coarse){.card .foot .links a{min-height:44px;padding:0 14px}}
 .pager{display:flex;gap:.5rem;justify-content:center;align-items:center;padding:1.4rem;color:var(--muted);font-size:.88rem}
 .pg{color:var(--acc);text-decoration:none;padding:.35rem .8rem;border:1px solid var(--line);border-radius:8px}
 .pg.dis{color:var(--muted);opacity:.4}
