@@ -56,6 +56,7 @@ const stackRules = (t) => `
     ${t} td > *, ${t} th > * { min-width: 0; }`;
 
 const CSS = `
+  [hidden] { display: none !important; }   /* UI note #190: a hidden Next page stayed drawn as a .btn */
   main { max-width: 1240px; }
   h2 { font-size: 1.08rem; margin: 1.6rem 0 .5rem; }
   h3 { font-size: .98rem; margin: 1.1rem 0 .4rem; }
@@ -186,7 +187,7 @@ function objectRow(it) {
     return `<tr data-id="${esc(it.id)}" data-status="${esc(it.lifecycle_status)}"${it.upload ? ' data-uploading="1"' : ''}>
       <th scope="row" data-label="Name"><span><a href="/me/objects/${esc(it.id)}">${esc(name)}</a><span class="id">${esc(it.id)}</span>${it.mime_type ? `<span class="sub">${esc(it.mime_type)}</span>` : ''}</span></th>
       <td data-label="Kind">${esc(KIND_LABEL[it.kind] || it.kind)}</td>
-      <td data-label="Tenant"><span>${esc(it.tenant.name)}${it.tenant.sandbox ? ' <span class="tag">sandbox</span>' : ''}<span class="sub">${esc(it.namespace)}</span></span></td>
+      <td data-label="App"><span>${esc(it.tenant.name)}${it.tenant.sandbox ? ' <span class="tag">sandbox</span>' : ''}<span class="sub">${esc(it.namespace)}</span></span></td>
       <td data-label="Size" class="n">${esc(fmtBytes(it.size_bytes))}</td>
       <td data-label="Visibility"><span>${esc(it.visibility)}${it.public_url ? ` <a href="${esc(it.public_url)}">open<span class="sr"> ${esc(name)}</span></a>` : ''}</span></td>
       <td data-label="Status"><span>${statusCell(it)}</span></td>
@@ -209,12 +210,12 @@ function usageTable(usage) {
         for (const ns of t.namespaces) {
             rows.push(`<tr><th scope="row" data-label="Namespace"><span>${esc(t.name)}${t.sandbox ? ' <span class="tag">sandbox</span>' : ''}<span class="sub">${esc(ns.namespace)}</span></span></th>${cells(ns)}</tr>`);
         }
-        if (t.namespaces.length > 1) rows.push(`<tr class="total"><th scope="row" data-label="Tenant">${esc(t.name)}, all namespaces</th>${cells(t)}</tr>`);
+        if (t.namespaces.length > 1) rows.push(`<tr class="total"><th scope="row" data-label="App">${esc(t.name)}, all namespaces</th>${cells(t)}</tr>`);
     }
-    if (usage.tenants.length > 1) rows.push(`<tr class="total"><th scope="row" data-label="Total">All tenants</th>${cells(usage.totals)}</tr>`);
+    if (usage.tenants.length > 1) rows.push(`<tr class="total"><th scope="row" data-label="Total">All apps</th>${cells(usage.totals)}</tr>`);
     return `<table class="grid stack usage">
-    <caption class="sr">Your objects and bytes per tenant and namespace</caption>
-    <thead><tr><th scope="col">Tenant and namespace</th><th scope="col" class="n">Objects</th><th scope="col" class="n">Stored</th><th scope="col" class="n">Uploading</th><th scope="col" class="n">Failed</th><th scope="col" class="n">Deleted, kept until purge</th></tr></thead>
+    <caption class="sr">Your objects and bytes per app and namespace</caption>
+    <thead><tr><th scope="col">App and namespace</th><th scope="col" class="n">Objects</th><th scope="col" class="n">Stored</th><th scope="col" class="n">Uploading</th><th scope="col" class="n">Failed</th><th scope="col" class="n">Deleted, kept until purge</th></tr></thead>
     <tbody>${rows.join('\n')}</tbody>
   </table>`;
 }
@@ -225,7 +226,7 @@ function filtersForm(filters, tenants) {
     <div><label for="f-q">Search</label><input id="f-q" name="q" type="search" maxlength="100" value="${esc(filters.q || '')}" placeholder="Name, title, type or med_ id"></div>
     <div><label for="f-kind">Kind</label><select id="f-kind" name="kind">${opt('', 'Any kind', filters.kind)}${model.KINDS.map(k => opt(k, KIND_LABEL[k] || k, filters.kind)).join('')}</select></div>
     <div><label for="f-status">Status</label><select id="f-status" name="status">${opt('', 'Not deleted', filters.status)}${model.LIFECYCLES.map(s => opt(s, STATUS_LABEL[s] || s, filters.status)).join('')}${opt('all', 'All, deleted included', filters.status)}</select></div>
-    <div><label for="f-app">Tenant</label><select id="f-app" name="app">${opt('', 'All tenants', filters.app)}${tenants.map(t => opt(t.app_id, t.name, filters.app)).join('')}</select></div>
+    <div><label for="f-app">App</label><select id="f-app" name="app">${opt('', 'All apps', filters.app)}${tenants.map(t => opt(t.app_id, t.name, filters.app)).join('')}</select></div>
     <div class="go"><button type="submit" class="btn">Apply</button><a class="btn ghost" href="/me">Clear</a></div>
   </form>`;
 }
@@ -233,7 +234,7 @@ function filtersForm(filters, tenants) {
 function objectsTable(items) {
     return `<table class="grid stack objects" id="me-objects"${items.length ? '' : ' hidden'}>
     <caption class="sr">Your objects, newest first</caption>
-    <thead><tr><th scope="col">Name</th><th scope="col">Kind</th><th scope="col">Tenant and namespace</th><th scope="col" class="n">Size</th><th scope="col">Visibility</th><th scope="col">Status</th><th scope="col">Readiness</th><th scope="col" class="n">Derivatives</th><th scope="col">Created</th></tr></thead>
+    <thead><tr><th scope="col">Name</th><th scope="col">Kind</th><th scope="col">App and namespace</th><th scope="col" class="n">Size</th><th scope="col">Visibility</th><th scope="col">Status</th><th scope="col">Readiness</th><th scope="col" class="n">Derivatives</th><th scope="col">Created</th></tr></thead>
     <tbody>${items.map(objectRow).join('\n')}</tbody>
   </table>`;
 }
@@ -248,7 +249,7 @@ function renderExplorer({ person, list, usage, filters, canOps = false }) {
     const body = `
   <h1>Your media</h1>
   <p class="meta"><span>Signed in as <strong>${esc(who)}</strong></span><span aria-hidden="true">·</span><span>objects you own, in every app that stores media here</span>${canOps ? '<span aria-hidden="true">·</span><a href="/me/ops">Operator views</a>' : ''}</p>
-  <p class="note" id="me-readonly"><strong>Read-only.</strong> Change an object's visibility, delete it or restore it in the app that stored it (its tenant below): Media's object API takes those changes from the app, not from your sign-in.</p>
+  <p class="note" id="me-readonly"><strong>Read-only.</strong> Change an object's visibility, delete it or restore it in the app that stored it (its app below): Media's object API takes those changes from the app, not from your sign-in.</p>
   <section aria-labelledby="usage-h">
     <h2 id="usage-h">Usage</h2>
     <p class="hint">${esc(usage.note)} Uploading counts the declared sizes; deleted objects are kept for the retention period before their bytes are purged.</p>
