@@ -110,6 +110,13 @@ const express = require('express');
         const rt = await post(`/api/v1/live/thumbnails/vod/${remoteTiny}`);
         assert.strictEqual(rt.status, 404, JSON.stringify(rt.body));
         assert.match((await queue.get(rt.body.job_id)).error, /too small to hold a picture \(526 bytes\)/);
+        // And it is rated empty, so no public list offers it (12-11: VOD 1803 was a channel's #1 most watched with no
+        // picture); the owner's own list still has it.
+        assert.strictEqual((await db.get('SELECT health_status FROM vods WHERE id = ?', [remoteTiny])).health_status, 'zero_byte');
+        const pub = await db.listVods('live', { order: 'views', limit: 500 });
+        assert.ok(!(pub.vods || pub).some((v) => Number(v.id) === remoteTiny), 'not in a public list');
+        const own = await db.listVods('live', { order: 'views', limit: 500, include_private: true });
+        assert.ok((own.vods || own).some((v) => Number(v.id) === remoteTiny), 'still in the owner\'s own list');
         // VOD 6030 (2026-11-02: 907 KB on B2, health ok, 47 failed jobs in two days): after three failed draws this week
         // the job stops trying and answers unavailable (404), which its callers keep for a long while.
         fs.writeFileSync(path.join(V, 'stubborn.webm'), Buffer.alloc(4096, 7));

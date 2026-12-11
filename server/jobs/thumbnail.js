@@ -73,6 +73,11 @@ async function run(job) {
     // below never runs, and its job failed as retryable on every page that showed it (109 times on 2026-11-02).
     const recordedSize = Number((recording || row).file_size);
     if (Number.isFinite(recordedSize) && recordedSize > 0 && recordedSize < TOO_SMALL_FOR_A_FRAME) {
+        // A recording of a few hundred bytes is a header and nothing else: rated empty, so lists, players and this
+        // backfill stop offering it (12-11: VODs 1801 and 1803, 526 bytes each, were asked for a picture six times a day).
+        if (recording && kind === 'vod' && !virtual && recording.health_status !== 'zero_byte') {
+            try { await db.updateVodHealth(recording.id, { status: 'zero_byte', issues: [`file is ${recordedSize} bytes: too small to hold a frame`] }); } catch { /* the job still answers unavailable */ }
+        }
         throw new JobError('media_unavailable', `The media file is too small to hold a picture (${recordedSize} bytes)`, { permanent: true, status: 404 });
     }
     // A recording ffmpeg could draw no frame from three times this week will not give one on the fourth try (VOD 6030,
