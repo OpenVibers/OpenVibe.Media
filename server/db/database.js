@@ -286,6 +286,9 @@ function _vodConds(appId, { user_id = null, stream_id = null, managed_stream_id 
     if (!includeParts) conds.push('NOT EXISTS (SELECT 1 FROM media_recording_parts rp WHERE rp.vod_id = vods.id AND rp.seq > 1)');
     if (!includeRecording) conds.push('COALESCE(is_recording, 0) = 0');
     if (!include_private) conds.push('is_public = 1');
+    // A public list never shows a recording that cannot play (12-11, the owner: "IRL / E-Bike", 526 bytes, was a
+    // channel's #1 most watched with an empty picture). The owner's own list (include_private) still has it, to delete.
+    if (!include_private) conds.push("COALESCE(health_status, '') NOT IN ('corrupt', 'zero_byte', 'missing_file')");
     if (user_id != null) { conds.push('user_id = ?'); params.push(user_id); }
     if (stream_id != null) { conds.push('stream_id = ?'); params.push(stream_id); }
     if (managed_stream_id != null) { conds.push('managed_stream_id = ?'); params.push(managed_stream_id); }
