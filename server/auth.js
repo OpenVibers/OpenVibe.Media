@@ -223,6 +223,12 @@ async function ensureTokenOnlyApps() {
         // bundles (plan §AD.26). Network has granted Actor this tenant since the skills work, but it was never created
         // here, so every one of them failed "404: Unknown app" (found 11-18 by the first real script_run with packages).
         ['actor', 'OpenVibe.Actor', 10, []],
+        // Space's deploy files (12-11, the owner: "leverage OpenVibe.download and the OpenVibe media … for assets on space
+        // … then we don't have to have so much on the main server"): SPACE_OBJECT_STORE=media writes each file through to
+        // this tenant and keeps local disk as the read cache. Network granted Space media.object.* (Network #1346), but the
+        // tenant was missing, so the first deploy failed "404: Unknown app" (12-11). Space enforces its own per-project
+        // quotas, so the tenant has none, as Live's.
+        ['space', 'OpenVibe.Space', 0, []],
     ]) {
         if (!await db.getApp(appId)) {
             await db.run("INSERT INTO apps (app_id, name, api_key_hash, quota_bytes, allowed_origins) VALUES (?, ?, '', ?, ?)", [appId, name, quotaGb * 1024 ** 3, JSON.stringify(origins)]);
