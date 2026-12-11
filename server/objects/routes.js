@@ -78,6 +78,19 @@ const reviewDecide = tenantAuth({ capability: 'media.object.review.decide', name
 // defaults (MEDIA_LIMITS_MINUTE / _HOUR). An init reserves quota and makes a row, and each upload step
 // writes or hashes bytes, so the upload routes allow a steady app a new object every two seconds at most.
 const UPLOAD = { minute: 30, hour: 600 };
+// A first-party service that stores whole sites (12-11: Space's SPACE_OBJECT_STORE=media wrote a 144-file backfill and got
+// 429 after 54; a deploy may hold thousands of files, Space's own quota allows 50,000 a project): its own, higher
+// numbers. Space limits its people itself; this is the network's hosting writing on their behalf.
+const BULK_SERVICES = new Set(['svc:space', 'svc:host', 'svc:media-hub']);
+const BULK_UPLOAD = { minute: 1200, hour: 40000 };
+const BULK_LIST = { minute: 1200, hour: 40000 };
+const isBulk = (req) => !!(req.principal && BULK_SERVICES.has(req.principal.sub));
+/** The upload limit for this caller: a bulk-hosting service's own numbers, else `numbers`. */
+function uploadLimits(name, numbers) {
+    const normal = limits(name, numbers);
+    const bulk = limits(`${name}.bulk`, BULK_UPLOAD);
+    return (req, res, next) => (isBulk(req) ? bulk : normal)(req, res, next);
+}
 
 function problem(res, status, code, detail, extra) {
     return http.sendProblem(res, status, code, { detail, extra });
@@ -333,7 +346,7 @@ router.post('/normalize-image', upload, limits('media.object.upload', UPLOAD),
         }
     });
 
-router.post('/', upload, limits('media.object.upload', UPLOAD), async (req, res) => {
+router.post('/', upload, uploadLimits('media.object.upload', UPLOAD), async (req, res) => {
     try {
         const b = req.body || {};
         const kind = String(b.kind || 'file');
@@ -733,7 +746,7 @@ router.get('/duplicates', read, limits('media.object.duplicates', { minute: 60, 
     }
 });
 
-router.get('/', list, limits('media.object.list'), async (req, res) => {
+router.get('/', list, (() => { const normal = limits('media.object.list'); const bulk = limits('media.object.list.bulk', BULK_LIST); return (req, res, next) => (isBulk(req) ? bulk : normal)(req, res, next); })(), async (req, res) => {
     try {
         const q = req.query;
         const limit = Math.min(Math.max(parseInt(q.limit || '50', 10) || 50, 1), 200);

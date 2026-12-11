@@ -102,6 +102,11 @@ const crypto = require('crypto');
         assert.strictEqual((await db.get('SELECT COUNT(*) AS n FROM media_objects')).n, before, 'a refused init makes nothing');
         assert.strictEqual((await init(TWO)).status, 201, 'another principal still uploads');
         console.log('✅ uploads: 30 inits per minute per principal, refused before any row is made');
+        // 12-11: a bulk-hosting service (Space writing a whole site through to Media) has its own numbers: far past 30.
+        const SPACE = tok('svc:space');
+        for (let i = 0; i < 80; i++) assert.strictEqual((await init(SPACE)).status, 201, `Space's upload ${i + 1} in the minute`);
+        assert.ok(!logged.some((l) => l.includes('svc:space refused')), 'Space was never refused');
+        console.log('✅ uploads: a bulk-hosting service (svc:space) has its own, higher numbers');
 
         // ── Refusals are logged (no credential) and counted ──
         assert.ok(refusals.some((l) => l.limit === 'media.object.list' && l.window === 'minute'));
