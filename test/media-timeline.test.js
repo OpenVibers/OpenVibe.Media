@@ -360,6 +360,13 @@ const { spawn, spawnSync } = require('child_process');
         assert.strictEqual(sr2.status, 'succeeded', JSON.stringify(sr2.error));
         assert.deepStrictEqual([sr2.result.sprite.count, sr2.result.sprite.rows, sr2.result.sprite.columns], [3, 2, 2], 'the same layout from rows, with no source to seek');
         assert.strictEqual(size((await model.listLocations(sr2.result.object_id))[0].key), '192,108');
+        // Frames at given seconds (12-12) ride the same rows: real frames, with no source file to seek.
+        const fr = await runJob(pub, { times: [5, 1], width: 160 }, 'object.frames');
+        assert.strictEqual(fr.status, 'succeeded', JSON.stringify(fr.error));
+        assert.deepStrictEqual(fr.result.frames.times, [1, 5]);
+        assert.strictEqual(size((await model.listLocations(fr.result.object_id))[0].key), '320,90');
+        assert.ok(brightness((await model.listLocations(fr.result.object_id))[0].key) > 30, 'real frames from the rows');
+        assert.strictEqual((await model.getVariant(pub, 'sprite')).derived_object_id, sr2.result.object_id, 'the seek sprite stays');
         fs.renameSync(`${pubFile}.away`, pubFile);
 
         // ── The durable fallback and its guards. A packed row is a byte range of the chunk: with this node's
