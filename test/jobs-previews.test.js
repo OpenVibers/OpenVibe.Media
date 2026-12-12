@@ -1,5 +1,5 @@
 'use strict';
-// object.waveform and object.sprite (WS-G task 13): preview variants made as jobs through the jobs API.
+// object.waveform, object.sprite (WS-G task 13) and object.frames (12-12): preview variants made as jobs through the jobs API.
 // Each makes a private `asset` object (PNG / JPEG) derived from the source and recorded as its variant;
 // the sprite's layout (frames, interval, grid, tile size) is in its metadata and matches the image; a
 // source with no audio has no waveform and one with no video no sprite (permanent failures); the source
@@ -121,6 +121,25 @@ const { spawnSync } = require('child_process');
         assert.strictEqual(s2.status, 'succeeded', JSON.stringify(s2.error));
         assert.deepStrictEqual([s2.result.sprite.count, s2.result.sprite.rows], [3, 2], '6 s: 3 frames on a 2-column grid');
         assert.strictEqual(size((await model.listLocations(s2.result.object_id))[0].key), '192,108');
+
+        // ── Frames at given seconds (Live's Rundown art, 12-12): full size, its own variant, the seek sprite untouched ──
+        const fr = await runJob('object.frames', vodObj, { times: [15, 3, 99], width: 320 });
+        assert.strictEqual(fr.status, 'succeeded', JSON.stringify(fr.error));
+        const fl = fr.result.frames;
+        assert.deepStrictEqual([fl.count, fl.columns, fl.rows, fl.tile_width, fl.tile_height], [3, 3, 1, 320, 180]);
+        assert.deepStrictEqual(fl.times.slice(0, 2), [3, 15], 'the seconds in order');
+        assert.ok(fl.times[2] > 19 && fl.times[2] < 20.5, 'a second past the end is the last frame: ' + fl.times[2]);
+        assert.strictEqual(size((await model.listLocations(fr.result.object_id))[0].key), '960,180', 'three 320 × 180 frames in a row');
+        assert.deepStrictEqual(model.parseJson((await model.getObject(fr.result.object_id)).metadata, {}).frames, fl, 'the layout is in the metadata');
+        assert.strictEqual((await model.getVariant(vodObj, 'frames')).derived_object_id, fr.result.object_id, 'its own variant');
+        assert.strictEqual((await model.getVariant(vodObj, 'sprite')).derived_object_id, so.id, 'the seek sprite is untouched');
+        for (const params of [{ times: [] }, { times: Array.from({ length: 13 }, (_, i) => i) }, { times: [-1] }, { times: ['x'] }, { times: [1], width: 5000 }]) {
+            const r = await call('POST', '/api/v2/live/jobs', { body: { type: 'object.frames', object_id: vodObj, params } });
+            assert.strictEqual(r.status, 400, 'refused when asked: ' + JSON.stringify(params));
+        }
+        const fa = await runJob('object.frames', audio, { times: [1] });
+        assert.strictEqual(fa.status, 'failed');
+        assert.strictEqual(fa.error_code, 'no_video', fa.error);
 
         const sa = await runJob('object.sprite', audio);
         assert.strictEqual(sa.status, 'failed');

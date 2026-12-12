@@ -20,6 +20,14 @@
  *                    rows, tile_width, tile_height }): frame i covers [i × interval, (i + 1) × interval) and
  *                    sits at column i % columns, row ⌊i / columns⌋.
  *                    result { source_id, object_id, size_bytes, sprite, method: 'sprite' }
+ *   object.frames    params { times: [seconds…] (1-12), width? }   the frames at those seconds, full size (1280 px wide
+ *                    by default, 160-1920), as one JPEG sheet, 4 columns, the `frames` variant (never the seek
+ *                    sprite). Same two paths as the sprite (the timeline's own segments, else one seek per frame);
+ *                    the times are sorted and clamped to the duration, and the layout says which tile is which:
+ *                    metadata frames: { times, count, columns, rows, tile_width, tile_height }, tile i at column
+ *                    i % columns, row ⌊i / columns⌋. A frame that cannot be read is black. Made for pictures built
+ *                    from a recording's moments (Live's Rundown episode art, 12-12).
+ *                    result { source_id, object_id, size_bytes, frames, method: 'frames' }
  *
  * Refused before any work: a source that is not ready or not a video/audio object, a waveform of a source
  * with no audio or a sprite of one with no video (permanent), not enough disk or quota (as the other
@@ -109,6 +117,29 @@ function spriteLayout(duration, { frames, columns, tile_width }) {
     return { count, interval_seconds: Math.round(interval * 1000) / 1000, columns: cols, rows: Math.ceil(count / cols), tile_width, tile_height: Math.round(tile_width * 9 / 16 / 2) * 2 };
 }
 
+function validateFrames({ obj, params }) {
+    if (!obj) throw new JobError('media.job.invalid', 'object.frames needs object_id', { permanent: true });
+    if (!d.isMediaObject(obj)) throw new JobError('media.job.invalid', 'Only vod/clip objects (or video objects) have frames', { permanent: true });
+    const p = params || {};
+    const times = Array.isArray(p.times) ? p.times.map(Number) : [];
+    if (!times.length || times.length > 12 || !times.every((s) => Number.isFinite(s) && s >= 0 && s < 48 * 3600)) {
+        throw new JobError('media.job.invalid', 'times must be 1 to 12 seconds (numbers from 0)', { permanent: true });
+    }
+    return { times, width: int(p.width, 1280, 160, 1920, 'width') };
+}
+
+/** The frames layout: the asked seconds in order, clamped inside the duration, 4 to a row, 16:9 tiles. */
+function framesLayout(duration, { times, width }) {
+    const at = [...new Set(times.map((s) => Math.round(Math.max(0, duration > 0 ? Math.min(duration - 0.1, s) : s) * 1000) / 1000))].sort((a, b) => a - b);
+    const cols = Math.min(4, at.length);
+    return { times: at, count: at.length, columns: cols, rows: Math.ceil(at.length / cols), tile_width: width, tile_height: Math.round(width * 9 / 16 / 2) * 2 };
+}
+
+/** Where sample i is: a frames layout's own seconds, else the sprite's even spread. */
+const sampleAt = (layout, duration, i) => (layout.times
+    ? layout.times[i]
+    : Math.min(duration - 0.1, i * layout.interval_seconds + layout.interval_seconds / 2));
+
 const tileFilter = (layout) => `scale=${layout.tile_width}:${layout.tile_height}:force_original_aspect_ratio=decrease,pad=${layout.tile_width}:${layout.tile_height}:(ow-iw)/2:(oh-ih)/2`;
 
 /** A frame that cannot be read (a gap in a recording) is black rather than failing the sheet. */
@@ -125,15 +156,17 @@ async function finishSprite({ src, job, ctx, dir, layout, duration }) {
         d.cleanupWork(job.id);
         throw new JobError('ffmpeg_failed', `ffmpeg exited ${r.code}: ${String(r.stderr).trim().split('\n').slice(-2).join(' ').slice(0, 300)}`);
     }
+    // A frames sheet is its own variant: the seek sprite the player reads is never replaced by a handful of moments.
+    const name = layout.times ? 'frames' : 'sprite';
     const made = await d.adopt({
-        src, file: out, ext: '.jpg', job, variant: 'sprite', kind: 'asset', suffix: 'sprite',
-        relation: { method: 'sprite', ...layout },
-        metadata: { sprite: layout, source_duration_seconds: duration },
+        src, file: out, ext: '.jpg', job, variant: name, kind: 'asset', suffix: name,
+        relation: { method: name, ...layout },
+        metadata: { [name]: layout, source_duration_seconds: duration },
         saveCheckpoint: ctx.saveCheckpoint,
-        checkpointFor: (id, size) => ({ object_id: id, size_bytes: size, sprite: layout }),
+        checkpointFor: (id, size) => ({ object_id: id, size_bytes: size, [name]: layout }),
     });
     d.cleanupWork(job.id);
-    return { source_id: src.id, method: 'sprite', object_id: made.id, size_bytes: made.size, sprite: layout };
+    return { source_id: src.id, method: name, object_id: made.id, size_bytes: made.size, [name]: layout };
 }
 
 /** The old path: one fast seek per frame over the source itself. A source with no timeline uses it. */
@@ -146,14 +179,14 @@ async function runSeekSprite(job, ctx, src, p) {
     const duration = meta.duration || Number(md.duration_seconds) || 0;
     if (!(duration > 0)) throw new JobError('no_duration', 'The source has no known duration to spread frames over', { permanent: true });
     if (meta.video === false) throw new JobError('no_video', 'The source has no video track', { permanent: true });
-    const layout = spriteLayout(duration, p);
+    const layout = p.times ? framesLayout(duration, p) : spriteLayout(duration, p);
     const dir = d.workDir(job.id);
     const tile = tileFilter(layout);
     for (let i = 0; i < layout.count; i++) {
         if (ctx.signal.aborted) throw ctx.signal.reason || new Error('aborted');
         const frame = path.join(dir, `f${String(i).padStart(4, '0')}.jpg`);
         if (d.existing(frame)) continue;
-        const at = Math.min(duration - 0.1, i * layout.interval_seconds + layout.interval_seconds / 2);
+        const at = sampleAt(layout, duration, i);
         const r = await d.ffmpeg(['-y', '-nostdin', '-v', 'error', ...d.inputArgs(source), '-ss', String(Math.max(0, at).toFixed(3)), '-i', source.input,
             '-frames:v', '1', '-vf', tile, '-q:v', '5', frame], { signal: ctx.signal, timeoutMs: 5 * 60 * 1000 });
         if (!r.ok || !d.existing(frame)) await blackTile(frame, layout, ctx);
@@ -257,7 +290,7 @@ async function runTimelineSprite(job, ctx, src, p, rows, segs) {
     await d.checkRoom(src, 2 * (maxSeg + maxInit) + 4 * MB);
     const duration = await spriteDuration(src, segs);
     if (!(duration > 0)) throw new JobError('no_duration', 'The timeline has no duration to spread frames over', { permanent: true });
-    const layout = spriteLayout(duration, p);
+    const layout = p.times ? framesLayout(duration, p) : spriteLayout(duration, p);
     const dir = d.workDir(job.id);
     // Each init segment is read once and prepended to the pieces that decode with it; a media segment alone is not
     // playable. A materialized clip's edges name their own init (initRowFor), the interior uses the seq 0 init.
@@ -302,7 +335,7 @@ async function runTimelineSprite(job, ctx, src, p, rows, segs) {
             if (ctx.signal.aborted) throw ctx.signal.reason || new Error('aborted');
             const frame = path.join(dir, `f${String(i).padStart(4, '0')}.jpg`);
             if (d.existing(frame)) { decoded++; continue; }
-            const at = Math.min(duration - 0.1, i * layout.interval_seconds + layout.interval_seconds / 2);
+            const at = sampleAt(layout, duration, i);
             const row = await timeline.segmentAt(src.id, timeline.SOURCE, Math.max(0, at) * 1000);
             let ok = false;
             if (row) {
@@ -334,8 +367,9 @@ async function runTimelineSprite(job, ctx, src, p, rows, segs) {
 
 async function runSprite(job, ctx) {
     const src = await d.loadSource(job);
-    const p = validateSprite({ obj: src, params: job.params });
-    if (ctx.checkpoint && ctx.checkpoint.object_id) { d.cleanupWork(job.id); return { source_id: src.id, method: 'sprite', ...ctx.checkpoint }; }
+    const frames = job.type === 'object.frames';
+    const p = frames ? validateFrames({ obj: src, params: job.params }) : validateSprite({ obj: src, params: job.params });
+    if (ctx.checkpoint && ctx.checkpoint.object_id) { d.cleanupWork(job.id); return { source_id: src.id, method: frames ? 'frames' : 'sprite', ...ctx.checkpoint }; }
     // Sprites ride the timeline when there is one (MEDIA_HLS_ENABLED); a source without one keeps the seek path.
     const rows = config.hls.enabled ? await timeline.list(src.id) : [];
     const segs = rows.filter((r) => Number(r.seq) > 0);
@@ -345,7 +379,10 @@ async function runSprite(job, ctx) {
 module.exports = {
     waveform: { lane: 'heavy', maxAttempts: 3, timeoutMs: 3 * 3600 * 1000, needsObject: true, validate: validateWaveform, run: runWaveform },
     sprite: { lane: 'heavy', maxAttempts: 3, timeoutMs: 3 * 3600 * 1000, needsObject: true, validate: validateSprite, run: runSprite },
+    // At most 12 frames: the light work of a sprite, on the same lane and paths.
+    frames: { lane: 'heavy', maxAttempts: 3, timeoutMs: 30 * 60 * 1000, needsObject: true, validate: validateFrames, run: runSprite },
     spriteLayout,
+    framesLayout,
     initRowFor,  // tested directly: each segment decodes with its own init (materialized clips, F3.6)
     rowBuffer,   // tested directly: the durable ranged-GET guards
 };
