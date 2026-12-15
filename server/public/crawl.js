@@ -220,7 +220,8 @@ router.get('/llms-full.txt', async (req, res) => {
 });
 router.get('/sitemap.xml', async (req, res) => {
     try {
-        send(res, 'application/xml', seo.sitemapXml([{ loc: `${config.publicUrl}/`, lastmod: releaseLastmod, changefreq: 'hourly' }, ...await sitemapEntries()]));
+        // 12-15 (the owner: "anything not offered to search engines is offered"): the update log is indexed and was in no sitemap.
+        send(res, 'application/xml', seo.sitemapXml([{ loc: `${config.publicUrl}/`, lastmod: releaseLastmod, changefreq: 'hourly' }, { loc: `${config.publicUrl}/updates`, lastmod: releaseLastmod, changefreq: 'daily' }, ...await sitemapEntries()]));
     } catch (err) {
         console.error('[Public] sitemap error:', err.message);
         res.status(500).type('text/plain').send('sitemap unavailable');

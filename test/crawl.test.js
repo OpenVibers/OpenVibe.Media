@@ -98,9 +98,9 @@ const express = require('express');
         assert.strictEqual(r.status, 200);
         assert.ok(r.headers['content-type'].startsWith('application/xml'));
         const locs = [...r.body.matchAll(/<loc>([^<]+)<\/loc>/g)].map(m => m[1]);
-        assert.deepStrictEqual(locs.filter(l => !l.includes('/t/')).sort(), ['https://media.test/', 'https://media.test/c/11', 'https://media.test/v/1'].sort());
+        assert.deepStrictEqual(locs.filter(l => !l.includes('/t/')).sort(), ['https://media.test/', 'https://media.test/updates', 'https://media.test/c/11', 'https://media.test/v/1'].sort());
         assert.ok(r.body.includes('<image:loc>https://media.test/t/g1.jpg</image:loc>'), 'thumbnails as image entries');
-        assert.strictEqual(assertSitemapLastmods(r.body).length, 3);
+        assert.strictEqual(assertSitemapLastmods(r.body).length, 4);
         assert.match(r.body, /<loc>https:\/\/media\.test\/v\/1<\/loc><lastmod>2026-09-20<\/lastmod>/);
         assert.match(r.body, /<loc>https:\/\/media\.test\/c\/11<\/loc><lastmod>2026-09-22<\/lastmod>/);
         for (const never of ['/v/2', '/v/3', '/v/4', '/v/5', '/v/6', '/v/7', '/v/8', '/c/12', '/c/13', '/c/14', '/c/15']) {
