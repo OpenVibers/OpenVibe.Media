@@ -58,6 +58,14 @@ if (!hasX264) {
     assert.ok(fixed.duration >= 5.5 && fixed.duration <= 6.6, `duration is kept (${fixed.duration}s)`);
     assert.ok(fixed.size > 1024);
 
+    // ── 4. The repair's timestamps always increase (12-14): passed through, a WebRTC recording's uneven RTP times
+    //    made the B-frame encoder repeat a DTS, and the MP4 muxer or the check refused the output, so 23 recordings
+    //    stayed hidden failing every repair. Variable frame rate and the sound on its own clock. ──
+    const src = fs.readFileSync(require.resolve('../server/vod/decode-check'), 'utf8');
+    const rep = src.slice(src.indexOf('async function repair('), src.indexOf('module.exports'));
+    assert.ok(/'-fps_mode', 'vfr'/.test(rep) && !/'-fps_mode', 'passthrough'/.test(rep), 'repair re-times frames (vfr), never passthrough');
+    assert.ok(/'-af', 'aresample=async=1:first_pts=0'/.test(rep), 'repair keeps the sound on its own clock');
+
     fs.rmSync(tmp, { recursive: true, force: true });
     console.log('✅ decode-check: a corrupt H.264 access unit is detected even on ffmpeg exit 0, and repair re-encodes a clean file with the duration kept');
 })().catch((err) => { console.error(err); process.exit(1); });
