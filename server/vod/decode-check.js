@@ -101,6 +101,14 @@ function _timeoutMs(durationSeconds) {
  * a video stream, or when there is no room for the temporary file.
  * → { ok, error?, duration?, size? }
  */
+/** The repair's frame rate: the source's average, whole, 15 to 60 (30 when it cannot tell). */
+function _repairRate(video) {
+    const [n, d] = String((video && (video.avg_frame_rate || video.r_frame_rate)) || '').split('/').map(Number);
+    const fps = d > 0 ? n / d : n;
+    if (!Number.isFinite(fps) || fps <= 0 || fps > 240) return 30;
+    return Math.min(60, Math.max(15, Math.round(fps)));
+}
+
 async function repair(filePath, { durationSeconds = 0, timeoutMs = null } = {}) {
     if (!/\.mp4$/i.test(String(filePath))) return { ok: false, error: 'not_an_mp4' };
     let stat;
@@ -119,13 +127,13 @@ async function repair(filePath, { durationSeconds = 0, timeoutMs = null } = {}) 
         '-map', '0:v:0', '-map', '0:a:0?',
         ...(fullRange ? ['-vf', 'scale=in_range=pc:out_range=tv'] : []),
         '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p', '-profile:v', 'high',
-        // A WebRTC recording's frames come at uneven RTP times; passed through, the encoder's B-frame reorder made
-        // repeated DTS ("Non-monotonic DTS … changing to"), and the MP4 muxer refused the file (EINVAL, "Error muxing a
-        // packet") or the check refused its output: 23 of 76 stream recordings of 12-08..12-14 stayed hidden, failing
-        // their repair every pass (6666, 6744, 6756 …). Variable frame rate drops a frame that would repeat a time, and
-        // the sound is resampled to its own clock, so the output's timestamps always increase (12-14: 6999 and 7006,
-        // copies on ov-hil1: passthrough failed the check, this decodes clean at the same length).
-        '-fps_mode', 'vfr',
+        // A constant frame rate, the source's own (12-15). Passed through (#611 before), a WebRTC recording's uneven RTP
+        // times made the B-frame encoder repeat a DTS ("Non-monotonic DTS"), and the check refused the output; at a
+        // variable rate (#611), a frame beside a long gap (a frozen camera: 15 s in 6756, 19 s in 7006) got a negative
+        // duration ("Application provided duration: 3830106410 … is invalid") and the MP4 muxer refused it (EINVAL,
+        // "Error muxing a packet"): 31 recordings stayed hidden, failing every repair. At a constant rate a gap is the
+        // last picture held, as viewers saw it live. Copies on ov-hil1 (6744, 6756, 6999, 7006): all clean, lengths kept.
+        '-fps_mode', 'cfr', '-r', String(_repairRate(video)),
         '-force_key_frames', `expr:gte(t,n_forced*${KEYFRAME_SECONDS})`, '-sc_threshold', '0',
         '-af', 'aresample=async=1:first_pts=0',
         '-c:a', 'aac', '-b:a', '160k',
@@ -155,4 +163,4 @@ async function repair(filePath, { durationSeconds = 0, timeoutMs = null } = {}) 
     return { ok: true, duration: out.duration, size: fs.statSync(filePath).size };
 }
 
-module.exports = { scan, repair, seriousLines, FIRST_SECONDS };
+module.exports = { scan, repair, seriousLines, FIRST_SECONDS, _repairRate };
