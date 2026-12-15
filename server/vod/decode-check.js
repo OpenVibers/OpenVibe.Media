@@ -119,8 +119,15 @@ async function repair(filePath, { durationSeconds = 0, timeoutMs = null } = {}) 
         '-map', '0:v:0', '-map', '0:a:0?',
         ...(fullRange ? ['-vf', 'scale=in_range=pc:out_range=tv'] : []),
         '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p', '-profile:v', 'high',
-        '-fps_mode', 'passthrough',
+        // A WebRTC recording's frames come at uneven RTP times; passed through, the encoder's B-frame reorder made
+        // repeated DTS ("Non-monotonic DTS … changing to"), and the MP4 muxer refused the file (EINVAL, "Error muxing a
+        // packet") or the check refused its output: 23 of 76 stream recordings of 12-08..12-14 stayed hidden, failing
+        // their repair every pass (6666, 6744, 6756 …). Variable frame rate drops a frame that would repeat a time, and
+        // the sound is resampled to its own clock, so the output's timestamps always increase (12-14: 6999 and 7006,
+        // copies on ov-hil1: passthrough failed the check, this decodes clean at the same length).
+        '-fps_mode', 'vfr',
         '-force_key_frames', `expr:gte(t,n_forced*${KEYFRAME_SECONDS})`, '-sc_threshold', '0',
+        '-af', 'aresample=async=1:first_pts=0',
         '-c:a', 'aac', '-b:a', '160k',
         '-map_metadata', '-1', '-movflags', '+faststart', '-max_muxing_queue_size', '1024',
         '-f', 'mp4', tmp,
