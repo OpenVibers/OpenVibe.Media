@@ -58,13 +58,16 @@ if (!hasX264) {
     assert.ok(fixed.duration >= 5.5 && fixed.duration <= 6.6, `duration is kept (${fixed.duration}s)`);
     assert.ok(fixed.size > 1024);
 
-    // ── 4. The repair's timestamps always increase (12-14): passed through, a WebRTC recording's uneven RTP times
-    //    made the B-frame encoder repeat a DTS, and the MP4 muxer or the check refused the output, so 23 recordings
-    //    stayed hidden failing every repair. Variable frame rate and the sound on its own clock. ──
+    // ── 4. The repair's timestamps always increase and every frame has a sane duration (12-14, 12-15): passed through,
+    //    a WebRTC recording's uneven RTP times repeated a DTS; at a variable rate a frame beside a frozen camera's long
+    //    gap got a negative duration and the MP4 muxer refused it. 31 recordings stayed hidden. A constant rate, the
+    //    source's own, and the sound on its own clock. ──
     const src = fs.readFileSync(require.resolve('../server/vod/decode-check'), 'utf8');
     const rep = src.slice(src.indexOf('async function repair('), src.indexOf('module.exports'));
-    assert.ok(/'-fps_mode', 'vfr'/.test(rep) && !/'-fps_mode', 'passthrough'/.test(rep), 'repair re-times frames (vfr), never passthrough');
+    assert.ok(/'-fps_mode', 'cfr', '-r', String\(_repairRate\(video\)\)/.test(rep) && !/'-fps_mode', '(passthrough|vfr)'/.test(rep), 'repair at a constant rate, never passthrough or variable');
     assert.ok(/'-af', 'aresample=async=1:first_pts=0'/.test(rep), 'repair keeps the sound on its own clock');
+    assert.deepStrictEqual(['30/1', '2990/100', '60000/1001', '90000/1', '0/0', '', '8/1', '120/1'].map((r) => decode._repairRate({ avg_frame_rate: r })),
+        [30, 30, 60, 30, 30, 30, 15, 60], "the source's own rate, whole, 15 to 60");
 
     fs.rmSync(tmp, { recursive: true, force: true });
     console.log('✅ decode-check: a corrupt H.264 access unit is detected even on ffmpeg exit 0, and repair re-encodes a clean file with the duration kept');
