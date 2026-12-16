@@ -16,6 +16,10 @@
  *        &creator=<subject>        one creator's items (scope=item: top items; scope=site: their views by site)
  *        &item_id=&by_day=1        one item's sites (scope=site); adds daily: [{ day, views, peak_concurrent, …real }]
  *        &by_agent=1               (scope=item for one item, or scope=creator&id=) adds bots: [{ agent, views }], real only
+ *        &by_hour=1                (scope=item for one item, or scope=creator&id=) adds hours: [{ hour, views, engaged }]
+ *                                  for the last 48 UTC hours, zero-filled; real views only, real only
+ *        &people=1                 (scope=item for one item, or scope=creator&id=) adds people: { total, new, returning }
+ *                                  for the window, or { total, hidden: true } below 5 people; real only
  *        &offset_days=N            moves the window N days back (the period before); scope=creator without id lists
  *                                  every creator (a service or an admin only)
  *        → { scope, id, days, from, to, real, rows, totals } for Report: the public views for anyone; the real numbers
@@ -122,6 +126,8 @@ router.get('/aggregate', async (req, res) => {
     if (creator && creator.length > 200) return res.status(400).json({ error: 'creator is at most 200 characters', code: 'views.creator' });
     const byDay = req.query.by_day === '1' || req.query.by_day === 'true';
     const byAgent = req.query.by_agent === '1' || req.query.by_agent === 'true';
+    const byHour = req.query.by_hour === '1' || req.query.by_hour === 'true';
+    const people = req.query.people === '1' || req.query.people === 'true';
     const service = req.query.service != null && req.query.service !== '' ? String(req.query.service) : null;
     const kind = req.query.kind != null && req.query.kind !== '' ? String(req.query.kind) : null;
     const item_id = req.query.item_id != null && req.query.item_id !== '' ? String(req.query.item_id) : null;
@@ -155,6 +161,8 @@ router.get('/aggregate', async (req, res) => {
         creator,
         by_day: byDay,
         by_agent: byAgent,
+        by_hour: byHour,
+        people,
         offset_days: req.query.offset_days,
         days: req.query.days,
         service,

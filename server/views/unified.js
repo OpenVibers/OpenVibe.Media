@@ -67,6 +67,7 @@ const PEOPLE_MILESTONES = [10, 100, 1000, 10000];
 
 const iso = (ms) => new Date(ms).toISOString();
 const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
+const hourOf = (ms) => new Date(ms).toISOString().slice(0, 13);
 const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
 
 /** `service:kind:id` — one key across the store, the API and a feed's counts lookup. */
@@ -206,6 +207,18 @@ async function bumpAll(ref, d, { creator = null, livePeak = null } = {}, ms = Da
             ON CONFLICT(service, kind, item_id, site, day) DO UPDATE SET ${add('content_view_site_days')},
                 creator_subject = COALESCE(content_view_site_days.creator_subject, excluded.creator_subject)`,
     [ref.service, ref.kind, ref.id, site, day, creator, ...vals]);
+    // Views by hour (Task D; 0037): real views and engagements only, never bots or public-only sightings.
+    const realViews = Number(d.watched) || 0;
+    const engagedViews = Number(d.engaged) || 0;
+    if (realViews || engagedViews) {
+        await db.run(`INSERT INTO content_view_hours (service, kind, item_id, hour, creator_subject, views, engaged)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(service, kind, item_id, hour) DO UPDATE SET
+                    views = content_view_hours.views + excluded.views,
+                    engaged = content_view_hours.engaged + excluded.engaged,
+                    creator_subject = COALESCE(content_view_hours.creator_subject, excluded.creator_subject)`,
+        [ref.service, ref.kind, ref.id, hourOf(ms), creator, realViews, engagedViews]);
+    }
 }
 
 // The per-address cap's key: the address under a salt made from the secret and the UTC day, so the same address on
@@ -545,7 +558,7 @@ async function countsMany(refs, { realFor = () => false } = {}) {
  * creator (the route allows it to a service or an admin only). `offset_days=N` moves the window N days back (the period
  * before); `by_day: true` adds `daily: [{ day, views, peak_concurrent, …real }]` for the same window and filters.
  */
-async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false, by_agent = false } = {}) {
+async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false, by_agent = false, by_hour = false, people = false } = {}) {
     if (!['item', 'creator', 'site'].includes(scope)) return { error: 'views.scope' };
     const d = Math.max(1, Math.min(365, parseInt(days, 10) || 30));
     const shift = Math.max(0, Math.min(3650, parseInt(offset_days, 10) || 0));
@@ -621,6 +634,61 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
             bp);
         answer.bots = botRows.map((r) => ({ agent: r.agent, views: n(r.views) }));
     }
+    // Views by hour (Task D; 0037): the last 48 UTC hours, oldest first, zero hours included, item or one creator only.
+    if (by_hour && real && (oneItem || oneCreator)) {
+        const HOUR_MS = 3_600_000;
+        const endMs = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
+        const startMs = endMs - 47 * HOUR_MS;
+        const hw = ['hour >= ?', 'hour <= ?'];
+        const hp = [hourOf(startMs), hourOf(endMs)];
+        if (oneItem) {
+            hw.push('service = ?', 'kind = ?', 'item_id = ?');
+            hp.push(String(service || ''), String(kind || ''), String(id || ''));
+        } else { hw.push('creator_subject = ?'); hp.push(String(id)); }
+        const hourRows = await db.all(
+            `SELECT hour, SUM(views) AS views, SUM(engaged) AS engaged FROM content_view_hours WHERE ${hw.join(' AND ')} GROUP BY hour`,
+            hp);
+        const byHour = new Map(hourRows.map((r) => [String(r.hour), r]));
+        answer.hours = [];
+        for (let t = startMs; t <= endMs; t += HOUR_MS) {
+            const hour = hourOf(t);
+            const r = byHour.get(hour);
+            answer.hours.push({ hour, views: n(r && r.views), engaged: n(r && r.engaged) });
+        }
+    }
+    // New vs returning people (Task D; no migration): real answers only, item or one creator scope, counts only,
+    // hidden below 5 people (the same privacy floor as the retention curve).
+    if (people && real && (oneItem || oneCreator)) {
+        const fromMs = Date.parse(`${from}T00:00:00.000Z`);
+        const toMs = Date.parse(`${to}T00:00:00.000Z`) + 86_400_000;
+        let row;
+        if (oneItem) {
+            row = await db.get(
+                `SELECT COUNT(*) AS total,
+                        SUM(CASE WHEN first_ms >= ? AND first_ms < ? THEN 1 ELSE 0 END) AS new_people
+                 FROM content_view_actors
+                 WHERE service = ? AND kind = ? AND item_id = ? AND last_view_ms >= ? AND last_view_ms < ?`,
+                [fromMs, toMs, String(service || ''), String(kind || ''), String(id || ''), fromMs, toMs]);
+        } else {
+            row = await db.get(
+                `WITH creator_items AS (
+                     SELECT DISTINCT service, kind, item_id FROM content_view_days WHERE creator_subject = ?
+                 ), actors AS (
+                     SELECT a.actor, MIN(a.first_ms) AS first_ms,
+                            MAX(CASE WHEN a.last_view_ms >= ? AND a.last_view_ms < ? THEN 1 ELSE 0 END) AS seen
+                     FROM content_view_actors a
+                     JOIN creator_items ci ON ci.service = a.service AND ci.kind = a.kind AND ci.item_id = a.item_id
+                     GROUP BY a.actor
+                 )
+                 SELECT COUNT(*) AS total,
+                        SUM(CASE WHEN first_ms >= ? AND first_ms < ? THEN 1 ELSE 0 END) AS new_people
+                 FROM actors WHERE seen = 1`,
+                [String(id), fromMs, toMs, fromMs, toMs]);
+        }
+        const total = n(row && row.total);
+        const fresh = n(row && row.new_people);
+        answer.people = total < 5 ? { total, hidden: true } : { total, new: fresh, returning: total - fresh };
+    }
     return answer;
 }
 
@@ -639,6 +707,7 @@ async function addLegacyView(type, id) {
 async function prune(days = 30) {
     try { await db.run('DELETE FROM content_view_addr_days WHERE day < ?', [dayOf(Date.now() - 2 * 86_400_000)]); } catch { /* */ }
     try { await db.run('DELETE FROM content_view_bot_days WHERE day < ?', [dayOf(Date.now() - 120 * 86_400_000)]); } catch { /* */ }
+    try { await db.run('DELETE FROM content_view_hours WHERE hour < ?', [hourOf(Date.now() - 14 * 86_400_000)]); } catch { /* */ }
     try {
         return (await db.run('DELETE FROM content_view_actors WHERE first_ms < ?', [Date.now() - days * 86_400_000])).changes;
     } catch { return 0; }
