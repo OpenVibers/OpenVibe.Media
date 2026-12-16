@@ -85,7 +85,8 @@ GET /api/v1/views/aggregate?…&creator=<subject>&by_day=1&item_id=&offset_days=
 - **New vs returning people:** `people=1`, with `scope=item` for one item or `scope=creator&id=` for a creator's items,
   adds `people: { total, new, returning }` for the window: people seen in it (`last_view_ms` inside it), where a new
   person's first watch (or earliest first watch across the creator's items) is inside the window and a returning
-  person's is before it. Only counts are returned, never actor ids. Below 5 people it answers
+  person's is before it. "returning" means first seen earlier within the 30 days Media remembers a viewer; someone back
+  after longer counts as new. Only counts are returned, never actor ids. Below 5 people it answers
   `people: { total, hidden: true }` (the same privacy floor as the retention curve), and only real answers carry it.
 - **Real with a creator filter:** a creator's site breakdown is not open stats — it needs the creator, an admin or a
   first-party service token, exactly like `scope=creator`.
