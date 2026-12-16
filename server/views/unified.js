@@ -9,17 +9,25 @@
  *        or ?refs=<JSON [{service,kind,id}]>      → { counts: { "service:kind:id": counts } }
  *   GET  /api/v1/views/aggregate?scope=item|creator|site&id=&days=&service=&kind=
  *
- * A view is one per person (or anonymous session) per item per 30 minutes. A preview counts from one second;
- * a watch or live heartbeat counts when playback started (seconds >= 1). Engagement is reached at 30 seconds or a
- * third of the item's length (whichever comes first) for a watch, or 60 seconds of a live stream — once per person
- * and item, ever. `seconds` is cumulative for the session and item: a retry, a seek or a heartbeat sends the same or
- * a larger number and never counts twice.
+ * Two counts (the owner, 12-16: "two viewer counts kinda like YouTube … Only show real view counts to the creators and
+ * admins"; migration 0033):
+ *   views    the public number, every time it was seen: an impression (a card half on screen for a second), a hover
+ *            preview, a page or room opened, a play or a replay (`start: true`), or a bot. One person adds at most one
+ *            per PUBLIC_GAP_MS of each kind; a bot one per hour per item; a plain heartbeat never adds one.
+ *   real     watched (a person or anonymous session that actually watched: REAL_SECONDS of it, once per 30 minutes;
+ *            at most ADDR_PEOPLE anonymous people per address, item and day), people (distinct, ever), engaged (30 s or
+ *            a third of the length; 60 s live or in a room; once per person), completed (90 % of the length),
+ *            watch_seconds (time spent), and the same split by the site that delivered it. Only the creator, an admin
+ *            or a first-party service reads them (server/views/api.js).
+ * `seconds` is cumulative for the session and item: a retry, a seek or a heartbeat sends the same or a larger number
+ * and never counts twice.
  *
  * Privacy: the item's counters keep no identifier. The actor table keeps a keyed hash of the person's canonical
- * subject or the anonymous session id; an IP address is used only for the rate limit and a user agent only to
- * refuse a declared crawler. Neither is stored, logged or put in an event.
+ * subject or the anonymous session id; an IP address is used for the rate limit and, hashed under a salt that changes
+ * every UTC day and is never stored, for the per-address cap (content_view_addr_days, deleted after 2 days); a user
+ * agent only to tell a bot. Neither is stored, logged or put in an event.
  *
- * Events: `media.viewed` for each counted view and `media.engaged` for the first engagement, enqueued in the same
+ * Events: `media.viewed` for each real view and `media.engaged` for the first engagement, enqueued in the same
  * transaction through OpenVibe.Events (Contracts media.viewed@1 / media.engaged@1).
  */
 const crypto = require('crypto');
@@ -39,6 +47,17 @@ const SERVICE_RE = /^[a-z][a-z0-9-]{1,39}$/;
 const KIND_RE = /^[a-z][a-z0-9_]{1,39}$/;
 const SESSION_RE = /^[A-Za-z0-9._~-]{8,128}$/;
 const MEDIA_KINDS = new Set(['vod', 'clip', 'recording']);
+const HOWS = new Set(['impression', 'preview', 'open', 'watch', 'live', 'bot']);
+// The public count: one per person and kind of seeing per gap. A watch or live event adds one only when it says
+// `start` (a play or a replay) or the person has not been counted for WINDOW_MS (a client that never says start).
+const PUBLIC_GAP_MS = { impression: 5 * 60_000, preview: 60_000, open: 60_000, watch: 10_000, live: 60_000 };
+const BOT_GAP_MS = 60 * 60_000;
+// The real count: seconds of actually watching (or staying, for a page or a room) before a person counts.
+const REAL_SECONDS = { preview: 10, open: 5, watch: 3, live: 5 };
+const ADDR_PEOPLE = 3;                  // anonymous people per address, item and day ("count a few views on same IP")
+const AGENT_RE = /^[A-Za-z0-9 ._-]{1,40}$/;
+const COUNTERS = ['views', 'impressions', 'previews', 'opens', 'plays', 'bot_views', 'watched', 'people', 'engaged', 'completed', 'watch_seconds'];
+const REAL_FIELDS = ['impressions', 'previews', 'opens', 'plays', 'bot_views', 'watched', 'people', 'engaged', 'completed', 'watch_seconds'];
 
 const iso = (ms) => new Date(ms).toISOString();
 const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
@@ -74,10 +93,15 @@ function normalizeEvent(input) {
     const r = normalizeRef(input.ref);
     if (!r.ok) return r;
     const how = String(input.how || '');
-    if (!['preview', 'watch', 'live'].includes(how)) return { ok: false, error: 'how' };
+    if (!HOWS.has(how)) return { ok: false, error: 'how' };
     const seconds = Number(input.seconds);
     if (!Number.isFinite(seconds) || seconds < 0 || seconds > MAX_SECONDS) return { ok: false, error: 'seconds' };
     const event = { ref: r.ref, how, seconds };
+    if (input.start === true) event.start = true;
+    if (input.agent != null) {
+        if (!AGENT_RE.test(String(input.agent))) return { ok: false, error: 'agent' };
+        event.agent = String(input.agent);
+    }
     if (input.of_seconds != null) {
         const of = Number(input.of_seconds);
         if (!Number.isFinite(of) || of <= 0 || of > MAX_SECONDS) return { ok: false, error: 'of_seconds' };
@@ -92,7 +116,7 @@ function normalizeEvent(input) {
 
 /** The seconds that make a watch engaged. */
 function thresholdFor(how, ofSeconds) {
-    if (how === 'live') return 60;
+    if (how === 'live' || how === 'open') return 60;
     if (Number.isFinite(ofSeconds) && ofSeconds > 0) return Math.max(1, Math.min(30, ofSeconds / 3));
     return 30;
 }
@@ -145,89 +169,109 @@ async function creatorOf(ref) {
     } catch { return null; }
 }
 
-async function bumpCounts(ref, { counted, engaged, preview, livePeak, creator }) {
+/** Add `d` (a counter → amount map) to the item's total, its UTC day and its site's day. */
+async function bumpAll(ref, d, { creator = null, livePeak = null } = {}, ms = Date.now()) {
+    const vals = COUNTERS.map((c) => Number(d[c]) || 0);
+    if (!vals.some(Boolean) && livePeak == null) return;
     const site = ref.site || ref.service;
-    await db.run(`INSERT INTO content_view_counts (service, kind, item_id, site, creator_subject, views, engaged, previews, live_peak)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(service, kind, item_id) DO UPDATE SET
-                views = content_view_counts.views + excluded.views,
-                engaged = content_view_counts.engaged + excluded.engaged,
-                previews = content_view_counts.previews + excluded.previews,
+    const day = dayOf(ms);
+    const cols = COUNTERS.join(', ');
+    const qs = COUNTERS.map(() => '?').join(', ');
+    const add = (t) => COUNTERS.map((c) => `${c} = ${t}.${c} + excluded.${c}`).join(', ');
+    const peak = (t) => `live_peak = CASE WHEN excluded.live_peak IS NULL THEN ${t}.live_peak
+                                 ELSE GREATEST(COALESCE(${t}.live_peak, 0), excluded.live_peak) END`;
+    await db.run(`INSERT INTO content_view_counts (service, kind, item_id, site, creator_subject, ${cols}, live_peak)
+            VALUES (?, ?, ?, ?, ?, ${qs}, ?)
+            ON CONFLICT(service, kind, item_id) DO UPDATE SET ${add('content_view_counts')},
                 site = COALESCE(content_view_counts.site, excluded.site),
                 creator_subject = COALESCE(content_view_counts.creator_subject, excluded.creator_subject),
-                live_peak = CASE WHEN excluded.live_peak IS NULL THEN content_view_counts.live_peak
-                                 ELSE GREATEST(COALESCE(content_view_counts.live_peak, 0), excluded.live_peak) END,
-                updated_at = ov_now()`,
-    [ref.service, ref.kind, ref.id, site, creator, counted ? 1 : 0, engaged ? 1 : 0, counted && preview ? 1 : 0, livePeak == null ? null : livePeak]);
-}
-
-async function bumpDay(ref, { counted, engaged, preview, livePeak, creator }, ms) {
-    if (!counted && !engaged && livePeak == null) return;
-    const site = ref.site || ref.service;
-    await db.run(`INSERT INTO content_view_days (service, kind, item_id, day, site, creator_subject, views, engaged, previews, live_peak)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(service, kind, item_id, day) DO UPDATE SET
-                views = content_view_days.views + excluded.views,
-                engaged = content_view_days.engaged + excluded.engaged,
-                previews = content_view_days.previews + excluded.previews,
+                ${peak('content_view_counts')}, updated_at = ov_now()`,
+    [ref.service, ref.kind, ref.id, site, creator, ...vals, livePeak]);
+    await db.run(`INSERT INTO content_view_days (service, kind, item_id, day, site, creator_subject, ${cols}, live_peak)
+            VALUES (?, ?, ?, ?, ?, ?, ${qs}, ?)
+            ON CONFLICT(service, kind, item_id, day) DO UPDATE SET ${add('content_view_days')},
                 site = COALESCE(content_view_days.site, excluded.site),
                 creator_subject = COALESCE(content_view_days.creator_subject, excluded.creator_subject),
-                live_peak = CASE WHEN excluded.live_peak IS NULL THEN content_view_days.live_peak
-                                 ELSE GREATEST(COALESCE(content_view_days.live_peak, 0), excluded.live_peak) END`,
-    [ref.service, ref.kind, ref.id, dayOf(ms), site, creator, counted ? 1 : 0, engaged ? 1 : 0,
-        counted && preview ? 1 : 0, livePeak == null ? null : livePeak]);
+                ${peak('content_view_days')}`,
+    [ref.service, ref.kind, ref.id, day, site, creator, ...vals, livePeak]);
+    if (!vals.some(Boolean)) return;
+    await db.run(`INSERT INTO content_view_site_days (service, kind, item_id, site, day, creator_subject, ${cols})
+            VALUES (?, ?, ?, ?, ?, ?, ${qs})
+            ON CONFLICT(service, kind, item_id, site, day) DO UPDATE SET ${add('content_view_site_days')},
+                creator_subject = COALESCE(content_view_site_days.creator_subject, excluded.creator_subject)`,
+    [ref.service, ref.kind, ref.id, site, day, creator, ...vals]);
+}
+
+// The per-address cap's key: the address under a salt made from the secret and the UTC day, so the same address on
+// another day (or in another item) can never be matched, and the salt itself is never stored.
+async function addrKey(ip, day) {
+    const secret = await legacy.hashSecret();
+    const salt = crypto.createHmac('sha256', String(secret || '')).update(`addr-day:${day}`).digest();
+    return crypto.createHmac('sha256', salt).update(String(ip || 'unknown')).digest('hex').slice(0, 24);
 }
 
 /**
  * Record one normalized event for one actor. Runs in its own transaction so the counters and the event are one
- * change. → { counted, engaged, reason? }
+ * change. → { counted, engaged, public, reason? }   (counted = a real view)
  */
-async function recordOne(event, actor, now = Date.now()) {
+async function recordOne(event, actor, now = Date.now(), { person = false, ip = null } = {}) {
     const ref = event.ref;
     const how = event.how;
     const seconds = event.seconds;
-    const preview = how === 'preview';
     const creator = await creatorOf(ref);
     const day = dayOf(now);
+    const itemKey = keyOf(ref);
     return await db.getDb().tx(async () => {
         const prior = await db.get(
-            'SELECT last_view_ms, watched_seconds, engaged_ms, live FROM content_view_actors WHERE service = ? AND kind = ? AND item_id = ? AND actor = ?',
+            `SELECT last_view_ms, last_public_ms, people_ms, completed_ms, watched_seconds, engaged_ms, live
+             FROM content_view_actors WHERE service = ? AND kind = ? AND item_id = ? AND actor = ?`,
             [ref.service, ref.kind, ref.id, actor]);
-        const counted = seconds >= 1 && !(prior && prior.last_view_ms != null && now - Number(prior.last_view_ms) < WINDOW_MS);
-        let engaged = false;
-        const threshold = thresholdFor(how, event.of_seconds);
-        const watched = Math.max(Number(prior && prior.watched_seconds) || 0, seconds);
-        if (how !== 'preview' && seconds >= 1 && !(prior && prior.engaged_ms != null) && watched >= threshold) engaged = true;
+        const since = (v) => (v == null ? Infinity : now - Number(v));
+        const plays = how === 'watch' || how === 'live';
 
-        if (!counted && !engaged) {
-            // Still remember that a live viewer is watching now (peak concurrency), and the cumulative seconds.
-            if (how === 'live') {
-                await db.run(`INSERT INTO content_view_actors (service, kind, item_id, actor, first_ms, last_view_ms, last_seen_ms, watched_seconds, live)
-                        VALUES (?, ?, ?, ?, ?, NULL, ?, ?, true)
-                        ON CONFLICT(service, kind, item_id, actor) DO UPDATE SET last_seen_ms = excluded.last_seen_ms,
-                            watched_seconds = GREATEST(content_view_actors.watched_seconds, excluded.watched_seconds), live = true`,
-                [ref.service, ref.kind, ref.id, actor, now, now, watched]);
-            } else {
-                await db.run(`INSERT INTO content_view_actors (service, kind, item_id, actor, first_ms, last_seen_ms, watched_seconds)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(service, kind, item_id, actor) DO UPDATE SET last_seen_ms = excluded.last_seen_ms,
-                            watched_seconds = GREATEST(content_view_actors.watched_seconds, excluded.watched_seconds)`,
-                [ref.service, ref.kind, ref.id, actor, now, now, watched]);
+        // The public count.
+        let pub = (how === 'open' ? seconds >= 0 : seconds >= 1) && since(prior && prior.last_public_ms) >= PUBLIC_GAP_MS[how];
+        if (pub && plays && !event.start) pub = since(prior && prior.last_public_ms) >= WINDOW_MS;
+
+        // The real count.
+        const prevWatched = Number(prior && prior.watched_seconds) || 0;
+        const watched = Math.max(prevWatched, seconds);
+        let real = how !== 'impression' && seconds >= REAL_SECONDS[how] && since(prior && prior.last_view_ms) >= WINDOW_MS;
+        let reason;
+        if (real && !person) {
+            const realToday = prior && prior.last_view_ms != null && dayOf(Number(prior.last_view_ms)) === day;
+            if (!realToday) {
+                const addr = await addrKey(ip, day);
+                const row = await db.get('SELECT people FROM content_view_addr_days WHERE item_key = ? AND addr = ? AND day = ?', [itemKey, addr, day]);
+                if (row && Number(row.people) >= ADDR_PEOPLE) { real = false; reason = 'address'; }
+                else {
+                    await db.run(`INSERT INTO content_view_addr_days (item_key, addr, day, people) VALUES (?, ?, ?, 1)
+                            ON CONFLICT (item_key, addr, day) DO UPDATE SET people = content_view_addr_days.people + 1`, [itemKey, addr, day]);
+                }
             }
-            return { counted: false, engaged: false, reason: seconds < 1 ? 'too-short' : 'window' };
         }
+        const newPerson = real && !(prior && prior.people_ms != null);
+        const engaged = (plays || how === 'open') && seconds >= 1 && !(prior && prior.engaged_ms != null) && watched >= thresholdFor(how, event.of_seconds);
+        const completed = how === 'watch' && Number.isFinite(event.of_seconds) && event.of_seconds > 0 && watched >= event.of_seconds * 0.9
+            && !(prior && prior.completed_ms != null);
+        const spent = how === 'impression' ? 0 : Math.max(0, watched - prevWatched);
 
-        let livePeak = null;
-        await db.run(`INSERT INTO content_view_actors (service, kind, item_id, actor, first_ms, last_view_ms, last_seen_ms, watched_seconds, engaged_ms, live)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        await db.run(`INSERT INTO content_view_actors (service, kind, item_id, actor, first_ms, last_view_ms, last_public_ms, people_ms,
+                    completed_ms, last_seen_ms, watched_seconds, engaged_ms, live)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(service, kind, item_id, actor) DO UPDATE SET
-                    last_view_ms = CASE WHEN ? THEN excluded.last_view_ms ELSE content_view_actors.last_view_ms END,
+                    last_view_ms = COALESCE(excluded.last_view_ms, content_view_actors.last_view_ms),
+                    last_public_ms = COALESCE(excluded.last_public_ms, content_view_actors.last_public_ms),
+                    people_ms = COALESCE(content_view_actors.people_ms, excluded.people_ms),
+                    completed_ms = COALESCE(content_view_actors.completed_ms, excluded.completed_ms),
                     last_seen_ms = excluded.last_seen_ms,
                     watched_seconds = GREATEST(content_view_actors.watched_seconds, excluded.watched_seconds),
                     engaged_ms = COALESCE(content_view_actors.engaged_ms, excluded.engaged_ms),
-                    live = excluded.live`,
-        [ref.service, ref.kind, ref.id, actor, now, counted ? now : null, now, watched, engaged ? now : null, how === 'live' ? true : false, counted ? 1 : 0]);
+                    live = CASE WHEN ? THEN true ELSE content_view_actors.live END`,
+        [ref.service, ref.kind, ref.id, actor, now, real ? now : null, pub ? now : null, newPerson ? now : null,
+            completed ? now : null, now, watched, engaged ? now : null, how === 'live', how === 'live']);
 
+        let livePeak = null;
         if (how === 'live') {
             const seen = await db.get(
                 'SELECT COUNT(*) AS n FROM content_view_actors WHERE service = ? AND kind = ? AND item_id = ? AND live = true AND last_seen_ms >= ?',
@@ -235,14 +279,24 @@ async function recordOne(event, actor, now = Date.now()) {
             livePeak = Math.max(1, n(seen && seen.n));
         }
 
-        await bumpCounts(ref, { counted, engaged, preview, livePeak, creator });
-        await bumpDay(ref, { counted, engaged, preview, livePeak, creator }, now);
+        await bumpAll(ref, {
+            views: pub ? 1 : 0,
+            impressions: pub && how === 'impression' ? 1 : 0,
+            previews: pub && how === 'preview' ? 1 : 0,
+            opens: pub && how === 'open' ? 1 : 0,
+            plays: pub && plays ? 1 : 0,
+            watched: real ? 1 : 0,
+            people: newPerson ? 1 : 0,
+            engaged: engaged ? 1 : 0,
+            completed: completed ? 1 : 0,
+            watch_seconds: spent,
+        }, { creator, livePeak }, now);
 
         const subject = { type: ref.kind, id: ref.id };
-        if (counted) {
+        if (real) {
             await events.recordView('media.viewed', subject, {
                 ref: { ...ref, site: ref.site || ref.service, creator },
-                how,
+                how: how === 'open' ? 'watch' : how,
                 occurred_at: iso(now),
                 seconds,
                 of_seconds: event.of_seconds || null,
@@ -252,46 +306,75 @@ async function recordOne(event, actor, now = Date.now()) {
         if (engaged) {
             await events.recordView('media.engaged', subject, {
                 ref: { ...ref, site: ref.site || ref.service, creator },
-                how,
+                how: how === 'open' ? 'watch' : how,
                 occurred_at: iso(now),
                 seconds: watched,
-                threshold,
+                threshold: thresholdFor(how, event.of_seconds),
                 of_seconds: event.of_seconds || null,
                 concurrent: livePeak,
             });
         }
-        return { counted, engaged, reason: counted || engaged ? undefined : 'window' };
+        if (!real && !reason) reason = how === 'impression' ? 'impression' : seconds < (REAL_SECONDS[how] || 1) ? 'too-short' : 'window';
+        return { counted: real, engaged, public: pub, ...(real ? {} : { reason }) };
     });
 }
 
+// A bot's view: public only, one per bot and item per hour, in memory (a restart may count one again).
+const _bots = new Map();
+async function recordBot(ref, agent, now = Date.now()) {
+    const k = `${agent}|${keyOf(ref)}`;
+    const at = _bots.get(k);
+    if (at != null && now - at < BOT_GAP_MS) return { counted: false, engaged: false, public: false, reason: 'bot' };
+    _bots.set(k, now);
+    if (_bots.size > 20000) for (const [key, t] of _bots) if (now - t >= BOT_GAP_MS) _bots.delete(key);
+    await bumpAll(ref, { views: 1, bot_views: 1 }, { creator: await creatorOf(ref) }, now);
+    return { counted: false, engaged: false, public: true, reason: 'bot' };
+}
+
+/** A user agent's bot name ('bot' when it says it is one without a name we can read). */
+function botName(ua) {
+    const m = /([A-Za-z][A-Za-z0-9._-]{1,30}(?:bot|crawler|spider|preview|externalhit))/i.exec(String(ua || ''));
+    if (m) return m[1].slice(0, 40);
+    const k = /(curl|wget|python-requests|go-http-client|headless\w*|phantom\w*|selenium|slurp|whatsapp|telegram)/i.exec(String(ua || ''));
+    return k ? k[1].slice(0, 40) : 'bot';
+}
+
 /**
- * Record a batch of raw events. → { results: [{ accepted, counted, engaged, reason? }], accepted, counted }
- * Invalid events are refused one by one; a caller never learns whether an item exists.
+ * Record a batch of raw events. → { results: [{ accepted, counted, engaged, public, reason? }] }
+ * Invalid events are refused one by one; a caller never learns whether an item exists. A bot's events add to the
+ * public views only; `how: 'bot'` (a site server saying a crawler fetched the item's page) is accepted from a
+ * first-party service only (`service: true`).
  */
-async function record(rawEvents, { req, now = Date.now() } = {}) {
+async function record(rawEvents, { req, now = Date.now(), service = false } = {}) {
     const list = Array.isArray(rawEvents) ? rawEvents : [rawEvents];
     if (!list.length || list.length > MAX_BATCH) return { error: 'views.batch_size' };
     const ua = String((req && req.get('user-agent')) || '');
     const ip = req ? clientIp(req) : 'unknown';
-    if (BOT_UA.test(ua)) return { results: list.map((raw) => ({ accepted: false, counted: false, engaged: false, reason: 'bot' })) };
-    if (overBudget(_hits, `ip:${ip}`, IP_RATE_PER_MIN, now)) return { results: list.map(() => ({ accepted: false, counted: false, engaged: false, reason: 'rate-limited' })) };
+    if (overBudget(_hits, `ip:${ip}`, IP_RATE_PER_MIN, now)) return { results: list.map(() => ({ accepted: false, counted: false, engaged: false, public: false, reason: 'rate-limited' })) };
+    const isBot = BOT_UA.test(ua);
 
     const results = [];
     for (const raw of list) {
         const v = normalizeEvent(raw);
-        if (!v.ok) { results.push({ accepted: false, counted: false, engaged: false, reason: v.error }); continue; }
-        const who = await actorFor(req, v.event.session);
-        if (!who) { results.push({ accepted: false, counted: false, engaged: false, reason: 'session' }); continue; }
-        if (overBudget(_hits, `actor:${who.actor}`, RATE_PER_MIN, now)) {
-            results.push({ accepted: false, counted: false, engaged: false, reason: 'rate-limited' });
-            continue;
-        }
+        if (!v.ok) { results.push({ accepted: false, counted: false, engaged: false, public: false, reason: v.error }); continue; }
         try {
-            const out = await recordOne(v.event, who.actor, now);
+            if (v.event.how === 'bot') {
+                if (!service) { results.push({ accepted: false, counted: false, engaged: false, public: false, reason: 'how' }); continue; }
+                results.push({ accepted: true, ...(await recordBot(v.event.ref, v.event.agent || 'bot', now)) });
+                continue;
+            }
+            if (isBot) { results.push({ accepted: true, ...(await recordBot(v.event.ref, botName(ua), now)) }); continue; }
+            const who = await actorFor(req, v.event.session);
+            if (!who) { results.push({ accepted: false, counted: false, engaged: false, public: false, reason: 'session' }); continue; }
+            if (overBudget(_hits, `actor:${who.actor}`, RATE_PER_MIN, now)) {
+                results.push({ accepted: false, counted: false, engaged: false, public: false, reason: 'rate-limited' });
+                continue;
+            }
+            const out = await recordOne(v.event, who.actor, now, { person: who.person, ip });
             results.push({ accepted: true, ...out });
         } catch (err) {
             console.warn('[Views] record failed:', err.message);
-            results.push({ accepted: true, counted: false, engaged: false, reason: 'error' });
+            results.push({ accepted: true, counted: false, engaged: false, public: false, reason: 'error' });
         }
     }
     return { results };
@@ -299,26 +382,55 @@ async function record(rawEvents, { req, now = Date.now() } = {}) {
 
 // ── Counts and aggregates ────────────────────────────────────
 
-function countsOfRow(row) {
-    if (!row) return { views: 0, engaged: 0, previews: 0, preview_share: null, peak_concurrent: null };
-    const views = n(row.views);
-    return {
-        views,
-        engaged: n(row.engaged),
-        previews: n(row.previews),
-        preview_share: views > 0 ? Math.round((n(row.previews) / views) * 1000) / 1000 : null,
-        peak_concurrent: row.live_peak == null ? null : n(row.live_peak),
-    };
+const round3 = (x) => Math.round(x * 1000) / 1000;
+
+/** The real numbers of a row (item, day sum or site sum), with the ratios a creator reads. */
+function realOfRow(row) {
+    const r = {};
+    for (const f of REAL_FIELDS) r[f] = f === 'watch_seconds' ? Math.round(n(row && row[f])) : n(row && row[f]);
+    const views = n(row && row.views);
+    r.avg_watch_seconds = r.people > 0 ? Math.round(r.watch_seconds / r.people) : null;
+    r.click_through = r.impressions > 0 ? round3(Math.min(1, r.watched / r.impressions)) : null;
+    r.real_share = views > 0 ? round3(Math.min(1, r.watched / views)) : null;
+    r.bot_share = views > 0 ? round3(r.bot_views / views) : null;
+    r.completion = r.people > 0 ? round3(Math.min(1, r.completed / r.people)) : null;
+    return r;
 }
 
-async function countsFor(ref) {
-    const row = await db.get(
-        'SELECT views, engaged, previews, live_peak FROM content_view_counts WHERE service = ? AND kind = ? AND item_id = ?',
-        [ref.service, ref.kind, ref.id]);
-    return countsOfRow(row);
+/**
+ * An item's counts. Everyone: { views, peak_concurrent }. With `real` (the creator, an admin or a service; the API
+ * decides): also { real: { impressions, previews, opens, plays, bot_views, watched, people, engaged, completed,
+ * watch_seconds, avg_watch_seconds, click_through, real_share, bot_share, completion } }.
+ */
+function countsOfRow(row, { real = false } = {}) {
+    const out = { views: n(row && row.views), peak_concurrent: row && row.live_peak != null ? n(row.live_peak) : null };
+    if (real) out.real = realOfRow(row);
+    return out;
 }
 
-async function countsMany(refs) {
+const ROW_COLS = `creator_subject, live_peak, ${COUNTERS.join(', ')}`;
+
+/** The creator a stored item names (a canonical subject when the caller sent one), or null. */
+async function creatorOfStored(ref) {
+    const row = await db.get('SELECT creator_subject FROM content_view_counts WHERE service = ? AND kind = ? AND item_id = ?', [ref.service, ref.kind, ref.id]);
+    return row && row.creator_subject ? String(row.creator_subject) : null;
+}
+
+async function countsFor(ref, { realFor = () => false } = {}) {
+    const row = await db.get(`SELECT ${ROW_COLS} FROM content_view_counts WHERE service = ? AND kind = ? AND item_id = ?`, [ref.service, ref.kind, ref.id]);
+    const real = !!realFor(row ? row.creator_subject : null);
+    const out = countsOfRow(row, { real });
+    if (real) {
+        const sites = await db.all(
+            `SELECT site, ${COUNTERS.map((c) => `SUM(${c}) AS ${c}`).join(', ')} FROM content_view_site_days
+             WHERE service = ? AND kind = ? AND item_id = ? GROUP BY site ORDER BY SUM(views) DESC, site ASC LIMIT 50`,
+            [ref.service, ref.kind, ref.id]);
+        out.real.by_site = sites.map((s) => ({ site: s.site, views: n(s.views), ...realOfRow(s) }));
+    }
+    return out;
+}
+
+async function countsMany(refs, { realFor = () => false } = {}) {
     const out = {};
     const groups = new Map();
     for (const ref of refs) {
@@ -332,11 +444,14 @@ async function countsMany(refs) {
         for (let i = 0; i < ids.length; i += 200) {
             const chunk = ids.slice(i, i + 200);
             const rows = await db.all(
-                `SELECT item_id, views, engaged, previews, live_peak FROM content_view_counts
+                `SELECT item_id, ${ROW_COLS} FROM content_view_counts
                  WHERE service = ? AND kind = ? AND item_id IN (${chunk.map(() => '?').join(',')})`,
                 [service, kind, ...chunk]);
             const found = new Map(rows.map((r) => [String(r.item_id), r]));
-            for (const id of chunk) out[`${service}:${kind}:${id}`] = countsOfRow(found.get(String(id)));
+            for (const id of chunk) {
+                const row = found.get(String(id));
+                out[`${service}:${kind}:${id}`] = countsOfRow(row, { real: !!realFor(row ? row.creator_subject : null) });
+            }
         }
     }
     return out;
@@ -344,17 +459,20 @@ async function countsMany(refs) {
 
 /**
  * Report's read: per item, per creator or per site, over a window. → { scope, id, days, from, to, rows, totals }
- * A row is { id, service?, kind?, item_id?, site, creator, views, engaged, previews, preview_share, peak_concurrent }.
+ * A row is { id, service?, kind?, item_id?, site, creator, views, peak_concurrent } and, with `real`, the real numbers
+ * (realOfRow). scope=site may add `by: 'site'` rows for every site at once (id omitted).
  */
-async function aggregate({ scope = 'item', id = null, days = 30, service = null, kind = null, limit = 100 } = {}) {
+async function aggregate({ scope = 'item', id = null, days = 30, service = null, kind = null, limit = 100, real = false } = {}) {
     if (!['item', 'creator', 'site'].includes(scope)) return { error: 'views.scope' };
     const d = Math.max(1, Math.min(365, parseInt(days, 10) || 30));
     const to = dayOf(Date.now());
     const from = dayOf(Date.now() - (d - 1) * 86_400_000);
     const where = ['day >= ?', 'day <= ?'];
     const params = [from, to];
+    // A site's numbers come from the site-day rows (the site that delivered each view); the rest from the item days.
+    const table = scope === 'site' ? 'content_view_site_days' : 'content_view_days';
     if (scope === 'creator') { where.push('creator_subject = ?'); params.push(String(id || '')); }
-    if (scope === 'site') { where.push('site = ?'); params.push(String(id || '')); }
+    if (scope === 'site' && id) { where.push('site = ?'); params.push(String(id)); }
     if (scope === 'item') {
         where.push('service = ?', 'kind = ?', 'item_id = ?');
         params.push(String(service || ''), String(kind || ''), String(id || ''));
@@ -363,36 +481,30 @@ async function aggregate({ scope = 'item', id = null, days = 30, service = null,
     const select = scope === 'item'
         ? 'service, kind, item_id, MAX(site) AS site, MAX(creator_subject) AS creator'
         : scope === 'creator' ? 'creator_subject, MAX(site) AS site, MAX(creator_subject) AS creator' : 'site, MAX(creator_subject) AS creator';
+    const peakCol = table === 'content_view_days' ? 'MAX(live_peak) AS live_peak' : 'NULL AS live_peak';
     const rows = await db.all(
-        `SELECT ${select},
-                SUM(views)::bigint AS views, SUM(engaged)::bigint AS engaged, SUM(previews)::bigint AS previews,
-                MAX(live_peak) AS live_peak
-         FROM content_view_days WHERE ${where.join(' AND ')}
+        `SELECT ${select}, ${COUNTERS.map((c) => `SUM(${c})${c === 'watch_seconds' ? '' : '::bigint'} AS ${c}`).join(', ')}, ${peakCol}
+         FROM ${table} WHERE ${where.join(' AND ')}
          GROUP BY ${group} ORDER BY views DESC, ${group} ASC LIMIT ?`,
         [...params, Math.max(1, Math.min(500, parseInt(limit, 10) || 100))]);
     const out = rows.map((r) => {
-        const views = n(r.views);
         const base = {
             id: scope === 'item' ? `${r.service}:${r.kind}:${r.item_id}` : scope === 'creator' ? (r.creator_subject || null) : r.site,
             site: r.site || null,
-            creator: r.creator || null,
-            views,
-            engaged: n(r.engaged),
-            previews: n(r.previews),
-            preview_share: views > 0 ? Math.round((n(r.previews) / views) * 1000) / 1000 : null,
+            creator: real ? (r.creator || null) : null,
+            views: n(r.views),
             peak_concurrent: r.live_peak == null ? null : n(r.live_peak),
+            ...(real ? realOfRow(r) : {}),
         };
         if (scope === 'item') { base.service = r.service; base.kind = r.kind; base.item_id = r.item_id; }
         return base;
     });
-    const totals = {
-        views: out.reduce((a, r) => a + r.views, 0),
-        engaged: out.reduce((a, r) => a + r.engaged, 0),
-        previews: out.reduce((a, r) => a + r.previews, 0),
-        peak_concurrent: out.reduce((a, r) => (r.peak_concurrent != null ? Math.max(a, r.peak_concurrent) : a), 0) || null,
-    };
-    totals.preview_share = totals.views > 0 ? Math.round((totals.previews / totals.views) * 1000) / 1000 : null;
-    return { scope, id: id || null, days: d, from, to, rows: out, totals };
+    const sum = (f) => out.reduce((a, r) => a + (Number(r[f]) || 0), 0);
+    const totalsRow = { views: sum('views') };
+    if (real) for (const f of REAL_FIELDS) totalsRow[f] = sum(f);
+    const totals = { views: totalsRow.views, peak_concurrent: out.reduce((a, r) => (r.peak_concurrent != null ? Math.max(a, r.peak_concurrent) : a), 0) || null,
+        ...(real ? realOfRow(totalsRow) : {}) };
+    return { scope, id: id || null, days: d, from, to, real: !!real, rows: out, totals };
 }
 
 /** The legacy /v /c visit counter adds to the same total, so a page's number never splits in two. */
@@ -402,20 +514,20 @@ async function addLegacyView(type, id) {
     const now = Date.now();
     try {
         const creator = await creatorOf(ref);
-        await bumpCounts(ref, { counted: true, engaged: false, preview: false, livePeak: null, creator });
-        await bumpDay(ref, { counted: true, engaged: false, preview: false, livePeak: null, creator }, now);
+        await bumpAll(ref, { views: 1, plays: 1, watched: 1 }, { creator }, now);
     } catch { /* a page view that is not stored is not an error */ }
 }
 
 /** Forget the 30-minute windows (kept small; the totals and the engagement stay). */
 async function prune(days = 30) {
+    try { await db.run('DELETE FROM content_view_addr_days WHERE day < ?', [dayOf(Date.now() - 2 * 86_400_000)]); } catch { /* */ }
     try {
         return (await db.run('DELETE FROM content_view_actors WHERE first_ms < ?', [Date.now() - days * 86_400_000])).changes;
     } catch { return 0; }
 }
 
 module.exports = {
-    record, normalizeEvent, normalizeRef, countsFor, countsMany, countsOfRow, aggregate, addLegacyView, prune,
-    thresholdFor, keyOf, MAX_BATCH, WINDOW_MS, LIVE_WINDOW_MS,
+    record, normalizeEvent, normalizeRef, countsFor, countsMany, countsOfRow, realOfRow, creatorOfStored, aggregate, addLegacyView, prune,
+    thresholdFor, keyOf, botName, MAX_BATCH, WINDOW_MS, LIVE_WINDOW_MS, PUBLIC_GAP_MS, REAL_SECONDS, ADDR_PEOPLE,
     _internals: { actorHash, overBudget, _hits },
 };

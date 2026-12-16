@@ -4,20 +4,40 @@
  * OpenVibe.Media — the public view API (mounted at /api/v1/views, before the tenant routes).
  *
  *   POST /api/v1/views  { events: [view, …] }  (or one view object)   up to 20
- *        view = { ref: { service, kind, id, site?, creator? }, how: preview|watch|live, seconds,
- *                 of_seconds?, session? }
- *        → { results: [{ accepted, counted, engaged, reason? }] }
+ *        view = { ref: { service, kind, id, site?, creator? }, how: impression|preview|open|watch|live, seconds,
+ *                 start?, of_seconds?, session? }     (how: bot, with agent, from a first-party service only)
+ *        → { results: [{ accepted, counted, engaged, public, reason? }] }   counted = a real view
  *   GET  /api/v1/views/counts?service=&kind=&id=       → { ref, counts }
  *        ?service=&kind=&ids=1,2,3                     → { counts: { "service:kind:id": counts } }
  *        ?refs=<JSON [{service,kind,id}]>              → the same, at most 50 refs
- *   GET  /api/v1/views/aggregate?scope=item|creator|site&id=&days=&service=&kind=
- *        → { scope, id, days, from, to, rows, totals } for Report
+ *        counts = { views, peak_concurrent } for everyone; add &real=1 with the creator's or an admin's Network token,
+ *        or a first-party service token, for counts.real (people, watched, engaged, … and by_site for one item)
+ *   GET  /api/v1/views/aggregate?scope=item|creator|site&id=&days=&service=&kind=&real=1
+ *        → { scope, id, days, from, to, real, rows, totals } for Report: the public views for anyone; the real numbers
+ *        for a service, an admin, the creator's own scope=creator, or every site's totals (scope=site, the open stats)
+ *
+ * Two counts (12-16): `views` is public everywhere; the real numbers are the creator's and admins' (an item's creator
+ * is the canonical subject its owner sent or Media knows). A creator who wants them public shows them themselves.
  *
  * This is a browser beacon: CORS * and no cookie, no IP or user agent stored. It answers 200 for an event it did not
  * count (a bot, a repeated view inside the window, a rate limit) and never says whether an item exists.
  */
 const express = require('express');
 const views = require('./unified');
+const auth = require('../auth');
+
+/** Who is asking: { service, subject, admin }. A bad or missing token is a member of the public, never an error. */
+async function callerOf(req) {
+    const m = /^Bearer ([A-Za-z0-9._~+/=-]{10,4096})$/.exec(String(req.get('authorization') || ''));
+    const anon = { service: false, subject: null, admin: false };
+    if (!m) return anon;
+    try { if (await auth.verifyServiceToken(m[1])) return { service: true, subject: null, admin: false }; } catch { /* a person, maybe */ }
+    try { const who = await auth.viewerOf(m[1]); if (who) return { service: false, subject: who.subject, admin: who.admin }; } catch { /* */ }
+    return anon;
+}
+const wantsReal = (req) => req.query.real === '1' || req.query.real === 'true';
+/** Whether this caller reads an item's real numbers, given the item's stored creator. */
+const realReader = (caller) => (creator) => caller.service || caller.admin || (!!caller.subject && !!creator && caller.subject === creator);
 
 const router = express.Router();
 
@@ -40,13 +60,18 @@ router.post('/', async (req, res) => {
     const list = Array.isArray(body) ? body : Array.isArray(body.events) ? body.events : body.ref ? [body] : null;
     if (!list || !list.length) return res.status(400).json({ error: 'Send { events: [ … ] } with at least one view', code: 'views.batch_size' });
     if (list.length > views.MAX_BATCH) return res.status(400).json({ error: `At most ${views.MAX_BATCH} views in one call`, code: 'views.batch_size' });
-    const out = await views.record(list, { req });
+    const caller = list.some((e) => e && e.how === 'bot') ? await callerOf(req) : { service: false };
+    const out = await views.record(list, { req, service: caller.service });
     if (out.error) return res.status(400).json({ error: 'At most 20 views in one call', code: out.error });
     return res.json(out);
 });
 
 router.get('/counts', async (req, res) => {
-    res.set('Cache-Control', 'public, max-age=30');
+    const real = wantsReal(req);
+    // The real numbers are one person's: never in a shared cache. The public answer is the same for everyone.
+    res.set('Cache-Control', real ? 'private, no-store' : 'public, max-age=30');
+    if (real) res.set('Vary', 'Origin, Authorization');
+    const realFor = real ? realReader(await callerOf(req)) : () => false;
     const refsParam = String(req.query.refs || '');
     if (refsParam) {
         let refs;
@@ -54,7 +79,7 @@ router.get('/counts', async (req, res) => {
         if (!Array.isArray(refs) || refs.length > 50) return res.status(400).json({ error: 'refs is an array of at most 50 refs', code: 'views.refs' });
         const valid = [];
         for (const raw of refs) { const r = views.normalizeRef(raw); if (r.ok) valid.push(r.ref); }
-        return res.json({ counts: await views.countsMany(valid) });
+        return res.json({ counts: await views.countsMany(valid, { realFor }) });
     }
     const service = String(req.query.service || '');
     const kind = String(req.query.kind || '');
@@ -63,19 +88,32 @@ router.get('/counts', async (req, res) => {
     if (req.query.id != null || (!ids.length && req.query.id != null)) {
         const r = views.normalizeRef({ service, kind, id: req.query.id });
         if (!r.ok) return res.status(400).json({ error: 'a valid ref is required', code: r.error });
-        return res.json({ ref: r.ref, counts: await views.countsFor(r.ref) });
+        return res.json({ ref: r.ref, counts: await views.countsFor(r.ref, { realFor }) });
     }
     if (!ids.length) return res.status(400).json({ error: 'id or ids is required', code: 'views.ref' });
     const refs = ids.map((id) => ({ service, kind, id })).filter((r) => views.normalizeRef(r).ok);
-    return res.json({ counts: await views.countsMany(refs) });
+    return res.json({ counts: await views.countsMany(refs, { realFor }) });
 });
 
 router.get('/aggregate', async (req, res) => {
-    res.set('Cache-Control', 'public, max-age=60');
     const scope = String(req.query.scope || 'item');
+    const id = req.query.id != null ? String(req.query.id) : null;
+    let real = false;
+    if (wantsReal(req)) {
+        const caller = await callerOf(req);
+        if (caller.service || caller.admin) real = true;
+        else if (scope === 'site') real = true;                                    // every site's totals are open stats
+        else if (scope === 'creator') real = !!caller.subject && caller.subject === id;
+        else if (scope === 'item' && caller.subject) {
+            real = (await views.creatorOfStored({ service: String(req.query.service || ''), kind: String(req.query.kind || ''), id: String(id || '') })) === caller.subject;
+        }
+    }
+    res.set('Cache-Control', real && scope !== 'site' ? 'private, no-store' : 'public, max-age=60');
+    if (real) res.set('Vary', 'Origin, Authorization');
     const out = await views.aggregate({
+        real,
         scope,
-        id: req.query.id != null ? String(req.query.id) : null,
+        id,
         days: req.query.days,
         service: req.query.service != null ? String(req.query.service) : null,
         kind: req.query.kind != null ? String(req.query.kind) : null,

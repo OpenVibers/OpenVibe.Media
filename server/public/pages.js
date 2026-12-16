@@ -157,7 +157,7 @@ function renderWatchPage(kind, record, readiness = null) {
     const duration = isoDuration(record.duration_seconds);
     // The one view store when the page route attached it; a crawl (or a legacy row) falls back to view_count.
     const viewTotal = record.counts && record.counts.views != null ? Number(record.counts.views) : (record.view_count != null ? Number(record.view_count) : null);
-    const engaged = record.counts && record.counts.engaged != null ? Number(record.counts.engaged) : null;
+    // Only the public views here: the real numbers (engaged viewers and the rest) are the creator's and staff's (12-16).
 
     const videoObject = {
         '@type': 'VideoObject',
@@ -180,7 +180,7 @@ function renderWatchPage(kind, record, readiness = null) {
     const metaBits = [
         isVod ? 'VOD' : ai ? 'AI clip' : 'Clip',
         record.duration_seconds ? fmtDuration(record.duration_seconds) : null,
-        viewTotal != null ? `${viewTotal.toLocaleString('en-US')} view${viewTotal === 1 ? '' : 's'}${engaged ? ` · ${engaged.toLocaleString('en-US')} engaged` : ''}` : null,
+        viewTotal != null ? `${viewTotal.toLocaleString('en-US')} view${viewTotal === 1 ? '' : 's'}` : null,
         fmtDate(record.created_at) || null,
         by ? (ownerUrl ? `by <a href="${esc(ownerUrl)}">${esc(by)}</a>` : `by ${esc(by)}`) : null,
     ].filter(Boolean);
@@ -253,7 +253,6 @@ function renderWatchPage(kind, record, readiness = null) {
             facts: [
                 ['Duration', record.duration_seconds ? fmtDuration(record.duration_seconds) : null],
                 ['Views', viewTotal != null ? viewTotal.toLocaleString('en-US') : null],
-                ['Engaged viewers', engaged != null ? engaged.toLocaleString('en-US') : null],
             ].filter(([, v]) => v != null),
             updated: uploadDate || undefined,
         } : undefined,
