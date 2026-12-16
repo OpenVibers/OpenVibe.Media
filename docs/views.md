@@ -126,4 +126,5 @@ The real numbers are for the item's creator, an admin or a first-party service t
 ## Events
 
 - `media.viewed@1`: one per real view.
+- `views.milestone@1`: an item's real `people` total crossed 10, 100, 1,000 or 10,000 for the first time, once per item and milestone, ever (only for items with a creator; no viewer is named).
 - `media.engaged@1`: the first engagement per person.
