@@ -15,6 +15,7 @@
  *   GET  /api/v1/views/aggregate?scope=item|creator|site&id=&days=&service=&kind=&real=1
  *        &creator=<subject>        one creator's items (scope=item: top items; scope=site: their views by site)
  *        &item_id=&by_day=1        one item's sites (scope=site); adds daily: [{ day, views, peak_concurrent, …real }]
+ *        &by_agent=1               (scope=item for one item, or scope=creator&id=) adds bots: [{ agent, views }], real only
  *        &offset_days=N            moves the window N days back (the period before); scope=creator without id lists
  *                                  every creator (a service or an admin only)
  *        → { scope, id, days, from, to, real, rows, totals } for Report: the public views for anyone; the real numbers
@@ -120,6 +121,7 @@ router.get('/aggregate', async (req, res) => {
     const creator = req.query.creator != null && String(req.query.creator) !== '' ? String(req.query.creator) : null;
     if (creator && creator.length > 200) return res.status(400).json({ error: 'creator is at most 200 characters', code: 'views.creator' });
     const byDay = req.query.by_day === '1' || req.query.by_day === 'true';
+    const byAgent = req.query.by_agent === '1' || req.query.by_agent === 'true';
     const service = req.query.service != null && req.query.service !== '' ? String(req.query.service) : null;
     const kind = req.query.kind != null && req.query.kind !== '' ? String(req.query.kind) : null;
     const item_id = req.query.item_id != null && req.query.item_id !== '' ? String(req.query.item_id) : null;
@@ -152,6 +154,7 @@ router.get('/aggregate', async (req, res) => {
         id,
         creator,
         by_day: byDay,
+        by_agent: byAgent,
         offset_days: req.query.offset_days,
         days: req.query.days,
         service,

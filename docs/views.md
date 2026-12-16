@@ -75,6 +75,10 @@ GET /api/v1/views/aggregate?…&creator=<subject>&by_day=1&item_id=&offset_days=
   narrow any scope (for example `scope=site&service=&kind=&item_id=` for one item's views by site). `offset_days=N`
   moves the window N days back (the period before). `by_day=1` adds `daily: [{ day, views, peak_concurrent, …real }]`,
   oldest first, for the same window and filters; `totals` sums every matching row, not only the `limit` returned.
+- **Which crawlers looked:** `by_agent=1`, with `scope=item` for one item or `scope=creator&id=` for a creator's
+  items, adds `bots: [{ agent, views }]`, most first, at most 20. The agent is the crawler's name from its user agent
+  (Googlebot, GPTBot, ClaudeBot …) or the name a site server reported. Only real answers carry it (the creator, an admin
+  or a service), never a whole site's. Each crawler counts once per item an hour, like `bot_views`.
 - **Real with a creator filter:** a creator's site breakdown is not open stats — it needs the creator, an admin or a
   first-party service token, exactly like `scope=creator`.
 
