@@ -27,8 +27,9 @@
  * every UTC day and is never stored, for the per-address cap (content_view_addr_days, deleted after 2 days); a user
  * agent only to tell a bot. Neither is stored, logged or put in an event.
  *
- * Events: `media.viewed` for each real view and `media.engaged` for the first engagement, enqueued in the same
- * transaction through OpenVibe.Events (Contracts media.viewed@1 / media.engaged@1).
+ * Events: `media.viewed` for each real view, `media.engaged` for the first engagement and `views.milestone` when an
+ * item's real people total crosses 10, 100, 1,000 or 10,000 (once per item and milestone, ever), enqueued in the
+ * same transaction through OpenVibe.Events (Contracts media.viewed@1 / media.engaged@1 / views.milestone@1).
  */
 const crypto = require('crypto');
 const db = require('../db/database');
@@ -58,6 +59,7 @@ const ADDR_PEOPLE = 3;                  // anonymous people per address, item an
 const AGENT_RE = /^[A-Za-z0-9 ._-]{1,40}$/;
 const COUNTERS = ['views', 'impressions', 'previews', 'opens', 'plays', 'bot_views', 'watched', 'people', 'engaged', 'completed', 'watch_seconds'];
 const REAL_FIELDS = ['impressions', 'previews', 'opens', 'plays', 'bot_views', 'watched', 'people', 'engaged', 'completed', 'watch_seconds'];
+const PEOPLE_MILESTONES = [10, 100, 1000, 10000];
 
 const iso = (ms) => new Date(ms).toISOString();
 const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
@@ -293,6 +295,29 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
         }, { creator, livePeak }, now);
 
         const subject = { type: ref.kind, id: ref.id };
+
+        // Milestones (Task 9, 12-16): the new person who makes the item's real people total reach 10, 100, 1,000 or
+        // 10,000. content_view_milestones is insert-once (primary key) and the views.milestone event is queued in this
+        // same transaction, only when the item has a creator. No viewer is named in it.
+        if (newPerson && creator) {
+            const total = await db.get('SELECT people FROM content_view_counts WHERE service = ? AND kind = ? AND item_id = ?', [ref.service, ref.kind, ref.id]);
+            const people = n(total && total.people);
+            const before = people - 1;
+            for (const milestone of PEOPLE_MILESTONES) {
+                if (before >= milestone || people < milestone) continue;
+                const added = await db.run(`INSERT INTO content_view_milestones (service, kind, item_id, milestone) VALUES (?, ?, ?, ?)
+                        ON CONFLICT (service, kind, item_id, milestone) DO NOTHING`,
+                [ref.service, ref.kind, ref.id, milestone]);
+                if (!added || !Number(added.changes)) continue;
+                await events.recordView('views.milestone', subject, {
+                    ref: { ...ref, site: ref.site || ref.service, creator },
+                    people,
+                    milestone,
+                    occurred_at: iso(now),
+                });
+            }
+        }
+
         if (real) {
             await events.recordView('media.viewed', subject, {
                 ref: { ...ref, site: ref.site || ref.service, creator },
