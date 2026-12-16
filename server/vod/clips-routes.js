@@ -124,7 +124,7 @@ async function clipPublic(clip, { readiness = false, hls, counts = false } = {})
     else if (hls) Object.assign(out, hls);
     if (readiness) out.readiness = await require('../objects/readiness').forRow(clip);
     // The one view store's numbers (server/views/unified.js); see vodPublic's note on why this is opt-in.
-    if (counts) out.counts = await require('../views/unified').countsFor({ service: 'media', kind: 'clip', id: String(clip.id) });
+    if (counts) out.counts = await require('../views/unified').countsFor({ service: 'media', kind: 'clip', id: String(clip.id) }, { realFor: () => counts === 'real' });
     return out;
 }
 
@@ -475,7 +475,7 @@ router.get('/', tenantAuth({ verb: 'list', allowUser: true }), async (req, res) 
         const hls = await require('../objects/hls').discoveryMany(clips);
         const outClips = await Promise.all(clips.map(async c => await clipPublic(c, { readiness: true, hls: hls.get(String(c.object_id)) || null })));
         // One batched read of the view store for the page the app renders (never one query a card).
-        const viewCounts = await require('../views/unified').countsMany(outClips.map((c) => ({ service: 'media', kind: 'clip', id: String(c.id) })));
+        const viewCounts = await require('../views/unified').countsMany(outClips.map((c) => ({ service: 'media', kind: 'clip', id: String(c.id) })), { realFor: () => req.query.real === '1' });
         for (const c of outClips) c.counts = viewCounts[`media:clip:${c.id}`];
         res.json({ clips: outClips, total, limit, offset, hasMore: offset + clips.length < total });
     } catch (err) {
@@ -513,7 +513,7 @@ router.get('/:id', tenantAuth({ verb: 'read', allowUser: true }), async (req, re
         }
         // Bare object, mirroring GET /vods/:id per CONTRACTS.md.
         // Detail responses carry the transcript too (lists stay light).
-        res.json({ ...await clipPublic(clip, { readiness: true, counts: true }), ai_transcript: clip.ai_transcript || null });
+        res.json({ ...await clipPublic(clip, { readiness: true, counts: req.query.real === '1' ? 'real' : true }), ai_transcript: clip.ai_transcript || null });
     } catch (err) {
         res.status(500).json({ error: 'Failed to get clip' });
     }
@@ -667,7 +667,7 @@ router.put('/:id', tenantAuth({ verb: 'write' }), async (req, res) => {
             // Made public (or already public): its watch page and the sitemap are indexable now.
             await require('../indexnow-notify').pingWatch('clip', await db.getClipById(clip.id));
         }
-        res.json({ clip: await clipPublic(await db.getClipById(clip.id, req.appId), { readiness: true, counts: true }) });
+        res.json({ clip: await clipPublic(await db.getClipById(clip.id, req.appId), { readiness: true, counts: req.query.real === '1' ? 'real' : true }) });
     } catch (err) {
         res.status(500).json({ error: 'Failed to update clip' });
     }

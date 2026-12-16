@@ -434,6 +434,18 @@ async function viewerSubject(token) {
     return String(payload.subject_id || payload.sub || '') || null;
 }
 
+/**
+ * Who a view-count reader is (the two view counts, 12-16: real numbers only for the creator and admins): the canonical
+ * subject and whether Network's role says admin, or null. Only server/views/api.js uses it, to decide whether to add
+ * an item's real numbers; never as an app-local user id.
+ */
+async function viewerOf(token) {
+    const payload = await verifyUserJwt(token);
+    if (!payload) return null;
+    const subject = String(payload.subject_id || payload.sub || '') || null;
+    return subject ? { subject, admin: String(payload.role || '') === 'admin' } : null;
+}
+
 /** CORS for tenant API routes — reflects allow-listed origins per app. */
 function tenantCors(req, res, next) {
     const origin = req.headers.origin;
@@ -466,6 +478,7 @@ module.exports = {
     tenantCors,
     optionalIdentity,
     viewerSubject,
+    viewerOf,
     // verifyUserJwt stays internal: it proves a token is a genuine Network credential,
     // but its subject is a Network id and must never be used as an app-local user id.
     startJwksRefresh,
