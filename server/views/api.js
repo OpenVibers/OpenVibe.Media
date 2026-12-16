@@ -20,6 +20,8 @@
  *        → { scope, id, days, from, to, real, rows, totals } for Report: the public views for anyone; the real numbers
  *        for a service, an admin, the creator's own scope=creator, or every site's totals (scope=site, the open stats;
  *        not a creator's site breakdown)
+ *   GET  /api/v1/views/retention?service=&kind=&id= → { buckets: [people …20] } the watch-time curve (furthest 5 %
+ *        bucket of the item's length each real viewer reached); the item's creator, an admin or a service only.
  *
  * Two counts (12-16): `views` is public everywhere; the real numbers are the creator's and admins' (an item's creator
  * is the canonical subject its owner sent or Media knows). A creator who wants them public shows them themselves.
@@ -98,6 +100,18 @@ router.get('/counts', async (req, res) => {
     if (!ids.length) return res.status(400).json({ error: 'id or ids is required', code: 'views.ref' });
     const refs = ids.map((id) => ({ service, kind, id })).filter((r) => views.normalizeRef(r).ok);
     return res.json({ counts: await views.countsMany(refs, { realFor }) });
+});
+
+router.get('/retention', async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    res.set('Vary', 'Origin, Authorization');
+    const r = views.normalizeRef({ service: req.query.service, kind: req.query.kind, id: req.query.id });
+    if (!r.ok) return res.status(400).json({ error: 'a valid ref is required', code: r.error });
+    const caller = await callerOf(req);
+    const creator = await views.creatorOfStored(r.ref);
+    const allowed = caller.service || caller.admin || (!!caller.subject && !!creator && caller.subject === creator);
+    if (!allowed) return res.status(403).json({ error: "Only the item's creator, an admin or a service reads its retention", code: 'views.retention' });
+    return res.json({ buckets: await views.retention(r.ref) });
 });
 
 router.get('/aggregate', async (req, res) => {

@@ -27,6 +27,10 @@
  * every UTC day and is never stored, for the per-address cap (content_view_addr_days, deleted after 2 days); a user
  * agent only to tell a bot. Neither is stored, logged or put in an event.
  *
+ * Watch-time curve (Task 10, 12-16): content_view_retention keeps real viewers in 20 buckets of the item's length by
+ * the furthest 5 % they reached (watch events with of_seconds only; never live). Each person sits in one bucket and
+ * moves to a further one in the same transaction; content_view_actors.furthest_bucket remembers where they are.
+ *
  * Events: `media.viewed` for each real view, `media.engaged` for the first engagement and `views.milestone` when an
  * item's real people total crosses 10, 100, 1,000 or 10,000 (once per item and milestone, ever), enqueued in the
  * same transaction through OpenVibe.Events (Contracts media.viewed@1 / media.engaged@1 / views.milestone@1).
@@ -225,7 +229,7 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
     const itemKey = keyOf(ref);
     return await db.getDb().tx(async () => {
         const prior = await db.get(
-            `SELECT last_view_ms, last_public_ms, people_ms, completed_ms, watched_seconds, engaged_ms, live
+            `SELECT last_view_ms, last_public_ms, people_ms, completed_ms, watched_seconds, engaged_ms, live, furthest_bucket
              FROM content_view_actors WHERE service = ? AND kind = ? AND item_id = ? AND actor = ?`,
             [ref.service, ref.kind, ref.id, actor]);
         const since = (v) => (v == null ? Infinity : now - Number(v));
@@ -258,9 +262,21 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
             && !(prior && prior.completed_ms != null);
         const spent = how === 'impression' ? 0 : Math.max(0, watched - prevWatched);
 
+        // The watch-time curve (Task 10): a real viewer's furthest 5 % bucket of the item's length, from watch events
+        // with of_seconds only (never live, previews or opens). Each person is in one bucket and moves when they go
+        // further, in this same transaction with their actor row.
+        const watchLength = how === 'watch' && Number.isFinite(event.of_seconds) && event.of_seconds > 0 ? event.of_seconds : null;
+        const prevBucket = prior && prior.furthest_bucket != null ? Number(prior.furthest_bucket) : null;
+        let bucket = prevBucket;
+        if (watchLength && watched > 0 && (real || (prior && prior.people_ms != null))) {
+            const b = Math.min(19, Math.max(0, Math.floor((watched / watchLength) * 20)));
+            if (prevBucket == null || b > prevBucket) bucket = b;
+        }
+        const movedBucket = bucket !== prevBucket;
+
         await db.run(`INSERT INTO content_view_actors (service, kind, item_id, actor, first_ms, last_view_ms, last_public_ms, people_ms,
-                    completed_ms, last_seen_ms, watched_seconds, engaged_ms, live)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    completed_ms, last_seen_ms, watched_seconds, engaged_ms, live, furthest_bucket)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(service, kind, item_id, actor) DO UPDATE SET
                     last_view_ms = COALESCE(excluded.last_view_ms, content_view_actors.last_view_ms),
                     last_public_ms = COALESCE(excluded.last_public_ms, content_view_actors.last_public_ms),
@@ -269,9 +285,24 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
                     last_seen_ms = excluded.last_seen_ms,
                     watched_seconds = GREATEST(content_view_actors.watched_seconds, excluded.watched_seconds),
                     engaged_ms = COALESCE(content_view_actors.engaged_ms, excluded.engaged_ms),
-                    live = CASE WHEN ? THEN true ELSE content_view_actors.live END`,
+                    live = CASE WHEN ? THEN true ELSE content_view_actors.live END,
+                    furthest_bucket = CASE
+                        WHEN excluded.furthest_bucket IS NULL THEN content_view_actors.furthest_bucket
+                        WHEN content_view_actors.furthest_bucket IS NULL OR excluded.furthest_bucket > content_view_actors.furthest_bucket
+                            THEN excluded.furthest_bucket
+                        ELSE content_view_actors.furthest_bucket END`,
         [ref.service, ref.kind, ref.id, actor, now, real ? now : null, pub ? now : null, newPerson ? now : null,
-            completed ? now : null, now, watched, engaged ? now : null, how === 'live', how === 'live']);
+            completed ? now : null, now, watched, engaged ? now : null, how === 'live', bucket, how === 'live']);
+
+        if (movedBucket) {
+            if (prevBucket != null) {
+                await db.run('UPDATE content_view_retention SET people = GREATEST(people - 1, 0) WHERE service = ? AND kind = ? AND item_id = ? AND bucket = ?',
+                    [ref.service, ref.kind, ref.id, prevBucket]);
+            }
+            await db.run(`INSERT INTO content_view_retention (service, kind, item_id, bucket, people) VALUES (?, ?, ?, ?, 1)
+                    ON CONFLICT (service, kind, item_id, bucket) DO UPDATE SET people = content_view_retention.people + 1`,
+            [ref.service, ref.kind, ref.id, bucket]);
+        }
 
         let livePeak = null;
         if (how === 'live') {
@@ -420,6 +451,17 @@ function realOfRow(row) {
     r.bot_share = views > 0 ? round3(r.bot_views / views) : null;
     r.completion = r.people > 0 ? round3(Math.min(1, r.completed / r.people)) : null;
     return r;
+}
+
+/** The watch-time curve: 20 buckets (furthest 5 % of the item's length reached), each real viewer in one bucket. */
+async function retention(ref) {
+    const rows = await db.all('SELECT bucket, people FROM content_view_retention WHERE service = ? AND kind = ? AND item_id = ?', [ref.service, ref.kind, ref.id]);
+    const buckets = new Array(20).fill(0);
+    for (const r of rows) {
+        const b = Number(r.bucket);
+        if (Number.isInteger(b) && b >= 0 && b < 20) buckets[b] = n(r.people);
+    }
+    return buckets;
 }
 
 /**
@@ -580,7 +622,7 @@ async function prune(days = 30) {
 }
 
 module.exports = {
-    record, normalizeEvent, normalizeRef, countsFor, countsMany, countsOfRow, realOfRow, creatorOfStored, aggregate, addLegacyView, prune,
+    record, normalizeEvent, normalizeRef, countsFor, countsMany, countsOfRow, realOfRow, creatorOfStored, aggregate, retention, addLegacyView, prune,
     thresholdFor, keyOf, botName, MAX_BATCH, WINDOW_MS, LIVE_WINDOW_MS, PUBLIC_GAP_MS, REAL_SECONDS, ADDR_PEOPLE,
     _internals: { actorHash, overBudget, _hits },
 };
