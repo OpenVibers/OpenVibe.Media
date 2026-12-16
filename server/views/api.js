@@ -13,8 +13,11 @@
  *        counts = { views, peak_concurrent } for everyone; add &real=1 with the creator's or an admin's Network token,
  *        or a first-party service token, for counts.real (people, watched, engaged, … and by_site for one item)
  *   GET  /api/v1/views/aggregate?scope=item|creator|site&id=&days=&service=&kind=&real=1
+ *        &creator=<subject>        one creator's items (scope=item: top items; scope=site: their views by site)
+ *        &item_id=&by_day=1        one item's sites (scope=site); adds daily: [{ day, views, peak_concurrent, …real }]
  *        → { scope, id, days, from, to, real, rows, totals } for Report: the public views for anyone; the real numbers
- *        for a service, an admin, the creator's own scope=creator, or every site's totals (scope=site, the open stats)
+ *        for a service, an admin, the creator's own scope=creator, or every site's totals (scope=site, the open stats;
+ *        not a creator's site breakdown)
  *
  * Two counts (12-16): `views` is public everywhere; the real numbers are the creator's and admins' (an item's creator
  * is the canonical subject its owner sent or Media knows). A creator who wants them public shows them themselves.
@@ -98,25 +101,34 @@ router.get('/counts', async (req, res) => {
 router.get('/aggregate', async (req, res) => {
     const scope = String(req.query.scope || 'item');
     const id = req.query.id != null ? String(req.query.id) : null;
+    const creator = req.query.creator != null && String(req.query.creator) !== '' ? String(req.query.creator) : null;
+    if (creator && creator.length > 200) return res.status(400).json({ error: 'creator is at most 200 characters', code: 'views.creator' });
+    const byDay = req.query.by_day === '1' || req.query.by_day === 'true';
     let real = false;
     if (wantsReal(req)) {
         const caller = await callerOf(req);
         if (caller.service || caller.admin) real = true;
-        else if (scope === 'site') real = true;                                    // every site's totals are open stats
+        else if (scope === 'site' && !creator) real = true;                        // every site's totals are open stats
         else if (scope === 'creator') real = !!caller.subject && caller.subject === id;
+        else if (scope === 'site' && creator) real = !!caller.subject && caller.subject === creator;
+        else if (scope === 'item' && creator) real = !!caller.subject && caller.subject === creator;
         else if (scope === 'item' && caller.subject) {
             real = (await views.creatorOfStored({ service: String(req.query.service || ''), kind: String(req.query.kind || ''), id: String(id || '') })) === caller.subject;
         }
     }
-    res.set('Cache-Control', real && scope !== 'site' ? 'private, no-store' : 'public, max-age=60');
+    const openReal = scope === 'site' && !creator;
+    res.set('Cache-Control', real && !openReal ? 'private, no-store' : 'public, max-age=60');
     if (real) res.set('Vary', 'Origin, Authorization');
     const out = await views.aggregate({
         real,
         scope,
         id,
+        creator,
+        by_day: byDay,
         days: req.query.days,
-        service: req.query.service != null ? String(req.query.service) : null,
-        kind: req.query.kind != null ? String(req.query.kind) : null,
+        service: req.query.service != null && req.query.service !== '' ? String(req.query.service) : null,
+        kind: req.query.kind != null && req.query.kind !== '' ? String(req.query.kind) : null,
+        item_id: req.query.item_id != null && req.query.item_id !== '' ? String(req.query.item_id) : null,
         limit: req.query.limit,
     });
     if (out.error) return res.status(400).json({ error: 'scope is item, creator or site', code: out.error });

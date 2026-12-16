@@ -460,30 +460,44 @@ async function countsMany(refs, { realFor = () => false } = {}) {
 /**
  * Report's read: per item, per creator or per site, over a window. → { scope, id, days, from, to, rows, totals }
  * A row is { id, service?, kind?, item_id?, site, creator, views, peak_concurrent } and, with `real`, the real numbers
- * (realOfRow). scope=site may add `by: 'site'` rows for every site at once (id omitted).
+ * (realOfRow). scope=site may add `by: 'site'` rows for every site at once (id omitted). `totals` sums every matching
+ * row, not only the `limit` returned.
+ *
+ * Optional filters (12-16, Report's creator page): `creator` narrows to one creator's items — scope=item&creator=… is
+ * their top items, scope=site&creator=… their views by site; `service`, `kind` and `item_id` narrow the other scopes
+ * (for instance one item's views by site: scope=site&service=&kind=&item_id=). `by_day: true` adds
+ * `daily: [{ day, views, peak_concurrent, …real }]` for the same window and filters.
  */
-async function aggregate({ scope = 'item', id = null, days = 30, service = null, kind = null, limit = 100, real = false } = {}) {
+async function aggregate({ scope = 'item', id = null, days = 30, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false } = {}) {
     if (!['item', 'creator', 'site'].includes(scope)) return { error: 'views.scope' };
     const d = Math.max(1, Math.min(365, parseInt(days, 10) || 30));
     const to = dayOf(Date.now());
     const from = dayOf(Date.now() - (d - 1) * 86_400_000);
     const where = ['day >= ?', 'day <= ?'];
     const params = [from, to];
-    // A site's numbers come from the site-day rows (the site that delivered each view); the rest from the item days.
+    const owner = creator == null || creator === '' ? null : String(creator);
+    // A site's numbers come from the site-day rows (the site that delivered each view, with the creator); the rest
+    // from the item days.
     const table = scope === 'site' ? 'content_view_site_days' : 'content_view_days';
     if (scope === 'creator') { where.push('creator_subject = ?'); params.push(String(id || '')); }
     if (scope === 'site' && id) { where.push('site = ?'); params.push(String(id)); }
-    if (scope === 'item') {
+    if (scope === 'item' && !owner) {
         where.push('service = ?', 'kind = ?', 'item_id = ?');
         params.push(String(service || ''), String(kind || ''), String(id || ''));
+    } else {
+        if (service) { where.push('service = ?'); params.push(String(service)); }
+        if (kind) { where.push('kind = ?'); params.push(String(kind)); }
+        if (item_id != null && item_id !== '') { where.push('item_id = ?'); params.push(String(item_id)); }
     }
+    if (owner) { where.push('creator_subject = ?'); params.push(owner); }
     const group = scope === 'item' ? 'service, kind, item_id' : scope === 'creator' ? 'creator_subject' : 'site';
     const select = scope === 'item'
         ? 'service, kind, item_id, MAX(site) AS site, MAX(creator_subject) AS creator'
         : scope === 'creator' ? 'creator_subject, MAX(site) AS site, MAX(creator_subject) AS creator' : 'site, MAX(creator_subject) AS creator';
+    const sumCols = COUNTERS.map((c) => `SUM(${c})${c === 'watch_seconds' ? '' : '::bigint'} AS ${c}`).join(', ');
     const peakCol = table === 'content_view_days' ? 'MAX(live_peak) AS live_peak' : 'NULL AS live_peak';
     const rows = await db.all(
-        `SELECT ${select}, ${COUNTERS.map((c) => `SUM(${c})${c === 'watch_seconds' ? '' : '::bigint'} AS ${c}`).join(', ')}, ${peakCol}
+        `SELECT ${select}, ${sumCols}, ${peakCol}
          FROM ${table} WHERE ${where.join(' AND ')}
          GROUP BY ${group} ORDER BY views DESC, ${group} ASC LIMIT ?`,
         [...params, Math.max(1, Math.min(500, parseInt(limit, 10) || 100))]);
@@ -499,12 +513,24 @@ async function aggregate({ scope = 'item', id = null, days = 30, service = null,
         if (scope === 'item') { base.service = r.service; base.kind = r.kind; base.item_id = r.item_id; }
         return base;
     });
-    const sum = (f) => out.reduce((a, r) => a + (Number(r[f]) || 0), 0);
-    const totalsRow = { views: sum('views') };
-    if (real) for (const f of REAL_FIELDS) totalsRow[f] = sum(f);
-    const totals = { views: totalsRow.views, peak_concurrent: out.reduce((a, r) => (r.peak_concurrent != null ? Math.max(a, r.peak_concurrent) : a), 0) || null,
-        ...(real ? realOfRow(totalsRow) : {}) };
-    return { scope, id: id || null, days: d, from, to, real: !!real, rows: out, totals };
+    const totalsRow = await db.get(
+        `SELECT ${sumCols}, ${peakCol} FROM ${table} WHERE ${where.join(' AND ')}`,
+        params);
+    const totals = { views: n(totalsRow && totalsRow.views), peak_concurrent: totalsRow && totalsRow.live_peak != null ? n(totalsRow.live_peak) : null,
+        ...(real ? realOfRow(totalsRow || {}) : {}) };
+    const answer = { scope, id: id || null, days: d, from, to, real: !!real, rows: out, totals };
+    if (by_day) {
+        const dayRows = await db.all(
+            `SELECT day, ${sumCols}, ${peakCol} FROM ${table} WHERE ${where.join(' AND ')} GROUP BY day ORDER BY day ASC`,
+            params);
+        answer.daily = dayRows.map((r) => ({
+            day: r.day,
+            views: n(r.views),
+            peak_concurrent: r.live_peak == null ? null : n(r.live_peak),
+            ...(real ? realOfRow(r) : {}),
+        }));
+    }
+    return answer;
 }
 
 /** The legacy /v /c visit counter adds to the same total, so a page's number never splits in two. */

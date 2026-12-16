@@ -50,7 +50,16 @@ GET /api/v1/views/counts?service=live&kind=clip&id=123            → { ref, cou
 GET /api/v1/views/counts?service=live&kind=clip&ids=1,2,3          → { counts: { "live:clip:1": … } }
 GET /api/v1/views/counts?…&real=1   (creator's or admin's token, or a service token) → counts.real { … , by_site }
 GET /api/v1/views/aggregate?scope=item|creator|site&id=&days=30&real=1
+GET /api/v1/views/aggregate?…&creator=<subject>&by_day=1&item_id=
 ```
+
+- **Aggregate filters:** `creator=<subject>` narrows to one creator's items — `scope=item&creator=…` is their top items
+  (`limit`, default 20 by Report), `scope=site&creator=…` their views by site (the site-day rows carry the creator
+  too). `service`, `kind` and `item_id` narrow any scope (for example `scope=site&service=&kind=&item_id=` for one
+  item's views by site). `by_day=1` adds `daily: [{ day, views, peak_concurrent, …real }]`, oldest first, for the same
+  window and filters; `totals` sums every matching row, not only the `limit` returned.
+- **Real with a creator filter:** a creator's site breakdown is not open stats — it needs the creator, an admin or a
+  first-party service token, exactly like `scope=creator`.
 
 - **Public answers** carry `views` and the live `peak_concurrent` only, and are cached for 30 s.
 - **Real answers** are `private, no-store`.

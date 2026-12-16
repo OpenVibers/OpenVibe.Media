@@ -189,6 +189,26 @@ const http = require('http');
         assert.strictEqual((await getAuthed(agg, CREATOR)).json.totals.watched, 2, "the creator's own");
         const sites = (await get('/aggregate?scope=site&days=7&real=1')).json;
         assert.ok(sites.rows.some((row) => row.id === 'live' && row.watched >= 1), "every site's totals are open stats");
+
+        // Report's creator page reads (12-16): the creator's top items, by site and by day, and true totals over every row.
+        const items = (await getAuthed(`/aggregate?scope=item&creator=${creator}&days=7&real=1&limit=1`, SERVICE)).json;
+        assert.strictEqual(items.rows.length, 1);
+        assert.strictEqual(items.rows[0].id, 'network:feed:p:abc');
+        assert.deepStrictEqual([items.rows[0].views, items.rows[0].watched], [2, 2]);
+        assert.deepStrictEqual([items.totals.views, items.totals.watched], [2, 2], 'totals cover every row, not the limit');
+        const publicItems = (await get(`/aggregate?scope=item&creator=${creator}&days=7`)).json;
+        assert.strictEqual(publicItems.rows[0].watched, undefined, 'a creator-filtered item list stays public without real');
+        const bySite = (await getAuthed(`/aggregate?scope=site&creator=${creator}&days=7&real=1`, SERVICE)).json;
+        assert.deepStrictEqual(bySite.rows.map((r) => [r.id, r.views, r.watched]).sort(), [['live', 1, 1], ['network', 1, 1]]);
+        const notOpen = await get(`/aggregate?scope=site&creator=${creator}&days=7&real=1`);
+        assert.strictEqual(notOpen.json.totals.watched, undefined, "a creator's site breakdown is not open stats");
+        assert.match(notOpen.json && JSON.stringify(notOpen.json), /"real":false/, 'no real numbers to the public');
+        const daily = (await getAuthed(`/aggregate?scope=creator&id=${creator}&days=7&real=1&by_day=1`, SERVICE)).json;
+        assert.deepStrictEqual(daily.daily.map((d) => [d.views, d.watched]), [[2, 2]]);
+        const itemSites = (await getAuthed('/aggregate?scope=site&service=network&kind=feed&item_id=p:abc&days=7&real=1', SERVICE)).json;
+        assert.deepStrictEqual(itemSites.rows.map((r) => r.id).sort(), ['live', 'network']);
+        const badCreator = await get('/aggregate?scope=item&by_day=1&creator=' + 'x'.repeat(201));
+        assert.strictEqual(badCreator.status, 400);
     });
 
     await check('a batch records each event; more than 20 is refused', async () => {
