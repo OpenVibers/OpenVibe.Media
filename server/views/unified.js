@@ -383,7 +383,16 @@ async function recordBot(ref, agent, now = Date.now()) {
     if (at != null && now - at < BOT_GAP_MS) return { counted: false, engaged: false, public: false, reason: 'bot' };
     _bots.set(k, now);
     if (_bots.size > 20000) for (const [key, t] of _bots) if (now - t >= BOT_GAP_MS) _bots.delete(key);
-    await bumpAll(ref, { views: 1, bot_views: 1 }, { creator: await creatorOf(ref) }, now);
+    const creator = await creatorOf(ref);
+    await bumpAll(ref, { views: 1, bot_views: 1 }, { creator }, now);
+    // The same count under the crawler's name, for "which crawlers looked" (0036; real answers only).
+    const name = String(agent || 'bot').trim().slice(0, 40) || 'bot';
+    try {
+        await db.run(`INSERT INTO content_view_bot_days (service, kind, item_id, day, agent, creator_subject, views) VALUES (?, ?, ?, ?, ?, ?, 1)
+                ON CONFLICT (service, kind, item_id, day, agent) DO UPDATE SET views = content_view_bot_days.views + 1,
+                    creator_subject = COALESCE(content_view_bot_days.creator_subject, excluded.creator_subject)`,
+        [ref.service, ref.kind, ref.id, dayOf(now), name, creator]);
+    } catch { /* the total above is the count; the name is a detail */ }
     return { counted: false, engaged: false, public: true, reason: 'bot' };
 }
 
@@ -536,7 +545,7 @@ async function countsMany(refs, { realFor = () => false } = {}) {
  * creator (the route allows it to a service or an admin only). `offset_days=N` moves the window N days back (the period
  * before); `by_day: true` adds `daily: [{ day, views, peak_concurrent, …real }]` for the same window and filters.
  */
-async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false } = {}) {
+async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false, by_agent = false } = {}) {
     if (!['item', 'creator', 'site'].includes(scope)) return { error: 'views.scope' };
     const d = Math.max(1, Math.min(365, parseInt(days, 10) || 30));
     const shift = Math.max(0, Math.min(3650, parseInt(offset_days, 10) || 0));
@@ -599,6 +608,19 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
             ...(real ? realOfRow(r) : {}),
         }));
     }
+    // Which crawlers looked (0036): one item's, or a creator's across their items; real answers only, never a site's.
+    const oneItem = scope === 'item' && !owner;
+    const oneCreator = scope === 'creator' && id != null && id !== '';
+    if (by_agent && real && (oneItem || oneCreator)) {
+        const bw = ['day >= ?', 'day <= ?'];
+        const bp = [from, to];
+        if (oneItem) { bw.push('service = ?', 'kind = ?', 'item_id = ?'); bp.push(String(service || ''), String(kind || ''), String(id || '')); }
+        else { bw.push('creator_subject = ?'); bp.push(String(id)); }
+        const botRows = await db.all(
+            `SELECT agent, SUM(views) AS views FROM content_view_bot_days WHERE ${bw.join(' AND ')} GROUP BY agent ORDER BY SUM(views) DESC, agent ASC LIMIT 20`,
+            bp);
+        answer.bots = botRows.map((r) => ({ agent: r.agent, views: n(r.views) }));
+    }
     return answer;
 }
 
@@ -616,6 +638,7 @@ async function addLegacyView(type, id) {
 /** Forget the 30-minute windows (kept small; the totals and the engagement stay). */
 async function prune(days = 30) {
     try { await db.run('DELETE FROM content_view_addr_days WHERE day < ?', [dayOf(Date.now() - 2 * 86_400_000)]); } catch { /* */ }
+    try { await db.run('DELETE FROM content_view_bot_days WHERE day < ?', [dayOf(Date.now() - 120 * 86_400_000)]); } catch { /* */ }
     try {
         return (await db.run('DELETE FROM content_view_actors WHERE first_ms < ?', [Date.now() - days * 86_400_000])).changes;
     } catch { return 0; }

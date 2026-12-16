@@ -169,6 +169,18 @@ const http = require('http');
         assert.strictEqual(r.json.results[0].public, true, 'a site server reports a crawler that fetched the page');
     });
 
+    await check('which crawlers looked: by name in real answers only, never in public ones', async () => {
+        const q = '/aggregate?scope=item&service=media&kind=clip&id=101&days=7&by_agent=1';
+        const svc = (await getAuthed(`${q}&real=1`, SERVICE)).json;
+        const names = Object.fromEntries((svc.bots || []).map((b) => [b.agent, b.views]));
+        assert.strictEqual(names.Googlebot, 1, 'the declared crawler from its user agent');
+        assert.strictEqual(names.GPTBot, 1, 'the crawler a site server reported');
+        assert.strictEqual((await get(q)).json.bots, undefined, 'a public answer names no crawler');
+        assert.strictEqual((await getAuthed(`${q}&real=1`, OTHER)).json.bots, undefined, 'nor one for another person');
+        const site = (await getAuthed('/aggregate?scope=site&days=7&by_agent=1&real=1', SERVICE)).json;
+        assert.strictEqual(site.bots, undefined, 'never a whole site\'s');
+    });
+
     await check('the real numbers: only the creator, an admin or a service', async () => {
         const creator = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ';
         await post({ events: [{ ref: { service: 'network', kind: 'feed', id: 'p:abc', site: 'network', creator }, how: 'preview', seconds: 12, session: 'anon_session_feed' }] });
