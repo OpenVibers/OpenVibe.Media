@@ -106,6 +106,12 @@ router.get('/aggregate', async (req, res) => {
     const creator = req.query.creator != null && String(req.query.creator) !== '' ? String(req.query.creator) : null;
     if (creator && creator.length > 200) return res.status(400).json({ error: 'creator is at most 200 characters', code: 'views.creator' });
     const byDay = req.query.by_day === '1' || req.query.by_day === 'true';
+    const service = req.query.service != null && req.query.service !== '' ? String(req.query.service) : null;
+    const kind = req.query.kind != null && req.query.kind !== '' ? String(req.query.kind) : null;
+    const item_id = req.query.item_id != null && req.query.item_id !== '' ? String(req.query.item_id) : null;
+    // Open stats are a site's totals and nothing narrower: any creator, service, kind or item filter makes the real
+    // numbers the creator's, an admin's or a service's only (12-16).
+    const openStats = scope === 'site' && !creator && !service && !kind && !item_id;
     let caller = null;
     if (wantsReal(req) || (scope === 'creator' && (id == null || id === ''))) caller = await callerOf(req);
     if (scope === 'creator' && (id == null || id === '') && !(caller && (caller.service || caller.admin))) {
@@ -115,16 +121,16 @@ router.get('/aggregate', async (req, res) => {
     if (wantsReal(req)) {
         if (!caller) caller = await callerOf(req);
         if (caller.service || caller.admin) real = true;
-        else if (scope === 'site' && !creator) real = true;                        // every site's totals are open stats
+        else if (openStats) real = true;
         else if (scope === 'creator') real = !!caller.subject && caller.subject === id;
-        else if (scope === 'site' && creator) real = !!caller.subject && caller.subject === creator;
-        else if (scope === 'item' && creator) real = !!caller.subject && caller.subject === creator;
+        else if (creator) real = !!caller.subject && caller.subject === creator;
         else if (scope === 'item' && caller.subject) {
-            real = (await views.creatorOfStored({ service: String(req.query.service || ''), kind: String(req.query.kind || ''), id: String(id || '') })) === caller.subject;
+            real = (await views.creatorOfStored({ service: String(service || ''), kind: String(kind || ''), id: String(id || '') })) === caller.subject;
+        } else if (scope === 'site' && item_id && service && kind && caller.subject) {
+            real = (await views.creatorOfStored({ service, kind, id: item_id })) === caller.subject;
         }
     }
-    const openReal = scope === 'site' && !creator;
-    res.set('Cache-Control', real && !openReal ? 'private, no-store' : 'public, max-age=60');
+    res.set('Cache-Control', real && !openStats ? 'private, no-store' : 'public, max-age=60');
     if (real) res.set('Vary', 'Origin, Authorization');
     const out = await views.aggregate({
         real,
@@ -134,9 +140,9 @@ router.get('/aggregate', async (req, res) => {
         by_day: byDay,
         offset_days: req.query.offset_days,
         days: req.query.days,
-        service: req.query.service != null && req.query.service !== '' ? String(req.query.service) : null,
-        kind: req.query.kind != null && req.query.kind !== '' ? String(req.query.kind) : null,
-        item_id: req.query.item_id != null && req.query.item_id !== '' ? String(req.query.item_id) : null,
+        service,
+        kind,
+        item_id,
         limit: req.query.limit,
     });
     if (out.error) return res.status(400).json({ error: 'scope is item, creator or site', code: out.error });

@@ -190,6 +190,19 @@ const http = require('http');
         const sites = (await get('/aggregate?scope=site&days=7&real=1')).json;
         assert.ok(sites.rows.some((row) => row.id === 'live' && row.watched >= 1), "every site's totals are open stats");
 
+        // Open stats are a site's totals only: any creator, service, kind or item filter needs a service, an admin or
+        // the creator (12-16 review).
+        const siteItemAnon = (await get('/aggregate?scope=site&item_id=p:abc&real=1')).json;
+        assert.strictEqual(siteItemAnon.real, false);
+        assert.strictEqual(siteItemAnon.totals.watched, undefined, 'one item by site is never open real');
+        assert.ok(siteItemAnon.rows.length >= 1 && siteItemAnon.rows.every((r) => r.watched === undefined));
+        const siteFiltered = (await get('/aggregate?scope=site&service=network&real=1')).json;
+        assert.strictEqual(siteFiltered.totals.watched, undefined, 'a service filter is not open stats');
+        const siteItemOther = (await getAuthed('/aggregate?scope=site&service=network&kind=feed&item_id=p:abc&real=1', OTHER)).json;
+        assert.strictEqual(siteItemOther.totals.watched, undefined, 'nor another person');
+        const siteItemOwn = (await getAuthed('/aggregate?scope=site&service=network&kind=feed&item_id=p:abc&real=1', CREATOR)).json;
+        assert.deepStrictEqual(siteItemOwn.rows.map((r) => [r.id, r.watched]).sort(), [['live', 1], ['network', 1]], "the item's creator by site");
+
         // Report's creator page reads (12-16): the creator's top items, by site and by day, and true totals over every row.
         const items = (await getAuthed(`/aggregate?scope=item&creator=${creator}&days=7&real=1&limit=1`, SERVICE)).json;
         assert.strictEqual(items.rows.length, 1);
