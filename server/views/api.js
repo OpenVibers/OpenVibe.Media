@@ -15,6 +15,8 @@
  *   GET  /api/v1/views/aggregate?scope=item|creator|site&id=&days=&service=&kind=&real=1
  *        &creator=<subject>        one creator's items (scope=item: top items; scope=site: their views by site)
  *        &item_id=&by_day=1        one item's sites (scope=site); adds daily: [{ day, views, peak_concurrent, …real }]
+ *        &offset_days=N            moves the window N days back (the period before); scope=creator without id lists
+ *                                  every creator (a service or an admin only)
  *        → { scope, id, days, from, to, real, rows, totals } for Report: the public views for anyone; the real numbers
  *        for a service, an admin, the creator's own scope=creator, or every site's totals (scope=site, the open stats;
  *        not a creator's site breakdown)
@@ -104,9 +106,14 @@ router.get('/aggregate', async (req, res) => {
     const creator = req.query.creator != null && String(req.query.creator) !== '' ? String(req.query.creator) : null;
     if (creator && creator.length > 200) return res.status(400).json({ error: 'creator is at most 200 characters', code: 'views.creator' });
     const byDay = req.query.by_day === '1' || req.query.by_day === 'true';
+    let caller = null;
+    if (wantsReal(req) || (scope === 'creator' && (id == null || id === ''))) caller = await callerOf(req);
+    if (scope === 'creator' && (id == null || id === '') && !(caller && (caller.service || caller.admin))) {
+        return res.status(403).json({ error: 'every creator\'s numbers are for a service or an admin', code: 'views.creators' });
+    }
     let real = false;
     if (wantsReal(req)) {
-        const caller = await callerOf(req);
+        if (!caller) caller = await callerOf(req);
         if (caller.service || caller.admin) real = true;
         else if (scope === 'site' && !creator) real = true;                        // every site's totals are open stats
         else if (scope === 'creator') real = !!caller.subject && caller.subject === id;
@@ -125,6 +132,7 @@ router.get('/aggregate', async (req, res) => {
         id,
         creator,
         by_day: byDay,
+        offset_days: req.query.offset_days,
         days: req.query.days,
         service: req.query.service != null && req.query.service !== '' ? String(req.query.service) : null,
         kind: req.query.kind != null && req.query.kind !== '' ? String(req.query.kind) : null,

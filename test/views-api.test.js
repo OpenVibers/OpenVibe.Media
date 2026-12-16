@@ -209,6 +209,22 @@ const http = require('http');
         assert.deepStrictEqual(itemSites.rows.map((r) => r.id).sort(), ['live', 'network']);
         const badCreator = await get('/aggregate?scope=item&by_day=1&creator=' + 'x'.repeat(201));
         assert.strictEqual(badCreator.status, 400);
+
+        // The previous window: move these rows eight days back; a 7-day window at offset_days=7 finds them.
+        const raw = db.getDb();
+        const shifted = new Date(Date.now() - 8 * 86_400_000).toISOString().slice(0, 10);
+        await raw.prepare('UPDATE content_view_days SET day = ? WHERE creator_subject = ?').run(shifted, creator);
+        await raw.prepare('UPDATE content_view_site_days SET day = ? WHERE creator_subject = ?').run(shifted, creator);
+        const nowWindow = (await getAuthed(`/aggregate?scope=creator&id=${creator}&days=7&real=1`, SERVICE)).json;
+        assert.strictEqual(nowWindow.totals.views, 0, 'nothing in this window now');
+        const before = (await getAuthed(`/aggregate?scope=creator&id=${creator}&days=7&offset_days=7&real=1`, SERVICE)).json;
+        assert.deepStrictEqual([before.totals.views, before.totals.watched], [2, 2], 'the period before');
+        assert.match(before.from, /^\d{4}-\d{2}-\d{2}$/);
+        assert.ok(before.to < nowWindow.from, 'the previous window ends before this one starts');
+        // Every creator, for a service or an admin only.
+        assert.strictEqual((await get('/aggregate?scope=creator&days=7')).status, 403);
+        const allCreators = (await getAuthed('/aggregate?scope=creator&days=30&real=1', SERVICE)).json;
+        assert.ok(allCreators.rows.some((r) => r.id === creator && r.watched === 2), 'every creator lists the creator');
     });
 
     await check('a batch records each event; more than 20 is refused', async () => {

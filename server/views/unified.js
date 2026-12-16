@@ -465,21 +465,23 @@ async function countsMany(refs, { realFor = () => false } = {}) {
  *
  * Optional filters (12-16, Report's creator page): `creator` narrows to one creator's items — scope=item&creator=… is
  * their top items, scope=site&creator=… their views by site; `service`, `kind` and `item_id` narrow the other scopes
- * (for instance one item's views by site: scope=site&service=&kind=&item_id=). `by_day: true` adds
- * `daily: [{ day, views, peak_concurrent, …real }]` for the same window and filters.
+ * (for instance one item's views by site: scope=site&service=&kind=&item_id=). `scope=creator` without `id` lists every
+ * creator (the route allows it to a service or an admin only). `offset_days=N` moves the window N days back (the period
+ * before); `by_day: true` adds `daily: [{ day, views, peak_concurrent, …real }]` for the same window and filters.
  */
-async function aggregate({ scope = 'item', id = null, days = 30, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false } = {}) {
+async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false } = {}) {
     if (!['item', 'creator', 'site'].includes(scope)) return { error: 'views.scope' };
     const d = Math.max(1, Math.min(365, parseInt(days, 10) || 30));
-    const to = dayOf(Date.now());
-    const from = dayOf(Date.now() - (d - 1) * 86_400_000);
+    const shift = Math.max(0, Math.min(3650, parseInt(offset_days, 10) || 0));
+    const to = dayOf(Date.now() - shift * 86_400_000);
+    const from = dayOf(Date.now() - (shift + d - 1) * 86_400_000);
     const where = ['day >= ?', 'day <= ?'];
     const params = [from, to];
     const owner = creator == null || creator === '' ? null : String(creator);
     // A site's numbers come from the site-day rows (the site that delivered each view, with the creator); the rest
     // from the item days.
     const table = scope === 'site' ? 'content_view_site_days' : 'content_view_days';
-    if (scope === 'creator') { where.push('creator_subject = ?'); params.push(String(id || '')); }
+    if (scope === 'creator' && id != null && id !== '') { where.push('creator_subject = ?'); params.push(String(id)); }
     if (scope === 'site' && id) { where.push('site = ?'); params.push(String(id)); }
     if (scope === 'item' && !owner) {
         where.push('service = ?', 'kind = ?', 'item_id = ?');
