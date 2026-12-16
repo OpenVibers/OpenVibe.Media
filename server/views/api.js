@@ -13,8 +13,13 @@
  *        counts = { views, peak_concurrent } for everyone; add &real=1 with the creator's or an admin's Network token,
  *        or a first-party service token, for counts.real (people, watched, engaged, … and by_site for one item)
  *   GET  /api/v1/views/aggregate?scope=item|creator|site&id=&days=&service=&kind=&real=1
+ *        &creator=<subject>        one creator's items (scope=item: top items; scope=site: their views by site)
+ *        &item_id=&by_day=1        one item's sites (scope=site); adds daily: [{ day, views, peak_concurrent, …real }]
+ *        &offset_days=N            moves the window N days back (the period before); scope=creator without id lists
+ *                                  every creator (a service or an admin only)
  *        → { scope, id, days, from, to, real, rows, totals } for Report: the public views for anyone; the real numbers
- *        for a service, an admin, the creator's own scope=creator, or every site's totals (scope=site, the open stats)
+ *        for a service, an admin, the creator's own scope=creator, or every site's totals (scope=site, the open stats;
+ *        not a creator's site breakdown)
  *
  * Two counts (12-16): `views` is public everywhere; the real numbers are the creator's and admins' (an item's creator
  * is the canonical subject its owner sent or Media knows). A creator who wants them public shows them themselves.
@@ -98,25 +103,46 @@ router.get('/counts', async (req, res) => {
 router.get('/aggregate', async (req, res) => {
     const scope = String(req.query.scope || 'item');
     const id = req.query.id != null ? String(req.query.id) : null;
+    const creator = req.query.creator != null && String(req.query.creator) !== '' ? String(req.query.creator) : null;
+    if (creator && creator.length > 200) return res.status(400).json({ error: 'creator is at most 200 characters', code: 'views.creator' });
+    const byDay = req.query.by_day === '1' || req.query.by_day === 'true';
+    const service = req.query.service != null && req.query.service !== '' ? String(req.query.service) : null;
+    const kind = req.query.kind != null && req.query.kind !== '' ? String(req.query.kind) : null;
+    const item_id = req.query.item_id != null && req.query.item_id !== '' ? String(req.query.item_id) : null;
+    // Open stats are a site's totals and nothing narrower: any creator, service, kind or item filter makes the real
+    // numbers the creator's, an admin's or a service's only (12-16).
+    const openStats = scope === 'site' && !creator && !service && !kind && !item_id;
+    let caller = null;
+    if (wantsReal(req) || (scope === 'creator' && (id == null || id === ''))) caller = await callerOf(req);
+    if (scope === 'creator' && (id == null || id === '') && !(caller && (caller.service || caller.admin))) {
+        return res.status(403).json({ error: 'every creator\'s numbers are for a service or an admin', code: 'views.creators' });
+    }
     let real = false;
     if (wantsReal(req)) {
-        const caller = await callerOf(req);
+        if (!caller) caller = await callerOf(req);
         if (caller.service || caller.admin) real = true;
-        else if (scope === 'site') real = true;                                    // every site's totals are open stats
+        else if (openStats) real = true;
         else if (scope === 'creator') real = !!caller.subject && caller.subject === id;
+        else if (creator) real = !!caller.subject && caller.subject === creator;
         else if (scope === 'item' && caller.subject) {
-            real = (await views.creatorOfStored({ service: String(req.query.service || ''), kind: String(req.query.kind || ''), id: String(id || '') })) === caller.subject;
+            real = (await views.creatorOfStored({ service: String(service || ''), kind: String(kind || ''), id: String(id || '') })) === caller.subject;
+        } else if (scope === 'site' && item_id && service && kind && caller.subject) {
+            real = (await views.creatorOfStored({ service, kind, id: item_id })) === caller.subject;
         }
     }
-    res.set('Cache-Control', real && scope !== 'site' ? 'private, no-store' : 'public, max-age=60');
+    res.set('Cache-Control', real && !openStats ? 'private, no-store' : 'public, max-age=60');
     if (real) res.set('Vary', 'Origin, Authorization');
     const out = await views.aggregate({
         real,
         scope,
         id,
+        creator,
+        by_day: byDay,
+        offset_days: req.query.offset_days,
         days: req.query.days,
-        service: req.query.service != null ? String(req.query.service) : null,
-        kind: req.query.kind != null ? String(req.query.kind) : null,
+        service,
+        kind,
+        item_id,
         limit: req.query.limit,
     });
     if (out.error) return res.status(400).json({ error: 'scope is item, creator or site', code: out.error });
