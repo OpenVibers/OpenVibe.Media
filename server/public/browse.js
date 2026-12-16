@@ -25,6 +25,7 @@ const frame = require('openvibe-shared/frame');
 const showcase = require('openvibe-shared/showcase');
 const kit = require('openvibe-shared/kit');
 const { pickBlock, foldBlock } = require('./short');
+const { nameAttr } = require('../name-mark');
 
 const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const abs = (u) => (!u ? null : (/^https?:\/\//i.test(u) ? u : `${config.publicUrl}${u.startsWith('/') ? '' : '/'}${u}`));
@@ -62,11 +63,13 @@ function fileCard(f) {
 function assetCard(a) {
     const isEmote = a.kind === 'emote';
     const channel = a.channel_username || a.username || '';
+    const by = /^[A-Za-z0-9_.-]{1,40}$/.test(String(a.username || '')) ? a.username : null;
     return {
         kind: a.kind, title: isEmote ? a.name : `!${a.name}`, date: a.created_at, app: a.app_id,
         thumb: isEmote ? `${config.publicUrl}/a/${a.id}` : null,
         duration: !isEmote ? a.duration_seconds : null,
         text: `uploaded by ${a.username || 'unknown'}${channel ? ` · channel @${channel}` : ''}`,
+        by: by || null, channel: /^[A-Za-z0-9_.-]{1,40}$/.test(String(channel || '')) ? channel : null,
         view: `${config.publicUrl}/a/${a.id}`,
         source: channel ? `${appUrl(a.app_id)}/@${encodeURIComponent(channel)}` : null,
         sourceLabel: channel ? `@${channel}'s channel` : null,
@@ -217,7 +220,7 @@ function renderCard(c) {
     <span class="kind">${esc(c.kind)}</span></a>
   <div class="meta">
     <div class="title" title="${esc(c.title)}">${esc(c.title)}</div>
-    ${c.text ? `<div class="desc">${esc(c.text)}</div>` : ''}
+    ${c.by || c.channel ? `<div class="desc">uploaded by ${c.by ? `<span${nameAttr({ username: c.by })}>${esc(c.by)}</span>` : 'unknown'}${c.channel ? ` · channel <span${nameAttr({ username: c.channel })}>@${esc(c.channel)}</span>` : ''}</div>` : c.text ? `<div class="desc">${esc(c.text)}</div>` : ''}
     <div class="foot">
       <span>${esc(String(c.date || '').slice(0, 16))}${c.lang ? ` · ${esc(c.lang)}` : ''}${c.app ? ` · ${esc(c.app)}` : ''}</span>
       <span class="links"><a href="${esc(c.view)}">Open</a>${c.source ? `<a href="${esc(c.source)}" title="${esc(c.sourceLabel || 'source')}">Source ${kit.icon('open')}</a>` : ''}</span>
