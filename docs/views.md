@@ -128,3 +128,11 @@ The real numbers are for the item's creator, an admin or a first-party service t
 - `media.viewed@1`: one per real view.
 - `views.milestone@1`: an item's real `people` total crossed 10, 100, 1,000 or 10,000 for the first time, once per item and milestone, ever (only for items with a creator; no viewer is named).
 - `media.engaged@1`: the first engagement per person.
+
+## Watch-time curve
+
+`GET /api/v1/views/retention?service=&kind=&id=` → `{ "buckets": [people … 20] }`
+
+- Each bucket is 5 % of the item's length (`of_seconds`): bucket 0 is 0–5 %, bucket 19 is 95–100 % (the furthest point reached is clamped to the last bucket).
+- A real viewer sits in exactly one bucket per item — their furthest point on a `watch` event with `of_seconds`. When they go further they move from the old bucket to the new one in the same transaction as the count. Live streams, previews, opens and events without `of_seconds` are never bucketed.
+- Only the item's creator, an admin or a first-party service reads it (the same rule as `real=1`); anyone else gets 403.
