@@ -43,6 +43,22 @@ Authorization: Bearer <a person's Network token>      (optional: without it, sen
 - **Limits:** up to 20 events a call; a person 180 events a minute; an address 600.
 - **The answer:** `{ results: [{ accepted, public, counted, engaged, reason? }] }`, where `counted` is a real view. It never says whether an item exists.
 
+## Every `how` at a glance
+
+The numbers in this table are the constants in `server/views/unified.js` (`PUBLIC_GAP_MS`, `BOT_GAP_MS`,
+`REAL_SECONDS`). `seconds` is cumulative for the session and item. A `watch` or `live` event with `start: true` (a
+play or replay) adds a public view under its gap; without `start`, it adds one only after the 30-minute view window
+(`WINDOW_MS`). `of_seconds` is the item's length, needed for `completed` and the shortened engagement threshold.
+
+| `how` | What counts | Public gap | Real seconds | Example POST body |
+|---|---|---|---|---|
+| `impression` | A card at least half on screen for a second (`seconds: 1`) | 5 min | — (never real) | `{"events":[{"ref":{"service":"live","kind":"clip","id":"123","site":"live","creator":"usr_01JQ8Z6K6M0V8Y2Q3R4S5T6V7W"},"how":"impression","seconds":1,"session":"anon_event_01"}]}` |
+| `preview` | A hover or muted preview started; `seconds` is preview time watched | 60 s | 10 s | `{"events":[{"ref":{"service":"live","kind":"clip","id":"123","site":"live","creator":"usr_01JQ8Z6K6M0V8Y2Q3R4S5T6V7W"},"how":"preview","seconds":12,"of_seconds":42,"session":"anon_event_01"}]}` |
+| `open` | A page or room opened; `seconds` is time on it | 60 s | 5 s | `{"events":[{"ref":{"service":"live","kind":"clip","id":"123","site":"live","creator":"usr_01JQ8Z6K6M0V8Y2Q3R4S5T6V7W"},"how":"open","seconds":5,"session":"anon_event_01"}]}` |
+| `watch` | A VOD, clip or recording played or replayed (`start: true`); `seconds` is cumulative played time (a seek does not add) | 10 s | 3 s | `{"events":[{"ref":{"service":"live","kind":"clip","id":"123","site":"live","creator":"usr_01JQ8Z6K6M0V8Y2Q3R4S5T6V7W"},"how":"watch","start":true,"seconds":3,"of_seconds":42,"session":"anon_event_01"}]}` |
+| `live` | A live stream played (`start: true`); `seconds` is cumulative played time | 60 s | 5 s | `{"events":[{"ref":{"service":"live","kind":"stream","id":"456","site":"live","creator":"usr_01JQ8Z6K6M0V8Y2Q3R4S5T6V7W"},"how":"live","start":true,"seconds":5,"session":"anon_event_01"}]}` |
+| `bot` | A crawler fetched the item's page (or the request's user agent says bot), sent from a first-party server with its service token; `agent` is the crawler's name | 60 min, per bot and item (`BOT_GAP_MS`) | — (never real) | `{"events":[{"ref":{"service":"media","kind":"vod","id":"42"},"how":"bot","agent":"Googlebot","seconds":0}]}` |
+
 ## Read
 
 ```http
@@ -71,6 +87,34 @@ GET /api/v1/views/aggregate?…&creator=<subject>&by_day=1&item_id=&offset_days=
 
 Apps that read Media's VOD, clip and recording routes add `?real=1` only after checking that their viewer is the creator
 or staff.
+
+## Reading your numbers
+
+Two numbers, two meanings:
+
+- **`views`** is public and counts every time the item was seen — impressions, previews, page or room opens, plays and
+  replays, and bots too. The same person can be counted again after a kind's gap, so `views` is sightings, not people.
+- **`people`** is real and counts distinct real people (or anonymous sessions) only, once ever per item. A person
+  becomes one after actually watching — 10 s of preview, 5 s on a page or in a room, 3 s of a play, 5 s live — and a
+  real view counts at most once per 30 minutes per person and item. Anonymous people are capped at **3 per address,
+  item and day** (`ADDR_PEOPLE = 3`), and bots are never people. The rest of the real side (`watched`, `engaged`,
+  `completed`, `watch_seconds`, `avg_watch_seconds`, `click_through`, `real_share`, `bot_share`, `completion`,
+  `by_site`) describes what those people did.
+
+The real numbers are for the item's creator, an admin or a first-party service token — never show them publicly.
+
+- **`/counts?real=1`** — one item's real numbers: `GET /api/v1/views/counts?service=live&kind=clip&id=123&real=1` with
+  the creator's own Network token returns `{ ref, counts: { views, peak_concurrent, real: { people, watched, engaged,
+  completed, watch_seconds, …, by_site } } }`. Several items at once: `?refs=<JSON [{service,kind,id}]>&real=1` (at
+  most 50 refs a call).
+- **`report.me`** — the creator's whole Report (OpenVibe.Report): signed-in totals, the period before and its change %,
+  the funnel (impressions → views → watched → engaged → completed), the share by site, by day and the top 20 items:
+  `GET https://openvibe.report/api/v1/views/me?days=7|30|90` with the person's token, or from the SDK:
+  `await require('openvibe-sdk/views').report.me({ token, days: 30 })`.
+- **The SDK's `views.counts`** — the same read for servers and community apps:
+  `const views = require('openvibe-sdk/views'); const map = await views.counts(refs, { token, real: true });` (up to
+  50 refs a call, split automatically) returns `{ counts: { "service:kind:id": counts } }`. Without `real` (and a
+  token) it returns the public side only.
 
 ## Privacy
 
