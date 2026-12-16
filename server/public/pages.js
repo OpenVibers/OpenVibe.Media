@@ -19,6 +19,7 @@ const showcase = require('openvibe-shared/showcase');
 const ovServe = require('openvibe-shared/serve');
 
 const { esc, abs, snip, appUrl, watchPageUrl, isoDate, isoDuration, fmtDuration, fmtDate, SITE_NAME, NETWORK_URL } = pageFrame;
+const { nameAttr } = require('../name-mark');
 
 const VIDEO_MIME = { '.mp4': 'video/mp4', '.webm': 'video/webm', '.mkv': 'video/x-matroska' };
 /** Link-preview and search crawlers: they want the page, never the bytes. */
@@ -182,7 +183,7 @@ function renderWatchPage(kind, record, readiness = null) {
         record.duration_seconds ? fmtDuration(record.duration_seconds) : null,
         viewTotal != null ? `${viewTotal.toLocaleString('en-US')} view${viewTotal === 1 ? '' : 's'}` : null,
         fmtDate(record.created_at) || null,
-        by ? (ownerUrl ? `by <a href="${esc(ownerUrl)}">${esc(by)}</a>` : `by ${esc(by)}`) : null,
+        by ? (ownerUrl ? `by <a href="${esc(ownerUrl)}"${nameAttr({ subject: record.owner_subject || record.creator_subject || record.subject, username: record.username, is_ai: ai })}>${esc(by)}</a>` : `by <span${nameAttr({ subject: record.owner_subject || record.creator_subject || record.subject, username: record.username, is_ai: ai })}>${esc(by)}</span>`) : null,
     ].filter(Boolean);
 
     // Live owns the scene notes behind audio description (X1): every Live watch page offers the track, same
