@@ -281,7 +281,7 @@ const http = require('http');
             assert.strictEqual(r.status, 200);
             const rows = r.text.match(/<tr data-id="med_/g) || [];
             assert.strictEqual(rows.length, 25, 'the first page of objects is in the HTML');
-            assert.ok(r.text.includes('Signed in as <strong>@ana</strong>'));
+            assert.ok(r.text.includes('Signed in as <strong data-ov-subject="' + ANA + '">@ana</strong>'));
             assert.ok(r.text.includes('&lt;script&gt;alert(1)&lt;/script&gt;.txt') && !r.text.includes('<script>alert(1)'), 'names are escaped');
             const next = /id="me-next" rel="next" href="([^"]+)"/.exec(r.text);
             assert.ok(next && /cursor=med_/.test(next[1]) && !/me-next[^>]*hidden/.test(r.text.slice(r.text.indexOf('id="me-next"') - 40, r.text.indexOf('id="me-next"') + 200)), 'a next-page link');
