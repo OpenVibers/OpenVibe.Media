@@ -1006,7 +1006,7 @@ const isSvg = (type) => /^image\/svg/i.test(String(type || ''));
 const SANDBOX_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; sandbox";
 
 const publicRouter = express.Router();
-// Images a variant can be made of (sharp decodes them; a GIF's first frame); an SVG is never rasterized here.
+// Images a variant can be made of (sharp decodes them; a GIF's first frame).
 // An SVG has variants too (2026-11-16): a list, a card or a share preview gets pixels, never the drawing's own markup.
 const VARIANT_MIME = /^image\/(jpeg|png|webp|avif|gif|svg\+xml|tiff)$/i;   // 2026-11-16: a TIFF, which no browser but Safari shows, is drawn to WebP
 let _objectVariants = null;
@@ -1250,8 +1250,8 @@ publicRouter.get('/:id', async (req, res) => {
             ...(obj.visibility !== 'private' && !sandbox ? { 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin' } : {}),
         };
         // ?w=&fmt= on an image asks for a variant (Media Fabric F4, thumbnails/variants.js): resized from its local copy
-        // and cached (an avatar of 18 KB is under 1 KB at 96 px). Without a local copy, or when the cache is busy or the
-        // image cannot be decoded, the original answers. A private or sandbox image takes one only with a valid
+        // and cached (an avatar of 18 KB is under 1 KB at 96 px). Inventory's public SVG art can also be rasterized
+        // from its verified remote copy. Otherwise, without a copy or a usable derivative, the original answers. A private or sandbox image takes one only with a valid
         // signature (the drive's previews, MediaHub), served with the same private, no-store headers as the original.
         const variants = require('../thumbnails/variants');
         const spec = VARIANT_MIME.test(mime) && (signed || (obj.visibility !== 'private' && !sandbox)) ? variants.parse(req.query) : null;
@@ -1279,7 +1279,12 @@ publicRouter.get('/:id', async (req, res) => {
         if (spec) {
             const local = (decision.candidates || []).find((loc) => loc.provider === 'local' && fs.existsSync(loc.key));
             let v = null;
-            if (local) { try { v = await objectVariants().get(local.key, spec); } catch { v = null; } }
+            try {
+                if (local) v = await objectVariants().get(local.key, spec);
+                else if (spec.svg && !sandbox && obj.app_id === 'inventory' && obj.kind === 'asset' && obj.visibility === 'public') {
+                    v = await require('./inventory-art').remoteInventoryVariant(obj, spec, decision, objectVariants());
+                }
+            } catch { v = null; }
             if (v) {
                 res.writeHead(200, { ...headers, 'Content-Type': v.type, 'Content-Length': v.size, 'Content-Disposition': contentDisposition(md.filename || obj.id, { inline: true }) });
                 return pipeFile(res, v.file);

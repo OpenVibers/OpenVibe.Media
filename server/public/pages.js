@@ -44,7 +44,7 @@ function wantsHtmlPage(req) {
 
 function creatorLine(record) {
     // Media stores the owning app's user id only; the app's page carries the name.
-    return record.username || record.display_name || null;
+    return record.display_name || record.username || null;
 }
 
 /** Where this item is watched: OpenVibe.Video for Live's (on its /watch?v=<watch id> page), the owning app's own page otherwise. */

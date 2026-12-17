@@ -637,6 +637,15 @@ that only moved to B2/R2 keeps it. Test: `test/content-hash.test.js`.
 
   The dry run (no `--apply`) prints what it would do and writes nothing. Only an object that is in the report (no present or pending copy), is not public and is under 1 MiB is retired; anything else — a public v1 row, a native public object, one with a good copy, one of 1 MiB or more, one under a retention hold — is refused with the reason and nothing is changed. For a legacy VOD or clip object the v1 row decides: when its `vods`/`clips` row is not public — `is_public` 0 (the health quarantine leaves `visibility` public), or private/unlisted — the object counts as not public even if its `media_objects` row still says public. The delete is the ordinary soft delete (`model.softDelete`): the bytes stay, `metadata.retention_until` is set, the same `media.object.deleted` event is queued as for any other delete, and `POST /:id/restore` brings the object back inside the retention period. A projected VOD or clip also has its v1 row made private (`visibility private`, `is_public 0`) so `/v/:id` and `/c/:id` stop serving it; the row is kept, not removed, so the retirement stays reversible. A file object is refused because `/f/:key` serves every file without auth. Test: `test/retire-no-good-copy.test.js`.
 
+### Remote-only Inventory art
+
+Public Inventory SVG assets keep their image variants when the ready object moves off local
+storage. On a variant cache miss, `/o/:id?w=…&fmt=webp` can read the existing presigned placement
+copy, within the normal SVG size/variant queue budget and a short timeout. The original length and
+SHA-256 must match the object before its bytes reach the safe rasterizer. The derivative is cached by
+object and content hash; it never stores a provider URL or grants access to the source. Raw reads,
+private and sandbox signatures, review gating, and other tenants' routing are unchanged.
+
 ## Public object-size invariant
 
 This is roadmap W4 deliverable 5, stated as **policy** rather than a copied constant:
