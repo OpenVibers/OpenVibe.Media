@@ -342,6 +342,10 @@ const ready = (async () => {
     app.locals.timelineService = timeline.service;
     app.use(timeline.routes);
     timeline.publisher.start();
+    if (!drill.enabled && process.env.MEDIA_TIMELINE_ENABLED === '1' && process.env.MEDIA_BROADCAST_READ_ENABLED === '1') {
+        const broadcastReads = require('./broadcasts/read-routes');
+        app.use(broadcastReads.createRoutes({ verify: userAuthClient.verify, origin: new URL(config.publicUrl).origin, enabled: broadcastReads.enabledBy(process.env) }));
+    }
     app.use('/api/v1/:app/clips', require('./vod/clips-routes'));
     app.use('/api/v1/:app/files', require('./files/routes'));
     app.use('/api/v1/:app/thumbnails', require('./thumbnails/routes'));
