@@ -45,6 +45,7 @@ function fmtWhen(isoStr) {
     return Number.isNaN(d.getTime()) ? '' : `${d.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 }
 const num = (n) => Number(n || 0).toLocaleString('en-US');
+const personLabel = (person) => person.display_name || (person.username ? `@${person.username}` : person.subject);
 const displayName = (it) => it.title || it.filename || `${KIND_LABEL[it.kind] || it.kind} ${it.id.slice(-6)}`;
 
 /** A table that becomes one card per row (each cell labelled from data-label) on narrow screens. */
@@ -140,7 +141,7 @@ function renderSignIn({ next = '/me', heading = 'Your media', reason = null } = 
 function renderForbidden({ person, heading = 'Media operations', need }) {
     const body = `
   <h1>${esc(heading)}</h1>
-  <p class="note">Signed in as <strong${nameAttr({ subject: person.subject, username: person.username })}>${esc(person.username ? `@${person.username}` : person.subject)}</strong>. This page is for OpenVibe operators (the staff capability <code>${esc(need)}</code>).</p>
+  <p class="note">Signed in as <strong${nameAttr({ subject: person.subject, username: person.username })}>${esc(personLabel(person))}</strong>. This page is for OpenVibe operators (the staff capability <code>${esc(need)}</code>).</p>
   <div class="actions"><a class="btn ghost" href="/me">Your media</a></div>`;
     return doc({ title: heading, description: 'Operator views of OpenVibe.Media.', body });
 }
@@ -241,7 +242,7 @@ function objectsTable(items) {
 }
 
 function renderExplorer({ person, list, usage, filters, canOps = false }) {
-    const who = person.username ? `@${person.username}` : person.subject;
+    const who = personLabel(person);
     const tenants = usage.tenants.map(t => ({ app_id: t.app_id, name: t.name }));
     if (filters.app && !tenants.some(t => t.app_id === filters.app)) tenants.push({ app_id: filters.app, name: filters.app });
     const firstHref = `/me${query(filters)}`;
@@ -301,7 +302,7 @@ function renderDetail({ person, obj }) {
     const body = `
   <p><a href="/me">${glyphs.svg('back', { size: 16 })} Your media</a></p>
   <h1>${esc(name)}</h1>
-  <p class="meta"><span>Signed in as <strong${nameAttr({ subject: person.subject, username: person.username })}>${esc(person.username ? `@${person.username}` : person.subject)}</strong></span></p>
+  <p class="meta"><span>Signed in as <strong${nameAttr({ subject: person.subject, username: person.username })}>${esc(personLabel(person))}</strong></span></p>
   <dl class="facts">${facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join('')}</dl>
   <section aria-labelledby="copies-h">
     <h2 id="copies-h">Copies</h2>
@@ -339,7 +340,7 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     const m = r.missing;
     const body = `
   <h1>Media operations</h1>
-  <p class="meta"><span>Signed in as <strong${nameAttr({ subject: person.subject, username: person.username })}>${esc(person.username ? `@${person.username}` : person.subject)}</strong></span><span aria-hidden="true">·</span><span>generated ${esc(fmtWhen(r.generated_at))}</span></p>
+  <p class="meta"><span>Signed in as <strong${nameAttr({ subject: person.subject, username: person.username })}>${esc(personLabel(person))}</strong></span><span aria-hidden="true">·</span><span>generated ${esc(fmtWhen(r.generated_at))}</span></p>
   <form class="filters" method="get" action="/me/ops" aria-label="Scope">
     <div><label for="ops-app">Tenant</label><select id="ops-app" name="app">${opt('', 'All tenants')}${r.tenants.map(a => opt(a, a)).join('')}</select></div>
     <div class="go"><button type="submit" class="btn">Show</button></div>
