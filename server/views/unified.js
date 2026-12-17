@@ -558,7 +558,7 @@ async function countsMany(refs, { realFor = () => false } = {}) {
  * creator (the route allows it to a service or an admin only). `offset_days=N` moves the window N days back (the period
  * before); `by_day: true` adds `daily: [{ day, views, peak_concurrent, …real }]` for the same window and filters.
  */
-async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false, by_agent = false, by_hour = false, people = false } = {}) {
+async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false, by_agent = false, by_hour = false, people = false, live_now = false } = {}) {
     if (!['item', 'creator', 'site'].includes(scope)) return { error: 'views.scope' };
     const d = Math.max(1, Math.min(365, parseInt(days, 10) || 30));
     const shift = Math.max(0, Math.min(3650, parseInt(offset_days, 10) || 0));
@@ -688,6 +688,38 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         const total = n(row && row.total);
         const fresh = n(row && row.new_people);
         answer.people = total < 5 ? { total, hidden: true } : { total, new: fresh, returning: total - fresh };
+    }
+    // Watching now (12-16, the owner: people watching live right now across every site): distinct actors with a
+    // live heartbeat inside LIVE_WINDOW_MS (90 s, the same window live_peak is raised from). Counts only, never
+    // actors. Actors carry no site or creator, so service/kind/item filters narrow it directly and a creator
+    // scope narrows through that creator's items; which delivering site a viewer came through cannot narrow it.
+    // The route decides who may ask (bare site totals are open stats; anything narrower is a real answer only).
+    if (live_now) {
+        const aw = ['a.live = true', 'a.last_seen_ms >= ?'];
+        const ap = [];
+        let join = '';
+        if (oneCreator || owner) {
+            join = `JOIN (SELECT DISTINCT service, kind, item_id FROM content_view_days WHERE creator_subject = ?) ci
+                    ON ci.service = a.service AND ci.kind = a.kind AND ci.item_id = a.item_id`;
+            ap.push(oneCreator ? String(id) : owner);
+        }
+        ap.push(Date.now() - LIVE_WINDOW_MS);
+        if (oneItem) {
+            aw.push('a.service = ?', 'a.kind = ?', 'a.item_id = ?');
+            ap.push(String(service || ''), String(kind || ''), String(id || ''));
+        } else {
+            if (service) { aw.push('a.service = ?'); ap.push(String(service)); }
+            if (kind) { aw.push('a.kind = ?'); ap.push(String(kind)); }
+            if (item_id != null && item_id !== '') { aw.push('a.item_id = ?'); ap.push(String(item_id)); }
+        }
+        const where = aw.join(' AND ');
+        const totalRow = await db.get(`SELECT COUNT(DISTINCT a.actor) AS n FROM content_view_actors a ${join} WHERE ${where}`, ap);
+        answer.totals.live_now = n(totalRow && totalRow.n);
+        const best = await db.get(
+            `SELECT a.service, a.kind, a.item_id, COUNT(DISTINCT a.actor) AS n FROM content_view_actors a ${join}
+             WHERE ${where} GROUP BY a.service, a.kind, a.item_id ORDER BY n DESC, a.service ASC, a.kind ASC, a.item_id ASC LIMIT 1`, ap);
+        answer.live_busiest = best && n(best.n) > 0
+            ? { service: String(best.service), kind: String(best.kind), item_id: String(best.item_id), live_now: n(best.n) } : null;
     }
     return answer;
 }

@@ -82,6 +82,7 @@ GET /api/v1/views/aggregate?…&creator=<subject>&by_day=1&item_id=&offset_days=
 - **By hour:** `by_hour=1`, with `scope=item` for one item or `scope=creator&id=` for a creator's items, adds
   `hours: [{ hour, views, engaged }]`, the last 48 UTC hours oldest first with zero hours included. `hour` is
   `YYYY-MM-DDTHH`. It counts real views only (never impressions, previews, opens or bots), and only real answers carry it.
+- **Watching now:** `now=1` adds `totals.live_now` — distinct people with a live heartbeat (`live: true`) in the last 90 seconds (`LIVE_WINDOW_MS`, the same window the live peak is raised from) — and `live_busiest`, the item with the most of them (`{service, kind, item_id, live_now}`, counts only, never a person). Bare site totals (`scope=site`, no filters) are open stats anyone may read; anything narrower (one item, one creator) is a real answer only, like `people=1`. Actors carry no delivering site, so a site filter cannot narrow the now count; service/kind/item filters and a creator (through their items) can.
 - **New vs returning people:** `people=1`, with `scope=item` for one item or `scope=creator&id=` for a creator's items,
   adds `people: { total, new, returning }` for the window: people seen in it (`last_view_ms` inside it), where a new
   person's first watch (or earliest first watch across the creator's items) is inside the window and a returning
