@@ -250,6 +250,7 @@ nav.tabs a:hover{color:var(--text)}nav.tabs a.on{color:var(--on-accent-strong,#f
 nav.tabs a .n{opacity:.75;font-size:.78rem;margin-left:.3rem}nav.tabs a.on .n{opacity:1}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(250px,100%),1fr));gap:1rem}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
+a.sc-card:focus,.sc-card:focus-visible,a.card:focus,a.card:focus-visible{outline:2px solid var(--link,#3b82f6);outline-offset:2px}
 /* The preview keeps its 16:9 box whatever the picture's shape: a portrait recording's thumbnail used to set the box's
    minimum height (an aspect-ratio box grows to fit its content), stretching its card and its whole row to ~640 px. */
 .card .thumb{position:relative;display:block;aspect-ratio:16/9;background:#0b0f18;overflow:hidden}
