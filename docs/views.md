@@ -82,6 +82,7 @@ GET /api/v1/views/aggregate?…&creator=<subject>&by_day=1&item_id=&offset_days=
 - **By hour:** `by_hour=1`, with `scope=item` for one item or `scope=creator&id=` for a creator's items, adds
   `hours: [{ hour, views, engaged }]`, the last 48 UTC hours oldest first with zero hours included. `hour` is
   `YYYY-MM-DDTHH`. It counts real views only (never impressions, previews, opens or bots), and only real answers carry it.
+- **Network-wide people:** `people=1` with `scope=creator` and no id (a service or admin only, never public) answers the same new/returning split across every item, grouped by actor — the network total a home page may quote. Optional `service`/`kind`/`item_id` filters narrow it the same way.
 - **New vs returning people:** `people=1`, with `scope=item` for one item or `scope=creator&id=` for a creator's items,
   adds `people: { total, new, returning }` for the window: people seen in it (`last_view_ms` inside it), where a new
   person's first watch (or earliest first watch across the creator's items) is inside the window and a returning

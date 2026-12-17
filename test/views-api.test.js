@@ -369,6 +369,25 @@ const http = require('http');
         assert.ok(!JSON.stringify(out.people).includes('creator_'), 'never actor ids, only counts');
     });
 
+    await check('new vs returning people at network scope: every item, service callers only', async () => {
+        const now = Date.now();
+        const old = now - 10 * 86_400_000;
+        const net = async () => (await getAuthed('/aggregate?scope=creator&days=7&real=1&people=1', SERVICE)).json.people;
+        const before = await net();
+        assert.ok(before && !before.hidden, 'the network total is past the privacy floor');
+        await recordAt('test', 'stream', 'net1', 'live', 5, 'network_new_1', { now, ip: '10.9.5.1', start: true });
+        await recordAt('other', 'post', 'net2', 'watch', 5, 'network_new_2', { now, ip: '10.9.5.2' });
+        await recordAt('test', 'clip', 'net3', 'watch', 5, 'network_returning', { now: old, ip: '10.9.5.3' });
+        await recordAt('media', 'vod', 'net4', 'watch', 5, 'network_returning', { now, ip: '10.9.5.4' });
+        const after = await net();
+        assert.strictEqual(after.total, before.total + 3, 'two new people and one returning person, across three services');
+        assert.strictEqual(after.new, before.new + 2);
+        assert.strictEqual(after.returning, before.returning + 1, 'first seen ten days ago, back today on another service\'s item: returning, counted once');
+        assert.strictEqual((await get('/aggregate?scope=creator&days=7&real=1&people=1')).status, 403, 'network people is a service read, never public');
+        assert.strictEqual((await getAuthed('/aggregate?scope=creator&days=7&real=1&people=1', OTHER)).status, 403, 'nor a person\'s');
+        assert.strictEqual((await get('/aggregate?scope=site&days=7&people=1')).json.people, undefined, 'site scope does not answer it');
+    });
+
     await check('privacy: no IP, user agent or raw session id is stored', async () => {
         const raw = db.getDb();
         const rows = [

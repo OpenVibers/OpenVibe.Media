@@ -656,9 +656,12 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
             answer.hours.push({ hour, views: n(r && r.views), engaged: n(r && r.engaged) });
         }
     }
-    // New vs returning people (Task D; no migration): real answers only, item or one creator scope, counts only,
-    // hidden below 5 people (the same privacy floor as the retention curve).
-    if (people && real && (oneItem || oneCreator)) {
+    // New vs returning people (Task D; no migration): real answers only, item, one creator or network scope,
+    // counts only, hidden below 5 people (the same privacy floor as the retention curve). Network scope is
+    // scope=creator without an id, which the route allows to a service or an admin only: the same split across
+    // every item, grouped by actor, earliest first watch decides new vs returning.
+    const networkCreator = scope === 'creator' && (id == null || id === '');
+    if (people && real && (oneItem || oneCreator || networkCreator)) {
         const fromMs = Date.parse(`${from}T00:00:00.000Z`);
         const toMs = Date.parse(`${to}T00:00:00.000Z`) + 86_400_000;
         let row;
@@ -669,6 +672,24 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
                  FROM content_view_actors
                  WHERE service = ? AND kind = ? AND item_id = ? AND last_view_ms >= ? AND last_view_ms < ?`,
                 [fromMs, toMs, String(service || ''), String(kind || ''), String(id || ''), fromMs, toMs]);
+        } else if (networkCreator) {
+            const aw = ['1 = 1'];
+            const ap = [];
+            if (service) { aw.push('a.service = ?'); ap.push(String(service)); }
+            if (kind) { aw.push('a.kind = ?'); ap.push(String(kind)); }
+            if (item_id != null && item_id !== '') { aw.push('a.item_id = ?'); ap.push(String(item_id)); }
+            row = await db.get(
+                `WITH actors AS (
+                     SELECT a.actor, MIN(a.first_ms) AS first_ms,
+                            MAX(CASE WHEN a.last_view_ms >= ? AND a.last_view_ms < ? THEN 1 ELSE 0 END) AS seen
+                     FROM content_view_actors a
+                     WHERE ${aw.join(' AND ')}
+                     GROUP BY a.actor
+                 )
+                 SELECT COUNT(*) AS total,
+                        SUM(CASE WHEN first_ms >= ? AND first_ms < ? THEN 1 ELSE 0 END) AS new_people
+                 FROM actors WHERE seen = 1`,
+                [fromMs, toMs, ...ap, fromMs, toMs]);
         } else {
             row = await db.get(
                 `WITH creator_items AS (
