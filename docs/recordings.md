@@ -225,3 +225,48 @@ Research behind the choices (2026-10-27):
   ([single-file HLS](https://command-tab.com/2026/08/14/single-file-http-live-streaming/));
 - `EXT-X-DISCONTINUITY` + `EXT-X-MAP` for joining parts
   ([the discontinuity tag](https://www.forasoft.com/learn/video-streaming/glossary/terms-streaming/discontinuity-tag)).
+
+## Historical broadcast merge dry run (D17)
+
+This operator-only report proposes groupings for finalized Live VODs in the last 30 UTC days. It never opens a database or
+calls a service and has no apply mode. Take a read-only export first; the report does not inspect media bytes or decide
+whether accounts, permissions, watch URLs, or replay are safe to migrate. Use a restricted file; even pseudonymous ids
+and times can be sensitive. Do not attach private VOD examples to a public PR.
+
+1. At a recorded UTC cutoff, read Live's authoritative stream history and Media's finalized legacy VODs with read-only
+   credentials (operator-managed). Join Media `vods.stream_id` to the verified Live history id, not display name, title,
+   or ingest token. Resolve stable owner and producer scopes in Live; distinguish simultaneous slots. Use verified
+   capture bounds, not upload time or an unverified duration estimate. Derive `already_grouped` from membership in
+   `media_recording_parts` or `media_broadcast_parts`. Export finalized records only; active or incomplete sources
+   must not be represented as continuous.
+2. Normalize to the JSON below. Include all finalized parts with usable identity and capture bounds for each included
+   producer scope (including overlapping pre-window rows), even where the exit reason is unknown. If an unverified or
+   missing row could sit between two parts, exclude that entire scope rather than silently dropping the row. An
+   interrupted boundary requires positive Live evidence (e.g. restart or confirmed transport drop) and evidence that
+   no creator End occurred before the next part. Otherwise export `unknown` (or `creator_end` when verified).
+   In particular, the absence of a legacy End receipt is not evidence of interruption. Pseudonymize identifiers
+   consistently across the export; retain the mapping separately. Do not export titles, user names, secrets, or URLs.
+3. Run the report. Keep the export's cutoff and note which scopes could not be covered. The counts describe the
+   supplied snapshot, never the unobserved population.
+
+```json
+{
+  "version": 1,
+  "as_of": "2026-12-17T16:00:00Z",
+  "parts": [
+    {"vod_id":"v1","owner_key":"owner1","source_key":"slot1","start":"2026-12-16T22:00:00Z","end":"2026-12-16T22:05:00Z","ended_by":"interrupted","visibility":"public","already_grouped":false},
+    {"vod_id":"v2","owner_key":"owner1","source_key":"slot1","start":"2026-12-16T22:06:00Z","end":"2026-12-16T22:12:00Z","ended_by":"creator_end","visibility":"public","already_grouped":false}
+  ]
+}
+```
+
+```sh
+node scripts/broadcast-merge-dry-run.js /restricted/snapshot.json --examples 10
+```
+
+This example proposes one broadcast, two constituent VODs and one fewer VOD card; these are fixture counts, not
+production measurements. The only joins proposed are adjacent, nonoverlapping parts of the same owner and source scope
+with the same visibility, not already grouped, with an evidenced interruption followed by a gap **under** 30 minutes.
+Deliberate and unknown ends, overlap, visibility changes, existing groups and out-of-window parts are not joined across.
+The JSON contains counts and deterministic examples with ordered VOD ids and exact gap durations. `--examples 0`
+prints counts only. A malformed export fails with exit 2 rather than silently discarding individual evidence.
