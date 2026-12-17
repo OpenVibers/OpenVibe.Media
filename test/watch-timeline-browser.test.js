@@ -140,6 +140,7 @@ const dataServer = http.createServer((req, res) => {
         assert.ok(t.shown && !t.empty, 'the paused hover shows a frame');
         assert.ok(/at_ms=\d+/.test(t.bg), `the paused still comes from the template (${t.bg})`);
         assert.ok(/^url\(\"https?:\/\//.test(t.bg), `the still URL is absolute, resolved against the frames index base, not the watch page (${t.bg.slice(0, 110)})`);
+        assert.ok(new RegExp(`^url\\("${base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/frames/image\\?at_ms=\\d+"\\)$`).test(t.bg), `the still URL is origin + template path exactly (${t.bg.slice(0, 110)})`);
         assert.ok(/^\d+:\d{2}$/.test(t.title), `the preview title is elapsed (vod mode): ${t.title}`);
 
         // Playing: the sheet tile, loaded once across repeated hovers.
@@ -149,6 +150,10 @@ const dataServer = http.createServer((req, res) => {
         for (const f of [0.25, 0.3, 0.25]) { await hover(f); await wait(300); }
         t = await thumb();
         assert.ok(t.bg.includes('/frames/s0.webp'), `the playing hover paints the sheet tile (${t.bg})`);
+        // Re-check (exact-head): the tile URL is the index-relative sheet URL resolved against the
+        // frames index base — origin + path exactly, never the watch page's own path.
+        const tileUrl = (t.bg.match(/url\("([^"]+)"\)/) || [])[1];
+        assert.strictEqual(tileUrl, `${base}/frames/s0.webp`, `the tile paints the exact index-resolved URL (${tileUrl})`);
         assert.ok((hits['/frames/s0.webp'] || 0) <= before + 2, `the sheet loads once per area (${before} -> ${hits['/frames/s0.webp']})`);
 
         // A scrub on the bar seeks the video (down/move/up across frames, as a finger does).
