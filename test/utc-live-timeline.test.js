@@ -5,7 +5,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const { createServer } = require('node:http');
 
 async function main() {
@@ -52,9 +52,23 @@ async function main() {
     const source = (args) => execFileSync('ffmpeg', ['-nostdin', '-hide_banner', '-loglevel', 'error', ...args], { timeout: 15_000 });
     let http;
     try {
-        source(['-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=24', '-t', '9', '-c:v', 'libx264', '-threads:v', '1',
-            '-preset', 'ultrafast', '-tune', 'zerolatency', '-g', '96', '-keyint_min', '96', '-sc_threshold', '0', input]);
-        source(['-i', input, '-map', '0:v:0', '-c', 'copy', ...fmp4MuxArgs(true), file]);
+        const mux = fmp4MuxArgs(true);
+        assert.deepEqual(mux, ['-movflags', '+frag_keyframe+empty_moov+default_base_moof+cmaf',
+            '-frag_duration', '1000000', '-flush_packets', '1', '-f', 'mp4']);
+        const encoders = spawnSync('ffmpeg', ['-hide_banner', '-encoders'], { encoding: 'utf8', timeout: 5000 });
+        if (encoders.error && encoders.error.code !== 'ENOENT') throw encoders.error;
+        if (!encoders.error) assert.equal(encoders.status, 0, 'FFmpeg capability probe failed');
+        if (encoders.status === 0 && /\blibx264\b/.test(encoders.stdout)) {
+            source(['-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=24', '-t', '9', '-c:v', 'libx264', '-threads:v', '1',
+                '-preset', 'ultrafast', '-tune', 'zerolatency', '-g', '96', '-keyint_min', '96', '-sc_threshold', '0', input]);
+            source(['-i', input, '-map', '0:v:0', '-c', 'copy', ...mux, file]);
+            console.log('timeline test source: native FFmpeg/libx264');
+        } else {
+            // The shared runner has no FFmpeg. Use real encoded media, not
+            // fake boxes, and still run every authority and publication check.
+            await fs.copyFile(path.join(__dirname, 'fixtures/live-timeline/synthetic-cmaf.mp4'), file);
+            console.log('timeline test source: checked-in H.264 CMAF');
+        }
         const [a, b] = await Promise.all([index.refresh(file), index.refresh(file)]);
         assert.equal(a.fragments.length, 9);
         assert.deepEqual(a.fragments, b.fragments);
