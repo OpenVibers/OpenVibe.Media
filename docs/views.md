@@ -79,6 +79,15 @@ GET /api/v1/views/aggregate?…&creator=<subject>&by_day=1&item_id=&offset_days=
   items, adds `bots: [{ agent, views }]`, most first, at most 20. The agent is the crawler's name from its user agent
   (Googlebot, GPTBot, ClaudeBot …) or the name a site server reported. Only real answers carry it (the creator, an admin
   or a service), never a whole site's. Each crawler counts once per item an hour, like `bot_views`.
+- **By hour:** `by_hour=1`, with `scope=item` for one item or `scope=creator&id=` for a creator's items, adds
+  `hours: [{ hour, views, engaged }]`, the last 48 UTC hours oldest first with zero hours included. `hour` is
+  `YYYY-MM-DDTHH`. It counts real views only (never impressions, previews, opens or bots), and only real answers carry it.
+- **New vs returning people:** `people=1`, with `scope=item` for one item or `scope=creator&id=` for a creator's items,
+  adds `people: { total, new, returning }` for the window: people seen in it (`last_view_ms` inside it), where a new
+  person's first watch (or earliest first watch across the creator's items) is inside the window and a returning
+  person's is before it. "returning" means first seen earlier within the 30 days Media remembers a viewer; someone back
+  after longer counts as new. Only counts are returned, never actor ids. Below 5 people it answers
+  `people: { total, hidden: true }` (the same privacy floor as the retention curve), and only real answers carry it.
 - **Real with a creator filter:** a creator's site breakdown is not open stats — it needs the creator, an admin or a
   first-party service token, exactly like `scope=creator`.
 

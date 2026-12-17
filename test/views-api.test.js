@@ -278,6 +278,97 @@ const http = require('http');
         assert.strictEqual(real.counts.real.watched, 1);
     });
 
+    // Task D (12-16 15:05): views by hour and new vs returning people.
+    const HOUR_MS = 3_600_000;
+    const recordAt = async (service, kind, id, how, seconds, session, { now = Date.now(), ip = '10.9.0.1', creator = null, start = false } = {}) => {
+        const ref = { service, kind, id: String(id), ...(creator ? { creator } : {}) };
+        return views.record([{ ref, how, seconds, session, ...(start ? { start: true } : {}) }],
+            { req: { ip, get: () => 'Mozilla/5.0 Test' }, now });
+    };
+
+    await check('views by hour: a real view and an engagement land in their UTC hour, never an impression', async () => {
+        const now = Date.now();
+        const curHour = new Date(now).toISOString().slice(0, 13);
+        const prevHour = new Date(now - HOUR_MS).toISOString().slice(0, 13);
+        let r = await recordAt('test', 'clip', 'h1', 'watch', 5, 'hour_session_a', { now, ip: '10.9.0.1' });
+        assert.strictEqual(r.results[0].counted, true);
+        r = await recordAt('test', 'clip', 'h1', 'watch', 35, 'hour_session_b', { now: now - HOUR_MS, ip: '10.9.0.2' });
+        assert.deepStrictEqual([r.results[0].counted, r.results[0].engaged], [true, true]);
+        await recordAt('test', 'clip', 'h1', 'impression', 1, 'hour_session_c', { now, ip: '10.9.0.3' });
+        const out = (await getAuthed('/aggregate?scope=item&service=test&kind=clip&id=h1&days=7&real=1&by_hour=1', SERVICE)).json;
+        const byHour = Object.fromEntries(out.hours.map((h) => [h.hour, h]));
+        assert.deepStrictEqual(byHour[curHour], { hour: curHour, views: 1, engaged: 0 });
+        assert.deepStrictEqual(byHour[prevHour], { hour: prevHour, views: 1, engaged: 1 });
+        assert.strictEqual(out.hours.reduce((a, h) => a + h.views, 0), 2, 'only the real views');
+        assert.strictEqual((await get('/aggregate?scope=item&service=test&kind=clip&id=h1&days=7&by_hour=1')).json.hours, undefined, 'never public');
+        assert.strictEqual((await getAuthed('/aggregate?scope=item&service=test&kind=clip&id=h1&days=7&real=1&by_hour=1', OTHER)).json.hours, undefined, 'nor another person');
+    });
+
+    await check('views by hour: the last 48 hours zero-filled, oldest first', async () => {
+        const now = Date.now();
+        const endHour = Math.floor(now / HOUR_MS) * HOUR_MS;
+        const out = (await getAuthed('/aggregate?scope=item&service=test&kind=clip&id=h1&days=7&real=1&by_hour=1', SERVICE)).json;
+        assert.strictEqual(out.hours.length, 48);
+        for (let i = 0; i < out.hours.length; i++) {
+            assert.match(out.hours[i].hour, /^\d{4}-\d{2}-\d{2}T\d{2}$/);
+            assert.strictEqual(out.hours[i].hour, new Date(endHour - (47 - i) * HOUR_MS).toISOString().slice(0, 13), 'consecutive hours');
+        }
+        assert.strictEqual(out.hours.filter((h) => h.views > 0).length, 2, 'zero hours are included');
+        assert.strictEqual(out.hours.filter((h) => h.views === 0 && h.engaged === 0).length, 46);
+    });
+
+    await check('views by hour: bots are excluded', async () => {
+        const ua = 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)';
+        const r = await post({ events: [ev('test', 'clip', 'h2', 'preview', 2, 'hour_bot_session')] }, { ua });
+        assert.deepStrictEqual([r.json.results[0].public, r.json.results[0].counted, r.json.results[0].reason], [true, false, 'bot']);
+        const out = (await getAuthed('/aggregate?scope=item&service=test&kind=clip&id=h2&days=7&real=1&by_hour=1', SERVICE)).json;
+        assert.strictEqual(out.hours.length, 48);
+        assert.ok(out.hours.every((h) => h.views === 0 && h.engaged === 0), 'a bot adds no hour view');
+        assert.strictEqual((await countsOf('test', 'clip', 'h2')).views, 1, 'the public count still has it');
+    });
+
+    await check('new vs returning people at item scope, and the under-5 floor', async () => {
+        const now = Date.now();
+        const old = now - 10 * 86_400_000;
+        let ip = 1;
+        for (const s of ['item_session_n1', 'item_session_n2', 'item_session_n3', 'item_session_n4']) {
+            await recordAt('test', 'clip', 'p_item', 'watch', 5, s, { now, ip: `10.9.1.${ip++}` });
+        }
+        for (const s of ['item_session_r1', 'item_session_r2']) {
+            await recordAt('test', 'clip', 'p_item', 'watch', 5, s, { now: old, ip: `10.9.1.${ip++}` });
+            await recordAt('test', 'clip', 'p_item', 'watch', 5, s, { now, ip: `10.9.1.${ip++}` });
+        }
+        const q = '/aggregate?scope=item&service=test&kind=clip&id=p_item&days=7&real=1&people=1';
+        const out = (await getAuthed(q, SERVICE)).json;
+        assert.deepStrictEqual(out.people, { total: 6, new: 4, returning: 2 });
+        assert.ok(!JSON.stringify(out.people).includes('item_'), 'never actor ids, only counts');
+        assert.strictEqual((await get(q.replace('&real=1', ''))).json.people, undefined, 'never public');
+        for (const s of ['small_session_1', 'small_session_2', 'small_session_3', 'small_session_4']) {
+            await recordAt('test', 'clip', 'p_small', 'watch', 5, s, { now, ip: `10.9.2.${ip++}` });
+        }
+        const small = (await getAuthed('/aggregate?scope=item&service=test&kind=clip&id=p_small&days=7&real=1&people=1', SERVICE)).json;
+        assert.deepStrictEqual(small.people, { total: 4, hidden: true }, 'below 5 people the split is hidden');
+    });
+
+    await check('new vs returning people at creator scope, grouped by actor across their items', async () => {
+        const now = Date.now();
+        const old = now - 10 * 86_400_000;
+        const creator = 'usr_creator_hours_test';
+        const at = async (item, session, when, ip) => recordAt('test', 'clip', item, 'watch', 5, session, { now: when, ip, creator });
+        await at('creator_c1', 'creator_r1', old, '10.9.3.1');
+        await at('creator_c1', 'creator_r1', now, '10.9.3.2');
+        await at('creator_c1', 'creator_r2', old, '10.9.3.3');
+        await at('creator_c2', 'creator_r2', now, '10.9.3.4');
+        await at('creator_c1', 'creator_n1', now, '10.9.3.5');
+        await at('creator_c1', 'creator_n2', now, '10.9.3.6');
+        await at('creator_c2', 'creator_n2', now, '10.9.3.7');
+        await at('creator_c2', 'creator_n3', now, '10.9.3.8');
+        await at('creator_c2', 'creator_n4', now, '10.9.3.9');
+        const out = (await getAuthed(`/aggregate?scope=creator&id=${creator}&days=7&real=1&people=1`, SERVICE)).json;
+        assert.deepStrictEqual(out.people, { total: 6, new: 4, returning: 2 }, 'the same person on two items counts once; earliest first watch decides');
+        assert.ok(!JSON.stringify(out.people).includes('creator_'), 'never actor ids, only counts');
+    });
+
     await check('privacy: no IP, user agent or raw session id is stored', async () => {
         const raw = db.getDb();
         const rows = [
@@ -286,6 +377,7 @@ const http = require('http');
             ...await raw.prepare('SELECT * FROM content_view_days').all(),
             ...await raw.prepare('SELECT * FROM content_view_site_days').all(),
             ...await raw.prepare('SELECT * FROM content_view_addr_days').all(),
+            ...await raw.prepare('SELECT * FROM content_view_hours').all(),
         ];
         const text = JSON.stringify(rows);
         assert.ok(!text.includes('anon_session_101'), 'a raw anonymous session id');
