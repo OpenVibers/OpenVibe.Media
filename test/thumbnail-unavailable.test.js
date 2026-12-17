@@ -53,8 +53,7 @@ const express = require('express');
             assert.strictEqual(r.status, 404, `vod ${id}: ${JSON.stringify(r.body)}`);
             assert.strictEqual(r.body.error, 'Media file unavailable');
             assert.strictEqual(r.body.code, 'media.unavailable', 'a code the caller can keep the answer by (a day, like no_video)');
-            const job = await queue.get(r.body.job_id);
-            assert.deepStrictEqual([job.status, job.error_code, job.attempts], ['failed', 'media_unavailable', 1], `vod ${id}`);
+            assert.strictEqual(r.body.job_id, undefined, 'the source is checked before queuing: no job is made');
             assert.ok(Date.now() - t0 < 5000, 'refused before any ffmpeg run');
         }
         // An audio-only recording (a browser broadcast with no camera; VODs 5718 and 5721 on 2026-10-12) has no frame,
@@ -81,7 +80,9 @@ const express = require('express');
         const notCutJob = await queue.enqueue({ appId: 'live', type: 'thumbnail.regenerate', params: { kind: 'clip', id: 495 }, maxAttempts: 1, createdBy: 'test' });
         await require('../server/jobs/worker').runNow(notCutJob.job.id);
         const ran = await queue.get(notCutJob.job.id);
-        assert.deepStrictEqual([ran.status, ran.error_code], ['failed', 'media_unavailable'], 'the job says the same when it runs anyway');
+        assert.strictEqual(ran.status, 'succeeded', 'a job that ran anyway is marked done');
+        assert.strictEqual(queue.parseJson(ran.result, {}).reason, 'media_unavailable', 'with the reason');
+        assert.deepStrictEqual([ran.attempts, ran.max_attempts], [1, 1], 'and never retried');
         // A recording whose data cannot be decoded where the frame is taken (VOD 6013, 2026-10-27): media_unavailable
         // (404) once its health scan flagged it for review; a recording not flagged still fails as retryable.
         if (require('child_process').spawnSync('ffmpeg', ['-version']).status === 0) {
@@ -95,13 +96,15 @@ const express = require('express');
                 VALUES ('live', 't', ?, 1500, 1, 'public', ?) RETURNING id`, [damaged, health])).lastInsertRowid);
             const flagged = await post(`/api/v1/live/thumbnails/vod/${await insDamaged('needs_review')}`);
             assert.strictEqual(flagged.status, 404, JSON.stringify(flagged.body));
-            assert.strictEqual((await queue.get(flagged.body.job_id)).error_code, 'media_unavailable');
+            assert.strictEqual(flagged.body.code, 'media.unavailable');
+            assert.strictEqual(queue.parseJson((await queue.get(flagged.body.job_id)).result, {}).reason, 'media_unavailable');
             const unflagged = await post(`/api/v1/live/thumbnails/vod/${await insDamaged('ok')}`);
             assert.strictEqual(unflagged.status, 500, JSON.stringify(unflagged.body));
             assert.strictEqual((await queue.get(unflagged.body.job_id)).error_code, 'generate_failed');
             await db.run("DELETE FROM media_jobs WHERE error_code = 'generate_failed'");   // the check below is about the others
         } else console.log('damaged-recording case skipped (ffmpeg not found)');
-        assert.ok(/empty \(0 bytes\)/.test((await queue.list('live', { type: 'thumbnail.regenerate' })).jobs.find(j => JSON.parse(j.params).id === marked).error));
+        const markedRes = await post(`/api/v1/live/thumbnails/vod/${marked}`);
+        assert.ok(/empty \(0 bytes\)/.test(markedRes.body.reason));
         assert.strictEqual((await db.all("SELECT COUNT(*) AS n FROM media_jobs WHERE error_code = 'generate_failed'"))[0].n, 0, 'none of them is a generate failure any more');
         // VOD 1803 for real (2026-11-02): 526 bytes, but on R2, so no local file to measure. The size the row recorded is
         // enough: media_unavailable (404) before any download or ffmpeg run.
@@ -109,7 +112,7 @@ const express = require('express');
             VALUES ('live', 't', ?, 526, 1, 'public', 'ok', 'r2', 'vods/tiny-remote.webm') RETURNING id`, [path.join(V, 'offloaded-away.webm')])).lastInsertRowid);
         const rt = await post(`/api/v1/live/thumbnails/vod/${remoteTiny}`);
         assert.strictEqual(rt.status, 404, JSON.stringify(rt.body));
-        assert.match((await queue.get(rt.body.job_id)).error, /too small to hold a picture \(526 bytes\)/);
+        assert.match(rt.body.reason, /too small to hold a picture \(526 bytes\)/);
         // And it is rated empty, so no public list offers it (12-11: VOD 1803 was a channel's #1 most watched with no
         // picture); the owner's own list still has it.
         assert.strictEqual((await db.get('SELECT health_status FROM vods WHERE id = ?', [remoteTiny])).health_status, 'zero_byte');
@@ -133,7 +136,8 @@ const express = require('express');
         const gaveUp = await post(`/api/v1/live/thumbnails/vod/${stubborn}`);
         assert.strictEqual(gaveUp.status, 404, JSON.stringify(gaveUp.body));
         const gaveUpJob = await queue.get(gaveUp.body.job_id);
-        assert.deepStrictEqual([gaveUpJob.error_code, /No frame could be drawn from this vod \(3 tries this week\)/.test(gaveUpJob.error)], ['media_unavailable', true]);
+        assert.strictEqual(gaveUpJob.status, 'succeeded');
+        assert.match(queue.parseJson(gaveUpJob.result, {}).message, /No frame could be drawn from this vod \(3 tries this week\)/);
         assert.ok(Date.now() - t1 < 5000, 'refused before any ffmpeg run');
         server.close();
         await db.close();

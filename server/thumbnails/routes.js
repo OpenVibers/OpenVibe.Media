@@ -106,6 +106,9 @@ router.post('/:kind/:id', tenantAuth({ verb: 'write', allowUser: true }), upload
         // Generate from the media file (local or presigned remote) as a thumbnail.regenerate job.
         const queue = require('../jobs/queue');
         const worker = require('../jobs/worker');
+        const thumbnailJob = require('../jobs/thumbnail');
+        const source = await thumbnailJob.checkSource(req.appId, kind, numId);
+        if (!source.ok) return res.status(404).json({ error: 'Media file unavailable', code: 'media.unavailable', reason: source.message });
         const r = await queue.enqueue({
             appId: req.appId, type: 'thumbnail.regenerate', objectId: row.object_id || null, params: { kind, id: numId },
             dedupeActive: true, maxAttempts: 1, createdBy: `app:${req.appId}${req.authType === 'user' ? `:user:${req.userId}` : ''}`,
@@ -118,12 +121,17 @@ router.post('/:kind/:id', tenantAuth({ verb: 'write', allowUser: true }), upload
         if (r.created || r.job.status === 'queued') worker.runNow(r.job.id).catch(() => {});   // claims it unless someone already has
         const done = await queue.waitFor(r.job.id, 90 * 1000);
         if (!done || done.status === 'queued' || done.status === 'running') return res.status(202).json({ job: queue.jobPublic(done || r.job) });
-        if (done.status === 'succeeded') return res.json({ url: queue.parseJson(done.result, {}).url, job_id: done.id });
+        if (done.status === 'succeeded') {
+            const result = queue.parseJson(done.result, {});
+            if (result.skipped && result.reason === 'media_unavailable') return res.status(404).json({ error: 'Media file unavailable', code: 'media.unavailable', job_id: done.id, reason: result.message });
+            return res.json({ url: result.url, job_id: done.id });
+        }
         // the code lets a caller keep the answer for a day, like no_video (12-06: Live asked hourly, 172 jobs for one gone file)
         if (done.error_code === 'media_unavailable') return res.status(404).json({ error: 'Media file unavailable', code: 'media.unavailable', job_id: done.id });
         if (done.error_code === 'no_video') return res.status(404).json({ error: 'The recording has no video', code: 'media.no_video', job_id: done.id });
         res.status(500).json({ error: 'Failed to generate thumbnail', job_id: done.id });
     } catch (err) {
+        if (err && err.code === 'media_unavailable') return res.status(404).json({ error: 'Media file unavailable', code: 'media.unavailable' });
         if (err && err.code === 'media.job.too_many') {
             res.set('Retry-After', String(err.retryAfterS || 60));
             return res.status(429).json({ error: err.message });

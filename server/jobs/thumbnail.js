@@ -47,7 +47,50 @@ async function validate({ appId, obj, params }) {
     return t;
 }
 
+async function checkSource(appId, kind, id) {
+    const row = await rowOf(appId, kind, id);
+    if (!row) return { ok: false, message: `${kind} ${id} not found`, notFound: true };
+    if (kind === 'clip' && row.status === 'failed' && !row.file_path && row.vod_id == null) {
+        return { ok: false, message: 'The clip was never cut, so it has no picture' };
+    }
+    const virtual = kind === 'clip' && !row.file_path && row.vod_id != null;
+    const recording = virtual ? await db.getVodById(row.vod_id, appId) : (kind === 'vod' ? row : null);
+    if (virtual && !recording) return { ok: false, message: `The clip's recording (vod ${row.vod_id}) is gone` };
+    if (recording && ['zero_byte', 'missing_file'].includes(recording.health_status)) {
+        return { ok: false, message: `The recording is ${recording.health_status === 'zero_byte' ? 'empty (0 bytes)' : 'missing'}` };
+    }
+    const recordedSize = Number((recording || row).file_size);
+    if (Number.isFinite(recordedSize) && recordedSize > 0 && recordedSize < TOO_SMALL_FOR_A_FRAME) {
+        if (recording && kind === 'vod' && !virtual && recording.health_status !== 'zero_byte') {
+            try { await db.updateVodHealth(recording.id, { status: 'zero_byte', issues: [`file is ${recordedSize} bytes: too small to hold a frame`] }); } catch { /* still unavailable */ }
+        }
+        return { ok: false, message: `The media file is too small to hold a picture (${recordedSize} bytes)` };
+    }
+    let source = null;
+    if (kind === 'clip' && row.file_path && fs.existsSync(row.file_path)) source = { kind: 'file', value: row.file_path };
+    else source = await require('../vod/vod-storage').resolveMediaSource(virtual ? recording : row);
+    if (!source) return { ok: false, message: 'Media file unavailable' };
+    if (source.kind === 'file') {
+        let size = 0;
+        try { size = fs.statSync(source.value).size; } catch { size = 0; }
+        if (!size) return { ok: false, message: 'The media file is empty (0 bytes)' };
+        if (size < TOO_SMALL_FOR_A_FRAME) return { ok: false, message: `The media file is too small to hold a picture (${size} bytes)` };
+    }
+    return { ok: true, source };
+}
+
 async function run(job) {
+    try { return await runInner(job); } catch (err) {
+        if (err && err.code === 'media_unavailable') {
+            let kind = null, id = null;
+            try { ({ kind, id } = targetOf(null, job.params)); } catch { /* keep the reason */ }
+            return { skipped: true, reason: 'media_unavailable', message: err.message, kind, id };
+        }
+        throw err;
+    }
+}
+
+async function runInner(job) {
     const { kind, id } = targetOf(null, job.params);
     const row = await rowOf(job.app_id, kind, id);
     if (!row) throw new JobError('not_found', `${kind} ${id} not found`, { permanent: true });
@@ -174,7 +217,7 @@ function hasPicture(row) {
 
 /** This item's latest thumbnail job (any status), for the due time. */
 async function lastAttempt(appId, kind, id) {
-    return await db.get(`SELECT status, error_code, created_at FROM media_jobs
+    return await db.get(`SELECT status, error_code, result, created_at FROM media_jobs
         WHERE app_id = ? AND job_type = ? AND params::jsonb ->> 'kind' = ? AND params::jsonb ->> 'id' = ?
         ORDER BY created_at DESC, id DESC LIMIT 1`, [appId, TYPE, kind, String(id)]);
 }
@@ -183,10 +226,12 @@ async function lastAttempt(appId, kind, id) {
 function dueAt(last) {
     if (!last) return 0;
     if (last.status === 'queued' || last.status === 'running') return Infinity;
+    const result = typeof last.result === 'string' ? (() => { try { return JSON.parse(last.result); } catch { return null; } })() : last.result;
+    if ((result && result.reason === 'media_unavailable') || (last.status === 'failed' && last.error_code === 'media_unavailable')) return Infinity;
     const at = dbTimeMs(last.created_at);
     if (!Number.isFinite(at)) return 0;
     if (last.status === 'failed') {
-        return at + (last.error_code === 'media_unavailable' || last.error_code === 'no_video' ? RETRY_UNAVAILABLE_MS : RETRY_FAILED_MS);
+        return at + (last.error_code === 'no_video' ? RETRY_UNAVAILABLE_MS : RETRY_FAILED_MS);
     }
     return at + RETRY_SUCCEEDED_MS;
 }
@@ -249,6 +294,8 @@ async function sweepKind(app, kind, { now, batch, minAgeMs }) {
         missing++;
         if (now < dueAt(last)) continue;
         try {
+            const source = await checkSource(app, kind, row.id);
+            if (!source.ok) continue;
             const out = await require('./queue').enqueue({
                 appId: app, type: TYPE, params: { kind, id: row.id },
                 dedupeActive: true, createdBy: 'system:thumbnail-backfill',
@@ -270,6 +317,7 @@ module.exports = {
     spec: { lane: 'light', maxAttempts: 2, timeoutMs: 2 * 60 * 1000, needsObject: false, backoffS: () => 20, validate, run },
     targetOf,
     failedBefore,
+    checkSource,
     GIVE_UP_AFTER,
     sweepMissing,
     hasPicture,
