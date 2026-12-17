@@ -18,12 +18,19 @@ const close = server => new Promise(resolve => server.close(resolve));
     const dir = name => { const d = path.join(tmp, name); fs.mkdirSync(d); return d; };
     const hosted = new Map();
     const gets = new Map();
+    const redirected = new Set();
+    let followedRedirects = 0;
     const remote = http.createServer((req, res) => {
         const u = new URL(req.url, 'http://fixture.test');
+        if (u.pathname === '/unexpected-redirect') {
+            followedRedirects++;
+            return res.writeHead(200).end(svg);
+        }
         const objectKey = decodeURIComponent(u.pathname).replace(/^\/items-fixture\//, '');
         const data = hosted.get(objectKey);
         if (req.method !== 'GET' || !data || !u.searchParams.has('X-Amz-Signature')) return res.writeHead(404).end();
         gets.set(objectKey, (gets.get(objectKey) || 0) + 1);
+        if (redirected.has(objectKey)) return res.writeHead(302, { Location: '/unexpected-redirect' }).end();
         res.writeHead(200, { 'Content-Type': 'image/svg+xml', 'Transfer-Encoding': 'chunked' });
         return res.end(data, 'binary');
     });
@@ -119,6 +126,13 @@ const close = server => new Promise(resolve => server.close(resolve));
         assert.equal(authorized.headers.get('access-control-allow-origin'), null);
         assert.equal((await fetchItem(mystery, '?exp=1&sig=invalid&w=128&fmt=webp')).status, 404);
         assert.equal(gets.get(mystery.key), undefined, 'no private byte prefetch or cache warming');
+
+        // A signed storage URL does not confer trust on any subsequent destination.
+        const bouncing = await create('inventory', 'public');
+        redirected.add(bouncing.key);
+        assert.equal((await fetchItem(bouncing)).status, 302, 'preserve the original download fallback');
+        assert.equal(gets.get(bouncing.key), 1, 'tried the signed placement once');
+        assert.equal(followedRedirects, 0, 'server never follows a provider redirect');
 
         // The remote store cannot substitute a different object under a verified key.
         const wrongBytes = await create('inventory', 'public');
