@@ -388,6 +388,25 @@ const http = require('http');
         assert.strictEqual((await get('/aggregate?scope=site&days=7&people=1')).json.people, undefined, 'site scope does not answer it');
     });
 
+    await check('chat: a post is a chatter, an open-only visit a lurker; a post adds no public view', async () => {
+        const now = Date.now();
+        const who = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ';
+        const room = (session, how, seconds, at, ip) => recordAt('chat', 'room', 'room1', how, seconds, session, { now: at, ip, creator: who, start: how === 'open' });
+        await room('chat_chatter_1', 'open', 5, now, '10.9.6.2');
+        await room('chat_chatter_1', 'chat', 1, now + 1000, '10.9.6.2');
+        await room('chat_chatter_1', 'chat', 1, now + 2000, '10.9.6.2');
+        for (let i = 1; i <= 4; i++) await room(`chat_lurker_${i}`, 'open', 5, now, `10.9.6.${i}`);
+        const item = (await getAuthed('/aggregate?scope=item&service=chat&kind=room&id=room1&days=7&real=1&people=1', SERVICE)).json;
+        assert.strictEqual(item.people.total, 5);
+        assert.deepStrictEqual(item.people.chat, { chatters: 1, lurkers: 4 }, 'one poster and four open-only visitors');
+        const refsQ = (r) => `/counts?refs=${encodeURIComponent(JSON.stringify([r]))}`;
+        const real = (await getAuthed(`${refsQ({ service: 'chat', kind: 'room', id: 'room1' })}&real=1`, SERVICE)).json.counts['chat:room:room1'];
+        assert.strictEqual(real.real.chats, 1, 'two posts in one visit are one chatter-day');
+        assert.strictEqual(real.real.opens, 5, 'the five opens; the posts added no public view or open');
+        assert.strictEqual(real.real.engaged, 1, 'the poster engaged at once; open-only visitors stayed under 60 s');
+        assert.strictEqual((await get(refsQ({ service: 'chat', kind: 'room', id: 'room1' }))).json.counts['chat:room:room1'].real, undefined, 'chats is a real-only number: no real block publicly');
+    });
+
     await check('privacy: no IP, user agent or raw session id is stored', async () => {
         const raw = db.getDb();
         const rows = [

@@ -18,7 +18,8 @@
  *        &by_agent=1               (scope=item for one item, or scope=creator&id=) adds bots: [{ agent, views }], real only
  *        &by_hour=1                (scope=item for one item, or scope=creator&id=) adds hours: [{ hour, views, engaged }]
  *                                  for the last 48 UTC hours, zero-filled; real views only, real only
- *        &people=1                 (scope=item for one item, scope=creator&id= for one creator, or
+ *        &people=1                 (with service=chat also people.chat {chatters, lurkers} for the window;
+ *                                  scope=item for one item, scope=creator&id= for one creator, or
  *                                  scope=creator without id for the network-wide answer, a service or
  *                                  admin only) adds people: { total, new, returning }
  *                                  for the window, or { total, hidden: true } below 5 people; real only
