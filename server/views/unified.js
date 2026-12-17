@@ -51,6 +51,7 @@ const BOT_UA = /bot\b|crawl|spider|slurp|facebookexternalhit|preview|discordbot|
 const SERVICE_RE = /^[a-z][a-z0-9-]{1,39}$/;
 const KIND_RE = /^[a-z][a-z0-9_]{1,39}$/;
 const SESSION_RE = /^[A-Za-z0-9._~-]{8,128}$/;
+const SUBJECT_RE = /^[a-z]{2,5}_[0-9A-HJKMNP-TV-Z]{26}$/;   // a person's subject, asserted by a service (record's actFor)
 const MEDIA_KINDS = new Set(['vod', 'clip', 'recording']);
 const HOWS = new Set(['impression', 'preview', 'open', 'watch', 'live', 'bot']);
 // The public count: one per person and kind of seeing per gap. A watch or live event adds one only when it says
@@ -117,6 +118,10 @@ function normalizeEvent(input) {
     if (input.session != null) {
         if (!SESSION_RE.test(String(input.session))) return { ok: false, error: 'session' };
         event.session = String(input.session);
+    }
+    if (input.subject != null) {
+        if (!SUBJECT_RE.test(String(input.subject))) return { ok: false, error: 'subject' };
+        event.subject = String(input.subject);
     }
     return { ok: true, event };
 }
@@ -421,9 +426,10 @@ function botName(ua) {
  * Record a batch of raw events. → { results: [{ accepted, counted, engaged, public, reason? }] }
  * Invalid events are refused one by one; a caller never learns whether an item exists. A bot's events add to the
  * public views only; `how: 'bot'` (a site server saying a crawler fetched the item's page) is accepted from a
- * first-party service only (`service: true`).
+ * first-party service only (`service: true`). An event's `subject` names the person it was for, trusted only
+ * from such a service holding media.views.record (`actFor`, the API checks the token's cap claim).
  */
-async function record(rawEvents, { req, now = Date.now(), service = false } = {}) {
+async function record(rawEvents, { req, now = Date.now(), service = false, actFor = false } = {}) {
     const list = Array.isArray(rawEvents) ? rawEvents : [rawEvents];
     if (!list.length || list.length > MAX_BATCH) return { error: 'views.batch_size' };
     const ua = String((req && req.get('user-agent')) || '');
@@ -442,7 +448,12 @@ async function record(rawEvents, { req, now = Date.now(), service = false } = {}
                 continue;
             }
             if (isBot) { results.push({ accepted: true, ...(await recordBot(v.event.ref, botName(ua), now)) }); continue; }
-            const who = await actorFor(req, v.event.session);
+            // A first-party service recording for a person it acted for (Community's reply-as-chat): the
+            // event's subject is the actor, but only when the caller holds media.views.record (api.js
+            // passes actFor); without it the subject is ignored and the request's own actor (or none) stands.
+            let who = null;
+            if (actFor && v.event.subject) who = { actor: await actorHash('person', v.event.subject), person: true };
+            if (!who) who = await actorFor(req, v.event.session);
             if (!who) { results.push({ accepted: false, counted: false, engaged: false, public: false, reason: 'session' }); continue; }
             if (overBudget(_hits, `actor:${who.actor}`, RATE_PER_MIN, now)) {
                 results.push({ accepted: false, counted: false, engaged: false, public: false, reason: 'rate-limited' });

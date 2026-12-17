@@ -45,8 +45,8 @@ const http = require('http');
     };
     // Tokens: the real numbers go to the creator, an admin or a service (server/views/api.js callerOf).
     const auth = require('../server/auth');
-    const SERVICE = 'svc_token_for_tests_0001', CREATOR = 'creator_token_for_tests_01', ADMIN = 'admin_token_for_tests_0001', OTHER = 'other_token_for_tests_0001';
-    auth.verifyServiceToken = async (t) => (t === SERVICE ? { sub: 'service:live' } : null);
+    const SERVICE = 'svc_token_for_tests_0001', CREATOR = 'creator_token_for_tests_01', ADMIN = 'admin_token_for_tests_0001', OTHER = 'other_token_for_tests_0001', RECORDER = 'recorder_token_for_tests_01';
+    auth.verifyServiceToken = async (t) => (t === SERVICE ? { sub: 'service:live' } : t === RECORDER ? { sub: 'service:community', cap: ['media.views.record'] } : null);
     auth.viewerOf = async (t) => ({ [CREATOR]: { subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', admin: false }, [ADMIN]: { subject: 'usr_admin', admin: true },
         [OTHER]: { subject: 'usr_someone_else', admin: false } })[t] || null;
     const getAuthed = async (q, token) => {
@@ -384,6 +384,25 @@ const http = require('http');
         assert.ok(site.totals.live_now >= 3, 'the bare site total is public open stats');
         assert.ok(site.live_busiest && site.live_busiest.live_now >= 2, 'and it names the busiest live item, never a person');
         assert.ok(!JSON.stringify(site.live_busiest).includes('now_session'), 'never actor ids, only counts');
+    });
+
+    await check('a service with media.views.record records for the person it acted for; without the cap the subject is ignored', async () => {
+        const sub = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPZ';
+        const asSubject = (id, subject) => ({ ref: { service: 'community', kind: 'thread', id: String(id) }, how: 'open', seconds: 65, subject });
+        let r = await postAuthed({ events: [asSubject(707, sub)] }, RECORDER);
+        assert.deepStrictEqual([r.json.results[0].accepted, r.json.results[0].counted, r.json.results[0].engaged], [true, true, true], 'the person counts, engaged, on the service\'s word');
+        const real707 = (await realCounts('community', 'thread', '707')).real;
+        assert.strictEqual(real707.people, 1, 'one person: the asserted subject');
+        assert.strictEqual(real707.engaged, 1);
+        r = await postAuthed({ events: [asSubject(707, sub)] }, RECORDER);
+        assert.strictEqual(r.json.results[0].counted, false, 'the same subject inside the window is the same actor');
+        r = await postAuthed({ events: [asSubject(708, sub)] }, SERVICE);
+        assert.strictEqual(r.json.results[0].accepted, false, 'a service without the cap cannot assert a subject');
+        assert.ok(!(await realCounts('community', 'thread', '708')).real.people, 'and nobody was counted on item 708');
+        r = await postAuthed({ events: [asSubject(709, 'usr_nope')] }, RECORDER);
+        assert.deepStrictEqual([r.json.results[0].accepted, r.json.results[0].reason], [false, 'subject'], 'a subject that is not a subject is refused');
+        r = await post({ events: [asSubject(710, sub)] });
+        assert.strictEqual(r.json.results[0].accepted, false, 'an anonymous caller cannot assert one either');
     });
 
     await check('privacy: no IP, user agent or raw session id is stored', async () => {

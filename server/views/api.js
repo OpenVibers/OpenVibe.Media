@@ -5,7 +5,8 @@
  *
  *   POST /api/v1/views  { events: [view, …] }  (or one view object)   up to 20
  *        view = { ref: { service, kind, id, site?, creator? }, how: impression|preview|open|watch|live, seconds,
- *                 start?, of_seconds?, session? }     (how: bot, with agent, from a first-party service only)
+ *                 start?, of_seconds?, session?, subject? }     (how: bot, with agent, from a first-party service only;
+ *                 subject — the person this was for — only from a service holding media.views.record)
  *        → { results: [{ accepted, counted, engaged, public, reason? }] }   counted = a real view
  *   GET  /api/v1/views/counts?service=&kind=&id=       → { ref, counts }
  *        ?service=&kind=&ids=1,2,3                     → { counts: { "service:kind:id": counts } }
@@ -40,13 +41,14 @@
 const express = require('express');
 const views = require('./unified');
 const auth = require('../auth');
+const { capabilities } = require('openvibe-contracts');
 
 /** Who is asking: { service, subject, admin }. A bad or missing token is a member of the public, never an error. */
 async function callerOf(req) {
     const m = /^Bearer ([A-Za-z0-9._~+/=-]{10,4096})$/.exec(String(req.get('authorization') || ''));
     const anon = { service: false, subject: null, admin: false };
     if (!m) return anon;
-    try { if (await auth.verifyServiceToken(m[1])) return { service: true, subject: null, admin: false }; } catch { /* a person, maybe */ }
+    try { const claims = await auth.verifyServiceToken(m[1]); if (claims) return { service: true, subject: null, admin: false, claims }; } catch { /* a person, maybe */ }
     try { const who = await auth.viewerOf(m[1]); if (who) return { service: false, subject: who.subject, admin: who.admin }; } catch { /* */ }
     return anon;
 }
@@ -75,8 +77,10 @@ router.post('/', async (req, res) => {
     const list = Array.isArray(body) ? body : Array.isArray(body.events) ? body.events : body.ref ? [body] : null;
     if (!list || !list.length) return res.status(400).json({ error: 'Send { events: [ … ] } with at least one view', code: 'views.batch_size' });
     if (list.length > views.MAX_BATCH) return res.status(400).json({ error: `At most ${views.MAX_BATCH} views in one call`, code: 'views.batch_size' });
-    const caller = list.some((e) => e && e.how === 'bot') ? await callerOf(req) : { service: false };
-    const out = await views.record(list, { req, service: caller.service });
+    const caller = list.some((e) => e && (e.how === 'bot' || e.subject != null)) ? await callerOf(req) : { service: false };
+    // A service may record for the person it acted for (an event's subject) only with media.views.record.
+    const actFor = !!(caller.service && capabilities.grants(caller.claims && caller.claims.cap, 'media.views.record'));
+    const out = await views.record(list, { req, service: caller.service, actFor });
     if (out.error) return res.status(400).json({ error: 'At most 20 views in one call', code: out.error });
     return res.json(out);
 });
