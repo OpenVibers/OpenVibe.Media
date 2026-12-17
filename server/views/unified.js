@@ -51,15 +51,15 @@ const BOT_UA = /bot\b|crawl|spider|slurp|facebookexternalhit|preview|discordbot|
 const SERVICE_RE = /^[a-z][a-z0-9-]{1,39}$/;
 const KIND_RE = /^[a-z][a-z0-9_]{1,39}$/;
 const SESSION_RE = /^[A-Za-z0-9._~-]{8,128}$/;
-const SUBJECT_RE = /^[a-z]{2,5}_[0-9A-HJKMNP-TV-Z]{26}$/;   // a person's subject, asserted by a service (record's actFor)
+const SUBJECT_RE = /^[a-z]{2,5}_[0-9A-HJKMNP-TV-Z]{26}$/;   // a person's subject, asserted by a service (record's actForNamespaces)
 const MEDIA_KINDS = new Set(['vod', 'clip', 'recording']);
-const HOWS = new Set(['impression', 'preview', 'open', 'watch', 'live', 'bot']);
+const HOWS = new Set(['impression', 'preview', 'open', 'watch', 'live', 'chat', 'bot']);   // chat: a service recording the person it acted for (Community's reply, subject asserted)
 // The public count: one per person and kind of seeing per gap. A watch or live event adds one only when it says
 // `start` (a play or a replay) or the person has not been counted for WINDOW_MS (a client that never says start).
-const PUBLIC_GAP_MS = { impression: 5 * 60_000, preview: 60_000, open: 60_000, watch: 10_000, live: 60_000 };
+const PUBLIC_GAP_MS = { impression: 5 * 60_000, preview: 60_000, open: 60_000, watch: 10_000, live: 60_000, chat: 60_000 };
 const BOT_GAP_MS = 60 * 60_000;
 // The real count: seconds of actually watching (or staying, for a page or a room) before a person counts.
-const REAL_SECONDS = { preview: 10, open: 5, watch: 3, live: 5 };
+const REAL_SECONDS = { preview: 10, open: 5, watch: 3, live: 5, chat: 0 };   // acting (replying/posting) counts at once, no seconds to watch
 const ADDR_PEOPLE = 3;                  // anonymous people per address, item and day ("count a few views on same IP")
 const AGENT_RE = /^[A-Za-z0-9 ._-]{1,40}$/;
 const COUNTERS = ['views', 'impressions', 'previews', 'opens', 'plays', 'bot_views', 'watched', 'people', 'engaged', 'completed', 'watch_seconds'];
@@ -254,7 +254,7 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
         const plays = how === 'watch' || how === 'live';
 
         // The public count.
-        let pub = (how === 'open' ? seconds >= 0 : seconds >= 1) && since(prior && prior.last_public_ms) >= PUBLIC_GAP_MS[how];
+        let pub = (how === 'open' || how === 'chat' ? seconds >= 0 : seconds >= 1) && since(prior && prior.last_public_ms) >= PUBLIC_GAP_MS[how];
         if (pub && plays && !event.start) pub = since(prior && prior.last_public_ms) >= WINDOW_MS;
 
         // The real count.
@@ -275,7 +275,8 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
             }
         }
         const newPerson = real && !(prior && prior.people_ms != null);
-        const engaged = (plays || how === 'open') && seconds >= 1 && !(prior && prior.engaged_ms != null) && watched >= thresholdFor(how, event.of_seconds);
+        const engaged = !(prior && prior.engaged_ms != null)
+            && (how === 'chat' || ((plays || how === 'open') && seconds >= 1 && watched >= thresholdFor(how, event.of_seconds)));
         const completed = how === 'watch' && Number.isFinite(event.of_seconds) && event.of_seconds > 0 && watched >= event.of_seconds * 0.9
             && !(prior && prior.completed_ms != null);
         const spent = how === 'impression' ? 0 : Math.max(0, watched - prevWatched);
@@ -427,9 +428,10 @@ function botName(ua) {
  * Invalid events are refused one by one; a caller never learns whether an item exists. A bot's events add to the
  * public views only; `how: 'bot'` (a site server saying a crawler fetched the item's page) is accepted from a
  * first-party service only (`service: true`). An event's `subject` names the person it was for, trusted only
- * from such a service holding media.views.record (`actFor`, the API checks the token's cap claim).
+ * from such a service holding media.views.record for the event ref's own namespace (`actForNamespaces`,
+ * the caller token's ns claim; the API checks the cap, record() checks the namespace per event).
  */
-async function record(rawEvents, { req, now = Date.now(), service = false, actFor = false } = {}) {
+async function record(rawEvents, { req, now = Date.now(), service = false, actForNamespaces = null } = {}) {
     const list = Array.isArray(rawEvents) ? rawEvents : [rawEvents];
     if (!list.length || list.length > MAX_BATCH) return { error: 'views.batch_size' };
     const ua = String((req && req.get('user-agent')) || '');
@@ -449,10 +451,11 @@ async function record(rawEvents, { req, now = Date.now(), service = false, actFo
             }
             if (isBot) { results.push({ accepted: true, ...(await recordBot(v.event.ref, botName(ua), now)) }); continue; }
             // A first-party service recording for a person it acted for (Community's reply-as-chat): the
-            // event's subject is the actor, but only when the caller holds media.views.record (api.js
-            // passes actFor); without it the subject is ignored and the request's own actor (or none) stands.
+            // event's subject is the actor, but only when the caller holds media.views.record for this
+            // ref's namespace (api.js passes the token's ns claim; the ref's service is its namespace);
+            // outside it the subject is ignored and the request's own actor (or none) stands.
             let who = null;
-            if (actFor && v.event.subject) who = { actor: await actorHash('person', v.event.subject), person: true };
+            if (actForNamespaces && actForNamespaces.includes(v.event.ref.service) && v.event.subject) who = { actor: await actorHash('person', v.event.subject), person: true };
             if (!who) who = await actorFor(req, v.event.session);
             if (!who) { results.push({ accepted: false, counted: false, engaged: false, public: false, reason: 'session' }); continue; }
             if (overBudget(_hits, `actor:${who.actor}`, RATE_PER_MIN, now)) {

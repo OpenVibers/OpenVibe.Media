@@ -81,9 +81,13 @@ router.post('/', async (req, res) => {
     // Only a first-party service holding media.views.record exactly may record for the person it acted
     // for (an event's subject): never a developer-app token (verifyServiceToken accepts those too), never
     // a person's token (that path is service:false), and no wildcard grant counts for another person's name.
-    const actFor = !!(caller.service && caller.claims && !auth.isAppPrincipal(caller.claims)
+    // The namespaces the token may assert people in (its ns claim, from the grant's namespaces):
+    // record() honors an event's subject only when the event's ref service is one of them, so
+    // Community's record grant (ns ['community']) can never assert people on another site's refs.
+    const canActFor = !!(caller.service && caller.claims && !auth.isAppPrincipal(caller.claims)
         && Array.isArray(caller.claims.cap) && caller.claims.cap.includes('media.views.record'));
-    const out = await views.record(list, { req, service: caller.service, actFor });
+    const actForNamespaces = canActFor ? (Array.isArray(caller.claims.ns) ? caller.claims.ns : []) : null;
+    const out = await views.record(list, { req, service: caller.service, actForNamespaces });
     if (out.error) return res.status(400).json({ error: 'At most 20 views in one call', code: out.error });
     return res.json(out);
 });
