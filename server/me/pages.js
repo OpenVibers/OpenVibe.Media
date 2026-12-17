@@ -90,6 +90,11 @@ const CSS = `
   .filters input, .filters select { font: inherit; font-size: .9rem; padding: .4rem .5rem; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--text); max-width: 100%; }
   .filters input { width: 16rem; }
   .filters .go { display: flex; gap: .5rem; flex-direction: row; }
+  @media (max-width: 820px) {
+    .filters div { flex: 1 1 calc(50% - .8rem); }
+    .filters input { width: 100%; }
+  }
+  a.sc-card:focus-visible { outline: 2px solid var(--link, #3b82f6); outline-offset: 2px; }
   .pager { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: .4rem 0 1rem; }
   .empty { color: var(--muted); }
   dl.facts { display: grid; grid-template-columns: max-content 1fr; gap: .3rem 1rem; margin: 0 0 1rem; font-size: .9rem; }
