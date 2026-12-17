@@ -88,6 +88,10 @@ const http = require('http');
 
     const express = require('express');
     const app = express();
+    app.locals.sharing = {
+        shareOf: async (kind, id) => db.get('SELECT * FROM shares WHERE service = ? AND kind = ? AND resource_id = ?', ['media', kind, String(id)]),
+        canView: async () => false,
+    };
     app.use((req, _res, next) => {
         req.cookies = {};
         for (const part of String(req.headers.cookie || '').split(';')) {
@@ -129,7 +133,7 @@ const http = require('http');
     assert.match(owner.headers['cache-control'], /private/, 'a private track is never cached');
 
     // ── Languages probe + page emit: exactly AI's languages, source default ──
-    const langs = await captions.languagesForRecord(record, { cookies: {} });
+    const langs = await captions.languagesForRecord('vod', record, { cookies: {}, app });
     assert.deepStrictEqual(langs.map((e) => [e.lang, e.isDefault]), [['en', true], ['es', false]], `probe lists stored languages with the source default (${JSON.stringify(langs)})`);
     const pageRecord = { id: vodId, app_id: 'media', title: 'Captioned upload', file_path: '/x/v.mp4', is_public: 1, visibility: 'public', duration_seconds: 60 };
     const withTracks = pages.renderWatchPage('vod', pageRecord, null, langs);
@@ -137,7 +141,26 @@ const http = require('http');
     assert.ok(withTracks.includes(`<track kind="subtitles" srclang="es" label="Spanish" src="https://media.test/v/${vodId}/captions.vtt?lang=es">`), 'the translation track element');
     assert.ok(!pages.renderWatchPage('vod', pageRecord).includes('kind="subtitles"'), 'without a probe (crawl render) no track is advertised');
 
-    console.log('captions-track: vtt render, translation + source serving, missing 404, private forwarded-owner rule, languages probe + page emit');
+    // ── Same numeric id, different object (Review 5): caches key by object_id, never row id ──
+    const clip = await db.createClip({ app_id: 'media', user_id: 3, title: 'Same numeric id clip', visibility: 'public', duration_seconds: 30 });
+    const clipId0 = Number(clip.lastInsertRowid);
+    if (clipId0 !== vodId) await db.run('UPDATE clips SET id = ? WHERE id = ?', [vodId, clipId0]);
+    const clipRecord = await db.getClipById(vodId);
+    assert.ok(clipRecord && clipRecord.object_id && clipRecord.object_id !== record.object_id, 'clip shares the numeric id, not the object id');
+    tracks.set(`${clipRecord.object_id}|de`, { source_lang: 'de', segments: [{ from: 0, to: 1, text: 'Hallo' }] });
+    assert.deepStrictEqual((await captions.languagesForRecord('clip', clipRecord, { cookies: {}, app })).map((e) => e.lang), ['de'], 'the clip probe sees only its own languages');
+    assert.deepStrictEqual((await captions.languagesForRecord('vod', record, { cookies: {}, app })).map((e) => e.lang), ['en', 'es'], 'the vod probe is uncontaminated');
+
+    // ── Share tightened after caching (Review 5): the cached track must not leak ──
+    await db.run("INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES (?, ?, ?, ?::jsonb, ?)", ['media', 'vod', String(vodId), '{}', 'private']);
+    privateObjects.add(record.object_id);
+    assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`)).status, 404, 'a tightened share is not served from the public cache');
+    const tightenedOwner = await get(`/v/${vodId}/captions.vtt?lang=es`, { cookie: 'ov_token=owner-token' });
+    assert.strictEqual(tightenedOwner.status, 200, 'the owner still gets the tightened track');
+    assert.match(tightenedOwner.headers['cache-control'], /private, no-store/, 'a person-authorized answer is never shared-cacheable');
+    assert.deepStrictEqual(await captions.languagesForRecord('vod', record, { cookies: {}, app }), [], 'the probe also sees the tightened audience');
+
+    console.log('captions-track: vtt render, translation + source serving, missing 404, private forwarded-owner rule, languages probe + page emit, same-id isolation, tightened-share cache refusal');
     server.close(); ai.close();
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

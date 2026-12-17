@@ -9,11 +9,15 @@
  * (languagesFor, probed by the page handler and passed into the sync render), so a video
  * with no captions advertises none.
  *
- * Visibility mirrors descriptions.js: public/unlisted items anyone may read (cacheable);
- * a private item only when the viewer carries this site's Network session, forwarded to AI
- * as the caller so AI's own readability check decides — nothing private is cached.
- * AI being unreachable, an unknown language, or no stored track all answer the same 404
- * as a missing media id. Segment times are seconds (the audio-lines translate contract).
+ * Visibility is the WATCH ROUTE's effective share audience (Review 5): the share row where
+ * one exists (public/link/people/private), else the legacy column — never the column alone,
+ * so a share tightened after a track was cached cannot leak through the cache. The audience
+ * is computed before any cache serve; only an effective-public anonymous answer may use or
+ * fill the shared cache, everything restricted or person-authorized is fetched fresh and
+ * answered private, no-store. Who may be served mirrors the bytes route: public/link anyone
+ * with the URL, people only its list or the owner, private only the owner — by app key, user
+ * JWT, signed URL, or a forwarded Network session AI itself accepts. Segment times are
+ * seconds (the audio-lines translate contract).
  */
 'use strict';
 
@@ -34,6 +38,47 @@ function recordVisibility(record) {
     return record.visibility || (record.is_public ? 'public' : 'private');
 }
 
+// Mirrors routes.js canAccessPrivate: the owning app (its API key) or the owning user's JWT,
+// or a short-lived signed URL. (Duplicated deliberately: routes.js's copy is module-local and
+// the watch route is the authority this mirrors; keep the two in step.)
+function ownerAccessOf(record, req, kind) {
+    if (req.authType === 'app' && req.appId === record.app_id) return true;
+    if (req.authType === 'user' && req.userId != null && record.user_id === req.userId) return true;
+    if (kind && req.query && req.query.exp && req.query.sig) {
+        try { return require('../objects/signing').verifyMedia(kind, record.id, req.query.exp, String(req.query.sig)); } catch { return false; }
+    }
+    return false;
+}
+
+/** The effective share audience, computed as serveMediaRecord computes it (share row wins
+ *  over the column; people/private then ask the share list). */
+async function effectiveAudience(kind, record, req) {
+    const visibility = recordVisibility(record);
+    let audience = visibility === 'private' ? 'private' : visibility === 'unlisted' ? 'link' : 'public';
+    let onList = false;
+    const sharing = req && req.app && req.app.locals ? req.app.locals.sharing : null;
+    if (sharing) {
+        try {
+            const share = await sharing.shareOf(kind, record.id);
+            if (share && ['public', 'link', 'people', 'private'].includes(share.audience)) audience = share.audience;
+            if (audience === 'people' || audience === 'private') onList = await sharing.canView(kind, record.id, req.shareClaims);
+        } catch (err) { console.warn('[Captions] share audience:', err.message); }
+    }
+    return { audience, onList: !!onList, ownerAccess: ownerAccessOf(record, req, kind) };
+}
+
+function mayServeTrack(gate, req) {
+    if (gate.audience === 'public' || gate.audience === 'link') return true;
+    if (gate.audience === 'people') return gate.onList || gate.ownerAccess;
+    return gate.ownerAccess || !!cookieToken(req);   // private: AI accepts or refuses the forwarded session
+}
+
+/** Fetch credentials for an authorized reader: a share-list member who is not the owner is
+ *  authorized by Media's gate, so AI is asked as the service; everyone else as themselves. */
+function fetchOptsFor(gate) {
+    return gate.audience === 'people' && gate.onList && !gate.ownerAccess ? { serviceOnly: true } : undefined;
+}
+
 function cookieToken(req) {
     const token = req && req.cookies && req.cookies.ov_token;
     return typeof token === 'string' && token.length > 0 && token.length < 4096 ? token : null;
@@ -50,8 +95,8 @@ function aiBase() {
 
 /** The viewer's own session forwarded (AI checks readability as that person), else Media's
  *  service token (the orientation detector's pattern). Null when neither exists. */
-async function aiHeaders(req) {
-    const person = cookieToken(req);
+async function aiHeaders(req, opts) {
+    const person = opts && opts.serviceOnly ? null : cookieToken(req);
     if (person) return { Authorization: `Bearer ${person}` };
     try {
         const config = require('../config');
@@ -71,10 +116,10 @@ async function aiHeaders(req) {
 }
 
 /** One AI captions read ({found, segments, langs} or null when unreachable/refused). */
-async function fromAi(objectId, lang, req, timeoutMs) {
+async function fromAi(objectId, lang, req, timeoutMs, fetchOpts) {
     const base = aiBase();
     if (!base || !objectId) return null;
-    const headers = await aiHeaders(req);
+    const headers = await aiHeaders(req, fetchOpts);
     if (!headers) return null;
     try {
         const res = await fetch(`${base}/v1/audio/captions`, {
@@ -129,17 +174,18 @@ function langLabel(lang) {
  * track (its stored source_lang is itself) is default; else the first. Probed with the
  * caller's credentials and cached 60 s for public items without a caller token.
  */
-async function languagesForRecord(record, req) {
+async function languagesForRecord(kind, record, req) {
     const objectId = record && record.object_id;
     if (!objectId) return [];
-    const isPrivate = recordVisibility(record) === 'private';
-    const mayUseCache = !isPrivate && !cookieToken(req);
-    const key = `${record.id}`;
+    const gate = await effectiveAudience(kind, record, req);
+    if (!mayServeTrack(gate, req)) return [];
+    const mayUseCache = gate.audience === 'public' && !cookieToken(req);
+    const key = objectId;
     if (mayUseCache) {
         const hit = _langCache.get(key);
         if (hit && Date.now() - hit.at < LANG_CACHE_TTL_MS) return hit.langs;
     }
-    const data = await fromAi(objectId, 'en', req, 2500);
+    const data = await fromAi(objectId, 'en', req, 2500, fetchOptsFor(gate));
     const raw = data && Array.isArray(data.langs) ? data.langs : [];
     const langs = raw
         .filter((e) => e && cleanLang(e.lang))
@@ -164,29 +210,31 @@ async function handle(kind, req, res) {
     if (!Number.isInteger(id) || id <= 0) return notFound(res);
     const record = kind === 'clip' ? await db.getClipById(id) : await db.getVodById(id);
     if (!record || !record.object_id) return notFound(res);
-    const isPrivate = recordVisibility(record) === 'private';
-    if (isPrivate && !cookieToken(req)) return notFound(res);
+    // The audience gate runs BEFORE any cache serve (Review 5): a track cached while the item
+    // was public must not leak after its share is tightened.
+    const gate = await effectiveAudience(kind, record, req);
+    if (!mayServeTrack(gate, req)) return notFound(res);
 
     let lang = cleanLang(req.query && req.query.lang);
-    const mayUseCache = !isPrivate && !cookieToken(req);
-    const cacheKeyFor = (l) => `${kind}:${id}:${l}`;
+    const mayUseCache = gate.audience === 'public' && !cookieToken(req);
+    const cacheKeyFor = (l) => `${record.object_id}:${l}`;
     if (!lang) {
         // No language asked: the source track AI reports, nothing invented.
-        const langs = await languagesForRecord(record, req);
+        const langs = await languagesForRecord(kind, record, req);
         const def = langs.find((e) => e.isDefault) || langs[0];
         if (!def) return notFound(res);
         lang = def.lang;
     }
     if (mayUseCache) {
         const hit = _cache.get(cacheKeyFor(lang));
-        if (hit && Date.now() - hit.at < CACHE_TTL_MS) return send(res, hit.vtt, false);
+        if (hit && Date.now() - hit.at < CACHE_TTL_MS) return send(res, hit.vtt, true);   // cache serves only exist on the public-anon path
         if (_inFlight.has(cacheKeyFor(lang))) {
             const vtt = await _inFlight.get(cacheKeyFor(lang));
-            return vtt ? send(res, vtt, false) : notFound(res);
+            return vtt ? send(res, vtt, true) : notFound(res);
         }
     }
     const pending = (async () => {
-        const data = await fromAi(record.object_id, lang, req);
+        const data = await fromAi(record.object_id, lang, req, undefined, fetchOptsFor(gate));
         if (!data || !data.found) return null;
         return renderVtt(data.segments);
     })();
@@ -203,16 +251,16 @@ async function handle(kind, req, res) {
         }
         _cache.set(cacheKeyFor(lang), { at: Date.now(), vtt });
     }
-    return send(res, vtt, isPrivate);
+    return send(res, vtt, mayUseCache);
 }
 
-function send(res, vtt, isPrivate) {
+function send(res, vtt, cachePublic) {
     res.set({
         'Content-Type': 'text/vtt; charset=utf-8',
-        'Cache-Control': isPrivate ? 'private, no-store' : 'public, max-age=60',
+        'Cache-Control': cachePublic ? 'public, max-age=60' : 'private, no-store',
         'X-Content-Type-Options': 'nosniff',
     });
     return res.send(vtt);
 }
 
-module.exports = { handle, languagesForRecord, renderVtt, cleanLang, CACHE_TTL_MS };
+module.exports = { handle, languagesForRecord, effectiveAudience, renderVtt, cleanLang, CACHE_TTL_MS };

@@ -300,7 +300,7 @@ async function serveMediaRecord(kind, record, req, res) {
         // still shows its view_count, and the store is where the new API's views and engagement land.
         record.counts = await require('../views/unified').countsFor({ service: 'media', kind, id: String(record.id) });
         res.set('Cache-Control', cache.htmlHeaders(visibility === 'public' ? { maxAge: 60, swr: 0 } : { private: true }));
-        const captionLangs = await require('./captions').languagesForRecord(record, req).catch(() => []);
+        const captionLangs = await require('./captions').languagesForRecord(kind, record, req).catch(() => []);
         return res.type('html').send(pages.renderWatchPage(kind, record, await require('../objects/readiness').forRow(record), captionLangs));
     }
     if (drill.refuseBytes(res)) return;
@@ -506,8 +506,8 @@ const captionsRoute = (kind) => async (req, res) => {
         if (!res.headersSent) res.status(500).json({ error: 'Failed to load the captions' });
     }
 };
-router.get('/v/:id/captions.vtt', optionalIdentity, captionsRoute('vod'));
-router.get('/c/:id/captions.vtt', optionalIdentity, captionsRoute('clip'));
+router.get('/v/:id/captions.vtt', optionalIdentity, sharingLib.attachViewer, captionsRoute('vod'));
+router.get('/c/:id/captions.vtt', optionalIdentity, sharingLib.attachViewer, captionsRoute('clip'));
 
 // ── Share card (og:image default) ────────────────────────────
 router.get('/og-image.png', (req, res) => {
