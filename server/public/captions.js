@@ -26,6 +26,7 @@
 'use strict';
 
 const db = require('../db/database');
+const drill = require('../drill');
 
 const CACHE_TTL_MS = 60_000;
 const LANG_CACHE_TTL_MS = 60_000;
@@ -77,20 +78,22 @@ function mayServeTrack(gate, req) {
     return gate.ownerAccess || !!cookieToken(req);   // private: AI accepts or refuses the forwarded session
 }
 
-/** Does the current Media object's MODERATION state bar a non-owner read right now (Review 6)?
- *  Mirrors the public_url rule in objects/model.js: a review that is pending/hidden/quarantined
- *  or a barred category closes the object's public presence, and a deleted object is gone.
- *  Deliberately moderation-only: lifecycle faults of the bytes pipeline do not close captions
- *  the watch route still serves, and a missing object row falls back to the legacy/share gate. */
+/** Is a non-owner read barred by the CURRENT Media object right now (Reviews 6-7)?
+ *  Authoritative eligibility, mirroring objects/model.js's public_url rule: a missing object
+ *  row, a private object, a sandbox tenant, a pending/hidden/quarantined review, a barred
+ *  category, or a deleted object all bar. Bytes-pipeline lifecycle faults short of deletion
+ *  still do not close captions the watch route serves. Fails closed. */
 const BARRED_CATEGORIES = new Set(['sex_acts', 'minor_sexual']);
 async function objectBlocksAnon(record, ownerAccess) {
     if (ownerAccess || !record || !record.object_id) return false;
     try {
-        const obj = await db.get('SELECT lifecycle_status, review_status, review_category, deleted_at FROM media_objects WHERE id = ?', [record.object_id]);
-        if (!obj) return false;
+        const obj = await db.get('SELECT app_id, visibility, lifecycle_status, review_status, review_category, deleted_at FROM media_objects WHERE id = ?', [record.object_id]);
+        if (!obj) return true;   // no authoritative object: nothing may be served from cache or AI under its id
         if (obj.deleted_at || obj.lifecycle_status === 'deleted') return true;
+        if (obj.visibility === 'private') return true;
         if (obj.review_status && obj.review_status !== 'clear') return true;
         if (BARRED_CATEGORIES.has(obj.review_category)) return true;
+        if (await db.isSandboxTenant(obj.app_id)) return true;
     } catch (err) { console.warn('[Captions] object state:', err.message); return true; }
     return false;
 }
@@ -197,6 +200,7 @@ function langLabel(lang) {
  * caller's credentials and cached 60 s for public items without a caller token.
  */
 async function languagesForRecord(kind, record, req) {
+    if (drill.enabled) return [];   // offline in drill mode: no AI probe (Review 7)
     const objectId = record && record.object_id;
     if (!objectId) return [];
     const gate = await effectiveAudience(kind, record, req);
@@ -229,6 +233,7 @@ async function languagesForRecord(kind, record, req) {
 }
 
 async function handle(kind, req, res) {
+    if (drill.enabled) return notFound(res);   // offline in drill mode: no AI fetch, no cached serve (Review 7)
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) return notFound(res);
     const record = kind === 'clip' ? await db.getClipById(id) : await db.getVodById(id);

@@ -163,6 +163,17 @@ const http = require('http');
     await db.run("UPDATE media_objects SET review_status = 'clear' WHERE id = ?", [record.object_id]);
     assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`)).status, 200, 'a cleared review serves again');
 
+    // ── Authoritative eligibility (Review 7): missing object / private object bar despite public legacy+share ──
+    await db.run('UPDATE clips SET object_id = ? WHERE id = ?', ['med_missing00000000000000001', vodId]);
+    assert.strictEqual((await get(`/c/${vodId}/captions.vtt?lang=de`)).status, 404, 'a missing object row bars the warm cache');
+    await db.run('UPDATE clips SET object_id = ? WHERE id = ?', [clipRecord.object_id, vodId]);
+    assert.strictEqual((await get(`/c/${vodId}/captions.vtt?lang=de`)).status, 200, 'the restored object serves again');
+    await db.run("UPDATE media_objects SET visibility = 'private' WHERE id = ?", [record.object_id]);
+    assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`)).status, 404, 'a private object bars even with public legacy row and share');
+    assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`, { cookie: 'ov_token=owner-token' })).status, 200, 'the owner still reads');
+    await db.run("UPDATE media_objects SET visibility = 'public' WHERE id = ?", [record.object_id]);
+    assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`)).status, 200, 'a public object serves again');
+
     // ── Moved into moderation after caching (dot, 06:54): the warm cache must not serve ──
     const clipTrack = await get(`/c/${vodId}/captions.vtt?lang=de`);
     assert.strictEqual(clipTrack.status, 200, 'the clip track serves (and warms the cache)');
@@ -180,7 +191,7 @@ const http = require('http');
     assert.match(tightenedOwner.headers['cache-control'], /private, no-store/, 'a person-authorized answer is never shared-cacheable');
     assert.deepStrictEqual(await captions.languagesForRecord('vod', record, { cookies: {}, app }), [], 'the probe also sees the tightened audience');
 
-    console.log('captions-track: vtt render, translation + source serving, missing 404, private forwarded-owner rule, languages probe + page emit, same-id isolation, object-review refusal, tightened-share cache refusal');
+    console.log('captions-track: vtt render, translation + source serving, missing 404, private forwarded-owner rule, languages probe + page emit, same-id isolation, object-review refusal, authoritative eligibility, tightened-share cache refusal');
     server.close(); ai.close();
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });
