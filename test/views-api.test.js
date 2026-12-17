@@ -369,6 +369,44 @@ const http = require('http');
         assert.ok(!JSON.stringify(out.people).includes('creator_'), 'never actor ids, only counts');
     });
 
+    await check('new vs returning people at network scope: every item, service callers only', async () => {
+        const now = Date.now();
+        const old = now - 10 * 86_400_000;
+        const net = async () => (await getAuthed('/aggregate?scope=creator&days=7&real=1&people=1', SERVICE)).json.people;
+        const before = await net();
+        assert.ok(before && !before.hidden, 'the network total is past the privacy floor');
+        await recordAt('test', 'stream', 'net1', 'live', 5, 'network_new_1', { now, ip: '10.9.5.1', start: true });
+        await recordAt('other', 'post', 'net2', 'watch', 5, 'network_new_2', { now, ip: '10.9.5.2' });
+        await recordAt('test', 'clip', 'net3', 'watch', 5, 'network_returning', { now: old, ip: '10.9.5.3' });
+        await recordAt('media', 'vod', 'net4', 'watch', 5, 'network_returning', { now, ip: '10.9.5.4' });
+        const after = await net();
+        assert.strictEqual(after.total, before.total + 3, 'two new people and one returning person, across three services');
+        assert.strictEqual(after.new, before.new + 2);
+        assert.strictEqual(after.returning, before.returning + 1, 'first seen ten days ago, back today on another service\'s item: returning, counted once');
+        assert.strictEqual((await get('/aggregate?scope=creator&days=7&real=1&people=1')).status, 403, 'network people is a service read, never public');
+        assert.strictEqual((await getAuthed('/aggregate?scope=creator&days=7&real=1&people=1', OTHER)).status, 403, 'nor a person\'s');
+        assert.strictEqual((await get('/aggregate?scope=site&days=7&people=1')).json.people, undefined, 'site scope does not answer it');
+    });
+
+    await check('chat: a post is a chatter, an open-only visit a lurker; a post adds no public view', async () => {
+        const now = Date.now();
+        const who = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ';
+        const room = (session, how, seconds, at, ip) => recordAt('chat', 'room', 'room1', how, seconds, session, { now: at, ip, creator: who, start: how === 'open' });
+        await room('chat_chatter_1', 'open', 5, now, '10.9.6.2');
+        await room('chat_chatter_1', 'chat', 1, now + 1000, '10.9.6.2');
+        await room('chat_chatter_1', 'chat', 1, now + 2000, '10.9.6.2');
+        for (let i = 1; i <= 4; i++) await room(`chat_lurker_${i}`, 'open', 5, now, `10.9.6.${i}`);
+        const item = (await getAuthed('/aggregate?scope=item&service=chat&kind=room&id=room1&days=7&real=1&people=1', SERVICE)).json;
+        assert.strictEqual(item.people.total, 5);
+        assert.deepStrictEqual(item.people.chat, { chatters: 1, lurkers: 4 }, 'one poster and four open-only visitors');
+        const refsQ = (r) => `/counts?refs=${encodeURIComponent(JSON.stringify([r]))}`;
+        const real = (await getAuthed(`${refsQ({ service: 'chat', kind: 'room', id: 'room1' })}&real=1`, SERVICE)).json.counts['chat:room:room1'];
+        assert.strictEqual(real.real.chats, 1, 'two posts in one visit are one chatter-day');
+        assert.strictEqual(real.real.opens, 5, 'the five opens; the posts added no public view or open');
+        assert.strictEqual(real.real.engaged, 1, 'the poster engaged at once; open-only visitors stayed under 60 s');
+        assert.strictEqual((await get(refsQ({ service: 'chat', kind: 'room', id: 'room1' }))).json.counts['chat:room:room1'].real, undefined, 'chats is a real-only number: no real block publicly');
+    });
+
     await check('watching now: live heartbeats inside 90 seconds, distinct people, busiest item named', async () => {
         const now = Date.now();
         await recordAt('test', 'stream', 'n1', 'live', 5, 'now_session_a1', { now, ip: '10.9.4.1', start: true });

@@ -21,7 +21,10 @@
  *        &now=1                    adds totals.live_now (distinct people with a live heartbeat in the last
  *                                  90 s) and live_busiest (the item with most of them, counts only); bare
  *                                  site totals are open stats, anything narrower is a real answer only
- *        &people=1                 (scope=item for one item, or scope=creator&id=) adds people: { total, new, returning }
+ *        &people=1                 (with service=chat also people.chat {chatters, lurkers} for the window;
+ *                                  scope=item for one item, scope=creator&id= for one creator, or
+ *                                  scope=creator without id for the network-wide answer, a service or
+ *                                  admin only) adds people: { total, new, returning }
  *                                  for the window, or { total, hidden: true } below 5 people; real only
  *        &offset_days=N            moves the window N days back (the period before); scope=creator without id lists
  *                                  every creator (a service or an admin only)

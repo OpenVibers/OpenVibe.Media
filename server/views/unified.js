@@ -12,7 +12,8 @@
  * Two counts (the owner, 12-16: "two viewer counts kinda like YouTube … Only show real view counts to the creators and
  * admins"; migration 0033):
  *   views    the public number, every time it was seen: an impression (a card half on screen for a second), a hover
- *            preview, a page or room opened, a play or a replay (`start: true`), or a bot. One person adds at most one
+ *            preview, a page or room opened, a play or a replay (`start: true`), or a bot. A chat post (`chat`)
+ *            adds no public view at all: it only marks the poster a chatter in that room. One person adds at most one
  *            per PUBLIC_GAP_MS of each kind; a bot one per hour per item; a plain heartbeat never adds one.
  *   real     watched (a person or anonymous session that actually watched: REAL_SECONDS of it, once per 30 minutes;
  *            at most ADDR_PEOPLE anonymous people per address, item and day), people (distinct, ever), engaged (30 s or
@@ -52,17 +53,17 @@ const SERVICE_RE = /^[a-z][a-z0-9-]{1,39}$/;
 const KIND_RE = /^[a-z][a-z0-9_]{1,39}$/;
 const SESSION_RE = /^[A-Za-z0-9._~-]{8,128}$/;
 const MEDIA_KINDS = new Set(['vod', 'clip', 'recording']);
-const HOWS = new Set(['impression', 'preview', 'open', 'watch', 'live', 'bot']);
+const HOWS = new Set(['impression', 'preview', 'open', 'watch', 'live', 'bot', 'chat']);
 // The public count: one per person and kind of seeing per gap. A watch or live event adds one only when it says
 // `start` (a play or a replay) or the person has not been counted for WINDOW_MS (a client that never says start).
 const PUBLIC_GAP_MS = { impression: 5 * 60_000, preview: 60_000, open: 60_000, watch: 10_000, live: 60_000 };
 const BOT_GAP_MS = 60 * 60_000;
 // The real count: seconds of actually watching (or staying, for a page or a room) before a person counts.
-const REAL_SECONDS = { preview: 10, open: 5, watch: 3, live: 5 };
+const REAL_SECONDS = { preview: 10, open: 5, watch: 3, live: 5, chat: 0 };
 const ADDR_PEOPLE = 3;                  // anonymous people per address, item and day ("count a few views on same IP")
 const AGENT_RE = /^[A-Za-z0-9 ._-]{1,40}$/;
-const COUNTERS = ['views', 'impressions', 'previews', 'opens', 'plays', 'bot_views', 'watched', 'people', 'engaged', 'completed', 'watch_seconds'];
-const REAL_FIELDS = ['impressions', 'previews', 'opens', 'plays', 'bot_views', 'watched', 'people', 'engaged', 'completed', 'watch_seconds'];
+const COUNTERS = ['views', 'impressions', 'previews', 'opens', 'plays', 'bot_views', 'watched', 'people', 'engaged', 'completed', 'watch_seconds', 'chats'];
+const REAL_FIELDS = ['impressions', 'previews', 'opens', 'plays', 'bot_views', 'watched', 'people', 'engaged', 'completed', 'watch_seconds', 'chats'];
 const PEOPLE_MILESTONES = [10, 100, 1000, 10000];
 
 const iso = (ms) => new Date(ms).toISOString();
@@ -242,14 +243,14 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
     const itemKey = keyOf(ref);
     return await db.getDb().tx(async () => {
         const prior = await db.get(
-            `SELECT last_view_ms, last_public_ms, people_ms, completed_ms, watched_seconds, engaged_ms, live, furthest_bucket
+            `SELECT last_view_ms, last_public_ms, people_ms, completed_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms
              FROM content_view_actors WHERE service = ? AND kind = ? AND item_id = ? AND actor = ?`,
             [ref.service, ref.kind, ref.id, actor]);
         const since = (v) => (v == null ? Infinity : now - Number(v));
         const plays = how === 'watch' || how === 'live';
 
-        // The public count.
-        let pub = (how === 'open' ? seconds >= 0 : seconds >= 1) && since(prior && prior.last_public_ms) >= PUBLIC_GAP_MS[how];
+        // The public count. A chat post is never one: posting in a room you opened adds no view.
+        let pub = how !== 'chat' && (how === 'open' ? seconds >= 0 : seconds >= 1) && since(prior && prior.last_public_ms) >= PUBLIC_GAP_MS[how];
         if (pub && plays && !event.start) pub = since(prior && prior.last_public_ms) >= WINDOW_MS;
 
         // The real count.
@@ -270,10 +271,16 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
             }
         }
         const newPerson = real && !(prior && prior.people_ms != null);
-        const engaged = (plays || how === 'open') && seconds >= 1 && !(prior && prior.engaged_ms != null) && watched >= thresholdFor(how, event.of_seconds);
+        // A post engages at once (the poster is a chatter, however briefly they stayed); anything else
+        // engages by staying (watched >= the kind's threshold), once per person.
+        const engaged = how === 'chat'
+            ? !(prior && prior.engaged_ms != null)
+            : (plays || how === 'open') && seconds >= 1 && !(prior && prior.engaged_ms != null) && watched >= thresholdFor(how, event.of_seconds);
+        // Distinct chatters that day: a post counts once per actor per day (chat_ms is the previous post's day).
+        const chattedToday = how === 'chat' && !(prior && prior.chat_ms != null && dayOf(Number(prior.chat_ms)) === day);
         const completed = how === 'watch' && Number.isFinite(event.of_seconds) && event.of_seconds > 0 && watched >= event.of_seconds * 0.9
             && !(prior && prior.completed_ms != null);
-        const spent = how === 'impression' ? 0 : Math.max(0, watched - prevWatched);
+        const spent = how === 'impression' || how === 'chat' ? 0 : Math.max(0, watched - prevWatched);
 
         // The watch-time curve (Task 10): a real viewer's furthest 5 % bucket of the item's length, from watch events
         // with of_seconds only (never live, previews or opens). Each person is in one bucket and moves when they go
@@ -288,8 +295,8 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
         const movedBucket = bucket !== prevBucket;
 
         await db.run(`INSERT INTO content_view_actors (service, kind, item_id, actor, first_ms, last_view_ms, last_public_ms, people_ms,
-                    completed_ms, last_seen_ms, watched_seconds, engaged_ms, live, furthest_bucket)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    completed_ms, last_seen_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(service, kind, item_id, actor) DO UPDATE SET
                     last_view_ms = COALESCE(excluded.last_view_ms, content_view_actors.last_view_ms),
                     last_public_ms = COALESCE(excluded.last_public_ms, content_view_actors.last_public_ms),
@@ -298,6 +305,7 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
                     last_seen_ms = excluded.last_seen_ms,
                     watched_seconds = GREATEST(content_view_actors.watched_seconds, excluded.watched_seconds),
                     engaged_ms = COALESCE(content_view_actors.engaged_ms, excluded.engaged_ms),
+                    chat_ms = CASE WHEN ? THEN excluded.chat_ms ELSE content_view_actors.chat_ms END,
                     live = CASE WHEN ? THEN true ELSE content_view_actors.live END,
                     furthest_bucket = CASE
                         WHEN excluded.furthest_bucket IS NULL THEN content_view_actors.furthest_bucket
@@ -305,7 +313,7 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
                             THEN excluded.furthest_bucket
                         ELSE content_view_actors.furthest_bucket END`,
         [ref.service, ref.kind, ref.id, actor, now, real ? now : null, pub ? now : null, newPerson ? now : null,
-            completed ? now : null, now, watched, engaged ? now : null, how === 'live', bucket, how === 'live']);
+            completed ? now : null, now, watched, engaged ? now : null, how === 'live', bucket, how === 'chat' ? now : null, how === 'chat', how === 'live']);
 
         if (movedBucket) {
             if (prevBucket != null) {
@@ -336,6 +344,7 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
             engaged: engaged ? 1 : 0,
             completed: completed ? 1 : 0,
             watch_seconds: spent,
+            chats: chattedToday ? 1 : 0,
         }, { creator, livePeak }, now);
 
         const subject = { type: ref.kind, id: ref.id };
@@ -656,38 +665,70 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
             answer.hours.push({ hour, views: n(r && r.views), engaged: n(r && r.engaged) });
         }
     }
-    // New vs returning people (Task D; no migration): real answers only, item or one creator scope, counts only,
-    // hidden below 5 people (the same privacy floor as the retention curve).
-    if (people && real && (oneItem || oneCreator)) {
+    // New vs returning people (Task D; no migration): real answers only, item, one creator or network scope,
+    // counts only, hidden below 5 people (the same privacy floor as the retention curve). Network scope is
+    // scope=creator without an id, which the route allows to a service or an admin only: the same split across
+    // every item, grouped by actor, earliest first watch decides new vs returning.
+    const networkCreator = scope === 'creator' && (id == null || id === '');
+    if (people && real && (oneItem || oneCreator || networkCreator)) {
         const fromMs = Date.parse(`${from}T00:00:00.000Z`);
         const toMs = Date.parse(`${to}T00:00:00.000Z`) + 86_400_000;
         let row;
         if (oneItem) {
             row = await db.get(
                 `SELECT COUNT(*) AS total,
-                        SUM(CASE WHEN first_ms >= ? AND first_ms < ? THEN 1 ELSE 0 END) AS new_people
+                        SUM(CASE WHEN first_ms >= ? AND first_ms < ? THEN 1 ELSE 0 END) AS new_people,
+                        SUM(CASE WHEN chat_ms >= ? AND chat_ms < ? THEN 1 ELSE 0 END) AS chatters
                  FROM content_view_actors
                  WHERE service = ? AND kind = ? AND item_id = ? AND last_view_ms >= ? AND last_view_ms < ?`,
-                [fromMs, toMs, String(service || ''), String(kind || ''), String(id || ''), fromMs, toMs]);
+                [fromMs, toMs, fromMs, toMs, String(service || ''), String(kind || ''), String(id || ''), fromMs, toMs]);
+        } else if (networkCreator) {
+            const aw = ['1 = 1'];
+            const ap = [];
+            if (service) { aw.push('a.service = ?'); ap.push(String(service)); }
+            if (kind) { aw.push('a.kind = ?'); ap.push(String(kind)); }
+            if (item_id != null && item_id !== '') { aw.push('a.item_id = ?'); ap.push(String(item_id)); }
+            row = await db.get(
+                `WITH actors AS (
+                     SELECT a.actor, MIN(a.first_ms) AS first_ms,
+                            MAX(CASE WHEN a.last_view_ms >= ? AND a.last_view_ms < ? THEN 1 ELSE 0 END) AS seen,
+                            MAX(CASE WHEN a.chat_ms >= ? AND a.chat_ms < ? THEN 1 ELSE 0 END) AS chatted
+                     FROM content_view_actors a
+                     WHERE ${aw.join(' AND ')}
+                     GROUP BY a.actor
+                 )
+                 SELECT COUNT(*) AS total,
+                        SUM(CASE WHEN first_ms >= ? AND first_ms < ? THEN 1 ELSE 0 END) AS new_people,
+                        SUM(CASE WHEN chatted = 1 THEN 1 ELSE 0 END) AS chatters
+                 FROM actors WHERE seen = 1`,
+                [fromMs, toMs, fromMs, toMs, ...ap, fromMs, toMs]);
         } else {
             row = await db.get(
                 `WITH creator_items AS (
                      SELECT DISTINCT service, kind, item_id FROM content_view_days WHERE creator_subject = ?
                  ), actors AS (
                      SELECT a.actor, MIN(a.first_ms) AS first_ms,
-                            MAX(CASE WHEN a.last_view_ms >= ? AND a.last_view_ms < ? THEN 1 ELSE 0 END) AS seen
+                            MAX(CASE WHEN a.last_view_ms >= ? AND a.last_view_ms < ? THEN 1 ELSE 0 END) AS seen,
+                            MAX(CASE WHEN a.chat_ms >= ? AND a.chat_ms < ? THEN 1 ELSE 0 END) AS chatted
                      FROM content_view_actors a
                      JOIN creator_items ci ON ci.service = a.service AND ci.kind = a.kind AND ci.item_id = a.item_id
                      GROUP BY a.actor
                  )
                  SELECT COUNT(*) AS total,
-                        SUM(CASE WHEN first_ms >= ? AND first_ms < ? THEN 1 ELSE 0 END) AS new_people
+                        SUM(CASE WHEN first_ms >= ? AND first_ms < ? THEN 1 ELSE 0 END) AS new_people,
+                        SUM(CASE WHEN chatted = 1 THEN 1 ELSE 0 END) AS chatters
                  FROM actors WHERE seen = 1`,
-                [String(id), fromMs, toMs, fromMs, toMs]);
+                [String(id), fromMs, toMs, fromMs, toMs, fromMs, toMs]);
         }
         const total = n(row && row.total);
         const fresh = n(row && row.new_people);
         answer.people = total < 5 ? { total, hidden: true } : { total, new: fresh, returning: total - fresh };
+        // Chat rooms (12-16): of the people seen in the window, chatters posted in it (chat_ms inside the
+        // window) and lurkers only opened. Answered only for service=chat queries; the floor above hides it too.
+        if (service === 'chat' && total >= 5) {
+            const chatters = n(row && row.chatters);
+            answer.people.chat = { chatters, lurkers: total - chatters };
+        }
     }
     // Watching now (12-16, the owner: people watching live right now across every site): distinct actors with a
     // live heartbeat inside LIVE_WINDOW_MS (90 s, the same window live_peak is raised from). Counts only, never
