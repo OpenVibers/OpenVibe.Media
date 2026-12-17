@@ -228,45 +228,33 @@ Research behind the choices (2026-10-27):
 
 ## Historical broadcast merge dry run (D17)
 
-This operator-only report proposes groupings for finalized Live VODs in the last 30 UTC days. It never opens a database or
-calls a service and has no apply mode. Take a read-only export first; the report does not inspect media bytes or decide
-whether accounts, permissions, watch URLs, or replay are safe to migrate. Use a restricted file; even pseudonymous ids
-and times can be sensitive. Do not attach private VOD examples to a public PR.
-
-1. At a recorded UTC cutoff, read Live's authoritative stream history and Media's finalized legacy VODs with read-only
-   credentials (operator-managed). Join Media `vods.stream_id` to the verified Live history id, not display name, title,
-   or ingest token. Resolve stable owner and producer scopes in Live; distinguish simultaneous slots. Use verified
-   capture bounds, not upload time or an unverified duration estimate. Derive `already_grouped` from membership in
-   `media_recording_parts` or `media_broadcast_parts`. Export finalized records only; active or incomplete sources
-   must not be represented as continuous.
-2. Normalize to the JSON below. Include all finalized parts with usable identity and capture bounds for each included
-   producer scope (including overlapping pre-window rows), even where the exit reason is unknown. If an unverified or
-   missing row could sit between two parts, exclude that entire scope rather than silently dropping the row. An
-   interrupted boundary requires positive Live evidence (e.g. restart or confirmed transport drop) and evidence that
-   no creator End occurred before the next part. Otherwise export `unknown` (or `creator_end` when verified).
-   In particular, the absence of a legacy End receipt is not evidence of interruption. Pseudonymize identifiers
-   consistently across the export; retain the mapping separately. Do not export titles, user names, secrets, or URLs.
-3. Run the report. Keep the export's cutoff and note which scopes could not be covered. The counts describe the
-   supplied snapshot, never the unobserved population.
-
-```json
-{
-  "version": 1,
-  "as_of": "2026-12-17T16:00:00Z",
-  "parts": [
-    {"vod_id":"v1","owner_key":"owner1","source_key":"slot1","start":"2026-12-16T22:00:00Z","end":"2026-12-16T22:05:00Z","ended_by":"interrupted","visibility":"public","already_grouped":false},
-    {"vod_id":"v2","owner_key":"owner1","source_key":"slot1","start":"2026-12-16T22:06:00Z","end":"2026-12-16T22:12:00Z","ended_by":"creator_end","visibility":"public","already_grouped":false}
-  ]
-}
-```
+Run this **on the production operator host**. Do not export source rows or send credentials to the reviewer.
+Live and Media use separate PostgreSQL databases. Provide short-lived, SELECT-only credentials for each in the
+operator shell as `LIVE_READONLY_DATABASE_URL` and `MEDIA_READONLY_DATABASE_URL`, using the normal secret
+mechanism, not command-line arguments or the ordinary app credentials. The role needs USAGE on its service schema
+(`ov_live` or `ov_media`) and SELECT on Live `streams`/`stream_history` or Media
+`vods`/`media_recording_parts`/`media_broadcast_parts`/`media_broadcast_live_aliases`, respectively.
 
 ```sh
-node scripts/broadcast-merge-dry-run.js /restricted/snapshot.json --examples 10
+node scripts/broadcast-merge-dry-run.js --read-only --examples 5
 ```
 
-This example proposes one broadcast, two constituent VODs and one fewer VOD card; these are fixture counts, not
-production measurements. The only joins proposed are adjacent, nonoverlapping parts of the same owner and source scope
-with the same visibility, not already grouped, with an evidenced interruption followed by a gap **under** 30 minutes.
-Deliberate and unknown ends, overlap, visibility changes, existing groups and out-of-window parts are not joined across.
-The JSON contains counts and deterministic examples with ordered VOD ids and exact gap durations. `--examples 0`
-prints counts only. A malformed export fails with exit 2 rather than silently discarding individual evidence.
+The command requires an explicit opt-in, uses `BEGIN READ ONLY` and repeatable reads, rolls back,
+and closes each connection. It does not boot either service, use migrations, or have an apply mode. Queries have
+connection, statement, lock and size limits. The two database snapshots share a UTC cutoff but are not atomic;
+missing or inconsistent Live/Media records are excluded, not guessed. Do not classify a failed or empty report as
+proof that there are no split VODs. If it fails, check local role, schema and operator logs without sharing SQL errors,
+DSNs or source rows.
+
+The 30-day report uses Live's recorded part offsets relative to `started_at`, not Media's upload time as a capture
+clock. It requires finalized, nonoverlapping parts with matching Media lineage and one consistent visibility per
+candidate chain. Existing groups, in-flight or incomplete records, and gaps of 30 minutes or more do not join. Same
+Live stream IDs with two or more consistent finalized parts are proposed. Sequential, matching channel and slot
+streams with a recorded heartbeat loss are surfaced **only for review**. Live's legacy end reason records the first
+reason, so even this signal does not rule out a creator End. Explicit streamer/staff End and unknown reasons are
+counted, never joined. No cross-stream proposal is authorized by this report; additional operator evidence is
+required for those examples.
+
+Share only the resulting redacted JSON. Examples list stream, channel, VOD and part IDs, UTC ranges, the normalized
+ingest protocol and the evidence class; no identity fields, titles, URLs, IPs, or raw details. Use `--examples 0`
+for counts alone. Fixture and production runs are not interchangeable.
