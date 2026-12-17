@@ -23,6 +23,7 @@
 const fs = require('fs');
 const db = require('../db/database');
 const queue = require('./queue');
+const protection = require('../broadcasts/legacy-protection');
 
 const { JobError } = queue;
 const TYPE = 'vod.finalize';
@@ -83,6 +84,7 @@ async function run(job) {
     const vodId = Number(job.params && job.params.vod_id);
     const vod = await db.getVodById(vodId, job.app_id);
     if (!vod) return { outcome: 'skipped', vod_id: vodId, reason: 'the vod no longer exists' };
+    if (await protection.isProtected(vodId)) return { outcome: 'skipped', vod_id: vodId, reason: 'canonical recorder authority owns this part' };
     const holder = busy(vodId);
     if (holder === 'finalizing') throw new JobError('busy', 'a finalize of this vod is already running', { retryAfterS: 60 });
     if (holder) return { outcome: 'skipped', vod_id: vodId, reason: `${holder}: that path finalizes it` };
@@ -115,7 +117,7 @@ async function run(job) {
 async function queueFinalize(vodOrId, reason, { runAfterS = 0 } = {}) {
     try {
         const vod = typeof vodOrId === 'object' ? vodOrId : await db.getVodById(Number(vodOrId));
-        if (!vod) return null;
+        if (!vod || await protection.isProtected(vod.id)) return null;
         const r = await queue.enqueue({
             appId: vod.app_id, type: TYPE, objectId: vod.object_id || null, params: { vod_id: vod.id },
             dedupeActive: true, createdBy: `system:${TYPE}:${reason}`, runAfterS,
@@ -138,7 +140,7 @@ async function queueFinalize(vodOrId, reason, { runAfterS = 0 } = {}) {
 async function orphans({ grace = graceMs(), now = Date.now() } = {}) {
     const out = [];
     // clips_only recordings too: their finalize discards them (file and row).
-    for (const row of await db.all('SELECT id, file_path FROM vods WHERE is_recording = 1 ORDER BY id')) {
+    for (const row of await db.all(`SELECT v.id, v.file_path FROM vods v WHERE v.is_recording = 1 AND ${protection.UNPROTECTED} ORDER BY v.id`)) {
         if (busy(row.id)) continue;
         let mtime = 0;
         try { mtime = row.file_path ? fs.statSync(row.file_path).mtimeMs : 0; } catch { mtime = 0; }

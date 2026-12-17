@@ -63,6 +63,7 @@ async function recutClip(clipId, opts = {}) {
 async function _recutClip(clipId, { reason = 'recut', viaJob = false, job = null, ctx = null } = {}) {
     const clip = await db.getClipById(clipId);
     if (!clip) return { ok: false, error: 'Clip not found' };
+    if (clip.utc_clip) return { ok: false, error: 'UTC clips use their verified job', hopeless: true };
     if (!clip.vod_id) return { ok: false, error: 'Clip has no source VOD' };
     const vod = await db.get('SELECT * FROM vods WHERE id = ?', [clip.vod_id]);
     if (!vod) {
@@ -222,6 +223,7 @@ async function timelineWindow(vod, startTime, endTime) {
 async function makeVirtual(clipId, win) {
     const clip = await db.getClipById(clipId);
     if (!clip) return { ok: false, error: 'Clip not found' };
+    if (clip.utc_clip) return { ok: false, error: 'UTC clips use their verified job', hopeless: true };
     const startTime = Number(clip.start_time) || 0;
     const endTime = Math.min(Number(clip.end_time) || 0, win.endTime);
     await announce(clip.app_id, 'clip.ready', {
@@ -238,7 +240,7 @@ async function makeVirtual(clipId, win) {
 /** A file-less clip over a source with a timeline → made virtual (true); otherwise false and it is cut. */
 async function retryVirtual(clipId) {
     const clip = await db.getClipById(clipId);
-    if (!clip || clip.file_path || !clip.vod_id) return false;
+    if (!clip || clip.utc_clip || clip.file_path || !clip.vod_id) return false;
     const win = await timelineWindow(await db.getVodById(clip.vod_id), Number(clip.start_time) || 0, Number(clip.end_time) || 0);
     if (!win) return false;
     await makeVirtual(clipId, win);
@@ -249,7 +251,7 @@ async function sweep() {
     if (_busy) return;
     _busy = true;
     try {
-        const due = await db.all(`SELECT id FROM clips WHERE status = 'failed' AND vod_id IS NOT NULL
+        const due = await db.all(`SELECT id FROM clips WHERE status = 'failed' AND NOT utc_clip AND vod_id IS NOT NULL
             AND COALESCE(cut_attempts, 0) < ? AND (cut_next_at IS NULL OR cut_next_at <= ov_now())
             AND created_at >= datetime('now', '-30 days')
             AND NOT EXISTS (SELECT 1 FROM media_jobs j WHERE j.job_type = 'clip.cut' AND j.app_id = clips.app_id AND CAST(json_extract(j.params, '$.clip_id') AS INTEGER) = clips.id)
@@ -270,7 +272,7 @@ async function start() {
     // and their objects (uploading -> failed) in one transaction.
     try {
         await objects().withObject('clip', (ids) => ids, async () => {
-            const ids = (await db.all("SELECT id FROM clips WHERE status = 'processing'")).map(r => r.id);
+            const ids = (await db.all("SELECT id FROM clips WHERE status = 'processing' AND NOT utc_clip")).map(r => r.id);
             if (ids.length) await db.run(`UPDATE clips SET status = 'failed', cut_error = COALESCE(cut_error, 'interrupted by a restart') WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
             return ids;
         });
@@ -296,6 +298,9 @@ async function clipObjectId(appId, clipId) {
  */
 async function enqueueCut(appId, clipId, { reason = 'cut', createdBy = null, ownerUserId = null, prev = null } = {}) {
     const queue = require('../jobs/queue');
+    if ((await db.getClipById(clipId, appId))?.utc_clip) {
+        throw new queue.JobError('timeline.immutable_clip', 'UTC clips cannot be re-cut by the legacy worker', { status: 409, permanent: true });
+    }
     const params = { clip_id: Number(clipId), reason, ...(prev ? { prev } : {}) };
     const out = await queue.enqueue({ appId, type: 'clip.cut', objectId: await clipObjectId(appId, clipId), params, dedupeActive: true, createdBy, ownerUserId });
     try { require('../jobs/worker').kick(); } catch { /* the poll picks it up */ }
@@ -316,7 +321,7 @@ async function activeCut(appId, clipId) {
  */
 async function restoreTrim(clipId, prev, error) {
     const clip = await db.getClipById(clipId);
-    if (!clip || !prev) return false;
+    if (!clip || clip.utc_clip || !prev) return false;
     const w = [Number(prev.start_time) || 0, Number(prev.end_time) || 0, Number(prev.duration_seconds) || 0];
     if (!(w[1] > w[0])) return false;
     if (!clip.file_path) {
