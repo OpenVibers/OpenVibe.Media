@@ -335,6 +335,13 @@ const ready = (async () => {
     app.use('/api/v1/:app/watch', require('./watch-routes'));
     app.use('/api/v1/:app/vods', require('./vod/routes'));
     app.use('/api/v1/:app/recordings', require('./vod/recordings').router);
+    const timeline = require('./timelines/runtime').createRuntime({
+        config, recorder: require('./vod/recorder'),
+        enabled: !drill.enabled && process.env.MEDIA_TIMELINE_ENABLED === '1',
+    });
+    app.locals.timelineService = timeline.service;
+    app.use(timeline.routes);
+    timeline.publisher.start();
     app.use('/api/v1/:app/clips', require('./vod/clips-routes'));
     app.use('/api/v1/:app/files', require('./files/routes'));
     app.use('/api/v1/:app/thumbnails', require('./thumbnails/routes'));
@@ -537,6 +544,7 @@ const ready = (async () => {
         drainMs: 60000,
         stop: [
             () => recorder.stopAll(),
+            () => timeline.publisher.stop(),
             () => vodStorage.stop(),
             () => healthJob.stop(),
             () => require('./objects/verify-job').stop(),

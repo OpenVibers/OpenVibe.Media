@@ -243,6 +243,9 @@ async function project(p) {
     let staleHash = false;
     if (found) {
         id = found.id;
+        // A timeline-created clip was authorized in its source namespace. A legacy title/player
+        // update or a worker re-projection must not move it to the tenant-wide root.
+        if (p.kind === 'clip' && p.metadata?.utc_clip === true && found.namespace) fields.namespace = found.namespace;
         // Knowledge the row doesn't carry survives a re-projection.
         if (!fields.content_hash) fields.content_hash = found.content_hash;
         fields.metadata = { ...parseJson(found.metadata, {}), ...fields.metadata };
@@ -357,7 +360,7 @@ function clipProjection(row) {
         metadata: { title: row.title || null, duration_seconds: Number(row.duration_seconds) || 0, start_time: row.start_time, end_time: row.end_time,
             channel_user_id: row.channel_user_id || null, auto_generated: !!row.auto_generated,
             // Marks the clip virtual for readiness and the verify job; undefined drops the key once it has a file.
-            virtual: virtual || undefined },
+            virtual: virtual || undefined, utc_clip: row.utc_clip === true || undefined },
         created_at: row.created_at, locations: locs, canonical,
     };
 }
