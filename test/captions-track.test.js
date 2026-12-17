@@ -151,6 +151,14 @@ const http = require('http');
     assert.deepStrictEqual((await captions.languagesForRecord('clip', clipRecord, { cookies: {}, app })).map((e) => e.lang), ['de'], 'the clip probe sees only its own languages');
     assert.deepStrictEqual((await captions.languagesForRecord('vod', record, { cookies: {}, app })).map((e) => e.lang), ['en', 'es'], 'the vod probe is uncontaminated');
 
+    // ── Moved into moderation after caching (dot, 06:54): the warm cache must not serve ──
+    const clipTrack = await get(`/c/${vodId}/captions.vtt?lang=de`);
+    assert.strictEqual(clipTrack.status, 200, 'the clip track serves (and warms the cache)');
+    await db.run('UPDATE clips SET visibility = ? WHERE id = ?', ['private', vodId]);
+    privateObjects.add(clipRecord.object_id);
+    assert.strictEqual((await get(`/c/${vodId}/captions.vtt?lang=de`)).status, 404, 'after the visibility flip the warm cache does not serve');
+    assert.strictEqual((await get(`/c/${vodId}/captions.vtt?lang=de`, { cookie: 'ov_token=owner-token' })).status, 200, 'the owner still gets it, forwarded');
+
     // ── Share tightened after caching (Review 5): the cached track must not leak ──
     await db.run("INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES (?, ?, ?, ?::jsonb, ?)", ['media', 'vod', String(vodId), '{}', 'private']);
     privateObjects.add(record.object_id);
