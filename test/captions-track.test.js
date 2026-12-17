@@ -99,6 +99,8 @@ const http = require('http');
             if (i < 0) continue;
             req.cookies[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
         }
+        // Model Media's auth middleware: the owner's session cookie arrives as a verified user.
+        if (req.cookies.ov_token === 'owner-token') { req.authType = 'user'; req.userId = 3; }
         next();
     });
     app.use('/', require('../server/public/routes'));
@@ -151,6 +153,16 @@ const http = require('http');
     assert.deepStrictEqual((await captions.languagesForRecord('clip', clipRecord, { cookies: {}, app })).map((e) => e.lang), ['de'], 'the clip probe sees only its own languages');
     assert.deepStrictEqual((await captions.languagesForRecord('vod', record, { cookies: {}, app })).map((e) => e.lang), ['en', 'es'], 'the vod probe is uncontaminated');
 
+    // ── Object into moderation review (Review 6): only media_objects changes ──
+    assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`)).status, 200, 'the vod translation serves (and warms the cache)');
+    await db.run("UPDATE media_objects SET review_status = 'pending' WHERE id = ?", [record.object_id]);
+    assert.strictEqual((await db.getVodById(vodId)).visibility, 'public', 'the legacy row still says public and no share row exists');
+    assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`)).status, 404, 'object in review: the warm VTT cache does not serve');
+    assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`, { cookie: 'ov_token=owner-token' })).status, 200, 'the owner still reads their own captions during review');
+    assert.deepStrictEqual(await captions.languagesForRecord('vod', record, { cookies: {}, app }), [], 'the probe refuses while the object is in review (lang cache bypassed)');
+    await db.run("UPDATE media_objects SET review_status = 'clear' WHERE id = ?", [record.object_id]);
+    assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`)).status, 200, 'a cleared review serves again');
+
     // ── Moved into moderation after caching (dot, 06:54): the warm cache must not serve ──
     const clipTrack = await get(`/c/${vodId}/captions.vtt?lang=de`);
     assert.strictEqual(clipTrack.status, 200, 'the clip track serves (and warms the cache)');
@@ -168,7 +180,7 @@ const http = require('http');
     assert.match(tightenedOwner.headers['cache-control'], /private, no-store/, 'a person-authorized answer is never shared-cacheable');
     assert.deepStrictEqual(await captions.languagesForRecord('vod', record, { cookies: {}, app }), [], 'the probe also sees the tightened audience');
 
-    console.log('captions-track: vtt render, translation + source serving, missing 404, private forwarded-owner rule, languages probe + page emit, same-id isolation, tightened-share cache refusal');
+    console.log('captions-track: vtt render, translation + source serving, missing 404, private forwarded-owner rule, languages probe + page emit, same-id isolation, object-review refusal, tightened-share cache refusal');
     server.close(); ai.close();
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

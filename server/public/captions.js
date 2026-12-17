@@ -11,7 +11,11 @@
  *
  * Visibility is the WATCH ROUTE's effective share audience (Review 5): the share row where
  * one exists (public/link/people/private), else the legacy column — never the column alone,
- * so a share tightened after a track was cached cannot leak through the cache. The audience
+ * so a share tightened after a track was cached cannot leak through the cache. On top of the
+ * audience, the CURRENT Media object is checked before either cache read (Review 6): an object
+ * in moderation review (pending/hidden/quarantined), a barred review category, a non-ready
+ * lifecycle or a deleted object closes its public presence however the legacy row and share read
+ * (the objects/model.js public_url rule) — only owner access still serves. The audience
  * is computed before any cache serve; only an effective-public anonymous answer may use or
  * fill the shared cache, everything restricted or person-authorized is fetched fresh and
  * answered private, no-store. Who may be served mirrors the bytes route: public/link anyone
@@ -71,6 +75,24 @@ function mayServeTrack(gate, req) {
     if (gate.audience === 'public' || gate.audience === 'link') return true;
     if (gate.audience === 'people') return gate.onList || gate.ownerAccess;
     return gate.ownerAccess || !!cookieToken(req);   // private: AI accepts or refuses the forwarded session
+}
+
+/** Does the current Media object's MODERATION state bar a non-owner read right now (Review 6)?
+ *  Mirrors the public_url rule in objects/model.js: a review that is pending/hidden/quarantined
+ *  or a barred category closes the object's public presence, and a deleted object is gone.
+ *  Deliberately moderation-only: lifecycle faults of the bytes pipeline do not close captions
+ *  the watch route still serves, and a missing object row falls back to the legacy/share gate. */
+const BARRED_CATEGORIES = new Set(['sex_acts', 'minor_sexual']);
+async function objectBlocksAnon(record, ownerAccess) {
+    if (ownerAccess || !record || !record.object_id) return false;
+    try {
+        const obj = await db.get('SELECT lifecycle_status, review_status, review_category, deleted_at FROM media_objects WHERE id = ?', [record.object_id]);
+        if (!obj) return false;
+        if (obj.deleted_at || obj.lifecycle_status === 'deleted') return true;
+        if (obj.review_status && obj.review_status !== 'clear') return true;
+        if (BARRED_CATEGORIES.has(obj.review_category)) return true;
+    } catch (err) { console.warn('[Captions] object state:', err.message); return true; }
+    return false;
 }
 
 /** Fetch credentials for an authorized reader: a share-list member who is not the owner is
@@ -179,6 +201,7 @@ async function languagesForRecord(kind, record, req) {
     if (!objectId) return [];
     const gate = await effectiveAudience(kind, record, req);
     if (!mayServeTrack(gate, req)) return [];
+    if (await objectBlocksAnon(record, gate.ownerAccess)) return [];
     const mayUseCache = gate.audience === 'public' && !cookieToken(req);
     const key = objectId;
     if (mayUseCache) {
@@ -214,6 +237,9 @@ async function handle(kind, req, res) {
     // was public must not leak after its share is tightened.
     const gate = await effectiveAudience(kind, record, req);
     if (!mayServeTrack(gate, req)) return notFound(res);
+    // The current object authorizes before either cache read (Review 6): a moderation move
+    // that leaves the legacy row and share untouched still closes the captions.
+    if (await objectBlocksAnon(record, gate.ownerAccess)) return notFound(res);
 
     let lang = cleanLang(req.query && req.query.lang);
     const mayUseCache = gate.audience === 'public' && !cookieToken(req);
@@ -263,4 +289,4 @@ function send(res, vtt, cachePublic) {
     return res.send(vtt);
 }
 
-module.exports = { handle, languagesForRecord, effectiveAudience, renderVtt, cleanLang, CACHE_TTL_MS };
+module.exports = { handle, languagesForRecord, effectiveAudience, objectBlocksAnon, renderVtt, cleanLang, CACHE_TTL_MS };
