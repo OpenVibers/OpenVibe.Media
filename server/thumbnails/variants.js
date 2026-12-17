@@ -18,6 +18,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { applyExifOrientation } = require('../images/orientation');
 
 // 64 and 96 are avatar sizes (a 32 or 48 px avatar on a 2x screen); 320–640 are card thumbnails.
@@ -81,7 +82,7 @@ function createVariants({ dir, maxBytes = 512 * 1024 * 1024, concurrency = 2, qu
             try { fs.unlinkSync(path.join(dir, x.f)); total -= x.size; } catch { /* gone */ }
         }
     }
-    async function make(srcPath, key, spec) {
+    async function make(srcPath, key, spec, readSvg = null) {
         const file = path.join(dir, key);
         const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
         // An SVG is drawn from its bytes, never its path: from a path, librsvg resolves the drawing's relative references
@@ -89,9 +90,11 @@ function createVariants({ dir, maxBytes = 512 * 1024 * 1024, concurrency = 2, qu
         // ladder, then sized down; a drawing over SVG_MAX_BYTES is not drawn (the original answers).
         let img;
         if (spec.svg) {
-            const st = fs.statSync(srcPath);
-            if (st.size > SVG_MAX_BYTES) throw new Error(`an SVG over ${SVG_MAX_BYTES} bytes is not drawn`);
-            img = lib()(svgForDrawing(fs.readFileSync(srcPath)), { density: 384, limitInputPixels: 40_000_000, failOn: 'error' }).resize({ width: spec.w, withoutEnlargement: true });
+            if (!readSvg && fs.statSync(srcPath).size > SVG_MAX_BYTES) throw new Error(`an SVG over ${SVG_MAX_BYTES} bytes is not drawn`);
+            const bytes = readSvg ? await readSvg() : fs.readFileSync(srcPath);
+            if (!bytes) return null;
+            if (!Buffer.isBuffer(bytes) || bytes.length > SVG_MAX_BYTES) throw new Error('Invalid SVG input');
+            img = lib()(svgForDrawing(bytes), { density: 384, limitInputPixels: 40_000_000, failOn: 'error' }).resize({ width: spec.w, withoutEnlargement: true });
         } else {
             img = applyExifOrientation(lib()(srcPath, { limitInputPixels: 40_000_000, failOn: 'error' })).resize({ width: spec.w, withoutEnlargement: true });
         }
@@ -104,28 +107,38 @@ function createVariants({ dir, maxBytes = 512 * 1024 * 1024, concurrency = 2, qu
         return { file, size, type: FORMATS[spec.fmt] };
     }
 
+    async function getOrMake(key, spec, create) {
+        count();
+        const file = path.join(dir, key);
+        try {
+            const hit = fs.statSync(file);
+            const now = new Date();
+            try { fs.utimesSync(file, now, now); } catch { /* evicted meanwhile */ }
+            return { file, size: hit.size, type: FORMATS[spec.fmt], hit: true };
+        } catch { /* not made yet */ }
+        if (inflight.has(key)) return await inflight.get(key);
+        if (running >= concurrency && waiting.length >= queueMax) return null;
+        const p = slot(create).finally(() => inflight.delete(key));
+        inflight.set(key, p);
+        try { return await p; } catch (err) {
+            log.warn(`[Thumbnails] variant ${key}: ${err.message}`);
+            throw err;
+        }
+    }
+
     return {
         LADDER, FORMATS,
         stats: () => ({ bytes: total, running, waiting: waiting.length }),
         async get(srcPath, spec) {
-            count();
             const st = fs.statSync(srcPath);
             const key = `${path.basename(srcPath)}.${Math.floor(st.mtimeMs)}.${spec.w}.${spec.fmt}${spec.svg ? '.svg' : ''}`;
-            const file = path.join(dir, key);
-            try {
-                const hit = fs.statSync(file);
-                const now = new Date();
-                try { fs.utimesSync(file, now, now); } catch { /* evicted meanwhile */ }
-                return { file, size: hit.size, type: FORMATS[spec.fmt], hit: true };
-            } catch { /* not made yet */ }
-            if (inflight.has(key)) return await inflight.get(key);
-            if (running >= concurrency && waiting.length >= queueMax) return null;
-            const p = slot(() => make(srcPath, key, spec)).finally(() => inflight.delete(key));
-            inflight.set(key, p);
-            try { return await p; } catch (err) {
-                log.warn(`[Thumbnails] variant ${key}: ${err.message}`);
-                throw err;
-            }
+            return getOrMake(key, spec, () => make(srcPath, key, spec));
+        },
+        async getRemoteSvg(objectId, contentHash, spec, readSvg) {
+            // Object IDs are immutable, and the verified hash versions the bytes, not a URL or token.
+            const version = crypto.createHash('sha256').update(objectId).update('\0').update(contentHash).digest('hex');
+            const key = `remote-svg.${version}.${spec.w}.${spec.fmt}`;
+            return getOrMake(key, spec, () => make(null, key, { ...spec, svg: true }, readSvg));
         },
     };
 }
