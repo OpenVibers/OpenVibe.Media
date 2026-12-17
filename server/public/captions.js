@@ -67,7 +67,7 @@ async function effectiveAudience(kind, record, req) {
             const share = await sharing.shareOf(kind, record.id);
             if (share && ['public', 'link', 'people', 'private'].includes(share.audience)) audience = share.audience;
             if (audience === 'people' || audience === 'private') onList = await sharing.canView(kind, record.id, req.shareClaims);
-        } catch (err) { console.warn('[Captions] share audience:', err.message); }
+        } catch (err) { console.warn('[Captions] share audience:', err.message); audience = 'private'; onList = false; }   // fail closed (Review 8): a lookup error never retains the column's public audience
     }
     return { audience, onList: !!onList, ownerAccess: ownerAccessOf(record, req, kind) };
 }

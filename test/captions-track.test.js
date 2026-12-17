@@ -191,7 +191,18 @@ const http = require('http');
     assert.match(tightenedOwner.headers['cache-control'], /private, no-store/, 'a person-authorized answer is never shared-cacheable');
     assert.deepStrictEqual(await captions.languagesForRecord('vod', record, { cookies: {}, app }), [], 'the probe also sees the tightened audience');
 
-    console.log('captions-track: vtt render, translation + source serving, missing 404, private forwarded-owner rule, languages probe + page emit, same-id isolation, object-review refusal, authoritative eligibility, tightened-share cache refusal');
+    // ── Share lookup FAILURE fails closed (Review 8): warm cache must not serve ──
+    await db.run("UPDATE shares SET audience = 'public' WHERE service = 'media' AND kind = 'vod' AND resource_id = ?", [String(vodId)]);
+    assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`)).status, 200, 'public again: the warm cache serves');
+    const realShareOf = app.locals.sharing.shareOf;
+    app.locals.sharing.shareOf = async () => { throw new Error('shares lookup down'); };
+    assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`)).status, 404, 'a share lookup failure closes the warm cache');
+    assert.deepStrictEqual(await captions.languagesForRecord('vod', record, { cookies: {}, app }), [], 'and the language probe');
+    assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`, { cookie: 'ov_token=owner-token' })).status, 200, 'the owner still reads (owner access needs no share)');
+    app.locals.sharing.shareOf = realShareOf;
+    assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`)).status, 200, 'the restored lookup serves again');
+
+    console.log('captions-track: vtt render, translation + source serving, missing 404, private forwarded-owner rule, languages probe + page emit, same-id isolation, object-review refusal, authoritative eligibility, tightened-share + lookup-failure refusal');
     server.close(); ai.close();
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });
