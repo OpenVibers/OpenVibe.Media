@@ -26,18 +26,22 @@ const VIDEO_MIME = { '.mp4': 'video/mp4', '.webm': 'video/webm', '.mkv': 'video/
 const PAGE_BOTS = /facebookexternalhit|twitterbot|discordbot|slackbot|linkedinbot|whatsapp|telegrambot|googlebot|bingbot|applebot|duckduckbot|yandex|pinterest|redditbot|mastodon|embedly/i;
 
 /**
- * Player preferences and shared captions on the watch page (M25): player-prefs.js + ov-captions.js
- * join the page only when the pinned openvibe-shared carries them (ovServe.url throws otherwise;
- * probed once and cached). The mount script is inline (this site serves no first-party page JS):
- * it applies volume/mute/speed from OVPlayerPrefs both ways and attaches ov-captions when the
- * video carries a captions track. The prefs sync half lives on the account (Network #1461's sibling
+ * Player preferences on the watch page (M25): player-prefs.js joins the page only when the pinned
+ * openvibe-shared carries it (ovServe.url throws otherwise; probed once and cached). The mount
+ * script is inline (this site serves no first-party page JS): it applies volume/mute/speed from
+ * OVPlayerPrefs both ways. The prefs sync half lives on the account (Network #1461's sibling
  * routes); signed out everything stays in this site's localStorage.
+ *
+ * Captions are explicitly inert here (M25 review): /v and /c emit no captions/subtitles track — the
+ * only text track is kind="descriptions" (audio description on Live-owned items), which is not
+ * captions — so ov-captions is not loaded and nothing attaches. A renderer joins this page only
+ * once caption delivery is wired and tested end to end.
  */
 let prefsSharedCache = null;
 function prefsSharedUrls() {
     if (prefsSharedCache == null) {
         const probe = (n) => { try { return ovServe.url(n); } catch { return ''; } };
-        prefsSharedCache = { prefs: probe('player-prefs.js'), captions: probe('ov-captions.js') };
+        prefsSharedCache = { prefs: probe('player-prefs.js') };
     }
     return prefsSharedCache;
 }
@@ -53,7 +57,6 @@ const VIDEO_PREFS_SCRIPT = `<script>
         }
         if (video._ovvPrefs) return;
         video._ovvPrefs = true;
-        var wrap = video.closest('.player') || video.parentElement;
         function apply() {
             try { video.volume = window.OVPlayerPrefs.get('volume'); } catch (e) { /* */ }
             try { video.muted = !!window.OVPlayerPrefs.get('mute'); } catch (e) { /* */ }
@@ -78,23 +81,7 @@ const VIDEO_PREFS_SCRIPT = `<script>
             var r = video.playbackRate;
             if (Math.abs(r * 4 - Math.round(r * 4)) < 0.01 && Math.abs(window.OVPlayerPrefs.get('rate') - r) > 0.01) window.OVPlayerPrefs.set('rate', r);
         });
-        var capTried = false;
-        function tryCaptions() {
-            if (capTried || !window.OVCaptions || !wrap) return;
-            var has = false;
-            try {
-                for (var i = 0; i < video.textTracks.length; i++) {
-                    var t = video.textTracks[i];
-                    if (t.kind === 'captions' || t.kind === 'subtitles') has = true;
-                }
-            } catch (e) { /* */ }
-            if (!has) return;
-            capTried = true;
-            window.OVCaptions.attach(wrap, { video: video });
-        }
-        video.addEventListener('loadedmetadata', tryCaptions);
-        try { if (video.textTracks) video.textTracks.addEventListener('addtrack', tryCaptions); } catch (e) { /* */ }
-        tryCaptions();
+        // No captions attach (see the header): this page emits no captions track to render.
     }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount);
     else mount();
@@ -104,7 +91,7 @@ const VIDEO_PREFS_SCRIPT = `<script>
 function prefsScripts() {
     const u = prefsSharedUrls();
     if (!u.prefs) return '';
-    return `\n  <script src="${u.prefs}" defer></script>${u.captions ? `\n  <script src="${u.captions}" defer></script>` : ''}\n  ${VIDEO_PREFS_SCRIPT}`;
+    return `\n  <script src="${u.prefs}" defer></script>\n  ${VIDEO_PREFS_SCRIPT}`;
 }
 
 /**

@@ -3,8 +3,9 @@
  * Player preferences on Media's own watch page (M25) in real headless Chrome: the real
  * renderWatchPage output over a short local video — the stored volume/speed apply on mount
  * (before any play), a native mute writes back to prefs, and a prefs change moves the video.
- * Captions attach when the video carries a track (Media serves none yet; the renderer path
- * is covered by ov-captions-chrome and MediaHub's video-prefs-chrome).
+ * Captions are explicitly inert on /v and /c (M25 review): the page emits no captions track
+ * (only kind="descriptions" audio description) and loads no captions renderer; the renderer
+ * path itself is covered by ov-captions-chrome and MediaHub's video-prefs-chrome.
  *
  * Skips (exit 0) where Chrome/Playwright are unavailable, or where the pin has no
  * player-prefs.js yet (4.464.0). PLAYWRIGHT_MODULE overrides the Playwright path.
@@ -58,6 +59,10 @@ const dataServer = http.createServer((req, res) => {
         username: 'maker',
     };
     const html = pages.renderWatchPage('vod', record);
+    assert.ok(!html.includes('ov-captions'), 'no captions renderer is loaded on the watch page (explicitly inert)');
+    assert.ok(!html.includes('OVCaptions'), 'nothing on the page attaches a captions renderer');
+    assert.ok(!html.includes('kind="captions"') && !html.includes('kind="subtitles"'), 'no captions track is emitted');
+    assert.ok(html.includes('kind="descriptions"'), 'the audio-description track is still offered (it is not captions)');
     if (!html.includes('/shared/player-prefs.js')) {
         dataServer.close();
         return console.log('◌ watch prefs browser: skipped (the pin has no player-prefs.js yet)');
@@ -87,6 +92,8 @@ const dataServer = http.createServer((req, res) => {
             return v && v.readyState >= 1 && Math.abs(v.volume - 0.4) < 0.01 && Math.abs(v.playbackRate - 1.5) < 0.01;
         }, null, { timeout: 15000 });
         assert.ok(true, 'the stored volume and speed apply on the watch page');
+        const noRenderer = await page.evaluate(() => typeof window.OVCaptions === 'undefined');
+        assert.ok(noRenderer, 'no captions renderer is present on the rendered watch page');
 
         await page.evaluate(() => { const v = document.querySelector('video[data-ov-player]'); v.muted = true; v.dispatchEvent(new Event('volumechange')); });
         await wait(700);
