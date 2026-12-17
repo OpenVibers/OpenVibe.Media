@@ -47,6 +47,27 @@ async function validate({ appId, obj, params }) {
     return t;
 }
 
+function isRemoteRow(v) {
+    return String((v && v.storage_provider) || 'local').toLowerCase() !== 'local' || Boolean(v && v.storage_key);
+}
+
+/** A recording's other parts: a part whose file is still local, a remote/stored copy, or one still being written. */
+async function hasRecoverablePart(appId, vodId, excludeId) {
+    const rows = await db.all(`SELECT v.id, v.file_path, v.file_size, v.storage_provider, v.storage_key, v.is_recording
+        FROM media_recording_parts p JOIN vods v ON v.id = p.vod_id
+        WHERE p.recording_object_id = (SELECT recording_object_id FROM media_recording_parts WHERE vod_id = ?)
+          AND v.app_id = ?`, [Number(vodId), appId]);
+    for (const v of rows) {
+        if (Number(v.id) === Number(excludeId)) continue;
+        if (v.is_recording === true || Number(v.is_recording) === 1) return true;
+        if (isRemoteRow(v)) return true;
+        if (v.file_path) {
+            try { const st = fs.statSync(v.file_path); if (st.size >= TOO_SMALL_FOR_A_FRAME) return true; } catch { /* try another part */ }
+        }
+    }
+    return false;
+}
+
 async function checkSource(appId, kind, id) {
     const row = await rowOf(appId, kind, id);
     if (!row) return { ok: false, message: `${kind} ${id} not found`, notFound: true };
@@ -54,29 +75,31 @@ async function checkSource(appId, kind, id) {
         return { ok: false, message: 'The clip was never cut, so it has no picture' };
     }
     const virtual = kind === 'clip' && !row.file_path && row.vod_id != null;
-    const recording = virtual ? await db.getVodById(row.vod_id, appId) : (kind === 'vod' ? row : null);
-    if (virtual && !recording) return { ok: false, message: `The clip's recording (vod ${row.vod_id}) is gone` };
-    if (recording && ['zero_byte', 'missing_file'].includes(recording.health_status)) {
-        return { ok: false, message: `The recording is ${recording.health_status === 'zero_byte' ? 'empty (0 bytes)' : 'missing'}` };
+    let target = row;
+    let recording = null;
+    if (kind === 'vod') recording = row;
+    else if (virtual) {
+        recording = await db.getVodById(row.vod_id, appId);
+        if (!recording) return { ok: false, message: `The clip's recording (vod ${row.vod_id}) is gone` };
+        target = recording;
     }
-    const recordedSize = Number((recording || row).file_size);
-    if (Number.isFinite(recordedSize) && recordedSize > 0 && recordedSize < TOO_SMALL_FOR_A_FRAME) {
-        if (recording && kind === 'vod' && !virtual && recording.health_status !== 'zero_byte') {
-            try { await db.updateVodHealth(recording.id, { status: 'zero_byte', issues: [`file is ${recordedSize} bytes: too small to hold a frame`] }); } catch { /* still unavailable */ }
-        }
-        return { ok: false, message: `The media file is too small to hold a picture (${recordedSize} bytes)` };
+    // A recording still being written has no finished source yet, and is always remade (Live's live-edge cadence).
+    if ((target && (target.is_recording === true || Number(target.is_recording) === 1))) return { ok: true, source: { kind: 'recording' } };
+    const localPath = kind === 'clip' && !virtual ? (row.file_path || null) : (target.file_path || null);
+    let localSize = null;
+    if (localPath) {
+        try { localSize = fs.statSync(localPath).size; } catch { localSize = null; }
     }
-    let source = null;
-    if (kind === 'clip' && row.file_path && fs.existsSync(row.file_path)) source = { kind: 'file', value: row.file_path };
-    else source = await require('../vod/vod-storage').resolveMediaSource(virtual ? recording : row);
-    if (!source) return { ok: false, message: 'Media file unavailable' };
-    if (source.kind === 'file') {
-        let size = 0;
-        try { size = fs.statSync(source.value).size; } catch { size = 0; }
-        if (!size) return { ok: false, message: 'The media file is empty (0 bytes)' };
-        if (size < TOO_SMALL_FOR_A_FRAME) return { ok: false, message: `The media file is too small to hold a picture (${size} bytes)` };
-    }
-    return { ok: true, source };
+    // Any positive local file is a queued source; size/health checks run in the job so its answer still carries
+    // the reason and the row's zero-byte health update (the old route answered 404 after running the job).
+    if (localSize != null && localSize > 0) return { ok: true, source: { kind: 'file', value: localPath } };
+    const remote = isRemoteRow(target);
+    const recoverablePart = !remote && await hasRecoverablePart(appId, target.id, target.id);
+    if (remote || recoverablePart) return { ok: true, source: remote ? { kind: 'remote' } : { kind: 'part' } };
+    if (target.health_status === 'zero_byte') return { ok: false, message: 'The recording is empty (0 bytes)' };
+    if (target.health_status === 'missing_file') return { ok: false, message: 'The recording is missing' };
+    if (localSize === 0) return { ok: false, message: 'The media file is empty (0 bytes)' };
+    return { ok: false, message: 'Media file unavailable' };
 }
 
 async function run(job) {

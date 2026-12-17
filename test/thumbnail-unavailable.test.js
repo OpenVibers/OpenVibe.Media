@@ -47,15 +47,21 @@ const express = require('express');
 
     (async () => {
         await new Promise((r) => (server.listening ? r() : server.once('listening', r)));
-        for (const id of [marked, unscanned, missing, tiny]) {
+        for (const id of [marked, unscanned, missing]) {
             const t0 = Date.now();
             const r = await post(`/api/v1/live/thumbnails/vod/${id}`);
             assert.strictEqual(r.status, 404, `vod ${id}: ${JSON.stringify(r.body)}`);
             assert.strictEqual(r.body.error, 'Media file unavailable');
             assert.strictEqual(r.body.code, 'media.unavailable', 'a code the caller can keep the answer by (a day, like no_video)');
-            assert.strictEqual(r.body.job_id, undefined, 'the source is checked before queuing: no job is made');
+            assert.strictEqual(r.body.job_id, undefined, 'no source anywhere: checked before queuing, no job is made');
             assert.ok(Date.now() - t0 < 5000, 'refused before any ffmpeg run');
         }
+        // A small but present source queues; the job marks it done with the reason (never retried).
+        const tinyRes = await post(`/api/v1/live/thumbnails/vod/${tiny}`);
+        assert.strictEqual(tinyRes.status, 404, `vod ${tiny}: ${JSON.stringify(tinyRes.body)}`);
+        assert.ok(tinyRes.body.job_id, 'a present file is a source: the job is queued and finishes with the reason');
+        assert.match(tinyRes.body.reason, /too small to hold a picture \(526 bytes\)/);
+        assert.strictEqual((await queue.get(tinyRes.body.job_id)).status, 'succeeded');
         // An audio-only recording (a browser broadcast with no camera; VODs 5718 and 5721 on 2026-10-12) has no frame,
         // but it is not a failure any more: the job makes the streamer's avatar card and marks the row audio_only (R4).
         if (require('child_process').spawnSync('ffmpeg', ['-version']).status === 0) {

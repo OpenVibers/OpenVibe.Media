@@ -107,8 +107,10 @@ router.post('/:kind/:id', tenantAuth({ verb: 'write', allowUser: true }), upload
         const queue = require('../jobs/queue');
         const worker = require('../jobs/worker');
         const thumbnailJob = require('../jobs/thumbnail');
-        const source = await thumbnailJob.checkSource(req.appId, kind, numId);
-        if (!source.ok) return res.status(404).json({ error: 'Media file unavailable', code: 'media.unavailable', reason: source.message });
+        if (!force && !recording) {
+            const source = await thumbnailJob.checkSource(req.appId, kind, numId);
+            if (!source.ok) return res.status(404).json({ error: 'Media file unavailable', code: 'media.unavailable', reason: source.message });
+        }
         const r = await queue.enqueue({
             appId: req.appId, type: 'thumbnail.regenerate', objectId: row.object_id || null, params: { kind, id: numId },
             dedupeActive: true, maxAttempts: 1, createdBy: `app:${req.appId}${req.authType === 'user' ? `:user:${req.userId}` : ''}`,
