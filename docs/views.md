@@ -83,6 +83,7 @@ GET /api/v1/views/aggregate?…&creator=<subject>&by_day=1&item_id=&offset_days=
   `hours: [{ hour, views, engaged }]`, the last 48 UTC hours oldest first with zero hours included. `hour` is
   `YYYY-MM-DDTHH`. It counts real views only (never impressions, previews, opens or bots), and only real answers carry it.
 - **Network-wide people:** `people=1` with `scope=creator` and no id (a service or admin only, never public) answers the same new/returning split across every item, grouped by actor — the network total a home page may quote. Optional `service`/`kind`/`item_id` filters narrow it the same way.
+- **Chat posts:** a `chat` event (a message posted in a chat room) adds no public view and no watch time. It counts the poster as a real person at once, engages them, and adds one to the real-only `chats` counter per actor per day. With `people=1` and `service=chat`, the people answer also carries `chat: {chatters, lurkers}` for the window — poster in the window vs opened-only — under the same under-5 floor.
 - **New vs returning people:** `people=1`, with `scope=item` for one item or `scope=creator&id=` for a creator's items,
   adds `people: { total, new, returning }` for the window: people seen in it (`last_view_ms` inside it), where a new
   person's first watch (or earliest first watch across the creator's items) is inside the window and a returning
