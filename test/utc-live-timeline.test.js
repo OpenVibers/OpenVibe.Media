@@ -190,6 +190,14 @@ async function main() {
         const restarted = await (await get()).json();
         assert.equal(restarted.live_edge_ms, 18000);
         assert.equal(restarted.markers.at(-1).kind, 'restart');
+        const stitched = await get('/hls.m3u8');
+        assert.equal(stitched.status, 200);
+        const playlist = await stitched.text();
+        const periods = playlist.split('\n#EXT-X-DISCONTINUITY\n');
+        assert.equal(periods.length, 2, 'one playback manifest crosses the recorder restart');
+        const init = (period) => /#EXT-X-MAP:URI="([^"]+)"/.exec(period)?.[1];
+        assert.ok(periods.every((period) => init(period) && period.includes('#EXTINF:')));
+        assert.notEqual(init(periods[0]), init(periods[1]), 'the restarted recorder uses its own initialization segment');
         assert.equal(await duplicateJobs(), beforeJobs, 'timeline bind and discovery never queue a second ingest pipeline');
         await db.run("UPDATE media_objects SET review_status = 'pending' WHERE id = ?", [vod.object_id]);
         assert.equal((await get('', owner)).status, 404);

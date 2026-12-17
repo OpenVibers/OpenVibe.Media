@@ -473,7 +473,8 @@ const ready = (async () => {
         // for each (retried with backoff; server/jobs/vod-finalize.js); without it, once, here.
         if (!config.jobs.enabled) setTimeout(async () => {
             try {
-                const stuck = await db.all('SELECT id FROM vods WHERE is_recording = 1');
+                const protection = require('./broadcasts/legacy-protection');
+                const stuck = await db.all(`SELECT v.id FROM vods v WHERE v.is_recording = 1 AND ${protection.UNPROTECTED}`);
                 for (const row of stuck) {
                     if (recorder.isRecording(row.id)) continue;
                     console.log(`[Boot] Finalizing orphaned recording vod ${row.id}`);

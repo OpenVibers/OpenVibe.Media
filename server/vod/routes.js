@@ -157,6 +157,11 @@ router.get('/:id/ingest', tenantAuth({ verb: 'read' }), async (req, res) => {
     try {
         const vod = await _getVodScoped(req, res);
         if (!vod) return;
+        // Until authoritative recorder RPC is wired, these rows cannot
+        // prove inactivity from this web process's local map.
+        if (await require('../broadcasts/legacy-protection').isProtected(vod.id)) {
+            return res.set('Cache-Control', 'no-store').status(503).json({ error: 'Recording status is unknown' });
+        }
         const rec = recorder.activeRecordings.get(Number(vod.id)) || null;
         let bytes = null, fileAgeMs = null;
         const file = (rec && rec.filePath) || vod.file_path || null;

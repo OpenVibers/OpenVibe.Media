@@ -41,6 +41,9 @@ function vodIdOf(key) {
 }
 
 async function heldVod(id) {
+    // A canonical part's source remains protected even if the local writer
+    // map or numeric VOD row has disappeared. D17 retention releases it.
+    if (await require('../broadcasts/legacy-protection').isProtected(id)) return true;
     const rows = await db.all('SELECT id FROM media_objects WHERE legacy_ref LIKE ?', [`legacy:%:vod:${id}`]);
     const model = require('../objects/model');
     for (const r of rows) if (await model.isHeld(r.id)) return true;

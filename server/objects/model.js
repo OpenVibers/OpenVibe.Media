@@ -674,9 +674,10 @@ async function softDelete(obj, { by = null, allowInUse = false } = {}) {
     md.retention_until = new Date(Date.now() + config.objects.retentionDays * 864e5).toISOString();
     if (by) md.deleted_by = by;
     const events = require('../events');
-    await db.getDb().tx(async () => {
+    await db.getDb().tx(async (t) => {
         await db.run(`UPDATE media_objects SET lifecycle_status = 'deleted', deleted_at = ov_now(), metadata = ?, updated_at = ov_now()
                 WHERE id = ?`, [JSON.stringify(md), obj.id]);
+        if (by === 'account_deleted') await require('../broadcasts/private-source').revokeObject(t, obj.id);
         await db.run(`UPDATE media_avatar_refs SET released_at = ov_now() WHERE object_id = ? AND released_at IS NULL`, [obj.id]);
         await require('./namespaces').settle(obj.id);   // an upload deleted before it completed holds no quota
         await events.recordObjectChanges();       // media.object.deleted commits with the delete
@@ -690,7 +691,9 @@ async function restore(obj) {
     if (md.purged_at || md.no_restore) return null;     // a zone deletion's tombstones are never restored
     const back = md.pre_delete_status && md.pre_delete_status !== 'deleted' ? md.pre_delete_status : 'ready';
     delete md.pre_delete_status; delete md.retention_until; delete md.deleted_by;
-    await db.getDb().tx(async () => {
+    const restored = await db.getDb().tx(async (t) => {
+        const locked = await t.prepare('SELECT id FROM media_objects WHERE id=? FOR UPDATE').get(obj.id);
+        if (!locked || await require('../broadcasts/private-source').objectRevoked(t, obj.id)) return false;
         await db.run(`UPDATE media_objects SET lifecycle_status = ?, deleted_at = NULL, metadata = ?, updated_at = ov_now() WHERE id = ?`,
             [back, JSON.stringify(md), obj.id]);
         // Its derivatives (thumbnails) were deleted with it (migration 0013's trigger): those come back too, not ones
@@ -700,8 +703,9 @@ async function restore(obj) {
                     FROM media_variants v WHERE v.object_id = ? AND d.id = v.derived_object_id AND d.lifecycle_status = 'deleted' AND d.deleted_at >= ?`,
                 [obj.id, obj.deleted_at]);
         }
+        return true;
     });
-    return await getObject(obj.id);
+    return restored ? await getObject(obj.id) : null;
 }
 
 /**
@@ -727,6 +731,9 @@ async function purgeExpired({ retentionDays = config.objects.retentionDays } = {
 async function purgeOne(obj) {
     const md = parseJson(obj.metadata, {});
     if (obj.lifecycle_status !== 'deleted' || obj.legacy_ref || md.purged_at || await isHeld(obj.id)) return false;
+    // Ordinary locations/timeline do not include dedicated recorder storage.
+    // A completed legacy purge must never imply that those bytes are gone.
+    if (await require('../broadcasts/private-source').hasObjectParts(db.getDb(), obj.id)) return false;
     const locations = await listLocations(obj.id);
     const lockerErasure = obj.app_id === 'locker' && md.no_restore === true;
     if (!lockerErasure && locations.some(l => l.provider === 'r2')) return false;

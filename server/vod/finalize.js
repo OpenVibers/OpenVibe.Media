@@ -164,20 +164,24 @@ async function _commitVodOutcome(vod, event, change, row = async () => await db.
 async function finalizeVod(vodId, opts = {}) {
     vodId = Number(vodId);
     if (_finalizing.has(vodId)) return null;
-
-    // If the recorder still holds this VOD open, stop it gracefully instead of
-    // locking in a truncated duration — its exit handler re-finalizes.
-    try {
-        const recorder = require('./recorder');
-        if (recorder.isRecording(vodId)) {
-            console.log(`[VOD] finalize requested for vod ${vodId} while still recording — stopping gracefully first`);
-            recorder.stopRecording(vodId);
-            return null;
-        }
-    } catch { /* proceed */ }
+    // Reserve before any await so an in-process parallel legacy finalize
+    // cannot pass the same ownership check and enter remux with us.
     _finalizing.add(vodId);
-
     try {
+        // Canonical live parts can be unknown in this process after a restart.
+        // Legacy finalization must not stop, remux or publish an owned source.
+        if (await require('../broadcasts/legacy-protection').isProtected(vodId)) return null;
+
+        // If the recorder still holds this VOD open, stop it gracefully instead of
+        // locking in a truncated duration — its exit handler re-finalizes.
+        try {
+            const recorder = require('./recorder');
+            if (recorder.isRecording(vodId)) {
+                console.log(`[VOD] finalize requested for vod ${vodId} while still recording — stopping gracefully first`);
+                recorder.stopRecording(vodId);
+                return null;
+            }
+        } catch { /* proceed */ }
         return await _doFinalize(vodId, opts);
     } catch (err) {
         // A finalize that throws leaves the recording unsettled: the vod.finalize job tries again.
