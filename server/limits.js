@@ -18,7 +18,7 @@ function limitsOf(config) {
         service: 'media',
         scope: 'per project tenant and environment; namespaces app.<project_id> and app.<project_id>.sandbox (WS-G task 2)',
         limits: [
-            { id: 'storage_bytes', label: 'Stored bytes (every namespace of the tenant)', capability: 'media.object.upload', unit: 'bytes',
+            { id: 'storage_bytes', label: 'Stored bytes (across your storage namespaces)', capability: 'media.object.upload', unit: 'bytes',
                 production: t.projectQuotaMb * MB, sandbox: t.sandboxQuotaMb * MB, exceeded: '413 media.quota.exceeded' },
             { id: 'child_namespaces', label: 'Namespaces below the root', capability: 'media.object.upload', unit: 'count',
                 ...both(o.maxChildNamespaces), exceeded: '413 media.quota.namespaces_exceeded' },
