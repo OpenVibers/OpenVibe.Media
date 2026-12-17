@@ -81,7 +81,7 @@ const http = require('http');
     try {
         assert.strictEqual((await put('/api/v1/games/vods/2', { visibility: 'public' })).status, 200);
         batch = await flush();
-        assert.deepStrictEqual(batch.urlList.sort(), ['https://media.test/sitemap.xml', 'https://media.test/v/2'], 'a private VOD made public pings its page');
+        assert.deepStrictEqual(batch.urlList.sort(), ['https://media.test/v/2'], 'a private VOD made public pings its page (Shared 4.464 cooldown suppresses the sitemap echo)');
         assert.strictEqual((await put('/api/v1/games/vods/1', { visibility: 'private' })).status, 200);
         assert.deepStrictEqual(posts, [], 'a public VOD made private pings nothing');
     } finally { server.close(); }

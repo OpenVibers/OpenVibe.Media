@@ -141,7 +141,7 @@ const ready = (async () => {
     }
     app.locals.indexnow = indexnow;
     require('./indexnow-notify').use(indexnow);
-    if (indexnow.enabled) app.use(indexnow.keyFile);
+    if (indexnow.enabled) { app.get(`/${config.indexnow.key}.txt`, indexnow.keyFile); app.use(indexnow.keyFile); }
 
     // ── Visitor sign-in (OAuth client `media` on the Network; same module as Community/Tools) ──
     // Host-only cookies on openvibe.media. No new dependency: cookies are parsed here.
