@@ -62,6 +62,33 @@ const { spawnSync } = require('child_process');
     const grown = await fmp4.refresh(growing);
     assert.deepStrictEqual(grown.fragments.map((f) => [f.offset, f.length]), whole.fragments.map((f) => [f.offset, f.length]), 'the next read finishes it');
 
+    // Requests overlap (a playlist reload and its segments, two viewers): the scans take turns. Two that overlapped
+    // used to step the shared offset past the same box and read a header from inside a fragment.
+    const same = whole.fragments.map((f) => [f.offset, f.length]);
+    fmp4.forget(growing);
+    fs.writeFileSync(growing, bytes.subarray(0, cut));
+    assert.strictEqual((await fmp4.refresh(growing)).fragments.length, 5, 'the cut-off fragment is not indexed');
+    fs.appendFileSync(growing, bytes.subarray(cut));
+    const pair = await Promise.all([fmp4.refresh(growing), fmp4.refresh(growing)]);
+    for (const got of pair) {
+        assert.strictEqual(got.broken, undefined, 'two scans at once: the index is not broken');
+        assert.deepStrictEqual(got.fragments.map((f) => [f.offset, f.length]), same, 'two scans at once: every fragment, once');
+    }
+    fmp4.forget(growing);
+    const crowd = await Promise.all(Array.from({ length: 8 }, () => fmp4.refresh(growing)));
+    for (const got of crowd) {
+        assert.strictEqual(got.broken, undefined, 'eight scans from cold: the index is not broken');
+        assert.deepStrictEqual(got.fragments.map((f) => [f.offset, f.length]), same, 'eight scans from cold: every fragment, once');
+    }
+    assert.deepStrictEqual((await fmp4.refresh(growing)).fragments.map((f) => [f.offset, f.length]), same, 'and it stays whole afterwards');
+
+    // A scan that fails (the file was gone for a moment) does not stop the next one.
+    const gone = path.join(tmp, 'gone.mp4');
+    await assert.rejects(fmp4.refresh(gone), /ENOENT/, 'a missing file rejects');
+    fs.copyFileSync(growing, gone);
+    assert.strictEqual((await fmp4.refresh(gone)).fragments.length, whole.fragments.length, 'the next scan runs');
+    fmp4.forget(gone);
+
     // Routes.
     const db = require('../server/db/database');
     await db.upsertApp({ app_id: 'live', api_key: 'live-key' });

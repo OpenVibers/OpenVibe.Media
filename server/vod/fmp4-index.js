@@ -32,7 +32,7 @@ const _states = new Map();   // file path → index state (one per recording; dr
 const SAMPLE_HEAD_BYTES = 4096;   // enough of a keyframe sample for its SPS and PPS (they come before the first slice)
 
 function emptyState() {
-    return { offset: 0, initEnd: 0, tracks: new Map(), videoId: null, avc: null, periods: [], fragments: [], pendingMoof: null, broken: null };
+    return { offset: 0, initEnd: 0, tracks: new Map(), videoId: null, avc: null, periods: [], fragments: [], pendingMoof: null, broken: null, queue: Promise.resolve() };
 }
 
 const u32 = (b, o) => b.readUInt32BE(o);
@@ -165,10 +165,23 @@ async function readAt(fh, offset, length) {
 /**
  * Index what was appended to `filePath` since the last call. → { initEnd, fragments: [{ offset, length, start, duration }],
  * size } with times in seconds, or { broken } when the file is not a fragmented MP4 this module reads.
+ *
+ * One scan at a time per file. A scan reads the file across awaits while it advances the shared state, and every
+ * playlist and every segment request asks for one: two that overlapped both stepped `offset` past the same box, so the
+ * next read was a box header from the middle of a fragment. The index then merged two fragments into one, or stopped
+ * there for good (a "size" of zero, or one the file will never reach), and that recording's DVR playlist never grew
+ * again (stream 3413 on 2026-12-17: 443 s of a 2,640 s recording, so a seek near the live edge landed 24 minutes back).
+ * A later call waits for the one before it and reads only what that one left.
  */
-async function refresh(filePath) {
+function refresh(filePath) {
     let st = _states.get(filePath);
     if (!st) _states.set(filePath, st = emptyState());
+    const run = st.queue.then(() => scan(filePath, st));
+    st.queue = run.then(() => {}, () => {});
+    return run;
+}
+
+async function scan(filePath, st) {
     if (st.broken) return { broken: st.broken };
     const fh = await fsp.open(filePath, 'r');
     try {
