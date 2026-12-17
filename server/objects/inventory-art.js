@@ -7,10 +7,9 @@
  */
 const crypto = require('crypto');
 const { SVG_MAX_BYTES } = require('../thumbnails/variants');
-const { presignGet } = require('../vod/vod-storage');
+const { presignGet, REMOTE_PROVIDERS } = require('../vod/vod-storage');
 
 const REMOTE_READ_MS = 3500;
-const PROVIDERS = new Set(['r2', 'b2']);
 
 async function readSvg(url, size, sha256, signal) {
     const response = await fetch(url, { signal, redirect: 'error' });
@@ -36,7 +35,7 @@ async function remoteInventoryVariant(obj, spec, decision, variants) {
     const size = Number(obj.size_bytes);
     const sha256 = String(obj.content_hash || '').toLowerCase();
     if (!Number.isSafeInteger(size) || size < 1 || size > SVG_MAX_BYTES || !/^[a-f0-9]{64}$/.test(sha256)) return null;
-    const choices = (decision.candidates || []).filter(loc => PROVIDERS.has(loc.provider));
+    const choices = (decision.candidates || []).filter(loc => REMOTE_PROVIDERS.includes(loc.provider));
     if (!choices.length) return null;
 
     return variants.getRemoteSvg(obj.id, sha256, spec, async () => {
