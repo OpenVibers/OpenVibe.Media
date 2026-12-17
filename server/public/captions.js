@@ -20,8 +20,11 @@
  * fill the shared cache, everything restricted or person-authorized is fetched fresh and
  * answered private, no-store. Sound descriptions ride inside the captions track (M34):
  *  the descriptions cues AI stored for the object merge in as "[laughter]"-style segments
- *  interleaved by time — the same treatment MediaHub's VOD captions get — fetched in
- *  parallel under the same credentials, and never allowed to fail the captions themselves.
+ *  interleaved by time — the same treatment MediaHub's VOD captions get. Descriptions are
+ *  stored only in the SOURCE language (Live writes them there), so they are always read in
+ *  the track's source language: sound cues are language-neutral and merge into translations
+ *  too, but scene prose merges only into the source track itself — prose must never pass
+ *  itself off as translated. A descriptions miss never fails the captions themselves.
  * Who may be served mirrors the bytes route: public/link anyone
  * with the URL, people only its list or the owner, private only the owner — by app key, user
  * JWT, signed URL, or a forwarded Network session AI itself accepts. Segment times are
@@ -168,13 +171,13 @@ async function fromAi(objectId, lang, req, timeoutMs, fetchOpts, kind = 'caption
 
 /** Sound/scene description cues as caption segments (M34): sounds read "[laughter]",
  *  scene notes as written. renderVtt interleaves them by time with the spoken lines. */
-function descriptionSegments(cues) {
+function descriptionSegments(cues, includeProse) {
     const out = [];
     for (const c of cues || []) {
         if (!c || typeof c !== 'object') continue;
-        const text = c.kind === 'sound' && typeof c.sound === 'string' && c.sound.trim()
-            ? `[${c.sound.trim()}]`
-            : (typeof c.text === 'string' ? c.text : '');
+        const isSound = c.kind === 'sound' && typeof c.sound === 'string' && c.sound.trim();
+        if (!isSound && !includeProse) continue;   // scene prose only rides in its own language (Review 8)
+        const text = isSound ? `[${c.sound.trim()}]` : (typeof c.text === 'string' ? c.text : '');
         if (!text.trim()) continue;
         out.push({ from: c.start, to: c.end, text });
     }
@@ -284,12 +287,14 @@ async function handle(kind, req, res) {
         }
     }
     const pending = (async () => {
-        const [data, desc] = await Promise.all([
-            fromAi(record.object_id, lang, req, undefined, fetchOptsFor(gate)),
-            fromAi(record.object_id, lang, req, 2500, fetchOptsFor(gate), 'descriptions').catch(() => null),
-        ]);
+        const data = await fromAi(record.object_id, lang, req, undefined, fetchOptsFor(gate));
         if (!data || !data.found) return null;
-        const sounds = desc && desc.found ? descriptionSegments(desc.cues) : [];
+        // Descriptions live in the SOURCE language only (Review 8): read them under the
+        // track's own source_lang whatever language is being served.
+        const sourceLang = typeof data.source_lang === 'string' && data.source_lang ? data.source_lang : lang;
+        const servingSource = sourceLang.split('-')[0].toLowerCase() === lang.split('-')[0].toLowerCase();
+        const desc = await fromAi(record.object_id, sourceLang, req, 2500, fetchOptsFor(gate), 'descriptions').catch(() => null);
+        const sounds = desc && desc.found ? descriptionSegments(desc.cues, servingSource) : [];
         return renderVtt([...(data.segments || []), ...sounds]);
     })();
     if (mayUseCache) {

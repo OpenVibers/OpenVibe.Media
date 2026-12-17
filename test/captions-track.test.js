@@ -41,7 +41,7 @@ const http = require('http');
                 if (privateObjects.has(objectId) && auth !== 'Bearer owner-token') return json(403, { code: 'media.not_readable' });
                 if (b.kind === 'descriptions') {
                     // Stored descriptions for the vod only (M34); everything else: none.
-                    const cues = objectId === vodObjectId ? [
+                    const cues = objectId === vodObjectId && b.lang === 'en' ? [
                         { start: 0.5, end: 1.4, kind: 'sound', sound: 'laughter' },
                         { start: 3, end: 4, kind: 'scene', text: 'The robot rolls in.' },
                     ] : [];
@@ -129,6 +129,8 @@ const http = require('http');
     const es = await get(`/v/${vodId}/captions.vtt?lang=es`);
     assert.strictEqual(es.status, 200, `the es translation serves (${es.status})`);
     assert.ok(es.body.includes('Hola a todos'), 'the translation text is served');
+    assert.ok(es.body.includes('[laughter]'), 'source-language sound cues ride in the translation too (Review 8)');
+    assert.ok(!es.body.includes('The robot rolls in.'), 'scene prose does NOT pass itself off as translated');
     assert.match(es.headers['cache-control'], /public/, 'a public track is cacheable');
     const def = await get(`/v/${vodId}/captions.vtt`);
     assert.strictEqual(def.status, 200);
@@ -141,7 +143,11 @@ const http = require('http');
         { start: 3, end: 4, kind: 'scene', text: 'A door opens.' },
         { start: 5, end: 6, kind: 'sound' },
         'junk', null,
-    ]), [{ from: 1, to: 2, text: '[applause]' }, { from: 3, to: 4, text: 'A door opens.' }], 'descriptionSegments shapes sounds and drops junk');
+    ], true), [{ from: 1, to: 2, text: '[applause]' }, { from: 3, to: 4, text: 'A door opens.' }], 'descriptionSegments shapes sounds and drops junk');
+    assert.deepStrictEqual(captions.descriptionSegments([
+        { start: 1, end: 2, kind: 'sound', sound: 'laughter' },
+        { start: 3, end: 4, kind: 'scene', text: 'A door opens.' },
+    ], false), [{ from: 1, to: 2, text: '[laughter]' }], 'without prose, only language-neutral sounds ride');
     assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=fr`)).status, 404, 'a language with no stored track answers 404');
     assert.strictEqual((await get(`/v/999999/captions.vtt`)).status, 404, 'a missing item answers 404');
 
