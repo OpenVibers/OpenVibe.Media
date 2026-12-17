@@ -1,0 +1,143 @@
+'use strict';
+/**
+ * Captions on the watch page (M31): Media serves AI's stored caption tracks (source +
+ * translations) as same-origin WebVTT at /v/:id/captions.vtt?lang=xx, and the watch page
+ * emits <track kind="subtitles"> only for languages AI reports. AI is stubbed in-process
+ * (the real read is tested in OpenVibe.AI test/audio-lines.test.js): public items are
+ * cacheable, a private item's track needs the owner's session forwarded to AI, and no
+ * stored track answers the same 404 as a missing media id.
+ *
+ *   node test/captions-track.test.js   (suite: pg-preload)
+ */
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+
+(async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-cap-'));
+    process.env.MEDIA_PUBLIC_URL = 'https://media.test';
+    process.env.VOD_PATH = path.join(tmp, 'vods');
+    process.env.CLIPS_PATH = path.join(tmp, 'clips');
+    process.env.OV_OAUTH_CLIENT_SECRET = 'test-secret';
+
+    // ── AI stub: token endpoint + the captions read over a track store ──
+    const tracks = new Map();      // "med_x|es" → { segments, source_lang }
+    const privateObjects = new Set();
+    const ai = http.createServer((req, res) => {
+        const json = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
+        if (req.url === '/oauth/token') return json(200, { access_token: 'svc-token', token_type: 'Bearer', expires_in: 3600 });
+        if (req.url === '/v1/audio/captions' && req.method === 'POST') {
+            let body = '';
+            req.on('data', (c) => { body += c; });
+            req.on('end', () => {
+                let b = {};
+                try { b = JSON.parse(body || '{}'); } catch { /* */ }
+                const auth = String(req.headers.authorization || '');
+                if (auth !== 'Bearer svc-token' && auth !== 'Bearer owner-token') return json(401, { code: 'token.invalid' });
+                const objectId = String(b.object_id || '');
+                if (privateObjects.has(objectId) && auth !== 'Bearer owner-token') return json(403, { code: 'media.not_readable' });
+                const lang = String(b.lang || 'en');
+                const langs = [...tracks.keys()]
+                    .filter((k) => k.startsWith(`${objectId}|`))
+                    .map((k) => ({ lang: k.split('|')[1], source_lang: tracks.get(k).source_lang }))
+                    .sort((x, y) => x.lang.localeCompare(y.lang));
+                const hit = tracks.get(`${objectId}|${lang}`);
+                if (!hit) return json(200, { object_id: objectId, lang, kind: 'captions', found: false, segments: [], langs });
+                return json(200, { object_id: objectId, lang, kind: 'captions', found: true, segments: hit.segments, source_lang: hit.source_lang, langs });
+            });
+            return;
+        }
+        return json(404, { error: 'stub' });
+    });
+    await new Promise((r) => ai.listen(0, '127.0.0.1', r));
+    process.env.OV_AI_INTERNAL_URL = `http://127.0.0.1:${ai.address().port}`;
+    process.env.OV_NETWORK_INTERNAL_URL = `http://127.0.0.1:${ai.address().port}`;
+
+    const captions = require('../server/public/captions');
+
+    // ── renderVtt: seconds to timestamps, translation wins, junk dropped, text escaped ──
+    const vtt = captions.renderVtt([
+        { from: 0, to: 2, text: 'Hello <world> & all' },
+        { from: 2, to: 3.5, text: 'Source words', translation: 'Palabras traducidas' },
+        { from: 9, to: 1, text: 'backwards' },
+        { from: 4, to: 5, text: '   ' },
+        'junk',
+    ]);
+    assert.strictEqual(vtt, 'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHello &lt;world&gt; &amp; all\n\n00:00:02.000 --> 00:00:03.500\nPalabras traducidas\n', `vtt render (${JSON.stringify(vtt)})`);
+    assert.strictEqual(captions.renderVtt([]), null, 'no cues, no track');
+    assert.strictEqual(captions.cleanLang('pt-BR'), 'pt-BR');
+    assert.strictEqual(captions.cleanLang('../../etc'), null, 'a path is not a language');
+
+    const db = require('../server/db/database');
+    const pages = require('../server/public/pages');
+    await db.initDb();
+    const vod = await db.createVod({ app_id: 'media', user_id: 3, title: 'Captioned upload', visibility: 'public', duration_seconds: 60 });
+    const vodId = Number(vod.lastInsertRowid);
+    const record = await db.getVodById(vodId);
+    assert.ok(record.object_id, 'the vod row carries its media object id');
+    tracks.set(`${record.object_id}|en`, { source_lang: 'en', segments: [{ from: 0, to: 2, text: 'Hello everyone' }] });
+    tracks.set(`${record.object_id}|es`, { source_lang: 'en', segments: [{ from: 0, to: 2, text: 'Hello everyone', translation: 'Hola a todos' }] });
+
+    const priv = await db.createVod({ app_id: 'media', user_id: 3, title: 'Private captioned', visibility: 'private', duration_seconds: 60 });
+    const privId = Number(priv.lastInsertRowid);
+    const privRecord = await db.getVodById(privId);
+    privateObjects.add(privRecord.object_id);
+    tracks.set(`${privRecord.object_id}|en`, { source_lang: 'en', segments: [{ from: 0, to: 2, text: 'Secret words' }] });
+
+    const express = require('express');
+    const app = express();
+    app.use((req, _res, next) => {
+        req.cookies = {};
+        for (const part of String(req.headers.cookie || '').split(';')) {
+            const i = part.indexOf('=');
+            if (i < 0) continue;
+            req.cookies[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+        }
+        next();
+    });
+    app.use('/', require('../server/public/routes'));
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise((r) => (server.listening ? r() : server.once('listening', r)));
+    const get = (p, headers = {}) => new Promise((resolve, reject) => {
+        http.get({ host: '127.0.0.1', port: server.address().port, path: p, headers }, (res) => {
+            let body = '';
+            res.setEncoding('utf8');
+            res.on('data', (c) => { body += c; });
+            res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
+        }).on('error', reject);
+    });
+
+    // ── The track: translation by lang, source by default, cacheable when public ──
+    const es = await get(`/v/${vodId}/captions.vtt?lang=es`);
+    assert.strictEqual(es.status, 200, `the es translation serves (${es.status})`);
+    assert.ok(es.body.includes('Hola a todos'), 'the translation text is served');
+    assert.match(es.headers['cache-control'], /public/, 'a public track is cacheable');
+    const def = await get(`/v/${vodId}/captions.vtt`);
+    assert.strictEqual(def.status, 200);
+    assert.ok(def.body.includes('Hello everyone'), 'no lang asked serves the source track');
+    assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=fr`)).status, 404, 'a language with no stored track answers 404');
+    assert.strictEqual((await get(`/v/999999/captions.vtt`)).status, 404, 'a missing item answers 404');
+
+    // ── Private: nothing without the owner's session, forwarded to AI ──
+    assert.strictEqual((await get(`/v/${privId}/captions.vtt`)).status, 404, 'a visitor never gets a private track');
+    assert.strictEqual((await get(`/v/${privId}/captions.vtt`, { cookie: 'ov_token=other-token' })).status, 404, 'another signed-in person does not either (AI refuses)');
+    const owner = await get(`/v/${privId}/captions.vtt`, { cookie: 'ov_token=owner-token' });
+    assert.strictEqual(owner.status, 200, 'the owner asks (forwarded) and gets it');
+    assert.ok(owner.body.includes('Secret words'));
+    assert.match(owner.headers['cache-control'], /private/, 'a private track is never cached');
+
+    // ── Languages probe + page emit: exactly AI's languages, source default ──
+    const langs = await captions.languagesForRecord(record, { cookies: {} });
+    assert.deepStrictEqual(langs.map((e) => [e.lang, e.isDefault]), [['en', true], ['es', false]], `probe lists stored languages with the source default (${JSON.stringify(langs)})`);
+    const pageRecord = { id: vodId, app_id: 'media', title: 'Captioned upload', file_path: '/x/v.mp4', is_public: 1, visibility: 'public', duration_seconds: 60 };
+    const withTracks = pages.renderWatchPage('vod', pageRecord, null, langs);
+    assert.ok(withTracks.includes(`<track kind="subtitles" srclang="en" label="English" src="https://media.test/v/${vodId}/captions.vtt?lang=en" default>`), 'the source track element, default');
+    assert.ok(withTracks.includes(`<track kind="subtitles" srclang="es" label="Spanish" src="https://media.test/v/${vodId}/captions.vtt?lang=es">`), 'the translation track element');
+    assert.ok(!pages.renderWatchPage('vod', pageRecord).includes('kind="subtitles"'), 'without a probe (crawl render) no track is advertised');
+
+    console.log('captions-track: vtt render, translation + source serving, missing 404, private forwarded-owner rule, languages probe + page emit');
+    server.close(); ai.close();
+    process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });

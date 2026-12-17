@@ -32,16 +32,17 @@ const PAGE_BOTS = /facebookexternalhit|twitterbot|discordbot|slackbot|linkedinbo
  * OVPlayerPrefs both ways. The prefs sync half lives on the account (Network #1461's sibling
  * routes); signed out everything stays in this site's localStorage.
  *
- * Captions are explicitly inert here (M25 review): /v and /c emit no captions/subtitles track — the
- * only text track is kind="descriptions" (audio description on Live-owned items), which is not
- * captions — so ov-captions is not loaded and nothing attaches. A renderer joins this page only
- * once caption delivery is wired and tested end to end.
+ * Captions (M31): /v and /c emit <track kind="subtitles"> for exactly the languages AI holds
+ * stored caption tracks in for the object (probed by the page handler; captions.js), and the
+ * shared ov-captions renderer joins the page only then — adopting those tracks with its language
+ * menu and the player-prefs captions preference. No stored track, no track element, no renderer
+ * (the M25 inert state), and the descriptions track is unchanged beside them.
  */
 let prefsSharedCache = null;
 function prefsSharedUrls() {
     if (prefsSharedCache == null) {
         const probe = (n) => { try { return ovServe.url(n); } catch { return ''; } };
-        prefsSharedCache = { prefs: probe('player-prefs.js') };
+        prefsSharedCache = { prefs: probe('player-prefs.js'), captions: probe('ov-captions.js') };
     }
     return prefsSharedCache;
 }
@@ -51,6 +52,12 @@ const VIDEO_PREFS_SCRIPT = `<script>
     function mount() {
         var video = document.querySelector('video[data-ov-player]');
         if (!video) return;
+        // Captions (M31): the shared renderer adopts this video's subtitle tracks (language
+        // menu + player-prefs preference inside it). Attached here, once, whatever prefs do.
+        if (window.OVCaptions && !video._ovvCaptions && video.parentElement) {
+            video._ovvCaptions = true;
+            try { window.OVCaptions.attach(video.parentElement, { video }); } catch (e) { /* captions never break the player */ }
+        }
         if (!window.OVPlayerPrefs) {
             if (document.readyState !== 'complete') window.addEventListener('load', mount, { once: true });
             return;
@@ -81,17 +88,20 @@ const VIDEO_PREFS_SCRIPT = `<script>
             var r = video.playbackRate;
             if (Math.abs(r * 4 - Math.round(r * 4)) < 0.01 && Math.abs(window.OVPlayerPrefs.get('rate') - r) > 0.01) window.OVPlayerPrefs.set('rate', r);
         });
-        // No captions attach (see the header): this page emits no captions track to render.
+        // Captions ride the <track> elements above; OVCaptions adopted them at mount.
     }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount);
     else mount();
 })();
 </` + 'script>';
 
-function prefsScripts() {
+function prefsScripts(captionLangs) {
     const u = prefsSharedUrls();
     if (!u.prefs) return '';
-    return `\n  <script src="${u.prefs}" defer></script>\n  ${VIDEO_PREFS_SCRIPT}`;
+    const captions = u.captions && Array.isArray(captionLangs) && captionLangs.length
+        ? `\n  <script src="${u.captions}" defer></script>`
+        : '';
+    return `\n  <script src="${u.prefs}" defer></script>${captions}\n  ${VIDEO_PREFS_SCRIPT}`;
 }
 
 /**
@@ -202,7 +212,7 @@ function unavailableText(kind, reason) {
  * available), offers no player or download, carries no video metadata and is noindex. Without it
  * (callers that vouch for the bytes themselves) the player is rendered.
  */
-function renderWatchPage(kind, record, readiness = null) {
+function renderWatchPage(kind, record, readiness = null, captionLangs = null) {
     const isVod = kind === 'vod';
     const id = record.id;
     const self = `${config.publicUrl}/${isVod ? 'v' : 'c'}/${id}`;
@@ -260,13 +270,19 @@ function renderWatchPage(kind, record, readiness = null) {
     const descriptionTrack = ownedByLive
         ? `\n      <track kind="descriptions" srclang="en" label="Audio description" src="${esc(`${self}/descriptions.vtt`)}">`
         : '';
+    // Captions (M31): subtitle tracks for exactly the languages AI holds for this object, probed
+    // by the page handler (captionLangs); absent param (crawl renders) or no track -> no element,
+    // the M25 inert state. The shared player adopts these and its menu switches language.
+    const captionTracks = Array.isArray(captionLangs)
+        ? captionLangs.map((e) => `\n      <track kind="subtitles" srclang="${esc(e.lang)}" label="${esc(e.label || e.lang)}" src="${esc(`${self}/captions.vtt?lang=${encodeURIComponent(e.lang)}`)}"${e.isDefault ? ' default' : ''}>`).join('')
+        : '';
     const [stateTitle, stateText] = playable ? [null, null] : unavailableText(kind, readiness.reason);
     // No preload: a long recording is a fragmented MP4 whose moov has no duration, so Chrome keeps range-reading the
     // whole file to find one, never reaches HAVE_METADATA, and the window's load event waits for it (v/6170: 30 s+
     // timeout). The poster is the first frame, and pressing play still fetches the bytes; the page itself must load.
     const player = playable
         ? `<div class="player">
-    <video data-ov-player controls playsinline preload="none"${thumb ? ` poster="${esc(thumb)}"` : ''} src="${esc(rawUrl)}">${descriptionTrack}
+    <video data-ov-player controls playsinline preload="none"${thumb ? ` poster="${esc(thumb)}"` : ''} src="${esc(rawUrl)}">${descriptionTrack}${captionTracks}
       Your browser cannot play this video. <a href="${esc(rawUrl)}">Download it</a> instead.
     </video>
   </div>`
@@ -287,7 +303,7 @@ function renderWatchPage(kind, record, readiness = null) {
     const body = `
   <h1>${esc(title)}</h1>
   <p class="meta">${metaBits.map(b => `<span>${b}</span>`).join('<span aria-hidden="true">·</span>')}</p>
-  ${player}${playable ? prefsScripts() : ''}
+  ${player}${playable ? prefsScripts(captionLangs) : ''}
   <div class="actions">
     ${ownedByLive ? `<a class="btn" href="${esc(canonical)}">${isVod ? 'Watch on OpenVibe.Live' : 'Watch on OpenVibe.Live'} — chat, transcript &amp; more</a>` : ''}
     ${playable ? `<a class="btn ghost" href="${esc(rawUrl)}" download>Download ${isVod ? 'VOD' : 'clip'}</a>` : ''}
