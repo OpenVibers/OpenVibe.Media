@@ -128,6 +128,8 @@ const DEFAULT_THEME_CSS = (() => {
 
 function baseCss() {
     return `
+  /* Task 82 (12-16): media title links show keyboard focus (#2089). */
+  .ovk-card-link:focus-visible { outline: 2px solid var(--acc, #3b82f6); outline-offset: 2px; }
   ${DEFAULT_THEME_CSS ? `:root { ${DEFAULT_THEME_CSS} }` : ''}
   :root { --bg: var(--bg-primary, #0a0f1c); --panel: var(--bg-card, #131c2e); --line: var(--border, #1f2d47);
           --text: var(--text-primary, #e6edf7); --muted: var(--text-secondary, #96a7c2);

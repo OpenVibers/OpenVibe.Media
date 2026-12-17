@@ -407,6 +407,23 @@ const http = require('http');
         assert.strictEqual((await get(refsQ({ service: 'chat', kind: 'room', id: 'room1' }))).json.counts['chat:room:room1'].real, undefined, 'chats is a real-only number: no real block publicly');
     });
 
+    await check('watching now: live heartbeats inside 90 seconds, distinct people, busiest item named', async () => {
+        const now = Date.now();
+        await recordAt('test', 'stream', 'n1', 'live', 5, 'now_session_a1', { now, ip: '10.9.4.1', start: true });
+        await recordAt('test', 'stream', 'n1', 'live', 5, 'now_session_a2', { now, ip: '10.9.4.2', start: true });
+        await recordAt('test', 'stream', 'n1', 'live', 5, 'now_session_stale', { now: now - 120000, ip: '10.9.4.3', start: true });
+        await recordAt('test', 'stream', 'n2', 'live', 5, 'now_session_b1', { now, ip: '10.9.4.4', start: true });
+        await recordAt('test', 'stream', 'n1', 'watch', 5, 'now_session_watch', { now, ip: '10.9.4.5', start: true });
+        const item = (await getAuthed('/aggregate?scope=item&service=test&kind=stream&id=n1&days=7&real=1&now=1', SERVICE)).json;
+        assert.strictEqual(item.totals.live_now, 2, 'two fresh live viewers; the stale heartbeat and the VOD watch are not watching live');
+        assert.deepStrictEqual(item.live_busiest, { service: 'test', kind: 'stream', item_id: 'n1', live_now: 2 });
+        assert.strictEqual((await get('/aggregate?scope=item&service=test&kind=stream&id=n1&days=7&now=1')).json.totals.live_now, undefined, 'a narrower now is never public');
+        const site = (await get('/aggregate?scope=site&days=7&now=1')).json;
+        assert.ok(site.totals.live_now >= 3, 'the bare site total is public open stats');
+        assert.ok(site.live_busiest && site.live_busiest.live_now >= 2, 'and it names the busiest live item, never a person');
+        assert.ok(!JSON.stringify(site.live_busiest).includes('now_session'), 'never actor ids, only counts');
+    });
+
     await check('privacy: no IP, user agent or raw session id is stored', async () => {
         const raw = db.getDb();
         const rows = [

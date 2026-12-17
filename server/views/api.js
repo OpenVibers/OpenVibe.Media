@@ -18,6 +18,9 @@
  *        &by_agent=1               (scope=item for one item, or scope=creator&id=) adds bots: [{ agent, views }], real only
  *        &by_hour=1                (scope=item for one item, or scope=creator&id=) adds hours: [{ hour, views, engaged }]
  *                                  for the last 48 UTC hours, zero-filled; real views only, real only
+ *        &now=1                    adds totals.live_now (distinct people with a live heartbeat in the last
+ *                                  90 s) and live_busiest (the item with most of them, counts only); bare
+ *                                  site totals are open stats, anything narrower is a real answer only
  *        &people=1                 (with service=chat also people.chat {chatters, lurkers} for the window;
  *                                  scope=item for one item, scope=creator&id= for one creator, or
  *                                  scope=creator without id for the network-wide answer, a service or
@@ -131,6 +134,7 @@ router.get('/aggregate', async (req, res) => {
     const byAgent = req.query.by_agent === '1' || req.query.by_agent === 'true';
     const byHour = req.query.by_hour === '1' || req.query.by_hour === 'true';
     const people = req.query.people === '1' || req.query.people === 'true';
+    const liveNow = req.query.now === '1' || req.query.now === 'true';
     const service = req.query.service != null && req.query.service !== '' ? String(req.query.service) : null;
     const kind = req.query.kind != null && req.query.kind !== '' ? String(req.query.kind) : null;
     const item_id = req.query.item_id != null && req.query.item_id !== '' ? String(req.query.item_id) : null;
@@ -138,7 +142,7 @@ router.get('/aggregate', async (req, res) => {
     // numbers the creator's, an admin's or a service's only (12-16).
     const openStats = scope === 'site' && !creator && !service && !kind && !item_id;
     let caller = null;
-    if (wantsReal(req) || (scope === 'creator' && (id == null || id === ''))) caller = await callerOf(req);
+    if (wantsReal(req) || (liveNow && !openStats) || (scope === 'creator' && (id == null || id === ''))) caller = await callerOf(req);
     if (scope === 'creator' && (id == null || id === '') && !(caller && (caller.service || caller.admin))) {
         return res.status(403).json({ error: 'every creator\'s numbers are for a service or an admin', code: 'views.creators' });
     }
@@ -155,8 +159,8 @@ router.get('/aggregate', async (req, res) => {
             real = (await views.creatorOfStored({ service, kind, id: item_id })) === caller.subject;
         }
     }
-    res.set('Cache-Control', real && !openStats ? 'private, no-store' : 'public, max-age=60');
-    if (real) res.set('Vary', 'Origin, Authorization');
+    res.set('Cache-Control', liveNow || (real && !openStats) ? 'private, no-store' : 'public, max-age=60');
+    if (real || liveNow) res.set('Vary', 'Origin, Authorization');
     const out = await views.aggregate({
         real,
         scope,
@@ -166,6 +170,7 @@ router.get('/aggregate', async (req, res) => {
         by_agent: byAgent,
         by_hour: byHour,
         people,
+        live_now: liveNow && (openStats || real),
         offset_days: req.query.offset_days,
         days: req.query.days,
         service,
