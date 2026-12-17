@@ -6,7 +6,8 @@
  *   POST /api/v1/views  { events: [view, …] }  (or one view object)   up to 20
  *        view = { ref: { service, kind, id, site?, creator? }, how: impression|preview|open|watch|live, seconds,
  *                 start?, of_seconds?, session?, subject? }     (how: bot, with agent, from a first-party service only;
- *                 subject — the person this was for — only from a service holding media.views.record)
+ *                 subject — the person this was for — only from a first-party service holding
+ *                 media.views.record exactly, never an app or a person's token)
  *        → { results: [{ accepted, counted, engaged, public, reason? }] }   counted = a real view
  *   GET  /api/v1/views/counts?service=&kind=&id=       → { ref, counts }
  *        ?service=&kind=&ids=1,2,3                     → { counts: { "service:kind:id": counts } }
@@ -41,7 +42,6 @@
 const express = require('express');
 const views = require('./unified');
 const auth = require('../auth');
-const { capabilities } = require('openvibe-contracts');
 
 /** Who is asking: { service, subject, admin }. A bad or missing token is a member of the public, never an error. */
 async function callerOf(req) {
@@ -78,8 +78,11 @@ router.post('/', async (req, res) => {
     if (!list || !list.length) return res.status(400).json({ error: 'Send { events: [ … ] } with at least one view', code: 'views.batch_size' });
     if (list.length > views.MAX_BATCH) return res.status(400).json({ error: `At most ${views.MAX_BATCH} views in one call`, code: 'views.batch_size' });
     const caller = list.some((e) => e && (e.how === 'bot' || e.subject != null)) ? await callerOf(req) : { service: false };
-    // A service may record for the person it acted for (an event's subject) only with media.views.record.
-    const actFor = !!(caller.service && capabilities.grants(caller.claims && caller.claims.cap, 'media.views.record'));
+    // Only a first-party service holding media.views.record exactly may record for the person it acted
+    // for (an event's subject): never a developer-app token (verifyServiceToken accepts those too), never
+    // a person's token (that path is service:false), and no wildcard grant counts for another person's name.
+    const actFor = !!(caller.service && caller.claims && !auth.isAppPrincipal(caller.claims)
+        && Array.isArray(caller.claims.cap) && caller.claims.cap.includes('media.views.record'));
     const out = await views.record(list, { req, service: caller.service, actFor });
     if (out.error) return res.status(400).json({ error: 'At most 20 views in one call', code: out.error });
     return res.json(out);
