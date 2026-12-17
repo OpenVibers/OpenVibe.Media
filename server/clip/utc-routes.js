@@ -1,0 +1,67 @@
+'use strict';
+
+const express = require('express');
+const { http } = require('openvibe-contracts');
+const { ClipProblem, createUtcClipService } = require('./utc-service');
+
+const CREATE = 'media.timeline.clip.create';
+const READ = 'media.timeline.read';
+
+function createUtcClipRouter({ service, authenticate }) {
+    if (!service || typeof authenticate !== 'function') throw new TypeError('UTC clips require an authenticated service');
+    const router = express.Router();
+    router.use((_req, res, next) => { res.set('Cache-Control', 'private, no-store'); next(); });
+
+    function run(capability, fn) {
+        return (req, res, next) => {
+            Promise.resolve().then(async () => {
+                // The authenticated principal and canonical object grant bind the tenant, never an input app hint.
+                const principal = await authenticate(req, { capability });
+                await fn(req, res, principal);
+            }).catch((error) => {
+                if (res.headersSent) return next(error);
+                if (error instanceof ClipProblem) {
+                    return http.sendProblem(res, error.status, error.code, { detail: error.message });
+                }
+                if (error?.status === 401 || error?.status === 403) {
+                    return http.sendProblem(res, error.status, error.status === 401 ? 'token.invalid' : 'capability.denied',
+                        { detail: 'This caller is not authorized for that operation' });
+                }
+                if (error?.status === 404 || error?.status === 422) {
+                    return http.sendProblem(res, error.status, error.status === 404 ? 'resource.not_found' : 'timeline.window_unavailable',
+                        { detail: 'The requested stream window is not available' });
+                }
+                if (error?.status === 429) {
+                    if (Number.isSafeInteger(error.retryAfterS) && error.retryAfterS > 0) res.set('Retry-After', String(error.retryAfterS));
+                    return http.sendProblem(res, 429, 'media.job.too_many', { detail: 'Too many clip jobs are pending' });
+                }
+                return http.sendProblem(res, 503, 'timeline.unavailable', { detail: 'Verified timeline media is temporarily unavailable' });
+            });
+        };
+    }
+
+    router.post('/', express.json({ limit: '4kb', strict: true }), run(CREATE, async (req, res, principal) => {
+        const keys = req.rawHeaders.filter((v, i) => i % 2 === 0 && v.toLowerCase() === 'idempotency-key');
+        const key = keys.length === 1 ? req.get('Idempotency-Key') : null;
+        const accepted = await service.create({ body: req.body, key, principal });
+        res.location(`/v1/clips/${accepted.clip_object_id}`).status(202).json(accepted);
+    }));
+
+    router.get('/:clipObjectId', run(READ, async (req, res, principal) => {
+        res.json(await service.read({ clipObjectId: req.params.clipObjectId, principal }));
+    }));
+
+    router.use((error, _req, res, next) => {
+        if (error?.type === 'entity.parse.failed') return http.sendProblem(res, 400, 'timeline.invalid_window', { detail: 'A JSON clip window is required' });
+        if (error?.type === 'entity.too.large') return http.sendProblem(res, 413, 'request.too_large', { detail: 'The clip request is too large' });
+        next(error);
+    });
+    return router;
+}
+
+function createDefaultUtcClipService({ authorize, resolveWindow, projectWindow }) {
+    const store = require('./utc-store').createStore({ projectWindow });
+    return createUtcClipService({ store, authorize, resolveWindow, jobError: store.jobError });
+}
+
+module.exports = { createUtcClipRouter, createDefaultUtcClipService };

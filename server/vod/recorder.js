@@ -22,6 +22,8 @@
  */
 'use strict';
 
+const { wantsTimeline, fmp4MuxArgs } = require('./recorder-mux');
+
 const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -386,8 +388,7 @@ class StreamRecorder {
             '-c', 'copy',
             '-fflags', '+genpts',
             '-max_muxing_queue_size', '1024',
-            '-movflags', '+frag_keyframe+empty_moov+default_base_moof',
-            '-f', 'mp4',
+            ...fmp4MuxArgs(wantsTimeline(vod)),
             filePath,
         ];
 
@@ -515,7 +516,7 @@ class StreamRecorder {
                 // survives an abrupt kill without a moov rewrite — same rationale
                 // as the RTMP path, which is why neither needs a lossless master.
                 ffmpegArgs.push('-max_muxing_queue_size', '1024',
-                    '-movflags', '+frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', filePath);
+                    ...fmp4MuxArgs(wantsTimeline(vod)), filePath);
             } else {
                 ffmpegArgs.push('-f', 'webm', filePath);
             }
