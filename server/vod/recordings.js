@@ -25,7 +25,11 @@
 const express = require('express');
 const db = require('../db/database');
 const model = require('../objects/model');
-const { tenantAuth } = require('../auth');
+const { tenantAuth, namespaceGrant } = require('../auth');
+const timelineAccess = () => require('../timelines/access');
+const timelineError = () => Object.assign(new Error('Recording not found'), { status: 404, code: 'media.recording.not_found' });
+const lockKey = (appId, key) => db.get('SELECT pg_advisory_xact_lock(hashtextextended(?, 0))',
+    ['media.timeline.association:' + appId + ':' + key]);
 
 const KEY = /^[A-Za-z0-9:_.-]{1,120}$/;
 const MAX_PARTS = 200;
@@ -65,7 +69,8 @@ async function present(rec) {
         return part;
     });
     const obj = await model.getObject(rec.object_id);
-    const hls = await require('../objects/hls').discoveryForObject(obj).catch(() => null);
+    const derive = model.parseJson(obj?.metadata, {}).timeline_v1 !== true;
+    const hls = await require('../objects/hls').discoveryForObject(obj, { derive }).catch(() => null);
     return {
         id: rec.object_id, key: rec.group_key, state: rec.state, duration_ms: at, duration_seconds: Math.round(at / 1000),
         vod_id: out.length ? out[0].vod_id : null, parts: out, ...(hls || {}),
@@ -127,11 +132,11 @@ const ROWS_MAX = 200;
 const rowsCache = new Map();   // object id → { at, rows }
 
 /** The joined source rows of a recording object, or [] (not a recording, a part missing, a part with no timeline). */
-async function rowsOf(obj) {
+async function rowsOf(obj, { derive = true } = {}) {
     if (!isRecording(obj)) return [];
     const hit = rowsCache.get(obj.id);
     if (hit && Date.now() - hit.at < ROWS_TTL_MS) return hit.rows;
-    const rows = await joinedRows(obj);
+    const rows = await joinedRows(obj, derive);
     if (rows.length) {
         if (rowsCache.size >= ROWS_MAX) rowsCache.delete(rowsCache.keys().next().value);
         rowsCache.set(obj.id, { at: Date.now(), rows });
@@ -139,7 +144,7 @@ async function rowsOf(obj) {
     return rows;
 }
 
-async function joinedRows(obj) {
+async function joinedRows(obj, derive) {
     const timeline = require('../objects/timeline');
     const parts = await partsOf(obj.id);
     if (parts.length < 2 || parts.some((p) => !p.object_id)) return [];
@@ -147,6 +152,7 @@ async function joinedRows(obj) {
     for (const p of parts) rows.push(await timeline.list(p.object_id, timeline.SOURCE));
     if (rows.some((r) => !r.some((x) => Number(x.seq) > 0))) {
         // A part not cut yet: queue it (idempotent) and answer nothing until every part plays.
+        if (!derive) return [];
         const hls = require('../objects/hls');
         for (const [i, r] of rows.entries()) if (!r.some((x) => Number(x.seq) > 0)) await hls.queueCmafOnce(obj.app_id, parts[i].object_id);
         return [];
@@ -162,7 +168,7 @@ const baseTitle = (t) => String(t || 'Recording').replace(/\s*\(part \d+\)\s*$/i
  * Every VOD must be this app's, finished or recording, and in no other recording. Two or more parts: the recording is
  * created or updated; fewer: an existing one is removed (its object deleted) and nothing is answered. Idempotent.
  */
-async function setParts(appId, key, parts, { title = null, state = null } = {}) {
+async function setParts(appId, key, parts, { title = null, state = null, timeline = false } = {}) {
     if (!KEY.test(String(key || ''))) throw Object.assign(new Error('the key is 1-120 letters, digits and : _ . -'), { status: 400, code: 'media.recording.bad_key' });
     const list = (parts || []).map((p) => (typeof p === 'object' && p ? p : { vod_id: p }))
         .map((p) => ({ vod_id: Number(p.vod_id), gap_before_ms: Math.max(0, Math.round(Number(p.gap_before_ms) || 0)),
@@ -171,7 +177,7 @@ async function setParts(appId, key, parts, { title = null, state = null } = {}) 
     if (list.some((p) => !Number.isFinite(p.vod_id)) || new Set(list.map((p) => p.vod_id)).size !== list.length) {
         throw Object.assign(new Error('parts are distinct VOD ids'), { status: 400, code: 'media.recording.bad_parts' });
     }
-    const vods = list.length ? await db.all('SELECT id, app_id, object_id, title, visibility, user_id, clips_only FROM vods WHERE id = ANY(?)', [list.map((p) => p.vod_id)]) : [];
+    const vods = list.length ? await db.all('SELECT id, app_id, object_id, title, visibility, user_id, clips_only, stream_id FROM vods WHERE id = ANY(?)', [list.map((p) => p.vod_id)]) : [];
     const byId = new Map(vods.map((v) => [Number(v.id), v]));
     for (const p of list) {
         const v = byId.get(p.vod_id);
@@ -179,11 +185,31 @@ async function setParts(appId, key, parts, { title = null, state = null } = {}) 
     }
     const raw = db.getDb();
     const objectId = await raw.tx(async () => {
+        await lockKey(appId, key);
         const rec = await db.get('SELECT * FROM media_recordings WHERE app_id = ? AND group_key = ? FOR UPDATE', [appId, String(key)]);
+        const prior = rec && await model.getObject(rec.object_id);
+        const tracked = prior && model.parseJson(prior.metadata, {}).timeline_v1 === true;
+        // Older Live writers may send fewer than two parts. A verified recording
+        // is not deleted, shortened or reassigned by those grouping messages.
+        if (tracked && !timeline) return prior.id;
+        if (timeline) {
+            const first = byId.get(list[0]?.vod_id);
+            if (!first || appId !== 'live' || String(key) !== 'stream:' + first.stream_id || first.user_id == null
+                || list.some(p => {
+                    const v = byId.get(p.vod_id);
+                    return !v.object_id || Number(v.stream_id) !== Number(first.stream_id) || v.user_id !== first.user_id
+                        || v.visibility !== first.visibility;
+                }) || (prior && (prior.owner_user_id !== first.user_id || !timelineAccess().safe(prior)))) throw timelineError();
+            if (rec) {
+                const old = await partsOf(rec.object_id);
+                if (old.some((p, i) => Number(p.vod_id) !== list[i]?.vod_id)) throw timelineError();
+                if (tracked && old.length === list.length) return prior.id;
+            }
+        }
         const taken = list.length ? await db.all('SELECT vod_id, recording_object_id FROM media_recording_parts WHERE vod_id = ANY(?)', [list.map((p) => p.vod_id)]) : [];
         const other = taken.find((t) => !rec || t.recording_object_id !== rec.object_id);
         if (other) throw Object.assign(new Error(`VOD ${other.vod_id} is part of another recording`), { status: 409, code: 'media.recording.part_taken' });
-        if (list.length < 2) {
+        if (list.length < (timeline ? 1 : 2)) {
             if (rec) {
                 await db.run('DELETE FROM media_recordings WHERE object_id = ?', [rec.object_id]);
                 await model.updateObject(rec.object_id, { lifecycle_status: 'deleted', deleted_at: new Date().toISOString().replace('T', ' ').slice(0, 19) });
@@ -191,7 +217,7 @@ async function setParts(appId, key, parts, { title = null, state = null } = {}) 
             return null;
         }
         const first = byId.get(list[0].vod_id);
-        const metadata = { recording: true, virtual: true, group_key: String(key), title: title ? String(title).slice(0, 200) : baseTitle(first.title) };
+        const metadata = { recording: true, virtual: true, ...(timeline ? { timeline_v1: true } : {}), group_key: String(key), title: title ? String(title).slice(0, 200) : baseTitle(first.title) };
         let id = rec && rec.object_id;
         if (!id) {
             id = await model.createObject({ app_id: appId, kind: 'asset', visibility: first.visibility || 'public', lifecycle_status: 'ready',
@@ -210,7 +236,22 @@ async function setParts(appId, key, parts, { title = null, state = null } = {}) 
         return id;
     });
     for (const id of [...rowsCache.keys()]) rowsCache.delete(id);   // a recording's parts changed: read them again
-    return objectId ? await get(appId, objectId) : null;
+    return objectId ? (timeline ? { id: objectId, key: String(key) } : await get(appId, objectId)) : null;
+}
+
+async function attachTimelineVod(vod) {
+    const stream = Number(vod?.stream_id), vodId = Number(vod?.id);
+    if (vod?.app_id !== 'live' || !Number.isSafeInteger(stream) || stream <= 0 || !Number.isSafeInteger(vodId) || vodId <= 0) throw timelineError();
+    const key = 'stream:' + stream;
+    return db.getDb().tx(async () => {
+        await lockKey('live', key);
+        // Re-read under the same lock as the older grouping endpoint.
+        const rec = await db.get('SELECT object_id FROM media_recordings WHERE app_id = ? AND group_key = ? FOR UPDATE', ['live', key]);
+        const current = rec ? await partsOf(rec.object_id) : [];
+        const parts = current.map(p => ({ ...p, vod_id: Number(p.vod_id) }));
+        if (!parts.some(p => p.vod_id === vodId)) parts.push({ vod_id: vodId });
+        return setParts('live', key, parts, { timeline: true });
+    }, { retries: 1 });
 }
 
 async function close(appId, key) {
@@ -239,6 +280,25 @@ async function syncPart(vodId, { visibility, title } = {}) {
 
 // ── Routes (/api/v1/:app/recordings) ──
 const router = express.Router({ mergeParams: true });
+async function visibleRecording(req, rec) {
+    if (!rec) return false;
+    const obj = await model.getObject(rec.object_id);
+    if (!obj || model.parseJson(obj.metadata, {}).timeline_v1 !== true) return !!obj;
+    // This is the existing tenant-authenticated discovery DTO, not the v1
+    // timeline. Keep its existing read capability during a mixed-version rollout.
+    const readable = async (object, privateVod = false) => timelineAccess().safe(object) && object.app_id === req.appId
+        && object.namespace === obj.namespace && (await namespaceGrant(req, 'read', object.namespace)).allowed
+        && ((!privateVod && object.visibility !== 'private') || (req.authType === 'user'
+            && req.userId != null && Number(object.owner_user_id) === Number(req.userId)));
+    if (!await readable(obj)) return false;
+    const parts = await partsOf(rec.object_id);
+    if (!parts.length) return false;
+    for (const p of parts) {
+        if (!await readable(await model.getObject(p.object_id), p.visibility === 'private')) return false;
+    }
+    return true;
+}
+
 const fail = (res, err) => {
     if (err && err.status) return res.status(err.status).json({ error: err.message, code: err.code });
     console.error('[Recordings]', err && err.message);
@@ -247,8 +307,9 @@ const fail = (res, err) => {
 
 router.get('/object/:id', tenantAuth({ verb: 'read' }), async (req, res) => {
     try {
-        const rec = await get(req.appId, req.params.id);
-        if (!rec) return res.status(404).json({ error: 'Recording not found', code: 'media.recording.not_found' });
+        const row = await db.get('SELECT * FROM media_recordings WHERE app_id = ? AND object_id = ?', [req.appId, req.params.id]);
+        if (!await visibleRecording(req, row)) return res.status(404).json({ error: 'Recording not found', code: 'media.recording.not_found' });
+        const rec = await present(row);
         rec.counts = rec.vod_id ? await require('../views/unified').countsFor({ service: 'media', kind: 'vod', id: String(rec.vod_id) }, { realFor: () => req.query.real === '1' }) : null;
         return res.json(rec);
     } catch (err) { return fail(res, err); }
@@ -256,8 +317,9 @@ router.get('/object/:id', tenantAuth({ verb: 'read' }), async (req, res) => {
 
 router.get('/:key', tenantAuth({ verb: 'read' }), async (req, res) => {
     try {
-        const rec = await byKey(req.appId, req.params.key);
-        if (!rec) return res.status(404).json({ error: 'Recording not found', code: 'media.recording.not_found' });
+        const row = await db.get('SELECT * FROM media_recordings WHERE app_id = ? AND group_key = ?', [req.appId, req.params.key]);
+        if (!await visibleRecording(req, row)) return res.status(404).json({ error: 'Recording not found', code: 'media.recording.not_found' });
+        const rec = await present(row);
         rec.counts = rec.vod_id ? await require('../views/unified').countsFor({ service: 'media', kind: 'vod', id: String(rec.vod_id) }, { realFor: () => req.query.real === '1' }) : null;
         return res.json(rec);
     } catch (err) { return fail(res, err); }
@@ -282,4 +344,4 @@ router.post('/:key/close', tenantAuth({ verb: 'write' }), async (req, res) => {
     } catch (err) { return fail(res, err); }
 });
 
-module.exports = { isRecording, setParts, close, get, byKey, forVod, summaries, rowsOf, syncPart, present, baseTitle, router };
+module.exports = { isRecording, attachTimelineVod, setParts, close, get, byKey, forVod, summaries, rowsOf, syncPart, present, baseTitle, router };

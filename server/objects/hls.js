@@ -43,19 +43,23 @@ async function clipWindow(obj) {
  * virtual clip, F3.5) — timeline.clipRows over its source's rows, cut to the clip's window. The window is the token's
  * scope: a clip's signature (checked against the clip's own id) reaches only the names these rows carry.
  */
-async function timelineOf(obj) {
+function isUtcClip(obj) { return obj.kind === 'clip' && model.parseJson(obj.metadata, {}).utc_clip === true; }
+
+async function timelineOf(obj, { derive = true } = {}) {
     const timeline = require('./timeline');
     const recordings = require('../vod/recordings');
     // A recording (docs/recordings.md): its parts' rows joined, never its own; `recording` tells the callers not to
     // queue a cut of it (each part is cut on its own).
-    if (recordings.isRecording(obj)) return { rows: await recordings.rowsOf(obj), window: null, recording: true };
+    if (recordings.isRecording(obj)) return { rows: await recordings.rowsOf(obj, { derive }), window: null, recording: true };
     const own = await timeline.list(obj.id, timeline.SOURCE);
     if (own.some((r) => Number(r.seq) > 0)) return { rows: own, window: null };
+    // An accepted UTC proof never authorizes using a newer or differently cut source timeline.
+    if (isUtcClip(obj)) return { rows: [], window: null };
     const window = await clipWindow(obj);
     if (!window) return { rows: [], window: null };
     // A clip over a recording is a window in recording time over the joined rows (it may cross a join).
     const src = await model.getObject(window.sourceId);
-    const srcRows = recordings.isRecording(src) ? await recordings.rowsOf(src) : await timeline.list(window.sourceId, timeline.SOURCE);
+    const srcRows = recordings.isRecording(src) ? await recordings.rowsOf(src, { derive }) : await timeline.list(window.sourceId, timeline.SOURCE);
     return { rows: timeline.clipRows(srcRows, window.startMs, window.endMs), window };
 }
 
@@ -129,18 +133,18 @@ function playlistFor(obj, open) {
  * otherwise object.cmaf is queued (idempotent) for an object that could still get one and nothing is answered. Never
  * throws — a lookup or queue failure is logged and the object simply has no hls_url this time.
  */
-async function discoveryForObject(obj) {
+async function discoveryForObject(obj, { derive = true } = {}) {
     if (!config.hls.enabled || !obj || obj.lifecycle_status !== 'ready') return null;
     try {
-        const tl = await timelineOf(obj);
+        const tl = await timelineOf(obj, { derive });
         if (!tl.rows.some((r) => Number(r.seq) > 0)) {
-            if (!tl.window && !tl.recording) await queueCmafOnce(obj.app_id, obj.id);
+            if (derive && !tl.window && !tl.recording && !isUtcClip(obj)) await queueCmafOnce(obj.app_id, obj.id);
             return null;
         }
         // The source timeline exists: queue any missing rendition (F4) so the master playlist can list it next time.
         // A clip that plays without a file of its own (a virtual or materialized one) is never queued one — the job
         // would fail with media_unavailable — so the lazy path leaves it alone, as queueRendition itself does.
-        if (!tl.window && !tl.recording && !require('./timeline-queue').isVirtualClip(obj)) await queueRenditionsOnce(obj);
+        if (derive && !tl.window && !tl.recording && !require('./timeline-queue').isVirtualClip(obj)) await queueRenditionsOnce(obj);
         return playlistFor(obj, await isOpen(obj));
     } catch (err) {
         console.warn(`[HLS] Discovery failed for ${obj.id}:`, err.message);
@@ -186,7 +190,7 @@ async function discoveryMany(rows) {
 
         // A clip object without a timeline of its own is a virtual clip: its playlist is its source's window.
         const virtual = new Set();
-        const needWindow = ready.filter((o) => o.kind === 'clip' && !withTimeline.has(String(o.id)));
+        const needWindow = ready.filter((o) => o.kind === 'clip' && !isUtcClip(o) && !withTimeline.has(String(o.id)));
         if (needWindow.length) {
             const rels = await db.all("SELECT from_object_id, to_object_id, metadata FROM media_relationships WHERE relation = 'clip_of' AND from_object_id = ANY(?) ORDER BY id",
                 [needWindow.map((o) => String(o.id))]);

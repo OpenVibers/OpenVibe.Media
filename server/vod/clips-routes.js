@@ -242,7 +242,7 @@ router.post('/', tenantAuth({ verb: 'write', allowUser: true }), clipUpload.sing
             appId: req.appId, vodId, streamId: vod.stream_id || null,
             startTime, endTime,
         });
-        if (duplicate && duplicate.status !== 'failed') {
+        if (duplicate && !duplicate.utc_clip && duplicate.status !== 'failed') {
             return res.status(200).json({ id: duplicate.id, status: duplicate.status, deduplicated: true });
         }
 
@@ -532,6 +532,7 @@ router.post('/:id/recut', tenantAuth({ verb: 'write' }), async (req, res) => {
     try {
         const clip = await _getClipForWrite(req, res);
         if (!clip) return;
+        if (clip.utc_clip) return res.status(409).json({ error: 'UTC clips cannot be trimmed or re-cut' });
         const clipId = clip.id;
         if (clip.status === 'processing') return res.status(409).json({ error: 'Clip is already being cut' });
         if (!clip.vod_id) return res.status(422).json({ error: 'Clip has no source VOD to re-cut from' });
@@ -574,6 +575,7 @@ router.post('/:id/trim', tenantAuth({ verb: 'write' }), async (req, res) => {
     try {
         const clip = await _getClipForWrite(req, res);
         if (!clip) return;
+        if (clip.utc_clip) return res.status(409).json({ error: 'UTC clips cannot be trimmed or re-cut' });
         if (clip.status !== 'ready') return res.status(409).json({ error: clip.status === 'processing' ? 'Clip is still being cut' : 'Clip has no footage to trim' });
         const len = Number(clip.duration_seconds) || 0;
         const from = Number.parseFloat((req.body || {}).start_s);
@@ -637,6 +639,9 @@ router.put('/:id', tenantAuth({ verb: 'write' }), async (req, res) => {
     try {
         const clip = await _getClipForWrite(req, res);
         if (!clip) return;
+        if (clip.utc_clip && req.body?.visibility != null && req.body.visibility !== 'private') {
+            return res.status(409).json({ error: 'UTC clips remain private' });
+        }
         const { title, description, visibility, auto_generated: autoGen } = req.body || {};
         // L1: the creator sets the labels (a confirmed suggestion leaves `suggested`); labels never hide the clip.
         const nextLabels = req.body && req.body.labels !== undefined ? labels.parseLabels(req.body.labels) : undefined;
