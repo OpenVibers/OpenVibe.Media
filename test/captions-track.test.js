@@ -25,6 +25,7 @@ const http = require('http');
     // ── AI stub: token endpoint + the captions read over a track store ──
     const tracks = new Map();      // "med_x|es" → { segments, source_lang }
     const privateObjects = new Set();
+    let vodObjectId = null;        // set once the vod row exists (descriptions stub key)
     const ai = http.createServer((req, res) => {
         const json = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
         if (req.url === '/oauth/token') return json(200, { access_token: 'svc-token', token_type: 'Bearer', expires_in: 3600 });
@@ -38,6 +39,14 @@ const http = require('http');
                 if (auth !== 'Bearer svc-token' && auth !== 'Bearer owner-token') return json(401, { code: 'token.invalid' });
                 const objectId = String(b.object_id || '');
                 if (privateObjects.has(objectId) && auth !== 'Bearer owner-token') return json(403, { code: 'media.not_readable' });
+                if (b.kind === 'descriptions') {
+                    // Stored descriptions for the vod only (M34); everything else: none.
+                    const cues = objectId === vodObjectId ? [
+                        { start: 0.5, end: 1.4, kind: 'sound', sound: 'laughter' },
+                        { start: 3, end: 4, kind: 'scene', text: 'The robot rolls in.' },
+                    ] : [];
+                    return json(200, { object_id: objectId, lang: b.lang || 'en', kind: 'descriptions', found: cues.length > 0, cues, langs: [] });
+                }
                 const lang = String(b.lang || 'en');
                 const langs = [...tracks.keys()]
                     .filter((k) => k.startsWith(`${objectId}|`))
@@ -77,6 +86,7 @@ const http = require('http');
     const vodId = Number(vod.lastInsertRowid);
     const record = await db.getVodById(vodId);
     assert.ok(record.object_id, 'the vod row carries its media object id');
+    vodObjectId = record.object_id;
     tracks.set(`${record.object_id}|en`, { source_lang: 'en', segments: [{ from: 0, to: 2, text: 'Hello everyone' }] });
     tracks.set(`${record.object_id}|es`, { source_lang: 'en', segments: [{ from: 0, to: 2, text: 'Hello everyone', translation: 'Hola a todos' }] });
 
@@ -123,6 +133,15 @@ const http = require('http');
     const def = await get(`/v/${vodId}/captions.vtt`);
     assert.strictEqual(def.status, 200);
     assert.ok(def.body.includes('Hello everyone'), 'no lang asked serves the source track');
+    assert.ok(def.body.includes('[laughter]'), 'sound cues ride inside the captions track (M34)');
+    assert.ok(def.body.includes('The robot rolls in.'), 'scene cues ride along as written');
+    assert.ok(def.body.indexOf('Hello everyone') < def.body.indexOf('[laughter]') && def.body.indexOf('[laughter]') < def.body.indexOf('The robot rolls in.'), 'cues interleave by time with the spoken lines');
+    assert.deepStrictEqual(captions.descriptionSegments([
+        { start: 1, end: 2, kind: 'sound', sound: ' applause ' },
+        { start: 3, end: 4, kind: 'scene', text: 'A door opens.' },
+        { start: 5, end: 6, kind: 'sound' },
+        'junk', null,
+    ]), [{ from: 1, to: 2, text: '[applause]' }, { from: 3, to: 4, text: 'A door opens.' }], 'descriptionSegments shapes sounds and drops junk');
     assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=fr`)).status, 404, 'a language with no stored track answers 404');
     assert.strictEqual((await get(`/v/999999/captions.vtt`)).status, 404, 'a missing item answers 404');
 

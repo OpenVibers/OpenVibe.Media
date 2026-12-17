@@ -18,7 +18,11 @@
  * (the objects/model.js public_url rule) — only owner access still serves. The audience
  * is computed before any cache serve; only an effective-public anonymous answer may use or
  * fill the shared cache, everything restricted or person-authorized is fetched fresh and
- * answered private, no-store. Who may be served mirrors the bytes route: public/link anyone
+ * answered private, no-store. Sound descriptions ride inside the captions track (M34):
+ *  the descriptions cues AI stored for the object merge in as "[laughter]"-style segments
+ *  interleaved by time — the same treatment MediaHub's VOD captions get — fetched in
+ *  parallel under the same credentials, and never allowed to fail the captions themselves.
+ * Who may be served mirrors the bytes route: public/link anyone
  * with the URL, people only its list or the owner, private only the owner — by app key, user
  * JWT, signed URL, or a forwarded Network session AI itself accepts. Segment times are
  * seconds (the audio-lines translate contract).
@@ -141,7 +145,7 @@ async function aiHeaders(req, opts) {
 }
 
 /** One AI captions read ({found, segments, langs} or null when unreachable/refused). */
-async function fromAi(objectId, lang, req, timeoutMs, fetchOpts) {
+async function fromAi(objectId, lang, req, timeoutMs, fetchOpts, kind = 'captions') {
     const base = aiBase();
     if (!base || !objectId) return null;
     const headers = await aiHeaders(req, fetchOpts);
@@ -150,7 +154,7 @@ async function fromAi(objectId, lang, req, timeoutMs, fetchOpts) {
         const res = await fetch(`${base}/v1/audio/captions`, {
             method: 'POST',
             headers: { ...headers, 'Content-Type': 'application/json', Accept: 'application/json' },
-            body: JSON.stringify({ object_id: objectId, lang, kind: 'captions' }),
+            body: JSON.stringify({ object_id: objectId, lang, kind }),
             signal: AbortSignal.timeout(timeoutMs || 5000),
         });
         if (!res.ok) return null;
@@ -160,6 +164,21 @@ async function fromAi(objectId, lang, req, timeoutMs, fetchOpts) {
         console.warn('[Captions] AI fetch failed:', err.message);
         return null;
     }
+}
+
+/** Sound/scene description cues as caption segments (M34): sounds read "[laughter]",
+ *  scene notes as written. renderVtt interleaves them by time with the spoken lines. */
+function descriptionSegments(cues) {
+    const out = [];
+    for (const c of cues || []) {
+        if (!c || typeof c !== 'object') continue;
+        const text = c.kind === 'sound' && typeof c.sound === 'string' && c.sound.trim()
+            ? `[${c.sound.trim()}]`
+            : (typeof c.text === 'string' ? c.text : '');
+        if (!text.trim()) continue;
+        out.push({ from: c.start, to: c.end, text });
+    }
+    return out;
 }
 
 function ts(sec) {
@@ -265,9 +284,13 @@ async function handle(kind, req, res) {
         }
     }
     const pending = (async () => {
-        const data = await fromAi(record.object_id, lang, req, undefined, fetchOptsFor(gate));
+        const [data, desc] = await Promise.all([
+            fromAi(record.object_id, lang, req, undefined, fetchOptsFor(gate)),
+            fromAi(record.object_id, lang, req, 2500, fetchOptsFor(gate), 'descriptions').catch(() => null),
+        ]);
         if (!data || !data.found) return null;
-        return renderVtt(data.segments);
+        const sounds = desc && desc.found ? descriptionSegments(desc.cues) : [];
+        return renderVtt([...(data.segments || []), ...sounds]);
     })();
     if (mayUseCache) {
         _inFlight.set(cacheKeyFor(lang), pending);
@@ -294,4 +317,4 @@ function send(res, vtt, cachePublic) {
     return res.send(vtt);
 }
 
-module.exports = { handle, languagesForRecord, effectiveAudience, objectBlocksAnon, renderVtt, cleanLang, CACHE_TTL_MS };
+module.exports = { handle, languagesForRecord, effectiveAudience, objectBlocksAnon, descriptionSegments, renderVtt, cleanLang, CACHE_TTL_MS };
