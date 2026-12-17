@@ -26,6 +26,119 @@ const VIDEO_MIME = { '.mp4': 'video/mp4', '.webm': 'video/webm', '.mkv': 'video/
 const PAGE_BOTS = /facebookexternalhit|twitterbot|discordbot|slackbot|linkedinbot|whatsapp|telegrambot|googlebot|bingbot|applebot|duckduckbot|yandex|pinterest|redditbot|mastodon|embedly/i;
 
 /**
+ * The shared timeline bar on the watch page (M24, plan-dvr §4): ov-timeline under the <video>,
+ * bound to it both ways, with hover previews from Media's frames index (frames-json-format-1217,
+ * GET /v1/timelines/<objectId> once that lands). ov-timeline.js joins the page only when the pinned
+ * openvibe-shared carries it (4.464.0): ovServe.url throws for a file the pin lacks, so the URL is
+ * probed once and cached. The mount script is inline (this site serves no first-party page JS);
+ * the bar's own scripts are the shared ones. Duration comes from the row first (a long recording's
+ * fragmented MP4 may never report one from metadata alone), then from the video itself.
+ */
+let timelineSharedUrlCache = null;
+function timelineSharedUrl() {
+    if (timelineSharedUrlCache == null) {
+        try { timelineSharedUrlCache = ovServe.url('ov-timeline.js'); } catch { timelineSharedUrlCache = ''; }
+    }
+    return timelineSharedUrlCache;
+}
+
+function timelineBarAttrs(record) {
+    const oid = /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(record.object_id || '')) ? record.object_id : '';
+    const durationMs = Number.isFinite(+record.duration_seconds) && +record.duration_seconds > 0 ? Math.round(+record.duration_seconds * 1000) : 0;
+    return ` data-ovv-timeline${oid ? ` data-ovv-frames-url="/v1/timelines/${oid}"` : ''}${durationMs ? ` data-ovv-duration-ms="${durationMs}"` : ''}`;
+}
+
+const TIMELINE_BAR_SCRIPT = `<script>
+(function () {
+    function absolutize(frames, base) {
+        if (!frames || !base) return frames;
+        function fix(u) {
+            if (!u || /^(https?:|data:|blob:)/i.test(u)) return u;
+            try { return new URL(u, base).toString(); } catch { return u; }
+        }
+        (frames.sheets || []).forEach(function (sh) { sh.url = fix(sh.url); });
+        (frames.recent || []).forEach(function (fr) { fr.url = fix(fr.url); });
+        frames.frame_url_template = fix(frames.frame_url_template);
+        return frames;
+    }
+    function mount() {
+        var bar = document.querySelector('[data-ovv-timeline]');
+        var video = document.querySelector('video[data-ov-player]');
+        if (!bar || !video || !window.OpenVibeTimeline || bar.dataset.ovvMounted) return;
+        bar.dataset.ovvMounted = '1';
+        var framesUrl = bar.getAttribute('data-ovv-frames-url') || '';
+        var durationAttr = +(bar.getAttribute('data-ovv-duration-ms') || 0);
+        var tl = null;
+        var framesCache = null;
+        var serverRanges = null;
+        function timelineObj(durationMs) {
+            var out = {
+                start: 0,
+                ranges: serverRanges && serverRanges.length ? serverRanges : [{ from: 0, to: durationMs }],
+                liveEdge: durationMs,
+                windowEnd: durationMs,
+                markers: [],
+            };
+            if (framesCache) out.frames = framesCache;
+            return out;
+        }
+        function ensureTl() {
+            var durationMs = durationAttr || (Number.isFinite(video.duration) && video.duration > 0 ? video.duration * 1000 : 0);
+            if (!durationMs) return;
+            if (!tl) {
+                tl = window.OpenVibeTimeline.create(bar, {
+                    mode: 'vod',
+                    timeline: timelineObj(durationMs),
+                    position: (video.currentTime || 0) * 1000,
+                    shareUrl: function (atMs) {
+                        var u = new URL(location.href);
+                        u.searchParams.set('t', String(Math.round(atMs / 1000)));
+                        u.hash = '';
+                        return u.toString();
+                    },
+                    onAction: function (action, atMs, extra) {
+                        if (action === 'catchup') video.playbackRate = extra ? 1.1 : 1;
+                    },
+                });
+                tl.bindVideo(video, { startMs: 0 });
+            } else {
+                tl.setTimeline(timelineObj(durationMs));
+            }
+        }
+        function loadFrames(retryPending) {
+            if (!framesUrl) return;
+            fetch(framesUrl, { headers: { accept: 'application/json' } })
+                .then(function (r) { return r.ok ? r.json() : null; })
+                .then(function (body) {
+                    if (!body) return;
+                    if (Array.isArray(body.ranges) && body.ranges.length) {
+                        serverRanges = body.ranges.map(function (r) {
+                            return { from: r.from_ms != null ? +r.from_ms : +r.from, to: r.to_ms != null ? +r.to_ms : +r.to };
+                        }).filter(function (r) { return Number.isFinite(r.from) && Number.isFinite(r.to) && r.to > r.from; });
+                    }
+                    if (body.frames) framesCache = absolutize(body.frames, framesUrl);
+                    ensureTl();
+                    if (retryPending && framesCache && framesCache.status === 'pending') setTimeout(function () { loadFrames(false); }, 30000);
+                })
+                .catch(function () { /* no index yet: the bar stays, previews show the time */ });
+        }
+        video.addEventListener('loadedmetadata', ensureTl);
+        video.addEventListener('durationchange', ensureTl);
+        if (video.readyState >= 1 || durationAttr) ensureTl();
+        loadFrames(true);
+    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount);
+    else mount();
+})();
+</` + 'script>';
+
+function timelineScripts() {
+    const url = timelineSharedUrl();
+    if (!url) return '';
+    return `\n  <script src="${url}" defer></script>\n  ${TIMELINE_BAR_SCRIPT}`;
+}
+
+/**
  * True when the request is a top-level browser navigation (or a preview
  * crawler) that should see the watch page rather than the media bytes.
  * Players and fetches (Sec-Fetch-Dest: video / empty, Accept without
@@ -200,6 +313,7 @@ function renderWatchPage(kind, record, readiness = null) {
     <video data-ov-player controls playsinline preload="none"${thumb ? ` poster="${esc(thumb)}"` : ''} src="${esc(rawUrl)}">${descriptionTrack}
       Your browser cannot play this video. <a href="${esc(rawUrl)}">Download it</a> instead.
     </video>
+    <div class="ovv-timelinebar"${timelineBarAttrs(record)}></div>
   </div>`
         : `<div class="player unavailable" role="status" data-readiness="${esc(readiness.reason || 'unavailable')}">
     <p class="state">${esc(stateTitle)}</p>
@@ -218,7 +332,7 @@ function renderWatchPage(kind, record, readiness = null) {
     const body = `
   <h1>${esc(title)}</h1>
   <p class="meta">${metaBits.map(b => `<span>${b}</span>`).join('<span aria-hidden="true">·</span>')}</p>
-  ${player}
+  ${player}${playable ? timelineScripts() : ''}
   <div class="actions">
     ${ownedByLive ? `<a class="btn" href="${esc(canonical)}">${isVod ? 'Watch on OpenVibe.Live' : 'Watch on OpenVibe.Live'} — chat, transcript &amp; more</a>` : ''}
     ${playable ? `<a class="btn ghost" href="${esc(rawUrl)}" download>Download ${isVod ? 'VOD' : 'clip'}</a>` : ''}
@@ -233,6 +347,8 @@ function renderWatchPage(kind, record, readiness = null) {
     const css = `
   .player { background: #000; border-radius: 12px; overflow: hidden; border: 1px solid var(--line); margin: 0 0 1rem; }
   .player video { display: block; width: 100%; max-height: 72vh; background: #000; }
+  .player .ovv-timelinebar { padding: 2px 12px 10px; }
+  .player .ovv-timelinebar .ovtl-trackwrap { padding-top: 40px; }
   .player.unavailable { background: var(--panel); padding: 2.5rem 1.2rem; text-align: center; }
   .player .state { font-size: 1.15rem; font-weight: 600; margin: 0 0 .4rem; color: var(--text); }
   .player .state-detail { margin: 0; color: var(--muted); }
