@@ -179,6 +179,17 @@ const http = require('http');
         assert.strictEqual((await getAuthed(`${q}&real=1`, OTHER)).json.bots, undefined, 'nor one for another person');
         const site = (await getAuthed('/aggregate?scope=site&days=7&by_agent=1&real=1', SERVICE)).json;
         assert.strictEqual(site.bots, undefined, 'never a whole site\'s');
+        // The item's own counts name them too (countsFor and the refs batch), real answers only.
+        const one = await realCounts('media', 'clip', '101');
+        const oneNames = Object.fromEntries((one.real.bots || []).map((b) => [b.agent, b.views]));
+        assert.strictEqual(oneNames.Googlebot, 1, 'counts real: the crawler from its user agent');
+        assert.strictEqual(oneNames.GPTBot, 1, 'counts real: the crawler a site server reported');
+        assert.strictEqual((await countsOf('media', 'clip', '101')).real, undefined, 'public counts name no crawler');
+        const refs = encodeURIComponent(JSON.stringify([{ service: 'media', kind: 'clip', id: '101' }]));
+        const batch = (await getAuthed(`/counts?refs=${refs}&real=1`, SERVICE)).json.counts['media:clip:101'];
+        const batchNames = Object.fromEntries((batch.real.bots || []).map((b) => [b.agent, b.views]));
+        assert.strictEqual(batchNames.GPTBot, 1, 'the refs batch names them as well');
+        assert.strictEqual((await getAuthed(`/counts?refs=${refs}&real=1`, OTHER)).json.counts['media:clip:101'].real, undefined, 'nor for another person');
     });
 
     await check('the real numbers: only the creator, an admin or a service', async () => {
