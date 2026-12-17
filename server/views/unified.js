@@ -498,7 +498,8 @@ async function retention(ref) {
 /**
  * An item's counts. Everyone: { views, peak_concurrent }. With `real` (the creator, an admin or a service; the API
  * decides): also { real: { impressions, previews, opens, plays, bot_views, watched, people, engaged, completed,
- * watch_seconds, avg_watch_seconds, click_through, real_share, bot_share, completion } }.
+ * watch_seconds, avg_watch_seconds, click_through, real_share, bot_share, completion, by_site, bots } }, where
+ * `bots` names the crawlers that fetched the item's pages ({ agent, views }, most often first, all time).
  */
 function countsOfRow(row, { real = false } = {}) {
     const out = { views: n(row && row.views), peak_concurrent: row && row.live_peak != null ? n(row.live_peak) : null };
@@ -524,6 +525,11 @@ async function countsFor(ref, { realFor = () => false } = {}) {
              WHERE service = ? AND kind = ? AND item_id = ? GROUP BY site ORDER BY SUM(views) DESC, site ASC LIMIT 50`,
             [ref.service, ref.kind, ref.id]);
         out.real.by_site = sites.map((s) => ({ site: s.site, views: n(s.views), ...realOfRow(s) }));
+        const bots = await db.all(
+            `SELECT agent, SUM(views) AS views FROM content_view_bot_days
+             WHERE service = ? AND kind = ? AND item_id = ? GROUP BY agent ORDER BY SUM(views) DESC, agent ASC LIMIT 20`,
+            [ref.service, ref.kind, ref.id]);
+        out.real.bots = bots.map((b) => ({ agent: b.agent, views: n(b.views) }));
     }
     return out;
 }
@@ -549,6 +555,25 @@ async function countsMany(refs, { realFor = () => false } = {}) {
             for (const id of chunk) {
                 const row = found.get(String(id));
                 out[`${service}:${kind}:${id}`] = countsOfRow(row, { real: !!realFor(row ? row.creator_subject : null) });
+            }
+            // A real answer names the crawlers that fetched each item too (countsFor does the same for one item).
+            const realIds = chunk.filter((id) => { const r = found.get(String(id)); return r && realFor(r.creator_subject); });
+            if (realIds.length) {
+                const botRows = await db.all(
+                    `SELECT item_id, agent, SUM(views) AS views FROM content_view_bot_days
+                     WHERE service = ? AND kind = ? AND item_id IN (${realIds.map(() => '?').join(',')})
+                     GROUP BY item_id, agent ORDER BY SUM(views) DESC, agent ASC`,
+                    [service, kind, ...realIds]);
+                const byItem = new Map();
+                for (const b of botRows) {
+                    const k = String(b.item_id);
+                    if (!byItem.has(k)) byItem.set(k, []);
+                    if (byItem.get(k).length < 20) byItem.get(k).push({ agent: b.agent, views: n(b.views) });
+                }
+                for (const id of realIds) {
+                    const entry = out[`${service}:${kind}:${id}`];
+                    if (entry && entry.real) entry.real.bots = byItem.get(String(id)) || [];
+                }
             }
         }
     }
