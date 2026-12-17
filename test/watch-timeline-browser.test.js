@@ -26,6 +26,11 @@ const OID = 'med_' + '0123456789ABCDEFGHJKMNPQRS';
 assert.ok(/^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(OID), 'the test object id matches the med_ shape');
 
 const framesIx = {
+    // D17 snapshot fields (M27): ranges split by a restart gap at 1.5-2.5 s, the gap with its
+    // reason, and the restart marker where watching resumes.
+    ranges: [{ from_ms: 0, to_ms: 1500 }, { from_ms: 2500, to_ms: 6000 }],
+    gaps: [{ from_ms: 1500, to_ms: 2500, reason: 'restart' }],
+    markers: [{ id: 'restart_e1', at_ms: 2500, kind: 'restart' }],
     frames: {
         status: 'ready',
         max_distance_ms: 60000,
@@ -155,9 +160,19 @@ const dataServer = http.createServer((req, res) => {
         await scrubTo(0.75, 'pointermove'); await wait(300);
         await scrubTo(0.75, 'pointerup'); await wait(600);
         const ct = await page.evaluate(() => document.querySelector('video[data-ov-player]').currentTime);
-        assert.ok(Math.abs(ct - 4.5) < 1.2, `the bar scrub seeks the video (${ct.toFixed(2)}s of 6s)`);
+        // The scrub aimed at 4.5 s but snaps to the restart marker at 2.5 s (the bar's 5 s snap
+        // radius on a 6 s clip): the landing proves both the seek and the marker snap.
+        assert.ok(ct > 2.2 && ct < 3.8, `the bar scrub seeks the video, snapping to the restart marker (${ct.toFixed(2)}s of 6s)`);
+        // M27: the restart marker draws on the bar, and a playhead inside the gap raises the
+        // reconnecting chip over the last frame (a copied chat link would name it the same way).
+        const ticks = await page.evaluate(() => [...document.querySelectorAll('.ovtl-marker')].map((d) => d.dataset.kind || ''));
+        assert.ok(ticks.includes('restart'), `the restart tick draws (${ticks.join(',')})`);
+        await page.evaluate(() => { const v = document.querySelector('video[data-ov-player]'); v.pause(); v.currentTime = 2; v.dispatchEvent(new Event('timeupdate')); });
+        await wait(400);
+        const ov = await page.evaluate(() => { const o = document.querySelector('.ovv-reconnecting'); return o ? { hidden: o.hidden, text: o.textContent } : null; });
+        assert.ok(ov && !ov.hidden && ov.text.includes('Reconnecting') && ov.text.includes('Stream restarted'), `the reconnecting chip names the gap (${JSON.stringify(ov)})`);
         assert.deepStrictEqual(errors, [], `no page errors (${errors.join('; ')})`);
-        console.log('✅ watch timeline browser: bar mounts from the row, paused still, playing sheet once, scrub seeks');
+        console.log('✅ watch timeline browser: bar mounts from the row, paused still, playing sheet once, scrub seeks, M27 gap chip');
     } finally {
         await browser.close().catch(() => {});
         await new Promise((r) => server.close(r));

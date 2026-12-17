@@ -28,7 +28,8 @@ const PAGE_BOTS = /facebookexternalhit|twitterbot|discordbot|slackbot|linkedinbo
 /**
  * The shared timeline bar on the watch page (M24, plan-dvr §4): ov-timeline under the <video>,
  * bound to it both ways, with hover previews from Media's frames index (frames-json-format-1217,
- * GET /v1/timelines/<objectId> once that lands). ov-timeline.js joins the page only when the pinned
+ * GET /v1/timelines/<objectId>). The same snapshot's gaps and markers ride the bar too (M27, D17);
+ * the playhead in a gap raises the reconnecting chip over the last frame. ov-timeline.js joins the page only when the pinned
  * openvibe-shared carries it (4.464.0): ovServe.url throws for a file the pin lacks, so the URL is
  * probed once and cached. The mount script is inline (this site serves no first-party page JS);
  * the bar's own scripts are the shared ones. Duration comes from the row first (a long recording's
@@ -71,14 +72,44 @@ const TIMELINE_BAR_SCRIPT = `<script>
         var tl = null;
         var framesCache = null;
         var serverRanges = null;
+        var serverGaps = null;
+        var serverMarkers = null;
+        var overlay = null;
+        var overlayText = null;
+        var currentGap = null;
+        var GAP_WORDS = { restart: 'Stream restarted', network: 'Network lost', away: 'Unreachable', unavailable: 'No recording there' };
+        function ensureOverlay() {
+            if (overlay) return;
+            var player = video.closest('.player');
+            if (!player) return;
+            overlay = document.createElement('div');
+            overlay.className = 'ovv-reconnecting';
+            overlay.setAttribute('role', 'status');
+            overlay.hidden = true;
+            var chip = document.createElement('p');
+            overlayText = document.createElement('span');
+            chip.textContent = 'Reconnecting… ';
+            chip.appendChild(overlayText);
+            overlay.appendChild(chip);
+            player.appendChild(overlay);
+        }
+        function paintOverlay() {
+            if (!overlay) return;
+            if (!currentGap) { overlay.hidden = true; return; }
+            var left = Math.max(0, currentGap.to - (tl ? tl.position() : 0));
+            var secs = Math.round(left / 1000);
+            overlayText.textContent = (GAP_WORDS[currentGap.reason] || 'Gap in the stream') + ' · back in ' + Math.floor(secs / 60) + ':' + ('0' + (secs % 60)).slice(-2);
+            overlay.hidden = false;
+        }
         function timelineObj(durationMs) {
             var out = {
                 start: 0,
                 ranges: serverRanges && serverRanges.length ? serverRanges : [{ from: 0, to: durationMs }],
                 liveEdge: durationMs,
                 windowEnd: durationMs,
-                markers: [],
+                markers: serverMarkers || [],
             };
+            if (serverGaps && serverGaps.length) out.gaps = serverGaps;
             if (framesCache) out.frames = framesCache;
             return out;
         }
@@ -96,11 +127,13 @@ const TIMELINE_BAR_SCRIPT = `<script>
                         u.hash = '';
                         return u.toString();
                     },
+                    onGapChange: function (gap) { currentGap = gap; ensureOverlay(); paintOverlay(); },
                     onAction: function (action, atMs, extra) {
                         if (action === 'catchup') video.playbackRate = extra ? 1.1 : 1;
                     },
                 });
                 tl.bindVideo(video, { startMs: 0 });
+                video.addEventListener('timeupdate', function () { if (currentGap) paintOverlay(); });
             } else {
                 tl.setTimeline(timelineObj(durationMs));
             }
@@ -115,6 +148,22 @@ const TIMELINE_BAR_SCRIPT = `<script>
                         serverRanges = body.ranges.map(function (r) {
                             return { from: r.from_ms != null ? +r.from_ms : +r.from, to: r.to_ms != null ? +r.to_ms : +r.to };
                         }).filter(function (r) { return Number.isFinite(r.from) && Number.isFinite(r.to) && r.to > r.from; });
+                    }
+                    if (Array.isArray(body.gaps)) {
+                        serverGaps = body.gaps.map(function (g) {
+                            var o = { from: +g.from_ms, to: +g.to_ms };
+                            if (g.reason) o.reason = String(g.reason);
+                            return o;
+                        }).filter(function (g) { return Number.isFinite(g.from) && Number.isFinite(g.to) && g.to > g.from; });
+                    }
+                    if (Array.isArray(body.markers)) {
+                        serverMarkers = body.markers.filter(function (m) { return m && Number.isFinite(+m.at_ms); }).map(function (m) {
+                            var o = { at_ms: +m.at_ms };
+                            if (m.kind) o.kind = String(m.kind);
+                            if (m.label || m.title) o.label = String(m.label || m.title);
+                            if (m.id) o.id = String(m.id);
+                            return o;
+                        });
                     }
                     if (body.frames) framesCache = absolutize(body.frames, framesUrl);
                     ensureTl();
@@ -345,7 +394,11 @@ function renderWatchPage(kind, record, readiness = null) {
   ${nextSteps}`;
 
     const css = `
-  .player { background: #000; border-radius: 12px; overflow: hidden; border: 1px solid var(--line); margin: 0 0 1rem; }
+  .player { position: relative; background: #000; border-radius: 12px; overflow: hidden; border: 1px solid var(--line); margin: 0 0 1rem; }
+  .ovv-reconnecting { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; z-index: 6; }
+  .ovv-reconnecting[hidden] { display: none; }
+  .ovv-reconnecting p { margin: 0; padding: 8px 16px; border-radius: 999px; background: color-mix(in srgb, var(--panel, #131c2e) 82%, transparent); border: 1px solid var(--line); font-size: .9rem; font-weight: 600; color: #fff; }
+  .ovv-reconnecting span { opacity: .75; font-weight: 500; }
   .player video { display: block; width: 100%; max-height: 72vh; background: #000; }
   .player .ovv-timelinebar { padding: 2px 12px 10px; }
   .player .ovv-timelinebar .ovtl-trackwrap { padding-top: 40px; }
