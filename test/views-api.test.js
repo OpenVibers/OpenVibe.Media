@@ -45,10 +45,14 @@ const http = require('http');
     };
     // Tokens: the real numbers go to the creator, an admin or a service (server/views/api.js callerOf).
     const auth = require('../server/auth');
-    const SERVICE = 'svc_token_for_tests_0001', CREATOR = 'creator_token_for_tests_01', ADMIN = 'admin_token_for_tests_0001', OTHER = 'other_token_for_tests_0001';
-    auth.verifyServiceToken = async (t) => (t === SERVICE ? { sub: 'service:live' } : null);
+    const SERVICE = 'svc_token_for_tests_0001', CREATOR = 'creator_token_for_tests_01', ADMIN = 'admin_token_for_tests_0001', OTHER = 'other_token_for_tests_0001', RECORDER = 'recorder_token_for_tests_01', LIVERECORDER = 'live_recorder_token_tests', APPRECORDER = 'app_recorder_token_tests', WILDSERVICE = 'wildcard_token_for_tests_01';
+    auth.verifyServiceToken = async (t) => (t === SERVICE ? { sub: 'service:live' } : t === RECORDER ? { sub: 'service:community', cap: ['media.views.record'], ns: ['community'] }
+        : t === LIVERECORDER ? { sub: 'service:live', cap: ['media.views.record'], ns: ['live'] }
+        : t === APPRECORDER ? { sub: 'app:prj_01JAB2C3D4E5F6G7H8J9K0MNPQ', actor_type: 'app', cap: ['media.views.record'] }
+        : t === WILDSERVICE ? { sub: 'service:live', cap: ['media.*'] } : null);
     auth.viewerOf = async (t) => ({ [CREATOR]: { subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', admin: false }, [ADMIN]: { subject: 'usr_admin', admin: true },
         [OTHER]: { subject: 'usr_someone_else', admin: false } })[t] || null;
+    auth.viewerSubject = async (t) => ({ [CREATOR]: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', [ADMIN]: 'usr_admin', [OTHER]: 'usr_someone_else' })[t] || null;   // the actor a person's own post counts as (unified.js actorFor)
     const getAuthed = async (q, token) => {
         const res = await fetch(`${base}${q}`, { headers: { authorization: `Bearer ${token}` } });
         return { status: res.status, json: await res.json().catch(() => null) };
@@ -433,6 +437,52 @@ const http = require('http');
         assert.ok(site.totals.live_now >= 3, 'the bare site total is public open stats');
         assert.ok(site.live_busiest && site.live_busiest.live_now >= 2, 'and it names the busiest live item, never a person');
         assert.ok(!JSON.stringify(site.live_busiest).includes('now_session'), 'never actor ids, only counts');
+    });
+
+    await check('a service with media.views.record records for the person it acted for; without the cap the subject is ignored', async () => {
+        const sub = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPZ';
+        // The real Community reply payload (media-views.js recordChat): one chat event under the thread ref.
+        const asSubject = (id, subject) => ({ ref: { service: 'community', kind: 'thread', id: String(id) }, how: 'chat', seconds: 0, subject });
+        let r = await postAuthed({ events: [asSubject(707, sub)] }, RECORDER);
+        assert.deepStrictEqual([r.json.results[0].accepted, r.json.results[0].counted, r.json.results[0].engaged], [true, true, true], 'the person counts, engaged, on the service\'s word');
+        const real707 = (await realCounts('community', 'thread', '707')).real;
+        assert.strictEqual(real707.people, 1, 'one person: the asserted subject');
+        assert.strictEqual(real707.engaged, 1);
+        r = await postAuthed({ events: [asSubject(707, sub)] }, RECORDER);
+        assert.strictEqual(r.json.results[0].counted, false, 'the same subject inside the window is the same actor');
+        r = await postAuthed({ events: [asSubject(708, sub)] }, SERVICE);
+        assert.strictEqual(r.json.results[0].accepted, false, 'a service without the cap cannot assert a subject');
+        assert.ok(!(await realCounts('community', 'thread', '708')).real.people, 'and nobody was counted on item 708');
+        r = await postAuthed({ events: [asSubject(709, 'usr_nope')] }, RECORDER);
+        assert.deepStrictEqual([r.json.results[0].accepted, r.json.results[0].reason], [false, 'subject'], 'a subject that is not a subject is refused');
+        r = await post({ events: [asSubject(710, sub)] });
+        assert.strictEqual(r.json.results[0].accepted, false, 'an anonymous caller cannot assert one either');
+        // A person's own token: the asserted subject is ignored and the caller counts as themself, so the
+        // same subject asserted afterwards by a real recorder is a second person, not a duplicate.
+        r = await postAuthed({ events: [asSubject(711, sub)] }, CREATOR);
+        assert.strictEqual(r.json.results[0].counted, true, 'the person counts — as themself');
+        r = await postAuthed({ events: [asSubject(711, sub)] }, RECORDER);
+        assert.strictEqual(r.json.results[0].counted, true, 'the asserted subject was not registered by the person token');
+        assert.strictEqual((await realCounts('community', 'thread', '711')).real.people, 2, 'two people on 711: the creator and the subject');
+        // A developer-app token is not a first-party service, wildcard or not.
+        r = await postAuthed({ events: [asSubject(712, sub)] }, APPRECORDER);
+        assert.strictEqual(r.json.results[0].accepted, false, 'an app token holding the cap still cannot assert a subject');
+        r = await postAuthed({ events: [asSubject(712, sub)] }, RECORDER);
+        assert.strictEqual(r.json.results[0].counted, true, 'the app token registered nobody on 712');
+        r = await postAuthed({ events: [asSubject(713, sub)] }, WILDSERVICE);
+        assert.strictEqual(r.json.results[0].accepted, false, 'a media.* wildcard does not hold media.views.record exactly');
+        r = await postAuthed({ events: [asSubject(713, sub)] }, RECORDER);
+        assert.strictEqual(r.json.results[0].counted, true, 'the wildcard service registered nobody on 713');
+        // Namespace scope is per event: Community's grant (ns ['community']) asserts nobody on a Live
+        // ref, and a live-scoped recorder conversely asserts on Live refs but not Community's (D19 review).
+        r = await postAuthed({ events: [{ ref: { service: 'live', kind: 'vod', id: '714' }, how: 'chat', seconds: 0, subject: sub }] }, RECORDER);
+        assert.strictEqual(r.json.results[0].accepted, false, 'a community-scoped recorder cannot assert a person on a live ref');
+        assert.ok(!(await realCounts('live', 'vod', '714')).real.people, 'and nobody was counted on the live ref');
+        r = await postAuthed({ events: [{ ref: { service: 'live', kind: 'vod', id: '715' }, how: 'chat', seconds: 0, subject: sub }] }, LIVERECORDER);
+        assert.strictEqual(r.json.results[0].counted, true, 'a live-scoped recorder asserts on its own namespace');
+        assert.strictEqual((await realCounts('live', 'vod', '715')).real.people, 1);
+        r = await postAuthed({ events: [asSubject(716, sub)] }, LIVERECORDER);
+        assert.strictEqual(r.json.results[0].accepted, false, 'nor on a community ref');
     });
 
     await check('privacy: no IP, user agent or raw session id is stored', async () => {
