@@ -78,6 +78,7 @@ const TIMELINE_BAR_SCRIPT = `<script>
         var serverRanges = null;
         var serverGaps = null;
         var serverMarkers = null;
+        var serverBroadcast = null;
         var overlay = null;
         var overlayText = null;
         var currentGap = null;
@@ -114,6 +115,7 @@ const TIMELINE_BAR_SCRIPT = `<script>
                 markers: serverMarkers || [],
             };
             if (serverGaps && serverGaps.length) out.gaps = serverGaps;
+            if (serverBroadcast) out.broadcast = serverBroadcast;
             if (framesCache) out.frames = framesCache;
             return out;
         }
@@ -121,10 +123,13 @@ const TIMELINE_BAR_SCRIPT = `<script>
             var durationMs = durationAttr || (Number.isFinite(video.duration) && video.duration > 0 ? video.duration * 1000 : 0);
             if (!durationMs) return;
             if (!tl) {
-                tl = window.OpenVibeTimeline.create(bar, {
+                // M29: resume keyed to the broadcast (the timeline object id), not the part; a shared
+                // ?t= link still wins over the remembered place.
+                var hasT = /[?&]t=/.test(location.search);
+                var bcMatch = /\\/timelines\\/([^/?#]+)/.exec(framesUrl || '');
+                var createOpts = {
                     mode: 'vod',
                     timeline: timelineObj(durationMs),
-                    position: (video.currentTime || 0) * 1000,
                     shareUrl: function (atMs) {
                         var u = new URL(location.href);
                         u.searchParams.set('t', String(Math.round(atMs / 1000)));
@@ -135,8 +140,14 @@ const TIMELINE_BAR_SCRIPT = `<script>
                     onAction: function (action, atMs, extra) {
                         if (action === 'catchup') video.playbackRate = extra ? 1.1 : 1;
                     },
-                });
+                };
+                if (bcMatch) createOpts.broadcastId = decodeURIComponent(bcMatch[1]);
+                if (hasT) createOpts.position = (video.currentTime || 0) * 1000;
+                tl = window.OpenVibeTimeline.create(bar, createOpts);
                 tl.bindVideo(video, { startMs: 0 });
+                if (!hasT && tl.position() > (video.currentTime || 0) * 1000 + 1000 && tl.position() < durationMs - 2000) {
+                    try { video.currentTime = tl.position() / 1000; } catch (e) { /* metadata still settling */ }
+                }
                 video.addEventListener('timeupdate', function () { if (currentGap) paintOverlay(); });
             } else {
                 tl.setTimeline(timelineObj(durationMs));
@@ -169,6 +180,7 @@ const TIMELINE_BAR_SCRIPT = `<script>
                             return o;
                         });
                     }
+                    if (body.broadcast && typeof body.broadcast === 'object') serverBroadcast = body.broadcast;
                     if (body.frames) framesCache = absolutize(body.frames, framesUrl);
                     ensureTl();
                     if (retryPending && framesCache && framesCache.status === 'pending') setTimeout(function () { loadFrames(false); }, 30000);
