@@ -53,9 +53,13 @@ const TIMELINE_BAR_SCRIPT = `<script>
 (function () {
     function absolutize(frames, base) {
         if (!frames || !base) return frames;
+        // The frames URL here is path-relative (/v1/timelines/<oid> is this service's own route);
+        // an asset URL resolves against its absolute form, never against the watch page (batch 7).
+        var absBase = base;
+        try { absBase = new URL(base, location.href).toString(); } catch { /* keep the raw base */ }
         function fix(u) {
             if (!u || /^(https?:|data:|blob:)/i.test(u)) return u;
-            try { return new URL(u, base).toString(); } catch { return u; }
+            try { return new URL(u, absBase).toString(); } catch { return u; }
         }
         (frames.sheets || []).forEach(function (sh) { sh.url = fix(sh.url); });
         (frames.recent || []).forEach(function (fr) { fr.url = fix(fr.url); });
@@ -104,7 +108,7 @@ const TIMELINE_BAR_SCRIPT = `<script>
         function timelineObj(durationMs) {
             var out = {
                 start: 0,
-                ranges: serverRanges && serverRanges.length ? serverRanges : [{ from: 0, to: durationMs }],
+                ranges: serverRanges !== null ? serverRanges : [{ from: 0, to: durationMs }],
                 liveEdge: durationMs,
                 windowEnd: durationMs,
                 markers: serverMarkers || [],

@@ -139,6 +139,7 @@ const dataServer = http.createServer((req, res) => {
         let t = await thumb();
         assert.ok(t.shown && !t.empty, 'the paused hover shows a frame');
         assert.ok(/at_ms=\d+/.test(t.bg), `the paused still comes from the template (${t.bg})`);
+        assert.ok(/^url\(\"https?:\/\//.test(t.bg), `the still URL is absolute, resolved against the frames index base, not the watch page (${t.bg.slice(0, 110)})`);
         assert.ok(/^\d+:\d{2}$/.test(t.title), `the preview title is elapsed (vod mode): ${t.title}`);
 
         // Playing: the sheet tile, loaded once across repeated hovers.
