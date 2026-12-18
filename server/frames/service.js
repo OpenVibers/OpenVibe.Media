@@ -28,6 +28,11 @@ const sharp = require('sharp');
 const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 const LEAF = /^f[a-f0-9]{12}-[a-f0-9]{32}\.(?:webp|jpg|avif)$/;
 const MAX_AT_MS = 9007199254740991;
+const MAX_STRIP_WINDOW_MS = 4 * 3600 * 1000;
+const STRIP_BASELINE_MS = 5000;
+const STRIP_DEFAULT_LIMIT = 30;
+const STRIP_MAX_LIMIT = 60;
+const MAX_PREVIEW_DISTANCE_MS = 30000;
 const MAX_MEMORY_ENTRIES = 64;
 const MAX_MEMORY_BYTES = 32 * 1024 * 1024;
 const MAX_PROBE_ENTRIES = 128;
@@ -396,7 +401,49 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return { bytes, mime: mimeOfLeaf(leaf) };
     }
 
-    return { authorize, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset };
+    /**
+     * Deterministic thinned frames in the half-open elapsed window [fromMs, toMs), returned as the same
+     * media.frames-preview@1 metadata as a timeline snapshot: frames rebuilt on demand (or reused from the frame
+     * cache) at a bounded 5 s-baseline cadence, never more than limit frames. The window is at most four hours and
+     * never reaches across the object's verified playable duration; missing windows stay 404 frames.not_available.
+     */
+    async function frameStrip(objectId, fromMs, toMs, principal, { limit = STRIP_DEFAULT_LIMIT } = {}) {
+        if (!Number.isSafeInteger(fromMs) || !Number.isSafeInteger(toMs) || fromMs < 0 || toMs > MAX_AT_MS || toMs <= fromMs) {
+            throw invalid('from_ms and to_ms must be increasing nonnegative safe integers');
+        }
+        if (toMs - fromMs > MAX_STRIP_WINDOW_MS) throw invalid('strip window must be at most four hours');
+        if (!Number.isInteger(limit) || limit < 1 || limit > STRIP_MAX_LIMIT) throw invalid(`limit must be 1..${STRIP_MAX_LIMIT}`);
+        if (await isActiveRecordingId(objectId)) return { active: true };
+        const authorized = await authorize(objectId, principal);
+        const source = await deriveJobs.resolveSource(authorized).catch(() => null);
+        if (!source) throw vodGone();
+        const generation = await sourceGeneration(authorized, source);
+        const { maxMs } = await probeOnce(authorized, source, generation);
+        const step = Math.max(STRIP_BASELINE_MS, Math.ceil((toMs - fromMs) / limit));
+        const times = [];
+        for (let at = fromMs; at < toMs && times.length < limit; at += step) if (at < maxMs) times.push(at);
+        if (!times.length) throw notAvailable('The strip window has no frame inside the playable duration');
+        const recent = [];
+        for (const at of times) {
+            const got = await buildFrame(authorized, at, source, generation, 'webp');
+            recent.push({ at_ms: at, url: `/v1/frames/${authorized.id}/assets/${got.leaf}` });
+        }
+        const current = await recheckAfterBuild(objectId, principal, generation);
+        return {
+            object_id: current.id,
+            from_ms: fromMs,
+            to_ms: toMs,
+            frames: {
+                status: 'ready',
+                max_distance_ms: Math.min(MAX_PREVIEW_DISTANCE_MS, Math.max(1000, step)),
+                sheets: [],
+                recent,
+                frame_url_template: `/v1/frames/${current.id}/image?at_ms={at_ms}`,
+            },
+        };
+    }
+
+    return { authorize, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset, frameStrip };
 }
 
 module.exports = { createFrameService, normalizeFormat, LEAF, frameError, limits: { MAX_WORKERS, MAX_QUEUE, MAX_MEMORY_BYTES, MAX_DISK_BYTES, MAX_DISK_ENTRIES } };

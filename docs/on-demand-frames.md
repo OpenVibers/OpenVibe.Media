@@ -7,6 +7,7 @@ elapsed object timestamp without pre-sampling the whole video:
 | --- | --- |
 | `GET /v1/frames/:objectId?at_ms=N[&format=webp\|jpeg\|avif]` | 200 JSON `media.frames-at-result@1`: the requested elapsed `at_ms` and the actual rebuilt `frame` |
 | `GET /v1/frames/:objectId/image?at_ms=N[&format=webp\|jpeg\|avif]` | 200 image bytes: `image/webp` (default, quality 72), `image/jpeg` (quality 82) or `image/avif` (quality 50), at most 640 px on the longest edge |
+| `GET /v1/frames/:objectId/strip?from_ms=N&to_ms=M[&limit=K]` | 200 JSON `media.frames-strip-result@1`: deterministic thinned rebuilt frames in the half-open elapsed window (5 s baseline cadence, default 30 / max 60, at most four hours) as `frames` preview metadata |
 | `GET /v1/frames/:objectId/assets/:leaf` | 200 image bytes (`.webp`, `.jpg` or `.avif`) for an authorized same-object cached frame |
 
 `at_ms` is a required nonnegative integer elapsed offset (a wall-clock or fractional value is `400
@@ -16,7 +17,12 @@ encoded with sharp; out-of-range times, audio-only sources and frames that canno
 `frames.not_available`. An authorized object whose backing source is gone answers 410 `frames.vod_gone` unless the
 retained cached asset still exists.
 
-Access uses the canonical Media object policy and the same source policy as playback: private objects stay with
+Strips validate `from_ms` and `to_ms` as increasing safe integers inside a window of at most four hours, with the
+optional `limit` between 1 and 60 (default 30); malformed or out-of-range windows are 400 `frames.invalid_request`,
+and a window with no sample inside the playable duration is 404 `frames.not_available`. Frames are sampled from
+`from_ms` at the deterministic 5 s baseline spacing (widened only when needed to stay within `limit`), cached per
+object/time/source generation, and returned as `recent` asset entries with the same `frame_url_template`. Access
+uses the canonical Media object policy and the same source policy as playback: private objects stay with
 their owner/list, clips inherit their exact `clip_of` source, and joined recordings check every part. Every metadata,
 image and asset read rechecks current access; denied and missing objects answer alike. Assets carry an opaque
 generation-bound leaf (`f<12 hex>-<32 hex>.webp`): a source change invalidates old generation links, and a source

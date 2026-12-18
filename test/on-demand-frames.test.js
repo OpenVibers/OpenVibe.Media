@@ -135,6 +135,45 @@ const jwt = require('jsonwebtoken');
             assert.strictEqual((await request(`/v1/frames/${pub.objId}/image?at_ms=2500&format=bmp`)).status, 400);
         }
 
+        // Strip: deterministic thinned frames in a half-open elapsed window as media.frames-strip-result@1.
+        {
+            const strip = await request(`/v1/frames/${pub.objId}/strip?from_ms=0&to_ms=9000&limit=3`);
+            assert.strictEqual(strip.status, 200, strip.text.slice(0, 300));
+            assert.strictEqual(strip.headers.get('cache-control'), 'private, no-store');
+            assert.strictEqual(strip.headers.get('access-control-allow-origin'), '*');
+            assert.strictEqual(contracts.validate('media.frames-strip-result@1', strip.body).valid, true, JSON.stringify(strip.body));
+            assert.deepStrictEqual([strip.body.object_id, strip.body.from_ms, strip.body.to_ms], [pub.objId, 0, 9000]);
+            assert.strictEqual(strip.body.frames.status, 'ready');
+            assert.strictEqual(strip.body.frames.max_distance_ms, 5000);
+            assert.deepStrictEqual(strip.body.frames.recent.map((f) => f.at_ms), [0, 5000]);
+            assert.strictEqual(strip.body.frames.frame_url_template, `/v1/frames/${pub.objId}/image?at_ms={at_ms}`);
+            assert.ok(strip.body.frames.recent.every((f) => new RegExp(`^/v1/frames/${pub.objId}/assets/f[a-f0-9]{12}-[a-f0-9]{32}\\.webp$`).test(f.url)));
+            const firstStripFrame = await request(strip.body.frames.recent[0].url);
+            assert.strictEqual(firstStripFrame.status, 200);
+            assert.match(firstStripFrame.headers.get('content-type') || '', /^image\/webp/);
+            assert.deepStrictEqual(firstStripFrame.buf.subarray(0, 4).toString('latin1'), 'RIFF');
+            const one = await request(`/api/v1/frames/${pub.objId}/strip?from_ms=2000&to_ms=6000&limit=1`);
+            assert.strictEqual(one.status, 200, one.text.slice(0, 200));
+            assert.strictEqual(contracts.validate('media.frames-strip-result@1', one.body).valid, true, JSON.stringify(one.body));
+            assert.deepStrictEqual(one.body.frames.recent.map((f) => f.at_ms), [2000]);
+            for (const q of ['', '?from_ms=0', '?to_ms=1', '?from_ms=-1&to_ms=100', '?from_ms=5&to_ms=5', '?from_ms=0&to_ms=14400001',
+                '?from_ms=0&to_ms=100&limit=0', '?from_ms=0&to_ms=100&limit=61', '?from_ms=0&to_ms=100&limit=x', '?from_ms=1.5&to_ms=100']) {
+                const bad = await request(`/v1/frames/${pub.objId}/strip${q}`);
+                assert.strictEqual(bad.status, 400, `strip ${q}: ${bad.status} ${bad.text}`);
+                assert.strictEqual(bad.body.code, 'frames.invalid_request');
+            }
+            const outside = await request(`/v1/frames/${pub.objId}/strip?from_ms=90000&to_ms=95000`);
+            assert.strictEqual(outside.status, 404);
+            assert.strictEqual(outside.body.code, 'frames.not_available');
+            const privStrip = await request(`/v1/frames/${priv.objId}/strip?from_ms=0&to_ms=2000`);
+            assert.strictEqual(privStrip.status, 404);
+            assert.strictEqual(privStrip.body.code, 'resource.not_found');
+            const ownedStrip = await request(`/v1/frames/${priv.objId}/strip?from_ms=0&to_ms=2000`, { Authorization: 'Bearer ' + ownerToken });
+            assert.strictEqual(ownedStrip.status, 200, ownedStrip.text.slice(0, 200));
+            assert.strictEqual(contracts.validate('media.frames-strip-result@1', ownedStrip.body).valid, true, JSON.stringify(ownedStrip.body));
+            assert.strictEqual((await request(ownedStrip.body.frames.recent[0].url)).status, 404, 'a private strip asset still needs access on every byte read');
+        }
+
         // Validation and bounds.
         for (const q of ['', '?at_ms=-1', '?at_ms=1.5', '?at_ms=abc', '?at_ms=9007199254740992']) {
             const bad = await request(`/v1/frames/${pub.objId}${q}`);
