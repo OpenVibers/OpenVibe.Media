@@ -137,6 +137,7 @@ class Ring {
      * never marking partial occupancy trusted. */
     async recover() {
         if (!this.root) return;
+        if (!this.linkedTemps) this.linkedTemps = new Map();   // initialized in the constructor once #694 lands
         let epochDirs;
         try { epochDirs = await fs.readdir(this.root, { withFileTypes: true }); }
         catch (e) { if (e.code === 'ENOENT') return; throw e; }
@@ -150,6 +151,7 @@ class Ring {
         const state = await this.inspect(this.root).catch(() => null);
         if (!state?.block || !state.inodes) throw new Error('ring measurement unavailable');
         const seenTemps = new Set();
+        const tempFiles = [];
         for (const dir of epochDirs) {
             if (!dir.isDirectory() || !EPOCH.test(dir.name)) continue;
             const folder = path.join(this.root, dir.name);
@@ -192,27 +194,54 @@ class Ring {
                     }
                     continue;
                 }
-                if (!f.name.endsWith('.tmp')) continue;
-                // A crash-left temporary file consumes RAM outside the entries map: account for it and remove it;
-                // if it cannot be removed it stays counted (tracked across retries) so the cap remains honest.
-                let charged = this.pendingTemps.get(file);
-                if (charged === undefined) {
-                    let st;
-                    try { st = await fs.lstat(file); }
-                    catch (e) { if (e.code === 'ENOENT') continue; throw e; }
-                    charged = Math.ceil(st.size / state.block) * state.block;
-                    this.used += charged;
-                    this.pendingTemps.set(file, charged);
+                if (f.name.endsWith('.tmp')) tempFiles.push({ folder, name: f.name, file });
+            }
+        }
+        // Process leftover temporary files after all final entries are reconciled: a temp hard link that shares a
+        // surviving final file's inode is charged once by that entry (tracked in linkedTemps), never as an extra
+        // pending temp charge; only standalone temp inodes get their own charge.
+        for (const { folder, name, file } of tempFiles) {
+            seenTemps.add(file);
+            let linkedFinal = null;
+            const m = /^(.*)\.\d+\.tmp$/.exec(name);
+            if (m && NAME.test(m[1])) {
+                const candidate = path.join(folder, m[1]);
+                if (this.entries.has(candidate)) {
+                    try {
+                        const [tempSt, finalSt] = await Promise.all([fs.lstat(file), fs.lstat(candidate)]);
+                        if (tempSt.dev === finalSt.dev && tempSt.ino === finalSt.ino) linkedFinal = candidate;
+                    } catch (e) {
+                        if (e.code === 'ENOENT') continue;
+                        throw e;
+                    }
                 }
-                seenTemps.add(file);
-                try {
-                    await fs.unlink(file);
-                    this.used -= charged;
-                    this.pendingTemps.delete(file);
-                } catch (e) {
-                    if (e.code === 'ENOENT') { this.used -= charged; this.pendingTemps.delete(file); }
-                    // any other unlink failure leaves its bytes counted until a later recovery retries it
+            }
+            if (linkedFinal) {
+                try { await fs.unlink(file); this.linkedTemps.delete(linkedFinal); }
+                catch (e) {
+                    if (e.code === 'ENOENT') this.linkedTemps.delete(linkedFinal);
+                    else this.linkedTemps.set(linkedFinal, file);
                 }
+                continue;
+            }
+            // A crash-left temporary file consumes RAM outside the entries map: account for it and remove it;
+            // if it cannot be removed it stays counted (tracked across retries) so the cap remains honest.
+            let charged = this.pendingTemps.get(file);
+            if (charged === undefined) {
+                let st;
+                try { st = await fs.lstat(file); }
+                catch (e) { if (e.code === 'ENOENT') continue; throw e; }
+                charged = Math.ceil(st.size / state.block) * state.block;
+                this.used += charged;
+                this.pendingTemps.set(file, charged);
+            }
+            try {
+                await fs.unlink(file);
+                this.used -= charged;
+                this.pendingTemps.delete(file);
+            } catch (e) {
+                if (e.code === 'ENOENT') { this.used -= charged; this.pendingTemps.delete(file); }
+                // any other unlink failure leaves its bytes counted until a later recovery retries it
             }
         }
         // Pending temporary files that vanished between recovery attempts are no longer occupying RAM.
