@@ -12,6 +12,8 @@ const { sha256, ms } = require('./store');
 const { within } = require('./publisher');
 const { missing, uncovered, unavailable, isObjectId, parseId } = require('../clip/utc-service');
 const { exactRows } = require('../clip/utc-window');
+const { MAX_SHEET_MS, matches: matchesFrame } = require('./frames');
+const { isRecording } = require('../vod/recordings');
 const storyboardSource = require('./storyboard');
 
 const UTC = (n) => new Date(n).toISOString();
@@ -136,7 +138,7 @@ async function sourcePolicy(object, principal, visited = new Set()) {
     const seen = new Set(visited).add(object.id);
     let closed = object.visibility !== 'public';
     const sources = [];
-    if (require('../vod/recordings').isRecording(object)) {
+    if (isRecording(object)) {
         const parts = await db.all('SELECT v.object_id, v.visibility FROM media_recording_parts p LEFT JOIN vods v ON v.id = p.vod_id AND v.app_id = ? WHERE p.recording_object_id = ? ORDER BY p.seq',
             [object.app_id, object.id]);
         if (!parts.length || parts.length > 200) throw missing();
@@ -157,8 +159,9 @@ async function sourcePolicy(object, principal, visited = new Set()) {
     return closed;
 }
 
-function createTimelineService({ store, publisher, config, previews = null }) {
+function createTimelineService({ store, publisher, config, previews = null, frames = null }) {
     config = { publicUrl: require('../config').publicUrl, ...config };
+    const proofs = new Map();
     async function staticView(obj, principal, closed) {
         const t = await hls.timelineOf(obj, { derive: false });
         const source = t.window?.sourceId ? await model.getObject(t.window.sourceId) : obj;
@@ -187,15 +190,51 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         return { object: obj, source, rows, groups, inits, static: true, growing: false, private: closed };
     }
 
-    async function view(objectId, principal, { withMarkers = false } = {}) {
+    async function frameScope(object, principal) {
+        if (!frames || object.visibility !== 'public') return null;
+        const physical = object.kind === 'vod' ? await store.physical(object.id, object.app_id) : null;
+        if (!physical && !isRecording(object)) return null;
+        if (physical && (physical.state !== 'open' || Number(physical.is_recording) !== 1
+            || !publisher.isActive(physical.vod_id, physical.file_path) || physical.offset_ms == null
+            || !Number.isSafeInteger(Number(physical.offset_ms)) || Number(physical.offset_ms) < 0)) return null;
+        const parent = physical ? await access.objectFor(physical.object_id, principal) : object;
+        if (!isRecording(parent) || parent.visibility !== 'public' || await sourcePolicy(parent, principal)) return null;
+        if (!physical) {
+            const active = await db.all(`SELECT v.id, v.file_path FROM media_recordings r
+                JOIN media_recording_parts p ON p.recording_object_id = r.object_id
+                JOIN vods v ON v.id = p.vod_id AND v.app_id = r.app_id
+                WHERE r.object_id = ? AND r.state = 'open' AND v.is_recording = 1 LIMIT 201`, [parent.id]);
+            if (!active.some((v) => publisher.isActive(v.id, v.file_path))) return null;
+        }
+
+        // For human sharing, 'people' has no distinct VOD visibility column. A real share row is
+        // authoritative; withholding if either policy is non-public also covers replication lag.
+        const denied = await db.get(`SELECT 1 FROM media_recording_parts p LEFT JOIN vods v ON v.id = p.vod_id AND v.app_id = ?
+            LEFT JOIN shares s ON s.service = 'media' AND s.kind = 'vod' AND s.resource_id = CAST(p.vod_id AS text)
+            WHERE p.recording_object_id = ? AND (v.visibility IS DISTINCT FROM 'public' OR v.object_id IS NULL
+                OR COALESCE(v.clips_only, 0) <> 0 OR COALESCE(s.audience, 'public') <> 'public') LIMIT 1`, [parent.app_id, parent.id]);
+        return denied ? null : { rootId: parent.id, offset: Number(physical?.offset_ms || 0), physical };
+    }
+
+    async function view(objectId, principal, { withMarkers = false, frameProjection = false } = {}) {
         if (!config.enabled) throw missing();
         const object = await access.objectFor(objectId, principal);
         const closed = await sourcePolicy(object, principal);
-        const indexed = await store.load(objectId, { withMarkers });
+        const frame = frameProjection && frames && !closed ? await frameScope(object, principal) : null;
+        const physical = frame?.physical;
+        const indexed = await store.load(physical ? frame.rootId : objectId, physical
+            ? { withMarkers: false, source: { id: object.id, vodId: physical.vod_id } } : { withMarkers });
         const observedRevision = indexed?.head ? Number(indexed.head.revision) : null;
         const observedSnapshotAt = indexed?.head?.snapshot_at || null;
-        const observedMarkers = withMarkers && Array.isArray(indexed?.markers) ? indexed.markers : [];
-        if (!indexed?.rows?.length) return { ...await staticView(object, principal, closed), observedRevision, observedSnapshotAt, observedMarkers };
+        const observedMarkers = withMarkers && !physical && Array.isArray(indexed?.markers) ? indexed.markers : [];
+        const frameState = { physical: !!physical, frameHead: physical ? indexed?.head : null,
+            frameRoot: frame?.rootId, frameOffset: frame?.offset || 0 };
+        if (physical && !frameState.frameHead) throw missing();
+        if (!indexed?.rows?.length) {
+            if (physical) return { object, rows: [], groups: [], inits: new Map(), growing: true, private: closed,
+                observedRevision, observedSnapshotAt, observedMarkers, ...frameState };
+            return { ...await staticView(object, principal, closed), observedRevision, observedSnapshotAt, observedMarkers, ...frameState };
+        }
         let protectedPart = false;
         const origins = new Map();
         for (const r of indexed.rows) {
@@ -208,6 +247,7 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         const inits = new Map(), rows = [], cache = new Map();
         for (const r of indexed.rows) {
             const row = { ...r, tiers: await publisher.tiers(r, cache) };
+            if (physical) { row.from_ms = Number(row.from_ms) - frame.offset; row.to_ms = Number(row.to_ms) - frame.offset; }
             if (r.name === 'init.mp4') inits.set(r.epoch_id, row);
             else rows.push(row);
         }
@@ -222,8 +262,8 @@ function createTimelineService({ store, publisher, config, previews = null }) {
             epoch = r.epoch_id;
             next = Number(r.to_ms);
         }
-        const growing = indexed.head.state !== 'closed';
-        return { object, rows, inits, groups: group(rows, inits, growing), growing, private: protectedPart || closed, observedRevision, observedSnapshotAt, observedMarkers };
+        const growing = physical ? Number(physical.is_recording) === 1 : indexed.head.state !== 'closed';
+        return { object, rows, inits, groups: group(rows, inits, growing), growing, private: protectedPart || closed, observedRevision, observedSnapshotAt, observedMarkers, ...frameState };
     }
 
     // Both callers (the authorized snapshot and the clip window) bind their signature and verified edge to the
@@ -260,23 +300,30 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         const summaryWithMarkers = { ...summary, markers };
         const origin = new URL(config.publicUrl);
         const url = (leaf) => origin.protocol === 'https:' ? new URL('/v1/timelines/' + id + '/' + leaf, origin).href : null;
-        const manifestUrl = !state.private && state.groups.length ? url('hls.m3u8') : null;
-        const preview = previews && !state.private ? await previews(state.object, principal, state).catch(() => null) : null;
+        const manifestUrl = !state.physical && !state.private && state.groups.length ? url('hls.m3u8') : null;
+        const preview = previews && !state.physical && !state.private
+            ? await previews(state.object, principal, state).catch(() => null) : null;
+        const index = frames && (state.frameRoot && !state.private
+            ? frames.descriptor(id, state, summary) : { status: 'unavailable' });
         const revision = staleBound ? Number(state.observedRevision) : Number(h.revision);
         const snapshotAt = staleBound && state.observedSnapshotAt ? isoAt(state.observedSnapshotAt) : isoAt(h.snapshot_at);
         return { object_id: id, revision, snapshot_at: snapshotAt, ...summaryWithMarkers,
             hls: manifestUrl ? { url: manifestUrl } : null,
             // The pinned contract (Contracts media/timeline.v1.json, 08:48): an https
             // vtt_url and a 5-10 s nominal interval -- anything else is not advertised.
-            thumbnails: preview?.vtt_url && /^https:\/\//.test(preview.vtt_url) && preview.interval_seconds >= 5 && preview.interval_seconds <= 10 ? preview : null };
+            thumbnails: preview?.vtt_url && /^https:\/\//.test(preview.vtt_url) && preview.interval_seconds >= 5 && preview.interval_seconds <= 10 ? preview : null,
+            ...(index ? { frames: index } : {}) };
     }
 
     async function snapshot(id, principal) {
         let staleView = null;
         for (let attempt = 0; attempt < 4; attempt++) {
             // Only the JSON snapshot needs stored markers; the same verified view for HLS/clips skips that locked read.
-            const state = await view(id, principal, { withMarkers: true });
+            const state = await view(id, principal, { withMarkers: true, frameProjection: !!frames });
             const summary = describe(state.rows);
+            // The physical frame projection shares its parent's read revision, but not its clock,
+            // stored markers, or range events. Only a canonical snapshot can fingerprint writes.
+            if (state.physical) return await snapshotResponse(id, principal, state, summary, state.frameHead, false);
             // Timeline changes fingerprint the derived rows/restarts only; stored markers are versioned by marker writes
             // and read inside the same transaction as the revision so a delayed GET cannot pair stale markers with a
             // newer revision (nor make a marker write bump revision again on the next GET).
@@ -288,6 +335,61 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         }
         if (staleView) return await snapshotResponse(id, principal, staleView.state, staleView.summary, staleView.h, true);
         throw unavailable();
+    }
+
+    async function frameObjectId(vod) {
+        if (!config.enabled || !frames || vod?.app_id !== 'live' || Number(vod.is_recording) !== 1
+            || vod.clips_only || vod.audio_only || vod.visibility !== 'public' || !isObjectId(vod.object_id)) return null;
+        const actor = { type: 'anonymous' };
+        try {
+            const object = await access.objectFor(vod.object_id, actor);
+            const scope = await frameScope(object, actor);
+            return scope?.physical && Number(scope.physical.vod_id) === Number(vod.id) ? object.id : null;
+        } catch { return null; } // link discovery is fail-closed without breaking the authoritative VOD detail
+    }
+
+    async function verifyFrameBytes(rootId, sample) {
+        const key = rootId + '/' + sample.epoch + '/' + sample.name + '/' + sample.sha;
+        if (proofs.has(key)) return proofs.get(key);
+        if (proofs.size >= 4) throw unavailable();
+        const proof = (async () => {
+            const [row, init] = await Promise.all([store.asset(rootId, sample.epoch, sample.name), store.asset(rootId, sample.epoch, 'init.mp4')]);
+            if (row?.vod_visibility !== 'public' || init?.vod_visibility !== 'public'
+                || Number(row.file_length) + Number(init.file_length) > 4 * 1024 * 1024 || !matchesFrame(row, sample) || !(await publisher.bytes(init)) || !(await publisher.bytes(row))) throw missing();
+        })().finally(() => proofs.delete(key));
+        proofs.set(key, proof);
+        return proof;
+    }
+
+    async function frameBytes(id, principal, { leaf, at } = {}) {
+        if (!config.enabled || !frames) throw missing();
+        const object = await access.objectFor(id, principal);
+        const scope = await frameScope(object, principal);
+        if (!scope) throw missing();
+        const requested = at === undefined ? null : at + scope.offset;
+        if (requested !== null && !Number.isSafeInteger(requested)) throw missing();
+        const item = leaf ? frames.get(scope.rootId, leaf) : frames.at(scope.rootId, requested);
+        if (!item || (scope.physical && item.samples.some((p) => p.sourceId !== id))) throw missing();
+        if (item.kind === 's') {
+            // Revalidate the bounded sheet envelope without rebuilding the viewer's full DVR index.
+            const first = item.samples[0], last = item.samples.at(-1);
+            if (first.epoch !== last.epoch || last.at - first.at > MAX_SHEET_MS) throw missing();
+            const rows = await store.span(scope.rootId, first.epoch, first.at, last.at);
+            const cache = new Map();
+            let edge = first.at;
+            for (const r of rows) {
+                if (Number(r.from_ms) !== edge || r.source_id !== first.sourceId || r.vod_visibility !== 'public' ||
+                    !(await publisher.tiers(r, cache)).length) throw missing();
+                edge = Number(r.to_ms);
+            }
+            if (!(edge > last.at)) throw missing();
+        }
+        // A still is one bounded proof, never an index scan. Recheck each sheet sample sequentially
+        // and coalesce equal concurrent byte witnesses after each request's own access check.
+        for (const p of item.samples) await verifyFrameBytes(scope.rootId, p);
+        const fresh = await frameScope(await access.objectFor(id, principal), principal);
+        if (!fresh || fresh.rootId !== scope.rootId || fresh.offset !== scope.offset) throw missing();
+        return item.bytes;
     }
 
     async function asset(id, epoch, leaf, principal) {
@@ -489,7 +591,7 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         return refs;
     }
 
-    return { view, snapshot, manifest, asset, storyboard, sprite, markerAuthenticate, setMarker, removeMarker, clipAuthenticate, authorize, resolveWindow: window, projectWindow,
+    return { view, snapshot, manifest, asset, frameBytes, frameObjectId, storyboard, sprite, markerAuthenticate, setMarker, removeMarker, clipAuthenticate, authorize, resolveWindow: window, projectWindow,
         previewTimeline: view };
 }
 

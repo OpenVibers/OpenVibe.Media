@@ -4,6 +4,7 @@ const express = require('express');
 const { http } = require('openvibe-contracts');
 const { authenticate } = require('./access');
 const { createUtcClipRouter } = require('../clip/utc-routes');
+const { ASSET: FRAME_ASSET } = require('./frames');
 
 const EPOCH = /^e[a-f0-9]{32}$/;
 const ASSET = /^(?:init(?:-[0-9]{1,6})?\.mp4|(?:part|seg)-[0-9]{1,16}\.m4s)$/;
@@ -103,6 +104,28 @@ function createRoutes({ service, clip = null }) {
     });
     root.use('/v1/timelines', router);
     root.use('/api/v1/timelines', router);
+    const frame = express.Router();
+    frame.use((_req, res, next) => { res.set('Cache-Control', 'private, no-store'); next(); });
+    frame.get('/:objectId/assets/:leaf', read(async (req, res, actor) => {
+        const { objectId, leaf } = req.params;
+        if (!FRAME_ASSET.test(leaf)) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Frame not found' });
+        const bytes = await service.frameBytes(objectId, actor, { leaf });
+        cors(res, actor);
+        if (actor.type === 'anonymous') res.set('Cross-Origin-Resource-Policy', 'cross-origin');
+        return sendBytes(req, res, bytes, 'image/webp');
+    }));
+    frame.get('/:objectId/image', read(async (req, res, actor) => {
+        const raw = req.query.at_ms, at = Number(raw);
+        if (typeof raw !== 'string' || !/^(?:0|[1-9][0-9]{0,15})$/.test(raw) || !Number.isSafeInteger(at)) {
+            return http.sendProblem(res, 400, 'frames.invalid_request', { detail: 'at_ms must be a nonnegative integer' });
+        }
+        const bytes = await service.frameBytes(req.params.objectId, actor, { at });
+        cors(res, actor);
+        if (actor.type === 'anonymous') res.set('Cross-Origin-Resource-Policy', 'cross-origin');
+        return sendBytes(req, res, bytes, 'image/webp');
+    }));
+    root.use('/v1/frames', frame);
+    root.use('/api/v1/frames', frame);
     if (clip) {
         const clips = createUtcClipRouter({ service: clip, authenticate: service.clipAuthenticate });
         root.use('/v1/clips', clips);

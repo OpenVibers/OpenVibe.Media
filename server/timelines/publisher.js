@@ -21,8 +21,8 @@ async function within(root, candidate) {
 }
 
 class Publisher {
-    constructor({ config, store, recorder, ring = null, log = console }) {
-        Object.assign(this, { config, store, recorder, ring, log });
+    constructor({ config, store, recorder, ring = null, frames = null, log = console }) {
+        Object.assign(this, { config, store, recorder, ring, frames, log });
         this.cursors = new Map();
         this.pending = null;
     }
@@ -99,6 +99,13 @@ class Publisher {
             await this.ring.put(committed.epoch, 'init.mp4', init, sha256(init)).catch(() => {});
             for (const p of committed.committed) await this.ring.put(p.epoch, p.name, p.bytes, p.sha).catch(() => {});
         }
+        if (this.frames && vod.visibility === 'public') {
+            for (const p of committed.committed) this.frames.offer(committed.id, vod.object_id, init, p);
+        }
+    }
+    isActive(vodId, filePath) {
+        const record = this.recorder.activeRecordings.get(Number(vodId));
+        return !!filePath && record?.appId === 'live' && record.filePath === filePath;
     }
     async disk(row) {
         if (!await within(this.config.vodRoot, row.file_path).catch(() => false)) return false;

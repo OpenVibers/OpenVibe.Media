@@ -391,6 +391,8 @@ router.get('/:id/rundown-authority', ...require('./rundown-authority'));
 
 // ── Get VOD meta ─────────────────────────────────────────────
 router.get('/:id', tenantAuth({ verb: 'read', allowUser: true }), async (req, res) => {
+    const frames = req.query.fresh === '1' && req.query.frames === '1';
+    if (frames) res.set('Cache-Control', 'private, no-store');
     try {
         const vod = await _getVodScoped(req, res);
         if (!vod) return;
@@ -398,6 +400,15 @@ router.get('/:id', tenantAuth({ verb: 'read', allowUser: true }), async (req, re
         // else's answers exactly like a missing id. The app key alone sees the namespace.
         if (req.authType === 'user' && _isPrivate(vod) && !(vod.user_id != null && String(vod.user_id) === String(req.userId))) {
             return res.status(404).json({ error: 'VOD not found' });
+        }
+
+        if (frames) {
+            // This projection confirms a live physical VOD, not the joined clock or a cached list.
+            // Skip the ordinary detail's counts, probe, repair and signed playback discovery.
+            const objectId = await req.app.locals.timelineService?.frameObjectId(vod);
+            res.set('x-ov-fresh-read', '1');
+            return res.json({ id: vod.id, is_recording: Number(vod.is_recording) === 1,
+                visibility: vod.visibility || (vod.is_public ? 'public' : 'private'), ...(objectId ? { object_id: objectId } : {}) });
         }
 
         // Self-heal a missing duration on a finished local VOD.

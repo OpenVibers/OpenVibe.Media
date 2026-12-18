@@ -22,6 +22,15 @@ jobs:
       syntax-dirs: ''
       pin-drift: false
       test: 'eval "$(node_modules/openvibe-sdk/scripts/test-services.sh up)" && npm run test:pg'
+  # ubuntu-latest does not guarantee FFmpeg. Require real MP4 decode and generated WebP for
+  # the D15 regression without changing the existing full PGlite or PostgreSQL matrix.
+  d15-native:
+    uses: OpenVibers/OpenVibe.Shared/.github/workflows/test.yml@423fe519b5fe9594cc81b670e5ba5cb9f21f6176
+    with:
+      apt-packages: ffmpeg
+      syntax-dirs: ''
+      pin-drift: false
+      test: 'MEDIA_REQUIRE_D15_NATIVE=1 npm test -- --strict utc-live-frames'
   # Secret scan (gitleaks) and dependency audit, shared by every OpenVibers repo (Track Q).
   security:
     uses: OpenVibers/OpenVibe.Shared/.github/workflows/security.yml@7c966dc32fe1177520c6f495839c481c11ca3c8d
