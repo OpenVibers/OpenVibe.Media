@@ -108,19 +108,16 @@ async function vodPublic(vod, { readiness = false, revision = false, hls, counts
         const obj = revision && vod.object_id ? await objects().getObject(vod.object_id).catch(() => null) : undefined;
         out.readiness = await require('../objects/readiness').forRow(vod, obj);
         if (revision) {
-            // Proof about the bytes actually served (#692): the selected copy -- canonical
-            // provider and key -- must itself be present and verified with its own recorded
-            // checksum equal to content_hash, AND every other eligible copy (present and
-            // verified) must agree: readers may be served from a fallback copy, so a
-            // disagreeing copy means the bytes served are unproven whoever was selected.
-            // Nothing is issued until all eligible copies agree on the hash.
+            // Proof about the bytes actually served (#692): serving selects the on-disk
+            // local copy whenever one exists, else the canonical remote -- so EVERY
+            // present copy must be verified with its own recorded checksum equal to
+            // content_hash. One unverified or disagreeing present copy can be the bytes
+            // a reader gets: nothing is issued until all present copies prove the hash.
             let servedProven = false;
-            if (obj && obj.content_hash && obj.canonical_provider) {
+            if (obj && obj.content_hash) {
                 const locs = await objects().listLocations(obj.id).catch(() => []);
-                const served = locs.find(l => l.provider === obj.canonical_provider && (obj.canonical_key == null || l.key === obj.canonical_key));
-                const eligible = locs.filter(l => l.state === 'present' && !!l.verified_at);
-                servedProven = !!served && served.state === 'present' && !!served.verified_at && served.checksum === obj.content_hash
-                    && eligible.length > 0 && eligible.every(l => l.checksum === obj.content_hash);
+                const present = locs.filter(l => l.state === 'present');
+                servedProven = present.length > 0 && present.every(l => !!l.verified_at && l.checksum === obj.content_hash);
             }
             out.content_revision = servedProven ? objects().contentRevisionOf(obj) : null;
         }

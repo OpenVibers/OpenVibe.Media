@@ -66,7 +66,7 @@ function toMs(createdAt) {
 
 function statFile(p) {
     if (!p) return null;
-    try { const st = fs.statSync(p); return st.isFile() ? { size: st.size } : null; } catch { return null; }
+    try { const st = fs.statSync(p); return st.isFile() ? { size: st.size, mtimeMs: st.mtimeMs } : null; } catch { return null; }
 }
 
 function rowVisibility(row) {
@@ -196,7 +196,7 @@ async function updateObject(id, fields) {
  */
 async function upsertLocation(objectId, loc) {
     const existing = await db.get('SELECT * FROM media_locations WHERE object_id = ? AND provider = ?', [objectId, loc.provider]);
-    const verifiedAt = loc.verified ? new Date().toISOString().replace('T', ' ').slice(0, 19) : null;
+    const verifiedAt = loc.verified && !loc.clearChecksum ? new Date().toISOString().replace('T', ' ').slice(0, 19) : null;
     if (!existing) {
         await db.run(`INSERT INTO media_locations (object_id, provider, bucket, key, storage_class, state, checksum, size_bytes, verified_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
@@ -214,7 +214,7 @@ async function upsertLocation(objectId, loc) {
         keep ? existing.state : (loc.state || 'pending'),
         loc.clearChecksum ? null : (loc.checksum ?? (existing.key === loc.key ? existing.checksum : null)),
         keep ? existing.size_bytes : (loc.size_bytes ?? null),
-        keep ? (sameChecksum ? existing.verified_at : verifiedAt) : (verifiedAt || (existing.key === loc.key && loc.state === existing.state && sameChecksum ? existing.verified_at : null)),
+        loc.clearChecksum ? null : keep ? (sameChecksum ? existing.verified_at : verifiedAt) : (verifiedAt || (existing.key === loc.key && loc.state === existing.state && sameChecksum ? existing.verified_at : null)),
         existing.id]);
 }
 
@@ -269,12 +269,14 @@ async function project(p) {
         if (!fields.content_hash) fields.content_hash = found.content_hash;
         fields.metadata = { ...parseJson(found.metadata, {}), ...fields.metadata };
         // A hash the content-hash job computed (hash_basis: the local file it read) holds only while
-        // that file is unchanged: a present local copy at another path or of another size (a remux,
-        // a re-cut, a regenerated thumbnail) makes it stale. A copy that moved to B2/R2 keeps it.
+        // that file is unchanged: a present local copy at another path, of another size, or with
+        // another mtime (a same-size replacement or remux) makes it stale. A copy that moved
+        // to B2/R2 keeps it. Legacy bases without mtime keep the key/size rule only.
         const basis = fields.metadata.hash_basis;
         if (basis && fields.content_hash === found.content_hash && !p.content_hash) {
             const local = p.locations.find(l => l.provider === 'local' && l.state === 'present');
-            if (local && (local.key !== basis.key || Number(local.size_bytes) !== Number(basis.size))) {
+            if (local && (local.key !== basis.key || Number(local.size_bytes) !== Number(basis.size)
+                || (basis.mtime_ms != null && local.mtime_ms != null && Number(local.mtime_ms) !== Number(basis.mtime_ms)))) {
                 fields.content_hash = null;
                 delete fields.metadata.hash_basis;
                 staleHash = true;
@@ -312,7 +314,7 @@ async function project(p) {
 function localLocation(candidates, { mustExist = false } = {}) {
     for (const p of candidates.filter(Boolean)) {
         const st = statFile(p);
-        if (st) return { provider: 'local', key: path.resolve(p), state: 'present', size_bytes: st.size, verified: true };
+        if (st) return { provider: 'local', key: path.resolve(p), state: 'present', size_bytes: st.size, mtime_ms: st.mtimeMs, verified: true };
     }
     if (mustExist || !candidates[0]) return null;
     return { provider: 'local', key: path.resolve(candidates[0]), state: 'missing', size_bytes: null, verified: true };

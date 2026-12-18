@@ -203,6 +203,25 @@ const http = require('http');
         assert.strictEqual((await db.get("SELECT verified_at FROM media_locations WHERE object_id = ? AND provider = 'local'", [oid1])).verified_at, null, 'a same-key checksum change clears verified_at until re-verification');
         res = await get('/api/v1/games/vods/1', key);
         assert.strictEqual(res.json().content_revision, null, 'no revision from a copy whose proof was invalidated');
+        // Serving picks the on-disk local copy whenever it exists (14:01): an UNVERIFIED
+        // present local copy withholds the stamp even though the canonical b2 copy proves.
+        await db.run("UPDATE media_locations SET checksum = ?, verified_at = NULL WHERE object_id = ? AND provider = 'local'", [newHash, oid1]);
+        await db.run("UPDATE media_objects SET canonical_provider = 'b2', canonical_key = 'vod1-copy.mp4' WHERE id = ?", [oid1]);
+        res = await get('/api/v1/games/vods/1', key);
+        assert.strictEqual(res.json().content_revision, null, 'a present but unverified local copy can be the bytes served: no stamp');
+        await db.run("UPDATE media_locations SET verified_at = '2026-01-01 00:00:00' WHERE object_id = ? AND provider = 'local'", [oid1]);
+        res = await get('/api/v1/games/vods/1', key);
+        assert.strictEqual(res.json().content_revision, revReplaced, 'every present copy verified against the hash issues again');
+        // A same-key, same-size replacement (new mtime) invalidates the basis hash and
+        // clears the local proof; the same mtime keeps both.
+        const mdNow = JSON.parse((await db.get('SELECT metadata FROM media_objects WHERE id = ?', [oid1])).metadata || '{}');
+        await db.run('UPDATE media_objects SET metadata = ? WHERE id = ?', [JSON.stringify({ ...mdNow, hash_basis: { key: origLoc.canonical_key, size: curObj.size_bytes, mtime_ms: 111 } }), oid1]);
+        const mtimeLocs = (await model.listLocations(oid1)).map(l => ({ provider: l.provider, bucket: l.bucket, key: l.key, state: l.state, size_bytes: l.size_bytes, checksum: l.checksum, verified: l.state === 'present', mtime_ms: l.provider === 'local' ? 222 : undefined }));
+        await model.project({ ...projBase, canonical: 'local', locations: mtimeLocs });
+        assert.strictEqual((await db.get('SELECT content_hash FROM media_objects WHERE id = ?', [oid1])).content_hash, null, 'a replaced local file (new mtime) invalidates the basis hash');
+        const locAfter = await db.get("SELECT verified_at, checksum FROM media_locations WHERE object_id = ? AND provider = 'local'", [oid1]);
+        assert.strictEqual(locAfter.verified_at, null, 'the stale local proof is cleared, not refreshed by stat');
+        assert.strictEqual(locAfter.checksum, null, 'the stale local checksum is cleared with it');
         console.log('✅ v1 VOD/clip JSON and v2 object JSON carry readiness (existing fields unchanged)');
 
         const hasPlayer = (html) => /<video[\s>]/.test(html);
