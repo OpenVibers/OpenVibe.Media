@@ -25,6 +25,7 @@ const http = require('http');
 
     // ── AI stub: token endpoint + the captions read over a track store ──
     const tracks = new Map();      // "med_x|es" → { segments, source_lang }
+    const descSources = new Map(); // object_id → language the descriptions are stored in (06:36)
     const privateObjects = new Set();
     let vodObjectId = null;        // set once the vod row exists (descriptions stub key)
     const slowObjects = new Set();   // objects whose AI answer is delayed (revocation-during-await tests)
@@ -42,6 +43,16 @@ const http = require('http');
                 const objectId = String(b.object_id || '');
                 if (privateObjects.has(objectId) && auth !== 'Bearer owner-token') return json(403, { code: 'media.not_readable' });
                 if (b.kind === 'descriptions') {
+                    // Descriptions-inventory source override (06:36): when set, the stored
+                    // descriptions live under that language whatever the captions declare.
+                    if (descSources.has(objectId)) {
+                        const stored = descSources.get(objectId);
+                        const cues = b.lang === stored ? [
+                            { start: 0.5, end: 1.4, kind: 'sound', sound: 'laughter' },
+                            { start: 3, end: 4, kind: 'scene', text: 'The robot rolls in.' },
+                        ] : [];
+                        return json(200, { object_id: objectId, lang: b.lang || 'en', kind: 'descriptions', found: cues.length > 0, cues, langs: [{ lang: stored, source_lang: stored }] });
+                    }
                     // Stored descriptions live in the object's source language (M34):
                     // served only when asked under that exact tag; everything else: none.
                     const srcKey = [...tracks.keys()].find((k) => k.startsWith(`${objectId}|`));
@@ -54,7 +65,7 @@ const http = require('http');
                         { start: 0.5, end: 1.4, kind: 'sound', sound: 'laughter' },
                         { start: 3, end: 4, kind: 'scene', text: 'The robot rolls in.' },
                     ] : [];
-                    return json(200, { object_id: objectId, lang: b.lang || 'en', kind: 'descriptions', found: cues.length > 0, cues, langs: [] });
+                    return json(200, { object_id: objectId, lang: b.lang || 'en', kind: 'descriptions', found: cues.length > 0, cues, langs: storedLangs.map((e) => ({ lang: e.lang, source_lang: srcLang })) });
                 }
                 const answer = () => {
                 const lang = String(b.lang || 'en');
@@ -298,6 +309,23 @@ const http = require('http');
     const zhRecord = await db.getVodById(zhId);
     tracks.set(`${zhRecord.object_id}|zh-Hant`, { source_lang: 'zh-Hant', segments: [{ from: 0, to: 2, text: 'Source words' }] });
     tracks.set(`${zhRecord.object_id}|zh-Hans`, { source_lang: 'zh-Hant', segments: [{ from: 0, to: 2, text: 'Source words', translation: 'Simplified words' }] });
+    // Unknown source chooses from the DESCRIPTIONS inventory (06:36): both tracks
+    // declare auto and sort es-first, but the descriptions live in French -- both
+    // requests must find [laughter] there, prose only on the French track itself.
+    const autoFr = await db.createVod({ app_id: 'media', user_id: 3, title: 'Auto French captioned', visibility: 'public', duration_seconds: 60 });
+    const autoFrId = Number(autoFr.lastInsertRowid);
+    const autoFrRecord = await db.getVodById(autoFrId);
+    tracks.set(`${autoFrRecord.object_id}|es`, { source_lang: 'auto', segments: [{ from: 0, to: 2, text: 'Source words', translation: 'Hola a todos' }] });
+    tracks.set(`${autoFrRecord.object_id}|fr`, { source_lang: 'auto', segments: [{ from: 0, to: 2, text: 'Source words' }] });
+    descSources.set(autoFrRecord.object_id, 'fr');
+    const autoFrEs = await get(`/v/${autoFrId}/captions.vtt?lang=es`);
+    assert.strictEqual(autoFrEs.status, 200);
+    assert.ok(autoFrEs.body.includes('[laughter]'), 'the Spanish request finds the French-stored descriptions via the inventory');
+    assert.ok(!autoFrEs.body.includes('The robot rolls in.'), 'French scene prose does not pass itself off as Spanish');
+    const autoFrFr = await get(`/v/${autoFrId}/captions.vtt?lang=fr`);
+    assert.strictEqual(autoFrFr.status, 200);
+    assert.ok(autoFrFr.body.includes('[laughter]'), 'the French request carries the sound cues');
+    assert.ok(autoFrFr.body.includes('The robot rolls in.'), 'scene prose rides on the inventory source track itself');
     const hans = await get(`/v/${zhId}/captions.vtt?lang=zh-Hans`);
     assert.strictEqual(hans.status, 200);
     assert.ok(hans.body.includes('Simplified words'), 'the zh-Hans track serves its own words');

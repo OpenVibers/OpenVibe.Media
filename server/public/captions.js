@@ -345,17 +345,27 @@ async function handle(kind, req, res) {
         if (!data || !data.found) return null;
         // Descriptions live in the SOURCE language only (Review 8): read them under the
         // track's own source_lang whatever language is being served. A declared
-        // source_lang of 'auto' (or none) names no language at all (05:46): resolve it
-        // to the actual source track from the same response's inventory -- the entry
-        // that IS its own source, else the first -- never fetch descriptions as 'auto'.
+        // source_lang of 'auto' (or none) names no language at all (05:46, 06:36):
+        // resolve it from the DESCRIPTIONS inventory -- where the descriptions are
+        // actually stored -- never from caption ordering (the first sorted caption
+        // being Spanish guessed the wrong source when descriptions live in French).
         const declaredSource = cleanLang(data.source_lang);
-        const invEntry = (Array.isArray(data.langs) ? data.langs : []).find((e) => e && cleanLang(e.lang) === cleanLang((data.langs || []).find((x) => x && x.lang === x.source_lang)?.lang || (data.langs || [])[0]?.lang));
-        const sourceLang = declaredSource || cleanLang(invEntry && invEntry.lang) || lang;
+        let sourceLang = declaredSource;
+        let desc = null;
+        if (!sourceLang) {
+            const inv = await fromAi(record.object_id, lang, req, 2500, fetchOptsFor(gate), 'descriptions').catch(() => null);
+            const invLangs = inv && Array.isArray(inv.langs) ? inv.langs : [];
+            const verified = invLangs.find((e) => { const sl = cleanLang(e && e.source_lang); return sl && sl === cleanLang(e && e.lang); })
+                || invLangs.find((e) => cleanLang(e && e.source_lang))
+                || invLangs[0];
+            sourceLang = cleanLang(verified && (verified.source_lang || verified.lang)) || lang;
+            if (cleanLang(lang) === sourceLang) desc = inv;   // the probe already asked in the source language
+        }
         // FULL canonical tag comparison (03:37): zh-Hans is not the zh-Hant source track --
         // a base-subtag or case-folded match would pass source-language scene prose off
         // as translation. cleanLang canonicalizes both sides the Intl way.
         const servingSource = cleanLang(sourceLang) === cleanLang(lang);
-        const desc = await fromAi(record.object_id, sourceLang, req, 2500, fetchOptsFor(gate), 'descriptions').catch(() => null);
+        if (!desc) desc = await fromAi(record.object_id, sourceLang, req, 2500, fetchOptsFor(gate), 'descriptions').catch(() => null);
         const sounds = desc && desc.found ? descriptionSegments(desc.cues, servingSource) : [];
         return renderVtt([...(data.segments || []), ...sounds]);
     })();
