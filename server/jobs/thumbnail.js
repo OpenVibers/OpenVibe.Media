@@ -67,6 +67,7 @@ async function resolveSource(kind, row, target, virtual) {
     }
     // A clip's window belongs to its own file. Never treat a sibling recording part as the clip's VOD source: a
     // materialized clip would use its own id as a VOD id, and a virtual clip would seek to the wrong place.
+    let remotePart = null;
     if (kind !== 'clip') {
         // A missing or zero-byte original (local or R2) may still have a healthy sibling part; keep looking before giving up.
         const rows = await db.all(`SELECT v.id, v.app_id, v.file_path, v.file_size, v.health_status, v.storage_provider, v.storage_key, v.is_recording
@@ -79,14 +80,16 @@ async function resolveSource(kind, row, target, virtual) {
                 if (!(Number(v.file_size) >= TOO_SMALL_FOR_A_FRAME)) continue;
                 const remote = await storage.resolveMediaSource(v);
                 if (remote) return { source: remote, row: v };
+                if (!remotePart) remotePart = v;
                 continue;
             }
             if (!v.file_path) continue;
             try { if (fs.statSync(v.file_path).size >= TOO_SMALL_FOR_A_FRAME) return { source: { kind: 'file', value: v.file_path }, row: v }; } catch { /* try another part */ }
         }
     }
-    // A stored R2 copy the row names is still a source when it cannot be presigned here; the job answers unavailable once.
+    // A stored R2 copy the row names may fail to presign for now: keep it as a retryable storage source.
     if (isRemoteRow(target) && healthOk(target)) return { source: { kind: 'remote', value: null }, row: target };
+    if (remotePart) return { source: { kind: 'remote', value: null }, row: remotePart };
     return null;
 }
 
@@ -168,7 +171,9 @@ async function runInner(job) {
         throw new JobError('media_unavailable', `No frame could be drawn from this ${kind} (${GIVE_UP_AFTER} tries this week)`, { permanent: true, status: 404 });
     }
     const source = resolved && resolved.source;
-    if (!source || source.kind === 'remote') throw new JobError('media_unavailable', 'Media file unavailable', { permanent: true, status: 404 });
+    if (!source) throw new JobError('media_unavailable', 'Media file unavailable', { permanent: true, status: 404 });
+    // A remote copy that could not be presigned right now is a temporary storage failure: retryable, not a permanent skip.
+    if (source.kind === 'remote') throw new JobError('storage_unavailable', 'The stored copy could not be reached right now', { status: 503 });
     if (source.kind === 'file') {
         let size = 0;
         try { size = require('fs').statSync(source.value).size; } catch { size = 0; }
@@ -301,13 +306,17 @@ async function sweepKind(app, kind, { now, batch, minAgeMs }) {
     const cursorKeyFor = kind === 'vod' ? cursorKey(app) : `thumbnail_backfill.clips.${app}`;
     const cursor = Number(await db.getSetting(cursorKeyFor)) || 0;
     const rows = kind === 'vod'
-        ? await db.all(`SELECT id, created_at, thumbnail_url FROM vods
-            WHERE app_id = ? AND (is_public = 1 OR visibility IN ('public', 'unlisted'))
-              AND COALESCE(is_recording, 0) = 0 AND COALESCE(clips_only, 0) = 0
-              AND (file_path IS NOT NULL OR object_id IS NOT NULL)
-              AND COALESCE(health_status, '') NOT IN ('missing_file', 'zero_byte')
-              AND id < ?
-            ORDER BY id DESC LIMIT ?`, [app, cursor || '9223372036854775807', CANDIDATE_WINDOW])
+        ? await db.all(`SELECT v.id, v.created_at, v.thumbnail_url FROM vods v
+            WHERE v.app_id = ? AND (v.is_public = 1 OR v.visibility IN ('public', 'unlisted'))
+              AND COALESCE(v.is_recording, 0) = 0 AND COALESCE(v.clips_only, 0) = 0
+              AND (v.file_path IS NOT NULL OR v.object_id IS NOT NULL)
+              AND (COALESCE(v.health_status, '') NOT IN ('missing_file', 'zero_byte')
+                OR EXISTS (SELECT 1 FROM media_recording_parts p
+                    JOIN media_recording_parts sib ON sib.recording_object_id = p.recording_object_id AND sib.vod_id <> p.vod_id
+                    JOIN vods sv ON sv.id = sib.vod_id AND sv.app_id = v.app_id
+                    WHERE p.vod_id = v.id AND COALESCE(sv.health_status, '') NOT IN ('missing_file', 'zero_byte')))
+              AND v.id < ?
+            ORDER BY v.id DESC LIMIT ?`, [app, cursor || '9223372036854775807', CANDIDATE_WINDOW])
         : await db.all(`SELECT id, created_at, thumbnail_url FROM clips
             WHERE app_id = ? AND (is_public = 1 OR visibility IN ('public', 'unlisted'))
               AND (file_path IS NOT NULL OR vod_id IS NOT NULL)

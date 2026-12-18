@@ -113,5 +113,23 @@ const { spawnSync } = require('child_process');
         console.log('thumbnail-backfill: generation check skipped (ffmpeg not found)');
     }
 
+    // A recording the health scan marked missing, whose sibling part is healthy and whose picture is gone:
+    // the backfill lets that marked row through its source check and queues it.
+    {
+        const sibPath = path.join(process.env.VOD_PATH, 'marked-sibling.webm');
+        fs.writeFileSync(sibPath, Buffer.alloc(4096, 'sibling'));
+        fs.writeFileSync(path.join(THUMB_DIR, 'vod-sib-has-picture.jpg'), Buffer.from('picture'));
+        const marked = await insert({ title: 'marked missing original', thumb: null, file: path.join(process.env.VOD_PATH, 'marked-gone.webm'), health: 'missing_file' });
+        const sibling = await insert({ title: 'marked original sibling', thumb: '/t/vod-sib-has-picture.jpg', file: sibPath, health: 'ok' });
+        const rec = await model.createObject({ app_id: 'live', kind: 'asset' });
+        await db.run("INSERT INTO media_recordings (object_id, app_id, group_key) VALUES (?, 'live', 'backfill-marked-sibling')", [rec]);
+        await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, 1, ?, 0, 0)', [rec, marked]);
+        await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, 2, ?, 0, 0)', [rec, sibling]);
+        const markedSweep = await jobs.sweepMissing({ appId: 'live', now: Date.now(), limit: 10 });
+        assert.ok(markedSweep.queued >= 1, `a marked row with a healthy sibling queues (${JSON.stringify(markedSweep)})`);
+        const queuedRow = await db.get("SELECT params FROM media_jobs WHERE app_id = 'live' AND job_type = 'thumbnail.regenerate' AND params::jsonb ->> 'id' = ?", [String(marked)]);
+        assert.ok(queuedRow && JSON.parse(queuedRow.params).id === marked, 'the marked original itself was queued');
+    }
+
     console.log('thumbnail-backfill: all checks passed');
 })().catch((e) => { console.error(e); process.exit(1); });

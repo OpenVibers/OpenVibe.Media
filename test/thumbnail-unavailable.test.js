@@ -140,6 +140,34 @@ const express = require('express');
             assert.strictEqual(r2Check.source.kind, 'file');
             assert.strictEqual(r2Check.source.value, r2SiblingFile, 'the sibling file is the resolved source');
         }
+        // A presign/storage failure is temporary: the job fails retryably (not a permanent skip), and succeeds once storage answers.
+        {
+            const storage = require('../server/vod/vod-storage');
+            const thumbs = require('../server/thumbnails/thumbnail-service');
+            const realResolve = storage.resolveMediaSource, realHas = thumbs.hasVideoStream, realGen = thumbs.generateVodThumbnail;
+            const remoteId = Number((await db.run(`INSERT INTO vods (app_id, title, file_path, file_size, is_public, visibility, health_status, storage_provider, storage_key)
+                VALUES ('live', 't', ?, 4096, 1, 'public', 'ok', 'r2', 'vods/storage-retry.webm') RETURNING id`, [path.join(V, 'storage-retry-gone.webm')])).lastInsertRowid);
+            try {
+                storage.resolveMediaSource = async () => null;
+                const r1 = await post(`/api/v1/live/thumbnails/vod/${remoteId}`);
+                assert.strictEqual(r1.status, 503, JSON.stringify(r1.body));
+                const j1 = await queue.get(r1.body.job_id);
+                assert.deepStrictEqual([j1.status, j1.error_code], ['failed', 'storage_unavailable'], 'a storage failure is retryable, not a permanent skip');
+                assert.ok(Number.isFinite(require('../server/jobs/thumbnail').dueAt(j1)), 'backfill will try again later');
+                const recovered = path.join(V, 'storage-recovered.webm');
+                fs.writeFileSync(recovered, Buffer.alloc(4096, 7));
+                storage.resolveMediaSource = async () => ({ kind: 'file', value: recovered });
+                thumbs.hasVideoStream = async () => true;
+                thumbs.generateVodThumbnail = async (id) => { await db.run('UPDATE vods SET thumbnail_url = ? WHERE id = ?', [`/t/vod-${id}-1.jpg`, id]); return `/t/vod-${id}-1.jpg`; };
+                const r2 = await post(`/api/v1/live/thumbnails/vod/${remoteId}`);
+                assert.strictEqual(r2.status, 200, JSON.stringify(r2.body));
+                assert.strictEqual(r2.body.url, `/t/vod-${remoteId}-1.jpg`, 'once storage recovers, the retry succeeds');
+            } finally {
+                storage.resolveMediaSource = realResolve;
+                thumbs.hasVideoStream = realHas;
+                thumbs.generateVodThumbnail = realGen;
+            }
+        }
         const markedRes = await post(`/api/v1/live/thumbnails/vod/${marked}`);
         assert.ok(/empty \(0 bytes\)/.test(markedRes.body.reason));
         assert.strictEqual((await db.all("SELECT COUNT(*) AS n FROM media_jobs WHERE error_code = 'generate_failed'"))[0].n, 0, 'none of them is a generate failure any more');

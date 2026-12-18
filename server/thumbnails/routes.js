@@ -130,6 +130,7 @@ router.post('/:kind/:id', tenantAuth({ verb: 'write', allowUser: true }), upload
         }
         // the code lets a caller keep the answer for a day, like no_video (12-06: Live asked hourly, 172 jobs for one gone file)
         if (done.error_code === 'media_unavailable') return res.status(404).json({ error: 'Media file unavailable', code: 'media.unavailable', job_id: done.id });
+        if (done.error_code === 'storage_unavailable') { res.set('Retry-After', '60'); return res.status(503).json({ error: 'Media storage is unavailable right now', code: 'media.storage_unavailable', job_id: done.id }); }
         if (done.error_code === 'no_video') return res.status(404).json({ error: 'The recording has no video', code: 'media.no_video', job_id: done.id });
         res.status(500).json({ error: 'Failed to generate thumbnail', job_id: done.id });
     } catch (err) {
