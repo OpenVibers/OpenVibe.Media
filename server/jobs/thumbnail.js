@@ -276,11 +276,15 @@ async function failedBefore(appId, kind, id, sourceSig = null) {
         AND error_code = 'generate_failed' AND app_id = ? AND params = ? AND created_at > ?`, [appId, JSON.stringify({ kind, id }), since]);
     if (sourceSig == null) return rows.length;
     const want = String(sourceSig);
+    // Unknown remote proof (a failed HEAD) is not a verified generation: it never consumes the give-up budget.
+    if (want.endsWith(':unknown')) return 0;
     let n = 0;
     for (const r of rows) {
         let result = null;
         try { result = typeof r.result === 'string' ? JSON.parse(r.result) : r.result; } catch { /* no provenance */ }
-        if (result && result.source_sig != null && String(result.source_sig) === want) n++;
+        if (!result || result.source_sig == null) continue;
+        const sig = String(result.source_sig);
+        if (sig === want && !sig.endsWith(':unknown')) n++;
     }
     return n;
 }
@@ -346,8 +350,13 @@ function dueAt(last, sourceId = null, sourceSig = null) {
         if (failed == null || failedSig == null) return 0;
         if (sourceId == null || sourceSig == null) return Infinity;
         if (Number(sourceId) !== failed) return 0;
-        // Missing remote proof is unknown on either side: a flaky HEAD and its recovery never look like a new source.
-        if (failedSig.endsWith(':unknown') || String(sourceSig).endsWith(':unknown')) return Infinity;
+        // Missing remote proof is unknown on either side: an unknown version is never a terminal skip. A flaky HEAD
+        // and its recovery do not look like a new source (no immediate retry), but the sweep revalidates after the
+        // normal failed delay, so a later read that proves new bytes are available can still be used.
+        if (failedSig.endsWith(':unknown') || String(sourceSig).endsWith(':unknown')) {
+            const at = dbTimeMs(last.created_at);
+            return (Number.isFinite(at) ? at : 0) + RETRY_FAILED_MS;
+        }
         if (failedSig !== String(sourceSig)) return 0;
         return Infinity;
     }

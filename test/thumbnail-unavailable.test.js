@@ -215,9 +215,20 @@ const express = require('express');
                 storage.headObject = async () => { throw new Error('HEAD temporarily down'); };
                 const remUnknown = (await thumbJob.checkSource('live', 'vod', remoteRowId)).sourceSig;
                 assert.match(String(remUnknown), /:unknown$/, 'a failed HEAD gives an unknown generation');
-                assert.strictEqual(thumbJob.dueAt(remSkip, remoteRowId, remUnknown), Infinity, 'a transient HEAD failure is not a new generation');
+                const unknownDelay = thumbJob.dueAt(remSkip, remoteRowId, remUnknown);
+                assert.ok(Number.isFinite(unknownDelay) && unknownDelay > 0, 'a transient HEAD failure is not a new generation and never terminal');
                 const unknownSkip = { status: 'succeeded', result: { skipped: true, reason: 'media_unavailable', source_id: remoteRowId, source_sig: remUnknown } };
-                assert.strictEqual(thumbJob.dueAt(unknownSkip, remoteRowId, remSig1), Infinity, 'HEAD recovery matching the skipped source is not a new generation either');
+                const recoveredDelay = thumbJob.dueAt(unknownSkip, remoteRowId, remSig1);
+                assert.ok(Number.isFinite(recoveredDelay) && recoveredDelay > 0, 'a skipped unknown source is revalidated later, so new bytes can still be used');
+                // Repeated unknown-provenance failures must not exhaust the terminal retry budget.
+                for (let i = 0; i < 3; i++) {
+                    await db.run(`INSERT INTO media_jobs (id, app_id, job_type, status, params, result, error_code, error, attempts, max_attempts)
+                        VALUES (?, 'live', 'thumbnail.regenerate', 'failed', ?, ?, 'generate_failed', 'Failed to generate thumbnail', 1, 1)`,
+                        [`mjob_test_unknown_${i}`, JSON.stringify({ kind: 'vod', id: remoteRowId }), JSON.stringify({ source_sig: remUnknown })]);
+                }
+                assert.strictEqual(await thumbJob.failedBefore('live', 'vod', remoteRowId, remUnknown), 0, 'unknown versions never count toward give-up');
+                assert.strictEqual(await thumbJob.failedBefore('live', 'vod', remoteRowId, remSig1), 0, 'and never exhaust a verified replacement');
+                await db.run("DELETE FROM media_jobs WHERE id LIKE 'mjob_test_unknown_%'");
             } finally { storage.resolveMediaSource = realResolve; storage.headObject = realHead; }
         }
         // A presign/storage failure is temporary: the job fails retryably (not a permanent skip), and succeeds once storage answers.
