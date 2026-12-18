@@ -108,6 +108,19 @@ const express = require('express');
             assert.strictEqual(unflagged.status, 500, JSON.stringify(unflagged.body));
             assert.strictEqual((await queue.get(unflagged.body.job_id)).error_code, 'generate_failed');
             await db.run("DELETE FROM media_jobs WHERE error_code = 'generate_failed'");   // the check below is about the others
+            // A missing original with a healthy sibling part: preflight and the job use that same resolved source.
+            const missingOriginal = await insVod(path.join(V, 'missing-original.webm'), 'missing_file');
+            const healthySibling = await insVod(full, 'ok');
+            await db.run('UPDATE vods SET file_size = ? WHERE id = ?', [fs.statSync(full).size, healthySibling]);
+            const model = require('../server/objects/model');
+            const recObj = await model.createObject({ app_id: 'live', kind: 'asset' });
+            await db.run("INSERT INTO media_recordings (object_id, app_id, group_key) VALUES (?, 'live', 'thumb-part-fixture')", [recObj.id]);
+            await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, 1, ?, 0, 0)', [recObj.id, missingOriginal]);
+            await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, 2, ?, 0, 0)', [recObj.id, healthySibling]);
+            const siblingRes = await post(`/api/v1/live/thumbnails/vod/${missingOriginal}`);
+            assert.strictEqual(siblingRes.status, 200, JSON.stringify(siblingRes.body));
+            assert.ok(siblingRes.body.job_id, 'the healthy sibling is a source');
+            assert.strictEqual((await queue.get(siblingRes.body.job_id)).status, 'succeeded', 'the job opens the resolved sibling');
         } else console.log('damaged-recording case skipped (ffmpeg not found)');
         const markedRes = await post(`/api/v1/live/thumbnails/vod/${marked}`);
         assert.ok(/empty \(0 bytes\)/.test(markedRes.body.reason));

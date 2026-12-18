@@ -53,10 +53,10 @@ function isRemoteRow(v) {
 
 /** The usable source for a thumbnail: the row's own file/remote copy, or a surviving part of the same recording. */
 async function resolveSource(kind, row, target, virtual) {
-    if (kind === 'clip' && !virtual && row.file_path && fs.existsSync(row.file_path)) return { kind: 'file', value: row.file_path };
+    if (kind === 'clip' && !virtual && row.file_path && fs.existsSync(row.file_path)) return { source: { kind: 'file', value: row.file_path }, row };
     const storage = require('../vod/vod-storage');
     const direct = await storage.resolveMediaSource(target);
-    if (direct) return direct;
+    if (direct) return { source: direct, row: target };
     if (isRemoteRow(target)) return null;
     const rows = await db.all(`SELECT v.id, v.app_id, v.file_path, v.file_size, v.storage_provider, v.storage_key, v.is_recording
         FROM media_recording_parts p JOIN vods v ON v.id = p.vod_id
@@ -66,11 +66,11 @@ async function resolveSource(kind, row, target, virtual) {
         if (Number(v.id) === Number(target.id)) continue;
         if (isRemoteRow(v)) {
             const remote = await storage.resolveMediaSource(v);
-            if (remote) return remote;
+            if (remote) return { source: remote, row: v };
             continue;
         }
         if (!v.file_path) continue;
-        try { if (fs.statSync(v.file_path).size >= TOO_SMALL_FOR_A_FRAME) return { kind: 'file', value: v.file_path }; } catch { /* try another part */ }
+        try { if (fs.statSync(v.file_path).size >= TOO_SMALL_FOR_A_FRAME) return { source: { kind: 'file', value: v.file_path }, row: v }; } catch { /* try another part */ }
     }
     return null;
 }
@@ -98,8 +98,8 @@ async function checkSource(appId, kind, id) {
     // Any positive local file is a queued source; size/health checks run in the job so its answer still carries
     // the reason and the row's zero-byte health update (the old route answered 404 after running the job).
     if (localSize != null && localSize > 0) return { ok: true, source: { kind: 'file', value: localPath } };
-    const source = await resolveSource(kind, row, target, virtual);
-    if (source) return { ok: true, source };
+    const resolved = await resolveSource(kind, row, target, virtual);
+    if (resolved) return { ok: true, source: resolved.source };
     if (target.health_status === 'zero_byte') return { ok: false, message: 'The recording is empty (0 bytes)' };
     if (target.health_status === 'missing_file') return { ok: false, message: 'The recording is missing' };
     if (localSize === 0) return { ok: false, message: 'The media file is empty (0 bytes)' };
@@ -136,12 +136,14 @@ async function runInner(job) {
     const virtual = kind === 'clip' && !row.file_path && row.vod_id != null;
     const recording = virtual ? await db.getVodById(row.vod_id, job.app_id) : (kind === 'vod' ? row : null);
     if (virtual && !recording) throw new JobError('media_unavailable', `The clip's recording (vod ${row.vod_id}) is gone`, { permanent: true, status: 404 });
-    if (recording && ['zero_byte', 'missing_file'].includes(recording.health_status)) {
-        throw new JobError('media_unavailable', `The recording is ${recording.health_status === 'zero_byte' ? 'empty (0 bytes)' : 'missing'}`, { permanent: true, status: 404 });
+    const resolved = await resolveSource(kind, row, virtual ? recording : row, virtual);
+    const sourceRow = resolved ? resolved.row : recording;
+    if (sourceRow && ['zero_byte', 'missing_file'].includes(sourceRow.health_status)) {
+        throw new JobError('media_unavailable', `The ${sourceRow === recording ? 'recording' : 'source part'} is ${sourceRow.health_status === 'zero_byte' ? 'empty (0 bytes)' : 'missing'}`, { permanent: true, status: 404 });
     }
     // The size the row recorded, wherever the file lives now: VOD 1803 (526 bytes) is on R2, where the local size check
     // below never runs, and its job failed as retryable on every page that showed it (109 times on 2026-11-02).
-    const recordedSize = Number((recording || row).file_size);
+    const recordedSize = Number((sourceRow || row).file_size);
     if (Number.isFinite(recordedSize) && recordedSize > 0 && recordedSize < TOO_SMALL_FOR_A_FRAME) {
         // A recording of a few hundred bytes is a header and nothing else: rated empty, so lists, players and this
         // backfill stop offering it (12-11: VODs 1801 and 1803, 526 bytes each, were asked for a picture six times a day).
@@ -156,7 +158,7 @@ async function runInner(job) {
     if (await failedBefore(job.app_id, kind, id) >= GIVE_UP_AFTER) {
         throw new JobError('media_unavailable', `No frame could be drawn from this ${kind} (${GIVE_UP_AFTER} tries this week)`, { permanent: true, status: 404 });
     }
-    const source = await resolveSource(kind, row, virtual ? recording : row, virtual);
+    const source = resolved && resolved.source;
     if (!source) throw new JobError('media_unavailable', 'Media file unavailable', { permanent: true, status: 404 });
     if (source.kind === 'file') {
         let size = 0;
