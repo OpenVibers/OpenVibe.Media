@@ -108,12 +108,17 @@ async function vodPublic(vod, { readiness = false, revision = false, hls, counts
         const obj = revision && vod.object_id ? await objects().getObject(vod.object_id).catch(() => null) : undefined;
         out.readiness = await require('../objects/readiness').forRow(vod, obj);
         if (revision) {
-            // Proof about the bytes actually served (#692): issue a revision only when a verified
-            // copy's checksum equals content_hash (hash_verified) and the canonical copy is itself
-            // verified. A replaced, pending or contradicting copy (hash_verified false, or reason
-            // no_verified_copy / verification_pending) issues nothing until it is verified.
-            const r = out.readiness;
-            const servedProven = !!r && r.hash_verified && (!obj || !obj.canonical_provider || (r.verified_copies || []).includes(obj.canonical_provider));
+            // Proof about the bytes actually served (#692): the selected copy -- canonical
+            // provider and key -- must itself be present and verified with its own recorded
+            // checksum equal to content_hash. A hash match on any other copy, or a
+            // presence/size check on this one, stamps bytes never verified: nothing is
+            // issued until the served copy proves itself.
+            let servedProven = false;
+            if (obj && obj.content_hash && obj.canonical_provider) {
+                const locs = await objects().listLocations(obj.id).catch(() => []);
+                const served = locs.find(l => l.provider === obj.canonical_provider && (obj.canonical_key == null || l.key === obj.canonical_key));
+                servedProven = !!served && served.state === 'present' && !!served.verified_at && served.checksum === obj.content_hash;
+            }
             out.content_revision = servedProven ? objects().contentRevisionOf(obj) : null;
         }
     }

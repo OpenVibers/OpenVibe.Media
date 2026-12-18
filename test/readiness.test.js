@@ -153,14 +153,14 @@ const http = require('http');
         assert.ok(res.json().vods.every((v) => v.content_revision === undefined), 'list reads carry no content_revision (detail-only issuance)');
         const origLoc = await db.get('SELECT canonical_provider, canonical_key FROM media_objects WHERE id = ?', [oid1]);
         await db.run("UPDATE media_objects SET canonical_provider = 'b2', canonical_key = 'moved/copy.mp4' WHERE id = ?", [oid1]);
-        await db.run("UPDATE media_locations SET provider = 'b2' WHERE object_id = ? AND provider = 'local'", [oid1]);
+        await db.run("UPDATE media_locations SET provider = 'b2', key = 'moved/copy.mp4' WHERE object_id = ? AND provider = 'local'", [oid1]);
         res = await get('/api/v1/games/vods/1', key);
         assert.strictEqual(res.json().content_revision, rev1, 'identical bytes moving to another copy keep the revision');
         await db.run('UPDATE media_objects SET content_hash = NULL WHERE id = ?', [oid1]);
         res = await get('/api/v1/games/vods/1', key);
         assert.strictEqual(res.json().content_revision, null, 'a hashless object issues no revision: unverified bytes prove nothing');
         await db.run('UPDATE media_objects SET content_hash = ?, canonical_provider = ?, canonical_key = ? WHERE id = ?', [origHash, origLoc.canonical_provider, origLoc.canonical_key, oid1]);
-        await db.run("UPDATE media_locations SET provider = 'local' WHERE object_id = ? AND provider = 'b2'", [oid1]);
+        await db.run("UPDATE media_locations SET provider = 'local', key = ? WHERE object_id = ? AND provider = 'b2'", [origLoc.canonical_key, oid1]);
         // A same-key, <secret:8> replacement recorded with a new checksum but no new hash yet:
         // project() invalidates the carried hash, and no revision is issued until re-verification.
         const curObj = await model.getObject(oid1);
@@ -176,6 +176,17 @@ const http = require('http');
         res = await get('/api/v1/games/vods/1', key);
         assert.match(res.json().content_revision, /^[0-9a-f]{64}$/, 'the verified replacement issues a revision');
         assert.notStrictEqual(res.json().content_revision, rev1, 'the replacement bytes carry a new revision, not the old one');
+        const revReplaced = res.json().content_revision;
+        // Both copies (13:40): proof must come from the served copy itself. A second, verified
+        // b2 copy with a DIFFERENT checksum becomes canonical: the local copy still matches
+        // content_hash, but the bytes actually served are unverified, so nothing is issued.
+        await model.upsertLocation(oid1, { provider: 'b2', bucket: 'bucket', key: 'vod1-copy.mp4', state: 'present', size_bytes: curObj.size_bytes, checksum: 'f'.repeat(64), verified: true });
+        await db.run("UPDATE media_objects SET canonical_provider = 'b2', canonical_key = 'vod1-copy.mp4' WHERE id = ?", [oid1]);
+        res = await get('/api/v1/games/vods/1', key);
+        assert.strictEqual(res.json().content_revision, null, 'a matching checksum on the other copy proves nothing for the served copy');
+        await model.upsertLocation(oid1, { provider: 'b2', bucket: 'bucket', key: 'vod1-copy.mp4', state: 'present', size_bytes: curObj.size_bytes, checksum: newHash, verified: true });
+        res = await get('/api/v1/games/vods/1', key);
+        assert.strictEqual(res.json().content_revision, revReplaced, 'the served copy with its own matching verified checksum issues the revision');
         console.log('✅ v1 VOD/clip JSON and v2 object JSON carry readiness (existing fields unchanged)');
 
         const hasPlayer = (html) => /<video[\s>]/.test(html);
