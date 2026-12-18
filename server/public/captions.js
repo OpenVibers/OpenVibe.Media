@@ -81,6 +81,14 @@ function verifiedUserOf(req) {
     return !!(req && req.authType === 'user' && req.userId != null);
 }
 
+/** A verified VIEWER for forwarding: the auth-middleware user, or the share-claims
+ *  session a real invited browser actually arrives with (06:46) -- attachViewer
+ *  verified that token into req.shareClaims, so the cookie bound to it is the
+ *  invitee's own authority at the AI hop. App-local ownership stays separate. */
+function verifiedViewerOf(req) {
+    return verifiedUserOf(req) || !!(req && req.shareClaims && req.shareClaims.sub);
+}
+
 /** Anonymous eligibility for the shared (origin) cache: no credentials of any kind rode
  *  along — no session cookie, no verified user, no app auth, no forwarded share claims.
  *  Only then may a serve use or fill the shared cache (dot review: the owner asking with
@@ -151,7 +159,7 @@ async function objectBlocksAnon(record, ownerAccess, audience) {
  *  person; the service identity stands in only when no verified viewer session
  *  exists to forward (replacing the invitee with the service let AI deny them). */
 function fetchOptsFor(gate, req) {
-    return gate.audience === 'people' && gate.onList && !gate.ownerAccess && !verifiedUserOf(req) ? { serviceOnly: true } : undefined;
+    return gate.audience === 'people' && gate.onList && !gate.ownerAccess && !verifiedViewerOf(req) ? { serviceOnly: true } : undefined;
 }
 
 function cookieToken(req) {
@@ -179,7 +187,7 @@ function aiBase() {
 /** The viewer's own session forwarded (AI checks readability as that person), else Media's
  *  service token (the orientation detector's pattern). Null when neither exists. */
 async function aiHeaders(req, opts) {
-    const person = (opts && opts.serviceOnly) || !verifiedUserOf(req) ? null : cookieToken(req);
+    const person = (opts && opts.serviceOnly) || !verifiedViewerOf(req) ? null : cookieToken(req);
     if (person) return { Authorization: `Bearer ${person}` };
     try {
         const config = require('../config');
