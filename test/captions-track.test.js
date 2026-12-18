@@ -26,6 +26,7 @@ const http = require('http');
     // ── AI stub: token endpoint + the captions read over a track store ──
     const tracks = new Map();      // "med_x|es" → { segments, source_lang }
     const privateObjects = new Set();
+    let lastAiAuth = '';
     const slowObjects = new Set();   // objects whose AI answer is delayed (revocation-during-await tests)
     const ai = http.createServer((req, res) => {
         const json = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
@@ -37,6 +38,7 @@ const http = require('http');
                 let b = {};
                 try { b = JSON.parse(body || '{}'); } catch { /* */ }
                 const auth = String(req.headers.authorization || '');
+                lastAiAuth = auth;
                 if (auth !== 'Bearer svc-token' && auth !== 'Bearer owner-token'&& auth !== 'Bearer friend-token') return json(401, { code: 'token.invalid' });
                 const objectId = String(b.object_id || '');
                 if (privateObjects.has(objectId) && auth !== 'Bearer owner-token') return json(403, { code: 'media.not_readable' });
@@ -282,9 +284,11 @@ const http = require('http');
     const invited = await get(`/v/${peopledId}/captions.vtt?lang=en`, { cookie: 'ov_token=friend-token' });
     assert.strictEqual(invited.status, 200, 'an invited people-share viewer is served through both gates');
     assert.ok(invited.body.includes('People words'));
+    assert.strictEqual(lastAiAuth, 'Bearer friend-token', 'the verified invitee authority is preserved across the AI hop, not replaced with the service identity (06:26)');
     assert.strictEqual((await get(`/v/${peopledId}/captions.vtt?lang=en`)).status, 404, 'an anonymous reader is not');
     await db.run('UPDATE media_objects SET review_status = ? WHERE id = ?', ['quarantined', peopledRecord.object_id]);
     assert.strictEqual((await get(`/v/${peopledId}/captions.vtt?lang=en`, { cookie: 'ov_token=friend-token' })).status, 404, 'moderation still bars the invited viewer');
+    assert.strictEqual((await get(`/v/${peopledId}/captions.vtt?lang=en`, { cookie: 'ov_token=owner-token' })).status, 404, 'moderation bars the owner too: hard object bars precede the owner exemption (06:26)');
 
     console.log('captions-track: vtt render, translation + source serving, missing 404, private forwarded-owner rule, languages probe + page emit, same-id isolation, object-review refusal, authoritative eligibility, tightened-share + lookup-failure refusal');
     server.close(); ai.close();
