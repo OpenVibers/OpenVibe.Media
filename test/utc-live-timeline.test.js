@@ -274,6 +274,22 @@ async function main() {
         assert.equal((await recordings.byKey('live', 'stream:42')).id, binding.id);
         const restarted = await (await get()).json();
         assert.equal(restarted.live_edge_ms, 18000);
+        // A live append racing every attempt must still serve a stable verified view, never exhaust retries as a 503.
+        {
+            const baseFp = store.fingerprint.bind(store);
+            let bumped = 0;
+            const busyStore = Object.create(store);
+            busyStore.fingerprint = async (...args) => {
+                bumped++;
+                await db.run('UPDATE media_utc_timelines SET revision = revision + 1 WHERE object_id = ?', [binding.id]);
+                return await baseFp(...args);
+            };
+            const busyService = createTimelineService({ store: busyStore, config, publisher });
+            const settled = await busyService.snapshot(binding.id, { type: 'anonymous' });
+            assert.equal(bumped, 4, 'event retries are bounded');
+            assert.equal(settled.live_edge_ms, 18000, 'the stable verified view is served instead of 503');
+            assert.ok(settled.revision >= 1);
+        }
         assert.equal(restarted.markers.at(-1).kind, 'restart');
         const stitched = await get('/hls.m3u8');
         assert.equal(stitched.status, 200);

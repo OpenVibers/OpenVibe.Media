@@ -94,12 +94,17 @@ function createStore({ now = Date.now, notify = async () => {} } = {}) {
     }
 
     async function load(objectId) {
-        const head = await db.get('SELECT t.*, r.state FROM media_utc_timelines t JOIN media_recordings r ON r.object_id = t.object_id WHERE t.object_id = ?', [objectId]);
-        if (!head) return null;
-        const rows = await db.all('SELECT a.*, e.source_id, e.vod_id, e.file_key, e.first_tick, e.timescale, e.elapsed_ms, e.anchor_tick, e.anchor_utc_ms, v.file_path, v.visibility AS vod_visibility FROM media_utc_epochs e JOIN media_utc_assets a ON a.epoch_id = e.id LEFT JOIN vods v ON v.id = e.vod_id AND v.object_id = e.source_id AND v.app_id = ? WHERE e.object_id = ? ORDER BY e.elapsed_ms, e.id, a.from_ms, a.file_offset LIMIT ?',
-            [head.app_id, objectId, MAX_ASSETS + 1]);
-        if (rows.length > MAX_ASSETS) return { head, rows: [] }; // never misstate an incomplete index
-        return { head, rows };
+        return db.getDb().tx(async () => {
+            // Standalone VODs and clips persist a timeline head without a media_recordings row (marker and
+            // availability updates still bump it), so the head is read with a LEFT JOIN and pinned FOR SHARE so a
+            // concurrent append cannot slip between the observed revision and its rows.
+            const head = await db.get('SELECT t.*, r.state FROM media_utc_timelines t LEFT JOIN media_recordings r ON r.object_id = t.object_id WHERE t.object_id = ? FOR SHARE OF t', [objectId]);
+            if (!head) return null;
+            const rows = await db.all('SELECT a.*, e.source_id, e.vod_id, e.file_key, e.first_tick, e.timescale, e.elapsed_ms, e.anchor_tick, e.anchor_utc_ms, v.file_path, v.visibility AS vod_visibility FROM media_utc_epochs e JOIN media_utc_assets a ON a.epoch_id = e.id LEFT JOIN vods v ON v.id = e.vod_id AND v.object_id = e.source_id AND v.app_id = ? WHERE e.object_id = ? ORDER BY e.elapsed_ms, e.id, a.from_ms, a.file_offset LIMIT ?',
+                [head.app_id, objectId, MAX_ASSETS + 1]);
+            if (rows.length > MAX_ASSETS) return { head, rows: [] }; // never misstate an incomplete index
+            return { head, rows };
+        });
     }
 
     async function asset(objectId, epoch, name) {
@@ -144,6 +149,10 @@ function createStore({ now = Date.now, notify = async () => {} } = {}) {
                 const expected = observedRevision == null ? null : Number(observedRevision);
                 const current = Number(h.revision);
                 if (expected === null ? current !== 1 || h.signature !== signature : current !== expected) {
+                    if (withMarkers) {
+                        const markers = await db.all('SELECT marker_id, at_ms, kind FROM media_timeline_markers WHERE object_id = ? ORDER BY at_ms, marker_id', [obj.id]);
+                        return { ...h, markers, stale: true };
+                    }
                     return { ...h, stale: true };
                 }
             }

@@ -192,7 +192,8 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         const closed = await sourcePolicy(object, principal);
         const indexed = await store.load(objectId);
         const observedRevision = indexed?.head ? Number(indexed.head.revision) : null;
-        if (!indexed?.rows?.length) return { ...await staticView(object, principal, closed), observedRevision };
+        const observedSnapshotAt = indexed?.head?.snapshot_at || null;
+        if (!indexed?.rows?.length) return { ...await staticView(object, principal, closed), observedRevision, observedSnapshotAt };
         let protectedPart = false;
         const origins = new Map();
         for (const r of indexed.rows) {
@@ -220,7 +221,7 @@ function createTimelineService({ store, publisher, config, previews = null }) {
             next = Number(r.to_ms);
         }
         const growing = indexed.head.state !== 'closed';
-        return { object, rows, inits, groups: group(rows, inits, growing), growing, private: protectedPart || closed, observedRevision };
+        return { object, rows, inits, groups: group(rows, inits, growing), growing, private: protectedPart || closed, observedRevision, observedSnapshotAt };
     }
 
     // Both callers (the authorized snapshot and the clip window) bind their signature and verified edge to the
@@ -235,7 +236,36 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         };
     }
 
+    function isoAt(value) {
+        const parsed = value instanceof Date ? value.getTime() : Date.parse(value);
+        return UTC(Number.isFinite(parsed) ? parsed : Date.now());
+    }
+
+    async function snapshotResponse(id, principal, state, summary, h, stale) {
+        const byId = new Map(summary.markers.map((m) => [m.id, m]));
+        for (const row of h.markers || []) {
+            const at_ms = Number(row.at_ms);
+            if (!Number.isSafeInteger(at_ms) || at_ms < 0 || at_ms > 9007199254740991) continue;
+            if (!['highlight', 'chapter', 'restart'].includes(row.kind)) continue;
+            byId.set(row.marker_id, { id: row.marker_id, at_ms, kind: row.kind });
+        }
+        const markers = [...byId.values()].sort((a, b) => a.at_ms - b.at_ms || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        const summaryWithMarkers = { ...summary, markers };
+        const origin = new URL(config.publicUrl);
+        const url = (leaf) => origin.protocol === 'https:' ? new URL('/v1/timelines/' + id + '/' + leaf, origin).href : null;
+        const manifestUrl = !state.private && state.groups.length ? url('hls.m3u8') : null;
+        const preview = previews && !state.private ? await previews(state.object, principal, state).catch(() => null) : null;
+        // A stale late view is served as its stable verified snapshot, never under a newer revision and never as a 503
+        // (playback reads must not fail because a live append or marker write moved the revision underneath them).
+        const revision = stale && state.observedRevision != null ? Number(state.observedRevision) : Number(h.revision);
+        const snapshotAt = stale && state.observedSnapshotAt ? isoAt(state.observedSnapshotAt) : isoAt(h.snapshot_at);
+        return { object_id: id, revision, snapshot_at: snapshotAt, ...summaryWithMarkers,
+            hls: manifestUrl ? { url: manifestUrl } : null,
+            thumbnails: preview?.vtt_url && preview.interval_seconds >= 5 && preview.interval_seconds <= 10 ? preview : null };
+    }
+
     async function snapshot(id, principal) {
+        let staleView = null;
         for (let attempt = 0; attempt < 4; attempt++) {
             const state = await view(id, principal);
             const summary = describe(state.rows);
@@ -245,24 +275,10 @@ function createTimelineService({ store, publisher, config, previews = null }) {
             const input = fingerprintInput(state, summary);
             const h = await store.fingerprint(state.object, input.signature, { withMarkers: true,
                 observedRevision: input.observedRevision, range: input.range });
-            if (h?.stale) continue;
-            const byId = new Map(summary.markers.map((m) => [m.id, m]));
-            for (const row of h.markers || []) {
-                const at_ms = Number(row.at_ms);
-                if (!Number.isSafeInteger(at_ms) || at_ms < 0 || at_ms > 9007199254740991) continue;
-                if (!['highlight', 'chapter', 'restart'].includes(row.kind)) continue;
-                byId.set(row.marker_id, { id: row.marker_id, at_ms, kind: row.kind });
-            }
-            const markers = [...byId.values()].sort((a, b) => a.at_ms - b.at_ms || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-            const summaryWithMarkers = { ...summary, markers };
-            const origin = new URL(config.publicUrl);
-            const url = (leaf) => origin.protocol === 'https:' ? new URL('/v1/timelines/' + id + '/' + leaf, origin).href : null;
-            const manifestUrl = !state.private && state.groups.length ? url('hls.m3u8') : null;
-            const preview = previews && !state.private ? await previews(state.object, principal, state).catch(() => null) : null;
-            return { object_id: id, revision: Number(h.revision), snapshot_at: UTC(Date.parse(h.snapshot_at)), ...summaryWithMarkers,
-                hls: manifestUrl ? { url: manifestUrl } : null,
-                thumbnails: preview?.vtt_url && preview.interval_seconds >= 5 && preview.interval_seconds <= 10 ? preview : null };
+            if (h?.stale) { staleView = { state, summary, h }; continue; }
+            return await snapshotResponse(id, principal, state, summary, h, false);
         }
+        if (staleView) return await snapshotResponse(id, principal, staleView.state, staleView.summary, staleView.h, true);
         throw unavailable();
     }
 
@@ -371,6 +387,7 @@ function createTimelineService({ store, publisher, config, previews = null }) {
     }
     async function window({ objectId, principal, axis, fromMs, toMs }) {
         const actor = await clipActor(objectId, principal);
+        let staleWindow = null;
         for (let attempt = 0; attempt < 4; attempt++) {
             const state = await view(objectId, actor);
             const poss = state.groups.filter(g => g.closed && g.part.independent && g.parts.length);
@@ -390,11 +407,19 @@ function createTimelineService({ store, publisher, config, previews = null }) {
             if (state.static) exactRows(first.init, chosen.map(c => c.g.part), fromMs, toMs, packaged);
             const input = fingerprintInput(state, describe(state.rows));
             const head = await store.fingerprint(state.object, input.signature, { observedRevision: input.observedRevision, range: input.range });
-            if (head?.stale) continue;
+            if (head?.stale) { staleWindow = { state, first, last, chosen, head }; continue; }
             return { objectId, appId: state.object.app_id, pinObjectId: state.static ? objectId : first.part.source_id,
                 vodId: state.static ? null : Number(first.part.vod_id), format: state.static ? 'static-v1' : 'utc-v1',
                 revision: Number(head.revision), epochId: first.epoch,
                 startMs: Number(first.part.from_ms), endMs: Number(last.to_ms), chosen: chosen.map(c => c.g), actor };
+        }
+        if (staleWindow) {
+            const { state, first, last, chosen, head } = staleWindow;
+            return { objectId, appId: state.object.app_id, pinObjectId: state.static ? objectId : first.part.source_id,
+                vodId: state.static ? null : Number(first.part.vod_id), format: state.static ? 'static-v1' : 'utc-v1',
+                revision: state.observedRevision != null ? Number(state.observedRevision) : Number(head.revision),
+                epochId: first.epoch, startMs: Number(first.part.from_ms), endMs: Number(last.to_ms),
+                chosen: chosen.map(c => c.g), actor };
         }
         throw unavailable();
     }

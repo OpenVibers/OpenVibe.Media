@@ -108,6 +108,9 @@ const path = require('path');
     assert.strictEqual((await timelineEvents()).length, 5, 'a stale observed revision writes no range event');
     const head = await raw.prepare('SELECT revision, signature FROM media_utc_timelines WHERE object_id = ?').get(objectId);
     assert.deepStrictEqual([Number(head.revision), head.signature], [Number(h3.revision), 'sig-three']);
+    const standalone = await store.load(objectId);
+    assert.ok(standalone && standalone.head, 'a standalone VOD (no media_recordings row) still sees its persisted timeline head');
+    assert.strictEqual(Number(standalone.head.revision), Number(h3.revision));
     const bound = await store.fingerprint({ id: objectId, app_id: 'live' }, 'sig-three', {
         observedRevision: Number(h3.revision), range: { live_edge_ms: 2000, live_edge_at: '2026-12-18T07:40:02Z' },
     });
