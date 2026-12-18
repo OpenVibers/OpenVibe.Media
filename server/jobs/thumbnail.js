@@ -58,6 +58,9 @@ async function resolveSource(kind, row, target, virtual) {
     const direct = await storage.resolveMediaSource(target);
     if (direct) return { source: direct, row: target };
     if (isRemoteRow(target)) return null;
+    // A clip's window belongs to its own file. Never treat a sibling recording part as the clip's VOD source: a
+    // materialized clip would use its own id as a VOD id, and a virtual clip would seek to the wrong place.
+    if (kind === 'clip') return null;
     const rows = await db.all(`SELECT v.id, v.app_id, v.file_path, v.file_size, v.storage_provider, v.storage_key, v.is_recording
         FROM media_recording_parts p JOIN vods v ON v.id = p.vod_id
         WHERE p.recording_object_id = (SELECT recording_object_id FROM media_recording_parts WHERE vod_id = ?)
