@@ -30,8 +30,11 @@ jobs, archive transfer or edge caching in any deployed service.
   source access. Private/unlisted projections do not return browser-direct
   asset URLs. Public assets have CORS for existing players and all outputs
   are `private, no-store`. RAM is a best-effort 4-hour cache capped at
-  40 GB, with tmpfs/cgroup admission and exact size/hash fallback to disk.
-  The same code handles no-cache admission and eviction; ingest is not gated
+  40 GB and bounded by free memory above the 256 MB floor (tmpfs/cgroup
+  admission), with exact size/hash fallback to disk. Eviction is LRU by
+  last access, weighted by viewers (`ring.read(..., { viewers })` /
+  `ring.touch(..., viewers)` protect hot parts); retention still prunes by
+  part age. The same code handles no-cache admission and eviction; ingest is not gated
   by cache success.
 - The timeline clip endpoints accept exactly one elapsed or verified UTC
   window. They recheck the current source and reject an unavailable seam or
