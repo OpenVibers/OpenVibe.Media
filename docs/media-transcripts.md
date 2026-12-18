@@ -16,14 +16,15 @@ the same way. `GET /v1/audio-events/:objectId` uses the same access, source rech
 transcript document and returns only its `sound_events`. Translations read the stored caption track OpenVibe.AI holds
 for that canonical object and target language (AI's `/v1/audio/captions`); `:lang` is an Intl-canonical language tag
 such as `es`, `pt-BR` or `zh-Hant-TW` (an invalid tag is `400 input.invalid`), a missing track or inaccessible object
-is the same `404 resource.not_found`, and an unavailable/refusing AI source is `503 transcript.unavailable`. The
+is the same `404 resource.not_found`, and an unavailable or authorization-refusing AI source is `503 transcript.unavailable` (never a missing track). The
 response is normalized to the transcript document's milliseconds and target-language `text` (with the original
 `source_text` when it differs). Access uses the same canonical object policy, current sharing decision, exact clip or
 recording source plan and post-read revalidation as `GET /v1/transcripts/:objectId`, and responses are
 `Cache-Control: private, no-store`. A track is served only when its captured source captions (timing and original
 wording) exactly match the current authorised source plan, so a pre-trim clip translation or one from a changed joined
-recording is suppressed as missing until a fresh track exists. Media calls AI with its dedicated read grant
-(`ai.run.read`, namespace `media.captions`), the exact authorised object, and the verified viewer (owner, listed
+recording is suppressed as missing until a fresh track exists; speaker attribution from the stored track is not
+verified against the owning app's current source revision and is returned as `null`. Media calls AI with its dedicated caption-read grant
+(`ai.captions.read`, namespace `media.captions`), the exact authorised object, and the verified viewer (owner, listed
 invitee or delegated service viewer); AI's narrow internal read contract accepts that only for stored translated
 captions, never stored audio descriptions or another caller.
 

@@ -49,18 +49,32 @@ const express = require('express');
     const OWNER_JWT = mintUser(OWNER), FRIEND_JWT = mintUser(FRIEND, 18), STRANGER_JWT = mintUser(STRANGER, 19);
     const LIVE_SERVICE = mintService('svc:live', ['media.timeline.read'], ['live']);
 
-    // AI stub: token endpoint (OpenVibe.Media's ai.run.create service token, audience openvibe.ai) and the stored
-    // caption-track read under the narrow internal contract.
+    // AI stub: token endpoint mints the real signed Media caption-read grant for the exact requested scope (as
+    // Network's client_credentials grant does), and the stored-track read verifies that signature before the narrow
+    // internal read contract.
     const aiCalls = [];
     let aiMode = 'ok';
     const translations = new Map();   // objectId|lang -> override response or segments
-    const aiServiceToken = serviceAuth.signServiceToken({
-        iss: NETWORK, sub: 'svc:media', actor_type: 'service', aud: ['openvibe.ai'], cap: ['ai.run.read'], ns: ['media.captions'],
-        iat: nowS, exp: nowS + 3600, jti: 'tok_media_ai_1',
-    }, privateKey, { kid: 'tx-tr-1' });
     const ai = http.createServer((req, res) => {
         const json = (code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
-        if (req.url === '/oauth/token') return json(200, { access_token: aiServiceToken, token_type: 'Bearer', expires_in: 3600 });
+        if (req.url === '/oauth/token' && req.method === 'POST') {
+            let raw = '';
+            req.on('data', (c) => { raw += c; });
+            req.on('end', () => {
+                let form = {};
+                if (String(req.headers['content-type'] || '').includes('application/x-www-form-urlencoded')) form = Object.fromEntries(new URLSearchParams(raw));
+                else { try { form = JSON.parse(raw || '{}'); } catch { /* */ } }
+                if (form.client_id !== 'media' || form.client_secret !== 'test-secret') return json(401, { error: 'invalid_client' });
+                if (form.audience !== 'openvibe.ai' || form.scope !== 'ai.captions.read') return json(400, { error: 'invalid_scope' });
+                const t = Math.floor(Date.now() / 1000);
+                const token = serviceAuth.signServiceToken({
+                    iss: NETWORK, sub: 'svc:media', actor_type: 'service', aud: ['openvibe.ai'], cap: ['ai.captions.read'], ns: ['media.captions'],
+                    iat: t, exp: t + 300, jti: 'tok_' + crypto.randomBytes(6).toString('hex'),
+                }, privateKey, { kid: 'tx-tr-1' });
+                return json(200, { access_token: token, token_type: 'Bearer', expires_in: 300 });
+            });
+            return;
+        }
         if (req.url === '/v1/audio/captions' && req.method === 'POST') {
             let raw = '';
             req.on('data', (c) => { raw += c; });
@@ -69,13 +83,16 @@ const express = require('express');
                 try { body = JSON.parse(raw || '{}'); } catch { /* */ }
                 const auth = String(req.headers.authorization || '');
                 const token = auth.replace(/^Bearer /, '');
-                let claims = null;
-                try { claims = JSON.parse(Buffer.from(token.split('.')[1] || '', 'base64url').toString('utf8')); } catch { claims = null; }
+                const verified = serviceAuth.verifyServiceToken(token, { publicKey, issuer: NETWORK, audience: 'openvibe.ai' });
+                const claims = verified.ok ? verified.claims : null;
                 const call = { auth, claims, body, authorizedObject: req.headers['x-ov-media-authorized-object'] || null, viewer: req.headers['x-ov-viewer-subject'] || null };
                 aiCalls.push(call);
-                if (!claims || claims.sub !== 'svc:media' || !Array.isArray(claims.cap) || !claims.cap.includes('ai.run.read')
-                    || !Array.isArray(claims.ns) || !claims.ns.includes('media.captions')
-                    || !Array.isArray(claims.aud) || !claims.aud.includes('openvibe.ai')) return json(401, { error: 'dedicated right-audience Media read token required' });
+                if (!claims || claims.actor_type !== 'service' || claims.sub !== 'svc:media'
+                    || !Array.isArray(claims.cap) || claims.cap.length !== 1 || claims.cap[0] !== 'ai.captions.read'
+                    || !Array.isArray(claims.ns) || !claims.ns.includes('media.captions')) return json(401, { error: 'dedicated right-audience Media caption-read token required' });
+                if (aiMode === 'forbidden') return json(403, { error: 'media.not_readable' });
+                if (aiMode === 'not-found') return json(404, { error: 'not found' });
+                if (aiMode === 'unauthorized') return json(401, { error: 'token.invalid' });
                 if (call.authorizedObject !== body.object_id) return json(403, { error: 'object must match the Media-authorised object' });
                 if (aiMode === 'down') return json(503, { error: 'down' });
                 if (aiMode === 'missing') return json(200, { object_id: body.object_id, lang: body.lang, kind: 'captions', found: false, segments: [], langs: [] });
@@ -180,14 +197,14 @@ const express = require('express');
         [vodObj, 'live', 'vod', 20000, 'es', 'en']);
     assert.deepStrictEqual(doc.segments, [
         { start_ms: 500, end_ms: 1500, text: 'Hola mundo', speaker: null, source_text: 'Hello world' },
-        { start_ms: 2000, end_ms: 3000, text: 'Segunda línea', speaker: 'Host', source_text: 'Second line' },
+        { start_ms: 2000, end_ms: 3000, text: 'Segunda línea', speaker: null, source_text: 'Second line' },
     ]);
     assert.strictEqual(doc.text, 'Hola mundo Segunda línea');
     let call = aiCalls.at(-1);
     assert.deepStrictEqual(call.body, { object_id: vodObj, lang: 'es', kind: 'captions' });
     assert.strictEqual(call.claims.aud.includes('openvibe.ai'), true, 'the AI hop uses an openvibe.ai audience service token');
     assert.strictEqual(call.claims.sub, 'svc:media');
-    assert.deepStrictEqual(call.claims.cap, ['ai.run.read'], 'the dedicated Media read grant is used');
+    assert.deepStrictEqual(call.claims.cap, ['ai.captions.read'], 'the dedicated Media caption-read grant is used');
     assert.deepStrictEqual(call.claims.ns, ['media.captions'], 'the dedicated namespace is required');
     assert.strictEqual(call.authorizedObject, vodObj, 'the exact Media-authorised object rides to AI');
     assert.strictEqual(call.viewer, null, 'anonymous reads forward no viewer');
@@ -233,10 +250,12 @@ const express = require('express');
     aiMode = 'no-source-text';
     r = await get(`/v1/transcripts/${vodObj}/translations/es`);
     assert.strictEqual(r.status, 404, `missing source revision: ${r.status} ${r.text}`);
-    aiMode = 'down';
-    r = await get(`/v1/transcripts/${vodObj}/translations/es`);
-    assert.strictEqual(r.status, 503, r.text);
-    assert.strictEqual(JSON.parse(r.text).code, 'transcript.unavailable');
+    for (const mode of ['down', 'forbidden', 'not-found', 'unauthorized']) {
+        aiMode = mode;
+        r = await get(`/v1/transcripts/${vodObj}/translations/es`);
+        assert.strictEqual(r.status, 503, `${mode}: ${r.status} ${r.text}`);
+        assert.strictEqual(JSON.parse(r.text).code, 'transcript.unavailable', `${mode} is an unavailable translation source, not a missing track`);
+    }
     aiMode = 'ok';
 
     // Real owner, listed invitee and stranger credentials through Media's real auth: each verified viewer rides to
@@ -290,7 +309,32 @@ const express = require('express');
     assert.strictEqual(r.status, 404, 'a joined-part change suppresses the old translation');
     assert.strictEqual(aiCalls.length, beforeJoin + 1);
 
-    // A part row changed while AI answered: re-read part metadata must still match the authorised plan.
+    // Real joined recording part with an exact 9.98 s timeline span while the legacy VOD row stores 10 s:
+    // the re-read plan compares each against its own clock, so neither transcripts nor translations 404.
+    {
+        const rounded = await mk({ title: 'Rounded part', duration: 10, visibility: 'public' });
+        const roundedObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${rounded}`)).id;
+        transcripts.set(rounded, defaultSegments);
+        await db.run(`INSERT INTO media_timeline (object_id, rendition, seq, name, start_ms, end_ms, key, byte_length, sha256)
+            VALUES (?, 'source', 1, 'part-1.m4s', 0, 9980, 'fixture-key', 1, ?)`, [roundedObj, 'a'.repeat(64)]);
+        const roundedRec = await recordings.setParts('live', 'stream:round', [rounded, v2], { title: 'Rounded join' });
+        translations.set(`${roundedRec.id}|es`, { object_id: roundedRec.id, lang: 'es', kind: 'captions', found: true, source_lang: 'en', segments: [
+            { from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' },
+            { from: 2, to: 3, text: 'Second line', translation: 'Segunda línea' },
+            { from: 10.48, to: 11.48, text: 'Part two', translation: 'Segunda parte' },
+        ] });
+        r = await get(`/v1/transcripts/${roundedRec.id}`);
+        assert.strictEqual(r.status, 200, `rounded joined transcript: ${r.status} ${r.text}`);
+        const joinedDoc = JSON.parse(r.text);
+        assert.deepStrictEqual([joinedDoc.duration_ms, joinedDoc.segments[0].start_ms], [19980, 500]);
+        assert.deepStrictEqual(joinedDoc.segments.at(-1), { start_ms: 10480, end_ms: 11480, text: 'Part two', speaker: null });
+        r = await get(`/v1/transcripts/${roundedRec.id}/translations/es`);
+        assert.strictEqual(r.status, 200, `rounded joined translation: ${r.status} ${r.text}`);
+        const tr = JSON.parse(r.text);
+        assert.deepStrictEqual([tr.duration_ms, tr.segments.length, tr.segments.at(-1).text], [19980, 3, 'Segunda parte']);
+    }
+
+    // A part row changed while AI answered: re-read part metadata must still match the authorised plan.    // A part row changed while AI answered: re-read part metadata must still match the authorised plan.
     {
         const raceService = createTranscriptService({
             fetchTranscripts: fetchTranscriptsStub,

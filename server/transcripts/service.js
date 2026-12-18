@@ -54,7 +54,7 @@ async function defaultFetchTranslation(objectId, lang, options = {}) {
                 _translationTokens = createServiceTokenClient({
                     tokenUrl: `${config.network.internalUrl}/oauth/token`,
                     clientId: ai.clientId || 'media', clientSecret: ai.clientSecret,
-                    audience: ai.audience || 'openvibe.ai', scope: 'ai.run.read',
+                    audience: ai.audience || 'openvibe.ai', scope: 'ai.captions.read',
                 });
             }
             const token = await _translationTokens.getToken();
@@ -77,7 +77,8 @@ async function defaultFetchTranslation(objectId, lang, options = {}) {
             signal: AbortSignal.timeout(Math.max(1000, Math.min(Number(ai.timeoutMs) || 10000, 15000))),
         });
     } catch { throw unavailable('The translation source is unavailable'); }
-    if (res.status === 403 || res.status === 404) return { found: false, segments: [], langs: [] };
+    // The stored-track route answers 200 found:false for a missing track; a non-2xx (including 401/403/404
+    // authorization failures from AI) is an unavailable translation source, never a missing record.
     if (!res.ok) throw unavailable('The translation source is unavailable');
     let body;
     try { body = await res.json(); } catch { throw unavailable('The translation source is unavailable'); }
@@ -223,7 +224,8 @@ function samePlan(a, b) {
     if (ap.length !== bp.length) return false;
     for (let i = 0; i < ap.length; i++) {
         if (ap[i].vodId !== bp[i].vodId || ap[i].objectId !== bp[i].objectId
-            || ap[i].startMs !== bp[i].startMs || (ap[i].durationMs || 0) !== (bp[i].durationMs || 0)) return false;
+            || ap[i].startMs !== bp[i].startMs || (ap[i].durationMs || 0) !== (bp[i].durationMs || 0)
+            || (ap[i].legacyDurationMs ?? null) !== (bp[i].legacyDurationMs ?? null)) return false;
     }
     return true;
 }
@@ -376,6 +378,7 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
             parts.push({
                 vodId: s.vodId, objectId: s.objectId, startMs: Math.max(0, Math.round(num(p.start_ms) || 0)),
                 durationMs: partDuration != null ? Math.max(0, Math.round(partDuration)) : s.durationMs,
+                legacyDurationMs: s.durationMs,
             });
         }
         return { appId: recObj.app_id, parts, durationMs: Math.max(0, Math.round(num(r.duration_ms) || 0)), sourceObject: recObj };
@@ -402,12 +405,12 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
             }
             const v = await database.get('SELECT id, app_id, object_id, visibility, is_public, clips_only, duration_seconds FROM vods WHERE object_id = ? AND app_id = ?', [sourceObj.id, obj.app_id]);
             const s = await authorizeVodRow(obj.app_id, v, principal, { forObject: obj, role: 'source' });
-            return { kind: 'clip', appId: obj.app_id, parts: [{ vodId: s.vodId, objectId: s.objectId, startMs: 0, durationMs: s.durationMs }], window, durationMs };
+            return { kind: 'clip', appId: obj.app_id, parts: [{ vodId: s.vodId, objectId: s.objectId, startMs: 0, durationMs: s.durationMs, legacyDurationMs: s.durationMs }], window, durationMs };
         }
         // A legacy clip with no clip_of edge: its clip row names the source VOD.
         const v = await database.get('SELECT id, app_id, object_id, visibility, is_public, clips_only, duration_seconds FROM vods WHERE id = ? AND app_id = ?', [Number(clipRow.vod_id), obj.app_id]);
         const s = await authorizeVodRow(obj.app_id, v, principal, { forObject: obj, role: 'source' });
-        return { kind: 'clip', appId: obj.app_id, parts: [{ vodId: s.vodId, objectId: s.objectId, startMs: 0, durationMs: s.durationMs }], window, durationMs };
+        return { kind: 'clip', appId: obj.app_id, parts: [{ vodId: s.vodId, objectId: s.objectId, startMs: 0, durationMs: s.durationMs, legacyDurationMs: s.durationMs }], window, durationMs };
     }
 
     /** The transcript plan for an object when it has one; null for native uploads with no legacy VOD/clip plan. */
@@ -415,7 +418,7 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
         const legacy = await legacyRow(obj);
         if (legacy && legacy.kind === 'vod') {
             const s = await authorizeVodRow(obj.app_id, legacy.row, principal, { forObject: obj });
-            return { kind: 'vod', appId: s.appId, parts: [{ vodId: s.vodId, objectId: s.objectId, startMs: 0, durationMs: s.durationMs }], window: null, durationMs: s.durationMs };
+            return { kind: 'vod', appId: s.appId, parts: [{ vodId: s.vodId, objectId: s.objectId, startMs: 0, durationMs: s.durationMs, legacyDurationMs: s.durationMs }], window: null, durationMs: s.durationMs };
         }
         if (legacy && legacy.kind === 'clip') return await resolveClip(obj, legacy.row, principal);
         if (isRecordingObject(obj)) {
@@ -477,8 +480,11 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
             const part = src.parts[i];
             const v = await database.get('SELECT id, app_id, object_id, visibility, is_public, clips_only, duration_seconds FROM vods WHERE id = ? AND app_id = ?', [part.vodId, src.appId]);
             const s = await authorizeVodRow(src.appId, v, principal, { forObject: objNow, role: 'source' });
+            // Legacy VOD durations are rounded to whole seconds while a joined recording part keeps its exact
+            // timeline span (a 9.98 s part stored as 10 s): compare each against the same source clock it came from.
+            const expectedLegacy = part.legacyDurationMs != null ? part.legacyDurationMs : (part.durationMs || 0);
             if (s.appId !== src.appId || s.vodId !== part.vodId || s.objectId !== part.objectId
-                || s.durationMs !== (part.durationMs || 0)) throw notFound();
+                || s.durationMs !== expectedLegacy) throw notFound();
         }
         if (src.sourceObject) await authorizeSourceObject(srcNow.sourceObject, principal, objNow);
         return objNow;
@@ -551,8 +557,9 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
             if (end_ms <= start_ms) continue;
             const original = typeof s.text === 'string' ? s.text.trim() : '';
             if (!original) throw notFound();   // a track with no captured source revision cannot be bound to the plan
-            const seg = { start_ms, end_ms, text: translated,
-                speaker: typeof s.speaker === 'string' && s.speaker.trim() ? s.speaker.trim().slice(0, 120) : null };
+            // Speaker attribution is not verified against the owning app's current source revision; omit it rather
+            // than carry a stale speaker from a previous part/window generation.
+            const seg = { start_ms, end_ms, text: translated, speaker: null };
             if (original !== translated) seg.source_text = original;
             segments.push(seg);
             captured.push({ start_ms: Math.round(from * 1000), end_ms: Math.round(to * 1000), text: original });
