@@ -421,7 +421,7 @@ router.get('/:id', tenantAuth({ verb: 'read', allowUser: true }), async (req, re
             vod.audience = await sharing.audienceOf('vod', vod.id);
             if (vod.audience === 'people') vod.share_members = await membersOf('vod', vod.id);
         }
-        res.json({ ...await vodPublic(vod, { readiness: true, counts: req.query.real === '1' ? 'real' : true }), ai_transcript: vod.ai_transcript || null,
+        res.json({ ...await vodPublic(vod, { readiness: true, revision: true, counts: req.query.real === '1' ? 'real' : true }), ai_transcript: vod.ai_transcript || null,
             ...(rec && { recording: { ...rec.recording, this_part: rec.part } }) });
     } catch (err) {
         console.error('[VOD] Get error:', err.message);
