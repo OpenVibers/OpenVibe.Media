@@ -56,7 +56,7 @@ function createStore({ now = Date.now, notify = async () => {} } = {}) {
                     [epoch.id, name, p.off, p.length, from, to, p.info.startTick, p.info.endTick, p.info.independent, p.sha]);
                 expected = p.info.endTick;
                 published += 1;
-                committed.push({ ...p, epoch: epoch.id, name });
+                committed.push({ ...p, epoch: epoch.id, name, fromMs: from });
             }
             if (published) await bump(rec.id);
             // Coalesced post-commit invalidation; no per-part outbox event.
@@ -69,11 +69,25 @@ function createStore({ now = Date.now, notify = async () => {} } = {}) {
         }, { retries: 1 });
     }
 
-    async function load(objectId) {
+    // A Live DVR address uses the physical VOD's native object id, not its joined recording id.
+    // Epochs retain the original part boundary even if an old fragment/asset is no longer playable.
+    async function physical(id, appId) {
+        return db.get(`SELECT t.object_id, t.app_id, r.state, v.id AS vod_id, v.is_recording, v.file_path,
+                (SELECT min(e.elapsed_ms) FROM media_utc_epochs e
+                 WHERE e.object_id = t.object_id AND e.source_id = v.object_id AND e.vod_id = v.id) AS offset_ms
+            FROM vods v JOIN media_recording_parts p ON p.vod_id = v.id
+            JOIN media_recordings r ON r.object_id = p.recording_object_id AND r.app_id = v.app_id
+            JOIN media_utc_timelines t ON t.object_id = r.object_id AND t.app_id = r.app_id
+            WHERE v.object_id = ? AND v.app_id = ? AND COALESCE(v.clips_only, 0) = 0`, [id, appId]);
+    }
+
+    async function load(objectId, source = null) {
         const head = await db.get('SELECT t.*, r.state FROM media_utc_timelines t JOIN media_recordings r ON r.object_id = t.object_id WHERE t.object_id = ?', [objectId]);
         if (!head) return null;
-        const rows = await db.all('SELECT a.*, e.source_id, e.vod_id, e.file_key, e.first_tick, e.timescale, e.elapsed_ms, e.anchor_tick, e.anchor_utc_ms, v.file_path, v.visibility AS vod_visibility FROM media_utc_epochs e JOIN media_utc_assets a ON a.epoch_id = e.id LEFT JOIN vods v ON v.id = e.vod_id AND v.object_id = e.source_id AND v.app_id = ? WHERE e.object_id = ? ORDER BY e.elapsed_ms, e.id, a.from_ms, a.file_offset LIMIT ?',
-            [head.app_id, objectId, MAX_ASSETS + 1]);
+        const args = [head.app_id, objectId];
+        if (source) args.push(source.id, source.vodId);
+        const rows = await db.all('SELECT a.*, e.source_id, e.vod_id, e.file_key, e.first_tick, e.timescale, e.elapsed_ms, e.anchor_tick, e.anchor_utc_ms, v.file_path, v.visibility AS vod_visibility FROM media_utc_epochs e JOIN media_utc_assets a ON a.epoch_id = e.id LEFT JOIN vods v ON v.id = e.vod_id AND v.object_id = e.source_id AND v.app_id = ? WHERE e.object_id = ?' +
+            (source ? ' AND e.source_id = ? AND e.vod_id = ?' : '') + ' ORDER BY e.elapsed_ms, e.id, a.from_ms, a.file_offset LIMIT ?', [...args, MAX_ASSETS + 1]);
         if (rows.length > MAX_ASSETS) return { head, rows: [] }; // never misstate an incomplete index
         return { head, rows };
     }
@@ -81,6 +95,18 @@ function createStore({ now = Date.now, notify = async () => {} } = {}) {
     async function asset(objectId, epoch, name) {
         return db.get('SELECT a.*, e.source_id, e.vod_id, e.file_key, v.file_path, v.visibility AS vod_visibility FROM media_utc_assets a JOIN media_utc_epochs e ON e.id = a.epoch_id JOIN media_utc_timelines t ON t.object_id = e.object_id LEFT JOIN vods v ON v.id = e.vod_id AND v.object_id = e.source_id AND v.app_id = t.app_id WHERE e.object_id = ? AND e.id = ? AND a.name = ?',
             [objectId, epoch, name]);
+    }
+
+    // A sprite contains at most four fixed samples in one short epoch span. Check only that
+    // envelope, never the entire recording, before reusing any previously emitted sheet.
+    async function span(rootId, epoch, from, through) {
+        const rows = await db.all(`SELECT a.*, e.source_id, e.vod_id, e.file_key, v.file_path, v.visibility AS vod_visibility
+            FROM media_utc_assets a JOIN media_utc_epochs e ON e.id = a.epoch_id
+            JOIN media_utc_timelines t ON t.object_id = e.object_id
+            JOIN vods v ON v.id = e.vod_id AND v.object_id = e.source_id AND v.app_id = t.app_id
+            WHERE e.object_id = ? AND e.id = ? AND a.name <> 'init.mp4' AND a.from_ms >= ? AND a.from_ms <= ?
+            ORDER BY a.from_ms LIMIT 81`, [rootId, epoch, from, through]);
+        return rows.length > 80 ? [] : rows;
     }
 
     // A producer must independently associate a UTC witness to a verified
@@ -114,7 +140,7 @@ function createStore({ now = Date.now, notify = async () => {} } = {}) {
         }, { retries: 1 });
     }
 
-    return { append, load, asset, calibrate, fingerprint };
+    return { append, load, physical, asset, span, calibrate, fingerprint };
 }
 
 module.exports = { createStore, sha256, ms };
