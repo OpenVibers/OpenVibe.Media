@@ -18,7 +18,9 @@ const high = () => ({ block: 4096, free: 100_000_000, hostFree: 100_000_000, cgr
 const exists = (p) => fs.stat(p).then(() => true, () => false);
 
 (async () => {
+    const roots = [];
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ov-ring-recover-'));
+    roots.push(root);
     const realUnlink = fs.unlink;
     let failTemp = null;
     fs.unlink = async function (file, ...rest) {
@@ -55,9 +57,35 @@ const exists = (p) => fs.stat(p).then(() => true, () => false);
         const ring2 = new Ring({ root, cap: 8192, retentionMs: 3600_000, now: () => now, measure: async () => high() });
         await ring2.ready();
         assert.ok(!await exists(standalone), 'standalone crash-left temps are removed during recovery');
+
+        // Recovery through eviction under cap pressure: the surviving temp link keeps the charge when the final link
+        // is evicted, so admission stays honest until reconcile removes it.
+        {
+            const root2 = await fs.mkdtemp(path.join(os.tmpdir(), 'ov-ring-recover-evict-'));
+            roots.push(root2);
+            const folder2 = path.join(root2, ep(21));
+            await fs.mkdir(folder2, { recursive: true });
+            const final2 = path.join(folder2, 'part-1.m4s');
+            const temp2 = path.join(folder2, `part-1.m4s.${process.pid}.tmp`);
+            await fs.writeFile(final2, bytesOf(21));
+            await fs.link(final2, temp2);
+            failTemp = ep(21);
+            const ring3 = new Ring({ root: root2, cap: 4096, retentionMs: 3600_000, now: () => now, measure: async () => high() });
+            await ring3.ready();
+            assert.strictEqual(ring3.used, 4096, 'recovered hard link charged once');
+            assert.strictEqual(await ring3.put(ep(22), 'part-1.m4s', bytesOf(22), sha256(bytesOf(22))), false, 'eviction cannot admit while the surviving temp link holds the inode');
+            assert.ok(!await exists(final2), 'the final link was evicted under pressure');
+            assert.ok(await exists(temp2), 'the temp hard link still holds the inode');
+            assert.strictEqual(ring3.used, 4096, 'the transferred charge keeps the cap honest after eviction');
+            failTemp = null;
+            await ring3.prune();
+            assert.ok(!await exists(temp2), 'reconcile removes the surviving temp link');
+            assert.strictEqual(ring3.used, 0, 'the charge is released only after the temp link is gone');
+            assert.strictEqual(await ring3.put(ep(22), 'part-1.m4s', bytesOf(22), sha256(bytesOf(22))), true, 'admission resumes after reconciliation');
+        }
         console.log('timeline ring recover links: orphan hard links charged once across failed cleanups');
     } finally {
         fs.unlink = realUnlink;
-        await fs.rm(root, { recursive: true, force: true });
+        for (const r of roots) await fs.rm(r, { recursive: true, force: true });
     }
 })().catch((e) => { console.error(e); process.exit(1); });
