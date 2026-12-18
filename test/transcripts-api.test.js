@@ -145,5 +145,5 @@ const express = require('express');
     assert.strictEqual(r.status, 404);
 
     await new Promise((res) => server.close(res));
-    console.log('transcripts-api: VOD/clip/recording transcripts, WebVTT/SubRip, privacy and unavailable source ok');
+    console.log('media transcripts: VOD/clip/recording transcripts, WebVTT/SubRip, privacy and unavailable source ok');
 })().catch((err) => { console.error(err); process.exit(1); });
