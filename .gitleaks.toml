@@ -21,3 +21,9 @@ description = "Made-up INTERNAL_API_KEY in an older owner-subject test (test/own
 condition = "AND"
 paths = ['''^test/owner-subject\.test\.js$''']
 regexes = ['''^internal-key-0123456789abcdef$''']
+
+[[allowlists]]
+description = "The first transcripts test's plain log sentence ('transcripts-api: ...') looked like an API key to the generic rule; the full-history scan still reads that commit and it is only a test summary"
+condition = "AND"
+paths = ['''^test/transcripts-api\.test\.js$''']
+regexes = ['''^VOD/clip/recording$''']

@@ -1,0 +1,35 @@
+# Transcripts API
+
+Every public media object with a transcript can be read through the Media API (plan-media-brain §3):
+
+| Request | Answer |
+|---|---|
+| `GET /v1/transcripts/:objectId` | JSON: `segments` (`start_ms`, `end_ms`, `text`, `speaker`), `text`, `sound_events` (`start_ms`, `end_ms`, `label`, `confidence`), `duration_ms`, `language` |
+| `GET /v1/transcripts/:objectId.vtt` | WebVTT captions (speech cues and `[sound]` descriptions) |
+| `GET /v1/transcripts/:objectId.srt` | SubRip captions |
+
+`:objectId` is a canonical Media object id (`med_…`). The `/api/v1/transcripts` aliases work the same way.
+
+- **Where the words come from:** the owning app owns the transcript. For a recording Media asks the owning app's
+  transcript source; for a clip cut from that recording the transcript is cut to the clip window in clip time; for a
+  joined recording its parts' transcripts are concatenated in recording time.
+- **Access:** the same canonical object policy as `/v1/timelines/:objectId` (`media.timeline.read` for service callers,
+  a verified person token for private objects and their owner, anonymous for public and unlisted objects), with the
+  current sharing decision of the requested item and of every source it reads: the exact `clip_of` source of a clip and
+  each joined recording part are checked like playback (`public`/`link` open, `people` to its owner or listed people,
+  `private` only to its owner). Access is rechecked after the owning app's transcript is read and before any bytes are
+  returned — and the exact source, window and ordered part plan must still match what was fetched — so a private or
+  withdrawn item, or one edited during the read, looks exactly like a missing one. The owning app's physical-part
+  batch source is called with the caller's forwarded `Authorization` (Live authorizes a private VOD for its owner or
+  staff); each returned part must carry the expected immutable Media object id and its segments must lie inside that
+  part's duration bounds. Media exposes a side-effect-free generic object-access decision at
+  `POST /api/v1/objects/access` (also aliased at `/api/v1/transcripts/access`; up to 200 exact
+  `object_id`/`legacy_ref` items, private no-store) for the forwarded viewer's current decision and physical object id;
+  it validates object policy and source mapping without requiring a transcript plan, so native uploads work too. A
+  service token asks as a person only with the explicit `X-OV-Viewer-Subject` delegation header, and both the service
+  token's capability + namespace scope and the viewer's current Media access must allow the exact object.
+  `GET /v1/transcripts/:objectId` keeps that same verified viewer context on the private service path. AI uses the
+  generic object-access decision for screenshots, frames and transcription alike.
+- **Unavailable source:** `503` with problem code `transcript.unavailable`; a missing or unreadable object is `404
+  resource.not_found`. Responses carry `Cache-Control: private, no-store`.
+- **Disable:** set `MEDIA_TRANSCRIPT_API_ENABLED=0`; restore-drill instances never mount the routes.

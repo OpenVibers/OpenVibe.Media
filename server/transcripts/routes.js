@@ -1,0 +1,171 @@
+'use strict';
+
+const express = require('express');
+const { http } = require('openvibe-contracts');
+const access = require('../timelines/access');
+const { createTranscriptService } = require('./service');
+
+const OBJECT_EXT = /^(med_[0-9A-HJKMNP-TV-Z]{26})(?:\.(vtt|srt))?$/;
+const SUBJECT_RE = /^(usr|gst)_[0-9A-HJKMNP-TV-Z]{26}$/;
+const MAX_ACCESS_ITEMS = 200;
+
+/** Default caller for the side-effect-free object-access decision (a source app's service token, or a person). */
+async function defaultAccessPrincipal(req) {
+    const h = req.get('Authorization');
+    if (!h) return { type: 'anonymous' };
+    const token = /^Bearer ([^ ,]+)$/i.exec(h)?.[1];
+    if (!token) throw Object.assign(new Error('A verified caller is required'), { status: 401 });
+    const mediaAuth = require('../auth');
+    const service = await mediaAuth.verifyServiceToken(token);
+    if (service) {
+        const { capabilities } = require('openvibe-contracts');
+        const hasTimeline = capabilities.grants(service.cap, access.READ);
+        if (!hasTimeline && !capabilities.grants(service.cap, 'media.object.read')) {
+            throw Object.assign(new Error('Not allowed'), { status: 403 });
+        }
+        const capability = hasTimeline ? access.READ : 'media.object.read';
+        // A service may ask as a person only with the explicit viewer-delegation header, and the returned principal
+        // keeps both scopes: the service token's namespace/capability and the delegated viewer.
+        const raw = String(req.get('X-OV-Viewer-Subject') || '').trim();
+        if (raw) {
+            const id = raw.replace(/^user:/, '');
+            if (!SUBJECT_RE.test(id)) throw Object.assign(new Error('X-OV-Viewer-Subject must be a person subject'), { status: 400 });
+            return { type: 'service', service, capability, forwarded: null,
+                viewer: { type: 'user', subject: id, key: id, staff: false } };
+        }
+        return { type: 'service', service, capability, forwarded: null };
+    }
+    const claims = await require('../sharing').viewerClaims(req);
+    if (!claims) throw Object.assign(new Error('A verified caller is required'), { status: 401 });
+    if (claims.aud) {
+        const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+        if (!aud.includes('openvibe.media')) throw Object.assign(new Error('A verified caller is required'), { status: 401 });
+    }
+    const subject = String(claims.subject_id || claims.sub || '');
+    if (!SUBJECT_RE.test(subject)) throw Object.assign(new Error('A verified caller is required'), { status: 401 });
+    const { staff } = require('openvibe-contracts');
+    return { type: 'user', subject, key: subject, staff: staff.can(claims, 'staff.moderation.chat') || staff.effectiveRole(claims) === 'owner' };
+}
+
+function clock(ms, sep) {
+    const v = Math.max(0, Math.round(Number(ms) || 0));
+    const h = Math.floor(v / 3600000), m = Math.floor((v % 3600000) / 60000), s = Math.floor((v % 60000) / 1000), f = v % 1000;
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}${sep}${String(f).padStart(3, '0')}`;
+}
+const cueText = (text) => String(text || '').replace(/-->/g, '→').replace(/\r?\n/g, ' ').trim();
+
+/** Speech cues plus sound descriptions, in time order, for WebVTT / SRT. */
+function captionCues(doc) {
+    const speech = (doc.segments || []).map((s) => ({ start: s.start_ms, end: s.end_ms, text: cueText(s.text) })).filter((c) => c.text);
+    const sounds = (doc.sound_events || []).map((e) => ({ start: e.start_ms, end: e.end_ms, text: `[${cueText(e.label)}]` })).filter((c) => c.text && c.text !== '[]');
+    return [...speech, ...sounds].sort((a, b) => a.start - b.start || a.end - b.end);
+}
+
+function formatVtt(doc) {
+    const lines = ['WEBVTT'];
+    for (const c of captionCues(doc)) lines.push('', `${clock(c.start, '.')} --> ${clock(c.end, '.')}`, c.text);
+    return lines.join('\n') + '\n';
+}
+
+function formatSrt(doc) {
+    const lines = [];
+    captionCues(doc).forEach((c, i) => {
+        if (i) lines.push('');
+        lines.push(String(i + 1), `${clock(c.start, ',')} --> ${clock(c.end, ',')}`, c.text);
+    });
+    return lines.join('\n') + (lines.length ? '\n' : '');
+}
+
+const noStore = (_req, res, next) => { res.set('Cache-Control', 'private, no-store'); next(); };
+
+/**
+ * A side-effect-free current Media object-access decision (never a transcript fetch and never a view or Community
+ * write): a source app asks as a viewer (its service token plus the explicit X-OV-Viewer-Subject delegation, or a
+ * forwarded person token). Responses are private, no-store and denied/missing objects answer alike. This generic
+ * /objects/access router is mounted independently of the transcript API, so disabling transcripts never breaks
+ * generic Media reads (screenshots, frames, audio) on native uploads or legacy objects.
+ */
+function createAccessHandler({ service = createTranscriptService(), accessPrincipal = defaultAccessPrincipal } = {}) {
+    return (req, res, next) => {
+        Promise.resolve().then(async () => {
+            const body = req.body && typeof req.body === 'object' ? req.body : {};
+            const objects = Array.isArray(body.objects) ? body.objects : null;
+            if (!objects || !objects.length || objects.length > MAX_ACCESS_ITEMS
+                || objects.some((o) => !o || typeof o !== 'object' || Array.isArray(o) || Object.keys(o).some((k) => k !== 'object_id' && k !== 'legacy_ref'))) {
+                return http.sendProblem(res, 400, 'input.invalid', { detail: `objects must be 1..${MAX_ACCESS_ITEMS} { object_id } or { legacy_ref } items` });
+            }
+            const principal = await accessPrincipal(req);
+            const results = [];
+            for (const item of objects) {
+                const q = typeof item.object_id === 'string' ? { object_id: item.object_id }
+                    : typeof item.legacy_ref === 'string' ? { legacy_ref: item.legacy_ref } : null;
+                const found = q ? await service.checkObjectAccess(q, principal) : null;
+                results.push(found ? { ...found, allowed: true } : { allowed: false });
+            }
+            return res.json({ results });
+        }).catch((err) => {
+            if (res.headersSent) return next(err);
+            if (err && err.status === 400) return http.sendProblem(res, 400, 'input.invalid', { detail: 'Invalid access query' });
+            if (err && err.status === 401) return http.sendProblem(res, 401, 'token.invalid', { detail: 'A verified caller is required' });
+            if (err && err.status === 403) return http.sendProblem(res, 403, 'capability.denied', { detail: 'Not allowed' });
+            return http.sendProblem(res, 503, 'transcript.unavailable', { detail: 'Access check unavailable' });
+        });
+    };
+}
+
+function createAccessRoutes({ service = createTranscriptService(), accessPrincipal = defaultAccessPrincipal,
+    enabled = !require('../drill').enabled } = {}) {
+    const root = express.Router();
+    if (!enabled) return root;
+    const objectAccess = express.Router();
+    objectAccess.use(noStore);
+    objectAccess.post('/access', createAccessHandler({ service, accessPrincipal }));
+    root.use('/v1/objects', objectAccess);
+    root.use('/api/v1/objects', objectAccess);
+    return root;
+}
+
+function createRoutes({ service = createTranscriptService(), authenticate = access.authenticate,
+    accessPrincipal = defaultAccessPrincipal, enabled = !require('../drill').enabled } = {}) {
+    const root = express.Router();
+    if (!enabled) return root;
+    const router = express.Router();
+    router.use(noStore);
+    router.post('/access', createAccessHandler({ service, accessPrincipal }));
+    router.get('/:objectId', (req, res, next) => {
+        Promise.resolve().then(async () => {
+            const match = OBJECT_EXT.exec(String(req.params.objectId || ''));
+            if (!match) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Transcript not found' });
+            const [, objectId, ext] = match;
+            const asked = ext || (['vtt', 'srt'].includes(String(req.query.format || '')) ? String(req.query.format) : 'json');
+            let actor = await authenticate(req, { capability: access.READ });
+            let viewer = null;
+            if (actor && actor.type === 'service') {
+                // A service token may read a private object as a verified owner only with the same explicit viewer
+                // delegation as /access; both the service scope and the viewer's access are retained.
+                const raw = String(req.get('X-OV-Viewer-Subject') || '').trim();
+                if (raw) {
+                    const id = raw.replace(/^user:/, '');
+                    if (!SUBJECT_RE.test(id)) return http.sendProblem(res, 400, 'input.invalid', { detail: 'X-OV-Viewer-Subject must be a person subject' });
+                    viewer = { type: 'user', subject: id, key: id, staff: false };
+                    actor = { ...actor, viewer };
+                }
+            }
+            const doc = await service.get(objectId, actor, { authorization: req.get('Authorization') || null, viewer: viewer ? viewer.subject : null });
+            if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
+            if (asked === 'vtt') return res.type('text/vtt; charset=utf-8').set('X-Content-Type-Options', 'nosniff').send(formatVtt(doc));
+            if (asked === 'srt') return res.type('application/x-subrip; charset=utf-8').set('X-Content-Type-Options', 'nosniff').send(formatSrt(doc));
+            return res.json(doc);
+        }).catch((err) => {
+            if (res.headersSent) return next(err);
+            if (err && [403, 404].includes(err.status)) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Transcript not found' });
+            if (err && err.status === 401) return http.sendProblem(res, 401, 'token.invalid', { detail: 'A verified caller is required' });
+            return http.sendProblem(res, 503, 'transcript.unavailable', { detail: 'The transcript source is unavailable' });
+        });
+    });
+    root.use('/v1/transcripts', router);
+    root.use('/api/v1/transcripts', router);
+    return root;
+}
+
+module.exports = { createRoutes, createAccessRoutes, defaultAccessPrincipal, formatVtt, formatSrt, captionCues };
