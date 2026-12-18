@@ -7,8 +7,11 @@ Every public media object with a transcript can be read through the Media API (p
 | `GET /v1/transcripts/:objectId` | JSON: `segments` (`start_ms`, `end_ms`, `text`, `speaker`), `text`, `sound_events` (`start_ms`, `end_ms`, `label`, `confidence`), `duration_ms`, `language` |
 | `GET /v1/transcripts/:objectId.vtt` | WebVTT captions (speech cues and `[sound]` descriptions) |
 | `GET /v1/transcripts/:objectId.srt` | SubRip captions |
+| `GET /v1/audio-events/:objectId` | JSON sound descriptions only: `object_id`, `app_id`, `kind`, `duration_ms`, `language`, `sound_events` (`start_ms`, `end_ms`, `label`, `confidence`) |
 
-`:objectId` is a canonical Media object id (`med_…`). The `/api/v1/transcripts` aliases work the same way.
+`:objectId` is a canonical Media object id (`med_…`). The `/api/v1/transcripts` and `/api/v1/audio-events` aliases work
+the same way. `GET /v1/audio-events/:objectId` uses the same access, source rechecks and clip/recording windows as the
+transcript document and returns only its `sound_events`.
 
 - **Where the words come from:** the owning app owns the transcript. For a recording Media asks the owning app's
   transcript source; for a clip cut from that recording the transcript is cut to the clip window in clip time; for a
