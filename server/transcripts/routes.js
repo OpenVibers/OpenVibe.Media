@@ -80,12 +80,13 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
     accessPrincipal = defaultAccessPrincipal, enabled = !require('../drill').enabled } = {}) {
     const root = express.Router();
     if (!enabled) return root;
-    const router = express.Router();
-    router.use((_req, res, next) => { res.set('Cache-Control', 'private, no-store'); next(); });
-    // A side-effect-free current Media access decision for physical objects (never a transcript fetch and never a view
-    // or Community write): a source app asks as a viewer (its service token plus the explicit X-OV-Viewer-Subject
-    // delegation, or a forwarded person token). Responses are private, no-store and denied/missing objects answer alike.
-    router.post('/access', (req, res, next) => {
+    const noStore = (_req, res, next) => { res.set('Cache-Control', 'private, no-store'); next(); };
+    // A side-effect-free current Media object-access decision (never a transcript fetch and never a view or Community
+    // write): a source app asks as a viewer (its service token plus the explicit X-OV-Viewer-Subject delegation, or a
+    // forwarded person token). Responses are private, no-store and denied/missing objects answer alike. The generic
+    // /objects/access path serves every Media object (including native uploads with no legacy transcript plan); the
+    // /transcripts/access alias keeps existing source callers working.
+    const accessHandler = (req, res, next) => {
         Promise.resolve().then(async () => {
             const body = req.body && typeof req.body === 'object' ? req.body : {};
             const objects = Array.isArray(body.objects) ? body.objects : null;
@@ -98,7 +99,7 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
             for (const item of objects) {
                 const q = typeof item.object_id === 'string' ? { object_id: item.object_id }
                     : typeof item.legacy_ref === 'string' ? { legacy_ref: item.legacy_ref } : null;
-                const found = q ? await service.checkAccess(q, principal) : null;
+                const found = q ? await service.checkObjectAccess(q, principal) : null;
                 results.push(found ? { ...found, allowed: true } : { allowed: false });
             }
             return res.json({ results });
@@ -109,7 +110,13 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
             if (err && err.status === 403) return http.sendProblem(res, 403, 'capability.denied', { detail: 'Not allowed' });
             return http.sendProblem(res, 503, 'transcript.unavailable', { detail: 'Access check unavailable' });
         });
-    });
+    };
+    const objectAccess = express.Router();
+    objectAccess.use(noStore);
+    objectAccess.post('/access', accessHandler);
+    const router = express.Router();
+    router.use(noStore);
+    router.post('/access', accessHandler);
     router.get('/:objectId', (req, res, next) => {
         Promise.resolve().then(async () => {
             const match = OBJECT_EXT.exec(String(req.params.objectId || ''));
@@ -141,6 +148,8 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
             return http.sendProblem(res, 503, 'transcript.unavailable', { detail: 'The transcript source is unavailable' });
         });
     });
+    root.use('/v1/objects', objectAccess);
+    root.use('/api/v1/objects', objectAccess);
     root.use('/v1/transcripts', router);
     root.use('/api/v1/transcripts', router);
     return root;

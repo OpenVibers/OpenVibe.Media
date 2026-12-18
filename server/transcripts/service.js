@@ -332,7 +332,8 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
         return { kind: 'clip', appId: obj.app_id, parts: [{ vodId: s.vodId, objectId: s.objectId, startMs: 0, durationMs: s.durationMs }], window, durationMs };
     }
 
-    async function resolve(obj, principal) {
+    /** The transcript plan for an object when it has one; null for native uploads with no legacy VOD/clip plan. */
+    async function resolvePlan(obj, principal) {
         const legacy = await legacyRow(obj);
         if (legacy && legacy.kind === 'vod') {
             const s = await authorizeVodRow(obj.app_id, legacy.row, principal, { forObject: obj });
@@ -343,7 +344,13 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
             const rec = await resolveRecording(obj, principal, obj);
             return { kind: 'recording', ...rec, window: null };
         }
-        throw notFound();
+        return null;
+    }
+
+    async function resolve(obj, principal) {
+        const plan = await resolvePlan(obj, principal);
+        if (!plan) throw notFound();
+        return plan;
     }
 
     async function get(objectId, principal, options = {}) {
@@ -405,13 +412,14 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
     }
 
     /**
-     * A side-effect-free current Media access decision for one physical object, asked by a source app (or as an
-     * explicitly delegated viewer): exact object_id or legacy_ref in,
-     * { allowed, object_id, app_id, namespace, kind, legacy_ref } or null. A delegated service principal must satisfy
-     * both its own namespace/capability scope and the viewer's current Media access. Denied, missing and
-     * invalid-tracking objects all answer the same (null) so existence never leaks.
+     * A side-effect-free current Media object-access decision (not a transcript read and not a transcript plan
+     * requirement): exact object_id or legacy_ref in, { allowed, object_id, app_id, namespace, kind, legacy_ref } or
+     * null. Native uploads with no legacy plan are decided by the object's own current policy; clips and recordings
+     * also validate their live sources when they have one. A delegated service principal must satisfy both its own
+     * namespace/capability scope and the viewer's current Media access. Denied, missing and invalid-tracking objects
+     * all answer the same (null) so existence never leaks.
      */
-    async function checkAccess(query, principal) {
+    async function checkObjectAccess(query, principal) {
         try {
             if (!query || typeof query !== 'object') return null;
             let raw = null;
@@ -428,13 +436,13 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
             } else return null;
             const obj = await authorizeRequested(raw.id, principal);
             if (!obj || obj.id !== raw.id) return null;
-            // The decision covers the same exact source plan a transcript read would use (clip ancestry and recording parts).
-            await resolve(obj, principal);
+            // Source policy still binds clips/recordings; native uploads without a legacy plan are not rejected.
+            if (obj.kind === 'clip' || isRecordingObject(obj)) await resolvePlan(obj, principal);
             return { allowed: true, object_id: obj.id, app_id: obj.app_id, namespace: obj.namespace || null, kind: obj.kind, legacy_ref: obj.legacy_ref || null };
         } catch { return null; }
     }
 
-    return { get, checkAccess };
+    return { get, checkAccess: checkObjectAccess, checkObjectAccess };
 }
 
 function sanitizeMs(n) {

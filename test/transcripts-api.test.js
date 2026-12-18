@@ -290,6 +290,67 @@ const express = require('express');
         }
     }
 
+    // Full Media -> Live -> Media round trip for an explicitly delegated private viewer: Media's GET transcript
+    // forwards both Authorization and X-OV-Viewer-Subject to the Live batch source, which forwards both to Media's
+    // real access-decision route. The stub below is a Live route and requires/forwards the viewer header.
+    {
+        const routesModule = require('../server/transcripts/routes');
+        const mediaAuth = require('../server/auth');
+        const origVerify = mediaAuth.verifyServiceToken;
+        const svcClaims = { sub: 'svc:ai', cap: ['media.timeline.read', 'media.object.read'], ns: ['live'] };
+        mediaAuth.verifyServiceToken = async (tok) => (tok === 'svc-roundtrip' ? svcClaims : null);
+        const { defaultFetchTranscripts } = require('../server/transcripts/service');
+        const liveFrames = require('../server/thumbnails/live-frame-service');
+        const origUrl = liveFrames.APP_INTERNAL_URLS.live;
+        const mediaApp = express();
+        mediaApp.use(express.json());
+        mediaApp.use(routesModule.createRoutes({ service: createTranscriptService({ fetchTranscripts: defaultFetchTranscripts }) }));
+        const mediaServer = http.createServer(mediaApp).listen(0);
+        if (!mediaServer.listening) await new Promise((ok) => mediaServer.once('listening', ok));
+        const mediaBase = `http://127.0.0.1:${mediaServer.address().port}`;
+        const liveSeen = [];
+        const liveUpstream = http.createServer(async (req, res) => {
+            const u = new URL(req.url, 'http://live');
+            if (u.pathname !== '/api/chat-ai/vod-transcripts') { res.writeHead(404, { 'content-type': 'application/json' }); return res.end('{"error":"not found"}'); }
+            const auth = req.headers.authorization || null, viewer = req.headers['x-ov-viewer-subject'] || null;
+            liveSeen.push({ auth, viewer });
+            const ids = String(u.searchParams.get('ids') || '').split(',').map(Number).filter(Number.isFinite);
+            const transcripts = {};
+            if (auth && viewer) {
+                const accessRes = await fetch(`${mediaBase}/api/v1/transcripts/access`, {
+                    method: 'POST', headers: { 'content-type': 'application/json', Authorization: auth, 'X-OV-Viewer-Subject': viewer },
+                    body: JSON.stringify({ objects: ids.map((id) => ({ legacy_ref: `legacy:live:vod:${id}` })) }),
+                });
+                const accessBody = await accessRes.json().catch(() => null);
+                const results = accessBody && Array.isArray(accessBody.results) ? accessBody.results : [];
+                for (let i = 0; i < ids.length; i++) {
+                    const id = ids[i], r = results[i];
+                    if (id === priv && r && r.allowed === true && r.object_id === privObj) {
+                        transcripts[id] = { object_id: r.object_id, segments: [{ start: 1, end: 2, text: 'Roundtrip owner words.' }], events: [] };
+                    }
+                }
+            }
+            res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'private, no-store' });
+            res.end(JSON.stringify({ transcripts }));
+        });
+        await new Promise((ok) => liveUpstream.listen(0, '127.0.0.1', ok));
+        liveFrames.APP_INTERNAL_URLS.live = `http://127.0.0.1:${liveUpstream.address().port}`;
+        try {
+            const res = await fetch(`${mediaBase}/v1/transcripts/${privObj}`, { headers: { Authorization: 'Bearer svc-roundtrip', 'X-OV-Viewer-Subject': OWNER } });
+            assert.strictEqual(res.status, 200, `roundtrip delegated GET failed: ${res.status} ${await res.clone().text().catch(() => '')}`);
+            const doc = await res.json();
+            assert.strictEqual(doc.text, 'Roundtrip owner words.', 'the verified viewer survives Media -> Live -> Media');
+            assert.deepStrictEqual(liveSeen[liveSeen.length - 1], { auth: 'Bearer svc-roundtrip', viewer: OWNER }, 'both scopes reached the Live source and its Media access check');
+            const denied = await fetch(`${mediaBase}/v1/transcripts/${privObj}`, { headers: { Authorization: 'Bearer svc-roundtrip' } });
+            assert.strictEqual(denied.status, 404, 'without viewer delegation the service token cannot read the private transcript');
+        } finally {
+            liveFrames.APP_INTERNAL_URLS.live = origUrl;
+            await new Promise((ok) => liveUpstream.close(ok));
+            await new Promise((ok) => mediaServer.close(ok));
+            mediaAuth.verifyServiceToken = origVerify;
+        }
+    }
+
     // ── Side-effect-free current access decision for physical objects (used by Live's transcript source and AI's
     // object transcription): current sharing policy, exact object/legacy_ref, denied/missing alike, no transcript
     // source call and no view/Community side effects, private no-store. ──
@@ -343,6 +404,27 @@ const express = require('express');
         assert.strictEqual(a.body.results[0].allowed, false, 'access denies a public clip whose exact source is private');
         await db.run("DELETE FROM shares WHERE service = 'media' AND kind = 'vod' AND resource_id = ?", [String(srcA)]);
         assert.ok(srcAObj);
+        // Generic object access is separate from transcript plan validation: a native upload with no legacy plan is
+        // decided by its own current policy on both the generic /objects/access path and the transcript alias.
+        const genericAccess = async (path, viewer, objects) => {
+            const r = await fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', ...(viewer ? { 'x-test-viewer': viewer } : {}) }, body: JSON.stringify({ objects }) });
+            return { status: r.status, cache: r.headers.get('cache-control'), body: await r.json().catch(() => null) };
+        };
+        const nativeId = await model.createObject({ app_id: 'live', kind: 'asset', lifecycle_status: 'ready', mime_type: 'image/png', visibility: 'public', metadata: {} });
+        let na = await genericAccess('/api/v1/objects/access', null, [{ object_id: nativeId }]);
+        assert.strictEqual(na.status, 200);
+        assert.strictEqual(na.cache, 'private, no-store');
+        assert.strictEqual(na.body.results[0].allowed, true, 'a public native upload with no legacy plan is allowed by generic object access');
+        assert.deepStrictEqual([na.body.results[0].object_id, na.body.results[0].kind], [nativeId, 'asset']);
+        await db.run("UPDATE media_objects SET owner_subject = ?, visibility = 'private' WHERE id = ?", [OWNER, nativeId]);
+        na = await genericAccess('/api/v1/objects/access', null, [{ object_id: nativeId }]);
+        assert.strictEqual(na.body.results[0].allowed, false, 'a private native upload is denied anonymously');
+        na = await genericAccess('/api/v1/objects/access', 'delegated-owner', [{ object_id: nativeId }]);
+        assert.strictEqual(na.body.results[0].allowed, true, 'a delegated owner reads a private native upload');
+        na = await genericAccess('/api/v1/objects/access', 'delegated-other-ns', [{ object_id: nativeId }]);
+        assert.strictEqual(na.body.results[0].allowed, false, 'service namespace scope still binds generic object access');
+        na = await genericAccess('/api/v1/transcripts/access', 'delegated-owner', [{ object_id: nativeId }]);
+        assert.strictEqual(na.body.results[0].allowed, true, 'the transcript access alias keeps generic object access');
         assert.strictEqual(calls.length, beforeAccess, 'access checks never query the transcript source');
         assert.strictEqual(Number((await db.get('SELECT COALESCE(view_count,0) AS n FROM vods WHERE id = ?', [priv]))?.n || 0), viewsBefore, 'access checks count no view');
     }
