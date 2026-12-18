@@ -30,9 +30,16 @@ const express = require('express');
     const reqStub = { get: () => '', headers: {}, socket: { remoteAddress: '127.0.0.1' }, ip: '127.0.0.1' };
     const rec = await views.record([
         { ref: { service: 'media', kind: 'vod', id: '1' }, how: 'impression', seconds: 1, session: 'browse-view-session-0123456789' },
+        // A real watch from a different session on the same VOD: distinct real watched count, same public item.
+        { ref: { service: 'media', kind: 'vod', id: '1', creator: 'alice' }, how: 'watch', seconds: 30, of_seconds: 60, session: 'browse-watch-session-9876543210' },
         { ref: { service: 'media', kind: 'file', id: 'file-key-1' }, how: 'impression', seconds: 1, session: 'browse-view-session-0123456789' },
     ], { req: reqStub });
-    assert.ok(rec.results.every((r) => r.public && r.accepted), 'fixture impressions were counted publicly: ' + JSON.stringify(rec));
+    assert.ok(rec.results.every((r) => r.public && r.accepted), 'fixture views were counted publicly: ' + JSON.stringify(rec));
+    assert.strictEqual(rec.results[1].counted, true, 'the real watch is counted in the real numbers too');
+    // The store has public views 2, watched 1: the public index must show only the public number.
+    const realCounts = await views.countsFor({ service: 'media', kind: 'vod', id: '1' }, { realFor: () => true });
+    assert.strictEqual(realCounts.views, 2, 'public views: impression + watch from distinct sessions');
+    assert.strictEqual(realCounts.real && realCounts.real.watched, 1, 'real watched count is distinct from public views');
 
     const app = express();
     app.use('/', require('../server/public/routes'));
@@ -48,7 +55,9 @@ const express = require('express');
         assert.strictEqual(r.status, 200);
         assert.ok(r.body.includes('data-ov-view="media:vod:1"'), 'VOD card sends its view ref');
         assert.ok(r.body.includes('data-ov-view-site="media"'), 'delivery site is media');
-        assert.ok(r.body.includes('1 view'), 'VOD card shows its public view count');
+        const gridCard = r.body.slice(r.body.indexOf('data-ov-view="media:vod:1"'), r.body.indexOf('data-ov-view="media:vod:1"') + 1600);
+        assert.ok(gridCard.includes('2 views'), 'VOD card shows its public view count (2), not the watched count');
+        assert.ok(!/watched|people|engaged|data-ov-views-real/.test(gridCard), 'the public grid card exposes no real watch data');
         assert.ok(!/data-ov-views-real/.test(r.body), 'no real numbers on the public index');
 
         r = await get('/?tab=clips');
@@ -67,7 +76,11 @@ const express = require('express');
         r = await get('/');
         assert.strictEqual(r.status, 200);
         assert.ok(r.body.includes('data-ov-view="media:vod:1"'), 'home rail cards carry the view ref too');
-        assert.ok(r.body.includes('1 view'), 'home rail card shows the public count');
+        const railAt = r.body.indexOf('data-ov-view="media:vod:1"');
+        const railCard = r.body.slice(railAt, r.body.indexOf('</article>', railAt) + '</article>'.length);
+        assert.ok(railCard.includes('2 views'), 'home rail card shows the public count (2)');
+        assert.ok(!/watched|people|engaged|data-ov-views-real/.test(railCard), 'home rail exposes no real watch data');
+        assert.ok(!/data-ov-views-real/.test(r.body), 'home rail has no real attributes');
         console.log('browse-views: cards send view refs and show public counts (videos, clips, files, assets), home rail included');
     } finally {
         server.close();
