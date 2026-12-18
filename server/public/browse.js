@@ -39,6 +39,7 @@ function vodCard(v) {
         thumb: abs(v.thumbnail_url), duration: v.duration_seconds,
         text: snip(v.description || v.ai_overview),
         view: `${config.publicUrl}/v/${v.id}`,
+        ref: { service: 'media', kind: 'vod', id: String(v.id) },
         source: watchPageUrl('vod', v.app_id, v.id), sourceLabel: 'VOD page',
     };
 }
@@ -48,6 +49,7 @@ function clipCard(c) {
         thumb: abs(c.thumbnail_url), duration: c.duration_seconds,
         text: snip(c.description || c.ai_overview),
         view: `${config.publicUrl}/c/${c.id}`,
+        ref: { service: 'media', kind: 'clip', id: String(c.id) },
         source: watchPageUrl('clip', c.app_id, c.id), sourceLabel: 'Clip page',
     };
 }
@@ -57,6 +59,7 @@ function fileCard(f) {
         thumb: (f.mime || '').startsWith('image/') ? `${config.publicUrl}/f/${encodeURIComponent(f.key)}` : null,
         text: snip(`${f.mime || 'file'}${f.size > 0 ? ` · ${Math.round(f.size / 1024)} KB` : ''}`),
         view: `${config.publicUrl}/f/${encodeURIComponent(f.key)}`,
+        ref: { service: 'media', kind: 'file', id: String(f.key) },
         source: null,
     };
 }
@@ -71,6 +74,7 @@ function assetCard(a) {
         text: `uploaded by ${a.username || 'unknown'}${channel ? ` · channel @${channel}` : ''}`,
         by: by || null, channel: /^[A-Za-z0-9_.-]{1,40}$/.test(String(channel || '')) ? channel : null,
         view: `${config.publicUrl}/a/${a.id}`,
+        ref: { service: 'media', kind: /^[a-z][a-z0-9_]{1,39}$/.test(String(a.kind || '')) ? a.kind : 'asset', id: String(a.id) },
         source: channel ? `${appUrl(a.app_id)}/@${encodeURIComponent(channel)}` : null,
         sourceLabel: channel ? `@${channel}'s channel` : null,
     };
@@ -88,7 +92,8 @@ function thumbCard(name, mtimeMs) {
     return {
         kind: 'thumbnail', title: name, date: new Date(mtimeMs).toISOString().slice(0, 19).replace('T', ' '),
         thumb: `${config.publicUrl}/t/${encodeURIComponent(name)}`, text: '',
-        view: `${config.publicUrl}/t/${encodeURIComponent(name)}`, source, sourceLabel,
+        view: `${config.publicUrl}/t/${encodeURIComponent(name)}`,
+        ref: { service: 'media', kind: 'thumbnail', id: String(name) }, source, sourceLabel,
     };
 }
 
@@ -210,11 +215,15 @@ function browseJsonLd(tab, cards) {
     ].filter(Boolean);
 }
 
+const refKey = (r) => `${r.service}:${r.kind}:${r.id}`;
+const viewAttrs = (c) => (c.ref ? ` data-ov-view="${esc(refKey(c.ref))}" data-ov-view-site="media"` : '');
+const viewLabel = (n) => `${Number(n).toLocaleString('en-US')} ${Number(n) === 1 ? 'view' : 'views'}`;
+
 function renderCard(c) {
     const preview = c.thumb
         ? `<img src="${esc(c.thumb)}" alt="" loading="lazy">`
         : `<div class="ph">${KIND_ICON[c.kind] || '📦'}</div>`;
-    return `<div class="card">
+    return `<div class="card"${viewAttrs(c)}>
   <a class="thumb" href="${esc(c.view)}">${preview}
     ${c.duration ? `<span class="dur">${fmtDur(c.duration)}</span>` : ''}
     <span class="kind">${esc(c.kind)}</span></a>
@@ -222,7 +231,7 @@ function renderCard(c) {
     <div class="title" title="${esc(c.title)}">${esc(c.title)}</div>
     ${c.by || c.channel ? `<div class="desc">uploaded by ${c.by ? `<span${nameAttr({ username: c.by })}>${esc(c.by)}</span>` : 'unknown'}${c.channel ? ` · channel <span${nameAttr({ username: c.channel })}>@${esc(c.channel)}</span>` : ''}</div>` : c.text ? `<div class="desc">${esc(c.text)}</div>` : ''}
     <div class="foot">
-      <span>${esc(String(c.date || '').slice(0, 16))}${c.lang ? ` · ${esc(c.lang)}` : ''}${c.app ? ` · ${esc(c.app)}` : ''}</span>
+      <span>${esc(String(c.date || '').slice(0, 16))}${c.lang ? ` · ${esc(c.lang)}` : ''}${c.app ? ` · ${esc(c.app)}` : ''}${c.views != null ? ` · ${esc(viewLabel(c.views))}` : ''}</span>
       <span class="links"><a href="${esc(c.view)}">Open</a>${c.source ? `<a href="${esc(c.source)}" title="${esc(c.sourceLabel || 'source')}">Source ${kit.icon('open')}</a>` : ''}</span>
     </div>
   </div>
@@ -386,7 +395,15 @@ ${pickBlock({ key: 'api', label: 'The ways to call Media', head: 'From your app'
 
 // The kit card's type by media kind (its shape and its icon when there is no picture).
 const CARD_TYPE = { video: 'video', vod: 'vod', clip: 'clip', emote: 'meme', sound: 'post', thumbnail: 'video', file: 'post' };
-const asCard = (c) => kit.card({ href: c.view, title: c.title || c.kind, type: CARD_TYPE[c.kind] || 'post', image: c.thumb || '', ratio: '16/9', corner: c.duration ? fmtDur(c.duration) : '', badge: c.kind && c.kind !== 'video' ? String(c.kind).toUpperCase() : '', when: c.date || null, share: false });
+const asCard = (c) => {
+    const html = kit.card({
+        href: c.view, title: c.title || c.kind, type: CARD_TYPE[c.kind] || 'post', image: c.thumb || '', ratio: '16/9',
+        corner: c.duration ? fmtDur(c.duration) : '', badge: c.kind && c.kind !== 'video' ? String(c.kind).toUpperCase() : '',
+        when: c.date || null, share: false,
+        count: c.views != null && Number(c.views) > 0 ? [c.views, Number(c.views) === 1 ? 'view' : 'views'] : null,
+    });
+    return c.ref ? html.replace('<article ', `<article${viewAttrs(c)} `) : html;
+};
 
 function renderPage(tab, page, data, counts, { home = false } = {}) {
     const pages = Math.max(1, Math.ceil(data.total / PAGE_SIZE));
@@ -448,11 +465,27 @@ ${first ? foldBlock({ id: 'shipped', head: '<h2 id="shipped-h">Recently shipped 
     });
 }
 
+/** Attach the public count from the one view store to each card that names a ref. */
+async function attachViews(data) {
+    const cards = (data && data.cards) || [];
+    const refs = cards.filter((c) => c.ref).map((c) => ({ service: c.ref.service, kind: c.ref.kind, id: c.ref.id }));
+    if (!refs.length) return;
+    try {
+        const counts = await require('../views/unified').countsMany(refs);
+        for (const c of cards) {
+            if (!c.ref) continue;
+            const got = counts[refKey(c.ref)];
+            if (got && got.views != null && Number.isFinite(Number(got.views))) c.views = Number(got.views);
+        }
+    } catch { /* the listing still renders when the view store is unavailable */ }
+}
+
 async function handle(req, res) {
     try {
         const tab = TABS.some(([k]) => k === req.query.tab) ? req.query.tab : 'all';
         const page = Math.max(1, parseInt(req.query.page, 10) || 1);
         const data = await fetchTab(tab, page);
+        await attachViews(data);
         // The listing names media that can become private at any moment: no stale serving, or a cache
         // could still hand out the old listing afterwards.
         res.set({ 'Cache-Control': cache.htmlHeaders({ maxAge: 30, swr: 0 }), 'Content-Type': 'text/html; charset=utf-8' });
