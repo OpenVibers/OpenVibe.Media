@@ -1,13 +1,16 @@
 'use strict';
 
 const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
-const MAX_MS = 9007199254740991;
+const RFC3339 = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):([0-5]\d)(?:\.(\d{1,3}))?(Z|[+-](\d{2}):(\d{2}))$/;
+const MAX_DATE_MS = 8640000000000000;
+const MINUTE_MS = 60000;
+const MAX_AT_MS = MAX_DATE_MS - MINUTE_MS;
 const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const inputSchema = { type: 'object', additionalProperties: false, required: ['object_id', 'at'], properties: {
     object_id: { type: 'string', pattern: OBJECT.source },
     at: { anyOf: [
-        { type: 'string', format: 'date-time', pattern: '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:[0-5]\\d(?:\\.\\d{1,3})?(?:Z|[+-]\\d{2}:\\d{2})$' },
-        { type: 'integer', minimum: 0, maximum: MAX_MS },
+        { type: 'string', format: 'date-time', pattern: RFC3339.source },
+        { type: 'integer', minimum: 0, maximum: MAX_AT_MS },
     ] },
 } };
 
@@ -18,78 +21,183 @@ function invalid(message) {
     return err;
 }
 
-function parseAt(value) {
-    if (Number.isSafeInteger(value) && value >= 0 && value <= MAX_MS) return value;
-    if (typeof value !== 'string' || !(new RegExp(inputSchema.properties.at.anyOf[0].pattern)).test(value)) {
-        throw invalid('Expected at as an RFC 3339 instant or epoch milliseconds');
-    }
+function daysInMonth(year, month) {
+    if (month === 2) return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28;
+    return [4, 6, 9, 11].includes(month) ? 30 : 31;
+}
+
+function parseInstant(value, { min = 0, max = MAX_DATE_MS } = {}) {
+    if (typeof value !== 'string') return null;
+    const m = RFC3339.exec(value);
+    if (!m) return null;
+    const year = Number(m[1]), month = Number(m[2]), day = Number(m[3]);
+    const hour = Number(m[4]), minute = Number(m[5]);
+    const offH = m[9] !== undefined ? Number(m[9]) : 0;
+    const offM = m[10] !== undefined ? Number(m[10]) : 0;
+    if (month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month)
+        || hour > 23 || minute > 59 || offH > 23 || offM > 59) return null;
     const ms = Date.parse(value);
-    if (!Number.isFinite(ms) || ms < 0 || ms > MAX_MS) throw invalid('Expected a valid instant');
+    if (!Number.isFinite(ms) || ms < min || ms > max) return null;
     return ms;
 }
 
-function createTimelineAtTool({ timeline, transcript } = {}) {
+function parseAt(value) {
+    if (Number.isSafeInteger(value) && value >= 0 && value <= MAX_AT_MS) return value;
+    if (typeof value === 'string') {
+        const ms = parseInstant(value, { min: 0, max: MAX_AT_MS });
+        if (ms != null) return ms;
+    }
+    throw invalid('Expected at as an RFC 3339 instant or epoch milliseconds');
+}
+
+function iso(ms) {
+    if (!Number.isFinite(ms) || Math.abs(ms) > MAX_DATE_MS) return null;
+    return new Date(ms).toISOString();
+}
+
+function parseRange(r) {
+    if (!r || typeof r !== 'object' || typeof r.from !== 'string' || typeof r.to !== 'string') return null;
+    const wf = parseInstant(r.from, { min: -MAX_DATE_MS, max: MAX_DATE_MS });
+    const wt = parseInstant(r.to, { min: -MAX_DATE_MS, max: MAX_DATE_MS });
+    const ef = r.from_ms == null || r.from_ms === '' ? NaN : Number(r.from_ms);
+    const et = r.to_ms == null || r.to_ms === '' ? NaN : Number(r.to_ms);
+    if (wf == null || wt == null || wt <= wf || !Number.isSafeInteger(ef) || !Number.isSafeInteger(et)
+        || ef < 0 || et <= ef) return null;
+    return { ref: { from: r.from, to: r.to, from_ms: ef, to_ms: et }, wf, wt, ef, et };
+}
+
+function createTimelineAtTool({ timeline, transcript, reads } = {}) {
+    async function requireOwner(context, objectId) {
+        if (!reads || typeof reads.get !== 'function') {
+            const err = new Error('Verified broadcast data is unavailable');
+            err.status = 503;
+            err.mcpMessage = 'Verified broadcast data is unavailable';
+            throw err;
+        }
+        try {
+            await reads.get(context.actor, objectId);
+        } catch (err) {
+            const status = err?.status === 404 ? 404 : err?.status === 400 ? 400 : 503;
+            const out = new Error(status === 404 ? 'Media object not found' : 'Verified broadcast data is unavailable');
+            out.status = status;
+            out.mcpMessage = status === 404 ? 'Media object not found'
+                : status === 400 ? 'Invalid tool arguments' : 'Verified broadcast data is unavailable';
+            throw out;
+        }
+    }
+
     async function run(args, context = {}) {
         if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalid('Expected tool arguments');
         const objectId = String(args.object_id || '');
         if (!OBJECT.test(objectId)) throw invalid('Expected a canonical media object ID');
         const atMs = parseAt(args.at);
+        await requireOwner(context, objectId);
         const principal = { type: 'user', subject: context.actor, key: context.actor, staff: false };
         let snap;
         try {
-            snap = await timeline.snapshot(objectId, principal);
+            if (!timeline || typeof timeline.snapshotReadOnly !== 'function') {
+                const err = new Error('Verified timeline data is unavailable');
+                err.status = 503;
+                throw err;
+            }
+            snap = await timeline.snapshotReadOnly(objectId, principal);
         } catch (err) {
-            const out = new Error('Media object not found');
-            out.status = err?.status || 404;
-            out.mcpMessage = 'Media object not found';
+            const status = err?.status === 404 ? 404 : err?.status === 400 ? 400 : 503;
+            const out = new Error(status === 404 ? 'Media object not found' : 'Verified broadcast data is unavailable');
+            out.status = status;
+            out.mcpMessage = status === 404 ? 'Media object not found'
+                : status === 400 ? 'Invalid tool arguments' : 'Verified broadcast data is unavailable';
             throw out;
         }
+        const minuteStart = Math.floor(atMs / MINUTE_MS) * MINUTE_MS;
+        const minuteEnd = minuteStart + MINUTE_MS;
         const ranges = Array.isArray(snap.ranges) ? snap.ranges : [];
-        let range = null;
+        const parsed = [];
         for (const r of ranges) {
-            if (!r || typeof r.from !== 'string' || typeof r.to !== 'string') continue;
-            const a = Date.parse(r.from), b = Date.parse(r.to);
-            if (Number.isFinite(a) && Number.isFinite(b) && atMs >= a && atMs < b) { range = r; break; }
+            const p = parseRange(r);
+            if (p) parsed.push(p);
         }
-        if (!range) {
-            const minuteStart = Math.floor(atMs / 60000) * 60000;
-            return { object_id: snap.object_id || objectId, revision: snap.revision, snapshot_at: snap.snapshot_at,
-                at: new Date(atMs).toISOString(), elapsed_ms: null, range: null, in_gap: true,
-                minute: { from: new Date(minuteStart).toISOString(), to: new Date(minuteStart + 60000).toISOString(), from_ms: null, to_ms: null },
-                markers: [], transcript: null };
+        let atElapsed = null;
+        let atRange = null;
+        for (const p of parsed) {
+            if (atMs < p.wf || atMs >= p.wt) continue;
+            const elapsed = p.ef + (atMs - p.wf);
+            if (!Number.isSafeInteger(elapsed) || elapsed < p.ef || elapsed > p.et) continue;
+            atElapsed = elapsed;
+            atRange = p.ref;
+            break;
         }
-        const rangeFromWall = Date.parse(range.from);
-        const elapsed = Number(range.from_ms) + (atMs - rangeFromWall);
-        const minuteStart = Math.floor(atMs / 60000) * 60000;
-        const minuteEnd = minuteStart + 60000;
-        const winFrom = Math.max(Number(range.from_ms), Number(range.from_ms) + (minuteStart - rangeFromWall));
-        const winTo = Math.min(Number(range.to_ms), Number(range.from_ms) + (minuteEnd - rangeFromWall));
-        const markers = (Array.isArray(snap.markers) ? snap.markers : [])
-            .filter((m) => m && Number.isSafeInteger(Number(m.at_ms)) && Number(m.at_ms) >= winFrom && Number(m.at_ms) < winTo)
-            .map((m) => ({ id: m.id, kind: m.kind, at_ms: Number(m.at_ms),
-                at: new Date(rangeFromWall + (Number(m.at_ms) - Number(range.from_ms))).toISOString() }));
+        const overlaps = [];
+        for (const p of parsed) {
+            const ws = Math.max(p.wf, minuteStart);
+            const we = Math.min(p.wt, minuteEnd);
+            if (we <= ws) continue;
+            const dFrom = ws - p.wf, dTo = we - p.wf;
+            if (!Number.isSafeInteger(dFrom) || !Number.isSafeInteger(dTo)) continue;
+            const fromMs = p.ef + dFrom, toMs = p.ef + dTo;
+            if (!Number.isSafeInteger(fromMs) || !Number.isSafeInteger(toMs)
+                || fromMs < p.ef || toMs > p.et || toMs <= fromMs) continue;
+            overlaps.push({ ref: p.ref, wf: p.wf, ef: p.ef, from_ms: fromMs, to_ms: toMs, wall_from: ws, wall_to: we });
+        }
+        overlaps.sort((a, b) => a.wall_from - b.wall_from || a.from_ms - b.from_ms);
+        const primary = atElapsed == null ? null
+            : overlaps.find((o) => atMs >= o.wall_from && atMs < o.wall_to) || null;
+        const markerMap = new Map();
+        for (const raw of Array.isArray(snap.markers) ? snap.markers : []) {
+            if (!raw || typeof raw !== 'object') continue;
+            const at = Number(raw.at_ms);
+            if (!Number.isSafeInteger(at)) continue;
+            const piece = overlaps.find((o) => at >= o.from_ms && at < o.to_ms);
+            if (!piece) continue;
+            const wallMs = piece.wf + (at - piece.ef);
+            if (!Number.isSafeInteger(wallMs) || Math.abs(wallMs) > MAX_DATE_MS) continue;
+            const atIso = iso(wallMs);
+            if (!atIso) continue;
+            const key = raw.id != null ? 'id:' + String(raw.id) : `at:${at}:${String(raw.kind || '')}`;
+            if (markerMap.has(key)) continue;
+            markerMap.set(key, { id: raw.id, kind: raw.kind, at_ms: at, at: atIso });
+        }
+        const markers = [...markerMap.values()].sort((a, b) => a.at_ms - b.at_ms
+            || (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0));
         let transcriptDoc = null;
         let transcriptUnavailable = false;
-        if (transcript && typeof transcript.get === 'function') {
-            try {
-                const doc = await transcript.get(objectId, principal, { authorization: context.authorization || null, viewer: null });
-                const segments = (Array.isArray(doc?.segments) ? doc.segments : [])
-                    .filter((s) => s && Number.isFinite(Number(s.start_ms)) && Number.isFinite(Number(s.end_ms))
-                        && Number(s.end_ms) >= winFrom && Number(s.start_ms) < winTo)
-                    .slice(0, 200)
-                    .map((s) => ({ start_ms: Number(s.start_ms), end_ms: Number(s.end_ms), text: String(s.text ?? ''),
-                        ...(s.speaker != null ? { speaker: s.speaker } : {}) }));
-                transcriptDoc = { language: doc?.language ?? null, segments };
-            } catch { transcriptUnavailable = true; }
-        } else transcriptUnavailable = true;
+        if (overlaps.length) {
+            if (transcript && typeof transcript.get === 'function') {
+                try {
+                    const doc = await transcript.get(objectId, principal, {
+                        authorization: context.authorization || null, viewer: null,
+                    });
+                    const seen = new Set();
+                    const segments = [];
+                    for (const s of Array.isArray(doc?.segments) ? doc.segments : []) {
+                        if (!s || typeof s !== 'object') continue;
+                        const start = Number(s.start_ms), end = Number(s.end_ms);
+                        if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+                        if (!overlaps.some((o) => end >= o.from_ms && start < o.to_ms)) continue;
+                        const text = String(s.text ?? '');
+                        const key = `${start}:${end}:${s.speaker ?? ''}:${text}`;
+                        if (seen.has(key)) continue;
+                        seen.add(key);
+                        segments.push({ start_ms: start, end_ms: end, text,
+                            ...(s.speaker != null ? { speaker: s.speaker } : {}) });
+                    }
+                    segments.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+                    transcriptDoc = { language: doc?.language ?? null, segments: segments.slice(0, 200) };
+                } catch { transcriptUnavailable = true; }
+            } else transcriptUnavailable = true;
+        }
+        const overlapsOut = overlaps.map((o) => ({
+            range: o.ref, from_ms: o.from_ms, to_ms: o.to_ms,
+            from: iso(o.wall_from), to: iso(o.wall_to),
+        }));
         return { object_id: snap.object_id || objectId, revision: snap.revision, snapshot_at: snap.snapshot_at,
-            at: new Date(atMs).toISOString(), elapsed_ms: elapsed, range: {
-                from: range.from, to: range.to, from_ms: Number(range.from_ms), to_ms: Number(range.to_ms),
-            }, in_gap: false,
-            minute: { from: new Date(minuteStart).toISOString(), to: new Date(minuteEnd).toISOString(), from_ms: winFrom, to_ms: winTo },
+            at: iso(atMs), elapsed_ms: atElapsed, range: atRange, in_gap: atElapsed == null,
+            minute: { from: iso(minuteStart), to: iso(minuteEnd),
+                from_ms: primary ? primary.from_ms : null, to_ms: primary ? primary.to_ms : null,
+                overlaps: overlapsOut },
             markers, transcript: transcriptDoc, ...(transcriptUnavailable ? { transcript_unavailable: true } : {}) };
     }
-    return { name: 'media.timeline.at', description: 'What happened in one minute of a media object you own: markers and transcript around a wall-clock time.',
+    return { name: 'media.timeline.at', description: 'What happened in one minute of one of your broadcasts: verified markers and transcript around a wall-clock time, across every overlapping verified range without crossing gaps.',
         inputSchema, annotations, run };
 }
 

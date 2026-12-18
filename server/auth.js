@@ -63,6 +63,22 @@ async function verifyUserJwt(token) {
     return payload;
 }
 
+/** A Network delegated person token scoped to Media, or null. Never a session; only an explicit scoped check may use it. */
+async function verifyDelegatedToken(token) {
+    if (!token) return null;
+    let payload;
+    try {
+        payload = await sdkAuth.verifyUserToken(String(token), {
+            ...keys.verifyOptions, issuer: config.network.url, delegated: { service: 'media' },
+        });
+    } catch { return null; }
+    if (!payload) return null;
+    const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+    if (!aud.includes('openvibe.media')) return null;
+    if (require('./revocations').isRevoked(payload)) return null;
+    return payload;
+}
+
 /**
  * Verify a Network-issued principal token for this service (sub svc:/app:/mod:).
  * Returns { ok, claims } or { ok: false, code, reason }. `acceptSandbox` is true only on the
@@ -468,6 +484,7 @@ module.exports = {
     ensureTokenOnlyApps,
     verifyServiceToken,
     verifyServiceTokenResult,
+    verifyDelegatedToken,
     isAppPrincipal,
     PROJECT_ID_RE,
     // Tests pin a key (a PEM) instead of Network's JWKS; null goes back to the JWKS.
