@@ -63,6 +63,16 @@ function createRoutes({ service, clip = null }) {
         cors(res, actor);
         return sendBytes(req, res, bytes, leaf.endsWith('.mp4') ? 'video/mp4' : 'video/iso.segment');
     }));
+    router.get('/:objectId/storyboard.vtt', read(async (req, res, actor) => {
+        const vtt = await service.storyboard(req.params.objectId, actor);
+        cors(res, actor);
+        return res.type('text/vtt').send(vtt);
+    }));
+    router.get('/:objectId/sprite.jpg', read(async (req, res, actor) => {
+        const bytes = await service.sprite(req.params.objectId, actor);
+        cors(res, actor);
+        return sendBytes(req, res, bytes, 'image/jpeg');
+    }));
     const markerFailure = (res, next, err) => {
         if (res.headersSent) return next(err);
         if (err?.status === 400) return http.sendProblem(res, 400, err.code || 'timeline.invalid_marker', { detail: err.message || 'Invalid marker' });

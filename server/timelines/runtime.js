@@ -12,7 +12,7 @@ function createRuntime({ config, recorder, enabled = process.env.MEDIA_TIMELINE_
     const store = createStore();
     const ring = new Ring({ root: process.env.MEDIA_TIMELINE_RAM_PATH || '/dev/shm/openvibe-media/timeline' });
     const publisher = new Publisher({ config: cfg, store, recorder, ring });
-    const service = createTimelineService({ config: cfg, publisher, store });
+    const service = createTimelineService({ config: cfg, publisher, store, previews: require('./storyboard').spritePreview });
     const clip = enabled && createDefaultUtcClipService(service);
     if (clip) require('../jobs/queue').register('clip.utc', clip.jobSpec);
     return { publisher, service, routes: createRoutes({ service, clip }) };

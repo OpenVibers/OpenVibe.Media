@@ -12,6 +12,7 @@ const { sha256, ms } = require('./store');
 const { within } = require('./publisher');
 const { missing, uncovered, unavailable, isObjectId, parseId } = require('../clip/utc-service');
 const { exactRows } = require('../clip/utc-window');
+const storyboardSource = require('./storyboard');
 
 const UTC = (n) => new Date(n).toISOString();
 const HASH = /^[a-f0-9]{64}$/;
@@ -246,7 +247,9 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         const preview = previews && !state.private ? await previews(state.object, principal, state).catch(() => null) : null;
         return { object_id: id, revision: Number(h.revision), snapshot_at: UTC(Date.parse(h.snapshot_at)), ...summaryWithMarkers,
             hls: manifestUrl ? { url: manifestUrl } : null,
-            thumbnails: preview?.vtt_url && preview.interval_seconds >= 5 && preview.interval_seconds <= 10 ? preview : null };
+            // The sprite layouts this admits: at least one frame per 2 s by construction, and
+            // one tile is still a useful hover stop hours apart on a long recording (08:26).
+            thumbnails: preview?.vtt_url && preview.interval_seconds >= 1 && preview.interval_seconds <= 3600 ? preview : null };
     }
 
     async function asset(id, epoch, leaf, principal) {
@@ -287,6 +290,26 @@ function createTimelineService({ store, publisher, config, previews = null }) {
     }
 
     const MARKER_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+    // The storyboard behind a snapshot's thumbnails, under the timeline's own access: the
+    // sheet variant is a private object, so its bytes answer here, public exactly when the
+    // timeline is (08:26).
+    async function storyboard(id, principal) {
+        if (!config.enabled) throw missing();
+        const state = await view(id, principal);
+        if (state.private) throw missing();
+        const sp = await storyboardSource.spriteOf(state.object.id).catch(() => null);
+        if (!sp) throw missing();
+        return storyboardSource.vttFor(state.object.id, sp.layout);
+    }
+    async function sprite(id, principal) {
+        if (!config.enabled) throw missing();
+        const state = await view(id, principal);
+        if (state.private) throw missing();
+        const bytes = await storyboardSource.spriteBytes(state.object.id).catch(() => null);
+        if (!bytes) throw missing();
+        return bytes;
+    }
+
     const MARKER_KINDS = new Set(['highlight', 'chapter', 'restart']);
     const markerError = (detail) => Object.assign(new Error(detail), { status: 400, code: 'timeline.invalid_marker' });
     function markerKey(actor) {
@@ -413,7 +436,7 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         return refs;
     }
 
-    return { view, snapshot, manifest, asset, markerAuthenticate, setMarker, removeMarker, clipAuthenticate, authorize, resolveWindow: window, projectWindow,
+    return { view, snapshot, manifest, asset, storyboard, sprite, markerAuthenticate, setMarker, removeMarker, clipAuthenticate, authorize, resolveWindow: window, projectWindow,
         previewTimeline: view };
 }
 
