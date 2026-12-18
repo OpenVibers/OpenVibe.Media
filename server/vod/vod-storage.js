@@ -545,19 +545,23 @@ async function presignGet(provider, key, expiresInSeconds = 900, overrides = {})
  * preferred when the file is on disk, R2 over B2 for playback when both are present, and B2
  * as the canonical fallback. The router returns the chosen provider; we presign it and answer.
  */
-async function resolvePlayback(vod, { session = null, range = null, exclude = [] } = {}) {
+async function resolvePlayback(vod, { session = null, range = null, exclude = [], purpose = 'playback' } = {}) {
     const router = require('../placement/router');
-    const decision = await router.route({ vod, purpose: 'playback', session, range, exclude });
+    const decision = await router.route({ vod, purpose, session, range, exclude });
     if (decision.provider && decision.provider !== 'local') {
-        if (decision.url) return { kind: 'redirect', url: decision.url, provider: decision.provider, fallbacks: decision.fallbacks };
+        if (decision.url) return { kind: 'redirect', url: decision.url, provider: decision.provider, key: decision.key || keyForVod(vod), fallbacks: decision.fallbacks };
         // The router met a provider it could not rank-presign (the client is unavailable). Try the
-        // ranked copies anyway so the caller still gets whichever one answers.
-        const key = keyForVod(vod);
-        for (const p of [decision.provider, ...(decision.fallbacks || [])]) {
+        // ranked copies with their own keys anyway so the caller still gets whichever one answers.
+        const fallbackKey = keyForVod(vod);
+        const candidates = Array.isArray(decision.candidates) && decision.candidates.length
+            ? decision.candidates
+            : [{ provider: decision.provider, key: decision.key || fallbackKey }, ...(decision.fallbacks || []).map((provider) => ({ provider, key: fallbackKey }))];
+        for (const c of candidates) {
+            const key = c.key || fallbackKey;
             try {
-                const url = await presignGet(p, key);
-                if (url) return { kind: 'redirect', url, provider: p, fallbacks: [decision.provider, ...(decision.fallbacks || [])].filter((x) => x !== p) };
-            } catch (err) { console.warn(`[VodStorage] Presign failed for ${p}:${key}:`, err.message); }
+                const url = await presignGet(c.provider, key);
+                if (url) return { kind: 'redirect', url, provider: c.provider, key, fallbacks: candidates.filter((x) => x.provider !== c.provider).map((x) => x.provider) };
+            } catch (err) { console.warn(`[VodStorage] Presign failed for ${c.provider}:${key}:`, err.message); }
         }
     }
 
@@ -567,16 +571,18 @@ async function resolvePlayback(vod, { session = null, range = null, exclude = []
 }
 
 /**
- * A source ffmpeg/ffprobe can consume: local path, or a presigned https URL.
+ * A source ffmpeg/ffprobe can consume: local path, or a presigned https URL. It carries the selected copy's
+ * provider and key so callers fingerprint the copy that was actually chosen (not the row's primary key).
  */
 async function resolveMediaSource(vod) {
     // The provider choice is the placement router's, whether the copy is on disk or in the cloud:
     // `resolvePlayback` asks it (clip cutting, thumbnails and derive all resolve a source this way).
+    // A source for processing is a derive read, never viewer demand (purpose `derive`).
     const local = localPathForVod(vod);
     if (fs.existsSync(local)) return { kind: 'file', value: local };
     if (isRemote(vod)) {
-        const plan = await resolvePlayback(vod);
-        if (plan?.kind === 'redirect') return { kind: 'url', value: plan.url, provider: plan.provider || providerOf(vod) };
+        const plan = await resolvePlayback(vod, { purpose: 'derive' });
+        if (plan?.kind === 'redirect') return { kind: 'url', value: plan.url, provider: plan.provider || providerOf(vod), key: plan.key || keyForVod(vod) };
     }
     return null;
 }

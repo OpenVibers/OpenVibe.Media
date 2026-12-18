@@ -5,12 +5,13 @@ elapsed object timestamp without pre-sampling the whole video:
 
 | Request | Answer |
 | --- | --- |
-| `GET /v1/frames/:objectId?at_ms=N` | 200 JSON `media.frames-at-result@1`: the requested elapsed `at_ms` and the actual rebuilt `frame` |
-| `GET /v1/frames/:objectId/image?at_ms=N` | 200 `image/webp` bytes (quality 72, at most 640 px on the longest edge) |
-| `GET /v1/frames/:objectId/assets/:leaf` | 200 `image/webp` bytes for an authorized same-object cached frame |
+| `GET /v1/frames/:objectId?at_ms=N[&format=webp\|jpeg\|avif]` | 200 JSON `media.frames-at-result@1`: the requested elapsed `at_ms` and the actual rebuilt `frame` |
+| `GET /v1/frames/:objectId/image?at_ms=N[&format=webp\|jpeg\|avif]` | 200 image bytes: `image/webp` (default, quality 72), `image/jpeg` (quality 82) or `image/avif` (quality 50), at most 640 px on the longest edge |
+| `GET /v1/frames/:objectId/assets/:leaf` | 200 image bytes (`.webp`, `.jpg` or `.avif`) for an authorized same-object cached frame |
 
 `at_ms` is a required nonnegative integer elapsed offset (a wall-clock or fractional value is `400
-frames.invalid_request`). The frame is extracted from the object's current source with FFmpeg at that timestamp and
+frames.invalid_request`; `format` must be `webp`, `jpeg`/`jpg` or `avif`, otherwise 400 `frames.invalid_request`). The
+frame is extracted from the object's current source with FFmpeg at that timestamp and
 encoded with sharp; out-of-range times, audio-only sources and frames that cannot be decoded answer 404
 `frames.not_available`. An authorized object whose backing source is gone answers 410 `frames.vod_gone` unless the
 retained cached asset still exists.
@@ -23,7 +24,9 @@ that disappears keeps only already-retained cached frames. Responses are `privat
 recordings and live DVR asset leaves (`[fs]-<40 hex>.webp`) are passed with `next()` to the live timeline frame handler
 mounted after the cold routes, so hover previews keep working.
 
-Frames are cached on disk under `OBJECTS_PATH/.frames/<app>/<object>/` and coalesced before probing, with a bounded
+Each request format is encoded and cached as its own variant (WebP by default; JPEG and AVIF where a reader needs
+them) with the same access, source-generation and revocation rechecks. Frames are cached on disk under
+`OBJECTS_PATH/.frames/<app>/<object>/` and coalesced before probing, with a bounded
 in-memory probe cache, bounded concurrent rebuild workers/queue (429 `frames.busy` with Retry-After when full),
 bounded memory entries/bytes and bounded disk entries/bytes (oldest frames pruned first). Slow rebuilds and retained
 asset reads recheck current access and the current source generation before returning. There is no durable

@@ -4,12 +4,13 @@
  * On-demand frame evidence for completed Media video objects (plan-frames §3, docs/frames.md):
  *
  *   GET /v1/frames/:objectId?at_ms=N          media.frames-at-result@1, actual frame metadata
- *   GET /v1/frames/:objectId/image?at_ms=N    the WebP frame bytes
- *   GET /v1/frames/:objectId/assets/:leaf     a cached, same-object WebP asset
+ *   GET /v1/frames/:objectId/image?at_ms=N[&format=webp|jpeg|avif]   the frame bytes
+ *   GET /v1/frames/:objectId/assets/:leaf     a cached, same-object image asset
  *
  * A frame is rebuilt at the requested elapsed object millisecond from the object's current source (VOD, clip or
  * native video), encoded as WebP q72 at most 640 px, cached under OBJECTS_PATH/.frames by canonical object and
- * current source generation, and re-authorized on every metadata/image/asset read. Clips and recordings keep their
+ * current source generation, and re-authorized on every metadata/image/asset read. WebP is the default; JPEG and AVIF
+ * are encoded and cached as separate format variants of the same authorized frame. Clips and recordings keep their
  * source policy. Concurrent requests for the same frame share one probe/extract; global work, memory and disk cache
  * bounds keep the on-demand path predictable. Active timeline recordings are deferred to the live timeline frame route.
  */
@@ -25,7 +26,7 @@ const config = require('../config');
 const sharp = require('sharp');
 
 const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
-const LEAF = /^f[a-f0-9]{12}-[a-f0-9]{32}\.webp$/;
+const LEAF = /^f[a-f0-9]{12}-[a-f0-9]{32}\.(?:webp|jpg|avif)$/;
 const MAX_AT_MS = 9007199254740991;
 const MAX_MEMORY_ENTRIES = 64;
 const MAX_MEMORY_BYTES = 32 * 1024 * 1024;
@@ -35,6 +36,18 @@ const MAX_QUEUE = 32;
 const MAX_DISK_BYTES = 256 * 1024 * 1024;
 const MAX_DISK_ENTRIES = 4096;
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
+
+function normalizeFormat(raw) {
+    if (raw == null) return 'webp';
+    if (typeof raw !== 'string') return null;
+    const f = raw.trim().toLowerCase();
+    if (f === 'webp') return 'webp';
+    if (f === 'jpeg' || f === 'jpg') return 'jpeg';
+    if (f === 'avif') return 'avif';
+    return null;
+}
+const MIME_OF = { webp: 'image/webp', jpeg: 'image/jpeg', avif: 'image/avif' };
+const EXT_OF = { webp: 'webp', jpeg: 'jpg', avif: 'avif' };
 
 function frameError(status, code, detail) {
     return Object.assign(new Error(detail), { status, code });
@@ -210,16 +223,22 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return path.join(root(), String(appId), String(objectId), leaf);
     }
 
+    function mimeOfLeaf(leaf) {
+        if (leaf.endsWith('.jpg')) return MIME_OF.jpeg;
+        if (leaf.endsWith('.avif')) return MIME_OF.avif;
+        return MIME_OF.webp;
+    }
+
     function frameResult(obj, atMs, width, height, leaf) {
         return {
             object_id: obj.id,
             at_ms: atMs,
             frame: {
-                id: leaf.replace(/\.webp$/, ''),
+                id: leaf.replace(/\.[^.]+$/, ''),
                 at_ms: atMs,
                 width,
                 height,
-                mime: 'image/webp',
+                mime: mimeOfLeaf(leaf),
                 url: `/v1/frames/${obj.id}/assets/${leaf}`,
                 score: null,
                 reasons: ['rebuilt'],
@@ -255,7 +274,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return await work;
     }
 
-    async function extract(obj, atMs, source, generation) {
+    async function extract(obj, atMs, source, generation, format = 'webp') {
         const dir = path.join(root(), '.work');
         await fs.mkdir(dir, { recursive: true });
         const tmp = path.join(dir, `frame-${crypto.randomUUID()}.png`);
@@ -271,8 +290,11 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             const png = await fs.readFile(tmp);
             const meta = await sharp(png, { limitInputPixels: 640 * 640 }).metadata().catch(() => null);
             if (!meta || !meta.width || !meta.height) throw frameError(503, 'frames.unavailable', 'Frame encoding failed');
-            const bytes = await sharp(png, { limitInputPixels: 640 * 640 }).webp({ quality: 72 }).toBuffer();
-            const leaf = `f${generation.slice(0, 12)}-${sha256(bytes).slice(0, 32)}.webp`;
+            const image = sharp(png, { limitInputPixels: 640 * 640 });
+            const bytes = format === 'jpeg' ? await image.jpeg({ quality: 82, progressive: true }).toBuffer()
+                : format === 'avif' ? await image.avif({ quality: 50, effort: 4 }).toBuffer()
+                    : await image.webp({ quality: 72 }).toBuffer();
+            const leaf = `f${generation.slice(0, 12)}-${sha256(bytes).slice(0, 32)}.${EXT_OF[format] || 'webp'}`;
             const dest = framePath(obj.app_id, obj.id, leaf);
             if (!within(root(), dest)) throw frameError(503, 'frames.unavailable', 'Frame cache path is invalid');
             await fs.mkdir(path.dirname(dest), { recursive: true });
@@ -291,8 +313,8 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         }
     }
 
-    async function buildFrame(obj, atMs, source, generation) {
-        const key = `${obj.id}|${atMs}|${generation}`;
+    async function buildFrame(obj, atMs, source, generation, format = 'webp') {
+        const key = `${obj.id}|${atMs}|${generation}|${format}`;
         const hit = memoryHit(key);
         if (hit) return hit;
         if (inflight.has(key)) return await inflight.get(key);
@@ -300,7 +322,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             // Probe and extraction happen once per coalesced miss; the cache is consulted before any probe.
             const { maxMs } = await probeOnce(obj, source, generation);
             if (atMs >= maxMs) throw notAvailable('at_ms is outside the playable duration');
-            const got = await extract(obj, atMs, source, generation);
+            const got = await extract(obj, atMs, source, generation, format);
             remember(key, got);
             return got;
         }).finally(() => inflight.delete(key));
@@ -317,28 +339,32 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return obj;
     }
 
-    async function frameAt(objectId, atMs, principal) {
+    async function frameAt(objectId, atMs, principal, { format } = {}) {
         if (!Number.isSafeInteger(atMs) || atMs < 0 || atMs > MAX_AT_MS) throw invalid();
+        const fmt = normalizeFormat(format);
+        if (!fmt) throw invalid('format must be webp, jpeg or avif');
         if (await isActiveRecordingId(objectId)) return { active: true };
         const authorized = await authorize(objectId, principal);
         const source = await deriveJobs.resolveSource(authorized).catch(() => null);
         if (!source) throw vodGone();
         const generation = await sourceGeneration(authorized, source);
-        const got = await buildFrame(authorized, atMs, source, generation);
+        const got = await buildFrame(authorized, atMs, source, generation, fmt);
         const current = await recheckAfterBuild(objectId, principal, generation);
         return frameResult(current, atMs, got.width, got.height, got.leaf);
     }
 
-    async function frameImage(objectId, atMs, principal) {
+    async function frameImage(objectId, atMs, principal, { format } = {}) {
         if (!Number.isSafeInteger(atMs) || atMs < 0 || atMs > MAX_AT_MS) throw invalid();
+        const fmt = normalizeFormat(format);
+        if (!fmt) throw invalid('format must be webp, jpeg or avif');
         if (await isActiveRecordingId(objectId)) return { active: true };
         const authorized = await authorize(objectId, principal);
         const source = await deriveJobs.resolveSource(authorized).catch(() => null);
         if (!source) throw vodGone();
         const generation = await sourceGeneration(authorized, source);
-        const got = await buildFrame(authorized, atMs, source, generation);
+        const got = await buildFrame(authorized, atMs, source, generation, fmt);
         await recheckAfterBuild(objectId, principal, generation);
-        return { bytes: got.bytes, mime: 'image/webp' };
+        return { bytes: got.bytes, mime: mimeOfLeaf(got.leaf) };
     }
 
     async function frameAsset(objectId, leaf, principal) {
@@ -367,10 +393,10 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             const generationNow = await sourceGeneration(current, sourceNow);
             if (!leaf.startsWith(`f${generationNow.slice(0, 12)}-`)) throw notFound();
         }
-        return { bytes, mime: 'image/webp' };
+        return { bytes, mime: mimeOfLeaf(leaf) };
     }
 
     return { authorize, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset };
 }
 
-module.exports = { createFrameService, LEAF, frameError, limits: { MAX_WORKERS, MAX_QUEUE, MAX_MEMORY_BYTES, MAX_DISK_BYTES, MAX_DISK_ENTRIES } };
+module.exports = { createFrameService, normalizeFormat, LEAF, frameError, limits: { MAX_WORKERS, MAX_QUEUE, MAX_MEMORY_BYTES, MAX_DISK_BYTES, MAX_DISK_ENTRIES } };
