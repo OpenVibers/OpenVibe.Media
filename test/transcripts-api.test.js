@@ -75,8 +75,16 @@ const express = require('express');
             return out;
         },
     });
+    const accessPrincipal = async (req) => {
+        const who = req.get('x-test-viewer');
+        if (who === 'owner') return { type: 'user', subject: OWNER, key: OWNER };
+        if (who === 'friend') return { type: 'user', subject: FRIEND, key: FRIEND };
+        if (who === 'staff') return { type: 'user', subject: STRANGER, key: STRANGER, staff: true };
+        return { type: 'anonymous' };
+    };
     const app = express();
-    app.use(createRoutes({ service, authenticate: async () => ({ type: 'anonymous' }) }));
+    app.use(express.json());
+    app.use(createRoutes({ service, authenticate: async () => ({ type: 'anonymous' }), accessPrincipal }));
     const server = http.createServer(app).listen(0);
     if (!server.listening) await new Promise((r) => server.once('listening', r));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -221,6 +229,45 @@ const express = require('express');
     assert.ok((await service.get(recObj, { type: 'user', subject: OWNER })).text.includes('Part two.'), 'the owner still reads every part');
     await db.run("DELETE FROM shares WHERE service = 'media' AND kind = 'vod' AND resource_id = ?", [String(v2)]);
 
+    // ── Side-effect-free current access decision for physical objects (used by Live's transcript source and AI's
+    // object transcription): current sharing policy, exact object/legacy_ref, denied/missing alike, no transcript
+    // source call and no view/Community side effects, private no-store. ──
+    {
+        const access = async (viewer, objects) => {
+            const r = await fetch(base + '/api/v1/transcripts/access', { method: 'POST',
+                headers: { 'content-type': 'application/json', ...(viewer ? { 'x-test-viewer': viewer } : {}) }, body: JSON.stringify({ objects }) });
+            return { status: r.status, cache: r.headers.get('cache-control'), body: await r.json().catch(() => null), text: '' };
+        };
+        const accessVod = await mk({ title: 'Access people source', duration: 10, visibility: 'public' });
+        const accessObj = await obj(`legacy:live:vod:${accessVod}`);
+        const accessOwner = JSON.stringify({ type: 'user', id: OWNER }), accessFriend = JSON.stringify({ type: 'user', id: FRIEND });
+        await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, accessObj]);
+        await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'people')`, [String(accessVod), accessOwner]);
+        await db.run(`INSERT INTO share_members (service, kind, resource_id, subject, role, added_by, added_at) VALUES ('media','vod',?,?::jsonb,'viewer',?::jsonb,NOW())`, [String(accessVod), accessFriend, accessOwner]);
+        const beforeAccess = calls.length;
+        const viewsBefore = Number((await db.get('SELECT COALESCE(view_count,0) AS n FROM vods WHERE id = ?', [priv]))?.n || 0);
+        let a = await access(null, [{ object_id: vodObj }, { object_id: privObj }, { legacy_ref: `legacy:live:vod:${v1}` }, { legacy_ref: `legacy:live:vod:${priv}` }, { object_id: 'med_01K9WC28KB3AXPVD0C9W3E7Y6F' }]);
+        assert.strictEqual(a.status, 200);
+        assert.strictEqual(a.cache, 'private, no-store');
+        assert.deepStrictEqual(a.body.results.map((x) => x.allowed), [true, false, true, false, false]);
+        assert.deepStrictEqual([a.body.results[0].object_id, a.body.results[2].object_id, a.body.results[2].legacy_ref], [vodObj, vodObj, `legacy:live:vod:${v1}`]);
+        assert.ok(!('legacy_ref' in a.body.results[1]) && !('object_id' in a.body.results[1]), 'a denied result names nothing');
+        a = await access('owner', [{ object_id: privObj }, { legacy_ref: `legacy:live:vod:${priv}` }]);
+        assert.deepStrictEqual(a.body.results.map((x) => x.allowed), [true, true], 'the private owner may ask');
+        assert.deepStrictEqual(a.body.results.map((x) => x.object_id), [privObj, privObj], 'legacy_ref resolves to the exact physical object id');
+        a = await access('staff', [{ object_id: privObj }]);
+        assert.strictEqual(a.body.results[0].allowed, true, 'staff may ask');
+        a = await access('friend', [{ object_id: accessObj }, { object_id: privObj }]);
+        assert.deepStrictEqual(a.body.results.map((x) => x.allowed), [true, false], 'people-share members are decided by current Media access');
+        a = await access('stranger', [{ object_id: accessObj }, { legacy_ref: 'legacy:live:vod:1:2' }]);
+        assert.deepStrictEqual(a.body.results.map((x) => x.allowed), [false, false], 'a non-member and a malformed ref are refused alike');
+        assert.strictEqual((await access(null, [])).status, 400);
+        assert.strictEqual((await access(null, Array.from({ length: 201 }, () => ({ object_id: vodObj })))).status, 400);
+        assert.strictEqual((await access(null, [{ object_id: vodObj, extra: 1 }])).status, 400);
+        assert.strictEqual(calls.length, beforeAccess, 'access checks never query the transcript source');
+        assert.strictEqual(Number((await db.get('SELECT COALESCE(view_count,0) AS n FROM vods WHERE id = ?', [priv]))?.n || 0), viewsBefore, 'access checks count no view');
+    }
+
     // Recheck before returning bytes: access withdrawn while the transcript source is being read denies the answer.
     const raceId = await mk({ title: 'Race source', duration: 10, visibility: 'public' });
     const raceObj = await obj(`legacy:live:vod:${raceId}`);
@@ -308,6 +355,7 @@ const express = require('express');
         const origUrl = liveFrames.APP_INTERNAL_URLS.live;
         const upstreamRequests = [];
         let mode = 'good';
+        const chunkObjects = new Map();
         const upstream = http.createServer((req, res) => {
             const u = new URL(req.url, 'http://upstream');
             upstreamRequests.push({ path: u.pathname, query: u.search, auth: req.headers.authorization || null });
@@ -315,6 +363,7 @@ const express = require('express');
             const ids = String(u.searchParams.get('ids') || '').split(',').map(Number).filter(Number.isFinite);
             const transcripts = {};
             for (const id of ids) {
+                if (chunkObjects.has(id)) transcripts[id] = { object_id: chunkObjects.get(id), segments: [{ start: 0, end: 1, text: `Part ${id}.` }], events: [] };
                 if (id === v1) transcripts[id] = { object_id: vodObj, segments: [{ start: 1, end: 2, text: 'Public line.' }], events: [] };
                 if (id === priv && req.headers.authorization === 'Bearer owner-token') {
                     transcripts[id] = mode === 'good'
@@ -340,6 +389,26 @@ const express = require('express');
             await assert.rejects(() => realUpstream.get(privObj, { type: 'user', subject: OWNER }, { authorization: 'Bearer owner-token' }), (e) => e.status === 503, 'a response for another object id is refused');
             mode = 'bounds';
             await assert.rejects(() => realUpstream.get(privObj, { type: 'user', subject: OWNER }, { authorization: 'Bearer owner-token' }), (e) => e.status === 503, 'segments outside the physical part bounds are refused');
+            // 200-part recordings are fetched in batches of at most 50 ids (Live's batch cap) and merged; every part's
+            // immutable object id and bounds are verified.
+            const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+            const oid = (i) => 'med_' + Array.from({ length: 26 }, (_, j) => alphabet[Math.floor(i / (32 ** (25 - j))) % 32]).join('');
+            const chunkIds = Array.from({ length: 200 }, (_, i) => 1000 + i);
+            const chunkParts = chunkIds.map((vodId, i) => {
+                const objectId = oid(i);
+                chunkObjects.set(vodId, objectId);
+                return { vodId, objectId, startMs: 0, durationMs: 2000 };
+            });
+            const reqStart = upstreamRequests.length;
+            const merged = await defaultFetchTranscripts('live', chunkIds, { parts: chunkParts });
+            assert.strictEqual(Object.keys(merged).length, 200, 'all 200 parts were fetched and merged');
+            assert.ok(chunkIds.every((id) => merged[id].object_id === chunkObjects.get(id)));
+            const batchReqs = upstreamRequests.slice(reqStart);
+            assert.strictEqual(batchReqs.length, 4, `200 ids take four batches of at most 50 (${batchReqs.length})`);
+            for (const br of batchReqs) {
+                const n = new URL('http://x' + br.query).searchParams.get('ids').split(',').length;
+                assert.ok(n > 0 && n <= 50, `batch size ${n} stays within Live's 50-part limit`);
+            }
         } finally {
             liveFrames.APP_INTERNAL_URLS.live = origUrl;
             await new Promise((r) => upstream.close(r));

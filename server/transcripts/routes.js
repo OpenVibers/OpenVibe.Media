@@ -6,6 +6,41 @@ const access = require('../timelines/access');
 const { createTranscriptService } = require('./service');
 
 const OBJECT_EXT = /^(med_[0-9A-HJKMNP-TV-Z]{26})(?:\.(vtt|srt))?$/;
+const SUBJECT_RE = /^(usr|gst)_[0-9A-HJKMNP-TV-Z]{26}$/;
+const MAX_ACCESS_ITEMS = 200;
+
+/** Default caller for the side-effect-free object-access decision (a source app's service token, or a person). */
+async function defaultAccessPrincipal(req) {
+    const h = req.get('Authorization');
+    if (!h) return { type: 'anonymous' };
+    const token = /^Bearer ([^ ,]+)$/i.exec(h)?.[1];
+    if (!token) throw Object.assign(new Error('A verified caller is required'), { status: 401 });
+    const mediaAuth = require('../auth');
+    const service = await mediaAuth.verifyServiceToken(token);
+    if (service) {
+        const { capabilities } = require('openvibe-contracts');
+        if (!capabilities.grants(service.cap, access.READ) && !capabilities.grants(service.cap, 'media.object.read')) {
+            throw Object.assign(new Error('Not allowed'), { status: 403 });
+        }
+        const raw = String(req.get('X-OV-Subject') || '').trim();
+        if (raw) {
+            const id = raw.replace(/^user:/, '');
+            if (!SUBJECT_RE.test(id)) throw Object.assign(new Error('X-OV-Subject must be a person subject'), { status: 400 });
+            return { type: 'user', subject: id, key: id, staff: false };
+        }
+        return { type: 'service', service, capability: access.READ, forwarded: null };
+    }
+    const claims = await require('../sharing').viewerClaims(req);
+    if (!claims) throw Object.assign(new Error('A verified caller is required'), { status: 401 });
+    if (claims.aud) {
+        const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+        if (!aud.includes('openvibe.media')) throw Object.assign(new Error('A verified caller is required'), { status: 401 });
+    }
+    const subject = String(claims.subject_id || claims.sub || '');
+    if (!SUBJECT_RE.test(subject)) throw Object.assign(new Error('A verified caller is required'), { status: 401 });
+    const { staff } = require('openvibe-contracts');
+    return { type: 'user', subject, key: subject, staff: staff.can(claims, 'staff.moderation.chat') || staff.effectiveRole(claims) === 'owner' };
+}
 
 function clock(ms, sep) {
     const v = Math.max(0, Math.round(Number(ms) || 0));
@@ -37,11 +72,39 @@ function formatSrt(doc) {
 }
 
 function createRoutes({ service = createTranscriptService(), authenticate = access.authenticate,
-    enabled = !require('../drill').enabled } = {}) {
+    accessPrincipal = defaultAccessPrincipal, enabled = !require('../drill').enabled } = {}) {
     const root = express.Router();
     if (!enabled) return root;
     const router = express.Router();
     router.use((_req, res, next) => { res.set('Cache-Control', 'private, no-store'); next(); });
+    // A side-effect-free current Media access decision for physical objects (never a transcript fetch and never a view
+    // or Community write): a source app asks as a viewer (its service token plus X-OV-Subject, or a forwarded person
+    // token). Responses are private, no-store and denied/missing objects answer alike.
+    router.post('/access', (req, res, next) => {
+        Promise.resolve().then(async () => {
+            const body = req.body && typeof req.body === 'object' ? req.body : {};
+            const objects = Array.isArray(body.objects) ? body.objects : null;
+            if (!objects || !objects.length || objects.length > MAX_ACCESS_ITEMS
+                || objects.some((o) => !o || typeof o !== 'object' || Array.isArray(o) || Object.keys(o).some((k) => k !== 'object_id' && k !== 'legacy_ref'))) {
+                return http.sendProblem(res, 400, 'input.invalid', { detail: `objects must be 1..${MAX_ACCESS_ITEMS} { object_id } or { legacy_ref } items` });
+            }
+            const principal = await accessPrincipal(req);
+            const results = [];
+            for (const item of objects) {
+                const q = typeof item.object_id === 'string' ? { object_id: item.object_id }
+                    : typeof item.legacy_ref === 'string' ? { legacy_ref: item.legacy_ref } : null;
+                const found = q ? await service.checkAccess(q, principal) : null;
+                results.push(found ? { ...found, allowed: true } : { allowed: false });
+            }
+            return res.json({ results });
+        }).catch((err) => {
+            if (res.headersSent) return next(err);
+            if (err && err.status === 400) return http.sendProblem(res, 400, 'input.invalid', { detail: 'Invalid access query' });
+            if (err && err.status === 401) return http.sendProblem(res, 401, 'token.invalid', { detail: 'A verified caller is required' });
+            if (err && err.status === 403) return http.sendProblem(res, 403, 'capability.denied', { detail: 'Not allowed' });
+            return http.sendProblem(res, 503, 'transcript.unavailable', { detail: 'Access check unavailable' });
+        });
+    });
     router.get('/:objectId', (req, res, next) => {
         Promise.resolve().then(async () => {
             const match = OBJECT_EXT.exec(String(req.params.objectId || ''));
@@ -66,4 +129,4 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
     return root;
 }
 
-module.exports = { createRoutes, formatVtt, formatSrt, captionCues };
+module.exports = { createRoutes, defaultAccessPrincipal, formatVtt, formatSrt, captionCues };

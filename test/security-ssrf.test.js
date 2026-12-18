@@ -33,7 +33,7 @@ const https = require('https');
         'server/thumbnails/live-frame-service.js': 'the app\'s internal URL (APP_INTERNAL_URLS), fixed path',
         'server/public/dev-data.js': 'the app\'s internal URL (APP_INTERNAL_URLS), ids and encoded names in the path',
         'server/public/descriptions.js': 'the app\'s internal URL (APP_INTERNAL_URLS), a numeric media id in a fixed path',
-        'server/transcripts/service.js': 'the app\'s internal URL (APP_INTERNAL_URLS), fixed paths: the public transcript batch and, for Live with a forwarded caller Authorization, the authorized /api/vods/:id read',
+        'server/transcripts/service.js': 'the app\'s internal URL (APP_INTERNAL_URLS), fixed path: the side-effect-free batch physical-part transcript source (batches of at most 50 ids, forwarded caller Authorization)',
         'server/jobs/pack.js': 'a presigned GET on B2/R2 (operator-configured buckets) for a segment\'s durable copy',
         'server/objects/routes.js': 'a ranged GET on a presigned B2/R2 URL (operator-configured buckets) for a packed segment\'s chunk',
         'server/objects/inventory-art.js': 'a size- and time-bounded GET for a ready public Inventory asset from a presigned operator-configured B2/R2 placement; no redirects',

@@ -25,46 +25,53 @@ const LEGACY = /^legacy:([^:]+):(vod|clip):(\d+)$/;
 const SUBJECT = /^(usr|gst)_[0-9A-HJKMNP-TV-Z]{26}$/;
 const unavailable = (detail = 'The transcript source is unavailable') => Object.assign(new Error(detail), { status: 503, code: 'transcript.unavailable' });
 
+const FETCH_BATCH = 50;   // Live's batch source takes 50 ids per request; recordings may have up to 200 parts.
+
 function defaultFetchTranscripts(appId, vodIds, options = {}) {
-    const ids = [...new Set((vodIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))].slice(0, 50);
+    const ids = [...new Set((vodIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))].slice(0, 200);
     if (!ids.length) return Promise.resolve({});
     const base = frames.APP_INTERNAL_URLS[appId];
     if (!base) throw unavailable('The owning app has no transcript source');
     const root = String(base).replace(/\/+$/, '');
     const auth = typeof options.authorization === 'string' ? options.authorization.trim() : '';
     const headers = { Accept: 'application/json', ...(auth ? { Authorization: auth } : {}) };
+    const batches = [];
+    for (let i = 0; i < ids.length; i += FETCH_BATCH) batches.push(ids.slice(i, i + FETCH_BATCH));
     // The owning app's side-effect-free batch source returns one physical VOD part's transcript per id (never a joined
-    // recording or page view): Live authorizes a private part for a forwarded owner/staff token and includes its
-    // immutable object id, which is checked against the part plan below.
-    return fetch(`${root}/api/chat-ai/vod-transcripts?ids=${ids.join(',')}`, { headers, signal: AbortSignal.timeout(5000) })
-        .then(async (res) => {
-            if (!res.ok) throw unavailable();
-            let body;
-            try { body = await res.json(); } catch { throw unavailable(); }
-            const tx = body && body.transcripts;
-            if (!tx || typeof tx !== 'object') throw unavailable();
-            return tx;
-        }, () => { throw unavailable(); })
-        .then((tx) => {
-            const expected = new Map((Array.isArray(options.parts) ? options.parts : []).map((p) => [Number(p.vodId), p]));
-            for (const id of ids) {
-                const t = tx[id], part = expected.get(Number(id));
-                if (!t || !part) continue;
-                if (part.objectId && t.object_id !== part.objectId) throw unavailable('The transcript source returned another object');
-                const durationMs = Number(part.durationMs);
-                if (Number.isFinite(durationMs) && durationMs > 0) {
-                    const maxSec = durationMs / 1000 + 1;
-                    const list = [...(Array.isArray(t.segments) ? t.segments : []), ...(Array.isArray(t.events) ? t.events : [])];
-                    for (const s of list) {
-                        const start = num(s && s.start), end = num(s && s.end);
-                        if (start == null || end == null || start < 0 || end < start || end > maxSec) {
-                            throw unavailable('The transcript source returned segments outside the part bounds');
-                        }
+    // recording or page view): Live asks Media for the current decision on each physical part, authorizes a private
+    // part for the forwarded viewer, and returns its immutable object id, which is checked against the part plan below.
+    return Promise.all(batches.map(async (batch) => {
+        let res;
+        try {
+            res = await fetch(`${root}/api/chat-ai/vod-transcripts?ids=${batch.join(',')}`, { headers, signal: AbortSignal.timeout(5000) });
+        } catch { throw unavailable(); }
+        if (!res.ok) throw unavailable();
+        let body;
+        try { body = await res.json(); } catch { throw unavailable(); }
+        const tx = body && body.transcripts;
+        if (!tx || typeof tx !== 'object') throw unavailable();
+        return tx;
+    })).then((parts) => {
+        const tx = Object.assign({}, ...parts);
+        const expected = new Map((Array.isArray(options.parts) ? options.parts : []).map((p) => [Number(p.vodId), p]));
+        for (const id of ids) {
+            const t = tx[id], part = expected.get(Number(id));
+            if (!t || !part) continue;
+            if (!part.objectId || t.object_id !== part.objectId) throw unavailable('The transcript source returned another object');
+            const durationMs = Number(part.durationMs);
+            if (Number.isFinite(durationMs) && durationMs > 0) {
+                const maxSec = durationMs / 1000 + 1;
+                const list = [...(Array.isArray(t.segments) ? t.segments : []), ...(Array.isArray(t.events) ? t.events : [])];
+                for (const s of list) {
+                    const start = num(s && s.start), end = num(s && s.end);
+                    if (start == null || end == null || start < 0 || end < start || end > maxSec) {
+                        throw unavailable('The transcript source returned segments outside the part bounds');
                     }
                 }
             }
-            return tx;
-        });
+        }
+        return tx;
+    });
 }
 
 const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
@@ -183,6 +190,7 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
     /** The sharing store's canView rule: owner, listed person, or pending transfer recipient; services use their own grant. */
     async function shareAllows(kind, id, share, object, principal, audience) {
         if (principal && principal.type === 'service') return !!objectAccess.owns(object, principal);
+        if (principal && principal.staff === true) return true;
         const who = principalSubject(principal);
         if (!who) return false;
         if (objectAccess.owns(object, principal)) return true;
@@ -370,7 +378,31 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
         };
     }
 
-    return { get };
+    /**
+     * A side-effect-free current Media access decision for one physical object, asked by a source app (or as the
+     * forwarded viewer): exact object_id or legacy_ref in, { allowed, object_id, app_id, kind, legacy_ref } or null.
+     * Denied, missing and invalid-tracking objects all answer the same (null) so existence never leaks.
+     */
+    async function checkAccess(query, principal) {
+        try {
+            if (!query || typeof query !== 'object') return null;
+            let obj = null;
+            if (typeof query.object_id === 'string') {
+                obj = await authorizeRequested(query.object_id, principal);
+                if (obj.legacy_ref && query.legacy_ref != null && obj.legacy_ref !== String(query.legacy_ref)) return null;
+            } else if (typeof query.legacy_ref === 'string') {
+                const ref = /^(legacy:([a-z0-9-]{1,32}):(vod|clip):([1-9][0-9]{0,15}))$/.exec(query.legacy_ref);
+                if (!ref) return null;
+                const raw = await database.get('SELECT * FROM media_objects WHERE legacy_ref = ?', [ref[1]]);
+                if (!raw || raw.app_id !== ref[2]) return null;
+                obj = await authorizeRequested(raw.id, principal);
+                if (!obj || obj.id !== raw.id || obj.legacy_ref !== ref[1]) return null;
+            } else return null;
+            return { allowed: true, object_id: obj.id, app_id: obj.app_id, kind: obj.kind, legacy_ref: obj.legacy_ref || null };
+        } catch { return null; }
+    }
+
+    return { get, checkAccess };
 }
 
 function sanitizeMs(n) {

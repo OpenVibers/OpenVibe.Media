@@ -22,7 +22,9 @@ Every public media object with a transcript can be read through the Media API (p
   withdrawn item, or one edited during the read, looks exactly like a missing one. The owning app's physical-part
   batch source is called with the caller's forwarded `Authorization` (Live authorizes a private VOD for its owner or
   staff); each returned part must carry the expected immutable Media object id and its segments must lie inside that
-  part's duration bounds.
+  part's duration bounds. Live asks Media's side-effect-free `POST /api/v1/transcripts/access` (up to 200 exact
+  `object_id`/`legacy_ref` items, private no-store) for the forwarded viewer's current decision and physical object id;
+  the same access decision endpoint lets AI check a Media object as the requester before transcribing it.
 - **Unavailable source:** `503` with problem code `transcript.unavailable`; a missing or unreadable object is `404
   resource.not_found`. Responses carry `Cache-Control: private, no-store`.
 - **Disable:** set `MEDIA_TRANSCRIPT_API_ENABLED=0`; restore-drill instances never mount the routes.
