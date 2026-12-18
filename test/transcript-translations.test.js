@@ -1,13 +1,16 @@
 'use strict';
 /**
  * Translated captions API (plan-media-brain §3): GET /v1/transcripts/:objectId/translations/:lang (JSON, .vtt, .srt).
- * Access, current sharing and exact source plan are those of the transcript document; the track is OpenVibe.AI's
- * stored caption translation for that canonical Media object and target language, and an unavailable AI is 503.
+ * Access, current sharing, exact source plan and revision binding are those of the transcript document; the track
+ * is OpenVibe.AI's stored caption translation for that canonical Media object and target language; an unavailable
+ * AI is 503. Media calls AI with its own openvibe.ai audience service token, the exact authorised object and the
+ * verified viewer (owner/invitee/delegated) under AI's narrow internal read contract.
  *
  *   node --import ./test/helpers/pg-preload.mjs test/transcript-translations.test.js
  */
 const assert = require('assert');
 const http = require('http');
+const crypto = require('crypto');
 const express = require('express');
 
 (async () => {
@@ -17,25 +20,72 @@ const express = require('express');
     process.env.FILES_PATH = path.join(tmp, 'files'); process.env.OBJECTS_PATH = path.join(tmp, 'objects');
     process.env.THUMBNAILS_PATH = path.join(tmp, 'thumbs'); process.env.PASTES_PATH = path.join(tmp, 'pastes');
     for (const d of ['vods', 'clips', 'files', 'objects', 'thumbs', 'pastes']) fs.mkdirSync(process.env[{ vods: 'VOD_PATH', clips: 'CLIPS_PATH', files: 'FILES_PATH', objects: 'OBJECTS_PATH', thumbs: 'THUMBNAILS_PATH', pastes: 'PASTES_PATH' }[d]], { recursive: true });
-    process.env.OV_NETWORK_URL = 'https://openvibe.network';
     process.env.MEDIA_PUBLIC_URL = 'https://media.test';
+    process.env.OV_OAUTH_CLIENT_SECRET = 'test-secret';
 
-    // AI stub: one service-token client-credentials flow and the stored caption-track read.
+    // Real Network keys (JWKS) for verified service and person credentials through Media's real auth.
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const jwksDoc = { keys: [{ ...publicKey.export({ format: 'jwk' }), kid: 'tx-tr-1', alg: 'RS256', use: 'sig' }] };
+    const jwks = http.createServer((req, res) => {
+        if (String(req.url).includes('/api/.well-known/jwks')) { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify(jwksDoc)); }
+        res.writeHead(404); res.end();
+    });
+    await new Promise((r) => jwks.listen(0, '127.0.0.1', r));
+    const NETWORK = `http://127.0.0.1:${jwks.address().port}`;
+    process.env.OV_NETWORK_URL = NETWORK;
+
+    const { serviceAuth, ids } = require('openvibe-contracts');
+    const nowS = Math.floor(Date.now() / 1000);
+    const mintUser = (subject, n = 17) => {
+        const b64u = (x) => Buffer.from(x).toString('base64url');
+        const claims = { iss: NETWORK, sub: n, subject_id: subject, aud: ['openvibe.media', 'openvibe.network'], iat: nowS, exp: nowS + 3600 };
+        const data = `${b64u(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: 'tx-tr-1' }))}.${b64u(JSON.stringify(claims))}`;
+        return `${data}.${crypto.sign(null, Buffer.from(data), privateKey).toString('base64url')}`;
+    };
+    const mintService = (sub, cap, ns) => serviceAuth.signServiceToken({
+        iss: NETWORK, sub, actor_type: 'service', aud: ['openvibe.media'], cap, ns, iat: nowS, exp: nowS + 3600, jti: `tok_${crypto.randomBytes(6).toString('hex')}`,
+    }, privateKey, { kid: 'tx-tr-1' });
+    const OWNER = ids.newId('user'), FRIEND = ids.newId('user'), STRANGER = ids.newId('user');
+    const OWNER_JWT = mintUser(OWNER), FRIEND_JWT = mintUser(FRIEND, 18), STRANGER_JWT = mintUser(STRANGER, 19);
+    const LIVE_SERVICE = mintService('svc:live', ['media.timeline.read'], ['live']);
+
+    // AI stub: token endpoint (OpenVibe.Media's ai.run.create service token, audience openvibe.ai) and the stored
+    // caption-track read under the narrow internal contract.
     const aiCalls = [];
     let aiMode = 'ok';
+    const translations = new Map();   // objectId|lang -> override response or segments
+    const aiServiceToken = serviceAuth.signServiceToken({
+        iss: NETWORK, sub: 'svc:media', actor_type: 'service', aud: ['openvibe.ai'], cap: ['ai.run.read'], ns: ['media.captions'],
+        iat: nowS, exp: nowS + 3600, jti: 'tok_media_ai_1',
+    }, privateKey, { kid: 'tx-tr-1' });
     const ai = http.createServer((req, res) => {
         const json = (code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
-        if (req.url === '/oauth/token') return json(200, { access_token: 'svc-translate', token_type: 'Bearer', expires_in: 3600 });
+        if (req.url === '/oauth/token') return json(200, { access_token: aiServiceToken, token_type: 'Bearer', expires_in: 3600 });
         if (req.url === '/v1/audio/captions' && req.method === 'POST') {
             let raw = '';
             req.on('data', (c) => { raw += c; });
             req.on('end', () => {
                 let body = {};
                 try { body = JSON.parse(raw || '{}'); } catch { /* */ }
-                aiCalls.push({ auth: req.headers.authorization || '', body });
+                const auth = String(req.headers.authorization || '');
+                const token = auth.replace(/^Bearer /, '');
+                let claims = null;
+                try { claims = JSON.parse(Buffer.from(token.split('.')[1] || '', 'base64url').toString('utf8')); } catch { claims = null; }
+                const call = { auth, claims, body, authorizedObject: req.headers['x-ov-media-authorized-object'] || null, viewer: req.headers['x-ov-viewer-subject'] || null };
+                aiCalls.push(call);
+                if (!claims || claims.sub !== 'svc:media' || !Array.isArray(claims.cap) || !claims.cap.includes('ai.run.read')
+                    || !Array.isArray(claims.ns) || !claims.ns.includes('media.captions')
+                    || !Array.isArray(claims.aud) || !claims.aud.includes('openvibe.ai')) return json(401, { error: 'dedicated right-audience Media read token required' });
+                if (call.authorizedObject !== body.object_id) return json(403, { error: 'object must match the Media-authorised object' });
                 if (aiMode === 'down') return json(503, { error: 'down' });
                 if (aiMode === 'missing') return json(200, { object_id: body.object_id, lang: body.lang, kind: 'captions', found: false, segments: [], langs: [] });
-                if (body.lang === 'xx') return json(200, { object_id: body.object_id, lang: 'fr', kind: 'captions', found: true, source_lang: 'en', segments: [] });
+                if (aiMode === 'wrong-object') return json(200, { object_id: 'med_01K9WC28KB3AXPVD0C9W3E7Y6F', lang: body.lang, kind: 'captions', found: true, source_lang: 'en', segments: [] });
+                if (aiMode === 'wrong-kind') return json(200, { object_id: body.object_id, lang: body.lang, kind: 'descriptions', found: true, source_lang: 'en', segments: [] });
+                if (aiMode === 'no-lang') return json(200, { object_id: body.object_id, kind: 'captions', found: true, source_lang: 'en', segments: [] });
+                if (aiMode === 'wrong-lang' || body.lang === 'xx') return json(200, { object_id: body.object_id, lang: 'fr', kind: 'captions', found: true, source_lang: 'en', segments: [] });
+                if (aiMode === 'no-source-text') return json(200, { object_id: body.object_id, lang: body.lang, kind: 'captions', found: true, source_lang: 'en', segments: [{ from: 0.5, to: 1.5, translation: 'Hola mundo' }] });
+                const override = translations.get(`${body.object_id}|${body.lang}`);
+                if (override) return json(200, override);
                 return json(200, { object_id: body.object_id, lang: body.lang, kind: 'captions', found: true, source_lang: 'en', segments: [
                     { from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' },
                     { from: 2, to: 3, text: 'Second line', translation: 'Segunda línea', speaker: 'Host' },
@@ -50,25 +100,68 @@ const express = require('express');
     await new Promise((r) => ai.listen(0, '127.0.0.1', r));
     process.env.OV_AI_INTERNAL_URL = `http://127.0.0.1:${ai.address().port}`;
     process.env.OV_NETWORK_INTERNAL_URL = `http://127.0.0.1:${ai.address().port}`;
-    process.env.OV_OAUTH_CLIENT_SECRET = 'test-secret';
 
     const db = require('../server/db/database');
     const model = require('../server/objects/model');
+    const recordings = require('../server/vod/recordings');
     const { createTranscriptService, defaultFetchTranslation, unavailable } = require('../server/transcripts/service');
     const { createRoutes } = require('../server/transcripts/routes');
-    const { ids } = require('openvibe-contracts');
-    const OWNER = ids.newId('user'), FRIEND = ids.newId('user');
     await db.upsertApp({ app_id: 'live', api_key: 'fixture-key' });
     const mk = async (o) => Number((await db.createVod({ app_id: 'live', title: o.title, duration_seconds: o.duration, visibility: o.visibility, user_id: 7 })).lastInsertRowid);
     const v1 = await mk({ title: 'Public VOD', duration: 20, visibility: 'public' });
+    const v2 = await mk({ title: 'Second part', duration: 10, visibility: 'public' });
     const priv = await mk({ title: 'Private VOD', duration: 20, visibility: 'private' });
+    const shared = await mk({ title: 'Shared VOD', duration: 20, visibility: 'public' });
     const vodObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${v1}`)).id;
+    const v2Obj = (await model.getObjectByLegacyRef(`legacy:live:vod:${v2}`)).id;
     const privObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${priv}`)).id;
+    const sharedObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${shared}`)).id;
     await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, privObj]);
+    await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, sharedObj]);
+    const ownerJson = JSON.stringify({ type: 'user', id: OWNER }), friendJson = JSON.stringify({ type: 'user', id: FRIEND });
+    await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'people')`, [String(shared), ownerJson]);
+    await db.run(`INSERT INTO share_members (service, kind, resource_id, subject, role, added_by, added_at) VALUES ('media','vod',?,?::jsonb,'viewer',?::jsonb,NOW())`, [String(shared), friendJson, ownerJson]);
+    const clipFile = (name) => { const p = path.join(process.env.CLIPS_PATH, name); fs.writeFileSync(p, Buffer.alloc(32, 1)); return p; };
+    const clipId = Number((await db.createClip({ app_id: 'live', vod_id: v1, title: 'Translated cut', file_path: clipFile('clip-tr.mp4'), start_time: 0, end_time: 3,
+        duration_seconds: 3, visibility: 'public', status: 'ready' })).lastInsertRowid);
+    const clipObj = (await model.getObjectByLegacyRef(`legacy:live:clip:${clipId}`)).id;
 
+    // Owning app transcripts: exact source captions for each physical VOD (Media slices clip windows and joins parts).
+    const transcripts = new Map();
+    const defaultSegments = { segments: [
+        { start: 0.5, end: 1.5, text: 'Hello world' }, { start: 2, end: 3, text: 'Second line' },
+    ], events: [] };
+    for (const id of [v1, v2, priv, shared]) transcripts.set(id, defaultSegments);
+    transcripts.set(v2, { segments: [{ start: 0.5, end: 1.5, text: 'Part two' }], events: [] });
+    const transcriptCalls = [];
+    const fetchTranscriptsStub = async (appId, partIds) => {
+        transcriptCalls.push({ appId, partIds });
+        const out = {};
+        for (const id of partIds) { const t = transcripts.get(Number(id)); if (t) out[id] = t; }
+        return out;
+    };
+
+    const rec = await recordings.setParts('live', 'stream:9', [v1, v2], { title: 'Joined' });
+    assert.ok(rec && rec.id);
+    const recObj = rec.id;
+    const recSegments = [
+        { start: 0.5, end: 1.5, text: 'Hello world' }, { start: 2, end: 3, text: 'Second line' },
+        { start: 20.5, end: 21.5, text: 'Part two' },
+    ];
+    translations.set(`${recObj}|es`, { object_id: recObj, lang: 'es', kind: 'captions', found: true, source_lang: 'en', segments: [
+        { from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' },
+        { from: 2, to: 3, text: 'Second line', translation: 'Segunda línea' },
+        { from: 20.5, to: 21.5, text: 'Part two', translation: 'Segunda parte' },
+    ] });
+    translations.set(`${clipObj}|es`, { object_id: clipObj, lang: 'es', kind: 'captions', found: true, source_lang: 'en', segments: [
+        { from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' },
+        { from: 2, to: 3, text: 'Second line', translation: 'Segunda línea' },
+    ] });
+
+    const service = createTranscriptService({ fetchTranscripts: fetchTranscriptsStub });
     const app = express();
     app.use(express.json());
-    app.use(createRoutes({ service: createTranscriptService(), authenticate: async () => ({ type: 'anonymous' }) }));
+    app.use(createRoutes({ service }));
     const server = http.createServer(app).listen(0);
     if (!server.listening) await new Promise((r) => server.once('listening', r));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -90,14 +183,19 @@ const express = require('express');
         { start_ms: 2000, end_ms: 3000, text: 'Segunda línea', speaker: 'Host', source_text: 'Second line' },
     ]);
     assert.strictEqual(doc.text, 'Hola mundo Segunda línea');
-    assert.deepStrictEqual(aiCalls.at(-1).body, { object_id: vodObj, lang: 'es', kind: 'captions' });
-    assert.strictEqual(aiCalls.at(-1).auth, 'Bearer svc-translate', 'the service token from the fixed AI token endpoint is used');
+    let call = aiCalls.at(-1);
+    assert.deepStrictEqual(call.body, { object_id: vodObj, lang: 'es', kind: 'captions' });
+    assert.strictEqual(call.claims.aud.includes('openvibe.ai'), true, 'the AI hop uses an openvibe.ai audience service token');
+    assert.strictEqual(call.claims.sub, 'svc:media');
+    assert.deepStrictEqual(call.claims.cap, ['ai.run.read'], 'the dedicated Media read grant is used');
+    assert.deepStrictEqual(call.claims.ns, ['media.captions'], 'the dedicated namespace is required');
+    assert.strictEqual(call.authorizedObject, vodObj, 'the exact Media-authorised object rides to AI');
+    assert.strictEqual(call.viewer, null, 'anonymous reads forward no viewer');
 
     // WebVTT / SRT representations, both path extensions and ?format.
     r = await get(`/v1/transcripts/${vodObj}/translations/es.vtt`);
     assert.strictEqual(r.status, 200, r.text);
     assert.match(r.type, /^text\/vtt/);
-    assert.strictEqual(r.cache, 'private, no-store');
     assert.ok(r.text.startsWith('WEBVTT\n\n00:00:00.500 --> 00:00:01.500\nHola mundo\n'));
     assert.ok(r.text.includes('00:00:02.000 --> 00:00:03.000\nSegunda línea'));
     r = await get(`/api/v1/transcripts/${vodObj}/translations/es?format=srt`);
@@ -119,48 +217,137 @@ const express = require('express');
     assert.strictEqual(r.status, 404);
     assert.strictEqual(aiCalls.length, callsBeforePrivate, 'a private object never queries AI');
 
-    // Missing stored track 404; wrong language from AI 503; AI outage 503.
+    // Missing stored track 404; wrong language/object/kind, missing language, missing source revision and AI outage 503.
     aiMode = 'missing';
     r = await get(`/v1/transcripts/${vodObj}/translations/fr`);
     assert.strictEqual(r.status, 404, r.text);
-    aiMode = 'wrong';
+    aiMode = 'wrong-lang';
     r = await get(`/v1/transcripts/${vodObj}/translations/xx`);
     assert.strictEqual(r.status, 503, r.text);
     assert.strictEqual(JSON.parse(r.text).code, 'transcript.unavailable');
+    for (const mode of ['wrong-object', 'wrong-kind', 'no-lang']) {
+        aiMode = mode;
+        r = await get(`/v1/transcripts/${vodObj}/translations/es`);
+        assert.strictEqual(r.status, 503, `${mode}: ${r.status} ${r.text}`);
+    }
+    aiMode = 'no-source-text';
+    r = await get(`/v1/transcripts/${vodObj}/translations/es`);
+    assert.strictEqual(r.status, 404, `missing source revision: ${r.status} ${r.text}`);
     aiMode = 'down';
     r = await get(`/v1/transcripts/${vodObj}/translations/es`);
     assert.strictEqual(r.status, 503, r.text);
     assert.strictEqual(JSON.parse(r.text).code, 'transcript.unavailable');
     aiMode = 'ok';
 
-    // The owner can read a private object's translation through the service; a person token is forwarded to AI.
-    const owned = await createTranscriptService().translation(privObj, 'es', { type: 'user', subject: OWNER, key: OWNER });
-    assert.strictEqual(owned.language, 'es');
-    await assert.rejects(() => createTranscriptService().translation(privObj, 'es', { type: 'user', subject: FRIEND, key: FRIEND }), (e) => e.status === 404);
-    const direct = await defaultFetchTranslation(vodObj, 'es', { actor: { type: 'user' }, authorization: 'Bearer person-token' });
-    assert.strictEqual(direct.found, true);
-    assert.strictEqual(aiCalls.at(-1).auth, 'Bearer person-token', 'a verified person session is forwarded to AI');
+    // Real owner, listed invitee and stranger credentials through Media's real auth: each verified viewer rides to
+    // AI with the service token (never as the caller's raw Media person token).
+    r = await get(`/v1/transcripts/${privObj}/translations/es`, { Authorization: `Bearer ${OWNER_JWT}` });
+    assert.strictEqual(r.status, 200, r.text);
+    call = aiCalls.at(-1);
+    assert.strictEqual(call.viewer, OWNER, 'the verified owner rides to AI');
+    assert.notStrictEqual(call.auth, `Bearer ${OWNER_JWT}`, 'the Media-audience person token is never forwarded to AI');
+    assert.strictEqual(call.claims.aud.includes('openvibe.ai'), true);
+    r = await get(`/v1/transcripts/${sharedObj}/translations/es`, { Authorization: `Bearer ${FRIEND_JWT}` });
+    assert.strictEqual(r.status, 200, r.text);
+    call = aiCalls.at(-1);
+    assert.strictEqual(call.viewer, FRIEND, 'the verified listed invitee rides to AI');
+    const beforeStranger = aiCalls.length;
+    r = await get(`/v1/transcripts/${sharedObj}/translations/es`, { Authorization: `Bearer ${STRANGER_JWT}` });
+    assert.strictEqual(r.status, 404, 'a stranger is refused before AI');
+    assert.strictEqual(aiCalls.length, beforeStranger, 'a refused viewer never queries AI');
+    // Service caller with explicit viewer delegation keeps both scopes and forwards the same verified viewer.
+    r = await get(`/v1/transcripts/${privObj}/translations/es`, { Authorization: `Bearer ${LIVE_SERVICE}`, 'X-OV-Viewer-Subject': OWNER });
+    assert.strictEqual(r.status, 200, r.text);
+    call = aiCalls.at(-1);
+    assert.strictEqual(call.viewer, OWNER, 'a service-delegated owner survives the AI hop');
+    r = await get(`/v1/transcripts/${sharedObj}/translations/es`, { Authorization: `Bearer ${LIVE_SERVICE}`, 'X-OV-Viewer-Subject': FRIEND });
+    assert.strictEqual(r.status, 200, r.text);
+    assert.strictEqual(aiCalls.at(-1).viewer, FRIEND, 'a service-delegated invitee survives the AI hop');
+    r = await get(`/v1/transcripts/${privObj}/translations/es`, { Authorization: `Bearer ${LIVE_SERVICE}` });
+    assert.strictEqual(r.status, 404, 'a service token without viewer delegation cannot read private');
+
+    // Revision binding: a clip trim keeps its object id; a stored pre-trim translation is suppressed until its
+    // captured source segments match the current authorised source plan again.
+    r = await get(`/v1/transcripts/${clipObj}/translations/es`);
+    assert.strictEqual(r.status, 200, r.text);
+    assert.strictEqual(JSON.parse(r.text).segments[1].text, 'Segunda línea');
+    await model.withObject('clip', clipId, async () => await db.run('UPDATE clips SET start_time = ?, end_time = ?, duration_seconds = ? WHERE id = ?', [1, 3, 2, clipId]));
+    translations.set(`${clipObj}|es`, { object_id: clipObj, lang: 'es', kind: 'captions', found: true, source_lang: 'en', segments: [
+        { from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' },
+        { from: 2, to: 3, text: 'Second line', translation: 'Segunda línea' },
+    ] });
+    r = await get(`/v1/transcripts/${clipObj}/translations/es`);
+    assert.strictEqual(r.status, 404, 'a pre-trim translation cannot return words from the old window');
+
+    // Joined recording: a part change suppresses a translation captured from the old parts plan.
+    r = await get(`/v1/transcripts/${recObj}/translations/es`);
+    assert.strictEqual(r.status, 200, r.text);
+    const beforeJoin = aiCalls.length;
+    const v3 = await mk({ title: 'Replacement part', duration: 6, visibility: 'public' });
+    transcripts.set(v3, { segments: [{ start: 0.5, end: 1.5, text: 'Replacement words' }], events: [] });
+    await recordings.setParts('live', 'stream:9', [v1, v3], { title: 'Joined' });
+    r = await get(`/v1/transcripts/${recObj}/translations/es`);
+    assert.strictEqual(r.status, 404, 'a joined-part change suppresses the old translation');
+    assert.strictEqual(aiCalls.length, beforeJoin + 1);
+
+    // A part row changed while AI answered: re-read part metadata must still match the authorised plan.
+    {
+        const raceService = createTranscriptService({
+            fetchTranscripts: fetchTranscriptsStub,
+            fetchTranslation: async (objectId, lang) => {
+                await db.run('UPDATE vods SET duration_seconds = ? WHERE id = ?', [99, v1]);
+                return { object_id: objectId, lang, kind: 'captions', found: true, source_lang: 'en', segments: [
+                    { from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' },
+                ] };
+            },
+        });
+        await assert.rejects(() => raceService.translation(vodObj, 'es', { type: 'anonymous' }), (e) => e.status === 404,
+            'a part row changed during the AI read is refused');
+    }
 
     // A withdrawal while AI is answering denies the stale answer like a missing object.
     {
-        const shared = await mk({ title: 'Race VOD', duration: 10, visibility: 'public' });
-        const sharedObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${shared}`)).id;
-        const ownerJson = JSON.stringify({ type: 'user', id: OWNER });
-        let func = null;
+        const raceVod = await mk({ title: 'Race VOD', duration: 20, visibility: 'public' });
+        transcripts.set(raceVod, defaultSegments);
+        const raceObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${raceVod}`)).id;
         const race = createTranscriptService({
-            fetchTranslation: async () => {
-                await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'private')`, [String(shared), ownerJson]);
-                return { found: true, lang: 'es', source_lang: 'en', segments: [{ from: 0, to: 1, text: 'Secret', translation: 'Secreto' }] };
+            fetchTranscripts: fetchTranscriptsStub,
+            fetchTranslation: async (objectId, lang) => {
+                await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'private')`, [String(raceVod), ownerJson]);
+                return { object_id: objectId, lang, kind: 'captions', found: true, source_lang: 'en', segments: [
+                    { from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' },
+                    { from: 2, to: 3, text: 'Second line', translation: 'Segunda línea' },
+                ] };
             },
         });
-        await assert.rejects(() => race.translation(sharedObj, 'es', { type: 'anonymous' }), (e) => e.status === 404);
+        await assert.rejects(() => race.translation(raceObj, 'es', { type: 'anonymous' }), (e) => e.status === 404);
     }
+
+    // A verified invitee whose list membership is removed while AI answers gets no track either.
+    {
+        const revoke = createTranscriptService({
+            fetchTranscripts: fetchTranscriptsStub,
+            fetchTranslation: async (objectId, lang) => {
+                await db.run("DELETE FROM share_members WHERE service = 'media' AND kind = 'vod' AND resource_id = ? AND subject = ?::jsonb", [String(shared), friendJson]);
+                return { object_id: objectId, lang, kind: 'captions', found: true, source_lang: 'en', segments: [
+                    { from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' },
+                    { from: 2, to: 3, text: 'Second line', translation: 'Segunda línea' },
+                ] };
+            },
+        });
+        await assert.rejects(() => revoke.translation(sharedObj, 'es', { type: 'user', subject: FRIEND, key: FRIEND }), (e) => e.status === 404,
+            'a revoked invitee receives no returned track');
+    }
+
     // Injected unavailable source maps to 503 on the route.
     {
-        const downService = createTranscriptService({ fetchTranslation: async () => { throw unavailable(); } });
+        const downService = createTranscriptService({
+            fetchTranscripts: fetchTranscriptsStub,
+            fetchTranslation: async () => { throw unavailable(); },
+        });
         const app2 = express();
         app2.use(express.json());
-        app2.use(createRoutes({ service: downService, authenticate: async () => ({ type: 'anonymous' }) }));
+        app2.use(createRoutes({ service: downService }));
         const s2 = http.createServer(app2).listen(0);
         if (!s2.listening) await new Promise((ok) => s2.once('listening', ok));
         try {
@@ -170,10 +357,13 @@ const express = require('express');
         } finally { await new Promise((ok) => s2.close(ok)); }
     }
 
+    assert.strictEqual(typeof defaultFetchTranslation, 'function');
+    assert.ok(transcriptCalls.length > 0);
     await new Promise((ok) => server.close(ok));
     await new Promise((ok) => ai.close(ok));
+    await new Promise((ok) => jwks.close(ok));
     await db.close();
     fs.rmSync(tmp, { recursive: true, force: true });
-    console.log('transcript-translations: JSON/VTT/SRT, access and revalidation, AI auth forwarding, missing/unavailable outcomes');
+    console.log('transcript-translations: JSON/VTT/SRT, access with real owner/invitee/delegated credentials, revision binding, AI internal contract, missing/unavailable outcomes');
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

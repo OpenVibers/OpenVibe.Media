@@ -43,29 +43,31 @@ async function defaultFetchTranslation(objectId, lang, options = {}) {
     const ai = config.ai || {};
     const base = String(ai.internalUrl || '').replace(/\/+$/, '');
     if (!base) throw unavailable('The translation source is unavailable');
-    const header = typeof options.authorization === 'string' && /^Bearer\s+\S+$/.test(options.authorization.trim())
-        ? options.authorization.trim() : null;
+    // AI reads the stored track as a Media-authorised object read: Media's own service token for AI (audience
+    // openvibe.ai, never the caller's Media-audience person token) plus the verified viewer (when one exists)
+    // and the exact object Media authorised. AI's narrow internal read contract accepts that only from svc:media.
     let headers = null;
-    if (options.actor && options.actor.type === 'user' && header) {
-        // A person's verified session is forwarded so AI checks private-object access as that person.
-        headers = { Authorization: header };
-    }
-    if (!headers && ai.clientSecret) {
+    if (ai.clientSecret) {
         try {
             if (!_translationTokens) {
                 const { createServiceTokenClient } = require('openvibe-sdk/auth');
                 _translationTokens = createServiceTokenClient({
                     tokenUrl: `${config.network.internalUrl}/oauth/token`,
                     clientId: ai.clientId || 'media', clientSecret: ai.clientSecret,
-                    audience: ai.audience || 'openvibe.ai', scope: 'ai.run.create',
+                    audience: ai.audience || 'openvibe.ai', scope: 'ai.run.read',
                 });
             }
             const token = await _translationTokens.getToken();
             if (token) headers = { Authorization: `Bearer ${token}` };
         } catch { headers = null; }
     }
-    if (!headers && header) headers = { Authorization: header };
     if (!headers) throw unavailable('The translation source is unavailable');
+    const viewer = typeof options.viewer === 'string' && SUBJECT.test(options.viewer) ? options.viewer : null;
+    headers = {
+        ...headers,
+        'X-OV-Media-Authorized-Object': String(objectId),
+        ...(viewer ? { 'X-OV-Viewer-Subject': viewer } : {}),
+    };
     let res;
     try {
         res = await fetch(`${base}/v1/audio/captions`, {
@@ -190,6 +192,24 @@ function sliceWindow(segments, events, fromMs, toMs) {
 }
 
 function byStart(a, b) { return a.start_ms - b.start_ms || a.end_ms - b.end_ms; }
+
+/** Canonical source-caption revision captured in a stored translation track (timing and original wording). */
+function canonicalSource(list) {
+    return (Array.isArray(list) ? list : []).map((s) => ({
+        start_ms: Math.round(Number(s.start_ms)), end_ms: Math.round(Number(s.end_ms)), text: String(s.text == null ? '' : s.text).trim(),
+    })).filter((s) => Number.isFinite(s.start_ms) && Number.isFinite(s.end_ms) && s.end_ms > s.start_ms && s.text)
+        .sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms || a.text.localeCompare(b.text));
+}
+
+/** Does a stored translation's captured source segments still match the current authorised source plan? */
+function sameSourceRevision(captured, current) {
+    const a = canonicalSource(captured), b = canonicalSource(current);
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+        if (a[i].start_ms !== b[i].start_ms || a[i].end_ms !== b[i].end_ms || a[i].text !== b[i].text) return false;
+    }
+    return true;
+}
 
 /** Whether two resolved plans read the same exact source, window and ordered parts (so fetched captions still apply). */
 function samePlan(a, b) {
@@ -411,10 +431,8 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
         return plan;
     }
 
-    async function get(objectId, principal, options = {}) {
-        if (!OBJECT.test(String(objectId))) throw notFound();
-        const obj = await authorizeRequested(objectId, principal);
-        const src = await resolve(obj, principal);
+    /** Read and normalise the owning app's transcripts for one authorised plan (clip window / joined parts applied). */
+    async function loadTranscriptDocument(src, principal, options = {}) {
         const ids = src.parts.map((p) => p.vodId);
         const viewer = delegatedService(principal) ? principal.viewer.subject : null;
         const tx = await fetchTranscripts(src.appId, ids, { principal, authorization: options && options.authorization || null, parts: src.parts, viewer });
@@ -446,33 +464,53 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
         for (const e of events) if (e.end_ms < e.start_ms) e.end_ms = e.start_ms;
         const durationMs = Number.isFinite(src.durationMs) && src.durationMs > 0 ? src.durationMs
             : Math.max(0, ...segments.map((s) => s.end_ms), ...events.map((e) => e.end_ms));
+        return { segments, events, durationMs };
+    }
+
+    /** Recheck the requested object, its current sources, ordered parts and every source row before returning bytes. */
+    async function recheckSourcePlan(objectId, obj, src, principal) {
+        const objNow = await authorizeRequested(objectId, principal);
+        if (!objNow || objNow.id !== obj.id) throw notFound();
+        const srcNow = await resolve(objNow, principal);
+        if (!samePlan(src, srcNow)) throw notFound();
+        for (let i = 0; i < src.parts.length; i++) {
+            const part = src.parts[i];
+            const v = await database.get('SELECT id, app_id, object_id, visibility, is_public, clips_only, duration_seconds FROM vods WHERE id = ? AND app_id = ?', [part.vodId, src.appId]);
+            const s = await authorizeVodRow(src.appId, v, principal, { forObject: objNow, role: 'source' });
+            if (s.appId !== src.appId || s.vodId !== part.vodId || s.objectId !== part.objectId
+                || s.durationMs !== (part.durationMs || 0)) throw notFound();
+        }
+        if (src.sourceObject) await authorizeSourceObject(srcNow.sourceObject, principal, objNow);
+        return objNow;
+    }
+
+    async function get(objectId, principal, options = {}) {
+        if (!OBJECT.test(String(objectId))) throw notFound();
+        const obj = await authorizeRequested(objectId, principal);
+        const src = await resolve(obj, principal);
+        const doc = await loadTranscriptDocument(src, principal, options);
         // Recheck the requested object, its current sources and every source read from before returning bytes; the
         // exact source/window/ordered-part plan must still be the one that was fetched (an edit during the read cannot
         // return the previous cut's captions).
-        const objNow = await authorizeRequested(objectId, principal);
-        const srcNow = await resolve(objNow, principal);
-        if (!samePlan(src, srcNow)) throw notFound();
-        for (const part of src.parts) {
-            const v = await database.get('SELECT id, app_id, object_id, visibility, is_public, clips_only, duration_seconds FROM vods WHERE id = ? AND app_id = ?', [part.vodId, src.appId]);
-            await authorizeVodRow(src.appId, v, principal, { forObject: objNow, role: 'source' });
-        }
-        if (src.sourceObject) await authorizeSourceObject(src.sourceObject, principal, objNow);
+        const objNow = await recheckSourcePlan(objectId, obj, src, principal);
         return {
             object_id: objNow.id,
             app_id: src.appId,
             kind: src.kind,
-            duration_ms: durationMs,
+            duration_ms: doc.durationMs,
             language: null,
-            segments,
-            text: segments.map((s) => s.text).join(' ').trim(),
-            sound_events: events,
+            segments: doc.segments,
+            text: doc.segments.map((s) => s.text).join(' ').trim(),
+            sound_events: doc.events,
         };
     }
 
     /**
      * One object's stored translated caption track (plan-media-brain §3: GET /v1/transcripts/:objectId/translations/:lang).
-     * Access, current sharing, the exact clip/recording source plan and post-await revalidation are the same as get();
-     * the translated segments come from AI's stored track for this canonical object and target language.
+     * Access, current sharing, the exact clip/recording source plan and post-await revalidation are the same as get().
+     * A stored track is served only when it names this exact object, caption kind and canonical language, and its
+     * captured source segments (timing and original wording) exactly match the current authorised source plan; a
+     * missing or mismatched revision (a trimmed clip keeping its object id, a joined-part change) is suppressed.
      */
     async function translation(objectId, lang, principal, options = {}) {
         const clean = cleanLanguage(lang);
@@ -480,22 +518,25 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
         if (!OBJECT.test(String(objectId))) throw notFound();
         const obj = await authorizeRequested(objectId, principal);
         const src = await resolve(obj, principal);
-        const data = await fetchTranslation(obj.id, clean, { authorization: options.authorization || null, actor: principal });
-        // Recheck the requested object and its source plan after the AI read: a withdrawal during the await answers 404.
-        const objNow = await authorizeRequested(objectId, principal);
-        const srcNow = await resolve(objNow, principal);
-        if (!samePlan(src, srcNow)) throw notFound();
-        for (const part of src.parts) {
-            const v = await database.get('SELECT id, app_id, object_id, visibility, is_public, clips_only, duration_seconds FROM vods WHERE id = ? AND app_id = ?', [part.vodId, src.appId]);
-            await authorizeVodRow(src.appId, v, principal, { forObject: objNow, role: 'source' });
-        }
-        if (src.sourceObject) await authorizeSourceObject(src.sourceObject, principal, objNow);
+        const viewer = (principal && principal.type === 'user' && SUBJECT.test(principal.subject)) ? principal.subject
+            : (delegatedService(principal) && principal.viewer && SUBJECT.test(principal.viewer.subject)) ? principal.viewer.subject
+                : (typeof options.viewer === 'string' && SUBJECT.test(options.viewer) ? options.viewer : null);
+        const [data, transcript] = await Promise.all([
+            fetchTranslation(obj.id, clean, { authorization: options.authorization || null, actor: principal, viewer }),
+            loadTranscriptDocument(src, principal, options),
+        ]);
+        // Recheck the requested object and its source plan after the AI read: a withdrawal during the await answers 404,
+        // and the re-read part rows must be the exact rows of the authorised plan.
+        const objNow = await recheckSourcePlan(objectId, obj, src, principal);
         if (!data || data.found !== true || !Array.isArray(data.segments)) throw notFound();
-        const reported = data.lang == null ? clean : cleanLanguage(data.lang);
-        if (reported !== clean) throw unavailable('The translation source returned another language');
+        if (data.object_id !== obj.id) throw unavailable('The translation source returned another object');
+        if (data.kind !== 'captions') throw unavailable('The translation source returned another caption kind');
+        if (typeof data.lang !== 'string' || cleanLanguage(data.lang) !== clean) {
+            throw unavailable('The translation source returned another language');
+        }
         const sourceLanguage = cleanLanguage(data.source_lang || data.source_language) || null;
         const maxMs = Number.isFinite(src.durationMs) && src.durationMs > 0 ? src.durationMs : Infinity;
-        const segments = [];
+        const segments = [], captured = [];
         for (const s of data.segments) {
             if (!s || typeof s !== 'object') continue;
             const from = num(s.from), to = num(s.to);
@@ -509,11 +550,14 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
             end_ms = Math.min(end_ms, maxMs);
             if (end_ms <= start_ms) continue;
             const original = typeof s.text === 'string' ? s.text.trim() : '';
+            if (!original) throw notFound();   // a track with no captured source revision cannot be bound to the plan
             const seg = { start_ms, end_ms, text: translated,
                 speaker: typeof s.speaker === 'string' && s.speaker.trim() ? s.speaker.trim().slice(0, 120) : null };
-            if (original && original !== translated) seg.source_text = original;
+            if (original !== translated) seg.source_text = original;
             segments.push(seg);
+            captured.push({ start_ms: Math.round(from * 1000), end_ms: Math.round(to * 1000), text: original });
         }
+        if (!sameSourceRevision(captured, transcript.segments)) throw notFound();
         segments.sort(byStart);
         const durationMs = Number.isFinite(src.durationMs) && src.durationMs > 0 ? src.durationMs
             : Math.max(0, ...segments.map((s) => s.end_ms));

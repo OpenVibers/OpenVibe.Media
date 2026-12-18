@@ -20,7 +20,12 @@ is the same `404 resource.not_found`, and an unavailable/refusing AI source is `
 response is normalized to the transcript document's milliseconds and target-language `text` (with the original
 `source_text` when it differs). Access uses the same canonical object policy, current sharing decision, exact clip or
 recording source plan and post-read revalidation as `GET /v1/transcripts/:objectId`, and responses are
-`Cache-Control: private, no-store`.
+`Cache-Control: private, no-store`. A track is served only when its captured source captions (timing and original
+wording) exactly match the current authorised source plan, so a pre-trim clip translation or one from a changed joined
+recording is suppressed as missing until a fresh track exists. Media calls AI with its dedicated read grant
+(`ai.run.read`, namespace `media.captions`), the exact authorised object, and the verified viewer (owner, listed
+invitee or delegated service viewer); AI's narrow internal read contract accepts that only for stored translated
+captions, never stored audio descriptions or another caller.
 
 - **Where the words come from:** the owning app owns the transcript. For a recording Media asks the owning app's
   transcript source; for a clip cut from that recording the transcript is cut to the clip window in clip time; for a
