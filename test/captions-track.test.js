@@ -281,12 +281,27 @@ const crypto = require('crypto');
     assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`)).status, 404, 'a share lookup failure closes the warm cache');
     assert.deepStrictEqual(await captions.languagesForRecord('vod', record, { cookies: {}, app }), [], 'and the language probe');
     assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`, { cookie: `ov_token=${OWNER_JWT}` })).status, 200, 'the owner still reads (owner access needs no share)');
-    // Confirmed denial is not an outage (08:09): the share row answers naming someone else,
-    // so the object fallback must NOT rescue the claims owner the share just denied.
-    await db.run("UPDATE shares SET owner_subject = ?::jsonb WHERE service = 'media' AND kind = 'vod' AND resource_id = ?", [JSON.stringify({ type: 'user', id: 'usr_' + 'B'.repeat(26) }), String(privId)]);
-    assert.strictEqual((await get(`/v/${privId}/captions.vtt`, { cookie: `ov_token=${OWNER_JWT}` })).status, 404, 'a share denial is final: no object-owner fallback');
-    await db.run("UPDATE shares SET owner_subject = ?::jsonb WHERE service = 'media' AND kind = 'vod' AND resource_id = ?", [JSON.stringify({ type: 'user', id: 'usr_' + 'C'.repeat(26) }), String(privId)]);
     app.locals.sharing.shareOf = realShareOf;
+    // Confirmed denial is not an outage (08:09/08:21): with the REAL share lookup restored,
+    // the row answers naming someone else, so the object fallback must NOT rescue the claims
+    // owner the share just denied -- spy on the fallback's owner_subject read to prove it.
+    await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', ['usr_' + 'C'.repeat(26), privRecord.object_id]);
+    await db.run("UPDATE shares SET owner_subject = ?::jsonb WHERE service = 'media' AND kind = 'vod' AND resource_id = ?", [JSON.stringify({ type: 'user', id: 'usr_' + 'B'.repeat(26) }), String(privId)]);
+    const realGet = db.get;
+    let fallbackReads = 0;
+    db.get = async (...a) => { if (String(a[0]).includes('owner_subject FROM media_objects')) fallbackReads++; return realGet(...a); };
+    try {
+        assert.strictEqual((await get(`/v/${privId}/captions.vtt`, { cookie: `ov_token=${OWNER_JWT}` })).status, 404, 'a share denial is final: no object-owner fallback');
+    } finally { db.get = realGet; }
+    assert.strictEqual(fallbackReads, 0, 'the object-owner fallback was not consulted after a share denial');
+    await db.run("UPDATE shares SET owner_subject = ?::jsonb WHERE service = 'media' AND kind = 'vod' AND resource_id = ?", [JSON.stringify({ type: 'user', id: 'usr_' + 'C'.repeat(26) }), String(privId)]);
+    // Membership failure keeps the answered share row (08:21): canView throws, the owner
+    // named by the row still reads, and the audience is not discarded into the fallback.
+    const realCanView = app.locals.sharing.canView;
+    app.locals.sharing.canView = async () => { throw new Error('membership down'); };
+    try {
+        assert.strictEqual((await get(`/v/${privId}/captions.vtt`, { cookie: `ov_token=${OWNER_JWT}` })).status, 200, 'a membership outage does not discard the share row owner');
+    } finally { app.locals.sharing.canView = realCanView; }
     assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`)).status, 200, 'the restored lookup serves again');
 
     // Revocation DURING the awaited caption work (03:27): access is revalidated before
