@@ -9,10 +9,12 @@
  *
  * A frame is rebuilt at the requested elapsed object millisecond from the object's current source (VOD, clip or
  * native video), encoded as WebP q72 at most 640 px, cached under OBJECTS_PATH/.frames by canonical object and
- * current source generation, and re-authorized on every metadata/image/asset read. WebP is the default; JPEG and AVIF
- * are encoded and cached as separate format variants of the same authorized frame. Clips and recordings keep their
- * source policy. Concurrent requests for the same frame share one probe/extract; global work, memory and disk cache
- * bounds keep the on-demand path predictable. Active timeline recordings are deferred to the live timeline frame route.
+ * current source generation, and re-authorized on every metadata/image/asset read. Eligible raster still images
+ * share the same pipeline with one sample at elapsed zero (no fabricated duration). WebP is the default; JPEG and
+ * AVIF are encoded and cached as separate format variants of the same authorized frame. Clips and recordings keep
+ * their source policy. Concurrent requests for the same frame share one probe/extract; global work, memory and disk
+ * cache bounds keep the on-demand path predictable. Active timeline recordings are deferred to the live timeline
+ * frame route.
  */
 const fs = require('node:fs/promises');
 const fsSync = require('node:fs');
@@ -27,6 +29,7 @@ const sharp = require('sharp');
 
 const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 const LEAF = /^f[a-f0-9]{12}-[a-f0-9]{32}\.(?:webp|jpg|avif)$/;
+const STILL_MIME = /^image\/(?:png|jpe?g|webp|avif|gif|bmp|tiff?)$/;
 const MAX_AT_MS = 9007199254740991;
 const MAX_STRIP_WINDOW_MS = 4 * 3600 * 1000;
 const STRIP_BASELINE_MS = 5000;
@@ -74,6 +77,14 @@ function isVideoObject(obj) {
     if (!obj || obj.lifecycle_status !== 'ready') return false;
     if (['vod', 'clip', 'video'].includes(obj.kind)) return true;
     return String(obj.mime_type || '').toLowerCase().startsWith('video/');
+}
+
+function isStillImage(obj) {
+    return !!obj && obj.lifecycle_status === 'ready' && STILL_MIME.test(String(obj.mime_type || '').toLowerCase());
+}
+
+function isFrameObject(obj) {
+    return isVideoObject(obj) || isStillImage(obj);
 }
 
 function createFrameService({ database = db, objectAccess = access, deriveJobs = derive, config: cfg = config, maxDiskBytes = MAX_DISK_BYTES, maxDiskEntries = MAX_DISK_ENTRIES, stripBudgetMs = STRIP_BUDGET_MS } = {}) {
@@ -247,7 +258,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         if (!OBJECT.test(String(objectId || ''))) throw notFound();
         let obj;
         try { obj = await objectAccess.objectFor(objectId, principal); } catch { throw notFound(); }
-        if (!obj || !isVideoObject(obj) || await database.isSandboxTenant?.(obj.app_id)) throw notFound();
+        if (!obj || !isFrameObject(obj) || await database.isSandboxTenant?.(obj.app_id)) throw notFound();
         await sourcePolicy(obj, principal);
         return obj;
     }
@@ -293,6 +304,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
     }
 
     function frameResult(obj, atMs, width, height, leaf) {
+        const still = isStillImage(obj);
         return {
             object_id: obj.id,
             at_ms: atMs,
@@ -304,8 +316,8 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                 mime: mimeOfLeaf(leaf),
                 url: `/v1/frames/${obj.id}/assets/${leaf}`,
                 score: null,
-                reasons: ['rebuilt'],
-                source: 'vod_rebuilt',
+                reasons: still ? ['base'] : ['rebuilt'],
+                source: still ? 'sampled' : 'vod_rebuilt',
             },
         };
     }
@@ -343,9 +355,10 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         const dir = path.join(root(), '.work');
         await fs.mkdir(dir, { recursive: true });
         const tmp = path.join(dir, `frame-${crypto.randomUUID()}.png`);
+        const still = isStillImage(obj);
         try {
             const r = await deriveJobs.ffmpeg(['-y', '-nostdin', '-v', 'error', ...deriveJobs.inputArgs(source),
-                '-ss', (atMs / 1000).toFixed(3), '-i', source.input, '-frames:v', '1', '-an', '-sn', '-dn',
+                ...(still ? [] : ['-ss', (atMs / 1000).toFixed(3)]), '-i', source.input, '-frames:v', '1', '-an', '-sn', '-dn',
                 '-vf', 'scale=640:640:force_original_aspect_ratio=decrease', '-f', 'image2', '-c:v', 'png', tmp,
             ], { timeoutMs });
             const made = r.ok ? deriveJobs.existing(tmp) : null;
@@ -405,8 +418,12 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         const work = (async () => {
             // Probe and extraction share one deadline and happen once per coalesced miss; the cache is consulted before
             // any probe. Own work is awaited directly so the worker slot stays occupied until it really stops.
-            const { maxMs } = await probeOnce(obj, source, generation, left());
-            if (atMs >= maxMs) throw notAvailable('at_ms is outside the playable duration');
+            if (isStillImage(obj)) {
+                if (atMs !== 0) throw notAvailable('A still image has one frame at elapsed 0');
+            } else {
+                const { maxMs } = await probeOnce(obj, source, generation, left());
+                if (atMs >= maxMs) throw notAvailable('at_ms is outside the playable duration');
+            }
             const got = await extract(obj, atMs, source, generation, format, left());
             remember(key, got);
             return got;
@@ -541,8 +558,10 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         const source = await timedWait(deriveJobs.resolveSource(authorized).catch(() => null), left(), 'Frame strip could not resolve its source within the work budget');
         if (!source) throw vodGone();
         const generation = await timedWait(sourceGeneration(authorized, source), left(), 'Frame strip could not verify its source within the work budget');
+        const still = isStillImage(authorized);
         const step = Math.max(STRIP_BASELINE_MS, Math.ceil((toMs - fromMs) / limit));
         const timesFor = (maxMs) => {
+            if (still) return fromMs === 0 ? [0] : [];
             const out = [];
             for (let at = fromMs; at < toMs && out.length < limit; at += step) if (at < maxMs) out.push(at);
             return out;
@@ -576,7 +595,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         // An all-warm strip is served without entering the cold rebuild queue. The probe must already be cached for the
         // cadence to be known without doing cold worker work; a cold probe still runs inside the worker slot below.
         const probeKey = `${authorized.id}|${generation}`;
-        if (probes.has(probeKey)) {
+        if (!still && probes.has(probeKey)) {
             const warmBatch = makePinBatch();
             let warmAbandoned = false;
             let warmWork = null;
@@ -633,7 +652,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         // caller is answered within the deadline; if it abandons, the batch releases when the work eventually stops.
         const batch = makePinBatch();
         const work = limited(async () => {
-            const { maxMs } = await probeOnce(authorized, source, generation, left());
+            const maxMs = still ? Infinity : (await probeOnce(authorized, source, generation, left())).maxMs;
             const times = timesFor(maxMs);
             if (!times.length) throw notAvailable('The strip window has no frame inside the playable duration');
             const emitted = [];

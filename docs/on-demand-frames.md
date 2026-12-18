@@ -1,7 +1,10 @@
 # On-demand frames
 
 Every completed Media video object (a Live VOD, a clip or an uploaded/native video) can rebuild a frame at an
-elapsed object timestamp without pre-sampling the whole video:
+elapsed object timestamp without pre-sampling the whole video. Eligible raster still images (PNG, JPEG, WebP, AVIF,
+GIF, BMP, TIFF) use the same pipeline with one sample at elapsed `0` and no fabricated duration; any other `at_ms` is
+`404 frames.not_available`, and a strip includes that sample only when its half-open window starts at `0`. SVG and
+audio-only objects offer no frame:
 
 | Request | Answer |
 | --- | --- |
@@ -14,8 +17,10 @@ elapsed object timestamp without pre-sampling the whole video:
 frames.invalid_request`; `format` must be `webp`, `jpeg`/`jpg` or `avif`, otherwise 400 `frames.invalid_request`). The
 frame is extracted from the object's current source with FFmpeg at that timestamp and
 encoded with sharp; out-of-range times, audio-only sources and frames that cannot be decoded answer 404
-`frames.not_available`. An authorized object whose backing source is gone answers 410 `frames.vod_gone` unless the
-retained cached asset still exists.
+`frames.not_available`. A still image's one sample is metadata-valid with source `sampled` and reason `base`; its
+metadata, image bytes and strip reuse the same access, format, generation and retention rules as video frames. An
+authorized object whose backing source is gone answers 410 `frames.vod_gone` unless the retained cached asset still
+exists.
 
 Strips validate `from_ms` and `to_ms` as increasing safe integers inside a window of at most four hours, with the
 optional `limit` between 1 and 60 (default 30); malformed or out-of-range windows are 400 `frames.invalid_request`,
