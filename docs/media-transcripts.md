@@ -24,7 +24,7 @@ recording source plan and post-read revalidation as `GET /v1/transcripts/:object
 wording) exactly match the current authorised source plan, so a pre-trim clip translation or one from a changed joined
 recording is suppressed as missing until a fresh track exists; speaker attribution from the stored track is not
 verified against the owning app's current source revision and is returned as `null`. Media calls AI with its dedicated caption-read grant
-(`ai.captions.read`, namespace `media.captions`), the exact authorised object, and the verified viewer (owner, listed
+(`ai.run.read` scoped to namespace `media.captions` only), the exact authorised object, and the verified viewer (owner, listed
 invitee or delegated service viewer); AI's narrow internal read contract accepts that only for stored translated
 captions, never stored audio descriptions or another caller.
 

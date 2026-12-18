@@ -54,7 +54,7 @@ async function defaultFetchTranslation(objectId, lang, options = {}) {
                 _translationTokens = createServiceTokenClient({
                     tokenUrl: `${config.network.internalUrl}/oauth/token`,
                     clientId: ai.clientId || 'media', clientSecret: ai.clientSecret,
-                    audience: ai.audience || 'openvibe.ai', scope: 'ai.captions.read',
+                    audience: ai.audience || 'openvibe.ai', scope: 'ai.run.read',
                 });
             }
             const token = await _translationTokens.getToken();

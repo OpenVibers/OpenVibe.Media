@@ -65,10 +65,10 @@ const express = require('express');
                 if (String(req.headers['content-type'] || '').includes('application/x-www-form-urlencoded')) form = Object.fromEntries(new URLSearchParams(raw));
                 else { try { form = JSON.parse(raw || '{}'); } catch { /* */ } }
                 if (form.client_id !== 'media' || form.client_secret !== 'test-secret') return json(401, { error: 'invalid_client' });
-                if (form.audience !== 'openvibe.ai' || form.scope !== 'ai.captions.read') return json(400, { error: 'invalid_scope' });
+                if (form.audience !== 'openvibe.ai' || form.scope !== 'ai.run.read') return json(400, { error: 'invalid_scope' });
                 const t = Math.floor(Date.now() / 1000);
                 const token = serviceAuth.signServiceToken({
-                    iss: NETWORK, sub: 'svc:media', actor_type: 'service', aud: ['openvibe.ai'], cap: ['ai.captions.read'], ns: ['media.captions'],
+                    iss: NETWORK, sub: 'svc:media', actor_type: 'service', aud: ['openvibe.ai'], cap: ['ai.run.read'], ns: ['media.captions'],
                     iat: t, exp: t + 300, jti: 'tok_' + crypto.randomBytes(6).toString('hex'),
                 }, privateKey, { kid: 'tx-tr-1' });
                 return json(200, { access_token: token, token_type: 'Bearer', expires_in: 300 });
@@ -88,7 +88,7 @@ const express = require('express');
                 const call = { auth, claims, body, authorizedObject: req.headers['x-ov-media-authorized-object'] || null, viewer: req.headers['x-ov-viewer-subject'] || null };
                 aiCalls.push(call);
                 if (!claims || claims.actor_type !== 'service' || claims.sub !== 'svc:media'
-                    || !Array.isArray(claims.cap) || claims.cap.length !== 1 || claims.cap[0] !== 'ai.captions.read'
+                    || !Array.isArray(claims.cap) || claims.cap.length !== 1 || claims.cap[0] !== 'ai.run.read'
                     || !Array.isArray(claims.ns) || !claims.ns.includes('media.captions')) return json(401, { error: 'dedicated right-audience Media caption-read token required' });
                 if (aiMode === 'forbidden') return json(403, { error: 'media.not_readable' });
                 if (aiMode === 'not-found') return json(404, { error: 'not found' });
@@ -204,7 +204,7 @@ const express = require('express');
     assert.deepStrictEqual(call.body, { object_id: vodObj, lang: 'es', kind: 'captions' });
     assert.strictEqual(call.claims.aud.includes('openvibe.ai'), true, 'the AI hop uses an openvibe.ai audience service token');
     assert.strictEqual(call.claims.sub, 'svc:media');
-    assert.deepStrictEqual(call.claims.cap, ['ai.captions.read'], 'the dedicated Media caption-read grant is used');
+    assert.deepStrictEqual(call.claims.cap, ['ai.run.read'], 'the dedicated Media caption-read grant is used');
     assert.deepStrictEqual(call.claims.ns, ['media.captions'], 'the dedicated namespace is required');
     assert.strictEqual(call.authorizedObject, vodObj, 'the exact Media-authorised object rides to AI');
     assert.strictEqual(call.viewer, null, 'anonymous reads forward no viewer');
