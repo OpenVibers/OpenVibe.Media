@@ -605,7 +605,7 @@ async function countsMany(refs, { realFor = () => false } = {}) {
  * creator (the route allows it to a service or an admin only). `offset_days=N` moves the window N days back (the period
  * before); `by_day: true` adds `daily: [{ day, views, peak_concurrent, …real }]` for the same window and filters.
  */
-async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false, by_agent = false, by_hour = false, people = false, live_now = false } = {}) {
+async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false, by_agent = false, by_hour = false, by_kind = false, by_kind_real = null, people = false, live_now = false } = {}) {
     if (!['item', 'creator', 'site'].includes(scope)) return { error: 'views.scope' };
     const d = Math.max(1, Math.min(365, parseInt(days, 10) || 30));
     const shift = Math.max(0, Math.min(3650, parseInt(offset_days, 10) || 0));
@@ -657,6 +657,22 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     const totals = { views: n(totalsRow && totalsRow.views), peak_concurrent: totalsRow && totalsRow.live_peak != null ? n(totalsRow.live_peak) : null,
         ...(real ? realOfRow(totalsRow || {}) : {}) };
     const answer = { scope, id: id || null, days: d, from, to, real: !!real, rows: out, totals };
+    // By kind (12-17, plan views step 4: Report's by-kind breakdown): the same filtered days grouped by service and kind.
+    if (by_kind) {
+        const kindPeak = table === 'content_view_days' ? 'MAX(live_peak) AS live_peak' : 'NULL AS live_peak';
+        const kindRows = await db.all(
+            `SELECT service, kind, ${sumCols}, ${kindPeak} FROM ${table} WHERE ${where.join(' AND ')}
+             GROUP BY service, kind ORDER BY views DESC, service ASC, kind ASC LIMIT 50`,
+            params);
+        const showReal = by_kind_real != null ? !!by_kind_real && !!real : !!real;
+        answer.by_kind = kindRows.map((r) => ({
+            service: r.service,
+            kind: r.kind,
+            views: n(r.views),
+            peak_concurrent: r.live_peak == null ? null : n(r.live_peak),
+            ...(showReal ? realOfRow(r) : {}),
+        }));
+    }
     if (by_day) {
         const dayRows = await db.all(
             `SELECT day, ${sumCols}, ${peakCol} FROM ${table} WHERE ${where.join(' AND ')} GROUP BY day ORDER BY day ASC`,

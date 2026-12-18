@@ -3,8 +3,9 @@
  * Captions on the watch page (M31): Media serves AI's stored caption tracks (source +
  * translations) as same-origin WebVTT at /v/:id/captions.vtt?lang=xx, and the watch page
  * emits <track kind="subtitles"> only for languages AI reports. AI is stubbed in-process
- * (the real read is tested in OpenVibe.AI test/audio-lines.test.js): public items are
- * cacheable, a private item's track needs the owner's session forwarded to AI, and no
+ * (the real read is tested in OpenVibe.AI test/audio-lines.test.js): every answer is
+ * private/no-store, a private item's track needs the owner's verified session forwarded
+ * to AI, and no
  * stored track answers the same 404 as a missing media id.
  *
  *   node test/captions-track.test.js   (suite: pg-preload)
@@ -36,7 +37,7 @@ const http = require('http');
                 let b = {};
                 try { b = JSON.parse(body || '{}'); } catch { /* */ }
                 const auth = String(req.headers.authorization || '');
-                if (auth !== 'Bearer svc-token' && auth !== 'Bearer owner-token') return json(401, { code: 'token.invalid' });
+                if (auth !== 'Bearer svc-token' && auth !== 'Bearer owner-token'&& auth !== 'Bearer friend-token') return json(401, { code: 'token.invalid' });
                 const objectId = String(b.object_id || '');
                 if (privateObjects.has(objectId) && auth !== 'Bearer owner-token') return json(403, { code: 'media.not_readable' });
                 if (b.kind === 'descriptions') {
@@ -111,6 +112,7 @@ const http = require('http');
         }
         // Model Media's auth middleware: the owner's session cookie arrives as a verified user.
         if (req.cookies.ov_token === 'owner-token') { req.authType = 'user'; req.userId = 3; }
+        if (req.cookies.ov_token === 'friend-token') { req.authType = 'user'; req.userId = 7; }
         next();
     });
     app.use('/', require('../server/public/routes'));
@@ -131,7 +133,7 @@ const http = require('http');
     assert.ok(es.body.includes('Hola a todos'), 'the translation text is served');
     assert.ok(es.body.includes('[laughter]'), 'source-language sound cues ride in the translation too (Review 8)');
     assert.ok(!es.body.includes('The robot rolls in.'), 'scene prose does NOT pass itself off as translated');
-    assert.match(es.headers['cache-control'], /public/, 'a public track is cacheable');
+    assert.match(es.headers['cache-control'], /private, no-store/, 'even a public track answers private/no-store: no CDN copy outlives a revocation');
     const def = await get(`/v/${vodId}/captions.vtt`);
     assert.strictEqual(def.status, 200);
     assert.ok(def.body.includes('Hello everyone'), 'no lang asked serves the source track');
@@ -153,7 +155,14 @@ const http = require('http');
 
     // ── Private: nothing without the owner's session, forwarded to AI ──
     assert.strictEqual((await get(`/v/${privId}/captions.vtt`)).status, 404, 'a visitor never gets a private track');
-    assert.strictEqual((await get(`/v/${privId}/captions.vtt`, { cookie: 'ov_token=other-token' })).status, 404, 'another signed-in person does not either (AI refuses)');
+    assert.strictEqual((await get(`/v/${privId}/captions.vtt`, { cookie: 'ov_token=other-token' })).status, 404, 'an unverified cookie never passes the gate (presence is not authorization)');
+    assert.strictEqual((await get(`/v/${privId}/captions.vtt`, { cookie: 'ov_token=friend-token' })).status, 404, 'a verified non-owner is refused by AI, forwarded as that person');
+    const friendPublic = await get(`/v/${vodId}/captions.vtt?lang=es`, { cookie: 'ov_token=friend-token' });
+    assert.strictEqual(friendPublic.status, 200, 'a verified non-owner still reads a public track');
+    assert.match(friendPublic.headers['cache-control'], /private, no-store/, 'a person-authorized public answer is never shared-cacheable');
+    const stalePublic = await get(`/v/${vodId}/captions.vtt?lang=es`, { cookie: 'ov_token=other-token' });
+    assert.strictEqual(stalePublic.status, 200, 'a stale cookie no longer breaks a public track (service read instead)');
+    assert.match(stalePublic.headers['cache-control'], /private, no-store/, 'and answers uncacheable too');
     const owner = await get(`/v/${privId}/captions.vtt`, { cookie: 'ov_token=owner-token' });
     assert.strictEqual(owner.status, 200, 'the owner asks (forwarded) and gets it');
     assert.ok(owner.body.includes('Secret words'));
@@ -183,7 +192,9 @@ const http = require('http');
     await db.run("UPDATE media_objects SET review_status = 'pending' WHERE id = ?", [record.object_id]);
     assert.strictEqual((await db.getVodById(vodId)).visibility, 'public', 'the legacy row still says public and no share row exists');
     assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`)).status, 404, 'object in review: the warm VTT cache does not serve');
-    assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`, { cookie: 'ov_token=owner-token' })).status, 200, 'the owner still reads their own captions during review');
+    const ownerInReview = await get(`/v/${vodId}/captions.vtt?lang=es`, { cookie: 'ov_token=owner-token' });
+    assert.strictEqual(ownerInReview.status, 200, 'the owner still reads their own captions during review');
+    assert.match(ownerInReview.headers['cache-control'], /private, no-store/, 'the moderated-object owner answer is private/no-store');
     assert.deepStrictEqual(await captions.languagesForRecord('vod', record, { cookies: {}, app }), [], 'the probe refuses while the object is in review (lang cache bypassed)');
     await db.run("UPDATE media_objects SET review_status = 'clear' WHERE id = ?", [record.object_id]);
     assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`)).status, 200, 'a cleared review serves again');

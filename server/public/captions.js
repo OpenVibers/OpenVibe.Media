@@ -17,14 +17,17 @@
  * lifecycle or a deleted object closes its public presence however the legacy row and share read
  * (the objects/model.js public_url rule) — only owner access still serves. The audience
  * is computed before any cache serve; only an effective-public anonymous answer may use or
- * fill the shared cache, everything restricted or person-authorized is fetched fresh and
- * answered private, no-store. Sound descriptions ride inside the captions track (M34):
- *  the descriptions cues AI stored for the object merge in as "[laughter]"-style segments
- *  interleaved by time — the same treatment MediaHub's VOD captions get. Descriptions are
- *  stored only in the SOURCE language (Live writes them there), so they are always read in
- *  the track's source language: sound cues are language-neutral and merge into translations
- *  too, but scene prose merges only into the source track itself — prose must never pass
- *  itself off as translated. A descriptions miss never fails the captions themselves.
+ * fill the shared cache, everything restricted or person-authorized is fetched fresh. Every
+ * answer is private, no-store: no browser or CDN copy can outlive a revocation (the origin
+ * cache still coalesces AI reads for anonymous public items). Authorization is a verified
+ * user (auth middleware), never a cookie's mere presence. Sound descriptions ride inside
+ * the captions track (M34): the description cues AI stored for the object merge in as
+ * "[laughter]"-style segments interleaved by time — the same treatment MediaHub's VOD
+ * captions get. Descriptions are stored only in the SOURCE language (Live writes them
+ * there), so they are always read in the track's source language: sound cues are
+ * language-neutral and merge into translations too, but scene prose merges only into the
+ * source track itself — prose must never pass itself off as translated. A descriptions
+ * miss never fails the captions themselves.
  * Who may be served mirrors the bytes route: public/link anyone
  * with the URL, people only its list or the owner, private only the owner — by app key, user
  * JWT, signed URL, or a forwarded Network session AI itself accepts. Segment times are
@@ -79,10 +82,26 @@ async function effectiveAudience(kind, record, req) {
     return { audience, onList: !!onList, ownerAccess: ownerAccessOf(record, req, kind) };
 }
 
+// A verified person: Media's auth middleware accepted the session cookie (authType user
+// with a user id). A raw cookie's mere presence is never authorization (dot review): an
+// expired or foreign token must not pass the gate on its say-so.
+function verifiedUserOf(req) {
+    return !!(req && req.authType === 'user' && req.userId != null);
+}
+
+/** Anonymous eligibility for the shared (origin) cache: no credentials of any kind rode
+ *  along — no session cookie, no verified user, no app auth, no forwarded share claims.
+ *  Only then may a serve use or fill the shared cache (dot review: the owner asking with
+ *  a JWT header must not produce a publicly cacheable answer). */
+function anonymousEligible(req) {
+    return !cookieToken(req) && !verifiedUserOf(req)
+        && !(req && req.authType === 'app') && !(req && req.shareClaims);
+}
+
 function mayServeTrack(gate, req) {
     if (gate.audience === 'public' || gate.audience === 'link') return true;
     if (gate.audience === 'people') return gate.onList || gate.ownerAccess;
-    return gate.ownerAccess || !!cookieToken(req);   // private: AI accepts or refuses the forwarded session
+    return gate.ownerAccess || verifiedUserOf(req);   // private: a verified person, then AI accepts or refuses the forwarded session
 }
 
 /** Is a non-owner read barred by the CURRENT Media object right now (Reviews 6-7)?
@@ -128,7 +147,7 @@ function aiBase() {
 /** The viewer's own session forwarded (AI checks readability as that person), else Media's
  *  service token (the orientation detector's pattern). Null when neither exists. */
 async function aiHeaders(req, opts) {
-    const person = opts && opts.serviceOnly ? null : cookieToken(req);
+    const person = (opts && opts.serviceOnly) || !verifiedUserOf(req) ? null : cookieToken(req);
     if (person) return { Authorization: `Bearer ${person}` };
     try {
         const config = require('../config');
@@ -228,7 +247,7 @@ async function languagesForRecord(kind, record, req) {
     const gate = await effectiveAudience(kind, record, req);
     if (!mayServeTrack(gate, req)) return [];
     if (await objectBlocksAnon(record, gate.ownerAccess)) return [];
-    const mayUseCache = gate.audience === 'public' && !cookieToken(req);
+    const mayUseCache = gate.audience === 'public' && anonymousEligible(req);
     const key = objectId;
     if (mayUseCache) {
         const hit = _langCache.get(key);
@@ -269,7 +288,7 @@ async function handle(kind, req, res) {
     if (await objectBlocksAnon(record, gate.ownerAccess)) return notFound(res);
 
     let lang = cleanLang(req.query && req.query.lang);
-    const mayUseCache = gate.audience === 'public' && !cookieToken(req);
+    const mayUseCache = gate.audience === 'public' && anonymousEligible(req);
     const cacheKeyFor = (l) => `${record.object_id}:${l}`;
     if (!lang) {
         // No language asked: the source track AI reports, nothing invented.
@@ -280,10 +299,10 @@ async function handle(kind, req, res) {
     }
     if (mayUseCache) {
         const hit = _cache.get(cacheKeyFor(lang));
-        if (hit && Date.now() - hit.at < CACHE_TTL_MS) return send(res, hit.vtt, true);   // cache serves only exist on the public-anon path
+        if (hit && Date.now() - hit.at < CACHE_TTL_MS) return send(res, hit.vtt);   // cache serves only exist on the public-anon path
         if (_inFlight.has(cacheKeyFor(lang))) {
             const vtt = await _inFlight.get(cacheKeyFor(lang));
-            return vtt ? send(res, vtt, true) : notFound(res);
+            return vtt ? send(res, vtt) : notFound(res);
         }
     }
     const pending = (async () => {
@@ -310,13 +329,13 @@ async function handle(kind, req, res) {
         }
         _cache.set(cacheKeyFor(lang), { at: Date.now(), vtt });
     }
-    return send(res, vtt, mayUseCache);
+    return send(res, vtt);
 }
 
-function send(res, vtt, cachePublic) {
+function send(res, vtt) {
     res.set({
         'Content-Type': 'text/vtt; charset=utf-8',
-        'Cache-Control': cachePublic ? 'public, max-age=60' : 'private, no-store',
+        'Cache-Control': 'private, no-store',
         'X-Content-Type-Options': 'nosniff',
     });
     return res.send(vtt);
