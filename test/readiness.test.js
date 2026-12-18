@@ -259,6 +259,16 @@ const http = require('http');
         res = await get('/api/v1/games/vods/1', key);
         assert.strictEqual(res.json().content_revision, null, 'the basis file changed after hashing: withhold until re-verified');
         fs.unlinkSync(tmpFile);
+        // The row's legacy copy (14:20): verified canonical, but the resolver can
+        // synthesize the row's storage copy as present with no proving location.
+        await setBasis(null);
+        await db.run("UPDATE vods SET storage_provider = 'r2', storage_key = 'legacy/vod1.mp4' WHERE id = 1");
+        res = await get('/api/v1/games/vods/1', key);
+        assert.strictEqual(res.json().content_revision, null, 'an unproven legacy row copy can be selected: no stamp');
+        await model.upsertLocation(oid1, { provider: 'r2', bucket: 'bucket', key: 'legacy/vod1.mp4', state: 'present', size_bytes: curObj.size_bytes, checksum: newHash, verified: true });
+        res = await get('/api/v1/games/vods/1', key);
+        assert.strictEqual(res.json().content_revision, revReplaced, 'the legacy copy proven issues again');
+        await db.run("UPDATE vods SET storage_provider = NULL, storage_key = NULL WHERE id = 1");
         console.log('✅ v1 VOD/clip JSON and v2 object JSON carry readiness (existing fields unchanged)');
 
         const hasPlayer = (html) => /<video[\s>]/.test(html);

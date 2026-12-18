@@ -122,6 +122,14 @@ async function vodPublic(vod, { readiness = false, revision = false, hls, counts
                 const present = locs.filter(l => l.state === 'present');
                 const canon = locs.find(l => l.provider === obj.canonical_provider && (obj.canonical_key == null || l.key === obj.canonical_key));
                 servedProven = proven(canon) && present.every(proven);
+                if (servedProven && vod.storage_key && vod.storage_provider && vod.storage_provider !== 'local'
+                    && !(vod.storage_provider === obj.canonical_provider && vod.storage_key === obj.canonical_key)) {
+                    // The row's own legacy copy: the placement resolver synthesizes it as
+                    // present (servable) when its location is pending or has no row at
+                    // all, so it must prove itself like every other selectable copy.
+                    const legacy = locs.find(l => l.provider === vod.storage_provider && l.key === vod.storage_key);
+                    if (!proven(legacy)) servedProven = false;
+                }
                 if (servedProven) {
                     const candidates = [require('./vod-storage').localPathForVod(vod), vod.file_path].filter(Boolean);
                     const onDisk = candidates.find(p => fs.existsSync(p));
