@@ -77,7 +77,7 @@ const express = require('express');
     });
     const accessPrincipal = async (req) => {
         const who = req.get('x-test-viewer');
-        if (who === 'owner') return { type: 'user', subject: OWNER, key: OWNER };
+        if (who === 'owner' || req.get('Authorization') === 'Bearer owner-token') return { type: 'user', subject: OWNER, key: OWNER };
         if (who === 'friend') return { type: 'user', subject: FRIEND, key: FRIEND };
         if (who === 'staff') return { type: 'user', subject: STRANGER, key: STRANGER, staff: true };
         return { type: 'anonymous' };
@@ -356,24 +356,44 @@ const express = require('express');
         const upstreamRequests = [];
         let mode = 'good';
         const chunkObjects = new Map();
-        const upstream = http.createServer((req, res) => {
+        const upstream = http.createServer(async (req, res) => {
             const u = new URL(req.url, 'http://upstream');
             upstreamRequests.push({ path: u.pathname, query: u.search, auth: req.headers.authorization || null });
             if (u.pathname !== '/api/chat-ai/vod-transcripts') { res.writeHead(404, { 'content-type': 'application/json' }); return res.end('{"error":"not found"}'); }
             const ids = String(u.searchParams.get('ids') || '').split(',').map(Number).filter(Number.isFinite);
             const transcripts = {};
+            if (ids.length && ids.every((id) => chunkObjects.has(id))) {
+                for (const id of ids) transcripts[id] = { object_id: chunkObjects.get(id), segments: [{ start: 0, end: 1, text: `Part ${id}.` }], events: [] };
+                res.writeHead(200, { 'content-type': 'application/json' });
+                return res.end(JSON.stringify({ transcripts }));
+            }
+            // The real Live route contract: ask Media's real access-decision route as the forwarded viewer, and return
+            // exactly the physical object ids Media allowed. The ordinary VOD page API is never called.
+            const auth = req.headers.authorization || null;
+            const accessRes = await fetch(`${base}/api/v1/transcripts/access`, {
+                method: 'POST', headers: { 'content-type': 'application/json', ...(auth ? { Authorization: auth } : {}) },
+                body: JSON.stringify({ objects: ids.map((id) => ({ legacy_ref: `legacy:live:vod:${id}` })) }),
+            });
+            const accessBody = await accessRes.json().catch(() => null);
+            const results = accessBody && Array.isArray(accessBody.results) ? accessBody.results : [];
+            const allowed = new Map();
+            ids.forEach((id, i) => {
+                const r = results[i], ref = `legacy:live:vod:${id}`;
+                if (r && r.allowed === true && r.app_id === 'live' && r.kind === 'vod' && r.legacy_ref === ref && r.object_id) allowed.set(id, r.object_id);
+            });
             for (const id of ids) {
-                if (chunkObjects.has(id)) transcripts[id] = { object_id: chunkObjects.get(id), segments: [{ start: 0, end: 1, text: `Part ${id}.` }], events: [] };
-                if (id === v1) transcripts[id] = { object_id: vodObj, segments: [{ start: 1, end: 2, text: 'Public line.' }], events: [] };
-                if (id === priv && req.headers.authorization === 'Bearer owner-token') {
+                const oid = allowed.get(id);
+                if (!oid) continue;
+                if (id === v1) transcripts[id] = { object_id: oid, segments: [{ start: 1, end: 2, text: 'Public line.' }], events: [] };
+                if (id === priv) {
                     transcripts[id] = mode === 'good'
-                        ? { object_id: privObj, segments: [{ start: 1, end: 3, text: 'Owner private words.' }], events: [] }
+                        ? { object_id: oid, segments: [{ start: 1, end: 3, text: 'Owner private words.' }], events: [] }
                         : mode === 'wrong'
                             ? { object_id: vodObj, segments: [{ start: 1, end: 3, text: 'Wrong object words.' }], events: [] }
-                            : { object_id: privObj, segments: [{ start: 25, end: 30, text: 'Out of bounds words.' }], events: [] };
+                            : { object_id: oid, segments: [{ start: 25, end: 30, text: 'Out of bounds words.' }], events: [] };
                 }
             }
-            res.writeHead(200, { 'content-type': 'application/json' });
+            res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'private, no-store' });
             res.end(JSON.stringify({ transcripts }));
         });
         await new Promise((ok) => upstream.listen(0, '127.0.0.1', ok));
