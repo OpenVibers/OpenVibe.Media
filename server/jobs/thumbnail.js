@@ -65,7 +65,8 @@ async function resolveSource(kind, row, target, virtual) {
     if (direct) {
         if (direct.kind === 'file' ? healthOk(target) && fileUsable(direct.value) : healthOk(target)) return { source: direct, row: target };
     }
-    if (isRemoteRow(target) || !healthOk(target)) return null;
+    // A missing or zero-byte original may still have a healthy sibling part; keep looking before giving up.
+    if (isRemoteRow(target)) return null;
     // A clip's window belongs to its own file. Never treat a sibling recording part as the clip's VOD source: a
     // materialized clip would use its own id as a VOD id, and a virtual clip would seek to the wrong place.
     if (kind === 'clip') return null;
