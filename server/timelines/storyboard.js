@@ -74,7 +74,10 @@ function vttFor(objectId, layout, plan) {
         if (black.has(i)) continue;   // a filled-black tile is a gap, not a preview (08:48)
         const x = (i % layout.columns) * layout.tile_width;
         const y = Math.floor(i / layout.columns) * layout.tile_height;
-        lines.push(`${ts(i * layout.interval_seconds * 1000)} --> ${ts((i + stride) * layout.interval_seconds * 1000)}`);
+        // A sampled cue must not span a known missing tile (08:58): clip it at the hole.
+        let endIdx = i + stride;
+        for (let j = i + 1; j < endIdx; j++) if (black.has(j)) { endIdx = j; break; }
+        lines.push(`${ts(i * layout.interval_seconds * 1000)} --> ${ts(endIdx * layout.interval_seconds * 1000)}`);
         lines.push(`/v1/timelines/${objectId}/sprite.jpg#xywh=${x},${y},${layout.tile_width},${layout.tile_height}`);
         lines.push('');
     }
@@ -88,7 +91,11 @@ async function spriteReadable(objectId) {
     const loc = (await model.listLocations(sp.object.id).catch(() => []))
         .find((l) => l.provider === 'local' && l.state === 'present');
     if (!loc || !loc.key) return false;
-    try { return (await fs.stat(loc.key)).size > 0; } catch { return false; }
+    // Stat alone is not readability (08:58): a file that cannot be opened must not advertise.
+    let handle = null;
+    try { handle = await fs.open(loc.key, 'r'); return (await handle.stat()).size > 0; }
+    catch { return false; }
+    finally { if (handle) await handle.close().catch(() => {}); }
 }
 
 /**

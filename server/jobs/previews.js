@@ -155,6 +155,26 @@ function markBlack(dir, black, i) {
     black.add(i);
     try { fs.writeFileSync(blackSidecar(dir), JSON.stringify([...black].sort((a, b) => a - b))); } catch { /* the marks are best-effort */ }
 }
+function clearBlack(dir, black, i) {
+    if (!black.delete(i)) return;
+    try { fs.writeFileSync(blackSidecar(dir), JSON.stringify([...black].sort((a, b) => a - b))); } catch { /* best-effort */ }
+}
+
+/** Which slots actually decoded (08:58): a retry counts only these as decoded frames, so its
+ *  own black placeholders can never inflate the count into publishing an all-black sheet.
+ *  Real dark footage counts -- the decode succeeded, whatever the pixels look like. */
+const decodedSidecar = (dir) => path.join(dir, 'decoded-tiles.json');
+function loadDecoded(dir) {
+    try {
+        const arr = JSON.parse(fs.readFileSync(decodedSidecar(dir), 'utf8'));
+        return new Set(Array.isArray(arr) ? arr.filter((n) => Number.isInteger(n) && n >= 0) : []);
+    } catch { return new Set(); }
+}
+function saveDecoded(dir, decoded) {
+    try { fs.writeFileSync(decodedSidecar(dir), JSON.stringify([...decoded].sort((a, b) => a - b))); } catch { /* best-effort */ }
+}
+function markDecoded(dir, decoded, i) { decoded.add(i); saveDecoded(dir, decoded); }
+function clearDecoded(dir, decoded, i) { if (decoded.delete(i)) saveDecoded(dir, decoded); }
 
 /** A frame that cannot be read (a gap in a recording) is black rather than failing the sheet. */
 async function blackTile(file, layout, ctx) {
@@ -199,15 +219,22 @@ async function runSeekSprite(job, ctx, src, p) {
     const layout = p.times ? framesLayout(duration, p) : spriteLayout(duration, p);
     const dir = d.workDir(job.id);
     const black = loadBlack(dir);
+    const decodedSet = loadDecoded(dir);
     const tile = tileFilter(layout);
     for (let i = 0; i < layout.count; i++) {
         if (ctx.signal.aborted) throw ctx.signal.reason || new Error('aborted');
         const frame = path.join(dir, `f${String(i).padStart(4, '0')}.jpg`);
-        if (d.existing(frame)) continue;
+        // A frame on disk stands only when a decode produced it or it is a marked
+        // placeholder (08:58); anything else is decoded again rather than trusted.
+        if (d.existing(frame) && (decodedSet.has(i) || black.has(i))) continue;
         const at = sampleAt(layout, duration, i);
         const r = await d.ffmpeg(['-y', '-nostdin', '-v', 'error', ...d.inputArgs(source), '-ss', String(Math.max(0, at).toFixed(3)), '-i', source.input,
             '-frames:v', '1', '-vf', tile, '-q:v', '5', frame], { signal: ctx.signal, timeoutMs: 5 * 60 * 1000 });
-        if (!r.ok || !d.existing(frame)) { await blackTile(frame, layout, ctx); markBlack(dir, black, i); }
+        if (!r.ok || !d.existing(frame)) { await blackTile(frame, layout, ctx); markBlack(dir, black, i); clearDecoded(dir, decodedSet, i); }
+        else { markDecoded(dir, decodedSet, i); clearBlack(dir, black, i); }
+    }
+    if (![...decodedSet].some((i) => i < layout.count && !black.has(i))) {
+        throw new JobError('segment_unreadable', 'No frame could be read from the source; a retry may read it', { retryAfterS: 1800 });
     }
     return finishSprite({ src, job, ctx, dir, layout, duration, black });
 }
@@ -311,6 +338,7 @@ async function runTimelineSprite(job, ctx, src, p, rows, segs) {
     const layout = p.times ? framesLayout(duration, p) : spriteLayout(duration, p);
     const dir = d.workDir(job.id);
     const black = loadBlack(dir);
+    const decodedSet = loadDecoded(dir);
     // Each init segment is read once and prepended to the pieces that decode with it; a media segment alone is not
     // playable. A materialized clip's edges name their own init (initRowFor), the interior uses the seq 0 init.
     const initBodies = new Map();
@@ -353,7 +381,8 @@ async function runTimelineSprite(job, ctx, src, p, rows, segs) {
         for (let i = 0; i < layout.count; i++) {
             if (ctx.signal.aborted) throw ctx.signal.reason || new Error('aborted');
             const frame = path.join(dir, `f${String(i).padStart(4, '0')}.jpg`);
-            if (d.existing(frame)) { decoded++; continue; }
+            if (d.existing(frame) && decodedSet.has(i) && !black.has(i)) { decoded++; continue; }
+            if (d.existing(frame) && black.has(i)) continue;
             const at = sampleAt(layout, duration, i);
             const row = await timeline.segmentAt(src.id, timeline.SOURCE, Math.max(0, at) * 1000);
             let ok = false;
@@ -371,8 +400,8 @@ async function runTimelineSprite(job, ctx, src, p, rows, segs) {
                     ok = r.ok && d.existing(frame);
                 }
             }
-            if (ok) decoded++;
-            else { await blackTile(frame, layout, ctx); markBlack(dir, black, i); }
+            if (ok) { decoded++; markDecoded(dir, decodedSet, i); clearBlack(dir, black, i); }
+            else { await blackTile(frame, layout, ctx); markBlack(dir, black, i); clearDecoded(dir, decodedSet, i); }
         }
         if (!decoded) throw new JobError('segment_unreadable', 'No frame could be read from the timeline segments; a retry reads the durable copies', { retryAfterS: 1800 });
         return await finishSprite({ src, job, ctx, dir, layout, duration, black });

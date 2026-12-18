@@ -66,6 +66,11 @@ const path = require('node:path');
     await giveSprite(unreadable, LAYOUT6, { withLocation: false });
     const gappy = await makeObject('public', 71);
     await giveSprite(gappy, { ...LAYOUT6, black_tiles: [1, 2] });
+    const holed = await makeObject('public', 71);
+    await giveSprite(holed, { count: 30, interval_seconds: 2.4, columns: 10, rows: 3, tile_width: 160, tile_height: 90, black_tiles: [4] });
+    const locked = await makeObject('public', 71);
+    await giveSprite(locked, LAYOUT6);
+    fs.chmodSync(path.join(tmp, `sprite-${locked}.jpg`), 0o000);
 
     const service = createTimelineService({
         store: createStore(),
@@ -109,6 +114,17 @@ const path = require('node:path');
     const gvtt = await service.storyboard(gappy, anon);
     assert.ok(!gvtt.includes('00:00:06.000 -->') && !gvtt.includes('00:00:12.000 -->'), 'no cues for the filled-black tiles');
     assert.ok(gvtt.includes('00:00:18.000 -->') && gvtt.includes('#xywh=480,0,160,90'), 'the next real tile still cues at its true place');
+
+    // A sampled cue is clipped at a known hole inside its stride (08:58): tile 3's cue
+    // ends where black tile 4 begins, instead of spanning across it.
+    const hvtt = await service.storyboard(holed, anon);
+    assert.ok(hvtt.includes('00:00:07.200 --> 00:00:09.600'), 'the cue before the hole clips at the hole');
+    assert.ok(!hvtt.includes('00:00:07.200 --> 00:00:14.400'), 'no cue spans the missing tile');
+
+    // A sheet that stats but cannot be opened is not advertised (08:58).
+    assert.strictEqual((await service.snapshot(locked, anon)).thumbnails, null, 'an unopenable sheet is not advertised');
+    await assert.rejects(() => service.storyboard(locked, anon), (e) => e.status === 404, 'no storyboard for an unopenable sheet');
+    fs.chmodSync(path.join(tmp, `sprite-${locked}.jpg`), 0o644);
 
     // An http public origin never advertises (the contract is https only).
     const httpService = createTimelineService({
