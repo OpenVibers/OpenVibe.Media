@@ -190,6 +190,7 @@ router.get('/aggregate', async (req, res) => {
     if (real || liveNow) res.set('Vary', 'Origin, Authorization');
     const out = await views.aggregate({
         real,
+        wiki_allowed: !!(caller && (caller.admin || isWikiService(caller))),
         scope,
         id,
         creator,

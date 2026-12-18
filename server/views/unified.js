@@ -608,7 +608,7 @@ async function countsMany(refs, { realFor = () => false } = {}) {
  * creator (the route allows it to a service or an admin only). `offset_days=N` moves the window N days back (the period
  * before); `by_day: true` adds `daily: [{ day, views, peak_concurrent, …real }]` for the same window and filters.
  */
-async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false, by_agent = false, by_hour = false, by_kind = false, by_kind_real = null, people = false, live_now = false } = {}) {
+async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false, by_agent = false, by_hour = false, by_kind = false, by_kind_real = null, people = false, live_now = false, wiki_allowed = false } = {}) {
     if (!['item', 'creator', 'site'].includes(scope)) return { error: 'views.scope' };
     const d = Math.max(1, Math.min(365, parseInt(days, 10) || 30));
     const shift = Math.max(0, Math.min(3650, parseInt(offset_days, 10) || 0));
@@ -631,6 +631,10 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         if (item_id != null && item_id !== '') { where.push('item_id = ?'); params.push(String(item_id)); }
     }
     if (owner) { where.push('creator_subject = ?'); params.push(owner); }
+    // Restricted Wiki real numbers: exclude wiki rows before any aggregation (including historical creator attribution)
+    // unless the caller is the trusted Wiki service or an admin.
+    const excludeWiki = !!real && !wiki_allowed;
+    if (excludeWiki) where.push("service <> 'wiki'");
     const group = scope === 'item' ? 'service, kind, item_id' : scope === 'creator' ? 'creator_subject' : 'site';
     const select = scope === 'item'
         ? 'service, kind, item_id, MAX(site) AS site, MAX(creator_subject) AS creator'
@@ -695,6 +699,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         const bp = [from, to];
         if (oneItem) { bw.push('service = ?', 'kind = ?', 'item_id = ?'); bp.push(String(service || ''), String(kind || ''), String(id || '')); }
         else { bw.push('creator_subject = ?'); bp.push(String(id)); }
+        if (excludeWiki) bw.push("service <> 'wiki'");
         const botRows = await db.all(
             `SELECT agent, SUM(views) AS views FROM content_view_bot_days WHERE ${bw.join(' AND ')} GROUP BY agent ORDER BY SUM(views) DESC, agent ASC LIMIT 20`,
             bp);
@@ -711,6 +716,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
             hw.push('service = ?', 'kind = ?', 'item_id = ?');
             hp.push(String(service || ''), String(kind || ''), String(id || ''));
         } else { hw.push('creator_subject = ?'); hp.push(String(id)); }
+        if (excludeWiki) hw.push("service <> 'wiki'");
         const hourRows = await db.all(
             `SELECT hour, SUM(views) AS views, SUM(engaged) AS engaged FROM content_view_hours WHERE ${hw.join(' AND ')} GROUP BY hour`,
             hp);
@@ -737,7 +743,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
                         SUM(CASE WHEN first_ms >= ? AND first_ms < ? THEN 1 ELSE 0 END) AS new_people,
                         SUM(CASE WHEN chat_ms >= ? AND chat_ms < ? THEN 1 ELSE 0 END) AS chatters
                  FROM content_view_actors
-                 WHERE service = ? AND kind = ? AND item_id = ? AND last_view_ms >= ? AND last_view_ms < ?`,
+                 WHERE service = ? AND kind = ? AND item_id = ? AND last_view_ms >= ? AND last_view_ms < ?${excludeWiki ? " AND service <> 'wiki'" : ''}`,
                 [fromMs, toMs, fromMs, toMs, String(service || ''), String(kind || ''), String(id || ''), fromMs, toMs]);
         } else if (networkCreator) {
             const aw = ['1 = 1'];
@@ -745,6 +751,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
             if (service) { aw.push('a.service = ?'); ap.push(String(service)); }
             if (kind) { aw.push('a.kind = ?'); ap.push(String(kind)); }
             if (item_id != null && item_id !== '') { aw.push('a.item_id = ?'); ap.push(String(item_id)); }
+            if (excludeWiki) aw.push("a.service <> 'wiki'");
             row = await db.get(
                 `WITH actors AS (
                      SELECT a.actor, MIN(a.first_ms) AS first_ms,
@@ -762,7 +769,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         } else {
             row = await db.get(
                 `WITH creator_items AS (
-                     SELECT DISTINCT service, kind, item_id FROM content_view_days WHERE creator_subject = ?
+                     SELECT DISTINCT service, kind, item_id FROM content_view_days WHERE creator_subject = ?${excludeWiki ? " AND service <> 'wiki'" : ''}
                  ), actors AS (
                      SELECT a.actor, MIN(a.first_ms) AS first_ms,
                             MAX(CASE WHEN a.last_view_ms >= ? AND a.last_view_ms < ? THEN 1 ELSE 0 END) AS seen,
@@ -797,10 +804,11 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         const ap = [];
         let join = '';
         if (oneCreator || owner) {
-            join = `JOIN (SELECT DISTINCT service, kind, item_id FROM content_view_days WHERE creator_subject = ?) ci
+            join = `JOIN (SELECT DISTINCT service, kind, item_id FROM content_view_days WHERE creator_subject = ?${excludeWiki ? " AND service <> 'wiki'" : ''}) ci
                     ON ci.service = a.service AND ci.kind = a.kind AND ci.item_id = a.item_id`;
             ap.push(oneCreator ? String(id) : owner);
         }
+        if (excludeWiki) aw.push("a.service <> 'wiki'");
         ap.push(Date.now() - LIVE_WINDOW_MS);
         if (oneItem) {
             aw.push('a.service = ?', 'a.kind = ?', 'a.item_id = ?');

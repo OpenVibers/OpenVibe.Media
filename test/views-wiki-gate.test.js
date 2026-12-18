@@ -95,6 +95,35 @@ const http = require('http');
         assert.strictEqual((await get('/counts?service=network&kind=feed&id=p:wiki-gate&real=1', CREATOR)).json.counts.real.watched, 1);
         assert.strictEqual((await get('/counts?service=network&kind=feed&id=p:wiki-gate&real=1', OTHER_SERVICE)).json.counts.real.watched, 1);
 
+        // Historical Wiki attribution (written before creator attribution was ignored) must not leak into mixed-service
+        // creator rollups or breakdowns for callers without the Wiki service gate.
+        const raw = db.getDb();
+        for (const table of ['content_view_counts', 'content_view_days', 'content_view_site_days']) {
+            await raw.prepare(`UPDATE ${table} SET creator_subject = ? WHERE service = 'wiki'`).run(CREATOR_SUB);
+        }
+        const creatorAgg = `/aggregate?scope=creator&id=${CREATOR_SUB}&days=7&real=1&by_kind=1&by_day=1`;
+        for (const [name, token] of [['another service', OTHER_SERVICE], ['creator person', CREATOR]]) {
+            const a = await get(creatorAgg, token);
+            assert.strictEqual(a.status, 200);
+            assert.strictEqual(a.json.totals.views, 1, `${name}: historical Wiki rows are excluded from creator totals`);
+            assert.strictEqual(a.json.rows.reduce((n, r) => n + r.views, 0), 1, `${name}: only the non-Wiki item remains`);
+            assert.ok(a.json.by_kind.length === 1 && a.json.by_kind[0].service === 'network', `${name}: no Wiki row in mixed by_kind`);
+            assert.strictEqual(a.json.daily.reduce((n, r) => n + r.views, 0), 1, `${name}: historical Wiki views are not in the daily breakdown`);
+        }
+        const trusted = await get(creatorAgg, WIKI);
+        assert.strictEqual(trusted.json.totals.views, 2, 'svc:wiki includes the historical Wiki row');
+        assert.ok(trusted.json.by_kind.some((r) => r.service === 'wiki'), 'svc:wiki sees the Wiki breakdown row');
+        assert.ok(trusted.json.by_kind.some((r) => r.service === 'network'), 'and the other service row');
+        assert.strictEqual((await get(creatorAgg, ADMIN)).json.totals.views, 2, 'an admin also includes the Wiki row');
+
+        const siteByKind = '/aggregate?scope=site&days=7&real=1&by_kind=1';
+        const otherSite = await get(siteByKind, OTHER_SERVICE);
+        assert.strictEqual(otherSite.json.totals.views, 1, 'mixed-service site totals exclude Wiki rows for another service');
+        assert.ok(!otherSite.json.by_kind.some((r) => r.service === 'wiki'), 'mixed-service by_kind excludes Wiki rows');
+        const wikiSite = await get(siteByKind, WIKI);
+        assert.strictEqual(wikiSite.json.totals.views, 2);
+        assert.ok(wikiSite.json.by_kind.some((r) => r.service === 'wiki'), 'svc:wiki sees Wiki rows in site breakdowns');
+
         console.log('views wiki gate: creator attribution ignored and real reads limited to svc:wiki/admin');
     } finally {
         await new Promise((resolve) => server.close(resolve));
