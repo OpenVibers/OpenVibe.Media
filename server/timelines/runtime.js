@@ -15,6 +15,6 @@ function createRuntime({ config, recorder, enabled = process.env.MEDIA_TIMELINE_
     const service = createTimelineService({ config: cfg, publisher, store, previews: (object) => require('./storyboard').spritePreview(object, cfg.publicUrl) });
     const clip = enabled && createDefaultUtcClipService(service);
     if (clip) require('../jobs/queue').register('clip.utc', clip.jobSpec);
-    return { publisher, service, routes: createRoutes({ service, clip }) };
+    return { publisher, service, clip, routes: createRoutes({ service, clip }) };
 }
 module.exports = { createRuntime };

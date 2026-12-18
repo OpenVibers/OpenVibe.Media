@@ -357,9 +357,14 @@ const ready = (async () => {
     timeline.publisher.start();
     if (!drill.enabled && process.env.MEDIA_TIMELINE_ENABLED === '1' && process.env.MEDIA_BROADCAST_READ_ENABLED === '1') {
         const broadcastReads = require('./broadcasts/read-routes');
+        const eventSecret = process.env.MEDIA_BROADCAST_EVENTS_SECRET || null;
+        const broadcastService = broadcastReads.createReadService({ eventSecret });
+        const timelineClip = require('./broadcasts/timeline-clip-tool').createTimelineClipTool({
+            reads: broadcastService, clip: timeline.clip,
+        });
         app.use(broadcastReads.createRoutes({ verify: userAuthClient.verify, delegatedVerify: userAuthClient.verifyDelegated,
             origin: new URL(config.publicUrl).origin, enabled: broadcastReads.enabledBy(process.env),
-            eventSecret: process.env.MEDIA_BROADCAST_EVENTS_SECRET || null }));
+            service: broadcastService, eventSecret, extraTools: [timelineClip] }));
     }
     app.use('/api/v1/:app/clips', require('./vod/clips-routes'));
     app.use('/api/v1/:app/files', require('./files/routes'));
