@@ -6,6 +6,7 @@ const access = require('../timelines/access');
 const { createTranscriptService } = require('./service');
 
 const OBJECT_EXT = /^(med_[0-9A-HJKMNP-TV-Z]{26})(?:\.(vtt|srt))?$/;
+const OBJECT_ID = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SUBJECT_RE = /^(usr|gst)_[0-9A-HJKMNP-TV-Z]{26}$/;
 const MAX_ACCESS_ITEMS = 200;
 
@@ -132,25 +133,34 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
     const router = express.Router();
     router.use(noStore);
     router.post('/access', createAccessHandler({ service, accessPrincipal }));
+    // Both representations read the same verified document: a service token keeps its namespace/capability scope and
+    // may read a private object as a verified owner only with the explicit viewer delegation as /access.
+    async function readerFor(req, res) {
+        let actor = await authenticate(req, { capability: access.READ });
+        let viewer = null;
+        if (actor && actor.type === 'service') {
+            const raw = String(req.get('X-OV-Viewer-Subject') || '').trim();
+            if (raw) {
+                const id = raw.replace(/^user:/, '');
+                if (!SUBJECT_RE.test(id)) {
+                    http.sendProblem(res, 400, 'input.invalid', { detail: 'X-OV-Viewer-Subject must be a person subject' });
+                    return null;
+                }
+                viewer = { type: 'user', subject: id, key: id, staff: false };
+                actor = { ...actor, viewer };
+            }
+        }
+        return { actor, viewer };
+    }
     router.get('/:objectId', (req, res, next) => {
         Promise.resolve().then(async () => {
             const match = OBJECT_EXT.exec(String(req.params.objectId || ''));
             if (!match) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Transcript not found' });
             const [, objectId, ext] = match;
             const asked = ext || (['vtt', 'srt'].includes(String(req.query.format || '')) ? String(req.query.format) : 'json');
-            let actor = await authenticate(req, { capability: access.READ });
-            let viewer = null;
-            if (actor && actor.type === 'service') {
-                // A service token may read a private object as a verified owner only with the same explicit viewer
-                // delegation as /access; both the service scope and the viewer's access are retained.
-                const raw = String(req.get('X-OV-Viewer-Subject') || '').trim();
-                if (raw) {
-                    const id = raw.replace(/^user:/, '');
-                    if (!SUBJECT_RE.test(id)) return http.sendProblem(res, 400, 'input.invalid', { detail: 'X-OV-Viewer-Subject must be a person subject' });
-                    viewer = { type: 'user', subject: id, key: id, staff: false };
-                    actor = { ...actor, viewer };
-                }
-            }
+            const reading = await readerFor(req, res);
+            if (!reading) return;
+            const { actor, viewer } = reading;
             const doc = await service.get(objectId, actor, { authorization: req.get('Authorization') || null, viewer: viewer ? viewer.subject : null });
             if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
             if (asked === 'vtt') return res.type('text/vtt; charset=utf-8').set('X-Content-Type-Options', 'nosniff').send(formatVtt(doc));
@@ -163,8 +173,34 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
             return http.sendProblem(res, 503, 'transcript.unavailable', { detail: 'The transcript source is unavailable' });
         });
     });
+    // Sound descriptions alone (plan-media-brain §3): the same access rules, source rechecks and clip/recording
+    // windows as the transcript document, without speech segments/text.
+    const audio = express.Router();
+    audio.use(noStore);
+    audio.get('/:objectId', (req, res, next) => {
+        Promise.resolve().then(async () => {
+            const objectId = String(req.params.objectId || '');
+            if (!OBJECT_ID.test(objectId)) {
+                return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Audio events not found' });
+            }
+            const reading = await readerFor(req, res);
+            if (!reading) return;
+            const { actor, viewer } = reading;
+            const doc = await service.get(objectId, actor, { authorization: req.get('Authorization') || null, viewer: viewer ? viewer.subject : null });
+            if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
+            return res.json({ object_id: doc.object_id, app_id: doc.app_id, kind: doc.kind, duration_ms: doc.duration_ms,
+                language: doc.language, sound_events: doc.sound_events });
+        }).catch((err) => {
+            if (res.headersSent) return next(err);
+            if (err && [403, 404].includes(err.status)) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Audio events not found' });
+            if (err && err.status === 401) return http.sendProblem(res, 401, 'token.invalid', { detail: 'A verified caller is required' });
+            return http.sendProblem(res, 503, 'transcript.unavailable', { detail: 'The audio events source is unavailable' });
+        });
+    });
     root.use('/v1/transcripts', router);
     root.use('/api/v1/transcripts', router);
+    root.use('/v1/audio-events', audio);
+    root.use('/api/v1/audio-events', audio);
     return root;
 }
 
