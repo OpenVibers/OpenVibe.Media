@@ -60,6 +60,9 @@ function createRoutes({ service, clip = null }) {
         const { objectId, epoch, leaf } = req.params;
         if (!EPOCH.test(epoch) || !ASSET.test(leaf)) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Timeline not found' });
         const bytes = await service.asset(objectId, epoch, leaf, actor);
+        // Pushed timeline asset leaves are immutable. A public (anonymous) timeline may be cached at an edge;
+        // authenticated and private responses keep the router's private, no-store. Playlists and snapshots stay live.
+        if (actor.type === 'anonymous') res.set('Cache-Control', 'public, max-age=31536000, immutable');
         cors(res, actor);
         return sendBytes(req, res, bytes, leaf.endsWith('.mp4') ? 'video/mp4' : 'video/iso.segment');
     }));

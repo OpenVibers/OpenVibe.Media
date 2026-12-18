@@ -128,6 +128,7 @@ async function main() {
         try { pl = await get('/hls.m3u8'); } finally { db.all = origAll; }
         assert.equal(pl.status, 200);
         assert.equal(pl.headers.get('access-control-allow-origin'), '*');
+        assert.equal(pl.headers.get('cache-control'), 'private, no-store', 'the playlist is always live');
         assert.equal(markerReads, 0, 'HLS playlist polls do not read stored markers');
         const manifest = await pl.text();
         assert.match(manifest, /#EXTINF:4\.000/);
@@ -136,10 +137,17 @@ async function main() {
         const segment = manifest.split('\n').find(l => /^asset\/e.*\/seg-/.test(l));
         const range = await get('/' + segment, { Range: 'bytes=0-7' });
         assert.equal(range.status, 206);
+        assert.equal(range.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+        assert.equal(range.headers.get('access-control-allow-origin'), '*');
         assert.equal(Buffer.from(await range.arrayBuffer()).length, 8);
         const first = (await store.load(binding.id)).rows.find(r => r.name !== 'init.mp4');
         const part = '/' + ['asset', first.epoch_id, first.name].join('/');
-        const hot = Buffer.from(await (await get(part)).arrayBuffer());
+        const hotRes = await get(part);
+        assert.equal(hotRes.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+        const hot = Buffer.from(await hotRes.arrayBuffer());
+        const ownerPart = await get(part, owner);
+        assert.equal(ownerPart.status, 200);
+        assert.equal(ownerPart.headers.get('cache-control'), 'private, no-store', 'an authenticated read is never edge-cached');
         await fs.unlink(ring.pathOf(first.epoch_id, first.name));
         const disk = Buffer.from(await (await get(part)).arrayBuffer());
         assert.deepEqual(disk, hot, 'RAM loss serves identical verified disk bytes');
