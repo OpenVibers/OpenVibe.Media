@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const db = require('../db/database');
+const events = require('../events');
 const model = require('../objects/model');
 const recordings = require('../vod/recordings');
 const { safe } = require('./access');
@@ -10,9 +11,40 @@ const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex'
 const ms = (ticks, scale) => Math.round(ticks / scale * 1000);
 const MAX_ASSETS = 28800; // bounded 8 h at one part per second; older content uses object HLS
 
+/** The committed playable edge for range invalidation payloads, with verified UTC only when calibrated. */
+async function rangeEdge(objectId) {
+    const row = await db.get(`SELECT a.to_ms, a.end_tick, e.anchor_tick, e.anchor_utc_ms, e.timescale
+        FROM media_utc_assets a JOIN media_utc_epochs e ON e.id = a.epoch_id
+        WHERE e.object_id = ? AND a.name <> 'init.mp4'
+        ORDER BY a.to_ms DESC, a.file_offset DESC, a.name DESC LIMIT 1`, [objectId]);
+    if (!row) return { live_edge_ms: null, live_edge_at: null };
+    const edge = Number(row.to_ms);
+    let at = null;
+    if (row.anchor_tick != null && row.anchor_utc_ms != null && row.end_tick != null && Number(row.timescale) > 0) {
+        const utc = Number(row.anchor_utc_ms) + ms(Number(row.end_tick) - Number(row.anchor_tick), Number(row.timescale));
+        if (Number.isFinite(utc)) at = new Date(utc).toISOString();
+    }
+    return { live_edge_ms: Number.isSafeInteger(edge) && edge >= 0 ? edge : null, live_edge_at: at };
+}
+
 function createStore({ now = Date.now, notify = async () => {} } = {}) {
     async function bump(id) {
         await db.run('UPDATE media_utc_timelines SET revision = revision + 1, snapshot_at = statement_timestamp() WHERE object_id = ?', [id]);
+        return await db.get('SELECT * FROM media_utc_timelines WHERE object_id = ?', [id]);
+    }
+
+    async function recordRange(objectId, head) {
+        if (!head || !(Number(head.revision) >= 1)) return null;
+        const parsed = Date.parse(head.snapshot_at);
+        const snapshotAt = new Date(Number.isFinite(parsed) ? parsed : Date.now()).toISOString();
+        const edge = await rangeEdge(objectId);
+        return await events.recordTimeline('media.timeline.range', objectId, {
+            object_id: objectId,
+            revision: Number(head.revision),
+            snapshot_at: snapshotAt,
+            live_edge_at: edge.live_edge_at,
+            live_edge_ms: edge.live_edge_ms,
+        });
     }
 
     async function append({ vod, fileKey, generation, init, parts }) {
@@ -58,8 +90,11 @@ function createStore({ now = Date.now, notify = async () => {} } = {}) {
                 published += 1;
                 committed.push({ ...p, epoch: epoch.id, name });
             }
-            if (published) await bump(rec.id);
-            // Coalesced post-commit invalidation; no per-part outbox event.
+            if (published) {
+                const bumped = await bump(rec.id);
+                await recordRange(rec.id, bumped);
+            }
+            // Coalesced post-commit invalidation for the legacy notify hook.
             const lastNotify = timeline.notified_at ? Date.parse(timeline.notified_at) : 0;
             if (published && now() - lastNotify >= 10_000) {
                 await db.run('UPDATE media_utc_timelines SET notified_at = ? WHERE object_id = ?', [new Date(now()).toISOString(), rec.id]);
@@ -95,7 +130,8 @@ function createStore({ now = Date.now, notify = async () => {} } = {}) {
                 [epochId, objectId, sourceObjectId, fileKey, timescale]);
             if (!e || e.anchor_tick != null || !await db.get("SELECT 1 FROM media_utc_assets WHERE epoch_id = ? AND start_tick = ? AND independent = true", [epochId, sample])) return false;
             await db.run('UPDATE media_utc_epochs SET anchor_tick = ?, anchor_utc_ms = ? WHERE id = ?', [sample, utcAtMs, epochId]);
-            await bump(objectId);
+            const bumped = await bump(objectId);
+            await recordRange(objectId, bumped);
             return true;
         });
     }
@@ -121,6 +157,7 @@ function createStore({ now = Date.now, notify = async () => {} } = {}) {
                     await db.run('UPDATE media_utc_timelines SET signature = ?, revision = revision + 1, snapshot_at = statement_timestamp() WHERE object_id = ?',
                         [signature, obj.id]);
                     h = await db.get('SELECT * FROM media_utc_timelines WHERE object_id = ?', [obj.id]);
+                    await recordRange(obj.id, h);
                 }
             }
             if (!withMarkers) return h;
@@ -145,6 +182,12 @@ function createStore({ now = Date.now, notify = async () => {} } = {}) {
             [objectId, markerId, at_ms, kind, actorKey]);
             await db.run('UPDATE media_utc_timelines SET revision = revision + 1, snapshot_at = statement_timestamp() WHERE object_id = ?', [objectId]);
             const row = await db.get('SELECT revision FROM media_utc_timelines WHERE object_id = ?', [objectId]);
+            await events.recordTimeline('media.timeline.marker', objectId, {
+                object_id: objectId,
+                revision: Number(row.revision),
+                operation: 'upsert',
+                marker: { id: String(markerId), at_ms: Number(at_ms), kind: String(kind) },
+            });
             return { created: !existing, revision: Number(row.revision) };
         }, { retries: 1 });
     }
@@ -153,11 +196,17 @@ function createStore({ now = Date.now, notify = async () => {} } = {}) {
         return db.getDb().tx(async () => {
             const head = await lockTimeline(objectId);
             if (!head) throw Object.assign(new Error('Timeline object not found'), { status: 404 });
-            const existing = await db.get('SELECT 1 AS found FROM media_timeline_markers WHERE object_id = ? AND marker_id = ? FOR UPDATE', [objectId, markerId]);
+            const existing = await db.get('SELECT marker_id, at_ms, kind FROM media_timeline_markers WHERE object_id = ? AND marker_id = ? FOR UPDATE', [objectId, markerId]);
             if (!existing) return { removed: false, revision: Number(head.revision) };
             await db.run('DELETE FROM media_timeline_markers WHERE object_id = ? AND marker_id = ?', [objectId, markerId]);
             await db.run('UPDATE media_utc_timelines SET revision = revision + 1, snapshot_at = statement_timestamp() WHERE object_id = ?', [objectId]);
             const row = await db.get('SELECT revision FROM media_utc_timelines WHERE object_id = ?', [objectId]);
+            await events.recordTimeline('media.timeline.marker', objectId, {
+                object_id: objectId,
+                revision: Number(row.revision),
+                operation: 'remove',
+                marker: { id: String(existing.marker_id), at_ms: Number(existing.at_ms), kind: String(existing.kind) },
+            });
             return { removed: true, revision: Number(row.revision) };
         }, { retries: 1 });
     }
