@@ -61,7 +61,8 @@ class Ring {
         this.queue = Promise.resolve();
         this.trusted = false;
         this.readyPromise = null;
-        this.pendingTemps = new Map();
+        this.pendingTemps = new Map();   // standalone leftover temp paths -> charged bytes (different inode)
+        this.linkedTemps = new Map();    // final path -> leftover temp hard link to the same inode (charged by the entry)
     }
     /** Start the one-time recovery off the publish path; while it runs (or after a failure) accounting is untrusted
      * and ring operations fall back to the disk DVR instead of blocking fresh parts. */
@@ -147,13 +148,20 @@ class Ring {
         this.pendingTemps.set(file, charged);
         this.used += charged;
     }
-    /** Remove tracked leftover temporary files and release their bytes once they are really gone. */
+    /** Remove tracked leftover temporary files and release their bytes once they are really gone. A linked temp hard
+     * link shares its inode's charge with the final entry, so removing it frees no accounting while the final exists. */
     async reconcileTemps() {
         for (const [file, charged] of [...this.pendingTemps]) {
             try { await fs.unlink(file); }
             catch (e) { if (e.code !== 'ENOENT') continue; }
             this.pendingTemps.delete(file);
             this.used -= charged;
+        }
+        for (const [final, temp] of [...this.linkedTemps]) {
+            if (!this.entries.has(final)) { this.linkedTemps.delete(final); continue; }
+            try { await fs.unlink(temp); }
+            catch (e) { if (e.code !== 'ENOENT') continue; }
+            this.linkedTemps.delete(final);
         }
     }
     /** Recover files that survived a restart off the publish path: reconcile valid parts (size, age, digest) and
@@ -249,10 +257,21 @@ class Ring {
     }
     async evict(file, entry) {
         try { await fs.unlink(file); } catch (e) { if (e.code !== 'ENOENT') return false; }
+        let surviving = null;
+        const temp = this.linkedTemps.get(file);
+        if (temp) {
+            this.linkedTemps.delete(file);
+            try { await fs.unlink(temp); }
+            catch (e) { if (e.code !== 'ENOENT') surviving = temp; }
+        }
         this.entries.delete(file);
-        this.used -= entry.charged;
-        // A leftover temp hard link may still hold this inode alive: retry it before accounting is free.
-        if (this.pendingTemps.size) await this.reconcileTemps();
+        if (surviving && !this.pendingTemps.has(surviving)) {
+            // Only the temp hard link holds the inode now: transfer the one charge to it instead of counting twice.
+            this.pendingTemps.set(surviving, entry.charged);
+        } else {
+            this.used -= entry.charged;
+        }
+        if (this.pendingTemps.size || this.linkedTemps.size) await this.reconcileTemps();
         return true;
     }
     async prune() {
@@ -260,9 +279,9 @@ class Ring {
         if (!this.trusted) return;
         return this.run(async () => {
             if (!this.trusted) return;
-            if (this.pendingTemps.size) await this.reconcileTemps();
+            if (this.pendingTemps.size || this.linkedTemps.size) await this.reconcileTemps();
             for (const [file, entry] of [...this.entries]) if (this.now() - entry.at >= this.retentionMs) await this.evict(file, entry);
-            if (this.pendingTemps.size) await this.reconcileTemps();
+            if (this.pendingTemps.size || this.linkedTemps.size) await this.reconcileTemps();
         });
     }
     async put(epoch, name, bytes, digest) {
@@ -270,7 +289,7 @@ class Ring {
         if (!this.trusted) return false;   // accounting untrusted: fall back to the disk DVR, never block publish
         return this.run(async () => {
             if (!this.trusted) return false;
-            if (this.pendingTemps.size) await this.reconcileTemps();
+            if (this.pendingTemps.size || this.linkedTemps.size) await this.reconcileTemps();
             const final = this.pathOf(epoch, name);
             if (!Buffer.isBuffer(bytes) || !bytes.length || sha256(bytes) !== digest) return false;
             let state = await this.inspect(this.root).catch(() => null);
@@ -293,9 +312,11 @@ class Ring {
             // No other process should write this private RAM directory. Files
             // are linked into place exclusively, never served mid-write.
             const temp = final + '.' + process.pid + '.tmp';
+            let linkedFinal = false;
             try {
                 await fs.writeFile(temp, bytes, { flag: 'wx', mode: 0o640 });
                 await fs.link(temp, final);
+                linkedFinal = true;
                 const now = this.now();
                 this.entries.set(final, { digest, bytes: bytes.length, charged, at: now, lastAccess: now, viewers: 0, reads: [], seq: ++this.seq });
                 this.used += charged;
@@ -304,8 +325,11 @@ class Ring {
                 let removed = false;
                 try { await fs.unlink(temp); removed = true; }
                 catch (e) { removed = e.code === 'ENOENT'; }
-                if (!removed) await this.trackTemp(temp, state.block, charged);
-                if (this.pendingTemps.size) await this.reconcileTemps();
+                if (!removed) {
+                    if (linkedFinal) this.linkedTemps.set(final, temp);       // same inode: charged once by the final entry
+                    else await this.trackTemp(temp, state.block, charged);   // standalone temp inode: separate charge
+                }
+                if (this.pendingTemps.size || this.linkedTemps.size) await this.reconcileTemps();
             }
         });
     }
