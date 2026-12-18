@@ -172,6 +172,8 @@ const express = require('express');
         assert.ok(!/\bfree\b/i.test(r.body), 'no cost claims');
         // 11-03: recordings and clips are watched on OpenVibe.Video, and the map says so (it named Live's pages).
         assert.ok(r.body.includes('https://openvibe.video/v/<id>') && !/OpenVibe\.Live, whose \/vod/.test(r.body), 'the canonical pages are on OpenVibe.Video');
+        assert.ok(r.body.includes('GET /v1/frames/<med_id>?at_ms=N') && r.body.includes('/image returns WebP'),
+            'the frames API line names the on-demand frame routes');
         // Agent command line: one block before Optional, real endpoints and agent links.
         assert.strictEqual((r.body.match(/^## Command line$/gm) || []).length, 1, 'one Command line section');
         const cliAt = r.body.indexOf('## Command line');
