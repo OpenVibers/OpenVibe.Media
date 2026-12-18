@@ -28,6 +28,8 @@ const express = require('express');
     const recordings = require('../server/vod/recordings');
     const { createTranscriptService, unavailable } = require('../server/transcripts/service');
     const { createRoutes } = require('../server/transcripts/routes');
+    const { ids } = require('openvibe-contracts');
+    const OWNER = ids.newId('user'), FRIEND = ids.newId('user'), STRANGER = ids.newId('user');
 
     await db.upsertApp({ app_id: 'live', api_key: 'fixture-key' });
     const mk = async (o) => Number((await db.createVod({ app_id: 'live', title: o.title, duration_seconds: o.duration, visibility: o.visibility, user_id: 7 })).lastInsertRowid);
@@ -50,11 +52,18 @@ const express = require('express');
     assert.ok(rec && rec.id);
     const recObj = rec.id;
 
-    const source = (id) => (Number(id) === v1
-        ? { transcript: 'Hello world. More words. Outro.', segments: [
-            { start: 1, end: 3, text: 'Hello world.' }, { start: 12, end: 14, text: 'More words.' }, { start: 18, end: 20, text: 'Outro.' }],
-            events: [{ start: 4, end: 5, label: 'laughter', confidence: 0.9 }, { start: 13, end: 14, label: 'music' }] }
-        : Number(id) === v2 ? { transcript: 'Part two.', segments: [{ start: 1, end: 2, text: 'Part two.' }], events: [] } : null);
+    const extraSources = new Map();
+    extraSources.set(priv, { segments: [
+        { start: 1, end: 3, text: 'Hello world.' }, { start: 12, end: 14, text: 'More words.' }, { start: 18, end: 20, text: 'Outro.' }],
+        events: [] });
+    const source = (id) => {
+        if (extraSources.has(Number(id))) return extraSources.get(Number(id));
+        return Number(id) === v1
+            ? { transcript: 'Hello world. More words. Outro.', segments: [
+                { start: 1, end: 3, text: 'Hello world.' }, { start: 12, end: 14, text: 'More words.' }, { start: 18, end: 20, text: 'Outro.' }],
+                events: [{ start: 4, end: 5, label: 'laughter', confidence: 0.9 }, { start: 13, end: 14, label: 'music' }] }
+            : Number(id) === v2 ? { transcript: 'Part two.', segments: [{ start: 1, end: 2, text: 'Part two.' }], events: [] } : null;
+    };
     const calls = [];
     let down = false;
     const service = createTranscriptService({
@@ -144,6 +153,86 @@ const express = require('express');
     r = await get('/v1/transcripts/not-an-object.vtt');
     assert.strictEqual(r.status, 404);
 
+    // ── Current sharing decision and owner access ──
+    // A verified owner keeps reading a private object's transcript.
+    await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, privObj]);
+    const ownPrivate = await service.get(privObj, { type: 'user', subject: OWNER });
+    assert.deepStrictEqual(ownPrivate.segments.map((s) => s.text), ['Hello world.', 'More words.', 'Outro.'], 'the private owner reads their transcript');
+    await assert.rejects(() => service.get(privObj, { type: 'user', subject: STRANGER }), (e) => e.status === 404, 'another person cannot');
+    const beforeOwnerCalls = calls.length;
+    await assert.rejects(() => service.get(privObj, { type: 'anonymous' }), (e) => e.status === 404);
+    assert.strictEqual(calls.length, beforeOwnerCalls, 'denied reads never ask the transcript source');
+
+    // A `people` source authorizes listed people and its owner; a `private` source authorizes only its owner, even when
+    // the legacy VOD/clip columns still say public. The requested clip is public; its exact clip_of source decides.
+    const sharedVodId = await mk({ title: 'People source', duration: 20, visibility: 'public' });
+    const sharedVodObj = await obj(`legacy:live:vod:${sharedVodId}`);
+    const ownerJson = JSON.stringify({ type: 'user', id: OWNER }), friendJson = JSON.stringify({ type: 'user', id: FRIEND });
+    await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, sharedVodObj]);
+    extraSources.set(sharedVodId, { segments: [{ start: 1, end: 3, text: 'People source words.' }], events: [] });
+    await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'people')`,
+        [String(sharedVodId), ownerJson]);
+    await db.run(`INSERT INTO share_members (service, kind, resource_id, subject, role, added_by, added_at) VALUES ('media','vod',?,?::jsonb,'viewer',?::jsonb,NOW())`,
+        [String(sharedVodId), friendJson, ownerJson]);
+    assert.strictEqual((await service.get(sharedVodObj, { type: 'user', subject: FRIEND })).text, 'People source words.', 'a listed person reads a people-shared transcript');
+    await assert.rejects(() => service.get(sharedVodObj, { type: 'user', subject: STRANGER }), (e) => e.status === 404);
+    await assert.rejects(() => service.get(sharedVodObj, { type: 'anonymous' }), (e) => e.status === 404);
+    // The fail-closed object/column mirror is private for a people share; the listed person still reads it.
+    await db.run("UPDATE media_objects SET visibility = 'private' WHERE id = ?", [sharedVodObj]);
+    assert.strictEqual((await service.get(sharedVodObj, { type: 'user', subject: FRIEND })).text, 'People source words.', 'the people decision also overrides the private canonical mirror');
+    assert.strictEqual((await service.get(sharedVodObj, { type: 'user', subject: OWNER })).text, 'People source words.', 'its owner reads the private mirror');
+    const sharedClipId = Number((await db.createClip({ app_id: 'live', vod_id: sharedVodId, title: 'People cut', file_path: clipFile('clip-people.mp4'),
+        start_time: 1, end_time: 3, duration_seconds: 2, visibility: 'public', status: 'ready' })).lastInsertRowid);
+    const sharedClipObj = await obj(`legacy:live:clip:${sharedClipId}`);
+    await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, sharedClipObj]);
+    assert.strictEqual((await service.get(sharedClipObj, { type: 'user', subject: FRIEND })).text, 'People source words.', 'the source share decision reaches the clip reader');
+    assert.strictEqual((await service.get(sharedClipObj, { type: 'user', subject: OWNER })).text, 'People source words.', 'the owner reads their clip source');
+    await db.run("UPDATE shares SET audience = 'private' WHERE service = 'media' AND kind = 'vod' AND resource_id = ?", [String(sharedVodId)]);
+    await assert.rejects(() => service.get(sharedClipObj, { type: 'user', subject: FRIEND }), (e) => e.status === 404, 'Only me on the source denies the listed person');
+    assert.strictEqual((await service.get(sharedClipObj, { type: 'user', subject: OWNER })).text, 'People source words.', 'the source owner still reads');
+    await assert.rejects(() => service.get(sharedClipObj, { type: 'anonymous' }), (e) => e.status === 404, 'legacy public columns do not override a private share decision');
+
+    // Exact clip source: the clip_of edge wins over the clip row's legacy vod_id.
+    const srcA = await mk({ title: 'Source A', duration: 20, visibility: 'public' });
+    const srcB = await mk({ title: 'Source B', duration: 20, visibility: 'public' });
+    extraSources.set(srcA, { segments: [{ start: 0, end: 2, text: 'Source A words.' }], events: [] });
+    extraSources.set(srcB, { segments: [{ start: 0, end: 2, text: 'Source B words.' }], events: [] });
+    const exactClipId = Number((await db.createClip({ app_id: 'live', vod_id: srcA, title: 'Exact source', file_path: clipFile('clip-exact.mp4'),
+        start_time: 0, end_time: 2, duration_seconds: 2, visibility: 'public', status: 'ready' })).lastInsertRowid);
+    const exactClipObj = await obj(`legacy:live:clip:${exactClipId}`);
+    await db.run('UPDATE clips SET vod_id = ? WHERE id = ?', [srcB, exactClipId]);
+    assert.strictEqual((await service.get(exactClipObj, { type: 'anonymous' })).text, 'Source A words.', 'the clip_of source, not the legacy vod_id, supplies the transcript');
+
+    // Positively private source (share row private, legacy public) denies even though the clip row says public.
+    const srcBobj = await obj(`legacy:live:vod:${srcB}`);
+    await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, srcBobj]);
+    await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'private')`, [String(srcB), ownerJson]);
+    await db.run("UPDATE media_relationships SET to_object_id = ? WHERE from_object_id = ? AND relation = 'clip_of'", [srcBobj, exactClipObj]);
+    await assert.rejects(() => service.get(exactClipObj, { type: 'anonymous' }), (e) => e.status === 404, 'the exact clip source is private under its share row');
+    await db.run("DELETE FROM shares WHERE service = 'media' AND kind = 'vod' AND resource_id = ?", [String(srcB)]);
+    await db.run("UPDATE media_relationships SET to_object_id = ? WHERE from_object_id = ? AND relation = 'clip_of'", [await obj(`legacy:live:vod:${srcA}`), exactClipObj]);
+
+    // A joined recording checks every part under the current decision; denying one private part hides the recording.
+    await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, recObj]);
+    const v2obj = await obj(`legacy:live:vod:${v2}`);
+    await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, v2obj]);
+    await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'private')`, [String(v2), ownerJson]);
+    await assert.rejects(() => service.get(recObj, { type: 'anonymous' }), (e) => e.status === 404, 'one privately-shared part hides the joined transcript');
+    assert.ok((await service.get(recObj, { type: 'user', subject: OWNER })).text.includes('Part two.'), 'the owner still reads every part');
+    await db.run("DELETE FROM shares WHERE service = 'media' AND kind = 'vod' AND resource_id = ?", [String(v2)]);
+
+    // Recheck before returning bytes: access withdrawn while the transcript source is being read denies the answer.
+    const raceId = await mk({ title: 'Race source', duration: 10, visibility: 'public' });
+    const raceObj = await obj(`legacy:live:vod:${raceId}`);
+    extraSources.set(raceId, { segments: [{ start: 1, end: 2, text: 'Must not leak.' }], events: [] });
+    const raceService = createTranscriptService({
+        fetchTranscripts: async (_appId, ids) => {
+            await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'private')`, [String(raceId), ownerJson]);
+            return Object.fromEntries(ids.map((id) => [id, source(id)]));
+        },
+    });
+    await assert.rejects(() => raceService.get(raceObj, { type: 'anonymous' }), (e) => e.status === 404, 'a source made private during the read is not returned');
+
     await new Promise((res) => server.close(res));
-    console.log('media transcripts: VOD/clip/recording transcripts, WebVTT/SubRip, privacy and unavailable source ok');
+    console.log('media transcripts: VOD/clip/recording transcripts, WebVTT/SubRip, current sharing policy and unavailable source ok');
 })().catch((err) => { console.error(err); process.exit(1); });
