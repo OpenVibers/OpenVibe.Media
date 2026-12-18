@@ -28,6 +28,12 @@ const sharp = require('sharp');
 const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 const LEAF = /^f[a-f0-9]{12}-[a-f0-9]{32}\.(?:webp|jpg|avif)$/;
 const MAX_AT_MS = 9007199254740991;
+const MAX_STRIP_WINDOW_MS = 4 * 3600 * 1000;
+const STRIP_BASELINE_MS = 5000;
+const STRIP_DEFAULT_LIMIT = 30;
+const STRIP_MAX_LIMIT = 60;
+const STRIP_BUDGET_MS = 15000;
+const MAX_PREVIEW_DISTANCE_MS = 30000;
 const MAX_MEMORY_ENTRIES = 64;
 const MAX_MEMORY_BYTES = 32 * 1024 * 1024;
 const MAX_PROBE_ENTRIES = 128;
@@ -70,8 +76,9 @@ function isVideoObject(obj) {
     return String(obj.mime_type || '').toLowerCase().startsWith('video/');
 }
 
-function createFrameService({ database = db, objectAccess = access, deriveJobs = derive, config: cfg = config } = {}) {
+function createFrameService({ database = db, objectAccess = access, deriveJobs = derive, config: cfg = config, maxDiskBytes = MAX_DISK_BYTES, maxDiskEntries = MAX_DISK_ENTRIES, stripBudgetMs = STRIP_BUDGET_MS } = {}) {
     const root = () => path.join(path.resolve(cfg.objects.path), '.frames');
+    const pinnedDisk = new Map();   // batch-emitted strip frames kept from later prune writes before the response
     const memory = new Map();   // object|at|generation -> { bytes, width, height, leaf }
     let memoryBytes = 0;
     const inflight = new Map();
@@ -84,15 +91,46 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
     function pump() {
         while (active < MAX_WORKERS && queue.length) {
             const job = queue.shift();
+            if (job.timer) { clearTimeout(job.timer); job.timer = 0; }
             active++;
             Promise.resolve().then(job.fn).then(job.resolve, job.reject).finally(() => { active--; pump(); });
         }
     }
-    function limited(fn) {
+    function limited(fn, { timeoutMs = 0 } = {}) {
         return new Promise((resolve, reject) => {
             if (queue.length >= MAX_QUEUE) return reject(busy());
-            queue.push({ fn, resolve, reject });
+            const job = { fn, resolve, reject, timer: 0 };
+            if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+                job.timer = setTimeout(() => {
+                    job.timer = 0;
+                    const at = queue.indexOf(job);
+                    if (at >= 0) queue.splice(at, 1);
+                    reject(frameError(503, 'frames.unavailable', 'Frame work did not start within its deadline'));
+                }, timeoutMs);
+                if (job.timer.unref) job.timer.unref();
+            }
+            queue.push(job);
             pump();
+        });
+    }
+    /** Bound a shared wait (a coalesced rebuild or probe) by this caller's deadline. */
+    function timedWait(promise, timeoutMs, detail) {
+        const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30000;
+        return new Promise((resolve, reject) => {
+            let done = false;
+            const timer = setTimeout(() => {
+                if (done) return;
+                done = true;
+                reject(frameError(503, 'frames.unavailable', detail || 'Frame work timed out'));
+            }, ms);
+            if (timer.unref) timer.unref();
+            Promise.resolve(promise).then((value) => {
+                if (done) return;
+                done = true; clearTimeout(timer); resolve(value);
+            }, (err) => {
+                if (done) return;
+                done = true; clearTimeout(timer); reject(err);
+            });
         });
     }
 
@@ -121,12 +159,13 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
     }
     async function pruneDiskLocked(keepPath = null) {
         const current = await scanDisk();
-        if (current.bytes <= MAX_DISK_BYTES && current.files.length <= MAX_DISK_ENTRIES) { diskState = { bytes: current.bytes, entries: current.files.length }; return; }
+        if (current.bytes <= maxDiskBytes && current.files.length <= maxDiskEntries) { diskState = { bytes: current.bytes, entries: current.files.length }; return; }
         const list = current.files.sort((a, b) => a.mtimeMs - b.mtimeMs || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
         let bytes = current.bytes, entries = current.files.length;
         for (const file of list) {
-            if (bytes <= MAX_DISK_BYTES && entries <= MAX_DISK_ENTRIES) break;
+            if (bytes <= maxDiskBytes && entries <= maxDiskEntries) break;
             if (keepPath && file.path === keepPath) continue;
+            if ((pinnedDisk.get(file.path) || 0) > 0) continue;
             try { await fs.unlink(file.path); bytes -= file.size; entries--; } catch { /* raced */ }
         }
         diskState = { bytes, entries };
@@ -141,8 +180,17 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             }
             diskState.bytes += size;
             diskState.entries += 1;
-            if (diskState.bytes > MAX_DISK_BYTES || diskState.entries > MAX_DISK_ENTRIES) await pruneDiskLocked(file);
+            if (diskState.bytes > maxDiskBytes || diskState.entries > maxDiskEntries) await pruneDiskLocked(file);
         });
+    }
+    function pinDisk(files) {
+        for (const file of files) pinnedDisk.set(file, (pinnedDisk.get(file) || 0) + 1);
+    }
+    function unpinDisk(files) {
+        for (const file of files) {
+            const n = (pinnedDisk.get(file) || 0) - 1;
+            if (n > 0) pinnedDisk.set(file, n); else pinnedDisk.delete(file);
+        }
     }
 
     function remember(key, got) {
@@ -161,6 +209,15 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         const hit = memory.get(key);
         memory.delete(key); memory.set(key, hit);
         return hit;
+    }
+    function dropMemory(key) {
+        if (!memory.has(key)) return;
+        memoryBytes -= memory.get(key).bytes.length;
+        memory.delete(key);
+    }
+    function assetPresent(obj, leaf) {
+        const file = framePath(obj.app_id, obj.id, leaf);
+        return within(root(), file) && fsSync.existsSync(file);
     }
 
     async function sourcePolicy(object, principal, visited = new Set()) {
@@ -198,10 +255,16 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
     async function isActiveRecordingId(objectId) {
         const id = String(objectId || '');
         if (!OBJECT.test(id)) return false;
-        const row = await database.get(`SELECT 1 AS active FROM media_recordings WHERE object_id = ? AND state = 'open'
-            UNION ALL
-            SELECT 1 AS active FROM media_recording_parts p JOIN media_recordings r ON r.object_id = p.recording_object_id
-                JOIN vods v ON v.id = p.vod_id WHERE v.object_id = ? AND r.state = 'open' LIMIT 1`, [id, id]).catch(() => null);
+        let row;
+        try {
+            row = await database.get(`SELECT 1 AS active FROM media_recordings WHERE object_id = ? AND state = 'open'
+                UNION ALL
+                SELECT 1 AS active FROM media_recording_parts p JOIN media_recordings r ON r.object_id = p.recording_object_id
+                    JOIN vods v ON v.id = p.vod_id WHERE v.object_id = ? AND r.state = 'open' LIMIT 1`, [id, id]);
+        } catch {
+            // A failed active-state lookup is unknown, not closed: withhold cold output rather than risk dead URLs.
+            throw frameError(503, 'frames.unavailable', 'Recording state could not be verified');
+        }
         return !!row;
     }
     async function isActiveRecording(obj) {
@@ -247,20 +310,22 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         };
     }
 
-    async function probeOnce(obj, source, generation) {
+    async function probeOnce(obj, source, generation, timeoutMs = 30000) {
         const key = `${obj.id}|${generation}`;
         if (probes.has(key)) {
             const hit = probes.get(key);
             probes.delete(key); probes.set(key, hit);
-            return await hit;
+            return await timedWait(hit, timeoutMs, 'The source video could not be probed within the deadline');
         }
         const work = (async () => {
             let info;
-            try { info = await deriveJobs.probeStreams(source, { timeoutMs: 30000 }); }
+            try { info = await deriveJobs.probeStreams(source, { timeoutMs }); }
             catch { throw frameError(503, 'frames.unavailable', 'The source video could not be probed'); }
             if (!info || !info.video) throw notAvailable('The source has no video stream');
             const md = model.parseJson(obj.metadata, {});
-            const duration = Number(info.duration) || Number(md.duration_seconds) || 0;
+            // Use the video stream's own duration: the container/audio track may run longer than any picture.
+            const videoDuration = Number(info.video && info.video.duration);
+            const duration = videoDuration > 0 ? videoDuration : (Number(info.duration) || Number(md.duration_seconds) || 0);
             if (!(duration > 0)) throw notAvailable('The source has no known duration');
             return { maxMs: Math.round(duration * 1000) };
         })();
@@ -271,10 +336,10 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             if (oldest === key) break;
             probes.delete(oldest);
         }
-        return await work;
+        return await work;   // own probe work: the worker slot stays held until it really stops
     }
 
-    async function extract(obj, atMs, source, generation, format = 'webp') {
+    async function extract(obj, atMs, source, generation, format = 'webp', timeoutMs = 30000) {
         const dir = path.join(root(), '.work');
         await fs.mkdir(dir, { recursive: true });
         const tmp = path.join(dir, `frame-${crypto.randomUUID()}.png`);
@@ -282,8 +347,14 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             const r = await deriveJobs.ffmpeg(['-y', '-nostdin', '-v', 'error', ...deriveJobs.inputArgs(source),
                 '-ss', (atMs / 1000).toFixed(3), '-i', source.input, '-frames:v', '1', '-an', '-sn', '-dn',
                 '-vf', 'scale=640:640:force_original_aspect_ratio=decrease', '-f', 'image2', '-c:v', 'png', tmp,
-            ], { timeoutMs: 30000 });
-            if (!r.ok || !deriveJobs.existing(tmp)) {
+            ], { timeoutMs });
+            const made = r.ok ? deriveJobs.existing(tmp) : null;
+            const madeSize = made ? fsSync.statSync(tmp).size : 0;
+            if (!r.ok || !made || madeSize <= 0) {
+                // A successful seek past the last video picture (for example a longer audio track, or a file with no
+                // stream duration tag) writes no image: that is no frame at this time, not a decode failure. Keep the
+                // strip's earlier prefix; genuine decoder/ffmpeg failures stay 503 frames.unavailable.
+                if (r.ok) throw notAvailable('The source has no video picture at that time');
                 const noVideo = /matches no streams|0:v:0|Invalid data found/i.test(String(r.stderr || ''));
                 throw noVideo ? notAvailable('The source has no decodable video picture') : frameError(503, 'frames.unavailable', 'Frame extraction failed');
             }
@@ -313,21 +384,45 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         }
     }
 
-    async function buildFrame(obj, atMs, source, generation, format = 'webp') {
+    function memoryLookup(obj, atMs, generation, format = 'webp') {
         const key = `${obj.id}|${atMs}|${generation}|${format}`;
         const hit = memoryHit(key);
+        if (!hit) return null;
+        // A disk-cache prune may have removed the asset while the in-memory copy was still present: only reuse it
+        // when the exact cached file still exists, otherwise rebuild and re-link it.
+        if (assetPresent(obj, hit.leaf)) return hit;
+        dropMemory(key);
+        return null;
+    }
+
+    async function frameNow(obj, atMs, source, generation, format = 'webp', { timeoutMs = 30000 } = {}) {
+        const key = `${obj.id}|${atMs}|${generation}|${format}`;
+        const hit = memoryLookup(obj, atMs, generation, format);
         if (hit) return hit;
-        if (inflight.has(key)) return await inflight.get(key);
-        const work = limited(async () => {
-            // Probe and extraction happen once per coalesced miss; the cache is consulted before any probe.
-            const { maxMs } = await probeOnce(obj, source, generation);
+        if (inflight.has(key)) return await timedWait(inflight.get(key), timeoutMs, 'Frame rebuild did not finish within the work deadline');
+        const deadline = Date.now() + (Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30000);
+        const left = () => Math.max(1, deadline - Date.now());
+        const work = (async () => {
+            // Probe and extraction share one deadline and happen once per coalesced miss; the cache is consulted before
+            // any probe. Own work is awaited directly so the worker slot stays occupied until it really stops.
+            const { maxMs } = await probeOnce(obj, source, generation, left());
             if (atMs >= maxMs) throw notAvailable('at_ms is outside the playable duration');
-            const got = await extract(obj, atMs, source, generation, format);
+            const got = await extract(obj, atMs, source, generation, format, left());
             remember(key, got);
             return got;
-        }).finally(() => inflight.delete(key));
+        })();
         inflight.set(key, work);
+        work.finally(() => { if (inflight.get(key) === work) inflight.delete(key); }).catch(() => {});
         return await work;
+    }
+
+    async function buildFrame(obj, atMs, source, generation, format = 'webp', timeoutMs = 30000) {
+        // A warm frame is served before taking a worker slot; only a miss waits in the bounded rebuild queue.
+        const hit = memoryLookup(obj, atMs, generation, format);
+        if (hit) return hit;
+        const key = `${obj.id}|${atMs}|${generation}|${format}`;
+        if (inflight.has(key)) return await timedWait(inflight.get(key), timeoutMs, 'Frame rebuild did not finish within the work deadline');
+        return await limited(() => frameNow(obj, atMs, source, generation, format, { timeoutMs }));
     }
 
     async function recheckAfterBuild(objectId, principal, generation) {
@@ -336,6 +431,8 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         if (!source) throw vodGone();
         const currentGeneration = await sourceGeneration(obj, source);
         if (currentGeneration !== generation) throw notAvailable('The source changed while the frame was being built');
+        // Recheck open state after the final awaited reads: a recording reopened in that window must not get URLs.
+        if (await isActiveRecordingId(objectId)) return null;
         return obj;
     }
 
@@ -343,13 +440,16 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         if (!Number.isSafeInteger(atMs) || atMs < 0 || atMs > MAX_AT_MS) throw invalid();
         const fmt = normalizeFormat(format);
         if (!fmt) throw invalid('format must be webp, jpeg or avif');
-        if (await isActiveRecordingId(objectId)) return { active: true };
+        // Authorize first; active state is never disclosed before access is confirmed. Active recordings stay with the
+        // live timeline/DVR frame handler: the cold path must not advertise leaves the live handler cannot serve.
         const authorized = await authorize(objectId, principal);
+        if (await isActiveRecordingId(objectId)) return { active: true };
         const source = await deriveJobs.resolveSource(authorized).catch(() => null);
         if (!source) throw vodGone();
         const generation = await sourceGeneration(authorized, source);
         const got = await buildFrame(authorized, atMs, source, generation, fmt);
         const current = await recheckAfterBuild(objectId, principal, generation);
+        if (!current) return { active: true };
         return frameResult(current, atMs, got.width, got.height, got.leaf);
     }
 
@@ -357,21 +457,21 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         if (!Number.isSafeInteger(atMs) || atMs < 0 || atMs > MAX_AT_MS) throw invalid();
         const fmt = normalizeFormat(format);
         if (!fmt) throw invalid('format must be webp, jpeg or avif');
-        if (await isActiveRecordingId(objectId)) return { active: true };
         const authorized = await authorize(objectId, principal);
+        if (await isActiveRecordingId(objectId)) return { active: true };   // live image handler serves this route
         const source = await deriveJobs.resolveSource(authorized).catch(() => null);
         if (!source) throw vodGone();
         const generation = await sourceGeneration(authorized, source);
         const got = await buildFrame(authorized, atMs, source, generation, fmt);
-        await recheckAfterBuild(objectId, principal, generation);
+        if (!await recheckAfterBuild(objectId, principal, generation)) return { active: true };
         return { bytes: got.bytes, mime: mimeOfLeaf(got.leaf) };
     }
 
     async function frameAsset(objectId, leaf, principal) {
         if (!OBJECT.test(String(objectId || ''))) throw notFound();
-        if (await isActiveRecordingId(objectId)) return { active: true };
         if (!LEAF.test(String(leaf || ''))) throw notFound();
         const obj = await authorize(objectId, principal);
+        if (await isActiveRecordingId(objectId)) return { active: true };   // live asset handler serves this route
         const source = await deriveJobs.resolveSource(obj).catch(() => null);
         if (source) {
             const generation = await sourceGeneration(obj, source);
@@ -387,16 +487,201 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         }
         // A slow retained read still rechecks current access and the source generation before returning bytes.
         const current = await authorize(objectId, principal);
-        if (await isActiveRecording(current)) return { active: true };
         const sourceNow = await deriveJobs.resolveSource(current).catch(() => null);
         if (sourceNow) {
             const generationNow = await sourceGeneration(current, sourceNow);
             if (!leaf.startsWith(`f${generationNow.slice(0, 12)}-`)) throw notFound();
         }
+        // Final awaited read: if the recording reopened meanwhile, let the live handler own the request.
+        if (await isActiveRecording(current)) return { active: true };
         return { bytes, mime: mimeOfLeaf(leaf) };
     }
 
-    return { authorize, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset };
+    /**
+     * Deterministic thinned frames in the half-open elapsed window [fromMs, toMs), returned as the same
+     * media.frames-preview@1 metadata as a timeline snapshot: frames rebuilt on demand (or reused from the frame
+     * cache) at a bounded 5 s-baseline cadence, never more than limit frames. The window is at most four hours and
+     * never reaches across the object's verified playable duration; missing windows stay 404 frames.not_available.
+     */
+    function makePinBatch() {
+        const files = [];
+        let released = false;
+        let handedOff = false;
+        const batch = {
+            pin(file) { pinDisk([file]); files.push(file); },
+            get handedOff() { return handedOff; },
+            release() {
+                if (released) return;
+                released = true;
+                unpinDisk(files);
+            },
+            releaseIfNotHandedOff() { if (!handedOff) batch.release(); },
+            handoff(result) {
+                Object.defineProperty(result, 'release', { value: () => batch.release(), enumerable: false });
+                handedOff = true;
+            },
+        };
+        return batch;
+    }
+
+    async function frameStrip(objectId, fromMs, toMs, principal, { limit = STRIP_DEFAULT_LIMIT } = {}) {
+        if (!Number.isSafeInteger(fromMs) || !Number.isSafeInteger(toMs) || fromMs < 0 || toMs > MAX_AT_MS || toMs <= fromMs) {
+            throw invalid('from_ms and to_ms must be increasing nonnegative safe integers');
+        }
+        if (toMs - fromMs > MAX_STRIP_WINDOW_MS) throw invalid('strip window must be at most four hours');
+        if (!Number.isInteger(limit) || limit < 1 || limit > STRIP_MAX_LIMIT) throw invalid(`limit must be 1..${STRIP_MAX_LIMIT}`);
+        // One deadline covers the whole strip request from entry: preflight, warm path and cold rebuilds.
+        const deadline = Date.now() + stripBudgetMs;
+        const left = () => Math.max(1, deadline - Date.now());
+        const budgetError = () => frameError(503, 'frames.unavailable', 'Frame strip could not be rebuilt within the work budget');
+        // Authorize before any active-state decision. Active recordings stay unavailable on the cold path until the
+        // live frame handler can serve the exact URLs this route would emit.
+        const authorized = await timedWait(authorize(objectId, principal), left(), 'Frame strip could not be verified within the work budget');
+        if (await timedWait(isActiveRecordingId(objectId), left(), 'Frame strip could not verify recording state within the work budget')) return { active: true };
+        const source = await timedWait(deriveJobs.resolveSource(authorized).catch(() => null), left(), 'Frame strip could not resolve its source within the work budget');
+        if (!source) throw vodGone();
+        const generation = await timedWait(sourceGeneration(authorized, source), left(), 'Frame strip could not verify its source within the work budget');
+        const step = Math.max(STRIP_BASELINE_MS, Math.ceil((toMs - fromMs) / limit));
+        const timesFor = (maxMs) => {
+            const out = [];
+            for (let at = fromMs; at < toMs && out.length < limit; at += step) if (at < maxMs) out.push(at);
+            return out;
+        };
+
+        async function finishStrip(batch, emitted) {
+            // Confirm every advertised asset still exists while pinned; never advertise a dead URL.
+            for (const item of emitted) {
+                if (!assetPresent(authorized, item.leaf)) throw frameError(503, 'frames.unavailable', 'An emitted frame is no longer available');
+            }
+            const current = await recheckAfterBuild(objectId, principal, generation);
+            if (!current) return { active: true };
+            if (Date.now() >= deadline) throw budgetError();
+            const result = {
+                object_id: current.id,
+                from_ms: fromMs,
+                to_ms: toMs,
+                frames: {
+                    status: 'ready',
+                    max_distance_ms: Math.min(MAX_PREVIEW_DISTANCE_MS, Math.max(1000, step)),
+                    sheets: [],
+                    recent: emitted.map((x) => ({ at_ms: x.at_ms, url: `/v1/frames/${current.id}/assets/${x.leaf}` })),
+                    frame_url_template: `/v1/frames/${current.id}/image?at_ms={at_ms}`,
+                },
+            };
+            // Keep this attempt's emitted batch pinned until the real asset route has written the response.
+            batch.handoff(result);
+            return result;
+        }
+
+        // An all-warm strip is served without entering the cold rebuild queue. The probe must already be cached for the
+        // cadence to be known without doing cold worker work; a cold probe still runs inside the worker slot below.
+        const probeKey = `${authorized.id}|${generation}`;
+        if (probes.has(probeKey)) {
+            const warmBatch = makePinBatch();
+            let warmAbandoned = false;
+            let warmWork = null;
+            try {
+                const { maxMs } = await probeOnce(authorized, source, generation, left());
+                const times = timesFor(maxMs);
+                const hits = [];
+                let warm = times.length > 0;
+                for (const at of times) {
+                    const got = memoryLookup(authorized, at, generation, 'webp');
+                    if (!got) { warm = false; break; }
+                    const file = framePath(authorized.app_id, authorized.id, got.leaf);
+                    warmBatch.pin(file);
+                    hits.push({ at_ms: at, leaf: got.leaf, url: `/v1/frames/${authorized.id}/assets/${got.leaf}` });
+                }
+                if (warm && hits.length === times.length) {
+                    warmWork = finishStrip(warmBatch, hits);
+                    const result = await new Promise((resolve, reject) => {
+                        let settled = false;
+                        const timer = setTimeout(() => {
+                            if (settled) return;
+                            settled = true;
+                            warmAbandoned = true;
+                            reject(budgetError());
+                        }, Math.max(1, deadline - Date.now()));
+                        if (timer.unref) timer.unref();
+                        Promise.resolve(warmWork).then((value) => {
+                            if (settled) return;
+                            settled = true; clearTimeout(timer); resolve(value);
+                        }, (err) => {
+                            if (settled) return;
+                            settled = true; clearTimeout(timer); reject(err);
+                        });
+                    });
+                    return result;
+                }
+            } catch (err) {
+                // A definitive denial (revoked access, gone source or changed generation) from the warm recheck is
+                // final; never send it through the cold rebuild queue.
+                if (err && (err.status === 403 || err.status === 404 || err.status === 410)) throw err;
+                if (warmAbandoned || Date.now() >= deadline || (err && err.code === 'frames.unavailable' && /work budget/.test(String(err.message || '')))) throw budgetError();
+                /* cold work below decides the answer within the same deadline */
+            } finally {
+                if (warmAbandoned && warmWork) {
+                    warmWork.then(() => warmBatch.release(), () => warmBatch.release());
+                } else {
+                    warmBatch.releaseIfNotHandedOff();
+                }
+            }
+        }
+        if (Date.now() >= deadline) throw budgetError();
+
+        // Each cold attempt owns its pins. The limited slot stays occupied until the real work settles, while the
+        // caller is answered within the deadline; if it abandons, the batch releases when the work eventually stops.
+        const batch = makePinBatch();
+        const work = limited(async () => {
+            const { maxMs } = await probeOnce(authorized, source, generation, left());
+            const times = timesFor(maxMs);
+            if (!times.length) throw notAvailable('The strip window has no frame inside the playable duration');
+            const emitted = [];
+            for (const at of times) {
+                if (Date.now() >= deadline) throw frameError(503, 'frames.unavailable', 'Frame strip could not be rebuilt within the work budget');
+                try {
+                    const got = await frameNow(authorized, at, source, generation, 'webp', { timeoutMs: left() });
+                    const file = framePath(authorized.app_id, authorized.id, got.leaf);
+                    batch.pin(file);
+                    emitted.push({ at_ms: at, leaf: got.leaf, url: `/v1/frames/${authorized.id}/assets/${got.leaf}` });
+                } catch (err) {
+                    // Only a later timestamp with no decodable picture (for example a longer audio track) keeps the
+                    // already valid prefix; timeouts and failed work are reported instead of calling it ready.
+                    if (err && err.code === 'frames.not_available' && emitted.length) break;
+                    throw err;
+                }
+            }
+            if (!emitted.length) throw frameError(503, 'frames.unavailable', 'Frame strip could not be rebuilt within the work budget');
+            return await finishStrip(batch, emitted);
+        }, { timeoutMs: Math.max(1, deadline - Date.now()) });
+
+        let callerAbandoned = false;
+        const caller = new Promise((resolve, reject) => {
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                callerAbandoned = true;
+                reject(budgetError());
+            }, Math.max(1, deadline - Date.now()));
+            if (timer.unref) timer.unref();
+            Promise.resolve(work).then((value) => {
+                if (settled) return;
+                settled = true; clearTimeout(timer); resolve(value);
+            }, (err) => {
+                if (settled) return;
+                settled = true; clearTimeout(timer); reject(err);
+            });
+        });
+        work.then(() => { if (callerAbandoned) batch.release(); }, () => { if (callerAbandoned) batch.release(); });
+        try {
+            return await caller;
+        } finally {
+            if (!callerAbandoned) batch.releaseIfNotHandedOff();
+        }
+    }
+
+    return { authorize, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset, frameStrip };
 }
 
-module.exports = { createFrameService, normalizeFormat, LEAF, frameError, limits: { MAX_WORKERS, MAX_QUEUE, MAX_MEMORY_BYTES, MAX_DISK_BYTES, MAX_DISK_ENTRIES } };
+module.exports = { createFrameService, normalizeFormat, LEAF, frameError, limits: { MAX_WORKERS, MAX_QUEUE, MAX_MEMORY_BYTES, MAX_DISK_BYTES, MAX_DISK_ENTRIES, STRIP_BUDGET_MS } };

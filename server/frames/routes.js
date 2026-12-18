@@ -44,9 +44,14 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         if (!fmt) { fail(res, next, Object.assign(new Error('format must be webp, jpeg or avif'), { status: 400, code: 'frames.invalid_request' })); return null; }
         return fmt;
     };
-    const isLiveRecording = async (objectId) => !!(service.isActiveRecordingId && await service.isActiveRecordingId(objectId));
+    const STRIP_INT = /^(0|[1-9][0-9]{0,15})$/;
+    const stripIntOf = (req, key) => {
+        const raw = req.query[key];
+        if (typeof raw !== 'string' || !STRIP_INT.test(raw)) return null;
+        const n = Number(raw);
+        return Number.isSafeInteger(n) ? n : null;
+    };
     router.get('/:objectId', wrap(async (req, res, next) => {
-        if (await isLiveRecording(req.params.objectId)) return next();   // live timeline/DVR handler takes active recordings first
         const at = badAt(req, res, next);
         if (at == null) return;
         const format = formatOf(req, res, next);
@@ -58,7 +63,6 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         return res.json(out);
     }));
     router.get('/:objectId/image', wrap(async (req, res, next) => {
-        if (await isLiveRecording(req.params.objectId)) return next();
         const at = badAt(req, res, next);
         if (at == null) return;
         const format = formatOf(req, res, next);
@@ -70,9 +74,39 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         res.type(out.mime || 'image/webp');
         return res.send(out.bytes);
     }));
+    router.get('/:objectId/strip', wrap(async (req, res, next) => {
+        const from = stripIntOf(req, 'from_ms'), to = stripIntOf(req, 'to_ms');
+        let limit = 30;
+        if (req.query.limit !== undefined) {
+            const parsed = stripIntOf(req, 'limit');
+            if (parsed == null || parsed < 1 || parsed > 60) {
+                return fail(res, next, Object.assign(new Error('limit must be an integer from 1 to 60'), { status: 400, code: 'frames.invalid_request' }));
+            }
+            limit = parsed;
+        }
+        if (from == null || to == null) {
+            return fail(res, next, Object.assign(new Error('from_ms and to_ms must be nonnegative integers'), { status: 400, code: 'frames.invalid_request' }));
+        }
+        if (to <= from) {
+            return fail(res, next, Object.assign(new Error('to_ms must be greater than from_ms'), { status: 400, code: 'frames.invalid_request' }));
+        }
+        if (to - from > 4 * 3600 * 1000) {
+            return fail(res, next, Object.assign(new Error('strip window must be at most four hours'), { status: 400, code: 'frames.invalid_request' }));
+        }
+        const actor = await authenticate(req);
+        const out = await service.frameStrip(req.params.objectId, from, to, actor, { limit });
+        if (out && out.active) return next();
+        if (out && typeof out.release === 'function') {
+            const done = () => { try { out.release(); } catch { /* */ } };
+            if (res.destroyed || res.writableEnded || res.closed) done();
+            else { res.once('finish', done); res.once('close', done); res.once('error', done); }
+        }
+        if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
+        return res.json(out);
+    }));
     router.get('/:objectId/assets/:leaf', wrap(async (req, res, next) => {
-        // Live DVR assets and active recordings belong to the live timeline handler mounted after these cold routes.
-        if (LIVE_ASSET.test(req.params.leaf) || await isLiveRecording(req.params.objectId)) return next();
+        // Live DVR asset leaves belong to the live timeline frame handler mounted after these cold routes.
+        if (LIVE_ASSET.test(req.params.leaf)) return next();
         const actor = await authenticate(req);
         const out = await service.frameAsset(req.params.objectId, req.params.leaf, actor);
         if (out && out.active) return next();
