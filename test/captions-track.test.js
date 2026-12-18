@@ -39,13 +39,15 @@ const crypto = require('crypto');
     const NETWORK_ORIGIN = `http://127.0.0.1:${jwksServer.address().port}`;
     process.env.OV_NETWORK_URL = NETWORK_ORIGIN;
     const b64u = (x) => Buffer.from(x).toString('base64url');
-    const mint = (sub) => {
+    const mint = (sub, subjectId) => {
         const now = Math.floor(Date.now() / 1000);
-        const data = `${b64u(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: 'captions-test-1' }))}.${b64u(JSON.stringify({ sub, iss: NETWORK_ORIGIN, iat: now, exp: now + 3600 }))}`;
+        const claims = { sub, iss: NETWORK_ORIGIN, iat: now, exp: now + 3600 };
+        if (subjectId) claims.subject_id = subjectId;   // Network's canonical owner id (08:09)
+        const data = `${b64u(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: 'captions-test-1' }))}.${b64u(JSON.stringify(claims))}`;
         return `${data}.${crypto.sign(null, Buffer.from(data), privateKey).toString('base64url')}`;
     };
-    const OWNER_JWT = mint(OWNER_SUB);
-    const FRIEND_JWT = mint(FRIEND_SUB);
+    const OWNER_JWT = mint('usr_' + 'D'.repeat(26), OWNER_SUB);
+    const FRIEND_JWT = mint('usr_' + 'E'.repeat(26), FRIEND_SUB);
 
     // ── AI stub: token endpoint + the captions read over a track store ──
     const tracks = new Map();      // "med_x|es" → { segments, source_lang }
@@ -63,7 +65,7 @@ const crypto = require('crypto');
                 try { b = JSON.parse(body || '{}'); } catch { /* */ }
                 const auth = String(req.headers.authorization || '');
                 lastAiAuth = auth;
-                const authSub = (() => { try { return JSON.parse(Buffer.from(auth.slice(7).split('.')[1], 'base64url').toString('utf8')).sub || null; } catch { return null; } })();
+                const authSub = (() => { try { const c = JSON.parse(Buffer.from(auth.slice(7).split('.')[1], 'base64url').toString('utf8')); return c.subject_id || c.sub || null; } catch { return null; } })();
                 if (auth !== 'Bearer svc-token' && authSub !== OWNER_SUB && authSub !== FRIEND_SUB) return json(401, { code: 'token.invalid' });
                 const objectId = String(b.object_id || '');
                 if (privateObjects.has(objectId) && authSub !== OWNER_SUB) return json(403, { code: 'media.not_readable' });
@@ -126,7 +128,7 @@ const crypto = require('crypto');
     const app = express();
     app.locals.sharing = {
         shareOf: async (kind, id) => db.get('SELECT * FROM shares WHERE service = ? AND kind = ? AND resource_id = ?', ['media', kind, String(id)]),
-        canView: async (kind, id, claims) => !!(claims && claims.sub === FRIEND_SUB),
+        canView: async (kind, id, claims) => !!(claims && (claims.subject_id || claims.sub) === FRIEND_SUB),
     };
     app.use((req, _res, next) => {
         req.cookies = {};
@@ -279,6 +281,11 @@ const crypto = require('crypto');
     assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`)).status, 404, 'a share lookup failure closes the warm cache');
     assert.deepStrictEqual(await captions.languagesForRecord('vod', record, { cookies: {}, app }), [], 'and the language probe');
     assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`, { cookie: `ov_token=${OWNER_JWT}` })).status, 200, 'the owner still reads (owner access needs no share)');
+    // Confirmed denial is not an outage (08:09): the share row answers naming someone else,
+    // so the object fallback must NOT rescue the claims owner the share just denied.
+    await db.run("UPDATE shares SET owner_subject = ?::jsonb WHERE service = 'media' AND kind = 'vod' AND resource_id = ?", [JSON.stringify({ type: 'user', id: 'usr_' + 'B'.repeat(26) }), String(privId)]);
+    assert.strictEqual((await get(`/v/${privId}/captions.vtt`, { cookie: `ov_token=${OWNER_JWT}` })).status, 404, 'a share denial is final: no object-owner fallback');
+    await db.run("UPDATE shares SET owner_subject = ?::jsonb WHERE service = 'media' AND kind = 'vod' AND resource_id = ?", [JSON.stringify({ type: 'user', id: 'usr_' + 'C'.repeat(26) }), String(privId)]);
     app.locals.sharing.shareOf = realShareOf;
     assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`)).status, 200, 'the restored lookup serves again');
 
@@ -291,7 +298,7 @@ const crypto = require('crypto');
     await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', ['usr_' + 'C'.repeat(26), slowRecord.object_id]);
     tracks.set(`${slowRecord.object_id}|en`, { source_lang: 'en', segments: [{ from: 0, to: 2, text: 'Slow words' }] });
     slowObjects.add(slowRecord.object_id);
-    const tightenSlow = () => db.run("INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES (?, ?, ?, ?::jsonb, ?)", ['media', 'vod', String(slowId), '{}', 'private']);
+    const tightenSlow = () => db.run("INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES (?, ?, ?, ?::jsonb, ?) ON CONFLICT (service, kind, resource_id) DO UPDATE SET owner_subject = EXCLUDED.owner_subject, audience = 'private'", ['media', 'vod', String(slowId), JSON.stringify({ type: 'user', id: 'usr_' + 'C'.repeat(26) }), 'private']);
     const slowReq = get(`/v/${slowId}/captions.vtt?lang=en`);
     await new Promise((r) => setTimeout(r, 120));
     await tightenSlow();
