@@ -128,26 +128,38 @@ function mayServeTrack(gate, req) {
  *  still do not close captions the watch route serves. Fails closed. */
 const BARRED_CATEGORIES = new Set(['sex_acts', 'minor_sexual']);
 async function objectBlocksAnon(record, ownerAccess, audience) {
-    if (ownerAccess || !record || !record.object_id) return false;
+    if (!record || !record.object_id) return false;
     try {
         const obj = await db.get('SELECT app_id, visibility, lifecycle_status, review_status, review_category, deleted_at FROM media_objects WHERE id = ?', [record.object_id]);
-        if (!obj) return true;   // no authoritative object: nothing may be served from cache or AI under its id
+        // Hard bars first (06:26): a missing, deleted, moderated or sandbox object bars
+        // EVERYONE, owner included -- the owner exemption below only ever waives the
+        // private-object visibility bar. No authoritative object: nothing may be
+        // served from cache or AI under its id.
+        if (!obj) return true;
         if (obj.deleted_at || obj.lifecycle_status === 'deleted') return true;
-        // A private OBJECT bars only public/link audiences (03:48): a people share is
-        // mirrored as private on the object, and its invited readers are named readers
-        // the share gate already admitted. Moderation bars below apply to everyone.
-        if (obj.visibility === 'private' && (audience === 'public' || audience === 'link')) return true;
-        if (obj.review_status && obj.review_status !== 'clear') return true;
+        // Moderated outcomes bar everyone, owner included; a merely PENDING review
+        // still lets the owner read their own captions (the publishing flow), and
+        // bars everyone else below.
+        if (obj.review_status === 'quarantined' || obj.review_status === 'hidden') return true;
+        if (obj.review_status && obj.review_status !== 'clear' && obj.review_status !== 'pending') return true;
         if (BARRED_CATEGORIES.has(obj.review_category)) return true;
         if (await db.isSandboxTenant(obj.app_id)) return true;
+        if (ownerAccess) return false;
+        if (obj.review_status && obj.review_status !== 'clear') return true;
+        // A private OBJECT bars only public/link audiences (03:48): a people share is
+        // mirrored as private on the object, and its invited readers are named readers
+        // the share gate already admitted. Moderation bars above apply to everyone.
+        if (obj.visibility === 'private' && (audience === 'public' || audience === 'link')) return true;
     } catch (err) { console.warn('[Captions] object state:', err.message); return true; }
     return false;
 }
 
-/** Fetch credentials for an authorized reader: a share-list member who is not the owner is
- *  authorized by Media's gate, so AI is asked as the service; everyone else as themselves. */
-function fetchOptsFor(gate) {
-    return gate.audience === 'people' && gate.onList && !gate.ownerAccess ? { serviceOnly: true } : undefined;
+/** Fetch credentials for an authorized reader (06:26): a verified invitee's own
+ *  session is forwarded across the AI hop, so AI reads the private track AS that
+ *  person; the service identity stands in only when no verified viewer session
+ *  exists to forward (replacing the invitee with the service let AI deny them). */
+function fetchOptsFor(gate, req) {
+    return gate.audience === 'people' && gate.onList && !gate.ownerAccess && !verifiedUserOf(req) ? { serviceOnly: true } : undefined;
 }
 
 function cookieToken(req) {
@@ -281,7 +293,7 @@ async function languagesForRecord(kind, record, req) {
         const hit = _langCache.get(key);
         if (hit && Date.now() - hit.at < LANG_CACHE_TTL_MS) return hit.langs;
     }
-    const data = await fromAi(objectId, 'en', req, 2500, fetchOptsFor(gate));
+    const data = await fromAi(objectId, 'en', req, 2500, fetchOptsFor(gate, req));
     if (!(await gateStillServes(kind, record, req))) return [];   // revalidated after the await (03:27)
     const raw = data && Array.isArray(data.langs) ? data.langs : [];
     const langs = raw
@@ -341,7 +353,7 @@ async function handle(kind, req, res) {
         }
     }
     const pending = (async () => {
-        const data = await fromAi(record.object_id, lang, req, undefined, fetchOptsFor(gate));
+        const data = await fromAi(record.object_id, lang, req, undefined, fetchOptsFor(gate, req));
         if (!data || !data.found) return null;
         // Descriptions live in the SOURCE language only (Review 8): read them under the
         // track's own source_lang whatever language is being served. A declared
@@ -353,7 +365,7 @@ async function handle(kind, req, res) {
         let sourceLang = declaredSource;
         let desc = null;
         if (!sourceLang) {
-            const inv = await fromAi(record.object_id, lang, req, 2500, fetchOptsFor(gate), 'descriptions').catch(() => null);
+            const inv = await fromAi(record.object_id, lang, req, 2500, fetchOptsFor(gate, req), 'descriptions').catch(() => null);
             const invLangs = inv && Array.isArray(inv.langs) ? inv.langs : [];
             const verified = invLangs.find((e) => { const sl = cleanLang(e && e.source_lang); return sl && sl === cleanLang(e && e.lang); })
                 || invLangs.find((e) => cleanLang(e && e.source_lang))
@@ -365,7 +377,7 @@ async function handle(kind, req, res) {
         // a base-subtag or case-folded match would pass source-language scene prose off
         // as translation. cleanLang canonicalizes both sides the Intl way.
         const servingSource = cleanLang(sourceLang) === cleanLang(lang);
-        if (!desc) desc = await fromAi(record.object_id, sourceLang, req, 2500, fetchOptsFor(gate), 'descriptions').catch(() => null);
+        if (!desc) desc = await fromAi(record.object_id, sourceLang, req, 2500, fetchOptsFor(gate, req), 'descriptions').catch(() => null);
         const sounds = desc && desc.found ? descriptionSegments(desc.cues, servingSource) : [];
         return renderVtt([...(data.segments || []), ...sounds]);
     })();
