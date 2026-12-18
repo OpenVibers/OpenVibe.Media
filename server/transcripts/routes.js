@@ -76,17 +76,17 @@ function formatSrt(doc) {
     return lines.join('\n') + (lines.length ? '\n' : '');
 }
 
-function createRoutes({ service = createTranscriptService(), authenticate = access.authenticate,
-    accessPrincipal = defaultAccessPrincipal, enabled = !require('../drill').enabled } = {}) {
-    const root = express.Router();
-    if (!enabled) return root;
-    const noStore = (_req, res, next) => { res.set('Cache-Control', 'private, no-store'); next(); };
-    // A side-effect-free current Media object-access decision (never a transcript fetch and never a view or Community
-    // write): a source app asks as a viewer (its service token plus the explicit X-OV-Viewer-Subject delegation, or a
-    // forwarded person token). Responses are private, no-store and denied/missing objects answer alike. The generic
-    // /objects/access path serves every Media object (including native uploads with no legacy transcript plan); the
-    // /transcripts/access alias keeps existing source callers working.
-    const accessHandler = (req, res, next) => {
+const noStore = (_req, res, next) => { res.set('Cache-Control', 'private, no-store'); next(); };
+
+/**
+ * A side-effect-free current Media object-access decision (never a transcript fetch and never a view or Community
+ * write): a source app asks as a viewer (its service token plus the explicit X-OV-Viewer-Subject delegation, or a
+ * forwarded person token). Responses are private, no-store and denied/missing objects answer alike. This generic
+ * /objects/access router is mounted independently of the transcript API, so disabling transcripts never breaks
+ * generic Media reads (screenshots, frames, audio) on native uploads or legacy objects.
+ */
+function createAccessHandler({ service = createTranscriptService(), accessPrincipal = defaultAccessPrincipal } = {}) {
+    return (req, res, next) => {
         Promise.resolve().then(async () => {
             const body = req.body && typeof req.body === 'object' ? req.body : {};
             const objects = Array.isArray(body.objects) ? body.objects : null;
@@ -111,12 +111,27 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
             return http.sendProblem(res, 503, 'transcript.unavailable', { detail: 'Access check unavailable' });
         });
     };
+}
+
+function createAccessRoutes({ service = createTranscriptService(), accessPrincipal = defaultAccessPrincipal,
+    enabled = !require('../drill').enabled } = {}) {
+    const root = express.Router();
+    if (!enabled) return root;
     const objectAccess = express.Router();
     objectAccess.use(noStore);
-    objectAccess.post('/access', accessHandler);
+    objectAccess.post('/access', createAccessHandler({ service, accessPrincipal }));
+    root.use('/v1/objects', objectAccess);
+    root.use('/api/v1/objects', objectAccess);
+    return root;
+}
+
+function createRoutes({ service = createTranscriptService(), authenticate = access.authenticate,
+    accessPrincipal = defaultAccessPrincipal, enabled = !require('../drill').enabled } = {}) {
+    const root = express.Router();
+    if (!enabled) return root;
     const router = express.Router();
     router.use(noStore);
-    router.post('/access', accessHandler);
+    router.post('/access', createAccessHandler({ service, accessPrincipal }));
     router.get('/:objectId', (req, res, next) => {
         Promise.resolve().then(async () => {
             const match = OBJECT_EXT.exec(String(req.params.objectId || ''));
@@ -148,11 +163,9 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
             return http.sendProblem(res, 503, 'transcript.unavailable', { detail: 'The transcript source is unavailable' });
         });
     });
-    root.use('/v1/objects', objectAccess);
-    root.use('/api/v1/objects', objectAccess);
     root.use('/v1/transcripts', router);
     root.use('/api/v1/transcripts', router);
     return root;
 }
 
-module.exports = { createRoutes, defaultAccessPrincipal, formatVtt, formatSrt, captionCues };
+module.exports = { createRoutes, createAccessRoutes, defaultAccessPrincipal, formatVtt, formatSrt, captionCues };

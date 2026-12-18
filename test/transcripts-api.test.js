@@ -27,7 +27,7 @@ const express = require('express');
     const model = require('../server/objects/model');
     const recordings = require('../server/vod/recordings');
     const { createTranscriptService, unavailable } = require('../server/transcripts/service');
-    const { createRoutes } = require('../server/transcripts/routes');
+    const { createRoutes, createAccessRoutes } = require('../server/transcripts/routes');
     const { ids } = require('openvibe-contracts');
     const OWNER = ids.newId('user'), FRIEND = ids.newId('user'), STRANGER = ids.newId('user');
 
@@ -94,6 +94,7 @@ const express = require('express');
     };
     const app = express();
     app.use(express.json());
+    app.use(createAccessRoutes({ service, accessPrincipal }));
     app.use(createRoutes({ service, authenticate: async () => ({ type: 'anonymous' }), accessPrincipal }));
     const server = http.createServer(app).listen(0);
     if (!server.listening) await new Promise((r) => server.once('listening', r));
@@ -425,6 +426,26 @@ const express = require('express');
         assert.strictEqual(na.body.results[0].allowed, false, 'service namespace scope still binds generic object access');
         na = await genericAccess('/api/v1/transcripts/access', 'delegated-owner', [{ object_id: nativeId }]);
         assert.strictEqual(na.body.results[0].allowed, true, 'the transcript access alias keeps generic object access');
+        // Disabling transcripts removes transcript routes and the transcript alias, but the independently mounted
+        // generic object-access router keeps working for native uploads and all other generic Media reads.
+        const disabledApp = express();
+        disabledApp.use(express.json());
+        disabledApp.use(createAccessRoutes({ service, accessPrincipal }));
+        disabledApp.use(createRoutes({ enabled: false, service, accessPrincipal }));
+        const disabledServer = http.createServer(disabledApp).listen(0);
+        if (!disabledServer.listening) await new Promise((ok) => disabledServer.once('listening', ok));
+        const disabledBase = `http://127.0.0.1:${disabledServer.address().port}`;
+        try {
+            let dr = await fetch(`${disabledBase}/api/v1/objects/access`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-test-viewer': 'delegated-owner' }, body: JSON.stringify({ objects: [{ object_id: nativeId }] }) });
+            assert.strictEqual(dr.status, 200);
+            assert.strictEqual(dr.headers.get('cache-control'), 'private, no-store');
+            const dbody = await dr.json();
+            assert.strictEqual(dbody.results[0].allowed, true, 'generic object access survives MEDIA_TRANSCRIPT_API_ENABLED=0');
+            assert.strictEqual((await fetch(`${disabledBase}/v1/transcripts/${privObj}`)).status, 404, 'transcripts are disabled');
+            assert.strictEqual((await fetch(`${disabledBase}/api/v1/transcripts/access`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ objects: [{ object_id: nativeId }] }) })).status, 404, 'the transcript alias is disabled with transcripts');
+        } finally {
+            await new Promise((ok) => disabledServer.close(ok));
+        }
         assert.strictEqual(calls.length, beforeAccess, 'access checks never query the transcript source');
         assert.strictEqual(Number((await db.get('SELECT COALESCE(view_count,0) AS n FROM vods WHERE id = ?', [priv]))?.n || 0), viewsBefore, 'access checks count no view');
     }

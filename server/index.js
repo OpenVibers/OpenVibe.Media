@@ -343,9 +343,13 @@ const ready = (async () => {
     });
     app.locals.timelineService = timeline.service;
     app.use(timeline.routes);
+    // Generic side-effect-free object access (used by AI screenshots, frames, audio and Live's transcript source) is
+    // independent of the transcript API switch: disabling transcripts must never break generic Media reads.
+    const transcriptRoutes = require('./transcripts/routes');
+    app.use(transcriptRoutes.createAccessRoutes({ enabled: !drill.enabled }));
     // Subtitles/transcripts for any public media object (plan-media-brain §3): JSON, .vtt and .srt through the owning
     // app's transcript source, under the same object access policy as timelines. Read-only; disabled in a drill.
-    app.use(require('./transcripts/routes').createRoutes({ enabled: !drill.enabled && process.env.MEDIA_TRANSCRIPT_API_ENABLED !== '0' }));
+    app.use(transcriptRoutes.createRoutes({ enabled: !drill.enabled && process.env.MEDIA_TRANSCRIPT_API_ENABLED !== '0' }));
     timeline.publisher.start();
     if (!drill.enabled && process.env.MEDIA_TIMELINE_ENABLED === '1' && process.env.MEDIA_BROADCAST_READ_ENABLED === '1') {
         const broadcastReads = require('./broadcasts/read-routes');
