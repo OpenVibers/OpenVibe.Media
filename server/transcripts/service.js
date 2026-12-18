@@ -15,6 +15,7 @@
 'use strict';
 
 const db = require('../db/database');
+const config = require('../config');
 const access = require('../timelines/access');
 const frames = require('../thumbnails/live-frame-service');
 const recordings = require('../vod/recordings');
@@ -24,6 +25,63 @@ const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 const LEGACY = /^legacy:([^:]+):(vod|clip):(\d+)$/;
 const SUBJECT = /^(usr|gst)_[0-9A-HJKMNP-TV-Z]{26}$/;
 const unavailable = (detail = 'The transcript source is unavailable') => Object.assign(new Error(detail), { status: 503, code: 'transcript.unavailable' });
+const LANGUAGE_RE = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
+let _translationTokens = null;
+
+/** Canonical language tag (same Intl rule as public/captions.js), or null for an invalid explicit tag. */
+function cleanLanguage(value) {
+    const raw = String(value || '').trim();
+    if (!raw || raw.length > 35) return null;
+    try {
+        const [canonical] = Intl.getCanonicalLocales(raw);
+        return canonical && LANGUAGE_RE.test(canonical) ? canonical : null;
+    } catch { return null; }
+}
+
+/** Read one stored translated caption track from OpenVibe.AI (/v1/audio/captions; fixed operator URL). */
+async function defaultFetchTranslation(objectId, lang, options = {}) {
+    const ai = config.ai || {};
+    const base = String(ai.internalUrl || '').replace(/\/+$/, '');
+    if (!base) throw unavailable('The translation source is unavailable');
+    const header = typeof options.authorization === 'string' && /^Bearer\s+\S+$/.test(options.authorization.trim())
+        ? options.authorization.trim() : null;
+    let headers = null;
+    if (options.actor && options.actor.type === 'user' && header) {
+        // A person's verified session is forwarded so AI checks private-object access as that person.
+        headers = { Authorization: header };
+    }
+    if (!headers && ai.clientSecret) {
+        try {
+            if (!_translationTokens) {
+                const { createServiceTokenClient } = require('openvibe-sdk/auth');
+                _translationTokens = createServiceTokenClient({
+                    tokenUrl: `${config.network.internalUrl}/oauth/token`,
+                    clientId: ai.clientId || 'media', clientSecret: ai.clientSecret,
+                    audience: ai.audience || 'openvibe.ai', scope: 'ai.run.create',
+                });
+            }
+            const token = await _translationTokens.getToken();
+            if (token) headers = { Authorization: `Bearer ${token}` };
+        } catch { headers = null; }
+    }
+    if (!headers && header) headers = { Authorization: header };
+    if (!headers) throw unavailable('The translation source is unavailable');
+    let res;
+    try {
+        res = await fetch(`${base}/v1/audio/captions`, {
+            method: 'POST',
+            headers: { ...headers, 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({ object_id: objectId, lang, kind: 'captions' }),
+            signal: AbortSignal.timeout(Math.max(1000, Math.min(Number(ai.timeoutMs) || 10000, 15000))),
+        });
+    } catch { throw unavailable('The translation source is unavailable'); }
+    if (res.status === 403 || res.status === 404) return { found: false, segments: [], langs: [] };
+    if (!res.ok) throw unavailable('The translation source is unavailable');
+    let body;
+    try { body = await res.json(); } catch { throw unavailable('The translation source is unavailable'); }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw unavailable('The translation source is unavailable');
+    return body;
+}
 
 const FETCH_BATCH = 50;   // Live's batch source takes 50 ids per request; recordings may have up to 200 parts.
 
@@ -150,7 +208,7 @@ function samePlan(a, b) {
     return true;
 }
 
-function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, database = db, objectAccess = access, recordingService = recordings } = {}) {
+function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, fetchTranslation = defaultFetchTranslation, database = db, objectAccess = access, recordingService = recordings } = {}) {
     const all = async (sql, params) => {
         if (typeof database.all === 'function') return await database.all(sql, params);
         const one = await database.get(sql, params);
@@ -412,6 +470,66 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
     }
 
     /**
+     * One object's stored translated caption track (plan-media-brain §3: GET /v1/transcripts/:objectId/translations/:lang).
+     * Access, current sharing, the exact clip/recording source plan and post-await revalidation are the same as get();
+     * the translated segments come from AI's stored track for this canonical object and target language.
+     */
+    async function translation(objectId, lang, principal, options = {}) {
+        const clean = cleanLanguage(lang);
+        if (!clean) throw Object.assign(new Error('lang must be a language tag like "es" or "pt-BR"'), { status: 400, code: 'input.invalid' });
+        if (!OBJECT.test(String(objectId))) throw notFound();
+        const obj = await authorizeRequested(objectId, principal);
+        const src = await resolve(obj, principal);
+        const data = await fetchTranslation(obj.id, clean, { authorization: options.authorization || null, actor: principal });
+        // Recheck the requested object and its source plan after the AI read: a withdrawal during the await answers 404.
+        const objNow = await authorizeRequested(objectId, principal);
+        const srcNow = await resolve(objNow, principal);
+        if (!samePlan(src, srcNow)) throw notFound();
+        for (const part of src.parts) {
+            const v = await database.get('SELECT id, app_id, object_id, visibility, is_public, clips_only, duration_seconds FROM vods WHERE id = ? AND app_id = ?', [part.vodId, src.appId]);
+            await authorizeVodRow(src.appId, v, principal, { forObject: objNow, role: 'source' });
+        }
+        if (src.sourceObject) await authorizeSourceObject(src.sourceObject, principal, objNow);
+        if (!data || data.found !== true || !Array.isArray(data.segments)) throw notFound();
+        const reported = data.lang == null ? clean : cleanLanguage(data.lang);
+        if (reported !== clean) throw unavailable('The translation source returned another language');
+        const sourceLanguage = cleanLanguage(data.source_lang || data.source_language) || null;
+        const maxMs = Number.isFinite(src.durationMs) && src.durationMs > 0 ? src.durationMs : Infinity;
+        const segments = [];
+        for (const s of data.segments) {
+            if (!s || typeof s !== 'object') continue;
+            const from = num(s.from), to = num(s.to);
+            if (from == null || to == null || from < 0 || to <= from) continue;
+            const translated = typeof s.translation === 'string' && s.translation.trim()
+                ? s.translation.trim() : (typeof s.text === 'string' ? s.text.trim() : '');
+            if (!translated) continue;
+            const start_ms = sanitizeMs(from * 1000);
+            let end_ms = sanitizeMs(to * 1000);
+            if (start_ms >= maxMs) continue;
+            end_ms = Math.min(end_ms, maxMs);
+            if (end_ms <= start_ms) continue;
+            const original = typeof s.text === 'string' ? s.text.trim() : '';
+            const seg = { start_ms, end_ms, text: translated,
+                speaker: typeof s.speaker === 'string' && s.speaker.trim() ? s.speaker.trim().slice(0, 120) : null };
+            if (original && original !== translated) seg.source_text = original;
+            segments.push(seg);
+        }
+        segments.sort(byStart);
+        const durationMs = Number.isFinite(src.durationMs) && src.durationMs > 0 ? src.durationMs
+            : Math.max(0, ...segments.map((s) => s.end_ms));
+        return {
+            object_id: objNow.id,
+            app_id: src.appId,
+            kind: src.kind,
+            duration_ms: durationMs,
+            language: clean,
+            source_language: sourceLanguage,
+            segments,
+            text: segments.map((s) => s.text).join(' ').trim(),
+        };
+    }
+
+    /**
      * A side-effect-free current Media object-access decision (not a transcript read and not a transcript plan
      * requirement): exact object_id or legacy_ref in, { allowed, object_id, app_id, namespace, kind, legacy_ref } or
      * null. Native uploads with no legacy plan are decided by the object's own current policy; clips and recordings
@@ -442,7 +560,7 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
         } catch { return null; }
     }
 
-    return { get, checkAccess: checkObjectAccess, checkObjectAccess };
+    return { get, translation, checkAccess: checkObjectAccess, checkObjectAccess };
 }
 
 function sanitizeMs(n) {
@@ -450,4 +568,4 @@ function sanitizeMs(n) {
     return Number.isFinite(v) && v >= 0 ? Math.min(Math.round(v), 8.64e15) : 0;
 }
 
-module.exports = { createTranscriptService, defaultFetchTranscripts, normalise, sliceWindow, unavailable };
+module.exports = { createTranscriptService, defaultFetchTranscripts, defaultFetchTranslation, cleanLanguage, normalise, sliceWindow, unavailable };
