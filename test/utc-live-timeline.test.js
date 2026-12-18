@@ -101,6 +101,7 @@ async function main() {
         const clip = createDefaultUtcClipService(service);
         require('../server/jobs/queue').register('clip.utc', clip.jobSpec);
         const app = require('express')();
+        app.use(require('express').json());
         app.use(createRoutes({ service, clip }));
         http = createServer(app);
         await new Promise(r => http.listen(0, '127.0.0.1', r));
@@ -150,6 +151,73 @@ async function main() {
         assert.equal(calibrated.started_at, '2026-12-17T09:12:00.000Z');
         assert.equal(calibrated.live_edge_at, '2026-12-17T09:12:09.000Z');
         assert.match(await (await get('/hls.m3u8')).text(), /#EXT-X-PROGRAM-DATE-TIME:2026-12-17T09:12:00.000Z/);
+        const putMarker = (markerId, body, headers = owner) => fetch(base + read + '/markers/' + markerId, {
+            method: 'PUT', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        const deleteMarker = (markerId, headers = owner) => fetch(base + read + '/markers/' + markerId, { method: 'DELETE', headers });
+        let markerRes = await putMarker('topic_1', { at_ms: 4200, kind: 'chapter' });
+        assert.equal(markerRes.status, 201, await markerRes.clone().text());
+        const createdMarker = await markerRes.json();
+        assert.deepEqual(createdMarker.marker, { id: 'topic_1', at_ms: 4200, kind: 'chapter' });
+        assert.ok(createdMarker.created && createdMarker.revision > calibrated.revision);
+        let marked = await (await get()).json();
+        assert.equal(contracts.validate('media.timeline@1', marked).valid, true);
+        assert.deepEqual(marked.markers.map((m) => [m.id, m.at_ms, m.kind]), [['topic_1', 4200, 'chapter']], 'stored markers merge into the snapshot');
+        assert.equal(marked.revision, createdMarker.revision, 'the next snapshot keeps the marker write receipt revision (no extra bump)');
+        markerRes = await putMarker('topic_1', { at_ms: 5000, kind: 'highlight' });
+        assert.equal(markerRes.status, 200);
+        const updatedMarker = await markerRes.json();
+        assert.equal(updatedMarker.created, false);
+        marked = await (await get()).json();
+        assert.equal(marked.revision, updatedMarker.revision, 'an update receipt matches the next snapshot');
+        assert.deepEqual(marked.markers.map((m) => [m.id, m.at_ms, m.kind]), [['topic_1', 5000, 'highlight']]);
+        markerRes = await putMarker('peak_2', { at_ms: 1000, kind: 'highlight' });
+        assert.equal(markerRes.status, 201);
+        const peakMarker = await markerRes.json();
+        marked = await (await get()).json();
+        assert.equal(marked.revision, peakMarker.revision, 'a create receipt matches the next snapshot');
+        assert.deepEqual(marked.markers.map((m) => [m.id, m.at_ms]), [['peak_2', 1000], ['topic_1', 5000]], 'markers are updated in place and ordered by time');
+        assert.equal((await putMarker('bad', { at_ms: 1000, kind: 'other' })).status, 400);
+        assert.equal((await putMarker('bad', { at_ms: -1, kind: 'highlight' })).status, 400);
+        assert.equal((await putMarker('bad', { at_ms: 1000, kind: 'highlight', extra: 1 })).status, 400);
+        assert.equal((await putMarker('topic_1', { at_ms: 1000, kind: 'highlight' }, wrongNamespace)).status, 404);
+        assert.equal((await putMarker('topic_1', { at_ms: 1000, kind: 'highlight' }, noRead)).status, 404);
+        assert.equal((await putMarker('topic_1', { at_ms: 1000, kind: 'highlight' }, {})).status, 401);
+        markerRes = await deleteMarker('topic_1');
+        assert.equal(markerRes.status, 200);
+        const deletedMarker = await markerRes.json();
+        assert.equal(deletedMarker.removed, true);
+        assert.ok(deletedMarker.revision > marked.revision);
+        marked = await (await get()).json();
+        assert.equal(marked.revision, deletedMarker.revision, 'a delete receipt matches the next snapshot');
+        assert.deepEqual(marked.markers.map((m) => [m.id, m.at_ms]), [['peak_2', 1000]], 'deleting a stored marker removes it from the snapshot');
+        assert.equal((await deleteMarker('topic_1')).status, 200);
+        const secondDelete = await (await deleteMarker('peak_2')).json();
+        assert.equal(secondDelete.removed, true);
+        marked = await (await get()).json();
+        assert.equal(marked.revision, secondDelete.revision);
+        assert.deepEqual(marked.markers, [], 'no stored markers remain before restart markers exist');
+
+        // A delayed snapshot that has begun loading its view must not publish an older marker list under a newer
+        // revision: markers and the revision fingerprint are read in one transaction lock shared with marker writes.
+        {
+            const baseFingerprint = store.fingerprint.bind(store);
+            let reached, releaseFp;
+            const reachedP = new Promise((r) => { reached = r; });
+            const gateP = new Promise((r) => { releaseFp = r; });
+            const delayedStore = Object.create(store);
+            delayedStore.fingerprint = async (...args) => { reached(); await gateP; return await baseFingerprint(...args); };
+            const delayedService = createTimelineService({ store: delayedStore, config, publisher });
+            const pending = delayedService.snapshot(binding.id, { type: 'anonymous' });
+            await reachedP;
+            const writeRace = await putMarker('delayed_marker', { at_ms: 2500, kind: 'highlight' });
+            const raceReceipt = await writeRace.json();
+            releaseFp();
+            const delayedSnap = await pending;
+            assert.ok(delayedSnap.markers.some((m) => m.id === 'delayed_marker' && m.at_ms === 2500), 'the delayed snapshot reads the marker written before its commit');
+            assert.equal(delayedSnap.revision, raceReceipt.revision, 'and publishes it under the marker write receipt revision');
+            const cleanup = await deleteMarker('delayed_marker');
+            assert.equal(cleanup.status, 200);
+        }
         assert.equal((await get('', wrongNamespace)).status, 404);
         assert.equal((await get('', noRead)).status, 404);
         assert.equal((await get('', { Authorization: 'Bearer invalid' })).status, 401);
