@@ -113,6 +113,24 @@ async function main() {
         assert.equal((await recordings.setParts('live', 'stream:42', [])).id, binding.id, 'older grouping cannot destroy the canonical parent');
         const read = '/v1/timelines/' + binding.id;
         const get = (suffix = '', headers = {}) => fetch(base + read + suffix, { headers });
+        const makeEdgeCache = () => {
+            const entries = new Map();
+            const fetchCached = async (suffix, headers = {}) => {
+                const key = suffix + '|' + JSON.stringify(headers);
+                const hit = entries.get(key);
+                if (hit) return new Response(hit.body, { status: hit.status, headers: hit.headers });
+                const res = await fetch(base + read + suffix, { headers });
+                const cc = res.headers.get('cache-control') || '';
+                const body = Buffer.from(await res.arrayBuffer());
+                const responseHeaders = Object.fromEntries(res.headers.entries());
+                if (res.ok && /(?:^|,\s*)public\b/.test(cc) && /\bimmutable\b/.test(cc)) {
+                    entries.set(key, { status: res.status, headers: responseHeaders, body });
+                }
+                return new Response(body, { status: res.status, headers: responseHeaders });
+            };
+            fetchCached.has = (suffix, headers = {}) => entries.has(suffix + '|' + JSON.stringify(headers));
+            return fetchCached;
+        };
         const raw = await get();
         assert.equal(raw.status, 200, await raw.clone().text());
         const snap = await raw.json();
@@ -137,7 +155,7 @@ async function main() {
         const segment = manifest.split('\n').find(l => /^asset\/e.*\/seg-/.test(l));
         const range = await get('/' + segment, { Range: 'bytes=0-7' });
         assert.equal(range.status, 206);
-        assert.equal(range.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+        assert.equal(range.headers.get('cache-control'), 'private, no-store', 'assembled seg keys have no immutability revision');
         assert.equal(range.headers.get('access-control-allow-origin'), '*');
         assert.equal(Buffer.from(await range.arrayBuffer()).length, 8);
         const first = (await store.load(binding.id)).rows.find(r => r.name !== 'init.mp4');
@@ -148,6 +166,15 @@ async function main() {
         const ownerPart = await get(part, owner);
         assert.equal(ownerPart.status, 200);
         assert.equal(ownerPart.headers.get('cache-control'), 'private, no-store', 'an authenticated read is never edge-cached');
+        const badRange = await get(part, { Range: 'bytes=99999999-' });
+        assert.equal(badRange.status, 416);
+        assert.equal(badRange.headers.get('cache-control'), 'private, no-store', 'a failed range is never cacheable');
+        const warm = makeEdgeCache();
+        assert.equal((await warm(part)).status, 200);
+        assert.equal(warm.has(part), true, 'a verified public stored part enters the warmed cache');
+        assert.deepEqual(Buffer.from(await (await warm(part)).arrayBuffer()), hot, 'the warmed cache serves the immutable bytes');
+        assert.equal((await warm('/' + segment, { Range: 'bytes=0-7' })).status, 206);
+        assert.equal(warm.has('/' + segment, { Range: 'bytes=0-7' }), false, 'fallback seg bytes do not warm the cache');
         await fs.unlink(ring.pathOf(first.epoch_id, first.name));
         const disk = Buffer.from(await (await get(part)).arrayBuffer());
         assert.deepEqual(disk, hot, 'RAM loss serves identical verified disk bytes');
@@ -234,7 +261,17 @@ async function main() {
         assert.equal((await get('', noRead)).status, 404);
         assert.equal((await get('', { Authorization: 'Bearer invalid' })).status, 401);
 
-        await db.run("UPDATE vods SET visibility = 'private', is_public = 0 WHERE id = ?", [vod.id]);
+        await db.run("UPDATE vods SET visibility = 'unlisted', is_public = 0 WHERE id = ?", [vod.id]);
+        {
+            const edge = makeEdgeCache();
+            const unlisted = await edge(part);
+            assert.equal(unlisted.status, 200);
+            assert.equal(unlisted.headers.get('cache-control'), 'private, no-store', 'unlisted playback is revocable and never cached');
+            assert.equal(edge.has(part), false, 'warmed cache kept no unlisted bytes');
+            await db.run("UPDATE vods SET visibility = 'private', is_public = 0 WHERE id = ?", [vod.id]);
+            assert.equal((await edge(part)).status, 404, 'after revocation the warmed cache cannot serve withdrawn bytes');
+            assert.equal(edge.has(part), false);
+        }
         assert.equal((await get()).status, 404);
         assert.equal((await get(part, badOwner)).status, 404);
         assert.equal((await (await get('', owner)).json()).hls, null);

@@ -290,13 +290,13 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         throw unavailable();
     }
 
-    async function asset(id, epoch, leaf, principal) {
+    async function assetResult(id, epoch, leaf, principal) {
         if (!config.enabled) throw missing();
         // One indexed part is one exact byte object. Don't enumerate four
         // hours of DVR fragments for each one-second player request.
         if (leaf === 'init.mp4' || leaf.startsWith('part-')) {
             const obj = await access.objectFor(id, principal);
-            await sourcePolicy(obj, principal);
+            const closed = await sourcePolicy(obj, principal);
             const row = await store.asset(id, epoch, leaf);
             if (row) {
                 const src = await model.getObject(row.source_id);
@@ -304,7 +304,13 @@ function createTimelineService({ store, publisher, config, previews = null }) {
                     !await access.allow({ object: src, principal, role: 'source', forObject: obj })) throw missing();
                 const bytes = await publisher.bytes(row);
                 if (!bytes) throw missing();
-                return bytes;
+                // Only a verified stored immutable leaf on a permanently public object can be edge-cached.
+                // Unlisted sources, private rows, and fallback segment keys (no content revision across repack)
+                // stay private, no-store.
+                const cacheable = principal.type === 'anonymous' && obj.visibility === 'public' && !closed
+                    && src.visibility === 'public' && row.vod_visibility === 'public'
+                    && typeof row.sha256 === 'string' && /^[a-f0-9]{64}$/.test(row.sha256);
+                return { bytes, cacheable };
             }
         }
         const state = await view(id, principal);
@@ -324,7 +330,11 @@ function createTimelineService({ store, publisher, config, previews = null }) {
             if (!b) throw missing(); // state changed during the request
             out.push(b);
         }
-        return Buffer.concat(out);
+        return { bytes: Buffer.concat(out), cacheable: false };
+    }
+
+    async function asset(id, epoch, leaf, principal) {
+        return (await assetResult(id, epoch, leaf, principal)).bytes;
     }
 
     const MARKER_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
@@ -489,7 +499,7 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         return refs;
     }
 
-    return { view, snapshot, manifest, asset, storyboard, sprite, markerAuthenticate, setMarker, removeMarker, clipAuthenticate, authorize, resolveWindow: window, projectWindow,
+    return { view, snapshot, manifest, asset, assetWithMeta: assetResult, storyboard, sprite, markerAuthenticate, setMarker, removeMarker, clipAuthenticate, authorize, resolveWindow: window, projectWindow,
         previewTimeline: view };
 }
 
