@@ -147,7 +147,8 @@ const http = require('http');
         }
         // Model Media's auth middleware: the owner's session cookie arrives as a verified user.
         if (req.cookies.ov_token === 'owner-token') { req.authType = 'user'; req.userId = 3; }
-        if (req.cookies.ov_token === 'friend-token') { req.authType = 'user'; req.userId = 7; }
+        // A real invited browser session arrives as shareClaims (attachViewer below),
+        // NOT authType='user' (06:46): the friend cookie deliberately sets no authType.
         next();
     });
     // Model attachViewer at its module seam (it overwrites req.shareClaims from the verified
@@ -202,7 +203,7 @@ const http = require('http');
     // ── Private: nothing without the owner's session, forwarded to AI ──
     assert.strictEqual((await get(`/v/${privId}/captions.vtt`)).status, 404, 'a visitor never gets a private track');
     assert.strictEqual((await get(`/v/${privId}/captions.vtt`, { cookie: 'ov_token=other-token' })).status, 404, 'an unverified cookie never passes the gate (presence is not authorization)');
-    assert.strictEqual((await get(`/v/${privId}/captions.vtt`, { cookie: 'ov_token=friend-token' })).status, 404, 'a verified non-owner is refused by AI, forwarded as that person');
+    assert.strictEqual((await get(`/v/${privId}/captions.vtt`, { cookie: 'ov_token=friend-token' })).status, 404, 'a verified non-owner is refused (gate/AI), forwarded as that person');
     const friendPublic = await get(`/v/${vodId}/captions.vtt?lang=es`, { cookie: 'ov_token=friend-token' });
     assert.strictEqual(friendPublic.status, 200, 'a verified non-owner still reads a public track');
     assert.match(friendPublic.headers['cache-control'], /private, no-store/, 'a person-authorized public answer is never shared-cacheable');
