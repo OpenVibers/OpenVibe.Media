@@ -111,7 +111,7 @@ function verifiedViewerOf(req) {
  *  Only then may a serve use or fill the shared cache (dot review: the owner asking with
  *  a JWT header must not produce a publicly cacheable answer). */
 function anonymousEligible(req) {
-    return !cookieToken(req) && !verifiedUserOf(req)
+    return !cookieToken(req) && !bearerToken(req) && !verifiedUserOf(req)
         && !(req && req.authType === 'app') && !(req && req.shareClaims);
 }
 
@@ -184,6 +184,16 @@ function cookieToken(req) {
     return typeof token === 'string' && token.length > 0 && token.length < 4096 ? token : null;
 }
 
+/** The Authorization bearer, when one rode along. Forwarded across the AI hop only for a
+ *  verified viewer (07:06): a bearer-only owner/invitee is still that person at AI, where
+ *  the service identity would be refused for their private track. */
+function bearerToken(req) {
+    const h = req && req.headers && req.headers.authorization;
+    if (typeof h !== 'string') return null;
+    const m = /^Bearer\s+(\S+)$/i.exec(h.trim());
+    return m && m[1].length < 4096 ? m[1] : null;
+}
+
 // The one tag validator, end to end (06:13): Intl canonical form, shape-checked --
 // the same rule MediaHub's canonicalTag applies. Script+region tags (zh-Hant-TW) are
 // real stored languages on both sides; a one-subtag shape here made Media serve the
@@ -204,7 +214,7 @@ function aiBase() {
 /** The viewer's own session forwarded (AI checks readability as that person), else Media's
  *  service token (the orientation detector's pattern). Null when neither exists. */
 async function aiHeaders(req, opts) {
-    const person = (opts && opts.serviceOnly) || !verifiedViewerOf(req) ? null : cookieToken(req);
+    const person = (opts && opts.serviceOnly) || !verifiedViewerOf(req) ? null : (cookieToken(req) || bearerToken(req));
     if (person) return { Authorization: `Bearer ${person}` };
     try {
         const config = require('../config');
