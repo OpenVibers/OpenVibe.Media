@@ -135,6 +135,29 @@ const express = require('express');
     assert.ok(r.text.includes('1\n00:00:01,000 --> 00:00:03,000\nHello world.'));
     assert.ok(r.text.includes('00:00:04,000 --> 00:00:05,000\n[laughter]'));
 
+    // Sound descriptions alone (plan-media-brain §3): same document access/windows, no speech segments or text.
+    r = await get(`/v1/audio-events/${vodObj}`);
+    assert.strictEqual(r.status, 200, r.text);
+    assert.strictEqual(r.cache, 'private, no-store');
+    assert.strictEqual(r.acao, '*');
+    const audioDoc = JSON.parse(r.text);
+    assert.deepStrictEqual([audioDoc.object_id, audioDoc.app_id, audioDoc.kind, audioDoc.duration_ms], [vodObj, 'live', 'vod', 20000]);
+    assert.deepStrictEqual(audioDoc.sound_events.map((e) => [e.start_ms, e.end_ms, e.label, e.confidence]), [[4000, 5000, 'laughter', 0.9], [13000, 14000, 'music', undefined]]);
+    assert.ok(!('segments' in audioDoc) && !('text' in audioDoc), 'audio events alone, not the transcript words');
+    assert.strictEqual((await get(`/api/v1/audio-events/${vodObj}`)).status, 200, 'the /api/v1 alias works');
+    r = await get(`/v1/audio-events/${clipObj}`);
+    assert.strictEqual(r.status, 200, r.text);
+    const clipAudio = JSON.parse(r.text);
+    assert.deepStrictEqual([clipAudio.kind, clipAudio.duration_ms, clipAudio.sound_events.map((e) => [e.start_ms, e.end_ms, e.label])],
+        ['clip', 11000, [[2000, 3000, 'laughter']]], 'clip audio events are cut to the clip window in clip time');
+    r = await get(`/v1/audio-events/${recObj}`);
+    assert.strictEqual(r.status, 200, r.text);
+    const recAudio = JSON.parse(r.text);
+    assert.deepStrictEqual([recAudio.kind, recAudio.sound_events.map((e) => [e.start_ms, e.end_ms, e.label])],
+        ['recording', [[4000, 5000, 'laughter'], [13000, 14000, 'music']]], 'joined recording audio events are in recording time');
+    assert.strictEqual((await get('/v1/audio-events/not-an-object')).status, 404);
+    assert.strictEqual((await get('/v1/audio-events/med_01K9WC28KB3AXPVD0C9W3E7Y6F')).status, 404, 'a missing object is the same 404');
+
     // Clip: source transcript cut to the clip window in clip time (2..13 s).
     r = await get(`/v1/transcripts/${clipObj}`);
     assert.strictEqual(r.status, 200, r.text);
@@ -158,6 +181,9 @@ const express = require('express');
         const missing = await get('/v1/transcripts/med_01K9WC28KB3AXPVD0C9W3E7Y6F');
         assert.strictEqual(hidden.status, 404);
         assert.deepStrictEqual([hidden.status, hidden.text], [missing.status, missing.text], 'a private item answers exactly like a missing one');
+        const hiddenAudio = await get(`/v1/audio-events/${id}`);
+        const missingAudio = await get('/v1/audio-events/med_01K9WC28KB3AXPVD0C9W3E7Y6F');
+        assert.deepStrictEqual([hiddenAudio.status, hiddenAudio.text], [missingAudio.status, missingAudio.text], 'private audio events answer exactly like a missing one');
     }
     assert.strictEqual(calls.length, before, 'no transcript source was queried for private/missing objects');
 
@@ -165,6 +191,9 @@ const express = require('express');
     down = true;
     r = await get(`/v1/transcripts/${vodObj}`);
     assert.strictEqual(r.status, 503);
+    assert.strictEqual(JSON.parse(r.text).code, 'transcript.unavailable');
+    r = await get(`/v1/audio-events/${vodObj}`);
+    assert.strictEqual(r.status, 503, 'audio events unavailable when the transcript source is down');
     assert.strictEqual(JSON.parse(r.text).code, 'transcript.unavailable');
     down = false;
 
