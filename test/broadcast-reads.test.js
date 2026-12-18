@@ -141,7 +141,11 @@ async function main() {
         assert.deepEqual([...firstEvents.events, ...restEvents.events], pageEvents.events);
         assert.equal((await get(path + '/events?limit=0', 'owner')).status, 400);
         assert.equal((await get(path + '/events?limit=abc', 'owner')).status, 400);
-        assert.equal((await get(path + '/events?cursor=' + encodeURIComponent(firstEvents.next_cursor.slice(0, -1) + 'A'), 'owner')).status, 400);
+        // Deterministically invalid (04:56): tamper the cursor DATA, not the MAC tail --
+        // swapping the last MAC char for 'A' can decode to the same bytes. A data change
+        // always breaks the MAC, whatever cursor this run issued.
+        const badCursor = firstEvents.next_cursor[0] === 'A' ? 'B' + firstEvents.next_cursor.slice(1) : 'A' + firstEvents.next_cursor.slice(1);
+        assert.equal((await get(path + '/events?cursor=' + encodeURIComponent(badCursor), 'owner')).status, 400);
         assert.equal((await get(path + '/events', 'other')).status, 404);
         assert.equal((await get('/v1/broadcasts/' + second + '/events', 'owner')).status, 503, 'an uncovered broadcast never looks empty');
 
