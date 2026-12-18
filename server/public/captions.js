@@ -105,9 +105,13 @@ function anonymousEligible(req) {
 async function gateStillServes(kind, record, req) {
     const fresh = kind === 'clip' ? await db.getClipById(record.id) : await db.getVodById(record.id);
     if (!fresh || !fresh.object_id) return false;
+    // Bound to the immutable object originally fetched (03:48): if the row now points at
+    // a different object (or app), the awaited bytes belong to the old one -- never serve.
+    if (String(fresh.object_id) !== String(record.object_id)) return false;
+    if (record.app_id != null && fresh.app_id != null && String(fresh.app_id) !== String(record.app_id)) return false;
     const gate = await effectiveAudience(kind, fresh, req);
     if (!mayServeTrack(gate, req)) return false;
-    if (await objectBlocksAnon(fresh, gate.ownerAccess)) return false;
+    if (await objectBlocksAnon(fresh, gate.ownerAccess, gate.audience)) return false;
     return gate;
 }
 
@@ -123,13 +127,16 @@ function mayServeTrack(gate, req) {
  *  category, or a deleted object all bar. Bytes-pipeline lifecycle faults short of deletion
  *  still do not close captions the watch route serves. Fails closed. */
 const BARRED_CATEGORIES = new Set(['sex_acts', 'minor_sexual']);
-async function objectBlocksAnon(record, ownerAccess) {
+async function objectBlocksAnon(record, ownerAccess, audience) {
     if (ownerAccess || !record || !record.object_id) return false;
     try {
         const obj = await db.get('SELECT app_id, visibility, lifecycle_status, review_status, review_category, deleted_at FROM media_objects WHERE id = ?', [record.object_id]);
         if (!obj) return true;   // no authoritative object: nothing may be served from cache or AI under its id
         if (obj.deleted_at || obj.lifecycle_status === 'deleted') return true;
-        if (obj.visibility === 'private') return true;
+        // A private OBJECT bars only public/link audiences (03:48): a people share is
+        // mirrored as private on the object, and its invited readers are named readers
+        // the share gate already admitted. Moderation bars below apply to everyone.
+        if (obj.visibility === 'private' && (audience === 'public' || audience === 'link')) return true;
         if (obj.review_status && obj.review_status !== 'clear') return true;
         if (BARRED_CATEGORIES.has(obj.review_category)) return true;
         if (await db.isSandboxTenant(obj.app_id)) return true;
@@ -259,7 +266,7 @@ async function languagesForRecord(kind, record, req) {
     if (!objectId) return [];
     const gate = await effectiveAudience(kind, record, req);
     if (!mayServeTrack(gate, req)) return [];
-    if (await objectBlocksAnon(record, gate.ownerAccess)) return [];
+    if (await objectBlocksAnon(record, gate.ownerAccess, gate.audience)) return [];
     const mayUseCache = gate.audience === 'public' && anonymousEligible(req);
     const key = objectId;
     if (mayUseCache) {
@@ -299,7 +306,7 @@ async function handle(kind, req, res) {
     if (!mayServeTrack(gate, req)) return notFound(res);
     // The current object authorizes before either cache read (Review 6): a moderation move
     // that leaves the legacy row and share untouched still closes the captions.
-    if (await objectBlocksAnon(record, gate.ownerAccess)) return notFound(res);
+    if (await objectBlocksAnon(record, gate.ownerAccess, gate.audience)) return notFound(res);
 
     let lang = cleanLang(req.query && req.query.lang);
     const mayUseCache = gate.audience === 'public' && anonymousEligible(req);
