@@ -335,6 +335,9 @@ const ready = (async () => {
     app.use('/api/v1/:app/watch', require('./watch-routes'));
     app.use('/api/v1/:app/vods', require('./vod/routes'));
     app.use('/api/v1/:app/recordings', require('./vod/recordings').router);
+    // On-demand WebP frame evidence for completed Media video objects (VODs, clips, native videos). Mounted before
+    // the live timeline routes; active live recordings defer to the timeline frame route when it is enabled.
+    app.use(require('./frames/routes').createRoutes({ enabled: !drill.enabled }));
     const timeline = require('./timelines/runtime').createRuntime({
         config, recorder: require('./vod/recorder'),
         enabled: !drill.enabled && process.env.MEDIA_TIMELINE_ENABLED === '1',
