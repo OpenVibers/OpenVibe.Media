@@ -3,7 +3,7 @@
 const express = require('express');
 const { http } = require('openvibe-contracts');
 const access = require('../timelines/access');
-const { createFrameService } = require('./service');
+const { createFrameService, normalizeFormat } = require('./service');
 
 const AT_MS = /^(0|[1-9][0-9]{0,15})$/;
 // The live DVR timeline handler's own opaque asset leaves (server/timelines/frames.js) are not cold frame leaves.
@@ -37,13 +37,22 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         if (at == null) { fail(res, next, Object.assign(new Error('at_ms must be a nonnegative integer'), { status: 400, code: 'frames.invalid_request' })); return null; }
         return at;
     };
+    const formatOf = (req, res, next) => {
+        const raw = req.query.format;
+        if (raw === undefined) return 'webp';
+        const fmt = typeof raw === 'string' ? normalizeFormat(raw) : null;
+        if (!fmt) { fail(res, next, Object.assign(new Error('format must be webp, jpeg or avif'), { status: 400, code: 'frames.invalid_request' })); return null; }
+        return fmt;
+    };
     const isLiveRecording = async (objectId) => !!(service.isActiveRecordingId && await service.isActiveRecordingId(objectId));
     router.get('/:objectId', wrap(async (req, res, next) => {
         if (await isLiveRecording(req.params.objectId)) return next();   // live timeline/DVR handler takes active recordings first
         const at = badAt(req, res, next);
         if (at == null) return;
+        const format = formatOf(req, res, next);
+        if (format == null) return;
         const actor = await authenticate(req);
-        const out = await service.frameAt(req.params.objectId, at, actor);
+        const out = await service.frameAt(req.params.objectId, at, actor, { format });
         if (out && out.active) return next();
         if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
         return res.json(out);
@@ -52,8 +61,10 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         if (await isLiveRecording(req.params.objectId)) return next();
         const at = badAt(req, res, next);
         if (at == null) return;
+        const format = formatOf(req, res, next);
+        if (format == null) return;
         const actor = await authenticate(req);
-        const out = await service.frameImage(req.params.objectId, at, actor);
+        const out = await service.frameImage(req.params.objectId, at, actor, { format });
         if (out && out.active) return next();
         if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
         res.type(out.mime || 'image/webp');
