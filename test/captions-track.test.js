@@ -96,7 +96,7 @@ const http = require('http');
     const app = express();
     app.locals.sharing = {
         shareOf: async (kind, id) => db.get('SELECT * FROM shares WHERE service = ? AND kind = ? AND resource_id = ?', ['media', kind, String(id)]),
-        canView: async () => false,
+        canView: async (kind, id, claims) => !!(claims && claims.sub === 'usr_' + 'B'.repeat(26)),
     };
     app.use((req, _res, next) => {
         req.cookies = {};
@@ -110,6 +110,10 @@ const http = require('http');
         if (req.cookies.ov_token === 'friend-token') { req.authType = 'user'; req.userId = 7; }
         next();
     });
+    // Model attachViewer at its module seam (it overwrites req.shareClaims from the verified
+    // token): the friend's session carries verified claims for the invited subject.
+    const sharingLib = require('../server/sharing');
+    sharingLib.attachViewer = (req, _res, next) => { req.shareClaims = req.cookies && req.cookies.ov_token === 'friend-token' ? { sub: 'usr_' + 'B'.repeat(26) } : null; next(); };
     app.use('/', require('../server/public/routes'));
     const server = app.listen(0, '127.0.0.1');
     await new Promise((r) => (server.listening ? r() : server.once('listening', r)));
@@ -243,6 +247,34 @@ const http = require('http');
     assert.deepStrictEqual(await probeP, [], 'the languages probe revalidates after its await too');
     await db.run("DELETE FROM shares WHERE service = 'media' AND kind = 'vod' AND resource_id = ?", [String(slowId)]);
     slowObjects.delete(slowRecord.object_id);
+
+    // Bound to the originally fetched object (03:48): if the row is swapped to a
+    // different object while AI answers, the awaited bytes must not leave.
+    const swap = await db.createVod({ app_id: 'media', user_id: 3, title: 'Swapped captioned', visibility: 'public', duration_seconds: 60 });
+    const swapId = Number(swap.lastInsertRowid);
+    const swapRecord = await db.getVodById(swapId);
+    tracks.set(`${swapRecord.object_id}|en`, { source_lang: 'en', segments: [{ from: 0, to: 2, text: 'Swap words' }] });
+    slowObjects.add(swapRecord.object_id);
+    const swapReq = get(`/v/${swapId}/captions.vtt?lang=en`);
+    await new Promise((r) => setTimeout(r, 120));
+    await db.run('UPDATE vods SET object_id = ? WHERE id = ?', ['med_swapped000000000000000001', swapId]);
+    assert.strictEqual((await swapReq).status, 404, 'object swapped during the AI wait: the recheck is bound to the fetched object');
+    slowObjects.delete(swapRecord.object_id);
+    await db.run('UPDATE vods SET object_id = ? WHERE id = ?', [swapRecord.object_id, swapId]);
+
+    // Invited people-share viewers (03:48): the object is mirrored private, but named
+    // readers the share gate admits are served -- moderation still bars everyone else.
+    const peopled = await db.createVod({ app_id: 'media', user_id: 3, title: 'People captioned', visibility: 'private', duration_seconds: 60 });
+    const peopledId = Number(peopled.lastInsertRowid);
+    const peopledRecord = await db.getVodById(peopledId);
+    tracks.set(`${peopledRecord.object_id}|en`, { source_lang: 'en', segments: [{ from: 0, to: 2, text: 'People words' }] });
+    await db.run("INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES (?, ?, ?, ?::jsonb, ?)", ['media', 'vod', String(peopledId), '{}', 'people']);
+    const invited = await get(`/v/${peopledId}/captions.vtt?lang=en`, { cookie: 'ov_token=friend-token' });
+    assert.strictEqual(invited.status, 200, 'an invited people-share viewer is served through both gates');
+    assert.ok(invited.body.includes('People words'));
+    assert.strictEqual((await get(`/v/${peopledId}/captions.vtt?lang=en`)).status, 404, 'an anonymous reader is not');
+    await db.run('UPDATE media_objects SET review_status = ? WHERE id = ?', ['quarantined', peopledRecord.object_id]);
+    assert.strictEqual((await get(`/v/${peopledId}/captions.vtt?lang=en`, { cookie: 'ov_token=friend-token' })).status, 404, 'moderation still bars the invited viewer');
 
     console.log('captions-track: vtt render, translation + source serving, missing 404, private forwarded-owner rule, languages probe + page emit, same-id isolation, object-review refusal, authoritative eligibility, tightened-share + lookup-failure refusal');
     server.close(); ai.close();
