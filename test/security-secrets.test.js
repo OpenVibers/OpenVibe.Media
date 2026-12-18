@@ -32,6 +32,7 @@ const crypto = require('crypto');
         MEDIA_SECRET: S('media-secret'),
         VIEW_HASH_SECRET: S('view-hash-secret'),
         MEDIA_INBOUND_EVENTS_SECRET: S('media-inbound-events-secret'),
+        MEDIA_BROADCAST_EVENTS_SECRET: S('media-broadcast-events-secret'),
         OV_OAUTH_CLIENT_SECRET: S('oauth-client-secret'),
         MEDIA_B2_KEY_ID: S('b2-key-id'),
         MEDIA_B2_APP_KEY: S('b2-app-key'),

@@ -197,10 +197,79 @@ const TIMELINE_BAR_SCRIPT = `<script>
 })();
 </` + 'script>';
 
+/**
+ * Player preferences on the watch page (M25): player-prefs.js joins the page only when the pinned
+ * openvibe-shared carries it (ovServe.url throws otherwise; probed once and cached). The mount
+ * script is inline (this site serves no first-party page JS): it applies volume/mute/speed from
+ * OVPlayerPrefs both ways. The prefs sync half lives on the account (Network #1461's sibling
+ * routes); signed out everything stays in this site's localStorage.
+ *
+ * Captions are explicitly inert here (M25 review): /v and /c emit no captions/subtitles track — the
+ * only text track is kind="descriptions" (audio description on Live-owned items), which is not
+ * captions — so ov-captions is not loaded and nothing attaches. A renderer joins this page only
+ * once caption delivery is wired and tested end to end.
+ */
+let prefsSharedCache = null;
+function prefsSharedUrls() {
+    if (prefsSharedCache == null) {
+        const probe = (n) => { try { return ovServe.url(n); } catch { return ''; } };
+        prefsSharedCache = { prefs: probe('player-prefs.js') };
+    }
+    return prefsSharedCache;
+}
+
+const VIDEO_PREFS_SCRIPT = `<script>
+(function () {
+    function mount() {
+        var video = document.querySelector('video[data-ov-player]');
+        if (!video) return;
+        if (!window.OVPlayerPrefs) {
+            if (document.readyState !== 'complete') window.addEventListener('load', mount, { once: true });
+            return;
+        }
+        if (video._ovvPrefs) return;
+        video._ovvPrefs = true;
+        function apply() {
+            try { video.volume = window.OVPlayerPrefs.get('volume'); } catch (e) { /* */ }
+            try { video.muted = !!window.OVPlayerPrefs.get('mute'); } catch (e) { /* */ }
+            try {
+                var r = window.OVPlayerPrefs.get('rate');
+                if (Math.abs((video.playbackRate || 1) - r) > 0.01) video.playbackRate = r;
+            } catch (e) { /* */ }
+        }
+        apply();
+        window.OVPlayerPrefs.on(function (k) {
+            if (k === 'volume' || k === 'mute' || k === 'rate') apply();
+        });
+        var volTimer = 0;
+        video.addEventListener('volumechange', function () {
+            clearTimeout(volTimer);
+            volTimer = setTimeout(function () {
+                if (Math.abs(window.OVPlayerPrefs.get('volume') - video.volume) > 0.005) window.OVPlayerPrefs.set('volume', video.volume);
+                if (window.OVPlayerPrefs.get('mute') !== !!video.muted) window.OVPlayerPrefs.set('mute', !!video.muted);
+            }, 300);
+        });
+        video.addEventListener('ratechange', function () {
+            var r = video.playbackRate;
+            if (Math.abs(r * 4 - Math.round(r * 4)) < 0.01 && Math.abs(window.OVPlayerPrefs.get('rate') - r) > 0.01) window.OVPlayerPrefs.set('rate', r);
+        });
+        // No captions attach (see the header): this page emits no captions track to render.
+    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount);
+    else mount();
+})();
+</` + 'script>';
+
 function timelineScripts() {
     const url = timelineSharedUrl();
     if (!url) return '';
     return `\n  <script src="${url}" defer></script>\n  ${TIMELINE_BAR_SCRIPT}`;
+}
+
+function prefsScripts() {
+    const u = prefsSharedUrls();
+    if (!u.prefs) return '';
+    return `\n  <script src="${u.prefs}" defer></script>\n  ${VIDEO_PREFS_SCRIPT}`;
 }
 
 /**
@@ -397,7 +466,7 @@ function renderWatchPage(kind, record, readiness = null) {
     const body = `
   <h1>${esc(title)}</h1>
   <p class="meta">${metaBits.map(b => `<span>${b}</span>`).join('<span aria-hidden="true">·</span>')}</p>
-  ${player}${playable ? timelineScripts() : ''}
+  ${player}${playable ? timelineScripts() : ''}${playable ? prefsScripts() : ''}
   <div class="actions">
     ${ownedByLive ? `<a class="btn" href="${esc(canonical)}">${isVod ? 'Watch on OpenVibe.Live' : 'Watch on OpenVibe.Live'} — chat, transcript &amp; more</a>` : ''}
     ${playable ? `<a class="btn ghost" href="${esc(rawUrl)}" download>Download ${isVod ? 'VOD' : 'clip'}</a>` : ''}

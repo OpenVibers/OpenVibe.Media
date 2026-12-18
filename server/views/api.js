@@ -5,7 +5,9 @@
  *
  *   POST /api/v1/views  { events: [view, …] }  (or one view object)   up to 20
  *        view = { ref: { service, kind, id, site?, creator? }, how: impression|preview|open|watch|live, seconds,
- *                 start?, of_seconds?, session? }     (how: bot, with agent, from a first-party service only)
+ *                 start?, of_seconds?, session?, subject? }     (how: bot, with agent, from a first-party service only;
+ *                 subject — the person this was for — only from a first-party service holding
+ *                 media.views.record exactly, never an app or a person's token)
  *        → { results: [{ accepted, counted, engaged, public, reason? }] }   counted = a real view
  *   GET  /api/v1/views/counts?service=&kind=&id=       → { ref, counts }
  *        ?service=&kind=&ids=1,2,3                     → { counts: { "service:kind:id": counts } }
@@ -18,6 +20,8 @@
  *        &by_agent=1               (scope=item for one item, or scope=creator&id=) adds bots: [{ agent, views }], real only
  *        &by_hour=1                (scope=item for one item, or scope=creator&id=) adds hours: [{ hour, views, engaged }]
  *                                  for the last 48 UTC hours, zero-filled; real views only, real only
+ *        &by_kind=1                adds by_kind: [{ service, kind, views, peak_concurrent, ...real }] grouped by
+ *                                  service and kind for the same filters; real fields only on real answers
  *        &now=1                    adds totals.live_now (distinct people with a live heartbeat in the last
  *                                  90 s) and live_busiest (the item with most of them, counts only); bare
  *                                  site totals are open stats, anything narrower is a real answer only
@@ -49,7 +53,7 @@ async function callerOf(req) {
     const m = /^Bearer ([A-Za-z0-9._~+/=-]{10,4096})$/.exec(String(req.get('authorization') || ''));
     const anon = { service: false, subject: null, admin: false };
     if (!m) return anon;
-    try { if (await auth.verifyServiceToken(m[1])) return { service: true, subject: null, admin: false }; } catch { /* a person, maybe */ }
+    try { const claims = await auth.verifyServiceToken(m[1]); if (claims) return { service: true, subject: null, admin: false, claims }; } catch { /* a person, maybe */ }
     try { const who = await auth.viewerOf(m[1]); if (who) return { service: false, subject: who.subject, admin: who.admin }; } catch { /* */ }
     return anon;
 }
@@ -78,8 +82,17 @@ router.post('/', async (req, res) => {
     const list = Array.isArray(body) ? body : Array.isArray(body.events) ? body.events : body.ref ? [body] : null;
     if (!list || !list.length) return res.status(400).json({ error: 'Send { events: [ … ] } with at least one view', code: 'views.batch_size' });
     if (list.length > views.MAX_BATCH) return res.status(400).json({ error: `At most ${views.MAX_BATCH} views in one call`, code: 'views.batch_size' });
-    const caller = list.some((e) => e && e.how === 'bot') ? await callerOf(req) : { service: false };
-    const out = await views.record(list, { req, service: caller.service });
+    const caller = list.some((e) => e && (e.how === 'bot' || e.subject != null)) ? await callerOf(req) : { service: false };
+    // Only a first-party service holding media.views.record exactly may record for the person it acted
+    // for (an event's subject): never a developer-app token (verifyServiceToken accepts those too), never
+    // a person's token (that path is service:false), and no wildcard grant counts for another person's name.
+    // The namespaces the token may assert people in (its ns claim, from the grant's namespaces):
+    // record() honors an event's subject only when the event's ref service is one of them, so
+    // Community's record grant (ns ['community']) can never assert people on another site's refs.
+    const canActFor = !!(caller.service && caller.claims && !auth.isAppPrincipal(caller.claims)
+        && Array.isArray(caller.claims.cap) && caller.claims.cap.includes('media.views.record'));
+    const actForNamespaces = canActFor ? (Array.isArray(caller.claims.ns) ? caller.claims.ns : []) : null;
+    const out = await views.record(list, { req, service: caller.service, actForNamespaces });
     if (out.error) return res.status(400).json({ error: 'At most 20 views in one call', code: out.error });
     return res.json(out);
 });
@@ -133,6 +146,7 @@ router.get('/aggregate', async (req, res) => {
     const byDay = req.query.by_day === '1' || req.query.by_day === 'true';
     const byAgent = req.query.by_agent === '1' || req.query.by_agent === 'true';
     const byHour = req.query.by_hour === '1' || req.query.by_hour === 'true';
+    const byKind = req.query.by_kind === '1' || req.query.by_kind === 'true';
     const people = req.query.people === '1' || req.query.people === 'true';
     const liveNow = req.query.now === '1' || req.query.now === 'true';
     const service = req.query.service != null && req.query.service !== '' ? String(req.query.service) : null;
@@ -159,7 +173,10 @@ router.get('/aggregate', async (req, res) => {
             real = (await views.creatorOfStored({ service, kind, id: item_id })) === caller.subject;
         }
     }
-    res.set('Cache-Control', liveNow || (real && !openStats) ? 'private, no-store' : 'public, max-age=60');
+    // The bare site-total open-stats exception keeps anonymous totals real, but a narrower by-kind breakdown needs
+    // its own authority (a service, an admin, or a creator for their own scope if real was granted above).
+    const byKindReal = byKind && real && (!openStats || !!(caller && (caller.service || caller.admin)));
+    res.set('Cache-Control', liveNow || (real && !openStats) || byKindReal ? 'private, no-store' : 'public, max-age=60');
     if (real || liveNow) res.set('Vary', 'Origin, Authorization');
     const out = await views.aggregate({
         real,
@@ -169,6 +186,8 @@ router.get('/aggregate', async (req, res) => {
         by_day: byDay,
         by_agent: byAgent,
         by_hour: byHour,
+        by_kind: byKind,
+        by_kind_real: byKindReal,
         people,
         live_now: liveNow && (openStats || real),
         offset_days: req.query.offset_days,
