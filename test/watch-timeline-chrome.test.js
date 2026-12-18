@@ -7,7 +7,9 @@
  * once), and a scrub on the bar seeks the video.
  *
  * Skips (exit 0) where Playwright or Chrome is not installed, or where the pinned
- * openvibe-shared has no ov-timeline.js yet (4.464.0; the page then carries no bar).
+ * openvibe-shared has no ov-timeline.js yet (the page then carries no bar). The frames
+ * fixture URLs are path-relative on purpose (22:21): resolution against the frames
+ * index base is what a root-relative fixture cannot distinguish from the watch page.
  * PLAYWRIGHT_MODULE overrides the Playwright path, as in share-gate-browser.test.js.
  */
 const assert = require('assert');
@@ -35,11 +37,11 @@ const framesIx = {
         status: 'ready',
         max_distance_ms: 60000,
         sheets: [{
-            url: '/frames/s0.webp', from_ms: 0, to_ms: 12000, cols: 12, rows: 1, tile_w: 160, tile_h: 90,
+            url: 'frames/s0.webp', from_ms: 0, to_ms: 12000, cols: 12, rows: 1, tile_w: 160, tile_h: 90,
             tiles: Array.from({ length: 12 }, (_, i) => ({ index: i, at_ms: i * 1000 })),
         }],
         recent: [],
-        frame_url_template: '/frames/image?at_ms={at_ms}',
+        frame_url_template: 'frames/image?at_ms={at_ms}',
     },
 };
 const hits = {};
@@ -72,9 +74,9 @@ const dataServer = http.createServer((req, res) => {
 });
 
 (async () => {
-    if (!fs.existsSync(CHROME)) return console.log('◌ watch timeline browser: skipped (no Chrome)');
+    if (!fs.existsSync(CHROME)) return console.log('◌ watch timeline chrome: skipped (no Chrome)');
     const playwright = loadPlaywright();
-    if (!playwright) return console.log('◌ watch timeline browser: skipped (no Playwright)');
+    if (!playwright) return console.log('◌ watch timeline chrome: skipped (no Playwright)');
 
     await new Promise((r) => dataServer.listen(0, '127.0.0.1', r));
     const dataBase = `http://127.0.0.1:${dataServer.address().port}`;
@@ -92,7 +94,7 @@ const dataServer = http.createServer((req, res) => {
     const html = pages.renderWatchPage('vod', record);
     if (!html.includes('/shared/ov-timeline.js')) {
         dataServer.close();
-        return console.log('◌ watch timeline browser: skipped (the pin has no ov-timeline.js yet)');
+        return console.log('◌ watch timeline chrome: skipped (the pin has no ov-timeline.js yet)');
     }
     assert.ok(html.includes(`data-ovv-frames-url="/v1/timelines/${OID}"`), 'the frames url rides on the mount');
     assert.ok(html.includes('data-ovv-duration-ms="6000"'), 'the row duration rides on the mount');
@@ -104,6 +106,13 @@ const dataServer = http.createServer((req, res) => {
     app.get('/v1/timelines/:oid', async (req, res) => {
         const r = await fetch(`${dataBase}/v1/timelines/${req.params.oid}`);
         res.status(r.status).type('application/json').send(Buffer.from(await r.arrayBuffer()));
+    });
+    // Path-relative fixture assets resolve against the index URL (/v1/timelines/<oid>/...):
+    // proxy them back to the fixture server's /frames/* so the paint asserts are exact.
+    app.get('/v1/timelines/frames/*', async (req, res) => {
+        const rest = req.originalUrl.slice('/v1/timelines'.length);
+        const r = await fetch(`${dataBase}${rest}`);
+        res.status(r.status).type(r.headers.get('content-type') || 'image/svg+xml').send(Buffer.from(await r.arrayBuffer()));
     });
     app.get('/frames/*', async (req, res) => {
         const r = await fetch(`${dataBase}${req.originalUrl}`);
@@ -140,7 +149,7 @@ const dataServer = http.createServer((req, res) => {
         assert.ok(t.shown && !t.empty, 'the paused hover shows a frame');
         assert.ok(/at_ms=\d+/.test(t.bg), `the paused still comes from the template (${t.bg})`);
         assert.ok(/^url\(\"https?:\/\//.test(t.bg), `the still URL is absolute, resolved against the frames index base, not the watch page (${t.bg.slice(0, 110)})`);
-        assert.ok(new RegExp(`^url\\("${base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/frames/image\\?at_ms=\\d+"\\)$`).test(t.bg), `the still URL is origin + template path exactly (${t.bg.slice(0, 110)})`);
+        assert.ok(new RegExp(`^url\\("${base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/v1/timelines/frames/image\\?at_ms=\\d+"\\)$`).test(t.bg), `the still URL is the index-resolved template path exactly (${t.bg.slice(0, 110)})`);
         assert.ok(/^\d+:\d{2}$/.test(t.title), `the preview title is elapsed (vod mode): ${t.title}`);
 
         // Playing: the sheet tile, loaded once across repeated hovers.
@@ -153,7 +162,7 @@ const dataServer = http.createServer((req, res) => {
         // Re-check (exact-head): the tile URL is the index-relative sheet URL resolved against the
         // frames index base — origin + path exactly, never the watch page's own path.
         const tileUrl = (t.bg.match(/url\("([^"]+)"\)/) || [])[1];
-        assert.strictEqual(tileUrl, `${base}/frames/s0.webp`, `the tile paints the exact index-resolved URL (${tileUrl})`);
+        assert.strictEqual(tileUrl, `${base}/v1/timelines/frames/s0.webp`, `the tile paints the exact index-resolved URL (${tileUrl})`);
         assert.ok((hits['/frames/s0.webp'] || 0) <= before + 2, `the sheet loads once per area (${before} -> ${hits['/frames/s0.webp']})`);
 
         // A scrub on the bar seeks the video (down/move/up across frames, as a finger does).
