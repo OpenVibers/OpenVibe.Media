@@ -52,14 +52,15 @@ const BOT_UA = /bot\b|crawl|spider|slurp|facebookexternalhit|preview|discordbot|
 const SERVICE_RE = /^[a-z][a-z0-9-]{1,39}$/;
 const KIND_RE = /^[a-z][a-z0-9_]{1,39}$/;
 const SESSION_RE = /^[A-Za-z0-9._~-]{8,128}$/;
+const SUBJECT_RE = /^[a-z]{2,5}_[0-9A-HJKMNP-TV-Z]{26}$/;   // a person's subject, asserted by a service (record's actForNamespaces)
 const MEDIA_KINDS = new Set(['vod', 'clip', 'recording']);
-const HOWS = new Set(['impression', 'preview', 'open', 'watch', 'live', 'bot', 'chat']);
+const HOWS = new Set(['impression', 'preview', 'open', 'watch', 'live', 'chat', 'bot']);   // chat: a service recording the person it acted for (Community's reply, subject asserted)
 // The public count: one per person and kind of seeing per gap. A watch or live event adds one only when it says
 // `start` (a play or a replay) or the person has not been counted for WINDOW_MS (a client that never says start).
-const PUBLIC_GAP_MS = { impression: 5 * 60_000, preview: 60_000, open: 60_000, watch: 10_000, live: 60_000 };
+const PUBLIC_GAP_MS = { impression: 5 * 60_000, preview: 60_000, open: 60_000, watch: 10_000, live: 60_000, chat: 60_000 };
 const BOT_GAP_MS = 60 * 60_000;
 // The real count: seconds of actually watching (or staying, for a page or a room) before a person counts.
-const REAL_SECONDS = { preview: 10, open: 5, watch: 3, live: 5, chat: 0 };
+const REAL_SECONDS = { preview: 10, open: 5, watch: 3, live: 5, chat: 0 };   // acting (replying/posting) counts at once, no seconds to watch
 const ADDR_PEOPLE = 3;                  // anonymous people per address, item and day ("count a few views on same IP")
 const AGENT_RE = /^[A-Za-z0-9 ._-]{1,40}$/;
 const COUNTERS = ['views', 'impressions', 'previews', 'opens', 'plays', 'bot_views', 'watched', 'people', 'engaged', 'completed', 'watch_seconds', 'chats'];
@@ -118,6 +119,10 @@ function normalizeEvent(input) {
     if (input.session != null) {
         if (!SESSION_RE.test(String(input.session))) return { ok: false, error: 'session' };
         event.session = String(input.session);
+    }
+    if (input.subject != null) {
+        if (!SUBJECT_RE.test(String(input.subject))) return { ok: false, error: 'subject' };
+        event.subject = String(input.subject);
     }
     return { ok: true, event };
 }
@@ -430,9 +435,11 @@ function botName(ua) {
  * Record a batch of raw events. → { results: [{ accepted, counted, engaged, public, reason? }] }
  * Invalid events are refused one by one; a caller never learns whether an item exists. A bot's events add to the
  * public views only; `how: 'bot'` (a site server saying a crawler fetched the item's page) is accepted from a
- * first-party service only (`service: true`).
+ * first-party service only (`service: true`). An event's `subject` names the person it was for, trusted only
+ * from such a service holding media.views.record for the event ref's own namespace (`actForNamespaces`,
+ * the caller token's ns claim; the API checks the cap, record() checks the namespace per event).
  */
-async function record(rawEvents, { req, now = Date.now(), service = false } = {}) {
+async function record(rawEvents, { req, now = Date.now(), service = false, actForNamespaces = null } = {}) {
     const list = Array.isArray(rawEvents) ? rawEvents : [rawEvents];
     if (!list.length || list.length > MAX_BATCH) return { error: 'views.batch_size' };
     const ua = String((req && req.get('user-agent')) || '');
@@ -451,7 +458,13 @@ async function record(rawEvents, { req, now = Date.now(), service = false } = {}
                 continue;
             }
             if (isBot) { results.push({ accepted: true, ...(await recordBot(v.event.ref, botName(ua), now)) }); continue; }
-            const who = await actorFor(req, v.event.session);
+            // A first-party service recording for a person it acted for (Community's reply-as-chat): the
+            // event's subject is the actor, but only when the caller holds media.views.record for this
+            // ref's namespace (api.js passes the token's ns claim; the ref's service is its namespace);
+            // outside it the subject is ignored and the request's own actor (or none) stands.
+            let who = null;
+            if (actForNamespaces && actForNamespaces.includes(v.event.ref.service) && v.event.subject) who = { actor: await actorHash('person', v.event.subject), person: true };
+            if (!who) who = await actorFor(req, v.event.session);
             if (!who) { results.push({ accepted: false, counted: false, engaged: false, public: false, reason: 'session' }); continue; }
             if (overBudget(_hits, `actor:${who.actor}`, RATE_PER_MIN, now)) {
                 results.push({ accepted: false, counted: false, engaged: false, public: false, reason: 'rate-limited' });
@@ -592,7 +605,7 @@ async function countsMany(refs, { realFor = () => false } = {}) {
  * creator (the route allows it to a service or an admin only). `offset_days=N` moves the window N days back (the period
  * before); `by_day: true` adds `daily: [{ day, views, peak_concurrent, …real }]` for the same window and filters.
  */
-async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false, by_agent = false, by_hour = false, people = false, live_now = false } = {}) {
+async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false, by_agent = false, by_hour = false, by_kind = false, by_kind_real = null, people = false, live_now = false } = {}) {
     if (!['item', 'creator', 'site'].includes(scope)) return { error: 'views.scope' };
     const d = Math.max(1, Math.min(365, parseInt(days, 10) || 30));
     const shift = Math.max(0, Math.min(3650, parseInt(offset_days, 10) || 0));
@@ -644,6 +657,22 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     const totals = { views: n(totalsRow && totalsRow.views), peak_concurrent: totalsRow && totalsRow.live_peak != null ? n(totalsRow.live_peak) : null,
         ...(real ? realOfRow(totalsRow || {}) : {}) };
     const answer = { scope, id: id || null, days: d, from, to, real: !!real, rows: out, totals };
+    // By kind (12-17, plan views step 4: Report's by-kind breakdown): the same filtered days grouped by service and kind.
+    if (by_kind) {
+        const kindPeak = table === 'content_view_days' ? 'MAX(live_peak) AS live_peak' : 'NULL AS live_peak';
+        const kindRows = await db.all(
+            `SELECT service, kind, ${sumCols}, ${kindPeak} FROM ${table} WHERE ${where.join(' AND ')}
+             GROUP BY service, kind ORDER BY views DESC, service ASC, kind ASC LIMIT 50`,
+            params);
+        const showReal = by_kind_real != null ? !!by_kind_real && !!real : !!real;
+        answer.by_kind = kindRows.map((r) => ({
+            service: r.service,
+            kind: r.kind,
+            views: n(r.views),
+            peak_concurrent: r.live_peak == null ? null : n(r.live_peak),
+            ...(showReal ? realOfRow(r) : {}),
+        }));
+    }
     if (by_day) {
         const dayRows = await db.all(
             `SELECT day, ${sumCols}, ${peakCol} FROM ${table} WHERE ${where.join(' AND ')} GROUP BY day ORDER BY day ASC`,

@@ -173,7 +173,17 @@ async function apply(ev, { db = require('./db/database').getDb(), send = network
     let result = 'confirmed';
     if (!rec) {
         const subjects = [p.subject, ...(Array.isArray(p.aliases) ? p.aliases.filter((s) => SUBJECT_RE.test(String(s))) : [])];
+        const sources = require('./broadcasts/private-source');
+        const initiallyRevoked = new Set(await sources.revokeSubjectParts(db, subjects));
         const counts = await erase(db, subjects);
+        // Freeze any dedicated admission that won a race before the
+        // generic tombstone. No legacy handler can confirm its private
+        // bytes gone. Revoke before retrying any late canonical tombstone.
+        const pending = await sources.revokeSubjectParts(db, subjects);
+        if (pending.length) {
+            if (pending.some((id) => !initiallyRevoked.has(id))) await erase(db, subjects);
+            throw Error('Dedicated recorder erasure is pending');
+        }
         await db.prepare('INSERT INTO account_data_events (id, kind, subject, outcome) VALUES (?, ?, ?, ?)').run(p.deletion_id, 'deletion', p.subject, JSON.stringify(counts));
         console.log(`[AccountData] deletion ${p.deletion_id}: ${JSON.stringify(counts)}`);
         rec = await db.prepare('SELECT * FROM account_data_events WHERE id = ?').get(p.deletion_id);

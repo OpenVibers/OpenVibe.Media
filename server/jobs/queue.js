@@ -290,7 +290,12 @@ async function enqueue({ appId, type, objectId = null, params = {}, status = 'qu
         await events.recordJob(status, jobEvent(row));
         out = { job: row, created: true, replayed: false, deduped: false };
     });
-    if (out.created) { events.kick(); bus.emit('change', out.job); }
+    if (out.created) {
+        const notify = () => { events.kick(); bus.emit('change', out.job); };
+        const dbHandle = db.getDb();
+        if (dbHandle.inTransaction()) dbHandle.afterCommit(notify);
+        else notify();
+    }
     return out;
 }
 

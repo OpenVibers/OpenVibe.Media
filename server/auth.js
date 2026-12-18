@@ -468,6 +468,7 @@ module.exports = {
     ensureTokenOnlyApps,
     verifyServiceToken,
     verifyServiceTokenResult,
+    isAppPrincipal,
     PROJECT_ID_RE,
     // Tests pin a key (a PEM) instead of Network's JWKS; null goes back to the JWKS.
     _setNetworkPublicKeyForTests(pem) {
