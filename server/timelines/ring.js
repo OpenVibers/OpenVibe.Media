@@ -131,6 +131,31 @@ class Ring {
         this.queue = next;
         return next;
     }
+    /** Account a leftover temporary file whose unlink failed: its bytes still occupy RAM even if the final link is
+     * evicted, so track them in pendingTemps until a reconcile unlinks the file. */
+    async trackTemp(file, block, fallback = 0) {
+        if (this.pendingTemps.has(file)) return;
+        let charged = 0;
+        try {
+            const st = await fs.lstat(file);
+            charged = Math.ceil(st.size / block) * block;
+        } catch (e) {
+            if (e.code === 'ENOENT') return;
+            charged = fallback;
+        }
+        if (!(charged > 0)) return;
+        this.pendingTemps.set(file, charged);
+        this.used += charged;
+    }
+    /** Remove tracked leftover temporary files and release their bytes once they are really gone. */
+    async reconcileTemps() {
+        for (const [file, charged] of [...this.pendingTemps]) {
+            try { await fs.unlink(file); }
+            catch (e) { if (e.code !== 'ENOENT') continue; }
+            this.pendingTemps.delete(file);
+            this.used -= charged;
+        }
+    }
     /** Recover files that survived a restart off the publish path: reconcile valid parts (size, age, digest) and
      * account/clean crash-left temporary files so they cannot consume RAM outside the cap. Every known file size is
      * counted before hashing; an unreadable file or listing keeps accounting untrusted (admission off) for a retry,
@@ -226,6 +251,8 @@ class Ring {
         try { await fs.unlink(file); } catch (e) { if (e.code !== 'ENOENT') return false; }
         this.entries.delete(file);
         this.used -= entry.charged;
+        // A leftover temp hard link may still hold this inode alive: retry it before accounting is free.
+        if (this.pendingTemps.size) await this.reconcileTemps();
         return true;
     }
     async prune() {
@@ -233,7 +260,9 @@ class Ring {
         if (!this.trusted) return;
         return this.run(async () => {
             if (!this.trusted) return;
+            if (this.pendingTemps.size) await this.reconcileTemps();
             for (const [file, entry] of [...this.entries]) if (this.now() - entry.at >= this.retentionMs) await this.evict(file, entry);
+            if (this.pendingTemps.size) await this.reconcileTemps();
         });
     }
     async put(epoch, name, bytes, digest) {
@@ -241,6 +270,7 @@ class Ring {
         if (!this.trusted) return false;   // accounting untrusted: fall back to the disk DVR, never block publish
         return this.run(async () => {
             if (!this.trusted) return false;
+            if (this.pendingTemps.size) await this.reconcileTemps();
             const final = this.pathOf(epoch, name);
             if (!Buffer.isBuffer(bytes) || !bytes.length || sha256(bytes) !== digest) return false;
             let state = await this.inspect(this.root).catch(() => null);
@@ -270,7 +300,13 @@ class Ring {
                 this.entries.set(final, { digest, bytes: bytes.length, charged, at: now, lastAccess: now, viewers: 0, reads: [], seq: ++this.seq });
                 this.used += charged;
                 return true;
-            } finally { await fs.unlink(temp).catch(() => {}); }
+            } finally {
+                let removed = false;
+                try { await fs.unlink(temp); removed = true; }
+                catch (e) { removed = e.code === 'ENOENT'; }
+                if (!removed) await this.trackTemp(temp, state.block, charged);
+                if (this.pendingTemps.size) await this.reconcileTemps();
+            }
         });
     }
     async has(epoch, name, digest, length) {
