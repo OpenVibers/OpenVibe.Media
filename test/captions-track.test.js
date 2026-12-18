@@ -42,9 +42,9 @@ const http = require('http');
                 try { b = JSON.parse(body || '{}'); } catch { /* */ }
                 const auth = String(req.headers.authorization || '');
                 lastAiAuth = auth;
-                if (auth !== 'Bearer svc-token' && auth !== 'Bearer owner-token'&& auth !== 'Bearer friend-token') return json(401, { code: 'token.invalid' });
+                if (auth !== 'Bearer svc-token' && auth !== 'Bearer owner-token'&& auth !== 'Bearer friend-token' && auth !== 'Bearer claims-owner-token') return json(401, { code: 'token.invalid' });
                 const objectId = String(b.object_id || '');
-                if (privateObjects.has(objectId) && auth !== 'Bearer owner-token') return json(403, { code: 'media.not_readable' });
+                if (privateObjects.has(objectId) && auth !== 'Bearer owner-token' && auth !== 'Bearer claims-owner-token') return json(403, { code: 'media.not_readable' });
                 if (b.kind === 'descriptions') {
                     if (descBoth.has(objectId)) {
                         const cues = b.lang === 'fr'
@@ -154,7 +154,7 @@ const http = require('http');
     // Model attachViewer at its module seam (it overwrites req.shareClaims from the verified
     // token): the friend's session carries verified claims for the invited subject.
     const sharingLib = require('../server/sharing');
-    sharingLib.attachViewer = (req, _res, next) => { req.shareClaims = req.cookies && req.cookies.ov_token === 'friend-token' ? { sub: 'usr_' + 'B'.repeat(26) } : null; next(); };
+    sharingLib.attachViewer = (req, _res, next) => { req.shareClaims = req.cookies && req.cookies.ov_token === 'friend-token' ? { sub: 'usr_' + 'B'.repeat(26) } : (req.cookies && req.cookies.ov_token === 'claims-owner-token' ? { sub: 'usr_' + 'C'.repeat(26) } : null); next(); };
     app.use('/', require('../server/public/routes'));
     const server = app.listen(0, '127.0.0.1');
     await new Promise((r) => (server.listening ? r() : server.once('listening', r)));
@@ -214,6 +214,14 @@ const http = require('http');
     assert.strictEqual(owner.status, 200, 'the owner asks (forwarded) and gets it');
     assert.ok(owner.body.includes('Secret words'));
     assert.match(owner.headers['cache-control'], /private/, 'a private track is never cached');
+    // Claims-only owner (Reviews 6-7, 06:58): no app-local session at all -- the verified Network
+    // claims subject alone, matched against the share's owner_subject, is the owner.
+    await db.run("INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES (?, ?, ?, ?::jsonb, ?)",
+        ['media', 'vod', String(privId), JSON.stringify({ type: 'user', id: 'usr_' + 'C'.repeat(26) }), 'private']);
+    const claimsOwner = await get(`/v/${privId}/captions.vtt`, { cookie: 'ov_token=claims-owner-token' });
+    assert.strictEqual(claimsOwner.status, 200, 'the claims-only owner reads the private track');
+    assert.ok(claimsOwner.body.includes('Secret words'));
+    assert.match(claimsOwner.headers['cache-control'], /private, no-store/, 'a claims-authorized private answer is never cached');
 
     // ── Languages probe + page emit: exactly AI's languages, source default ──
     const langs = await captions.languagesForRecord('vod', record, { cookies: {}, app });

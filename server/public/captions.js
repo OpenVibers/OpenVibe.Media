@@ -56,6 +56,13 @@ function recordVisibility(record) {
 // Mirrors routes.js canAccessPrivate: the owning app (its API key) or the owning user's JWT,
 // or a short-lived signed URL. (Duplicated deliberately: routes.js's copy is module-local and
 // the watch route is the authority this mirrors; keep the two in step.)
+const parseSubject = (v) => {
+    if (!v) return null;
+    if (typeof v === 'string') { try { v = JSON.parse(v); } catch { return null; } }
+    return v && typeof v === 'object' && typeof v.type === 'string' && typeof v.id === 'string' ? v : null;
+};
+const sameSubject = (a, b) => !!a && !!b && a.type === b.type && a.id === b.id;
+
 function ownerAccessOf(record, req, kind) {
     if (req.authType === 'app' && req.appId === record.app_id) return true;
     if (req.authType === 'user' && req.userId != null && record.user_id === req.userId) return true;
@@ -72,14 +79,24 @@ async function effectiveAudience(kind, record, req) {
     let audience = visibility === 'private' ? 'private' : visibility === 'unlisted' ? 'link' : 'public';
     let onList = false;
     const sharing = req && req.app && req.app.locals ? req.app.locals.sharing : null;
+    let claimsOwner = false;
     if (sharing) {
         try {
             const share = await sharing.shareOf(kind, record.id);
             if (share && ['public', 'link', 'people', 'private'].includes(share.audience)) audience = share.audience;
             if (audience === 'people' || audience === 'private') onList = await sharing.canView(kind, record.id, req.shareClaims);
+            // The owner arriving via verified Network claims (06:58): attachViewer verified the
+            // token into req.shareClaims, and the share row names its owner by subject. A claims
+            // session whose subject is the share's owner IS the owner here -- app-local ownership
+            // (ownerAccessOf) knows nothing of it, and the watch route serves this viewer.
+            if (share && req.shareClaims && req.shareClaims.sub) {
+                const sub = String(req.shareClaims.sub);
+                const who = { type: sub.slice(0, 3) === 'gst' ? 'guest' : 'user', id: sub };
+                claimsOwner = sameSubject(parseSubject(share.owner_subject), who);
+            }
         } catch (err) { console.warn('[Captions] share audience:', err.message); audience = 'private'; onList = false; }   // fail closed (Review 8): a lookup error never retains the column's public audience
     }
-    return { audience, onList: !!onList, ownerAccess: ownerAccessOf(record, req, kind) };
+    return { audience, onList: !!onList, ownerAccess: claimsOwner || ownerAccessOf(record, req, kind) };
 }
 
 // A verified person: Media's auth middleware accepted the session cookie (authType user
@@ -126,7 +143,7 @@ async function gateStillServes(kind, record, req) {
 function mayServeTrack(gate, req) {
     if (gate.audience === 'public' || gate.audience === 'link') return true;
     if (gate.audience === 'people') return gate.onList || gate.ownerAccess;
-    return gate.ownerAccess || verifiedUserOf(req);   // private: a verified person, then AI accepts or refuses the forwarded session
+    return gate.ownerAccess || gate.onList || verifiedUserOf(req);   // private: owner or a canView-listed viewer (the claims owner), else a verified person -- then AI accepts or refuses the forwarded session
 }
 
 /** Is a non-owner read barred by the CURRENT Media object right now (Reviews 6-7)?
