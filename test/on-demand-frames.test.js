@@ -590,6 +590,47 @@ const jwt = require('jsonwebtoken');
             }
         }
 
+        // An all-warm strip obeys the same deadline, and a slow final check never publishes late or strands its pins.
+        {
+            const slowRoot = dir('objects-slow-final');
+            const slowVod = await mk('Slow final check frames', 'public');
+            let activeCalls = 0;
+            const slowDb = Object.create(db);
+            slowDb.get = async (sql, ...args) => {
+                if (/media_recordings/.test(String(sql))) {
+                    activeCalls++;
+                    if (activeCalls === 4) await new Promise((ok) => setTimeout(ok, 450));
+                }
+                return await db.get(sql, ...args);
+            };
+            slowDb.all = (...args) => db.all(...args);
+            const service = createFrameService({ database: slowDb, deriveJobs: realDerive, config: { objects: { path: slowRoot } },
+                maxDiskBytes: 1, maxDiskEntries: 1, stripBudgetMs: 250 });
+            const app17 = require('express')();
+            app17.use(createRoutes({ service }));
+            const server17 = http.createServer(app17).listen(0);
+            if (!server17.listening) await new Promise((ok) => server17.once('listening', ok));
+            const base17 = `http://127.0.0.1:${server17.address().port}`;
+            try {
+                const warm = await fetch(`${base17}/v1/frames/${slowVod.objId}?at_ms=0`);
+                assert.strictEqual(warm.status, 200);
+                const oldUrl = (await warm.json()).frame.url;
+                const started = Date.now();
+                const strip = await fetch(`${base17}/v1/frames/${slowVod.objId}/strip?from_ms=0&to_ms=4000&limit=1`);
+                const elapsed = Date.now() - started;
+                assert.strictEqual(strip.status, 503, 'an all-warm strip never returns ready after a slow final check passes the deadline');
+                assert.strictEqual((await strip.json()).code, 'frames.unavailable');
+                assert.ok(elapsed < 1200, `the warm strip obeyed its deadline (${elapsed} ms)`);
+                await new Promise((ok) => setTimeout(ok, 500));
+                const fresh = await fetch(`${base17}/v1/frames/${slowVod.objId}?at_ms=7000&format=jpeg`);
+                assert.strictEqual(fresh.status, 200);
+                assert.strictEqual((await fetch(base17 + (await fresh.json()).frame.url)).status, 200);
+                assert.strictEqual((await fetch(base17 + oldUrl)).status, 404, 'late warm settlement released its pins, so later writes can prune them');
+            } finally {
+                await new Promise((ok) => server17.close(ok));
+            }
+        }
+
         // A failed active-state lookup withholds cold output instead of treating the recording as closed.
         {
             const lookupVod = await mk('Lookup fail frames', 'public');

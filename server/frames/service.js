@@ -530,15 +530,17 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         }
         if (toMs - fromMs > MAX_STRIP_WINDOW_MS) throw invalid('strip window must be at most four hours');
         if (!Number.isInteger(limit) || limit < 1 || limit > STRIP_MAX_LIMIT) throw invalid(`limit must be 1..${STRIP_MAX_LIMIT}`);
-        // Authorize before any active-state decision. Active recordings stay unavailable on the cold path until the
-        // live frame handler can serve the exact URLs this route would emit.
-        const authorized = await authorize(objectId, principal);
-        if (await isActiveRecordingId(objectId)) return { active: true };
-        const source = await deriveJobs.resolveSource(authorized).catch(() => null);
-        if (!source) throw vodGone();
-        const generation = await sourceGeneration(authorized, source);
+        // One deadline covers the whole strip request from entry: preflight, warm path and cold rebuilds.
         const deadline = Date.now() + stripBudgetMs;
         const left = () => Math.max(1, deadline - Date.now());
+        const budgetError = () => frameError(503, 'frames.unavailable', 'Frame strip could not be rebuilt within the work budget');
+        // Authorize before any active-state decision. Active recordings stay unavailable on the cold path until the
+        // live frame handler can serve the exact URLs this route would emit.
+        const authorized = await timedWait(authorize(objectId, principal), left(), 'Frame strip could not be verified within the work budget');
+        if (await timedWait(isActiveRecordingId(objectId), left(), 'Frame strip could not verify recording state within the work budget')) return { active: true };
+        const source = await timedWait(deriveJobs.resolveSource(authorized).catch(() => null), left(), 'Frame strip could not resolve its source within the work budget');
+        if (!source) throw vodGone();
+        const generation = await timedWait(sourceGeneration(authorized, source), left(), 'Frame strip could not verify its source within the work budget');
         const step = Math.max(STRIP_BASELINE_MS, Math.ceil((toMs - fromMs) / limit));
         const timesFor = (maxMs) => {
             const out = [];
@@ -553,6 +555,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             }
             const current = await recheckAfterBuild(objectId, principal, generation);
             if (!current) return { active: true };
+            if (Date.now() >= deadline) throw budgetError();
             const result = {
                 object_id: current.id,
                 from_ms: fromMs,
@@ -575,6 +578,8 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         const probeKey = `${authorized.id}|${generation}`;
         if (probes.has(probeKey)) {
             const warmBatch = makePinBatch();
+            let warmAbandoned = false;
+            let warmWork = null;
             try {
                 const { maxMs } = await probeOnce(authorized, source, generation, left());
                 const times = timesFor(maxMs);
@@ -587,13 +592,39 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                     warmBatch.pin(file);
                     hits.push({ at_ms: at, leaf: got.leaf, url: `/v1/frames/${authorized.id}/assets/${got.leaf}` });
                 }
-                if (warm && hits.length === times.length) return await finishStrip(warmBatch, hits);
-            } catch {
+                if (warm && hits.length === times.length) {
+                    warmWork = finishStrip(warmBatch, hits);
+                    const result = await new Promise((resolve, reject) => {
+                        let settled = false;
+                        const timer = setTimeout(() => {
+                            if (settled) return;
+                            settled = true;
+                            warmAbandoned = true;
+                            reject(budgetError());
+                        }, Math.max(1, deadline - Date.now()));
+                        if (timer.unref) timer.unref();
+                        Promise.resolve(warmWork).then((value) => {
+                            if (settled) return;
+                            settled = true; clearTimeout(timer); resolve(value);
+                        }, (err) => {
+                            if (settled) return;
+                            settled = true; clearTimeout(timer); reject(err);
+                        });
+                    });
+                    return result;
+                }
+            } catch (err) {
+                if (warmAbandoned || Date.now() >= deadline || (err && err.code === 'frames.unavailable' && /work budget/.test(String(err.message || '')))) throw budgetError();
                 /* cold work below decides the answer within the same deadline */
             } finally {
-                warmBatch.releaseIfNotHandedOff();
+                if (warmAbandoned && warmWork) {
+                    warmWork.then(() => warmBatch.release(), () => warmBatch.release());
+                } else {
+                    warmBatch.releaseIfNotHandedOff();
+                }
             }
         }
+        if (Date.now() >= deadline) throw budgetError();
 
         // Each cold attempt owns its pins. The limited slot stays occupied until the real work settles, while the
         // caller is answered within the deadline; if it abandons, the batch releases when the work eventually stops.
@@ -628,7 +659,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                 if (settled) return;
                 settled = true;
                 callerAbandoned = true;
-                reject(frameError(503, 'frames.unavailable', 'Frame strip could not be rebuilt within the work budget'));
+                reject(budgetError());
             }, Math.max(1, deadline - Date.now()));
             if (timer.unref) timer.unref();
             Promise.resolve(work).then((value) => {
