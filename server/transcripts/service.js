@@ -99,6 +99,20 @@ function sliceWindow(segments, events, fromMs, toMs) {
 
 function byStart(a, b) { return a.start_ms - b.start_ms || a.end_ms - b.end_ms; }
 
+/** Whether two resolved plans read the same exact source, window and ordered parts (so fetched captions still apply). */
+function samePlan(a, b) {
+    if (!a || !b) return false;
+    if (a.kind !== b.kind || a.appId !== b.appId || (a.durationMs || 0) !== (b.durationMs || 0)) return false;
+    const aw = a.window || null, bw = b.window || null;
+    if ((aw == null) !== (bw == null)) return false;
+    if (aw && (aw.fromMs !== bw.fromMs || aw.toMs !== bw.toMs)) return false;
+    if ((a.sourceObject && a.sourceObject.id) !== (b.sourceObject && b.sourceObject.id)) return false;
+    const ap = a.parts || [], bp = b.parts || [];
+    if (ap.length !== bp.length) return false;
+    for (let i = 0; i < ap.length; i++) if (ap[i].vodId !== bp[i].vodId || ap[i].startMs !== bp[i].startMs) return false;
+    return true;
+}
+
 function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, database = db, objectAccess = access, recordingService = recordings } = {}) {
     const all = async (sql, params) => {
         if (typeof database.all === 'function') return await database.all(sql, params);
@@ -128,10 +142,11 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
 
     /** The current sharing decision for a legacy VOD/clip: its shares row's audience, else the legacy column. */
     async function currentAudience(kind, rowId, row) {
+        let share;
         try {
-            const share = await database.get("SELECT audience, owner_subject FROM shares WHERE service = 'media' AND kind = ? AND resource_id = ?", [kind, String(rowId)]);
-            if (share && ['public', 'link', 'people', 'private'].includes(share.audience)) return { audience: share.audience, share };
-        } catch { /* no shares table (older schema): the fail-closed column decides */ }
+            share = await database.get("SELECT audience, owner_subject FROM shares WHERE service = 'media' AND kind = ? AND resource_id = ?", [kind, String(rowId)]);
+        } catch { throw notFound(); }   // a broken sharing lookup fails closed, never falls back to the old visibility column
+        if (share && ['public', 'link', 'people', 'private'].includes(share.audience)) return { audience: share.audience, share };
         const vis = rowVisibility(row);
         return { audience: vis === 'public' ? 'public' : vis === 'unlisted' ? 'link' : 'private', share: null };
     }
@@ -299,9 +314,12 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
         for (const e of events) if (e.end_ms < e.start_ms) e.end_ms = e.start_ms;
         const durationMs = Number.isFinite(src.durationMs) && src.durationMs > 0 ? src.durationMs
             : Math.max(0, ...segments.map((s) => s.end_ms), ...events.map((e) => e.end_ms));
-        // Recheck the requested object, its current sources and every source read from before returning bytes.
+        // Recheck the requested object, its current sources and every source read from before returning bytes; the
+        // exact source/window/ordered-part plan must still be the one that was fetched (an edit during the read cannot
+        // return the previous cut's captions).
         const objNow = await authorizeRequested(objectId, principal);
-        await resolve(objNow, principal);
+        const srcNow = await resolve(objNow, principal);
+        if (!samePlan(src, srcNow)) throw notFound();
         for (const part of src.parts) {
             const v = await database.get('SELECT id, app_id, object_id, visibility, is_public, clips_only, duration_seconds FROM vods WHERE id = ? AND app_id = ?', [part.vodId, src.appId]);
             await authorizeVodRow(src.appId, v, principal, { forObject: objNow, role: 'source' });

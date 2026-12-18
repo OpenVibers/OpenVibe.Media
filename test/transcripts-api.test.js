@@ -233,6 +233,61 @@ const express = require('express');
     });
     await assert.rejects(() => raceService.get(raceObj, { type: 'anonymous' }), (e) => e.status === 404, 'a source made private during the read is not returned');
 
+    // Recheck compares the exact plan: a clip trimmed or re-pointed while its transcript is being fetched cannot
+    // return the previous cut's captions.
+    const planVodA = await mk({ title: 'Plan A', duration: 20, visibility: 'public' });
+    const planVodB = await mk({ title: 'Plan B', duration: 20, visibility: 'public' });
+    extraSources.set(planVodA, { segments: [{ start: 0, end: 1, text: 'A0-1.' }, { start: 2, end: 3, text: 'A2-3.' }], events: [] });
+    extraSources.set(planVodB, { segments: [{ start: 0, end: 3, text: 'B whole.' }], events: [] });
+    const planClipId = Number((await db.createClip({ app_id: 'live', vod_id: planVodA, title: 'Plan cut', file_path: clipFile('clip-plan.mp4'),
+        start_time: 0, end_time: 1, duration_seconds: 1, visibility: 'public', status: 'ready' })).lastInsertRowid);
+    const planClipObj = await obj(`legacy:live:clip:${planClipId}`);
+    const planClipObject = await db.get('SELECT * FROM media_objects WHERE id = ?', [planClipObj]);
+    const windowMutation = createTranscriptService({
+        fetchTranscripts: async (_appId, ids) => {
+            const rel = await db.get("SELECT metadata FROM media_relationships WHERE from_object_id = ? AND relation = 'clip_of'", [planClipObj]);
+            const md = JSON.parse(rel.metadata || '{}');
+            await db.run("UPDATE media_relationships SET metadata = ?::jsonb WHERE from_object_id = ? AND relation = 'clip_of'",
+                [JSON.stringify({ ...md, start_time: 2, end_time: 3 }), planClipObj]);
+            return Object.fromEntries(ids.map((id) => [id, source(id)]));
+        },
+    });
+    await assert.rejects(() => windowMutation.get(planClipObj, { type: 'anonymous' }), (e) => e.status === 404, 'a window edit during the read invalidates stale captions');
+    // Restore the original clip window, then change the exact source while fetching.
+    await db.run("UPDATE media_relationships SET metadata = ?::jsonb WHERE from_object_id = ? AND relation = 'clip_of'",
+        [JSON.stringify({ start_time: 0, end_time: 1 }), planClipObj]);
+    const planVodBobj = await obj(`legacy:live:vod:${planVodB}`);
+    const sourceMutation = createTranscriptService({
+        fetchTranscripts: async (_appId, ids) => {
+            await db.run("UPDATE media_relationships SET to_object_id = ? WHERE from_object_id = ? AND relation = 'clip_of'", [planVodBobj, planClipObj]);
+            return Object.fromEntries(ids.map((id) => [id, source(id)]));
+        },
+    });
+    await assert.rejects(() => sourceMutation.get(planClipObj, { type: 'anonymous' }), (e) => e.status === 404, 'a source edit during the read invalidates stale captions');
+    await db.run("UPDATE media_relationships SET to_object_id = ? WHERE from_object_id = ? AND relation = 'clip_of'", [await obj(`legacy:live:vod:${planVodA}`), planClipObj]);
+    assert.ok(planClipObject, 'fixture clip exists');
+
+    // A failing current-sharing lookup fails closed instead of falling back to the legacy public column.
+    let shareLookupCalls = 0;
+    const failingShareDb = {
+        get: async (sql, params) => {
+            if (/FROM shares\b/i.test(sql)) { shareLookupCalls++; throw new Error('sharing store unavailable'); }
+            return await db.get(sql, params);
+        },
+        all: async (sql, params) => {
+            if (/FROM shares\b|FROM share_members\b|FROM share_transfers\b/i.test(sql)) { shareLookupCalls++; throw new Error('sharing store unavailable'); }
+            return await db.all(sql, params);
+        },
+    };
+    const failClosed = createTranscriptService({
+        database: failingShareDb,
+        fetchTranscripts: async (_appId, ids) => { calls.push({ appId: 'failing', ids }); return Object.fromEntries(ids.map((id) => [id, source(id)])); },
+    });
+    const callsBeforeFail = calls.length;
+    await assert.rejects(() => failClosed.get(sharedVodObj, { type: 'anonymous' }), (e) => e.status === 404, 'a sharing lookup error denies the transcript');
+    assert.ok(shareLookupCalls > 0);
+    assert.strictEqual(calls.length, callsBeforeFail, 'a failed sharing lookup never queries the transcript source');
+
     await new Promise((res) => server.close(res));
     console.log('media transcripts: VOD/clip/recording transcripts, WebVTT/SubRip, current sharing policy and unavailable source ok');
 })().catch((err) => { console.error(err); process.exit(1); });
