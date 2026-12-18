@@ -88,6 +88,20 @@ async function effectiveAudience(kind, record, req) {
             }
         } catch (err) { console.warn('[Captions] share audience:', err.message); audience = 'private'; onList = false; }   // fail closed (Review 8): a lookup error never retains the column's public audience
     }
+    // Owner fallback when the share row cannot answer (07:29 follow-up, found by the real-auth
+    // fixture): the object's own owner_subject names the same owner, so a claims-verified
+    // owner still reads during a share-store outage -- anonymously owned scope stays closed.
+    if (!claimsOwner && req && req.shareClaims && req.shareClaims.sub && record.object_id) {
+        try {
+            const obj = await db.get('SELECT owner_subject FROM media_objects WHERE id = ?', [record.object_id]);
+            const raw = obj && obj.owner_subject;
+            const subj = parseSubject(raw) || (typeof raw === 'string' && /^(usr_|gst_)/.test(raw) ? { type: raw.startsWith('gst_') ? 'guest' : 'user', id: raw } : null);
+            if (subj) {
+                const sub = String(req.shareClaims.sub);
+                claimsOwner = sameSubject(subj, { type: sub.slice(0, 3) === 'gst' ? 'guest' : 'user', id: sub });
+            }
+        } catch { /* fail closed */ }
+    }
     return { audience, onList: !!onList, ownerAccess: claimsOwner || ownerAccessOf(record, req, kind) };
 }
 
