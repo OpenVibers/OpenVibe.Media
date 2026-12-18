@@ -6,24 +6,19 @@
  * the 640 px still from the frames template, a playing hover paints the sheet tile (loaded
  * once), and a scrub on the bar seeks the video.
  *
- * Skips (exit 0) where Playwright or Chrome is not installed, or where the pinned
- * openvibe-shared has no ov-timeline.js yet (the page then carries no bar). The frames
- * fixture URLs are path-relative on purpose (22:21): resolution against the frames
- * index base is what a root-relative fixture cannot distinguish from the watch page.
- * PLAYWRIGHT_MODULE overrides the Playwright path, as in share-gate-browser.test.js.
+ * Runs on the strict browser harness (openvibe-shared/browser-harness, as in
+ * browse-card-focus-chrome): the old Playwright-guarded form skipped silently in
+ * environments without that Games checkout, and the runner counted the skip as a
+ * pass. The frames fixture URLs are path-relative on purpose (22:21): resolution
+ * against the frames index base is what a root-relative fixture cannot distinguish
+ * from the watch page.
  */
 const assert = require('assert');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 
-function loadPlaywright() {
-    const candidates = [process.env.PLAYWRIGHT_MODULE, 'playwright',
-        '/home/workstation/openvibe/work/OpenVibe.Games/node_modules/playwright'].filter(Boolean);
-    for (const name of candidates) { try { return require(name); } catch { /* next */ } }
-    return null;
-}
-const CHROME = process.env.CHROME_PATH || '/usr/bin/google-chrome';
+const h = require('openvibe-shared/browser-harness');
 const OID = 'med_' + '0123456789ABCDEFGHJKMNPQRS';
 assert.ok(/^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(OID), 'the test object id matches the med_ shape');
 
@@ -74,9 +69,7 @@ const dataServer = http.createServer((req, res) => {
 });
 
 (async () => {
-    if (!fs.existsSync(CHROME)) return console.log('◌ watch timeline chrome: skipped (no Chrome)');
-    const playwright = loadPlaywright();
-    if (!playwright) return console.log('◌ watch timeline chrome: skipped (no Playwright)');
+    if (!h.findChrome()) return console.log('◌ watch timeline chrome: skipped (no Chrome)');
 
     await new Promise((r) => dataServer.listen(0, '127.0.0.1', r));
     const dataBase = `http://127.0.0.1:${dataServer.address().port}`;
@@ -92,10 +85,7 @@ const dataServer = http.createServer((req, res) => {
         username: 'maker',
     };
     const html = pages.renderWatchPage('vod', record);
-    if (!html.includes('/shared/ov-timeline.js')) {
-        dataServer.close();
-        return console.log('◌ watch timeline chrome: skipped (the pin has no ov-timeline.js yet)');
-    }
+    assert.ok(html.includes('/shared/ov-timeline.js'), 'the pinned openvibe-shared carries ov-timeline.js (no silent skip)');
     assert.ok(html.includes(`data-ovv-frames-url="/v1/timelines/${OID}"`), 'the frames url rides on the mount');
     assert.ok(html.includes('data-ovv-duration-ms="6000"'), 'the row duration rides on the mount');
 
@@ -122,25 +112,21 @@ const dataServer = http.createServer((req, res) => {
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${server.address().port}`;
 
-    const browser = await playwright.chromium.launch({ executablePath: CHROME, headless: true, args: ['--no-sandbox', '--autoplay-policy=no-user-gesture-required'] });
+    const os = require('os');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-timeline-'));
+    const browser = await h.launch({ tmpDir, args: ['--autoplay-policy=no-user-gesture-required'] });
     const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     try {
-        const page = await browser.newPage({ viewport: { width: 1100, height: 800 } });
-        const errors = [];
-        page.on('pageerror', (e) => errors.push(String((e && e.message) || e)));
-        // The Frame's own calls to openvibe.network fail CORS from 127.0.0.1 in this harness; they are not the bar's errors.
-        page.on('console', (m) => { if (m.type() === 'error' && !/404|favicon|openvibe\.network|ERR_FAILED/i.test(m.text())) errors.push(m.text()); });
-        await page.goto(`${base}/v/42`, { waitUntil: 'domcontentloaded' });
-        await page.waitForSelector('.ovtl-track', { timeout: 15000 });
+        const page = await h.openPage(browser, await browser.newContext(), { width: 1100, height: 800 });
+        await page.goto(`${base}/v/42`);
+        await h.eventually(async () => page.evaluate(`!!document.querySelector('.ovtl-track')`), { timeout: 15000 });
 
-        const hover = (frac) => page.evaluate((f) => {
-            const t = document.querySelector('.ovtl-track'); const r = t.getBoundingClientRect();
-            t.dispatchEvent(new PointerEvent('pointermove', { clientX: r.left + r.width * f, clientY: r.top + 10, pointerType: 'mouse', bubbles: true }));
-        }, frac);
-        const thumb = () => page.evaluate(() => {
+        const hover = (frac) => page.evaluate(`(() => { const f = ${JSON.stringify(frac)}; const t = document.querySelector('.ovtl-track'); const r = t.getBoundingClientRect();
+            t.dispatchEvent(new PointerEvent('pointermove', { clientX: r.left + r.width * f, clientY: r.top + 10, pointerType: 'mouse', bubbles: true })); })()`);
+        const thumb = () => page.evaluate(`(() => {
             const th = document.querySelector('.ovtl-thumb');
             return { bg: th.style.backgroundImage, empty: th.classList.contains('is-empty'), shown: document.querySelector('.ovtl-preview').classList.contains('is-show'), title: document.querySelector('.ovtl-preview-t b').textContent };
-        });
+        })()`);
 
         // Paused (preload=none, never played): the 640 px still at a real frame time.
         await hover(0.45);
@@ -153,8 +139,8 @@ const dataServer = http.createServer((req, res) => {
         assert.ok(/^\d+:\d{2}$/.test(t.title), `the preview title is elapsed (vod mode): ${t.title}`);
 
         // Playing: the sheet tile, loaded once across repeated hovers.
-        await page.evaluate(() => { const v = document.querySelector('video[data-ov-player]'); v.muted = true; v.play(); });
-        await page.waitForFunction(() => !document.querySelector('video[data-ov-player]').paused, null, { timeout: 10000 });
+        await page.evaluate(`(() => { const v = document.querySelector('video[data-ov-player]'); v.muted = true; v.play(); })()`);
+        await h.eventually(async () => page.evaluate(`!document.querySelector('video[data-ov-player]').paused`), { timeout: 10000 });
         const before = hits['/frames/s0.webp'] || 0;
         for (const f of [0.25, 0.3, 0.25]) { await hover(f); await wait(300); }
         t = await thumb();
@@ -166,30 +152,31 @@ const dataServer = http.createServer((req, res) => {
         assert.ok((hits['/frames/s0.webp'] || 0) <= before + 2, `the sheet loads once per area (${before} -> ${hits['/frames/s0.webp']})`);
 
         // A scrub on the bar seeks the video (down/move/up across frames, as a finger does).
-        const scrubTo = (frac, type) => page.evaluate(([f, ty]) => {
-            const t = document.querySelector('.ovtl-track'); const r = t.getBoundingClientRect();
+        const scrubTo = (frac, type) => page.evaluate(`(() => { const [f, ty] = ${JSON.stringify([frac, type])}; const t = document.querySelector('.ovtl-track'); const r = t.getBoundingClientRect();
             const x = r.left + r.width * f;
-            t.dispatchEvent(new PointerEvent(ty, { clientX: x, clientY: r.top + 10, pointerType: 'mouse', buttons: 1, bubbles: true }));
-        }, [frac, type]);
+            t.dispatchEvent(new PointerEvent(ty, { clientX: x, clientY: r.top + 10, pointerType: 'mouse', buttons: 1, bubbles: true })); })()`);
         await scrubTo(0.75, 'pointerdown'); await wait(300);
         await scrubTo(0.75, 'pointermove'); await wait(300);
         await scrubTo(0.75, 'pointerup'); await wait(600);
-        const ct = await page.evaluate(() => document.querySelector('video[data-ov-player]').currentTime);
+        const ct = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`);
         // The scrub aimed at 4.5 s but snaps to the restart marker at 2.5 s (the bar's 5 s snap
         // radius on a 6 s clip): the landing proves both the seek and the marker snap.
         assert.ok(ct > 2.2 && ct < 3.8, `the bar scrub seeks the video, snapping to the restart marker (${ct.toFixed(2)}s of 6s)`);
         // M27: the restart marker draws on the bar, and a playhead inside the gap raises the
         // reconnecting chip over the last frame (a copied chat link would name it the same way).
-        const ticks = await page.evaluate(() => [...document.querySelectorAll('.ovtl-marker')].map((d) => d.dataset.kind || ''));
+        const ticks = await page.evaluate(`[...document.querySelectorAll('.ovtl-marker')].map((d) => d.dataset.kind || '')`);
         assert.ok(ticks.includes('restart'), `the restart tick draws (${ticks.join(',')})`);
-        await page.evaluate(() => { const v = document.querySelector('video[data-ov-player]'); v.pause(); v.currentTime = 2; v.dispatchEvent(new Event('timeupdate')); });
+        await page.evaluate(`(() => { const v = document.querySelector('video[data-ov-player]'); v.pause(); v.currentTime = 2; v.dispatchEvent(new Event('timeupdate')); })()`);
         await wait(400);
-        const ov = await page.evaluate(() => { const o = document.querySelector('.ovv-reconnecting'); return o ? { hidden: o.hidden, text: o.textContent } : null; });
+        const ov = await page.evaluate(`(() => { const o = document.querySelector('.ovv-reconnecting'); return o ? { hidden: o.hidden, text: o.textContent } : null; })()`);
         assert.ok(ov && !ov.hidden && ov.text.includes('Reconnecting') && ov.text.includes('Stream restarted'), `the reconnecting chip names the gap (${JSON.stringify(ov)})`);
+        // The page's own calls to openvibe.network fail CORS from 127.0.0.1 in this harness; they are not the bar's errors.
+        const errors = page.state.errors.map((e) => e.text).filter((t) => !/404|favicon|openvibe\.network|ERR_FAILED/i.test(t));
         assert.deepStrictEqual(errors, [], `no page errors (${errors.join('; ')})`);
         console.log('✅ watch timeline browser: bar mounts from the row, paused still, playing sheet once, scrub seeks, M27 gap chip');
     } finally {
         await browser.close().catch(() => {});
+        fs.rmSync(tmpDir, { recursive: true, force: true });
         await new Promise((r) => server.close(r));
         dataServer.close();
     }
