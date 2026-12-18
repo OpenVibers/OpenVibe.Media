@@ -32,7 +32,7 @@ const { createPgTelemetrySink, startTelemetryRetention } = require('openvibe-sdk
 const config = require('./config');
 const db = require('./db/database');
 const auth = require('./auth');
-const { createIndexNow } = require('openvibe-shared/indexnow');
+const { createIndexNow, KEY_RE } = require('openvibe-shared/indexnow');
 
 // Tests take the app and the server once the boot has finished: require('./server/index.js').ready.
 const ready = (async () => {
@@ -134,14 +134,16 @@ const ready = (async () => {
     // which no-ops while disabled.
     let indexnow;
     try {
-        indexnow = createIndexNow({ host: config.publicUrl, key: config.indexnow.key });
+        indexnow = createIndexNow({ host: config.publicUrl, key: config.indexnow.key, cooldownMs: 0 }); // transitions are rare; the sitemap pings on each indexable one (02:37)
     } catch (err) {
         console.warn(`[IndexNow] disabled: ${err.message}`);
         indexnow = createIndexNow({ host: config.publicUrl, key: '' });
     }
     app.locals.indexnow = indexnow;
     require('./indexnow-notify').use(indexnow);
-    if (indexnow.enabled) app.use(indexnow.keyFile);
+    // Mount on the key itself, not on `enabled`: enabled also goes false while sending is
+    // silenced (NODE_ENV=test, drills), and the key file is public in both (the indexnow test).
+    if (indexnow.enabled || KEY_RE.test(config.indexnow.key || '')) app.use(indexnow.keyFile);
 
     // ── Visitor sign-in (OAuth client `media` on the Network; same module as Community/Tools) ──
     // Host-only cookies on openvibe.media. No new dependency: cookies are parsed here.

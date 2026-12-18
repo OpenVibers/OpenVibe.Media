@@ -49,12 +49,31 @@ const https = require('https');
             for (const e of fs.readdirSync(d, { withFileTypes: true })) {
                 const p = path.join(d, e.name);
                 if (e.isDirectory()) walk(p);
-                else if (p.endsWith('.js') && /\bfetch\(|\bhttps?\.(get|request)\(|\b(net|tls)\.connect\(|require\(['"](axios|got|node-fetch|undici)['"]\)/.test(fs.readFileSync(p, 'utf8'))) found.add(path.relative(ROOT, p));
+                else if (p.endsWith('.js')) {
+                    let src = fs.readFileSync(p, 'utf8');
+                    // ONE browser-only call is excepted by exact text, not by file
+                    // (04:36): the watch script same-origin frames fetch. Any other
+                    // outbound call added to pages.js still lands in the inventory.
+                    if (path.relative(ROOT, p) === 'server/public/pages.js') {
+                        src = src.replace("fetch(framesUrl, { headers: { accept: 'application/json' } })", '/* same-origin browser frames fetch (pinned below) */');
+                    }
+                    if (/\bfetch\(|\bhttps?\.(get|request)\(|\b(net|tls)\.connect\(|require\(['"](axios|got|node-fetch|undici)['"]\)/.test(src)) found.add(path.relative(ROOT, p));
+                }
             }
         };
         walk(path.join(ROOT, 'server'));
         for (const f of found) assert.ok(OUTBOUND[f], `${f} makes an outbound request: classify it in test/security-ssrf.test.js (a user-chosen address must go through a guard)`);
         for (const f of Object.keys(OUTBOUND)) assert.ok(found.has(f), `${f} no longer makes an outbound request: drop it from the inventory`);
+        // pages.js is classified for ONE browser call, not exempted as a module: the
+        // watch-page script fetches the same-origin frames URL the server printed
+        // into data-ovv-frames-url. Any second fetch in the file breaks this pin.
+        {
+            const pagesSrc = fs.readFileSync(path.join(ROOT, 'server/public/pages.js'), 'utf8');
+            const calls = pagesSrc.match(/\bfetch\(/g) || [];
+            assert.strictEqual(calls.length, 1, 'server/public/pages.js must keep exactly the one same-origin browser frames fetch');
+            assert.ok(pagesSrc.includes('fetch(framesUrl,'), 'the one fetch is the watch script framesUrl call');
+            assert.ok(pagesSrc.includes('data-ovv-frames-url="/v1/timelines/'), 'the frames URL is the same-origin path the server prints');
+        }
         // The schema and db.upsertApp retain the legacy columns, but no server code uses them
         // as an outbound destination.
         const sqlWriters = [], upserters = [];
