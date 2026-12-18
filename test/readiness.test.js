@@ -166,7 +166,7 @@ const http = require('http');
         const curObj = await model.getObject(oid1);
         const curLocs = await model.listLocations(oid1);
         const newHash = 'e'.repeat(64);
-        const replacedLocs = curLocs.map(l => ({ provider: l.provider, bucket: l.bucket, key: l.key, state: l.state, size_bytes: l.size_bytes, checksum: l.provider === curObj.canonical_provider ? newHash : l.checksum }));
+        const replacedLocs = curLocs.map(l => ({ provider: l.provider, bucket: l.bucket, key: l.key, state: l.state, size_bytes: l.size_bytes, verified: l.state === 'present', checksum: l.provider === curObj.canonical_provider ? newHash : l.checksum }));
         const projBase = { legacy_ref: curObj.legacy_ref, existingId: oid1, app_id: curObj.app_id, kind: curObj.kind, owner_app: curObj.owner_app, owner_user_id: curObj.owner_user_id, visibility: curObj.visibility, lifecycle_status: curObj.lifecycle_status, mime_type: curObj.mime_type, size_bytes: curObj.size_bytes, canonical: curObj.canonical_provider, metadata: {} };
         await model.project({ ...projBase, locations: replacedLocs });
         assert.strictEqual((await db.get('SELECT content_hash FROM media_objects WHERE id = ?', [oid1])).content_hash, null, 'a replaced served copy invalidates the carried hash');
@@ -187,6 +187,22 @@ const http = require('http');
         await model.upsertLocation(oid1, { provider: 'b2', bucket: 'bucket', key: 'vod1-copy.mp4', state: 'present', size_bytes: curObj.size_bytes, checksum: newHash, verified: true });
         res = await get('/api/v1/games/vods/1', key);
         assert.strictEqual(res.json().content_revision, revReplaced, 'the served copy with its own matching verified checksum issues the revision');
+        // All eligible copies must agree (13:50): canonical (local) matches, but a second
+        // present+verified copy with a different checksum withholds the revision -- readers
+        // may be served from that fallback copy.
+        await db.run("UPDATE media_objects SET canonical_provider = 'local', canonical_key = ? WHERE id = ?", [origLoc.canonical_key, oid1]);
+        await model.upsertLocation(oid1, { provider: 'b2', bucket: 'bucket', key: 'vod1-copy.mp4', state: 'present', size_bytes: curObj.size_bytes, checksum: 'f'.repeat(64), verified: true });
+        res = await get('/api/v1/games/vods/1', key);
+        assert.strictEqual(res.json().content_revision, null, 'eligible copies that disagree withhold the revision');
+        await model.upsertLocation(oid1, { provider: 'b2', bucket: 'bucket', key: 'vod1-copy.mp4', state: 'present', size_bytes: curObj.size_bytes, checksum: newHash, verified: true });
+        res = await get('/api/v1/games/vods/1', key);
+        assert.strictEqual(res.json().content_revision, revReplaced, 'all eligible copies agreeing issues the revision again');
+        // A changed checksum at the same key invalidates the prior verification proof.
+        const localLoc = (await model.listLocations(oid1)).find(l => l.provider === 'local');
+        await model.upsertLocation(oid1, { provider: 'local', bucket: localLoc.bucket, key: origLoc.canonical_key, state: 'present', size_bytes: curObj.size_bytes, checksum: 'd'.repeat(64) });
+        assert.strictEqual((await db.get("SELECT verified_at FROM media_locations WHERE object_id = ? AND provider = 'local'", [oid1])).verified_at, null, 'a same-key checksum change clears verified_at until re-verification');
+        res = await get('/api/v1/games/vods/1', key);
+        assert.strictEqual(res.json().content_revision, null, 'no revision from a copy whose proof was invalidated');
         console.log('✅ v1 VOD/clip JSON and v2 object JSON carry readiness (existing fields unchanged)');
 
         const hasPlayer = (html) => /<video[\s>]/.test(html);

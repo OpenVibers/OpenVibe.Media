@@ -110,14 +110,17 @@ async function vodPublic(vod, { readiness = false, revision = false, hls, counts
         if (revision) {
             // Proof about the bytes actually served (#692): the selected copy -- canonical
             // provider and key -- must itself be present and verified with its own recorded
-            // checksum equal to content_hash. A hash match on any other copy, or a
-            // presence/size check on this one, stamps bytes never verified: nothing is
-            // issued until the served copy proves itself.
+            // checksum equal to content_hash, AND every other eligible copy (present and
+            // verified) must agree: readers may be served from a fallback copy, so a
+            // disagreeing copy means the bytes served are unproven whoever was selected.
+            // Nothing is issued until all eligible copies agree on the hash.
             let servedProven = false;
             if (obj && obj.content_hash && obj.canonical_provider) {
                 const locs = await objects().listLocations(obj.id).catch(() => []);
                 const served = locs.find(l => l.provider === obj.canonical_provider && (obj.canonical_key == null || l.key === obj.canonical_key));
-                servedProven = !!served && served.state === 'present' && !!served.verified_at && served.checksum === obj.content_hash;
+                const eligible = locs.filter(l => l.state === 'present' && !!l.verified_at);
+                servedProven = !!served && served.state === 'present' && !!served.verified_at && served.checksum === obj.content_hash
+                    && eligible.length > 0 && eligible.every(l => l.checksum === obj.content_hash);
             }
             out.content_revision = servedProven ? objects().contentRevisionOf(obj) : null;
         }

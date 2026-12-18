@@ -205,13 +205,16 @@ async function upsertLocation(objectId, loc) {
         return;
     }
     const keep = existing.key === loc.key && (loc.state || 'pending') === 'pending' && existing.state !== 'pending';
+    // A changed checksum at the same key is different bytes: the prior verified_at proved
+    // the old ones and must not carry over without re-verification.
+    const sameChecksum = loc.checksum == null || existing.checksum === loc.checksum;
     await db.run(`UPDATE media_locations SET bucket = ?, key = ?, storage_class = ?, state = ?, checksum = ?, size_bytes = ?, verified_at = ?,
                    updated_at = ov_now() WHERE id = ?`,
     [loc.bucket ?? existing.bucket, loc.key, loc.storage_class || existing.storage_class,
         keep ? existing.state : (loc.state || 'pending'),
         loc.clearChecksum ? null : (loc.checksum ?? (existing.key === loc.key ? existing.checksum : null)),
         keep ? existing.size_bytes : (loc.size_bytes ?? null),
-        keep ? existing.verified_at : (verifiedAt || (existing.key === loc.key && loc.state === existing.state ? existing.verified_at : null)),
+        keep ? (sameChecksum ? existing.verified_at : verifiedAt) : (verifiedAt || (existing.key === loc.key && loc.state === existing.state && sameChecksum ? existing.verified_at : null)),
         existing.id]);
 }
 
