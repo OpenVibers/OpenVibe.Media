@@ -633,22 +633,37 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     if (owner) { where.push('creator_subject = ?'); params.push(owner); }
     // Restricted Wiki rows: block historical/untrusted Wiki attribution from creator grouping/filters everywhere, block
     // restricted real breakdowns unless the caller is the trusted Wiki service or an admin, and gate live actor counts
-    // independently of `real`. Broad public totals keep ordinary Wiki views (unless the query is creator-scoped).
+    // independently of `real`. Public views use one public row set (including ordinary Wiki views) at every grouping
+    // level; when a non-Wiki caller asks for real fields, the restricted columns are summed from non-Wiki rows only so
+    // the public views reconcile while Wiki's real metrics stay withheld.
     const creatorScope = scope === 'creator' || owner != null;
     const excludeWikiCreator = !wiki_allowed && creatorScope;
     const excludeWikiReal = !wiki_allowed && real;
     const excludeWikiBreakdown = excludeWikiCreator || excludeWikiReal;
     const excludeWikiLive = !wiki_allowed;
-    const whereBreakdown = excludeWikiBreakdown ? [...where, "service <> 'wiki'"] : where;
+    const publicWhere = excludeWikiCreator ? [...where, "service <> 'wiki'"] : where;
+    const restrictReal = real && excludeWikiReal && !excludeWikiCreator;
     const group = scope === 'item' ? 'service, kind, item_id' : scope === 'creator' ? 'creator_subject' : 'site';
+    const creatorExpr = wiki_allowed ? 'MAX(creator_subject)' : "MAX(CASE WHEN service <> 'wiki' THEN creator_subject END)";
     const select = scope === 'item'
-        ? 'service, kind, item_id, MAX(site) AS site, MAX(creator_subject) AS creator'
-        : scope === 'creator' ? 'creator_subject, MAX(site) AS site, MAX(creator_subject) AS creator' : 'site, MAX(creator_subject) AS creator';
+        ? `service, kind, item_id, MAX(site) AS site, ${creatorExpr} AS creator`
+        : scope === 'creator' ? `creator_subject, MAX(site) AS site, ${creatorExpr} AS creator` : `site, ${creatorExpr} AS creator`;
     const sumCols = COUNTERS.map((c) => `SUM(${c})${c === 'watch_seconds' ? '' : '::bigint'} AS ${c}`).join(', ');
+    const restrictedCols = restrictReal
+        ? ', ' + COUNTERS.map((c) => `SUM(CASE WHEN service <> 'wiki' THEN ${c} ELSE 0 END)${c === 'watch_seconds' ? '' : '::bigint'} AS __r_${c}`).join(', ')
+            + ", COUNT(CASE WHEN service <> 'wiki' THEN 1 END) AS __r_rows"
+        : '';
     const peakCol = table === 'content_view_days' ? 'MAX(live_peak) AS live_peak' : 'NULL AS live_peak';
+    const restrictedRow = (r) => {
+        if (!restrictReal) return r;
+        if (!r || !(Number(r.__r_rows) > 0)) return null;
+        const out = {};
+        for (const c of COUNTERS) out[c] = r['__r_' + c];
+        return out;
+    };
     const rows = await db.all(
-        `SELECT ${select}, ${sumCols}, ${peakCol}
-         FROM ${table} WHERE ${whereBreakdown.join(' AND ')}
+        `SELECT ${select}, ${sumCols}, ${peakCol}${restrictedCols}
+         FROM ${table} WHERE ${publicWhere.join(' AND ')}
          GROUP BY ${group} ORDER BY views DESC, ${group} ASC LIMIT ?`,
         [...params, Math.max(1, Math.min(500, parseInt(limit, 10) || 100))]);
     const out = rows.map((r) => {
@@ -658,20 +673,18 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
             creator: real ? (r.creator || null) : null,
             views: n(r.views),
             peak_concurrent: r.live_peak == null ? null : n(r.live_peak),
-            ...(real ? realOfRow(r) : {}),
         };
+        if (real) {
+            const rr = restrictedRow(r);
+            if (rr) Object.assign(base, realOfRow(rr));
+        }
         if (scope === 'item') { base.service = r.service; base.kind = r.kind; base.item_id = r.item_id; }
         return base;
     });
-    const publicWhere = excludeWikiCreator ? [...where, "service <> 'wiki'"] : where;
     const totalsRow = await db.get(
-        `SELECT ${sumCols}, ${peakCol} FROM ${table} WHERE ${publicWhere.join(' AND ')}`,
+        `SELECT ${sumCols}, ${peakCol}${restrictedCols} FROM ${table} WHERE ${publicWhere.join(' AND ')}`,
         params);
-    let realTotalsRow = totalsRow;
-    if (real && (excludeWikiReal || excludeWikiCreator)) {
-        const realWhere = [...where, "service <> 'wiki'"];
-        realTotalsRow = await db.get(`SELECT ${sumCols}, ${peakCol} FROM ${table} WHERE ${realWhere.join(' AND ')}`, params);
-    }
+    const realTotalsRow = restrictReal ? (restrictedRow(totalsRow) || {}) : totalsRow;
     const totals = { views: n(totalsRow && totalsRow.views), peak_concurrent: totalsRow && totalsRow.live_peak != null ? n(totalsRow.live_peak) : null,
         ...(real ? realOfRow(realTotalsRow || {}) : {}) };
     const answer = { scope, id: id || null, days: d, from, to, real: !!real, rows: out, totals };
@@ -679,28 +692,40 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     if (by_kind) {
         const kindPeak = table === 'content_view_days' ? 'MAX(live_peak) AS live_peak' : 'NULL AS live_peak';
         const kindRows = await db.all(
-            `SELECT service, kind, ${sumCols}, ${kindPeak} FROM ${table} WHERE ${whereBreakdown.join(' AND ')}
+            `SELECT service, kind, ${sumCols}, ${kindPeak}${restrictedCols} FROM ${table} WHERE ${publicWhere.join(' AND ')}
              GROUP BY service, kind ORDER BY views DESC, service ASC, kind ASC LIMIT 50`,
             params);
         const showReal = by_kind_real != null ? !!by_kind_real && !!real : !!real;
-        answer.by_kind = kindRows.map((r) => ({
-            service: r.service,
-            kind: r.kind,
-            views: n(r.views),
-            peak_concurrent: r.live_peak == null ? null : n(r.live_peak),
-            ...(showReal ? realOfRow(r) : {}),
-        }));
+        answer.by_kind = kindRows.map((r) => {
+            const row = {
+                service: r.service,
+                kind: r.kind,
+                views: n(r.views),
+                peak_concurrent: r.live_peak == null ? null : n(r.live_peak),
+            };
+            if (showReal) {
+                const rr = restrictedRow(r);
+                if (rr) Object.assign(row, realOfRow(rr));
+            }
+            return row;
+        });
     }
     if (by_day) {
         const dayRows = await db.all(
-            `SELECT day, ${sumCols}, ${peakCol} FROM ${table} WHERE ${whereBreakdown.join(' AND ')} GROUP BY day ORDER BY day ASC`,
+            `SELECT day, ${sumCols}, ${peakCol}${restrictedCols} FROM ${table} WHERE ${publicWhere.join(' AND ')} GROUP BY day ORDER BY day ASC`,
             params);
-        answer.daily = dayRows.map((r) => ({
-            day: r.day,
-            views: n(r.views),
-            peak_concurrent: r.live_peak == null ? null : n(r.live_peak),
-            ...(real ? realOfRow(r) : {}),
-        }));
+        answer.daily = dayRows.map((r) => {
+            const row = {
+                day: r.day,
+                views: n(r.views),
+                peak_concurrent: r.live_peak == null ? null : n(r.live_peak),
+            };
+            if (real) {
+                const rr = restrictedRow(r);
+                if (rr) Object.assign(row, realOfRow(rr));
+            }
+            return row;
+        });
     }
     // Which crawlers looked (0036): one item's, or a creator's across their items; real answers only, never a site's.
     const oneItem = scope === 'item' && !owner;

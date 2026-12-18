@@ -90,8 +90,9 @@ const http = require('http');
         const wikiAgg = await get(agg, WIKI);
         assert.strictEqual(wikiAgg.json.rows[0].watched, 1, 'svc:wiki reads real Wiki aggregate fields');
 
-        // Non-Wiki refs keep their existing creator/service behavior.
-        await post({ events: [{ ref: { service: 'network', kind: 'feed', id: 'p:wiki-gate', creator: CREATOR_SUB }, how: 'preview', seconds: 12, session: 'anon_feed_gate' }] });
+        // Non-Wiki refs keep their existing creator/service behavior. Its site is the same 'wiki' site as the page,
+        // so the site breakdown mixes one public Wiki view with one non-Wiki view.
+        await post({ events: [{ ref: { service: 'network', kind: 'feed', id: 'p:wiki-gate', site: 'wiki', creator: CREATOR_SUB }, how: 'preview', seconds: 12, session: 'anon_feed_gate' }] });
         assert.strictEqual((await get('/counts?service=network&kind=feed&id=p:wiki-gate&real=1', CREATOR)).json.counts.real.watched, 1);
         assert.strictEqual((await get('/counts?service=network&kind=feed&id=p:wiki-gate&real=1', OTHER_SERVICE)).json.counts.real.watched, 1);
 
@@ -116,15 +117,35 @@ const http = require('http');
         assert.ok(trusted.json.by_kind.some((r) => r.service === 'network'), 'and the other service row');
         assert.strictEqual((await get(creatorAgg, ADMIN)).json.totals.views, 2, 'an admin also includes the Wiki row');
 
-        const siteByKind = '/aggregate?scope=site&days=7&real=1&by_kind=1';
+        const siteByKind = '/aggregate?scope=site&days=7&real=1&by_kind=1&by_day=1';
         const otherSite = await get(siteByKind, OTHER_SERVICE);
         assert.strictEqual(otherSite.json.totals.views, 2, 'broad totals keep ordinary public Wiki views');
-        assert.strictEqual(otherSite.json.totals.watched, 1, 'restricted real fields withhold Wiki contributions');
-        assert.ok(!otherSite.json.by_kind.some((r) => r.service === 'wiki'), 'mixed-service by_kind excludes Wiki rows');
+        assert.strictEqual(otherSite.json.totals.watched, 1, 'restricted real totals withhold Wiki contributions');
+        assert.strictEqual(otherSite.json.rows.reduce((n, r) => n + r.views, 0), 2, 'site rows keep the same public views as the headline');
+        const otherSiteRow = otherSite.json.rows.find((r) => r.id === 'wiki');
+        assert.ok(otherSiteRow, 'the mixed site row is present');
+        assert.strictEqual(otherSiteRow.views, 2, 'the mixed site row counts both public views');
+        assert.strictEqual(otherSiteRow.watched, 1, 'mixed site restricted fields count only non-Wiki rows');
+        assert.strictEqual(otherSite.json.daily.reduce((n, r) => n + r.views, 0), 2, 'daily chart reconciles with the headline');
+        assert.strictEqual(otherSite.json.daily.reduce((n, r) => n + r.watched, 0), 1, 'daily restricted fields withhold Wiki contributions');
+        assert.strictEqual(otherSite.json.by_kind.reduce((n, r) => n + r.views, 0), 2, 'by-kind counts reconcile with the headline');
+        const otherWikiKind = otherSite.json.by_kind.find((r) => r.service === 'wiki');
+        assert.ok(otherWikiKind && otherWikiKind.views === 1, 'by_kind keeps Wiki public views');
+        assert.strictEqual(otherWikiKind.watched, undefined, 'by_kind withholds Wiki real metrics');
+        assert.strictEqual(otherSite.json.by_kind.find((r) => r.service === 'network').watched, 1, 'by_kind real fields come from non-Wiki rows');
+        const anonSite = await get(siteByKind);
+        assert.strictEqual(anonSite.json.totals.views, 2, 'anonymous open totals keep public Wiki views');
+        assert.strictEqual(anonSite.json.totals.watched, 1, 'anonymous open totals withhold Wiki real metrics');
+        assert.strictEqual(anonSite.json.rows.reduce((n, r) => n + r.views, 0), 2, 'anonymous site rows reconcile');
+        assert.strictEqual(anonSite.json.daily.reduce((n, r) => n + r.views, 0), 2, 'anonymous daily reconciles');
+        assert.strictEqual(anonSite.json.by_kind.reduce((n, r) => n + r.views, 0), 2, 'anonymous by_kind reconciles');
+        assert.strictEqual(anonSite.json.by_kind.find((r) => r.service === 'wiki').watched, undefined, 'anonymous by_kind withholds Wiki real metrics');
         const wikiSite = await get(siteByKind, WIKI);
         assert.strictEqual(wikiSite.json.totals.views, 2);
         assert.strictEqual(wikiSite.json.totals.watched, 2, 'svc:wiki gets Wiki real fields');
-        assert.ok(wikiSite.json.by_kind.some((r) => r.service === 'wiki'), 'svc:wiki sees Wiki rows in site breakdowns');
+        assert.strictEqual(wikiSite.json.rows.find((r) => r.id === 'wiki').watched, 2, 'svc:wiki gets mixed site real fields');
+        assert.strictEqual(wikiSite.json.daily.reduce((n, r) => n + r.watched, 0), 2, 'svc:wiki daily gets Wiki real fields');
+        assert.ok(wikiSite.json.by_kind.some((r) => r.service === 'wiki' && r.watched === 1), 'svc:wiki sees Wiki rows in site breakdowns with real fields');
 
         // Bare-site live stats are gated independently of real=false: Wiki actor counts/busiest items stay hidden.
         await post({ events: [{ ref: { service: 'wiki', kind: 'page', id: 'pg_live_gate' }, how: 'live', start: true, seconds: 5, session: 'anon_wiki_live' }] });
