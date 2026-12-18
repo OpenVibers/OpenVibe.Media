@@ -117,6 +117,8 @@ const http = require('http');
     assert.ok(html.includes('class="sc-sec sc-next"') && html.includes('<ol class="sc-next-list">'), 'a playable public VOD page carries the next-step cards');
     assert.deepStrictEqual(checkCards(html, 'Live VOD'), ['https://openvibe.video/v/42?ov_from=media', 'https://media.test/?ov_from=media'],
         'a Live-owned item\'s card is its canonical; the index card is always there');
+    assert.ok(html.includes('<a class="sc-next-main" href="https://openvibe.video/v/42?ov_from=media"'), 'the rendered next-step card links to the Video watch page');
+    assert.ok(html.includes('Watch on OpenVibe.Video'), 'the card names OpenVibe.Video, its real destination');
     // A VOD another app owns: only the index.
     assert.deepStrictEqual(checkCards(pages.renderWatchPage('vod', { ...vod, id: 43, app_id: 'games' }), 'games VOD'), ['https://media.test/?ov_from=media']);
     // A playable person-cut clip on Live: Live, cut your own, the index.

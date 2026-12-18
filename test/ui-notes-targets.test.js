@@ -2,6 +2,11 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
+const pages = fs.readFileSync(path.join(__dirname, '..', 'server', 'public', 'pages.js'), 'utf8');
+const labels = pages.match(/Watch on OpenVibe\.Video/g) || [];
+assert.strictEqual(labels.length, 1, 'Watch on Video is a single next-step card, not a player CTA too');
+assert.ok(!/Watch on OpenVibe\.Live/.test(pages), 'the card labels the destination its canonical href really opens');
+assert.match(pages, /what: 'Watch on OpenVibe\.Video'[\s\S]*?href: canonical[\s\S]*?to: 'video'/, 'the card points at the Video canonical');
 const limits = fs.readFileSync(path.join(__dirname, '..', 'server', 'limits.js'), 'utf8');
 assert.match(limits, /Stored bytes \(across your storage namespaces\)/, 'the storage limit names the shared namespace scope');
-console.log('ui-notes-targets: Media storage limit wording: passed');
+console.log('ui-notes-targets: pass');
