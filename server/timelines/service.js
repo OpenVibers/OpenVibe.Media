@@ -225,9 +225,14 @@ function createTimelineService({ store, publisher, config, previews = null }) {
     async function snapshot(id, principal) {
         const state = await view(id, principal);
         const summary = describe(state.rows);
-        // Stored creator highlights/chapters merge with the derived restart markers; both are contract markers.
+        // Timeline changes fingerprint the derived rows/restarts only; stored markers are versioned by marker writes
+        // and read inside the same transaction as the revision so a delayed GET cannot pair stale markers with a
+        // newer revision (nor make a marker write bump revision again on the next GET).
+        const sig = sha256(JSON.stringify([state.growing, state.rows.map(r => [r.epoch_id, r.name, r.sha256, r.tiers]),
+            [...state.inits.values()].map(r => [r.epoch_id, r.name, r.sha256, r.tiers]), summary]));
+        const h = await store.fingerprint(state.object, sig, { withMarkers: true });
         const byId = new Map(summary.markers.map((m) => [m.id, m]));
-        for (const row of await store.markers(id)) {
+        for (const row of h.markers || []) {
             const at_ms = Number(row.at_ms);
             if (!Number.isSafeInteger(at_ms) || at_ms < 0 || at_ms > 9007199254740991) continue;
             if (!['highlight', 'chapter', 'restart'].includes(row.kind)) continue;
@@ -235,9 +240,6 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         }
         const markers = [...byId.values()].sort((a, b) => a.at_ms - b.at_ms || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
         const summaryWithMarkers = { ...summary, markers };
-        const sig = sha256(JSON.stringify([state.growing, state.rows.map(r => [r.epoch_id, r.name, r.sha256, r.tiers]),
-            [...state.inits.values()].map(r => [r.epoch_id, r.name, r.sha256, r.tiers]), summaryWithMarkers]));
-        const h = await store.fingerprint(state.object, sig);
         const origin = new URL(config.publicUrl);
         const url = (leaf) => origin.protocol === 'https:' ? new URL('/v1/timelines/' + id + '/' + leaf, origin).href : null;
         const manifestUrl = !state.private && state.groups.length ? url('hls.m3u8') : null;

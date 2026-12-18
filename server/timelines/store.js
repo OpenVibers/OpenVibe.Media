@@ -100,17 +100,32 @@ function createStore({ now = Date.now, notify = async () => {} } = {}) {
         });
     }
 
-    async function fingerprint(obj, signature) {
+    async function lockTimeline(objectId) {
+        await db.run('INSERT INTO media_utc_timelines (object_id, app_id) SELECT id, app_id FROM media_objects WHERE id = ? ON CONFLICT DO NOTHING', [objectId]);
+        return await db.get('SELECT * FROM media_utc_timelines WHERE object_id = ? FOR UPDATE', [objectId]);
+    }
+
+    async function fingerprint(obj, signature, { withMarkers = false } = {}) {
         return db.getDb().tx(async () => {
-            // Only when the verified byte set changed, not at request time.
+            // Only when the verified byte set changed, not at request time. Marker writes share this row lock and bump
+            // revision themselves, so a snapshot that reads markers inside the same transaction never pairs a stale
+            // marker list with a newer revision and a marker write never bumps a second time on the next GET.
             await db.run('INSERT INTO media_utc_timelines (object_id, app_id, signature) VALUES (?, ?, ?) ON CONFLICT DO NOTHING', [obj.id, obj.app_id, signature]);
-            const h = await db.get('SELECT * FROM media_utc_timelines WHERE object_id = ? AND app_id = ? FOR UPDATE', [obj.id, obj.app_id]);
+            let h = await db.get('SELECT * FROM media_utc_timelines WHERE object_id = ? AND app_id = ? FOR UPDATE', [obj.id, obj.app_id]);
             if (h.signature !== signature) {
-                await db.run('UPDATE media_utc_timelines SET signature = ?, revision = revision + 1, snapshot_at = statement_timestamp() WHERE object_id = ?',
-                    [signature, obj.id]);
-                return db.get('SELECT * FROM media_utc_timelines WHERE object_id = ?', [obj.id]);
+                if (h.signature == null) {
+                    // A marker write may have created the row and already bumped its revision for this view.
+                    await db.run('UPDATE media_utc_timelines SET signature = ? WHERE object_id = ?', [signature, obj.id]);
+                    h = await db.get('SELECT * FROM media_utc_timelines WHERE object_id = ?', [obj.id]);
+                } else {
+                    await db.run('UPDATE media_utc_timelines SET signature = ?, revision = revision + 1, snapshot_at = statement_timestamp() WHERE object_id = ?',
+                        [signature, obj.id]);
+                    h = await db.get('SELECT * FROM media_utc_timelines WHERE object_id = ?', [obj.id]);
+                }
             }
-            return h;
+            if (!withMarkers) return h;
+            const markers = await db.all('SELECT marker_id, at_ms, kind FROM media_timeline_markers WHERE object_id = ? ORDER BY at_ms, marker_id', [obj.id]);
+            return { ...h, markers };
         }, { retries: 1 });
     }
 
@@ -120,6 +135,8 @@ function createStore({ now = Date.now, notify = async () => {} } = {}) {
 
     async function upsertMarker(objectId, markerId, { at_ms, kind }, actorKey = null) {
         return db.getDb().tx(async () => {
+            const head = await lockTimeline(objectId);
+            if (!head) throw Object.assign(new Error('Timeline object not found'), { status: 404 });
             const existing = await db.get('SELECT 1 AS found FROM media_timeline_markers WHERE object_id = ? AND marker_id = ? FOR UPDATE', [objectId, markerId]);
             await db.run(`INSERT INTO media_timeline_markers (object_id, marker_id, at_ms, kind, updated_by, updated_at)
                 VALUES (?, ?, ?, ?, ?, statement_timestamp())
@@ -128,21 +145,20 @@ function createStore({ now = Date.now, notify = async () => {} } = {}) {
             [objectId, markerId, at_ms, kind, actorKey]);
             await db.run('UPDATE media_utc_timelines SET revision = revision + 1, snapshot_at = statement_timestamp() WHERE object_id = ?', [objectId]);
             const row = await db.get('SELECT revision FROM media_utc_timelines WHERE object_id = ?', [objectId]);
-            return { created: !existing, revision: Number(row?.revision || 1) };
+            return { created: !existing, revision: Number(row.revision) };
         }, { retries: 1 });
     }
 
     async function removeMarker(objectId, markerId) {
         return db.getDb().tx(async () => {
+            const head = await lockTimeline(objectId);
+            if (!head) throw Object.assign(new Error('Timeline object not found'), { status: 404 });
             const existing = await db.get('SELECT 1 AS found FROM media_timeline_markers WHERE object_id = ? AND marker_id = ? FOR UPDATE', [objectId, markerId]);
-            if (!existing) {
-                const row = await db.get('SELECT revision FROM media_utc_timelines WHERE object_id = ?', [objectId]);
-                return { removed: false, revision: Number(row?.revision || 1) };
-            }
+            if (!existing) return { removed: false, revision: Number(head.revision) };
             await db.run('DELETE FROM media_timeline_markers WHERE object_id = ? AND marker_id = ?', [objectId, markerId]);
             await db.run('UPDATE media_utc_timelines SET revision = revision + 1, snapshot_at = statement_timestamp() WHERE object_id = ?', [objectId]);
             const row = await db.get('SELECT revision FROM media_utc_timelines WHERE object_id = ?', [objectId]);
-            return { removed: true, revision: Number(row?.revision || 1) };
+            return { removed: true, revision: Number(row.revision) };
         }, { retries: 1 });
     }
 
