@@ -119,6 +119,10 @@ function createRoutes({ verify, delegatedVerify = null, service, origin, enabled
     routes.get('/:objectId', owner, operation((req, actor) => reads.get(actor, req.params.objectId)));
     routes.get('/:objectId/parts', owner, operation((req, actor) => reads.parts(actor, req.params.objectId)));
     routes.get('/:objectId/events', owner, operation((req, actor) => reads.events(actor, req.params.objectId, eventQuery(req.query))));
+    // The timeline event twin from the same contract (docs/broadcast-owner-reads.md): a timeline object that is a
+    // broadcast answers the same verified events, with the same owner token and cursor. The timeline router has no
+    // /events leaf, so these fall through to this read service.
+    root.get(['/v1/timelines/:objectId/events', '/api/v1/timelines/:objectId/events'], owner, operation((req, actor) => reads.events(actor, req.params.objectId, eventQuery(req.query))));
 
     root.get('/mcp/broadcasts', (_req, res) => res.set({ Allow: 'POST', 'Cache-Control': 'private, no-store' }).status(405).end());
     root.post('/mcp/broadcasts', async (req, res) => {

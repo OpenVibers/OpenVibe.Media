@@ -40,7 +40,7 @@ the schema alone does not.
 
 The event reader is now constructed when `MEDIA_BROADCAST_EVENTS_SECRET`
 (at least 32 bytes) is set alongside both read flags. `GET
-/v1/broadcasts/:objectId/events` and the MCP tool `media.broadcast.events`
+/v1/broadcasts/:objectId/events` (and its timeline twin `/v1/timelines/:objectId/events`) and the MCP tool `media.broadcast.events`
 serve only the verified part-boundary and gap event subset, with the same
 owner token and current ACL as the other owner reads. Without the secret the
 tool is not advertised and the REST path stays unavailable. Leave production

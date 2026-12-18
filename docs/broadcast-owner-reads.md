@@ -20,7 +20,7 @@ admin override, or anonymous data access.
 | `media.broadcast.list` | `GET /v1/broadcasts?limit=20&before=med_…` | `broadcasts` summaries ordered by canonical object ID descending, with `next_before` when another page exists (max 50; no cross-owner count). |
 | `media.broadcast.get` | `GET /v1/broadcasts/:objectId` | Released `media.broadcast@1`: current committed snapshot, only sealed parts. |
 | `media.broadcast.parts` | `GET /v1/broadcasts/:objectId/parts` | Object ID and revision, with the same sealed parts and gaps as get. |
-| `media.broadcast.events` | `GET /v1/broadcasts/:objectId/events?limit=40&cursor=…` | The durable verified part-boundary and gap event page (`media.timeline-event-list@1`), bounded by revision snapshot with an access-bound cursor. Advertised only when `MEDIA_BROADCAST_EVENTS_SECRET` (at least 32 bytes) is configured. |
+| `media.broadcast.events` | `GET /v1/broadcasts/:objectId/events?limit=40&cursor=…` (and its timeline twin `GET /v1/timelines/:objectId/events`) | The durable verified part-boundary and gap event page (`media.timeline-event-list@1`), bounded by revision snapshot with an access-bound cursor. Advertised only when `MEDIA_BROADCAST_EVENTS_SECRET` (at least 32 bytes) is configured. |
 
 REST also accepts the existing Media API prefix `/api/v1`.
 MCP is JSON-only Streamable HTTP `POST /mcp/broadcasts`: stateless legacy

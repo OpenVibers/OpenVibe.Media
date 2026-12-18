@@ -157,6 +157,19 @@ async function main() {
         assert.equal((await get(path + '/events?cursor=' + encodeURIComponent(badCursor), 'owner')).status, 400);
         assert.equal((await get(path + '/events', 'other')).status, 404);
         assert.equal((await get('/v1/broadcasts/' + second + '/events', 'owner')).status, 503, 'an uncovered broadcast never looks empty');
+        // The timeline event twin answers the same owner-only verified page and cursor rules.
+        for (const alias of ['/v1/timelines/' + first + '/events', '/api/v1/timelines/' + first + '/events']) {
+            const ar = await get(alias, 'owner');
+            assert.equal(ar.status, 200, alias);
+            assert.equal(ar.headers.get('cache-control'), 'private, no-store');
+            assert.deepEqual(await ar.json(), pageEvents, alias + ' matches the broadcasts events page');
+            assert.equal((await get(alias, 'other')).status, 404);
+            assert.equal((await get(alias + '?limit=0', 'owner')).status, 400);
+            assert.equal((await get('/nosecret' + alias, 'owner')).status, 503);
+        }
+        assert.equal((await get('/off/v1/timelines/' + first + '/events', 'owner')).status, 404);
+        assert.equal((await get('/v1/timelines/' + first + '/events', null, { 'X-OV-User-Id': owner })).status, 401);
+        assert.equal((await get('/v1/timelines/' + second + '/events', 'owner')).status, 503);
 
         const legacy = await (await rpc({ method: 'initialize', params: { protocolVersion: '2025-11-25' } })).json();
         assert.equal(legacy.result.capabilities.tools !== undefined, true);
