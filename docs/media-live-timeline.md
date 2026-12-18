@@ -28,13 +28,13 @@ jobs, archive transfer or edge caching in any deployed service.
   blocking reload that is not implemented.
 - Every read, playlist and byte request loads current object and contributing
   source access. Private/unlisted projections do not return browser-direct
-  asset URLs. Public assets have CORS for existing players; only verified
-  stored immutable leaves (`init` and indexed `part` objects) on a permanently
-  public object answer anonymous requests with `public, max-age=31536000,
-  immutable` for an edge cache. Unlisted sources, fallback assembled `seg` keys
-  (which have no content revision across repack), invalid ranges, snapshots,
-  playlists, sprites and every authenticated or private response stay
-  `private, no-store`. RAM is a best-effort 4-hour cache capped at
+  asset URLs. Public assets have CORS for existing players, but every timeline
+  asset leaf stays `private, no-store`: visibility and source policy can be
+  revoked after an edge cache warms, and Media has no verified permanently
+  public class. Fallback assembled `seg` keys (which also have no content
+  revision across repack), invalid ranges, snapshots, playlists and sprites
+  likewise stay `private, no-store`; the cacheable hook is reserved for a
+  verified immutable permanent-public class. RAM is a best-effort 4-hour cache capped at
   40 GB, with tmpfs/cgroup admission and exact size/hash fallback to disk.
   The same code handles no-cache admission and eviction; ingest is not gated
   by cache success.

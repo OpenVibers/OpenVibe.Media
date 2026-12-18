@@ -161,7 +161,7 @@ async function main() {
         const first = (await store.load(binding.id)).rows.find(r => r.name !== 'init.mp4');
         const part = '/' + ['asset', first.epoch_id, first.name].join('/');
         const hotRes = await get(part);
-        assert.equal(hotRes.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+        assert.equal(hotRes.headers.get('cache-control'), 'private, no-store', 'a public recording is still revocable and never publicly cached');
         const hot = Buffer.from(await hotRes.arrayBuffer());
         const ownerPart = await get(part, owner);
         assert.equal(ownerPart.status, 200);
@@ -169,10 +169,13 @@ async function main() {
         const badRange = await get(part, { Range: 'bytes=99999999-' });
         assert.equal(badRange.status, 416);
         assert.equal(badRange.headers.get('cache-control'), 'private, no-store', 'a failed range is never cacheable');
+        // Warm the same cache while the recording is public; it must not retain bytes after revocation.
         const warm = makeEdgeCache();
-        assert.equal((await warm(part)).status, 200);
-        assert.equal(warm.has(part), true, 'a verified public stored part enters the warmed cache');
-        assert.deepEqual(Buffer.from(await (await warm(part)).arrayBuffer()), hot, 'the warmed cache serves the immutable bytes');
+        const warmedPublic = await warm(part);
+        assert.equal(warmedPublic.status, 200);
+        assert.equal(warmedPublic.headers.get('cache-control'), 'private, no-store', 'revocable public leaves are never cacheable');
+        assert.equal(warm.has(part), false, 'a cache warmed while public kept no entry');
+        assert.deepEqual(Buffer.from(await warmedPublic.arrayBuffer()), hot);
         assert.equal((await warm('/' + segment, { Range: 'bytes=0-7' })).status, 206);
         assert.equal(warm.has('/' + segment, { Range: 'bytes=0-7' }), false, 'fallback seg bytes do not warm the cache');
         await fs.unlink(ring.pathOf(first.epoch_id, first.name));
@@ -261,17 +264,9 @@ async function main() {
         assert.equal((await get('', noRead)).status, 404);
         assert.equal((await get('', { Authorization: 'Bearer invalid' })).status, 401);
 
-        await db.run("UPDATE vods SET visibility = 'unlisted', is_public = 0 WHERE id = ?", [vod.id]);
-        {
-            const edge = makeEdgeCache();
-            const unlisted = await edge(part);
-            assert.equal(unlisted.status, 200);
-            assert.equal(unlisted.headers.get('cache-control'), 'private, no-store', 'unlisted playback is revocable and never cached');
-            assert.equal(edge.has(part), false, 'warmed cache kept no unlisted bytes');
-            await db.run("UPDATE vods SET visibility = 'private', is_public = 0 WHERE id = ?", [vod.id]);
-            assert.equal((await edge(part)).status, 404, 'after revocation the warmed cache cannot serve withdrawn bytes');
-            assert.equal(edge.has(part), false);
-        }
+        await db.run("UPDATE vods SET visibility = 'private', is_public = 0 WHERE id = ?", [vod.id]);
+        assert.equal((await warm(part)).status, 404, 'the same cache warmed while public cannot serve revoked bytes');
+        assert.equal(warm.has(part), false);
         assert.equal((await get()).status, 404);
         assert.equal((await get(part, badOwner)).status, 404);
         assert.equal((await (await get('', owner)).json()).hls, null);

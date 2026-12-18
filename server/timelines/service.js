@@ -296,7 +296,7 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         // hours of DVR fragments for each one-second player request.
         if (leaf === 'init.mp4' || leaf.startsWith('part-')) {
             const obj = await access.objectFor(id, principal);
-            const closed = await sourcePolicy(obj, principal);
+            await sourcePolicy(obj, principal);
             const row = await store.asset(id, epoch, leaf);
             if (row) {
                 const src = await model.getObject(row.source_id);
@@ -304,13 +304,10 @@ function createTimelineService({ store, publisher, config, previews = null }) {
                     !await access.allow({ object: src, principal, role: 'source', forObject: obj })) throw missing();
                 const bytes = await publisher.bytes(row);
                 if (!bytes) throw missing();
-                // Only a verified stored immutable leaf on a permanently public object can be edge-cached.
-                // Unlisted sources, private rows, and fallback segment keys (no content revision across repack)
-                // stay private, no-store.
-                const cacheable = principal.type === 'anonymous' && obj.visibility === 'public' && !closed
-                    && src.visibility === 'public' && row.vod_visibility === 'public'
-                    && typeof row.sha256 === 'string' && /^[a-f0-9]{64}$/.test(row.sha256);
-                return { bytes, cacheable };
+                // No timeline asset leaf is publicly cacheable today: visibility and source policy are revocable
+                // after a cache warms, and Media has no verified permanently public object class. Keep every leaf
+                // private, no-store unless such a class is added; fallback segment keys also lack a repack revision.
+                return { bytes, cacheable: false };
             }
         }
         const state = await view(id, principal);
