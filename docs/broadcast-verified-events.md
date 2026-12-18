@@ -38,11 +38,12 @@ uncovered and performs no historical event reconstruction. Activating an
 already covered writer requires rollback coordination even though applying
 the schema alone does not.
 
-Next, once #664 is merged, add a separate main-based PR that constructs
-the event reader with a stable service secret and uses the same owner token,
-flags and ACL as the existing owner GET/MCP paths. Advertise only the
-verified part-boundary and gap event subset (or wait for other trusted
-producers before advertising a full timeline); test expiry, late arrivals,
-unknown older streams, current ACL, and recording through restarts in a
-disposable full stack. Leave production flags off until authorized. Do not
-reconstruct elapsed positions from the internal lifecycle outbox.
+The event reader is now constructed when `MEDIA_BROADCAST_EVENTS_SECRET`
+(at least 32 bytes) is set alongside both read flags. `GET
+/v1/broadcasts/:objectId/events` and the MCP tool `media.broadcast.events`
+serve only the verified part-boundary and gap event subset, with the same
+owner token and current ACL as the other owner reads. Without the secret the
+tool is not advertised and the REST path stays unavailable. Leave production
+flags and the secret unset until authorized; test expiry, late arrivals,
+unknown older streams and current ACL before activation. Do not reconstruct
+elapsed positions from the internal lifecycle outbox.

@@ -1,6 +1,7 @@
 'use strict';
 
 const { projectBroadcast } = require('./projection');
+const { createEventReader } = require('./verified-events');
 const SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 const has = (re, x) => typeof x === 'string' && re.test(x);
@@ -16,9 +17,17 @@ const OWNED = `FROM media_broadcasts b JOIN media_objects o ON o.id=b.object_id
     AND o.lifecycle_status IN ('ready','uploading') AND (o.review_status IS NULL OR o.review_status='clear')
     AND (o.review_category IS NULL OR o.review_category NOT IN ('minor_sexual','sex_acts'))`;
 
-function createReadService({ db = require('../db/database') } = {}) {
+function createReadService({ db = require('../db/database'), eventSecret = null, now = Date.now } = {}) {
     const needSubject = (actor) => {
         if (!has(SUBJECT, actor)) throw fault(401, 'A verified owner token is required');
+    };
+    let eventReader = null;
+    let eventReaderFailed = false;
+    const verifiedEvents = () => {
+        if (eventReader || eventReaderFailed) return eventReader;
+        if (!eventSecret) return null;
+        try { eventReader = createEventReader({ db, secret: eventSecret, now }); } catch { eventReaderFailed = true; }
+        return eventReader;
     };
 
     async function get(actor, objectId) {
@@ -52,11 +61,17 @@ function createReadService({ db = require('../db/database') } = {}) {
         return { object_id, revision, parts, gaps };
     }
 
-    async function events(actor, id) {
-        // Do not mistake pruned internal outbox invalidations for durable
-        // timeline events, or claim that a stream has no events.
-        await get(actor, id);
-        throw fault(503, 'Verified broadcast event history is unavailable');
+    async function events(actor, id, query = {}) {
+        needSubject(actor);
+        if (!has(OBJECT, id)) throw notFound();
+        // Without the stable cursor secret the verified event history stays dark; an absent or malformed secret never
+        // advertises an empty history. Do not mistake pruned internal outbox invalidations for durable timeline events.
+        const readEvents = verifiedEvents();
+        if (!readEvents) {
+            await get(actor, id);
+            throw fault(503, 'Verified broadcast event history is unavailable');
+        }
+        return await readEvents(actor, id, query);
     }
 
     return { list, get, parts, events };
