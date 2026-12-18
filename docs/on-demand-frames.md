@@ -20,7 +20,8 @@ their owner/list, clips inherit their exact `clip_of` source, and joined recordi
 image and asset read rechecks current access; denied and missing objects answer alike. Assets carry an opaque
 generation-bound leaf (`f<12 hex>-<32 hex>.webp`): a source change invalidates old generation links, and a source
 that disappears keeps only already-retained cached frames. Responses are `private, no-store`. Active live timeline
-recordings defer to the live timeline frame route.
+recordings and live DVR asset leaves (`[fs]-<40 hex>.webp`) are passed with `next()` to the live timeline frame handler
+mounted after the cold routes, so hover previews keep working.
 
 Frames are cached on disk under `OBJECTS_PATH/.frames/<app>/<object>/` and coalesced before probing, with a bounded
 in-memory probe cache, bounded concurrent rebuild workers/queue (429 `frames.busy` with Retry-After when full),

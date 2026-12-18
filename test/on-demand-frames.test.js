@@ -221,6 +221,33 @@ const jwt = require('jsonwebtoken');
             }
         }
 
+        // Active live recordings and live DVR asset leaves are handed to the live timeline handler before the cold route
+        // validates readiness or cold leaf names (so hover previews keep working beside the cold rebuild route).
+        {
+            await db.run("INSERT INTO media_recordings (object_id, app_id, group_key, state) VALUES (?, 'live', 'frames-active-test', 'open')", [pub.objId]);
+            const app4 = require('express')();
+            app4.use(createRoutes());
+            const liveHandler = (req, res) => res.status(200).set('X-Live-Handler', '1').json({ live: req.path });
+            app4.use('/v1/frames', liveHandler);
+            app4.use('/api/v1/frames', liveHandler);
+            const server4 = http.createServer(app4).listen(0);
+            if (!server4.listening) await new Promise((ok) => server4.once('listening', ok));
+            const base4 = `http://127.0.0.1:${server4.address().port}`;
+            try {
+                const liveImage = await fetch(`${base4}/v1/frames/${pub.objId}/image?at_ms=2000`);
+                assert.strictEqual(liveImage.status, 200, 'active recording image request reaches the live handler first');
+                assert.strictEqual(liveImage.headers.get('x-live-handler'), '1');
+                const liveAsset = await fetch(`${base4}/v1/frames/${pub.objId}/assets/f-${'a'.repeat(40)}.webp`);
+                assert.strictEqual(liveAsset.status, 200, 'active recording live asset reaches the live handler first');
+                assert.strictEqual(liveAsset.headers.get('x-live-handler'), '1');
+                const liveAssetOther = await fetch(`${base4}/api/v1/frames/${clipObj.id}/assets/s-${'b'.repeat(40)}.webp`);
+                assert.strictEqual(liveAssetOther.status, 200, 'a live DVR asset leaf is handed to the live handler without cold rejection');
+                assert.strictEqual(liveAssetOther.headers.get('x-live-handler'), '1');
+            } finally {
+                await new Promise((ok) => server4.close(ok));
+            }
+        }
+
         console.log('on-demand frames: metadata, WebP image, generation cache, source policy, retained assets and access rechecks ok');
     } finally {
         await new Promise((r) => server.close(r));

@@ -182,13 +182,17 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return obj;
     }
 
-    async function isActiveRecording(obj) {
-        if (!obj) return false;
+    async function isActiveRecordingId(objectId) {
+        const id = String(objectId || '');
+        if (!OBJECT.test(id)) return false;
         const row = await database.get(`SELECT 1 AS active FROM media_recordings WHERE object_id = ? AND state = 'open'
             UNION ALL
             SELECT 1 AS active FROM media_recording_parts p JOIN media_recordings r ON r.object_id = p.recording_object_id
-                JOIN vods v ON v.id = p.vod_id WHERE v.object_id = ? AND r.state = 'open' LIMIT 1`, [obj.id, obj.id]).catch(() => null);
+                JOIN vods v ON v.id = p.vod_id WHERE v.object_id = ? AND r.state = 'open' LIMIT 1`, [id, id]).catch(() => null);
         return !!row;
+    }
+    async function isActiveRecording(obj) {
+        return !!obj && await isActiveRecordingId(obj.id);
     }
 
     async function sourceGeneration(obj, source) {
@@ -315,8 +319,8 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
 
     async function frameAt(objectId, atMs, principal) {
         if (!Number.isSafeInteger(atMs) || atMs < 0 || atMs > MAX_AT_MS) throw invalid();
+        if (await isActiveRecordingId(objectId)) return { active: true };
         const authorized = await authorize(objectId, principal);
-        if (await isActiveRecording(authorized)) return { active: true };
         const source = await deriveJobs.resolveSource(authorized).catch(() => null);
         if (!source) throw vodGone();
         const generation = await sourceGeneration(authorized, source);
@@ -327,8 +331,8 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
 
     async function frameImage(objectId, atMs, principal) {
         if (!Number.isSafeInteger(atMs) || atMs < 0 || atMs > MAX_AT_MS) throw invalid();
+        if (await isActiveRecordingId(objectId)) return { active: true };
         const authorized = await authorize(objectId, principal);
-        if (await isActiveRecording(authorized)) return { active: true };
         const source = await deriveJobs.resolveSource(authorized).catch(() => null);
         if (!source) throw vodGone();
         const generation = await sourceGeneration(authorized, source);
@@ -338,9 +342,10 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
     }
 
     async function frameAsset(objectId, leaf, principal) {
-        if (!OBJECT.test(String(objectId || '')) || !LEAF.test(String(leaf || ''))) throw notFound();
+        if (!OBJECT.test(String(objectId || ''))) throw notFound();
+        if (await isActiveRecordingId(objectId)) return { active: true };
+        if (!LEAF.test(String(leaf || ''))) throw notFound();
         const obj = await authorize(objectId, principal);
-        if (await isActiveRecording(obj)) return { active: true };
         const source = await deriveJobs.resolveSource(obj).catch(() => null);
         if (source) {
             const generation = await sourceGeneration(obj, source);
@@ -365,7 +370,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return { bytes, mime: 'image/webp' };
     }
 
-    return { authorize, isActiveRecording, frameAt, frameImage, frameAsset };
+    return { authorize, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset };
 }
 
 module.exports = { createFrameService, LEAF, frameError, limits: { MAX_WORKERS, MAX_QUEUE, MAX_MEMORY_BYTES, MAX_DISK_BYTES, MAX_DISK_ENTRIES } };

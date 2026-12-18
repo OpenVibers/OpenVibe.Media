@@ -6,6 +6,8 @@ const access = require('../timelines/access');
 const { createFrameService } = require('./service');
 
 const AT_MS = /^(0|[1-9][0-9]{0,15})$/;
+// The live DVR timeline handler's own opaque asset leaves (server/timelines/frames.js) are not cold frame leaves.
+const LIVE_ASSET = /^[fs]-[a-f0-9]{40}\.webp$/;
 
 function createRoutes({ service = createFrameService(), authenticate = access.authenticate, enabled = !require('../drill').enabled } = {}) {
     const root = express.Router();
@@ -35,7 +37,9 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         if (at == null) { fail(res, next, Object.assign(new Error('at_ms must be a nonnegative integer'), { status: 400, code: 'frames.invalid_request' })); return null; }
         return at;
     };
+    const isLiveRecording = async (objectId) => !!(service.isActiveRecordingId && await service.isActiveRecordingId(objectId));
     router.get('/:objectId', wrap(async (req, res, next) => {
+        if (await isLiveRecording(req.params.objectId)) return next();   // live timeline/DVR handler takes active recordings first
         const at = badAt(req, res, next);
         if (at == null) return;
         const actor = await authenticate(req);
@@ -45,6 +49,7 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         return res.json(out);
     }));
     router.get('/:objectId/image', wrap(async (req, res, next) => {
+        if (await isLiveRecording(req.params.objectId)) return next();
         const at = badAt(req, res, next);
         if (at == null) return;
         const actor = await authenticate(req);
@@ -55,6 +60,8 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         return res.send(out.bytes);
     }));
     router.get('/:objectId/assets/:leaf', wrap(async (req, res, next) => {
+        // Live DVR assets and active recordings belong to the live timeline handler mounted after these cold routes.
+        if (LIVE_ASSET.test(req.params.leaf) || await isLiveRecording(req.params.objectId)) return next();
         const actor = await authenticate(req);
         const out = await service.frameAsset(req.params.objectId, req.params.leaf, actor);
         if (out && out.active) return next();
