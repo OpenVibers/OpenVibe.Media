@@ -77,7 +77,7 @@ async function fingerprint(resolved, row) {
     if (src.kind === 'file') return `${id}:file:${fileFingerprint(src.value)}`;
     const storage = require('../vod/vod-storage');
     const provider = String(src.provider || row.storage_provider || 'local').toLowerCase();
-    const key = row.storage_key ? String(row.storage_key) : (provider !== 'local' ? storage.keyForVod(row) : '');
+    const key = src.key ? String(src.key) : (row.storage_key ? String(row.storage_key) : (provider !== 'local' ? storage.keyForVod(row) : ''));
     // No ETag/version from the provider (failed HEAD, missing client/object) is unknown, never a guessed generation:
     // a transient HEAD failure must not look like a replacement, nor its recovery look like a new one.
     let version = 'unknown';

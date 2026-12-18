@@ -56,7 +56,7 @@ const path = require('path');
     fs.unlinkSync(vodPath);
     routerCalls = [];
     await dr.sourceFor({ id: vodId, file_path: vodPath, storage_provider: 'b2', storage_tier: 'hot', storage_key: 'vods/vod-1.webm' });
-    assert.ok(routerCalls.includes('playback'), `sourceFor called the router when remote-only: ${routerCalls.join(',')}`);
+    assert.ok(routerCalls.includes('derive'), `sourceFor called the router when remote-only (non-demand derive): ${routerCalls.join(',')}`);
     // Re-create the local file for the rest of the tests.
     fs.writeFileSync(vodPath, Buffer.alloc(1024, 0));
 
@@ -66,7 +66,7 @@ const path = require('path');
     fs.unlinkSync(vodPath);
     routerCalls = [];
     const ms = await vodStorage.resolveMediaSource({ id: vodId, file_path: vodPath, storage_provider: 'b2', storage_tier: 'hot', storage_key: 'vods/vod-1.webm' });
-    assert.ok(routerCalls.includes('playback'), `resolveMediaSource → resolvePlayback → router: ${routerCalls.join(',')}`);
+    assert.ok(routerCalls.includes('derive'), `resolveMediaSource → resolvePlayback → router uses the non-demand derive purpose: ${routerCalls.join(',')}`);
     fs.writeFileSync(vodPath, Buffer.alloc(1024, 0));
 
     // (4) jobs/derive.js: resolveSource goes through the router when it's a native object.
