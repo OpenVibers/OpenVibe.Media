@@ -343,6 +343,9 @@ const ready = (async () => {
     });
     app.locals.timelineService = timeline.service;
     app.use(timeline.routes);
+    // Subtitles/transcripts for any public media object (plan-media-brain §3): JSON, .vtt and .srt through the owning
+    // app's transcript source, under the same object access policy as timelines. Read-only; disabled in a drill.
+    app.use(require('./transcripts/routes').createRoutes({ enabled: !drill.enabled && process.env.MEDIA_TRANSCRIPT_API_ENABLED !== '0' }));
     timeline.publisher.start();
     if (!drill.enabled && process.env.MEDIA_TIMELINE_ENABLED === '1' && process.env.MEDIA_BROADCAST_READ_ENABLED === '1') {
         const broadcastReads = require('./broadcasts/read-routes');
