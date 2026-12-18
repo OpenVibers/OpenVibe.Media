@@ -455,6 +455,14 @@ const jwt = require('jsonwebtoken');
                     const asset = await fetch(base10 + frame.url);
                     assert.strictEqual(asset.status, 200, `emitted strip frame ${frame.at_ms} stays retained before the response`);
                 }
+                // Once the response finishes, the pins are released: a later cache write prunes the old strip files.
+                await new Promise((ok) => setTimeout(ok, 80));
+                const fresh = await fetch(`${base10}/v1/frames/${pinnedVod.objId}?at_ms=7000&format=jpeg`);
+                assert.strictEqual(fresh.status, 200, 'a later rebuild writes a new cache variant under the tiny disk cap');
+                const freshUrl = (await fresh.json()).frame.url;
+                assert.strictEqual((await fetch(base10 + freshUrl)).status, 200);
+                const oldStatuses = await Promise.all(body.frames.recent.map((f) => fetch(base10 + f.url).then((r) => r.status)));
+                assert.ok(oldStatuses.includes(404), `released pins let later writes prune the emitted batch (${oldStatuses.join(',')})`);
             } finally {
                 await new Promise((ok) => server10.close(ok));
             }

@@ -330,7 +330,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             if (oldest === key) break;
             probes.delete(oldest);
         }
-        return await timedWait(work, timeoutMs, 'The source video could not be probed within the deadline');
+        return await work;   // own probe work: the worker slot stays held until it really stops
     }
 
     async function extract(obj, atMs, source, generation, format = 'webp', timeoutMs = 30000) {
@@ -394,17 +394,20 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         const hit = memoryLookup(obj, atMs, generation, format);
         if (hit) return hit;
         if (inflight.has(key)) return await timedWait(inflight.get(key), timeoutMs, 'Frame rebuild did not finish within the work deadline');
+        const deadline = Date.now() + (Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30000);
+        const left = () => Math.max(1, deadline - Date.now());
         const work = (async () => {
-            // Probe and extraction happen once per coalesced miss; the cache is consulted before any probe.
-            const { maxMs } = await probeOnce(obj, source, generation, timeoutMs);
+            // Probe and extraction share one deadline and happen once per coalesced miss; the cache is consulted before
+            // any probe. Own work is awaited directly so the worker slot stays occupied until it really stops.
+            const { maxMs } = await probeOnce(obj, source, generation, left());
             if (atMs >= maxMs) throw notAvailable('at_ms is outside the playable duration');
-            const got = await extract(obj, atMs, source, generation, format, timeoutMs);
+            const got = await extract(obj, atMs, source, generation, format, left());
             remember(key, got);
             return got;
         })();
         inflight.set(key, work);
         work.finally(() => { if (inflight.get(key) === work) inflight.delete(key); }).catch(() => {});
-        return await timedWait(work, timeoutMs, 'Frame rebuild did not finish within the work deadline');
+        return await work;
     }
 
     async function buildFrame(obj, atMs, source, generation, format = 'webp', timeoutMs = 30000) {
@@ -418,11 +421,12 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
 
     async function recheckAfterBuild(objectId, principal, generation) {
         const obj = await authorize(objectId, principal);
-        if (await isActiveRecordingId(objectId)) return null;   // reopened: the cold path must not advertise frames
         const source = await deriveJobs.resolveSource(obj).catch(() => null);
         if (!source) throw vodGone();
         const currentGeneration = await sourceGeneration(obj, source);
         if (currentGeneration !== generation) throw notAvailable('The source changed while the frame was being built');
+        // Recheck open state after the final awaited reads: a recording reopened in that window must not get URLs.
+        if (await isActiveRecordingId(objectId)) return null;
         return obj;
     }
 
@@ -477,12 +481,13 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         }
         // A slow retained read still rechecks current access and the source generation before returning bytes.
         const current = await authorize(objectId, principal);
-        if (await isActiveRecording(current)) return { active: true };
         const sourceNow = await deriveJobs.resolveSource(current).catch(() => null);
         if (sourceNow) {
             const generationNow = await sourceGeneration(current, sourceNow);
             if (!leaf.startsWith(`f${generationNow.slice(0, 12)}-`)) throw notFound();
         }
+        // Final awaited read: if the recording reopened meanwhile, let the live handler own the request.
+        if (await isActiveRecording(current)) return { active: true };
         return { bytes, mime: mimeOfLeaf(leaf) };
     }
 
@@ -515,6 +520,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         };
         const emittedFiles = [];
         let released = false;
+        let handedOff = false;
         const release = () => {
             if (released) return;
             released = true;
@@ -547,9 +553,10 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                     frame_url_template: `/v1/frames/${current.id}/image?at_ms={at_ms}`,
                 },
             };
-            // Keep the emitted batch pinned until the real asset route has written the response.
+            // Keep the emitted batch pinned until the real asset route has written the response. Handoff is separate
+            // from release so the route's release call actually unpins the batch.
             Object.defineProperty(result, 'release', { value: release, enumerable: false });
-            released = true;   // ownership passes to the caller/route
+            handedOff = true;
             return result;
         }
 
@@ -582,7 +589,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                 /* cold work below decides the answer within the same deadline */
             } finally {
                 unpinDisk(fastFiles);
-                if (moved && !released) { unpinDisk(emittedFiles); emittedFiles.length = 0; }
+                if (moved && !handedOff) { release(); emittedFiles.length = 0; }
             }
         }
 
@@ -611,7 +618,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                 return await finishStrip(emitted);
             }, { timeoutMs: Math.max(1, deadline - Date.now()) });
         } finally {
-            if (!released) release();
+            if (!handedOff) release();
         }
     }
 
