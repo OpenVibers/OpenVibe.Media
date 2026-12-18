@@ -228,6 +228,11 @@ const http = require('http');
     assert.strictEqual(bearerOwner.status, 200, 'a bearer-only verified owner reads the private track');
     assert.ok(bearerOwner.body.includes('Secret words'));
     assert.match(bearerOwner.headers['cache-control'], /private, no-store/, 'a bearer-authorized private answer is never cached');
+    // Both headers together (07:20): Media verified the bearer (Authorization reads first),
+    // so the bearer -- not the stale cookie beside it -- is what AI must receive.
+    const bothOwner = await get(`/v/${privId}/captions.vtt`, { authorization: 'Bearer bearer-owner-token', cookie: 'ov_token=stale-token' });
+    assert.strictEqual(bothOwner.status, 200, 'a valid bearer beside a stale cookie still reads the private track');
+    assert.ok(bothOwner.body.includes('Secret words'));
 
     // ── Languages probe + page emit: exactly AI's languages, source default ──
     const langs = await captions.languagesForRecord('vod', record, { cookies: {}, app });
