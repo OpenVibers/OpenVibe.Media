@@ -27,6 +27,7 @@ const http = require('http');
     const tracks = new Map();      // "med_x|es" → { segments, source_lang }
     const privateObjects = new Set();
     let vodObjectId = null;        // set once the vod row exists (descriptions stub key)
+    const slowObjects = new Set();   // objects whose AI answer is delayed (revocation-during-await tests)
     const ai = http.createServer((req, res) => {
         const json = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
         if (req.url === '/oauth/token') return json(200, { access_token: 'svc-token', token_type: 'Bearer', expires_in: 3600 });
@@ -41,13 +42,17 @@ const http = require('http');
                 const objectId = String(b.object_id || '');
                 if (privateObjects.has(objectId) && auth !== 'Bearer owner-token') return json(403, { code: 'media.not_readable' });
                 if (b.kind === 'descriptions') {
-                    // Stored descriptions for the vod only (M34); everything else: none.
-                    const cues = objectId === vodObjectId && b.lang === 'en' ? [
+                    // Stored descriptions live in the object's source language (M34):
+                    // served only when asked under that exact tag; everything else: none.
+                    const srcKey = [...tracks.keys()].find((k) => k.startsWith(`${objectId}|`));
+                    const srcLang = srcKey ? tracks.get(srcKey).source_lang : null;
+                    const cues = srcLang && b.lang === srcLang ? [
                         { start: 0.5, end: 1.4, kind: 'sound', sound: 'laughter' },
                         { start: 3, end: 4, kind: 'scene', text: 'The robot rolls in.' },
                     ] : [];
                     return json(200, { object_id: objectId, lang: b.lang || 'en', kind: 'descriptions', found: cues.length > 0, cues, langs: [] });
                 }
+                const answer = () => {
                 const lang = String(b.lang || 'en');
                 const langs = [...tracks.keys()]
                     .filter((k) => k.startsWith(`${objectId}|`))
@@ -56,6 +61,9 @@ const http = require('http');
                 const hit = tracks.get(`${objectId}|${lang}`);
                 if (!hit) return json(200, { object_id: objectId, lang, kind: 'captions', found: false, segments: [], langs });
                 return json(200, { object_id: objectId, lang, kind: 'captions', found: true, segments: hit.segments, source_lang: hit.source_lang, langs });
+                };
+                if (slowObjects.has(objectId)) return setTimeout(answer, 400);
+                return answer();
             });
             return;
         }
@@ -237,6 +245,49 @@ const http = require('http');
     assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`, { cookie: 'ov_token=owner-token' })).status, 200, 'the owner still reads (owner access needs no share)');
     app.locals.sharing.shareOf = realShareOf;
     assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`)).status, 200, 'the restored lookup serves again');
+
+    // Revocation DURING the awaited caption work (03:27): access is revalidated before
+    // bytes or metadata leave, so a share tightened while AI answers still closes the
+    // track -- while a named reader (the owner) keeps theirs through the same wait.
+    const slow = await db.createVod({ app_id: 'media', user_id: 3, title: 'Slow captioned', visibility: 'public', duration_seconds: 60 });
+    const slowId = Number(slow.lastInsertRowid);
+    const slowRecord = await db.getVodById(slowId);
+    tracks.set(`${slowRecord.object_id}|en`, { source_lang: 'en', segments: [{ from: 0, to: 2, text: 'Slow words' }] });
+    slowObjects.add(slowRecord.object_id);
+    const tightenSlow = () => db.run("INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES (?, ?, ?, ?::jsonb, ?)", ['media', 'vod', String(slowId), '{}', 'private']);
+    const slowReq = get(`/v/${slowId}/captions.vtt?lang=en`);
+    await new Promise((r) => setTimeout(r, 120));
+    await tightenSlow();
+    assert.strictEqual((await slowReq).status, 404, 'revoked during the AI wait: no bytes leave');
+    const slowOwnerReq = get(`/v/${slowId}/captions.vtt?lang=en`, { cookie: 'ov_token=owner-token' });
+    await new Promise((r) => setTimeout(r, 120));
+    const slowOwner = await slowOwnerReq;
+    assert.strictEqual(slowOwner.status, 200, 'the owner still reads after the same wait (named reader preserved)');
+    assert.ok(slowOwner.body.includes('Slow words'));
+    await db.run("DELETE FROM shares WHERE service = 'media' AND kind = 'vod' AND resource_id = ?", [String(slowId)]);
+    const probeP = captions.languagesForRecord('vod', slowRecord, { cookies: {}, app });
+    await new Promise((r) => setTimeout(r, 120));
+    await tightenSlow();
+    assert.deepStrictEqual(await probeP, [], 'the languages probe revalidates after its await too');
+    await db.run("DELETE FROM shares WHERE service = 'media' AND kind = 'vod' AND resource_id = ?", [String(slowId)]);
+    slowObjects.delete(slowRecord.object_id);
+
+    // Full language tags (03:37): zh-Hans is not the zh-Hant source -- sound cues ride
+    // along (language-neutral), but source scene prose must not pass itself off as the
+    // zh-Hans translation; it appears only on the zh-Hant (source) track itself.
+    const zh = await db.createVod({ app_id: 'media', user_id: 3, title: 'Chinese captioned', visibility: 'public', duration_seconds: 60 });
+    const zhId = Number(zh.lastInsertRowid);
+    const zhRecord = await db.getVodById(zhId);
+    tracks.set(`${zhRecord.object_id}|zh-Hant`, { source_lang: 'zh-Hant', segments: [{ from: 0, to: 2, text: 'Source words' }] });
+    tracks.set(`${zhRecord.object_id}|zh-Hans`, { source_lang: 'zh-Hant', segments: [{ from: 0, to: 2, text: 'Source words', translation: 'Simplified words' }] });
+    const hans = await get(`/v/${zhId}/captions.vtt?lang=zh-Hans`);
+    assert.strictEqual(hans.status, 200);
+    assert.ok(hans.body.includes('Simplified words'), 'the zh-Hans track serves its own words');
+    assert.ok(hans.body.includes('[laughter]'), 'source sound cues still ride in zh-Hans');
+    assert.ok(!hans.body.includes('The robot rolls in.'), 'zh-Hant scene prose does NOT pass itself off as zh-Hans');
+    const hant = await get(`/v/${zhId}/captions.vtt?lang=zh-Hant`);
+    assert.strictEqual(hant.status, 200);
+    assert.ok(hant.body.includes('The robot rolls in.'), 'scene prose rides on the source track itself');
 
     console.log('captions-track: vtt render, translation + source serving, missing 404, private forwarded-owner rule, languages probe + page emit, same-id isolation, object-review refusal, authoritative eligibility, tightened-share + lookup-failure refusal');
     server.close(); ai.close();
