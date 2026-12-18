@@ -145,6 +145,32 @@ async function recordPlacement(eventType, appId, subject, payload, { priority = 
     return await enqueue(eventType, appId, subject, payload, priority);
 }
 
+// Timeline invalidation events keep the contract payload exact (no app_id field); the object subject carries identity.
+const TIMELINE_TYPES = new Set(['media.timeline.marker', 'media.timeline.range']);
+
+/**
+ * Queue a timeline marker/range invalidation inside the transaction that changes the timeline.
+ * Internal consumers reconcile with an authorized GET; payloads carry no storage keys, URLs or user data.
+ */
+async function recordTimeline(eventType, objectId, payload, { priority = 'low' } = {}) {
+    if (!TIMELINE_TYPES.has(eventType)) throw new Error(`unknown timeline event ${eventType}`);
+    if (!outbox) return null;
+    const raw = inTx();
+    const obj = await raw.prepare('SELECT app_id FROM media_objects WHERE id = ?').get(String(objectId));
+    if (!obj) return null;
+    if (await db.isSandboxTenant(obj.app_id)) return null;
+    const env = await outbox.enqueue(raw, {
+        event_type: eventType,
+        actor: { type: 'service', id: 'media' },
+        subject: { type: 'object', id: String(objectId) },
+        visibility: 'internal',
+        priority,
+        payload,
+    });
+    stats.queued++;
+    return env;
+}
+
 /**
  * Queue media.job.<transition> for a job (queue.jobEvent: ids, state, counters, ISO times and
  * has_result; never params, result, error text, idempotency key or who created/decided it; the
@@ -367,4 +393,4 @@ function _reset() {
 }
 
 module.exports = {
-    recordView, init, initWriter, record, publish, recordPlacement, recordIndexDocument, recordModeration, recordJob, recordUsage, checkUsage, recordObjectChanges, drainObjectChanges, discardObjectChanges, objectChangeEvent, kick, status, TYPES, PLACEMENT_TYPES, JOB_TRANSITIONS, _reset };
+    recordView, init, initWriter, record, publish, recordPlacement, recordTimeline, recordIndexDocument, recordModeration, recordJob, recordUsage, checkUsage, recordObjectChanges, drainObjectChanges, discardObjectChanges, objectChangeEvent, kick, status, TYPES, PLACEMENT_TYPES, TIMELINE_TYPES, JOB_TRANSITIONS, _reset };
