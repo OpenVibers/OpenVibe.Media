@@ -54,10 +54,11 @@ const express = require('express');
         assert.ok(fs.existsSync(path.join(process.env.THUMBNAILS_PATH, path.basename(row.thumbnail_url))), 'the frame is on disk');
         assert.strictEqual(row.file_path, null, 'the clip stays virtual');
 
+        const before = (await db.all("SELECT COUNT(*) AS n FROM media_jobs WHERE params = ?", [JSON.stringify({ kind: 'clip', id: orphan })]))[0].n;
         const gone = await post(`/api/v1/live/thumbnails/clip/${orphan}`);
         assert.strictEqual(gone.status, 404, JSON.stringify(gone.body));
-        const job = await queue.get(gone.body.job_id);
-        assert.deepStrictEqual([job.status, job.error_code, job.attempts], ['failed', 'media_unavailable', 1]);
+        assert.strictEqual(gone.body.code, 'media.unavailable');
+        assert.strictEqual((await db.all("SELECT COUNT(*) AS n FROM media_jobs WHERE params = ?", [JSON.stringify({ kind: 'clip', id: orphan })]))[0].n, before, 'the source is checked before queuing: no job');
         assert.strictEqual((await db.all("SELECT COUNT(*) AS n FROM media_jobs WHERE error_code = 'generate_failed'"))[0].n, 0, 'no generate failure');
         server.close();
         await db.close();

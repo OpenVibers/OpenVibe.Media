@@ -120,9 +120,14 @@ async function execute(row, laneName) {
         } else {
             const permanent = !!(err && err.permanent);
             const attempts = fresh ? fresh.attempts : row.attempts;
-            const more = !permanent && attempts < (fresh ? fresh.max_attempts : row.max_attempts);
+            const code = (err && err.code) || null;
+            const more = !permanent && code !== 'media_unavailable' && attempts < (fresh ? fresh.max_attempts : row.max_attempts);
             const retryIn = err && err.retryAfterS != null ? err.retryAfterS : backoffS(spec || {}, attempts);
-            const failed = await queue.fail(row.id, { message: (err && err.message) || String(err), code: (err && err.code) || null, retryInS: more ? retryIn : null, token });
+            const provenance = { ...(err && err.sourceId != null ? { source_id: Number(err.sourceId) } : {}), ...(err && err.sourceSig != null ? { source_sig: String(err.sourceSig) } : {}) };
+            const failResult = code === 'media_unavailable'
+                ? { skipped: true, reason: 'media_unavailable', message: (err && err.message) || String(err), ...provenance }
+                : (Object.keys(provenance).length ? provenance : null);
+            const failed = await queue.fail(row.id, { message: (err && err.message) || String(err), code, retryInS: more ? retryIn : null, token, ...(failResult ? { result: failResult } : {}) });
             if (failed && !more) console.warn(`[Jobs] ${row.job_type} ${row.id} failed: ${(err && err.message) || err}`);
         }
     } finally {
