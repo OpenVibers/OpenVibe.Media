@@ -276,7 +276,8 @@ async function project(p) {
         if (basis && fields.content_hash === found.content_hash && !p.content_hash) {
             const local = p.locations.find(l => l.provider === 'local' && l.state === 'present');
             if (local && (local.key !== basis.key || Number(local.size_bytes) !== Number(basis.size)
-                || (basis.mtime_ms != null && local.mtime_ms != null && Number(local.mtime_ms) !== Number(basis.mtime_ms)))) {
+                || basis.mtime_ms == null
+                || (local.mtime_ms != null && Number(local.mtime_ms) !== Number(basis.mtime_ms)))) {
                 fields.content_hash = null;
                 delete fields.metadata.hash_basis;
                 staleHash = true;

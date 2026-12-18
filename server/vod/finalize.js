@@ -109,15 +109,36 @@ async function vodPublic(vod, { readiness = false, revision = false, hls, counts
         out.readiness = await require('../objects/readiness').forRow(vod, obj);
         if (revision) {
             // Proof about the bytes actually served (#692): serving selects the on-disk
-            // local copy whenever one exists, else the canonical remote -- so EVERY
-            // present copy must be verified with its own recorded checksum equal to
-            // content_hash. One unverified or disagreeing present copy can be the bytes
-            // a reader gets: nothing is issued until all present copies prove the hash.
+            // local copy whenever one exists, else presigns the canonical remote -- so
+            // prove the candidates playback can actually serve: the canonical copy
+            // itself (a pending remote can still be presigned), every present copy,
+            // and any on-disk local file (served from disk even with no proving row).
+            // The hash basis is also re-checked at read time (path, size, mtime): a
+            // legacy basis without mtime certifies by path/size alone -- withhold.
             let servedProven = false;
-            if (obj && obj.content_hash) {
+            if (obj && obj.content_hash && obj.canonical_provider) {
                 const locs = await objects().listLocations(obj.id).catch(() => []);
+                const proven = (l) => !!l && l.state === 'present' && !!l.verified_at && l.checksum === obj.content_hash;
                 const present = locs.filter(l => l.state === 'present');
-                servedProven = present.length > 0 && present.every(l => !!l.verified_at && l.checksum === obj.content_hash);
+                const canon = locs.find(l => l.provider === obj.canonical_provider && (obj.canonical_key == null || l.key === obj.canonical_key));
+                servedProven = proven(canon) && present.every(proven);
+                if (servedProven) {
+                    const candidates = [require('./vod-storage').localPathForVod(vod), vod.file_path].filter(Boolean);
+                    const onDisk = candidates.find(p => fs.existsSync(p));
+                    if (onDisk && !proven(locs.find(l => l.provider === 'local' && l.key === path.resolve(onDisk)))) servedProven = false;
+                }
+                if (servedProven) {
+                    const basis = (objects().parseJson(obj.metadata, {}) || {}).hash_basis;
+                    if (basis && locs.some(l => l.provider === 'local' && l.state === 'present')) {
+                        if (basis.mtime_ms == null) servedProven = false;
+                        else {
+                            try {
+                                const st = fs.statSync(basis.key);
+                                if (!st.isFile() || st.size !== Number(basis.size) || st.mtimeMs !== Number(basis.mtime_ms)) servedProven = false;
+                            } catch { servedProven = false; }
+                        }
+                    }
+                }
             }
             out.content_revision = servedProven ? objects().contentRevisionOf(obj) : null;
         }

@@ -154,8 +154,12 @@ const http = require('http');
         const origLoc = await db.get('SELECT canonical_provider, canonical_key FROM media_objects WHERE id = ?', [oid1]);
         await db.run("UPDATE media_objects SET canonical_provider = 'b2', canonical_key = 'moved/copy.mp4' WHERE id = ?", [oid1]);
         await db.run("UPDATE media_locations SET provider = 'b2', key = 'moved/copy.mp4' WHERE object_id = ? AND provider = 'local'", [oid1]);
+        // A completed move takes the local file with it: serving no longer picks from disk.
+        const vod1Path = (await db.get('SELECT file_path FROM vods WHERE id = 1')).file_path;
+        fs.unlinkSync(vod1Path);
         res = await get('/api/v1/games/vods/1', key);
         assert.strictEqual(res.json().content_revision, rev1, 'identical bytes moving to another copy keep the revision');
+        fs.writeFileSync(vod1Path, Buffer.alloc(64, 1));
         await db.run('UPDATE media_objects SET content_hash = NULL WHERE id = ?', [oid1]);
         res = await get('/api/v1/games/vods/1', key);
         assert.strictEqual(res.json().content_revision, null, 'a hashless object issues no revision: unverified bytes prove nothing');
@@ -222,6 +226,39 @@ const http = require('http');
         const locAfter = await db.get("SELECT verified_at, checksum FROM media_locations WHERE object_id = ? AND provider = 'local'", [oid1]);
         assert.strictEqual(locAfter.verified_at, null, 'the stale local proof is cleared, not refreshed by stat');
         assert.strictEqual(locAfter.checksum, null, 'the stale local checksum is cleared with it');
+        // Read-time basis + selectable-candidate proof (14:06). Restore a proven pair first.
+        await db.run('UPDATE media_objects SET content_hash = ? WHERE id = ?', [newHash, oid1]);
+        await model.upsertLocation(oid1, { provider: 'local', bucket: localLoc.bucket, key: origLoc.canonical_key, state: 'present', size_bytes: curObj.size_bytes, checksum: newHash, verified: true });
+        const setBasis = async (basis) => {
+            const md = JSON.parse((await db.get('SELECT metadata FROM media_objects WHERE id = ?', [oid1])).metadata || '{}');
+            if (basis) md.hash_basis = basis; else delete md.hash_basis;
+            await db.run('UPDATE media_objects SET metadata = ? WHERE id = ?', [JSON.stringify(md), oid1]);
+        };
+        await setBasis({ key: origLoc.canonical_key, size: curObj.size_bytes });
+        res = await get('/api/v1/games/vods/1', key);
+        assert.strictEqual(res.json().content_revision, null, 'a legacy basis (path/size only, no mtime) withholds at read time');
+        await setBasis(null);
+        res = await get('/api/v1/games/vods/1', key);
+        assert.strictEqual(res.json().content_revision, revReplaced, 'without a basis the proven copies issue again');
+        await db.run("UPDATE media_objects SET canonical_provider = 'b2', canonical_key = 'vod1-copy.mp4' WHERE id = ?", [oid1]);
+        await db.run("UPDATE media_locations SET state = 'pending' WHERE object_id = ? AND provider = 'b2'", [oid1]);
+        res = await get('/api/v1/games/vods/1', key);
+        assert.strictEqual(res.json().content_revision, null, 'a pending canonical remote can be presigned and served: no stamp');
+        await db.run("UPDATE media_locations SET state = 'present' WHERE object_id = ? AND provider = 'b2'", [oid1]);
+        res = await get('/api/v1/games/vods/1', key);
+        assert.strictEqual(res.json().content_revision, revReplaced, 'the canonical copy present and proven issues again');
+        // A basis whose file changed since the hash was taken withholds at read time.
+        const tmpFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ov-basis-')), 'vod.mp4');
+        fs.writeFileSync(tmpFile, 'basis-bytes');
+        const tmpStat = fs.statSync(tmpFile);
+        await setBasis({ key: tmpFile, size: tmpStat.size, mtime_ms: tmpStat.mtimeMs });
+        res = await get('/api/v1/games/vods/1', key);
+        assert.strictEqual(res.json().content_revision, revReplaced, 'a basis matching the current file issues');
+        const later = new Date(tmpStat.mtimeMs + 5000);
+        fs.utimesSync(tmpFile, later, later);
+        res = await get('/api/v1/games/vods/1', key);
+        assert.strictEqual(res.json().content_revision, null, 'the basis file changed after hashing: withhold until re-verified');
+        fs.unlinkSync(tmpFile);
         console.log('✅ v1 VOD/clip JSON and v2 object JSON carry readiness (existing fields unchanged)');
 
         const hasPlayer = (html) => /<video[\s>]/.test(html);
