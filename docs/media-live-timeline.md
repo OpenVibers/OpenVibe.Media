@@ -35,11 +35,14 @@ jobs, archive transfer or edge caching in any deployed service.
   last byte-read access, weighted by current demand (recent byte reads
   count for a 60 s window and decay; `ring.touch(..., viewers)` sets a
   current viewer count that can rise or fall); playlist `has()` checks do
-  not refresh recency. Existing files surviving a restart are reconciled
-  into usage and digests, and free space is remeasured after every eviction
-  (an unlink that has not freed tmpfs pages never over-admits). Retention
-  still prunes by part age. The same code handles no-cache admission and
-  eviction; ingest is not gated by cache success.
+  not refresh recency. Existing files surviving a restart are recovered off
+  the publish path (during recovery, and after a failed measurement, writes
+  fall back to the disk DVR while accounting is untrusted); crash-left
+  temporary files are cleaned up and accounted so they cannot consume RAM
+  outside the cap. Free space is remeasured after every eviction (an unlink
+  that has not freed tmpfs pages never over-admits). Retention still prunes
+  by part age. The same code handles no-cache admission and eviction; ingest
+  is not gated by cache success.
 - The timeline clip endpoints accept exactly one elapsed or verified UTC
   window. They recheck the current source and reject an unavailable seam or
   keyframe widening, keep creation atomic and idempotent, and publish

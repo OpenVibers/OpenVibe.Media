@@ -25,6 +25,7 @@ const high = () => ({ block: 4096, free: 100_000_000, hostFree: 100_000_000, cgr
             let now = 1_000_000;
             const root = await freshRoot();
             const ring = new Ring({ root, cap: 3 * 4096, retentionMs: 3600_000, now: () => now, measure: async () => high() });
+            await ring.ready();
             for (const n of [1, 2, 3]) {
                 assert.strictEqual(await ring.put(ep(n), 'part-1.m4s', bytesOf(n), sha256(bytesOf(n))), true);
                 now += 1000;
@@ -43,6 +44,7 @@ const high = () => ({ block: 4096, free: 100_000_000, hostFree: 100_000_000, cgr
             let now = 1_000_000;
             const root = await freshRoot();
             const ring = new Ring({ root, cap: 2 * 4096, retentionMs: 3600_000, now: () => now, measure: async () => high() });
+            await ring.ready();
             assert.strictEqual(await ring.put(ep(11), 'part-1.m4s', bytesOf(11), sha256(bytesOf(11))), true);
             now += 1000;
             assert.strictEqual(await ring.put(ep(12), 'part-1.m4s', bytesOf(12), sha256(bytesOf(12))), true);
@@ -65,6 +67,7 @@ const high = () => ({ block: 4096, free: 100_000_000, hostFree: 100_000_000, cgr
             let now = 1_000_000;
             const root = await freshRoot();
             const ring = new Ring({ root, cap: 2 * 4096, retentionMs: 3600_000, now: () => now, measure: async () => high() });
+            await ring.ready();
             assert.strictEqual(await ring.put(ep(21), 'part-1.m4s', bytesOf(21), sha256(bytesOf(21))), true);
             assert.strictEqual(ring.touch(ep(21), 'part-1.m4s', 5), true);
             const entry = ring.entries.get(ring.pathOf(ep(21), 'part-1.m4s'));
@@ -84,6 +87,7 @@ const high = () => ({ block: 4096, free: 100_000_000, hostFree: 100_000_000, cgr
             const state = high();
             const measure = async () => ({ ...state, free: Math.max(0, totalFree - ring.used) });
             ring = new Ring({ root, cap: 10 * 4096, retentionMs: 3600_000, now: () => now, measure });
+            await ring.ready();
             assert.strictEqual(await ring.put(ep(31), 'part-1.m4s', bytesOf(31), sha256(bytesOf(31))), true);
             now += 1000;
             assert.strictEqual(await ring.put(ep(32), 'part-1.m4s', bytesOf(32), sha256(bytesOf(32))), true);
@@ -102,6 +106,7 @@ const high = () => ({ block: 4096, free: 100_000_000, hostFree: 100_000_000, cgr
             const state = high();
             state.free = 4096;
             const ring = new Ring({ root, cap: 10 * 4096, retentionMs: 3600_000, now: () => now, measure: async () => ({ ...state }) });
+            await ring.ready();
             assert.strictEqual(await ring.put(ep(41), 'part-1.m4s', bytesOf(41), sha256(bytesOf(41))), true);
             state.free = 0; // deletion of 41 does not free room in this observation
             now += 1000;
@@ -115,6 +120,7 @@ const high = () => ({ block: 4096, free: 100_000_000, hostFree: 100_000_000, cgr
             let now = 1_000_000;
             const root = await freshRoot();
             const ring1 = new Ring({ root, cap: 2 * 4096, retentionMs: 3600_000, now: () => now, measure: async () => high() });
+            await ring1.ready();
             assert.strictEqual(await ring1.put(ep(51), 'part-1.m4s', bytesOf(51), sha256(bytesOf(51))), true);
             assert.strictEqual(await ring1.put(ep(52), 'part-1.m4s', bytesOf(52), sha256(bytesOf(52))), true);
             // Distinct mtimes define which reconciled part is older (512 older than 52).
@@ -122,6 +128,8 @@ const high = () => ({ block: 4096, free: 100_000_000, hostFree: 100_000_000, cgr
             await fs.utimes(ring1.pathOf(ep(52), 'part-1.m4s'), new Date(1_000_100_000), new Date(1_000_100_000));
             now += 2000;
             const ring2 = new Ring({ root, cap: 2 * 4096, retentionMs: 3600_000, now: () => now, measure: async () => high() });
+            await ring2.ready();
+            assert.strictEqual(ring2.used, 2 * 4096, 'recovered existing files count toward usage');
             assert.strictEqual(await ring2.put(ep(53), 'part-1.m4s', bytesOf(53), sha256(bytesOf(53))), true, 'reconciles old files and evicts the oldest to fit the cap');
             assert.strictEqual(ring2.used, 2 * 4096, 'two parts, never 12 KiB against an 8 KiB cap');
             const files = await fs.readdir(path.join(root, ep(51)));
@@ -132,11 +140,49 @@ const high = () => ({ block: 4096, free: 100_000_000, hostFree: 100_000_000, cgr
             assert.deepStrictEqual(back, bytesOf(52), 'the reconciled digest reads the surviving part');
         }
 
+        // Recovery runs off the publish path: while accounting is untrusted a put falls back to disk instead of
+        // waiting on the scan; once ready, recovery is complete and new parts are admitted.
+        {
+            let now = 1_000_000;
+            const root = await freshRoot();
+            const old = bytesOf(71);
+            await fs.mkdir(path.join(root, ep(71)), { recursive: true });
+            await fs.writeFile(path.join(root, ep(71), 'part-1.m4s'), old);
+            const ring = new Ring({ root, cap: 2 * 4096, retentionMs: 3600_000, now: () => now, measure: async () => high() });
+            const immediate = await ring.put(ep(72), 'part-1.m4s', bytesOf(72), sha256(bytesOf(72)));
+            assert.strictEqual(immediate, false, 'publish falls back to disk while recovery is untrusted');
+            await ring.ready();
+            assert.strictEqual(ring.trusted, true);
+            assert.strictEqual(ring.used, 4096, 'the old file was reconciled off the publish path');
+            assert.strictEqual(await ring.put(ep(72), 'part-1.m4s', bytesOf(72), sha256(bytesOf(72))), true, 'admission resumes after recovery');
+            assert.strictEqual(await ring.has(ep(71), 'part-1.m4s', sha256(old), 4096), true);
+        }
+
+        // Crash-left temporary files are cleaned and accounted (never silently consuming RAM outside the cap).
+        {
+            let now = 1_000_000;
+            const root = await freshRoot();
+            await fs.mkdir(path.join(root, ep(81)), { recursive: true });
+            await fs.writeFile(path.join(root, ep(81), 'part-1.m4s'), bytesOf(81));
+            await fs.utimes(path.join(root, ep(81), 'part-1.m4s'), new Date(500_000), new Date(500_000));
+            const temp = path.join(root, ep(81), 'part-1.m4s.12345.tmp');
+            await fs.writeFile(temp, Buffer.alloc(8192, 81));
+            const ring = new Ring({ root, cap: 2 * 4096, retentionMs: 3600_000, now: () => now, measure: async () => high() });
+            await ring.ready();
+            await assert.rejects(fs.stat(temp), /ENOENT/, 'the orphaned temporary file was removed');
+            assert.strictEqual(ring.used, 4096, 'only the valid surviving part counts after cleanup');
+            assert.strictEqual(await ring.put(ep(82), 'part-1.m4s', bytesOf(82), sha256(bytesOf(82))), true, 'the cap remains honest after cleanup');
+            assert.strictEqual(await ring.put(ep(83), 'part-1.m4s', bytesOf(83), sha256(bytesOf(83))), true, 'evicts the old LRU part within the cap');
+            assert.strictEqual(ring.used, 2 * 4096);
+            assert.strictEqual(await ring.has(ep(81), 'part-1.m4s', sha256(bytesOf(81)), 4096), false);
+        }
+
         // Retention prune drops old parts regardless of recent access.
         {
             let now = 1_000_000;
             const root = await freshRoot();
             const ring = new Ring({ root, cap: 2 * 4096, retentionMs: 5000, now: () => now, measure: async () => high() });
+            await ring.ready();
             assert.strictEqual(await ring.put(ep(61), 'part-1.m4s', bytesOf(61), sha256(bytesOf(61))), true);
             now += 2000;
             await ring.read(ep(61), 'part-1.m4s', sha256(bytesOf(61)));

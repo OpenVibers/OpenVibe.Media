@@ -59,7 +59,21 @@ class Ring {
         this.used = 0;
         this.seq = 0;
         this.queue = Promise.resolve();
+        this.trusted = false;
+        this.readyPromise = null;
     }
+    /** Start the one-time recovery off the publish path; while it runs (or after a failure) accounting is untrusted
+     * and ring operations fall back to the disk DVR instead of blocking fresh parts. */
+    beginRecovery() {
+        if (this.trusted) return Promise.resolve();
+        if (!this.readyPromise) {
+            this.readyPromise = this.recover().then(() => { this.trusted = true; })
+                .catch(() => { this.readyPromise = null; });
+        }
+        return this.readyPromise;
+    }
+    /** Wait for recovery explicitly (tests and background maintenance; never called on the publish path). */
+    async ready() { await this.beginRecovery(); return this; }
     /** Current demand: recent byte reads plus the latest explicitly supplied viewer count (which may fall). */
     weightOf(entry) {
         const at = this.now();
@@ -97,6 +111,8 @@ class Ring {
         return chosenKey == null ? null : [chosenKey, chosen];
     }
     touch(epoch, name, viewers = 1) {
+        this.beginRecovery();
+        if (!this.trusted) return false;
         try {
             const file = this.pathOf(epoch, name);
             const entry = this.entries.get(file);
@@ -114,37 +130,56 @@ class Ring {
         this.queue = next;
         return next;
     }
-    /** Reconcile files that survived a restart so they count toward the cap and eviction (metadata recovered from disk). */
-    async reconcile(state) {
-        if (!this.root || !state?.block) return;
+    /** Recover files that survived a restart off the publish path: reconcile valid parts (size, age, digest) and
+     * account/clean crash-left temporary files so they cannot consume RAM outside the cap. */
+    async recover() {
+        if (!this.root) return;
+        let epochDirs;
+        try { epochDirs = await fs.readdir(this.root, { withFileTypes: true }); }
+        catch (e) { if (e.code === 'ENOENT') return; throw e; }
+        const hasAny = epochDirs.some((d) => d.isDirectory() && EPOCH.test(d.name));
+        if (!hasAny) return;
+        const state = await this.inspect(this.root).catch(() => null);
+        if (!state?.block || !state.inodes) throw new Error('ring measurement unavailable');
         const seen = new Set();
-        let epochs = [];
-        try { epochs = await fs.readdir(this.root, { withFileTypes: true }); } catch { epochs = []; }
-        for (const dir of epochs) {
+        for (const dir of epochDirs) {
             if (!dir.isDirectory() || !EPOCH.test(dir.name)) continue;
             const folder = path.join(this.root, dir.name);
             let files = [];
             try { files = await fs.readdir(folder, { withFileTypes: true }); } catch { files = []; }
             for (const f of files) {
-                if (!f.isFile() || !NAME.test(f.name)) continue;
+                if (!f.isFile()) continue;
                 const file = path.join(folder, f.name);
-                seen.add(file);
-                if (this.entries.has(file)) continue;
+                if (NAME.test(f.name)) {
+                    seen.add(file);
+                    if (this.entries.has(file)) continue;
+                    try {
+                        const st = await fs.lstat(file);
+                        const digest = await hashFile(file);
+                        const charged = Math.ceil(st.size / state.block) * state.block;
+                        const at = Number(st.mtimeMs) || this.now();
+                        this.entries.set(file, { digest, bytes: st.size, charged, at, lastAccess: at, viewers: 0, reads: [], seq: ++this.seq });
+                        this.used += charged;
+                    } catch { /* gone or unreadable */ }
+                    continue;
+                }
+                if (!f.name.endsWith('.tmp')) continue;
+                // A crash-left temporary file consumes RAM outside the entries map: account for it and remove it;
+                // if it cannot be removed it stays counted so the cap remains honest.
+                let charged = 0, added = false;
                 try {
                     const st = await fs.lstat(file);
-                    const digest = await hashFile(file);
-                    const charged = Math.ceil(st.size / state.block) * state.block;
-                    const at = Number(st.mtimeMs) || this.now();
-                    this.entries.set(file, { digest, bytes: st.size, charged, at, lastAccess: at, viewers: 0, reads: [], seq: ++this.seq });
+                    charged = Math.ceil(st.size / state.block) * state.block;
                     this.used += charged;
-                } catch { /* gone or unreadable */ }
+                    added = true;
+                    await fs.unlink(file);
+                    this.used -= charged;
+                    added = false;
+                } catch (e) {
+                    if (added && e.code === 'ENOENT') this.used -= charged;   // another cleaner removed it
+                    // any other unlink failure leaves its bytes counted in this.used
+                }
             }
-        }
-        for (const [file, entry] of [...this.entries]) {
-            if (seen.has(file)) continue;
-            let alive = false;
-            try { const st = await fs.lstat(file); alive = st.isFile() && st.size === entry.bytes; } catch { alive = false; }
-            if (!alive) { this.entries.delete(file); this.used -= entry.charged; }
         }
     }
     async evict(file, entry) {
@@ -154,19 +189,22 @@ class Ring {
         return true;
     }
     async prune() {
+        this.beginRecovery();
+        if (!this.trusted) return;
         return this.run(async () => {
-            const state = await this.inspect(this.root).catch(() => null);
-            if (state) await this.reconcile(state);
+            if (!this.trusted) return;
             for (const [file, entry] of [...this.entries]) if (this.now() - entry.at >= this.retentionMs) await this.evict(file, entry);
         });
     }
     async put(epoch, name, bytes, digest) {
+        this.beginRecovery();
+        if (!this.trusted) return false;   // accounting untrusted: fall back to the disk DVR, never block publish
         return this.run(async () => {
+            if (!this.trusted) return false;
             const final = this.pathOf(epoch, name);
             if (!Buffer.isBuffer(bytes) || !bytes.length || sha256(bytes) !== digest) return false;
             let state = await this.inspect(this.root).catch(() => null);
             if (!state?.block || !state.inodes) return false;
-            await this.reconcile(state);
             if (this.entries.has(final)) return false;
             const charged = Math.ceil(bytes.length / state.block) * state.block;
             const floor = this.inspect === measure ? this.floor : 0; // injected fixture readings are already budget-adjusted
@@ -196,6 +234,8 @@ class Ring {
         });
     }
     async has(epoch, name, digest, length) {
+        this.beginRecovery();
+        if (!this.trusted) return false;
         try {
             const file = this.pathOf(epoch, name), e = this.entries.get(file);
             if (!e || e.digest !== digest || e.bytes !== length || this.now() - e.at >= this.retentionMs) return false;
@@ -204,6 +244,8 @@ class Ring {
         } catch { return false; }
     }
     async read(epoch, name, digest, { viewers } = {}) {
+        this.beginRecovery();
+        if (!this.trusted) return null;
         const file = this.pathOf(epoch, name);
         const e = this.entries.get(file);
         if (!e || !await this.has(epoch, name, digest, e.bytes)) return null;
