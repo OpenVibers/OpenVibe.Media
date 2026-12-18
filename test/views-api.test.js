@@ -41,7 +41,7 @@ const http = require('http');
     };
     const get = async (q) => {
         const res = await fetch(`${base}${q}`);
-        return { status: res.status, json: await res.json().catch(() => null) };
+        return { status: res.status, headers: res.headers, json: await res.json().catch(() => null) };
     };
     // Tokens: the real numbers go to the creator, an admin or a service (server/views/api.js callerOf).
     const auth = require('../server/auth');
@@ -55,7 +55,7 @@ const http = require('http');
     auth.viewerSubject = async (t) => ({ [CREATOR]: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', [ADMIN]: 'usr_admin', [OTHER]: 'usr_someone_else' })[t] || null;   // the actor a person's own post counts as (unified.js actorFor)
     const getAuthed = async (q, token) => {
         const res = await fetch(`${base}${q}`, { headers: { authorization: `Bearer ${token}` } });
-        return { status: res.status, json: await res.json().catch(() => null) };
+        return { status: res.status, headers: res.headers, json: await res.json().catch(() => null) };
     };
     const postAuthed = async (body, token) => {
         const res = await fetch(base, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
@@ -340,6 +340,48 @@ const http = require('http');
         assert.strictEqual(out.hours.length, 48);
         assert.ok(out.hours.every((h) => h.views === 0 && h.engaged === 0), 'a bot adds no hour view');
         assert.strictEqual((await countsOf('test', 'clip', 'h2')).views, 1, 'the public count still has it');
+    });
+
+    await check('by kind: views split by service and kind, real fields only on real answers', async () => {
+        const now = Date.now();
+        const maker = 'usr_01JAB2C3D4E5F6G7H8J9K0MNK1';
+        await recordAt('test', 'clip', 'k1', 'watch', 5, 'kind_session_a', { now, ip: '10.9.7.1', creator: maker, start: true });
+        await recordAt('test', 'clip', 'k2', 'watch', 5, 'kind_session_b', { now, ip: '10.9.7.2', creator: maker, start: true });
+        await recordAt('other', 'post', 'k3', 'watch', 5, 'kind_session_c', { now, ip: '10.9.7.3', creator: maker, start: true });
+        await recordAt('media', 'vod', 'k4', 'watch', 5, 'kind_session_d', { now, ip: '10.9.7.4', creator: maker, start: true });
+        const base = `/aggregate?scope=creator&id=${maker}&days=7&by_kind=1`;
+        const real = (await getAuthed(`${base}&real=1`, SERVICE)).json;
+        const kinds = Object.fromEntries(real.by_kind.map((r) => [`${r.service}:${r.kind}`, r]));
+        assert.deepStrictEqual(Object.keys(kinds).sort(), ['media:vod', 'other:post', 'test:clip']);
+        assert.deepStrictEqual([kinds['test:clip'].views, kinds['test:clip'].watched, kinds['test:clip'].people], [2, 2, 2], 'the two clips grouped together');
+        assert.strictEqual(kinds['other:post'].views, 1);
+        assert.strictEqual(real.by_kind[0].views, 2, 'sorted by views');
+        const pub = (await getAuthed(base, SERVICE)).json;
+        assert.equal(pub.real, false);
+        assert.ok(pub.by_kind.every((r) => r.views >= 1 && r.watched === undefined), 'public by_kind carries views only');
+        assert.strictEqual((await get('/aggregate?scope=creator&id=' + maker + '&days=7')).json.by_kind, undefined, 'omitted unless asked');
+
+        // A bare site total is open stats, but by_kind's narrower real fields need a service/admin (or creator) authority.
+        const siteQ = '/aggregate?scope=site&days=7&real=1&by_kind=1';
+        const anonRes = await get(siteQ);
+        const anon = anonRes.json;
+        assert.strictEqual(anon.real, true, 'anonymous site totals stay real, unchanged');
+        assert.strictEqual(anonRes.headers.get('cache-control'), 'public, max-age=60', 'anonymous open totals without real per-kind stay public');
+        assert.ok(anon.totals.watched !== undefined, 'anonymous totals keep real fields');
+        assert.ok(anon.by_kind.length && anon.by_kind.every((r) => r.watched === undefined && r.people === undefined), 'anonymous by_kind carries no real fields');
+        const otherRes = await getAuthed(siteQ, OTHER);
+        const other = otherRes.json;
+        assert.ok(other.by_kind.every((r) => r.watched === undefined && r.people === undefined), 'an unrelated viewer gets no by_kind real fields');
+        assert.strictEqual(otherRes.headers.get('cache-control'), 'public, max-age=60', 'unrelated viewer gets no real per-kind fields, still public');
+        const svcRes = await getAuthed(siteQ, SERVICE);
+        const svc = svcRes.json;
+        assert.ok(svc.by_kind.some((r) => typeof r.watched === 'number' && typeof r.people === 'number'), 'a service sees real by_kind fields');
+        assert.strictEqual(svcRes.headers.get('cache-control'), 'private, no-store', 'authorized real per-kind response is private');
+        assert.match(svcRes.headers.get('vary') || '', /Authorization/, 'authorized response varies by Authorization');
+        const adminRes = await getAuthed(siteQ, ADMIN);
+        const admin = adminRes.json;
+        assert.ok(admin.by_kind.some((r) => typeof r.watched === 'number' && typeof r.people === 'number'), 'an admin sees real by_kind fields');
+        assert.strictEqual(adminRes.headers.get('cache-control'), 'private, no-store', 'admin real per-kind response is private');
     });
 
     await check('new vs returning people at item scope, and the under-5 floor', async () => {
