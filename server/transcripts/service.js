@@ -31,7 +31,12 @@ function defaultFetchTranscripts(appId, vodIds, options = {}) {
     const base = frames.APP_INTERNAL_URLS[appId];
     if (!base) throw unavailable('The owning app has no transcript source');
     const root = String(base).replace(/\/+$/, '');
-    return fetch(`${root}/api/chat-ai/vod-transcripts?ids=${ids.join(',')}`, { signal: AbortSignal.timeout(5000) })
+    const auth = typeof options.authorization === 'string' ? options.authorization.trim() : '';
+    const headers = { Accept: 'application/json', ...(auth ? { Authorization: auth } : {}) };
+    // The owning app's side-effect-free batch source returns one physical VOD part's transcript per id (never a joined
+    // recording or page view): Live authorizes a private part for a forwarded owner/staff token and includes its
+    // immutable object id, which is checked against the part plan below.
+    return fetch(`${root}/api/chat-ai/vod-transcripts?ids=${ids.join(',')}`, { headers, signal: AbortSignal.timeout(5000) })
         .then(async (res) => {
             if (!res.ok) throw unavailable();
             let body;
@@ -40,35 +45,24 @@ function defaultFetchTranscripts(appId, vodIds, options = {}) {
             if (!tx || typeof tx !== 'object') throw unavailable();
             return tx;
         }, () => { throw unavailable(); })
-        .then(async (tx) => {
-            // The public batch omits private VODs. For a verified caller who forwarded their Authorization header to
-            // Live, read each omitted Live VOD through Live's authorized VOD route (it applies the caller's own
-            // access); an unauthorised or missing one is omitted exactly as before.
-            const auth = typeof options.authorization === 'string' ? options.authorization.trim() : '';
-            if (appId !== 'live' || !/^Bearer [^ ,]+$/i.test(auth)) return tx;
-            const missing = ids.filter((id) => !tx[id]);
-            if (!missing.length) return tx;
-            await Promise.all(missing.map(async (id) => {
-                try {
-                    const res = await fetch(`${root}/api/vods/${id}`, {
-                        headers: { Authorization: auth, Accept: 'application/json' }, signal: AbortSignal.timeout(5000),
-                    });
-                    if (!res.ok) return;
-                    const body = await res.json();
-                    const vod = body && body.vod;
-                    if (!vod) return;
-                    let list = vod.ai_transcript_json;
-                    if (typeof list === 'string' && list) { try { list = JSON.parse(list); } catch { list = null; } }
-                    if (list && !Array.isArray(list) && Array.isArray(list.segments)) list = list.segments;
-                    const segments = (Array.isArray(list) ? list : []).map((s) => ({
-                        start: num(s && s.start) ?? 0, end: num(s && s.end) ?? 0, text: String((s && s.text) || '').trim(),
-                    })).filter((s) => s.text && s.end >= s.start);
-                    const text = segments.length ? segments.map((s) => s.text).join(' ')
-                        : (typeof vod.ai_transcript === 'string' ? vod.ai_transcript.trim() : '');
-                    if (!segments.length && !text) return;
-                    tx[id] = { transcript: text || null, segments, events: [] };
-                } catch { /* unauthorised or unreadable: omitted like the public batch */ }
-            }));
+        .then((tx) => {
+            const expected = new Map((Array.isArray(options.parts) ? options.parts : []).map((p) => [Number(p.vodId), p]));
+            for (const id of ids) {
+                const t = tx[id], part = expected.get(Number(id));
+                if (!t || !part) continue;
+                if (part.objectId && t.object_id !== part.objectId) throw unavailable('The transcript source returned another object');
+                const durationMs = Number(part.durationMs);
+                if (Number.isFinite(durationMs) && durationMs > 0) {
+                    const maxSec = durationMs / 1000 + 1;
+                    const list = [...(Array.isArray(t.segments) ? t.segments : []), ...(Array.isArray(t.events) ? t.events : [])];
+                    for (const s of list) {
+                        const start = num(s && s.start), end = num(s && s.end);
+                        if (start == null || end == null || start < 0 || end < start || end > maxSec) {
+                            throw unavailable('The transcript source returned segments outside the part bounds');
+                        }
+                    }
+                }
+            }
             return tx;
         });
 }
@@ -324,7 +318,7 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
         const obj = await authorizeRequested(objectId, principal);
         const src = await resolve(obj, principal);
         const ids = src.parts.map((p) => p.vodId);
-        const tx = await fetchTranscripts(src.appId, ids, { principal, authorization: options && options.authorization || null });
+        const tx = await fetchTranscripts(src.appId, ids, { principal, authorization: options && options.authorization || null, parts: src.parts });
         let segments = [], events = [];
         const maxMs = src.kind === 'recording' ? (src.durationMs || Infinity) : Infinity;
         for (const part of src.parts) {

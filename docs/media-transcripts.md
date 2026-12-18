@@ -19,7 +19,10 @@ Every public media object with a transcript can be read through the Media API (p
   each joined recording part are checked like playback (`public`/`link` open, `people` to its owner or listed people,
   `private` only to its owner). Access is rechecked after the owning app's transcript is read and before any bytes are
   returned — and the exact source, window and ordered part plan must still match what was fetched — so a private or
-  withdrawn item, or one edited during the read, looks exactly like a missing one.
+  withdrawn item, or one edited during the read, looks exactly like a missing one. The owning app's physical-part
+  batch source is called with the caller's forwarded `Authorization` (Live authorizes a private VOD for its owner or
+  staff); each returned part must carry the expected immutable Media object id and its segments must lie inside that
+  part's duration bounds.
 - **Unavailable source:** `503` with problem code `transcript.unavailable`; a missing or unreadable object is `404
   resource.not_found`. Responses carry `Cache-Control: private, no-store`.
 - **Disable:** set `MEDIA_TRANSCRIPT_API_ENABLED=0`; restore-drill instances never mount the routes.
