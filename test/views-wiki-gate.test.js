@@ -118,11 +118,25 @@ const http = require('http');
 
         const siteByKind = '/aggregate?scope=site&days=7&real=1&by_kind=1';
         const otherSite = await get(siteByKind, OTHER_SERVICE);
-        assert.strictEqual(otherSite.json.totals.views, 1, 'mixed-service site totals exclude Wiki rows for another service');
+        assert.strictEqual(otherSite.json.totals.views, 2, 'broad totals keep ordinary public Wiki views');
+        assert.strictEqual(otherSite.json.totals.watched, 1, 'restricted real fields withhold Wiki contributions');
         assert.ok(!otherSite.json.by_kind.some((r) => r.service === 'wiki'), 'mixed-service by_kind excludes Wiki rows');
         const wikiSite = await get(siteByKind, WIKI);
         assert.strictEqual(wikiSite.json.totals.views, 2);
+        assert.strictEqual(wikiSite.json.totals.watched, 2, 'svc:wiki gets Wiki real fields');
         assert.ok(wikiSite.json.by_kind.some((r) => r.service === 'wiki'), 'svc:wiki sees Wiki rows in site breakdowns');
+
+        // Bare-site live stats are gated independently of real=false: Wiki actor counts/busiest items stay hidden.
+        await post({ events: [{ ref: { service: 'wiki', kind: 'page', id: 'pg_live_gate' }, how: 'live', start: true, seconds: 5, session: 'anon_wiki_live' }] });
+        await post({ events: [{ ref: { service: 'network', kind: 'feed', id: 'feed_live_gate' }, how: 'live', start: true, seconds: 5, session: 'anon_net_live' }] });
+        const pubNow = await get('/aggregate?scope=site&days=7&now=1');
+        assert.strictEqual(pubNow.json.totals.live_now, 1, 'public live_now excludes the Wiki actor');
+        assert.strictEqual(pubNow.json.live_busiest.service, 'network', 'public live_busiest never names a Wiki item');
+        const otherNow = await get('/aggregate?scope=site&days=7&now=1&real=1', OTHER_SERVICE);
+        assert.strictEqual(otherNow.json.totals.live_now, 1, 'another service cannot see Wiki live actors');
+        assert.strictEqual(otherNow.json.live_busiest.service, 'network');
+        const wikiNow = await get('/aggregate?scope=site&days=7&now=1&real=1', WIKI);
+        assert.strictEqual(wikiNow.json.totals.live_now, 2, 'svc:wiki sees Wiki live actors');
 
         console.log('views wiki gate: creator attribution ignored and real reads limited to svc:wiki/admin');
     } finally {
