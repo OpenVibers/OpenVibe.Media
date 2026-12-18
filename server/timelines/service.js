@@ -193,7 +193,8 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         const indexed = await store.load(objectId);
         const observedRevision = indexed?.head ? Number(indexed.head.revision) : null;
         const observedSnapshotAt = indexed?.head?.snapshot_at || null;
-        if (!indexed?.rows?.length) return { ...await staticView(object, principal, closed), observedRevision, observedSnapshotAt };
+        const observedMarkers = Array.isArray(indexed?.markers) ? indexed.markers : [];
+        if (!indexed?.rows?.length) return { ...await staticView(object, principal, closed), observedRevision, observedSnapshotAt, observedMarkers };
         let protectedPart = false;
         const origins = new Map();
         for (const r of indexed.rows) {
@@ -221,7 +222,7 @@ function createTimelineService({ store, publisher, config, previews = null }) {
             next = Number(r.to_ms);
         }
         const growing = indexed.head.state !== 'closed';
-        return { object, rows, inits, groups: group(rows, inits, growing), growing, private: protectedPart || closed, observedRevision, observedSnapshotAt };
+        return { object, rows, inits, groups: group(rows, inits, growing), growing, private: protectedPart || closed, observedRevision, observedSnapshotAt, observedMarkers };
     }
 
     // Both callers (the authorized snapshot and the clip window) bind their signature and verified edge to the
@@ -242,8 +243,13 @@ function createTimelineService({ store, publisher, config, previews = null }) {
     }
 
     async function snapshotResponse(id, principal, state, summary, h, stale) {
+        // A stale late view is served as its stable verified snapshot, never under a newer revision and never as a 503
+        // (playback reads must not fail because a live append or marker write moved the revision underneath them).
+        // Its stored markers come from the same transaction/lock as its rows and revision, never from a newer write.
+        const staleBound = stale && state.observedRevision != null;
+        const storedMarkers = staleBound ? (state.observedMarkers || []) : (h.markers || []);
         const byId = new Map(summary.markers.map((m) => [m.id, m]));
-        for (const row of h.markers || []) {
+        for (const row of storedMarkers) {
             const at_ms = Number(row.at_ms);
             if (!Number.isSafeInteger(at_ms) || at_ms < 0 || at_ms > 9007199254740991) continue;
             if (!['highlight', 'chapter', 'restart'].includes(row.kind)) continue;
@@ -255,10 +261,8 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         const url = (leaf) => origin.protocol === 'https:' ? new URL('/v1/timelines/' + id + '/' + leaf, origin).href : null;
         const manifestUrl = !state.private && state.groups.length ? url('hls.m3u8') : null;
         const preview = previews && !state.private ? await previews(state.object, principal, state).catch(() => null) : null;
-        // A stale late view is served as its stable verified snapshot, never under a newer revision and never as a 503
-        // (playback reads must not fail because a live append or marker write moved the revision underneath them).
-        const revision = stale && state.observedRevision != null ? Number(state.observedRevision) : Number(h.revision);
-        const snapshotAt = stale && state.observedSnapshotAt ? isoAt(state.observedSnapshotAt) : isoAt(h.snapshot_at);
+        const revision = staleBound ? Number(state.observedRevision) : Number(h.revision);
+        const snapshotAt = staleBound && state.observedSnapshotAt ? isoAt(state.observedSnapshotAt) : isoAt(h.snapshot_at);
         return { object_id: id, revision, snapshot_at: snapshotAt, ...summaryWithMarkers,
             hls: manifestUrl ? { url: manifestUrl } : null,
             thumbnails: preview?.vtt_url && preview.interval_seconds >= 5 && preview.interval_seconds <= 10 ? preview : null };

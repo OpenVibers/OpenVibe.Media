@@ -290,6 +290,24 @@ async function main() {
             assert.equal(settled.live_edge_ms, 18000, 'the stable verified view is served instead of 503');
             assert.ok(settled.revision >= 1);
         }
+        // Markers added while a busy read is retrying stay out of the stale fallback: revision and markers are one snapshot.
+        {
+            const baseFp = store.fingerprint.bind(store);
+            let markerSeq = 0;
+            const busyMarkers = createTimelineService({ store: Object.assign(Object.create(store), {
+                fingerprint: async (...args) => {
+                    markerSeq++;
+                    await store.upsertMarker(binding.id, 'busy_' + markerSeq, { at_ms: 1000 + markerSeq, kind: 'highlight' });
+                    return await baseFp(...args);
+                },
+            }), config, publisher });
+            const staleSnap = await busyMarkers.snapshot(binding.id, { type: 'anonymous' });
+            const latest = await store.load(binding.id);
+            assert.equal(staleSnap.revision, Number(latest.head.revision) - 1, 'the fallback keeps its own observed revision');
+            const shown = staleSnap.markers.filter((m) => /^busy_/.test(m.id)).map((m) => m.id);
+            assert.deepEqual(shown, ['busy_1', 'busy_2', 'busy_3'], 'markers written after the observed revision are not mixed into it');
+            assert.equal(latest.markers.length, 4, 'the fourth marker came after the observed revision');
+        }
         assert.equal(restarted.markers.at(-1).kind, 'restart');
         const stitched = await get('/hls.m3u8');
         assert.equal(stitched.status, 200);
