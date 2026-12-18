@@ -83,6 +83,33 @@ const exists = (p) => fs.stat(p).then(() => true, () => false);
             assert.strictEqual(ring3.used, 0, 'the charge is released only after the temp link is gone');
             assert.strictEqual(await ring3.put(ep(22), 'part-1.m4s', bytesOf(22), sha256(bytesOf(22))), true, 'admission resumes after reconciliation');
         }
+        // If the final file disappears while its temp hard link survives, recovery removes the stale final entry and
+        // keeps charging the surviving temp until it can be deleted; the cap cannot admit extra data meanwhile.
+        {
+            const root3 = await fs.mkdtemp(path.join(os.tmpdir(), 'ov-ring-recover-gone-'));
+            roots.push(root3);
+            const folder3 = path.join(root3, ep(23));
+            await fs.mkdir(folder3, { recursive: true });
+            const final3 = path.join(folder3, 'part-1.m4s');
+            const temp3 = path.join(folder3, `part-1.m4s.${process.pid}.tmp`);
+            await fs.writeFile(final3, bytesOf(23));
+            await fs.link(final3, temp3);
+            failTemp = ep(23);
+            const ring4 = new Ring({ root: root3, cap: 4096, retentionMs: 3600_000, now: () => now, measure: async () => high() });
+            await ring4.ready();
+            assert.strictEqual(ring4.used, 4096);
+            await fs.unlink(final3);
+            await ring4.recover();
+            assert.ok(!ring4.entries.has(final3), 'the stale final entry is removed when its final file disappeared');
+            assert.ok(await exists(temp3), 'the surviving temp hard link remains');
+            assert.strictEqual(ring4.used, 4096, 'the surviving temp link keeps the charge');
+            assert.strictEqual(await ring4.put(ep(24), 'part-1.m4s', bytesOf(24), sha256(bytesOf(24))), false, 'the cap still accounts for the surviving temp link');
+            failTemp = null;
+            await ring4.prune();
+            assert.ok(!await exists(temp3), 'reconcile removes the surviving temp link');
+            assert.strictEqual(ring4.used, 0);
+            assert.strictEqual(await ring4.put(ep(24), 'part-1.m4s', bytesOf(24), sha256(bytesOf(24))), true);
+        }
         console.log('timeline ring recover links: orphan hard links charged once across failed cleanups');
     } finally {
         fs.unlink = realUnlink;
