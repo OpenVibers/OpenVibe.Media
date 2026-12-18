@@ -214,7 +214,10 @@ function aiBase() {
 /** The viewer's own session forwarded (AI checks readability as that person), else Media's
  *  service token (the orientation detector's pattern). Null when neither exists. */
 async function aiHeaders(req, opts) {
-    const person = (opts && opts.serviceOnly) || !verifiedViewerOf(req) ? null : (cookieToken(req) || bearerToken(req));
+    // The credential Media actually verified goes first (07:20): its token extraction reads
+    // Authorization before the cookie, so a valid bearer beside a stale cookie must forward
+    // the bearer -- forwarding the cookie sent AI a session it rightly refused.
+    const person = (opts && opts.serviceOnly) || !verifiedViewerOf(req) ? null : (bearerToken(req) || cookieToken(req));
     if (person) return { Authorization: `Bearer ${person}` };
     try {
         const config = require('../config');
