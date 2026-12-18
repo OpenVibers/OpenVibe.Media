@@ -98,9 +98,8 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         if (out && out.active) return next();
         if (out && typeof out.release === 'function') {
             const done = () => { try { out.release(); } catch { /* */ } };
-            res.once('finish', done);
-            res.once('close', done);
-            res.once('error', done);
+            if (res.destroyed || res.writableEnded || res.closed) done();
+            else { res.once('finish', done); res.once('close', done); res.once('error', done); }
         }
         if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
         return res.json(out);

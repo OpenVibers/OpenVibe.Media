@@ -255,10 +255,16 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
     async function isActiveRecordingId(objectId) {
         const id = String(objectId || '');
         if (!OBJECT.test(id)) return false;
-        const row = await database.get(`SELECT 1 AS active FROM media_recordings WHERE object_id = ? AND state = 'open'
-            UNION ALL
-            SELECT 1 AS active FROM media_recording_parts p JOIN media_recordings r ON r.object_id = p.recording_object_id
-                JOIN vods v ON v.id = p.vod_id WHERE v.object_id = ? AND r.state = 'open' LIMIT 1`, [id, id]).catch(() => null);
+        let row;
+        try {
+            row = await database.get(`SELECT 1 AS active FROM media_recordings WHERE object_id = ? AND state = 'open'
+                UNION ALL
+                SELECT 1 AS active FROM media_recording_parts p JOIN media_recordings r ON r.object_id = p.recording_object_id
+                    JOIN vods v ON v.id = p.vod_id WHERE v.object_id = ? AND r.state = 'open' LIMIT 1`, [id, id]);
+        } catch {
+            // A failed active-state lookup is unknown, not closed: withhold cold output rather than risk dead URLs.
+            throw frameError(503, 'frames.unavailable', 'Recording state could not be verified');
+        }
         return !!row;
     }
     async function isActiveRecording(obj) {
@@ -497,6 +503,27 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
      * cache) at a bounded 5 s-baseline cadence, never more than limit frames. The window is at most four hours and
      * never reaches across the object's verified playable duration; missing windows stay 404 frames.not_available.
      */
+    function makePinBatch() {
+        const files = [];
+        let released = false;
+        let handedOff = false;
+        const batch = {
+            pin(file) { pinDisk([file]); files.push(file); },
+            get handedOff() { return handedOff; },
+            release() {
+                if (released) return;
+                released = true;
+                unpinDisk(files);
+            },
+            releaseIfNotHandedOff() { if (!handedOff) batch.release(); },
+            handoff(result) {
+                Object.defineProperty(result, 'release', { value: () => batch.release(), enumerable: false });
+                handedOff = true;
+            },
+        };
+        return batch;
+    }
+
     async function frameStrip(objectId, fromMs, toMs, principal, { limit = STRIP_DEFAULT_LIMIT } = {}) {
         if (!Number.isSafeInteger(fromMs) || !Number.isSafeInteger(toMs) || fromMs < 0 || toMs > MAX_AT_MS || toMs <= fromMs) {
             throw invalid('from_ms and to_ms must be increasing nonnegative safe integers');
@@ -518,26 +545,11 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             for (let at = fromMs; at < toMs && out.length < limit; at += step) if (at < maxMs) out.push(at);
             return out;
         };
-        const emittedFiles = [];
-        let released = false;
-        let handedOff = false;
-        const release = () => {
-            if (released) return;
-            released = true;
-            unpinDisk(emittedFiles);
-        };
 
-        async function finishStrip(emitted) {
-            // Confirm every advertised asset still exists while pinned; a vanished file is rebuilt once or the strip fails.
+        async function finishStrip(batch, emitted) {
+            // Confirm every advertised asset still exists while pinned; never advertise a dead URL.
             for (const item of emitted) {
-                if (assetPresent(authorized, item.leaf)) continue;
-                const got = await frameNow(authorized, item.at_ms, source, generation, 'webp', { timeoutMs: left() });
-                const file = framePath(authorized.app_id, authorized.id, got.leaf);
-                if (!assetPresent(authorized, got.leaf)) throw frameError(503, 'frames.unavailable', 'An emitted frame is no longer available');
-                pinDisk([file]);
-                emittedFiles.push(file);
-                item.leaf = got.leaf;
-                item.url = `/v1/frames/${authorized.id}/assets/${got.leaf}`;
+                if (!assetPresent(authorized, item.leaf)) throw frameError(503, 'frames.unavailable', 'An emitted frame is no longer available');
             }
             const current = await recheckAfterBuild(objectId, principal, generation);
             if (!current) return { active: true };
@@ -553,10 +565,8 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                     frame_url_template: `/v1/frames/${current.id}/image?at_ms={at_ms}`,
                 },
             };
-            // Keep the emitted batch pinned until the real asset route has written the response. Handoff is separate
-            // from release so the route's release call actually unpins the batch.
-            Object.defineProperty(result, 'release', { value: release, enumerable: false });
-            handedOff = true;
+            // Keep this attempt's emitted batch pinned until the real asset route has written the response.
+            batch.handoff(result);
             return result;
         }
 
@@ -564,8 +574,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         // cadence to be known without doing cold worker work; a cold probe still runs inside the worker slot below.
         const probeKey = `${authorized.id}|${generation}`;
         if (probes.has(probeKey)) {
-            let fastFiles = [];
-            let moved = false;
+            const warmBatch = makePinBatch();
             try {
                 const { maxMs } = await probeOnce(authorized, source, generation, left());
                 const times = timesFor(maxMs);
@@ -575,50 +584,66 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                     const got = memoryLookup(authorized, at, generation, 'webp');
                     if (!got) { warm = false; break; }
                     const file = framePath(authorized.app_id, authorized.id, got.leaf);
-                    pinDisk([file]);
-                    fastFiles.push(file);
+                    warmBatch.pin(file);
                     hits.push({ at_ms: at, leaf: got.leaf, url: `/v1/frames/${authorized.id}/assets/${got.leaf}` });
                 }
-                if (warm && hits.length === times.length) {
-                    emittedFiles.push(...fastFiles);
-                    fastFiles = [];
-                    moved = true;
-                    return await finishStrip(hits);
-                }
+                if (warm && hits.length === times.length) return await finishStrip(warmBatch, hits);
             } catch {
                 /* cold work below decides the answer within the same deadline */
             } finally {
-                unpinDisk(fastFiles);
-                if (moved && !handedOff) { release(); emittedFiles.length = 0; }
+                warmBatch.releaseIfNotHandedOff();
             }
         }
 
-        try {
-            return await limited(async () => {
-                const { maxMs } = await probeOnce(authorized, source, generation, left());
-                const times = timesFor(maxMs);
-                if (!times.length) throw notAvailable('The strip window has no frame inside the playable duration');
-                const emitted = [];
-                for (const at of times) {
-                    if (Date.now() >= deadline) throw frameError(503, 'frames.unavailable', 'Frame strip could not be rebuilt within the work budget');
-                    try {
-                        const got = await frameNow(authorized, at, source, generation, 'webp', { timeoutMs: left() });
-                        const file = framePath(authorized.app_id, authorized.id, got.leaf);
-                        pinDisk([file]);
-                        emittedFiles.push(file);
-                        emitted.push({ at_ms: at, leaf: got.leaf, url: `/v1/frames/${authorized.id}/assets/${got.leaf}` });
-                    } catch (err) {
-                        // Only a later timestamp with no decodable picture (for example a longer audio track) keeps the
-                        // already valid prefix; timeouts and failed work are reported instead of calling it ready.
-                        if (err && err.code === 'frames.not_available' && emitted.length) break;
-                        throw err;
-                    }
+        // Each cold attempt owns its pins. The limited slot stays occupied until the real work settles, while the
+        // caller is answered within the deadline; if it abandons, the batch releases when the work eventually stops.
+        const batch = makePinBatch();
+        const work = limited(async () => {
+            const { maxMs } = await probeOnce(authorized, source, generation, left());
+            const times = timesFor(maxMs);
+            if (!times.length) throw notAvailable('The strip window has no frame inside the playable duration');
+            const emitted = [];
+            for (const at of times) {
+                if (Date.now() >= deadline) throw frameError(503, 'frames.unavailable', 'Frame strip could not be rebuilt within the work budget');
+                try {
+                    const got = await frameNow(authorized, at, source, generation, 'webp', { timeoutMs: left() });
+                    const file = framePath(authorized.app_id, authorized.id, got.leaf);
+                    batch.pin(file);
+                    emitted.push({ at_ms: at, leaf: got.leaf, url: `/v1/frames/${authorized.id}/assets/${got.leaf}` });
+                } catch (err) {
+                    // Only a later timestamp with no decodable picture (for example a longer audio track) keeps the
+                    // already valid prefix; timeouts and failed work are reported instead of calling it ready.
+                    if (err && err.code === 'frames.not_available' && emitted.length) break;
+                    throw err;
                 }
-                if (!emitted.length) throw frameError(503, 'frames.unavailable', 'Frame strip could not be rebuilt within the work budget');
-                return await finishStrip(emitted);
-            }, { timeoutMs: Math.max(1, deadline - Date.now()) });
+            }
+            if (!emitted.length) throw frameError(503, 'frames.unavailable', 'Frame strip could not be rebuilt within the work budget');
+            return await finishStrip(batch, emitted);
+        }, { timeoutMs: Math.max(1, deadline - Date.now()) });
+
+        let callerAbandoned = false;
+        const caller = new Promise((resolve, reject) => {
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                callerAbandoned = true;
+                reject(frameError(503, 'frames.unavailable', 'Frame strip could not be rebuilt within the work budget'));
+            }, Math.max(1, deadline - Date.now()));
+            if (timer.unref) timer.unref();
+            Promise.resolve(work).then((value) => {
+                if (settled) return;
+                settled = true; clearTimeout(timer); resolve(value);
+            }, (err) => {
+                if (settled) return;
+                settled = true; clearTimeout(timer); reject(err);
+            });
+        });
+        work.then(() => { if (callerAbandoned) batch.release(); }, () => { if (callerAbandoned) batch.release(); });
+        try {
+            return await caller;
         } finally {
-            if (!handedOff) release();
+            if (!callerAbandoned) batch.releaseIfNotHandedOff();
         }
     }
 

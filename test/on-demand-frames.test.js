@@ -549,6 +549,77 @@ const jwt = require('jsonwebtoken');
             }
         }
 
+        // The owning strip request is bounded by its deadline while its worker slot stays held until work stops.
+        {
+            const ownerVod = await mk('Owner deadline frames', 'public');
+            let block = true, entered = 0, releaseGate;
+            const gate = new Promise((resolve) => { releaseGate = resolve; });
+            const wrapped = { ...realDerive, ffmpeg: async (ffArgs, opts) => {
+                const i = ffArgs.indexOf('-ss');
+                const at = i >= 0 ? Number(ffArgs[i + 1]) : 0;
+                if (block) { entered++; await gate; return { ok: false, stderr: 'Invalid data found when processing input' }; }
+                return await realDerive.ffmpeg(ffArgs, opts);
+            } };
+            const service = createFrameService({ deriveJobs: wrapped, stripBudgetMs: 250 });
+            const app15 = require('express')();
+            app15.use(createRoutes({ service }));
+            const server15 = http.createServer(app15).listen(0);
+            if (!server15.listening) await new Promise((ok) => server15.once('listening', ok));
+            const base15 = `http://127.0.0.1:${server15.address().port}`;
+            const until = async (fn, ms = 2000) => { const end = Date.now() + ms; while (Date.now() < end) { if (fn()) return true; await new Promise((ok) => setTimeout(ok, 10)); } return false; };
+            try {
+                const started = Date.now();
+                const stripP = fetch(`${base15}/v1/frames/${ownerVod.objId}/strip?from_ms=0&to_ms=2000&limit=1`);
+                assert.ok(await until(() => entered >= 1), 'the strip started its rebuild');
+                const strip = await stripP;
+                const elapsed = Date.now() - started;
+                assert.strictEqual(strip.status, 503, 'the owning strip request returns within its deadline');
+                assert.strictEqual((await strip.json()).code, 'frames.unavailable');
+                assert.ok(elapsed < 1200, `the owning request obeyed its deadline (${elapsed} ms)`);
+                const cold1 = fetch(`${base15}/v1/frames/${ownerVod.objId}?at_ms=1000`);
+                assert.ok(await until(() => entered >= 2), 'the second worker starts the next frame');
+                const cold2 = fetch(`${base15}/v1/frames/${ownerVod.objId}?at_ms=2000`);
+                await new Promise((ok) => setTimeout(ok, 150));
+                assert.strictEqual(entered, 2, 'the timed-out strip still holds its worker slot, so the third job waits');
+                releaseGate();
+                await Promise.allSettled([cold1, cold2]);
+                assert.ok(await until(() => entered >= 3, 2000), 'the queued job starts after the old work stops');
+            } finally {
+                releaseGate();
+                await new Promise((ok) => server15.close(ok));
+            }
+        }
+
+        // A failed active-state lookup withholds cold output instead of treating the recording as closed.
+        {
+            const lookupVod = await mk('Lookup fail frames', 'public');
+            const failingDb = Object.create(db);
+            failingDb.get = async (sql, ...args) => {
+                if (/media_recordings/.test(String(sql))) throw new Error('active-state lookup unavailable');
+                return await db.get(sql, ...args);
+            };
+            failingDb.all = (...args) => db.all(...args);
+            const service = createFrameService({ database: failingDb });
+            const app16 = require('express')();
+            app16.use(createRoutes({ service }));
+            const server16 = http.createServer(app16).listen(0);
+            if (!server16.listening) await new Promise((ok) => server16.once('listening', ok));
+            const base16 = `http://127.0.0.1:${server16.address().port}`;
+            try {
+                for (const [path, method] of [
+                    [`/v1/frames/${lookupVod.objId}?at_ms=0`, 'metadata'],
+                    [`/v1/frames/${lookupVod.objId}/strip?from_ms=0&to_ms=2000&limit=1`, 'strip'],
+                    [`/v1/frames/${lookupVod.objId}/assets/f${'a'.repeat(12)}-${'b'.repeat(32)}.webp`, 'asset'],
+                ]) {
+                    const res = await fetch(base16 + path);
+                    assert.strictEqual(res.status, 503, `${method} is withheld when active-state lookup fails`);
+                    assert.strictEqual((await res.json()).code, 'frames.unavailable', method);
+                }
+            } finally {
+                await new Promise((ok) => server16.close(ok));
+            }
+        }
+
         // An in-memory frame hit whose disk asset was pruned is rebuilt, never advertised as a dead URL.
         {
             const cacheVod = await mk('Cache frames', 'public');
