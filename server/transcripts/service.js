@@ -34,7 +34,8 @@ function defaultFetchTranscripts(appId, vodIds, options = {}) {
     if (!base) throw unavailable('The owning app has no transcript source');
     const root = String(base).replace(/\/+$/, '');
     const auth = typeof options.authorization === 'string' ? options.authorization.trim() : '';
-    const headers = { Accept: 'application/json', ...(auth ? { Authorization: auth } : {}) };
+    const viewer = typeof options.viewer === 'string' && /^(usr|gst)_[0-9A-HJKMNP-TV-Z]{26}$/.test(options.viewer) ? options.viewer : null;
+    const headers = { Accept: 'application/json', ...(auth ? { Authorization: auth } : {}), ...(viewer ? { 'X-OV-Viewer-Subject': viewer } : {}) };
     const batches = [];
     for (let i = 0; i < ids.length; i += FETCH_BATCH) batches.push(ids.slice(i, i + FETCH_BATCH));
     // The owning app's side-effect-free batch source returns one physical VOD part's transcript per id (never a joined
@@ -156,7 +157,11 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
         return one ? [one] : [];
     };
 
-    /** The legacy VOD/clip row behind an object, or null (recordings and other native objects have none). */
+    /**
+     * The legacy VOD/clip row behind an object, or null (recordings and other native objects have none). A legacy
+     * mapping is one-to-one and must still point back to this exact canonical object: a cleared mapping, a missing
+     * row or a remap to another object is not an authorization for the old object.
+     */
     async function legacyRow(obj) {
         const ref = LEGACY.exec(String(obj.legacy_ref || ''));
         if (ref) {
@@ -164,16 +169,25 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
             if (!Number.isSafeInteger(id) || id <= 0) return null;
             if (kind === 'vod') {
                 const row = await database.get('SELECT id, app_id, object_id, visibility, is_public, clips_only, duration_seconds FROM vods WHERE id = ? AND app_id = ?', [id, appId]);
-                return row ? { kind, row } : null;
+                return row && String(row.object_id || '') === String(obj.id) ? { kind, row } : null;
             }
             const row = await database.get('SELECT id, app_id, object_id, vod_id, recording_object_id, start_time, end_time, duration_seconds, visibility, is_public FROM clips WHERE id = ? AND app_id = ?', [id, appId]);
-            return row ? { kind, row } : null;
+            return row && String(row.object_id || '') === String(obj.id) ? { kind, row } : null;
         }
         const v = await database.get('SELECT id, app_id, object_id, visibility, is_public, clips_only, duration_seconds FROM vods WHERE object_id = ? AND app_id = ?', [obj.id, obj.app_id]);
-        if (v) return { kind: 'vod', row: v };
+        if (v && String(v.object_id || '') === String(obj.id)) return { kind: 'vod', row: v };
         const c = await database.get('SELECT id, app_id, object_id, vod_id, recording_object_id, start_time, end_time, duration_seconds, visibility, is_public FROM clips WHERE object_id = ? AND app_id = ?', [obj.id, obj.app_id]);
-        if (c) return { kind: 'clip', row: c };
+        if (c && String(c.object_id || '') === String(obj.id)) return { kind: 'clip', row: c };
         return null;
+    }
+    const declaredLegacy = (obj) => obj && obj.legacy_ref != null && String(obj.legacy_ref) !== '';
+    const delegatedService = (principal) => principal && principal.type === 'service' && principal.viewer ? principal : null;
+    const viewerOf = (principal) => delegatedService(principal) ? principal.viewer : principal;
+    async function serviceScopeAllows(object, principal, { role, forObject, capability } = {}) {
+        if (!delegatedService(principal)) return true;
+        const cap = capability || principal.capability || 'media.object.read';
+        const servicePrincipal = { type: 'service', service: principal.service, capability: cap, forwarded: null };
+        return await objectAccess.allow({ object: { ...object, visibility: 'public' }, principal: servicePrincipal, role, forObject, capability: cap });
     }
 
     /** The current sharing decision for a legacy VOD/clip: its shares row's audience, else the legacy column. */
@@ -213,30 +227,34 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
      * access.js (safe namespace, sandbox refusal, source app/namespace/owner match, service capability).
      */
     async function authorizeMediaRow({ kind, row, object, principal, role, forObject }) {
-        if (!object || !objectAccess.safe(object) || !object.namespace) throw notFound();
-        // Bind the decision to the row's CURRENTLY mapped physical object (04:19): if the
-        // legacy row has been re-pointed at a different object, the object in hand keeps
-        // no decision from this row -- it is decided (or refused) as the mapped object
-        // when that object is the one asked for.
-        if (row.object_id && row.object_id !== object.id) throw notFound();
-        const base = await objectAccess.allow({ object: { ...object, visibility: 'public' }, principal, role, forObject });
+        // Bind the decision to the row's CURRENTLY mapped physical object: a remapped, cleared or missing row
+        // mapping never authorizes the old object.
+        if (!object || !row || String(row.object_id || '') !== String(object.id)
+            || !objectAccess.safe(object) || !object.namespace) throw notFound();
+        if (!await serviceScopeAllows(object, principal, { role, forObject })) throw notFound();
+        const viewer = viewerOf(principal);
+        const base = await objectAccess.allow({ object: { ...object, visibility: 'public' }, principal: viewer, role, forObject });
         if (!base) throw notFound();
         const { audience, share } = await currentAudience(kind, Number(row.id), row);
         if (openAudience(audience)) return;
-        if (await shareAllows(kind, Number(row.id), share, object, principal, audience)) return;
+        if (await shareAllows(kind, Number(row.id), share, object, viewer, audience)) return;
         throw notFound();
     }
 
     async function authorizeRequested(objectId, principal) {
         if (!OBJECT.test(String(objectId))) throw notFound();
+        const who = viewerOf(principal);
         let obj = null;
-        try { obj = await objectAccess.objectFor(objectId, principal); } catch { obj = null; }
+        try { obj = await objectAccess.objectFor(objectId, who); } catch { obj = null; }
         if (obj) {
+            if (!await serviceScopeAllows(obj, principal)) throw notFound();
             const legacy = await legacyRow(obj);
-            if (legacy) {
-                if (legacy.kind === 'vod' && legacy.row.clips_only) throw notFound();
-                await authorizeMediaRow({ kind: legacy.kind, row: legacy.row, object: obj, principal });
+            if (!legacy) {
+                if (declaredLegacy(obj)) throw notFound();
+                return obj;
             }
+            if (legacy.kind === 'vod' && legacy.row.clips_only) throw notFound();
+            await authorizeMediaRow({ kind: legacy.kind, row: legacy.row, object: obj, principal });
             return obj;
         }
         // A person on a `people` share reads an item whose fail-closed column/object is private.
@@ -251,9 +269,9 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
     }
 
     async function authorizeVodRow(appId, v, principal, { forObject, role } = {}) {
-        if (!v || v.app_id !== appId || v.clips_only) throw notFound();
-        const vObj = v.object_id ? await database.get('SELECT * FROM media_objects WHERE id = ?', [v.object_id]) : null;
-        if (!vObj || vObj.app_id !== appId) throw notFound();
+        if (!v || v.app_id !== appId || v.clips_only || !v.object_id) throw notFound();
+        const vObj = await database.get('SELECT * FROM media_objects WHERE id = ?', [v.object_id]);
+        if (!vObj || vObj.app_id !== appId || String(v.object_id) !== String(vObj.id)) throw notFound();
         await authorizeMediaRow({ kind: 'vod', row: v, object: vObj, principal, role, forObject });
         return { appId, vodId: Number(v.id), objectId: vObj.id, durationMs: Math.max(0, Math.round((num(v.duration_seconds) || 0) * 1000)) };
     }
@@ -262,9 +280,11 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
     async function authorizeSourceObject(sourceObj, principal, forObject) {
         if (!sourceObj || sourceObj.app_id !== forObject.app_id) throw notFound();
         if (!objectAccess.safe(sourceObj) || !sourceObj.namespace) throw notFound();
-        const base = await objectAccess.allow({ object: { ...sourceObj, visibility: 'public' }, principal, role: 'source', forObject });
+        if (!await serviceScopeAllows(sourceObj, principal, { role: 'source', forObject })) throw notFound();
+        const viewer = viewerOf(principal);
+        const base = await objectAccess.allow({ object: { ...sourceObj, visibility: 'public' }, principal: viewer, role: 'source', forObject });
         if (!base) throw notFound();
-        if (sourceObj.visibility === 'private' && !objectAccess.owns(sourceObj, principal)) throw notFound();
+        if (sourceObj.visibility === 'private' && !objectAccess.owns(sourceObj, viewer)) throw notFound();
     }
 
     async function resolveRecording(recObj, principal, forObject) {
@@ -331,7 +351,8 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
         const obj = await authorizeRequested(objectId, principal);
         const src = await resolve(obj, principal);
         const ids = src.parts.map((p) => p.vodId);
-        const tx = await fetchTranscripts(src.appId, ids, { principal, authorization: options && options.authorization || null, parts: src.parts });
+        const viewer = delegatedService(principal) ? principal.viewer.subject : null;
+        const tx = await fetchTranscripts(src.appId, ids, { principal, authorization: options && options.authorization || null, parts: src.parts, viewer });
         let segments = [], events = [];
         const maxMs = src.kind === 'recording' ? (src.durationMs || Infinity) : Infinity;
         for (const part of src.parts) {
@@ -405,18 +426,10 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
                 raw = await database.get('SELECT * FROM media_objects WHERE legacy_ref = ?', [ref[1]]);
                 if (!raw || raw.app_id !== ref[2]) return null;
             } else return null;
-            let obj = null;
-            if (principal && principal.type === 'service' && principal.viewer) {
-                const capability = principal.capability || 'media.object.read';
-                const servicePrincipal = { type: 'service', service: principal.service, capability, forwarded: null };
-                // Preserve the calling service's capability + namespace scope for this object's namespace.
-                const serviceOk = await objectAccess.allow({ object: { ...raw, visibility: 'public' }, principal: servicePrincipal, capability });
-                if (!serviceOk) return null;
-                obj = await authorizeRequested(raw.id, principal.viewer);
-            } else {
-                obj = await authorizeRequested(raw.id, principal);
-            }
+            const obj = await authorizeRequested(raw.id, principal);
             if (!obj || obj.id !== raw.id) return null;
+            // The decision covers the same exact source plan a transcript read would use (clip ancestry and recording parts).
+            await resolve(obj, principal);
             return { allowed: true, object_id: obj.id, app_id: obj.app_id, namespace: obj.namespace || null, kind: obj.kind, legacy_ref: obj.legacy_ref || null };
         } catch { return null; }
     }

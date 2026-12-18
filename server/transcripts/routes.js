@@ -83,8 +83,8 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
     const router = express.Router();
     router.use((_req, res, next) => { res.set('Cache-Control', 'private, no-store'); next(); });
     // A side-effect-free current Media access decision for physical objects (never a transcript fetch and never a view
-    // or Community write): a source app asks as a viewer (its service token plus X-OV-Subject, or a forwarded person
-    // token). Responses are private, no-store and denied/missing objects answer alike.
+    // or Community write): a source app asks as a viewer (its service token plus the explicit X-OV-Viewer-Subject
+    // delegation, or a forwarded person token). Responses are private, no-store and denied/missing objects answer alike.
     router.post('/access', (req, res, next) => {
         Promise.resolve().then(async () => {
             const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -116,8 +116,20 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
             if (!match) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Transcript not found' });
             const [, objectId, ext] = match;
             const asked = ext || (['vtt', 'srt'].includes(String(req.query.format || '')) ? String(req.query.format) : 'json');
-            const actor = await authenticate(req, { capability: access.READ });
-            const doc = await service.get(objectId, actor, { authorization: req.get('Authorization') || null });
+            let actor = await authenticate(req, { capability: access.READ });
+            let viewer = null;
+            if (actor && actor.type === 'service') {
+                // A service token may read a private object as a verified owner only with the same explicit viewer
+                // delegation as /access; both the service scope and the viewer's access are retained.
+                const raw = String(req.get('X-OV-Viewer-Subject') || '').trim();
+                if (raw) {
+                    const id = raw.replace(/^user:/, '');
+                    if (!SUBJECT_RE.test(id)) return http.sendProblem(res, 400, 'input.invalid', { detail: 'X-OV-Viewer-Subject must be a person subject' });
+                    viewer = { type: 'user', subject: id, key: id, staff: false };
+                    actor = { ...actor, viewer };
+                }
+            }
+            const doc = await service.get(objectId, actor, { authorization: req.get('Authorization') || null, viewer: viewer ? viewer.subject : null });
             if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
             if (asked === 'vtt') return res.type('text/vtt; charset=utf-8').set('X-Content-Type-Options', 'nosniff').send(formatVtt(doc));
             if (asked === 'srt') return res.type('application/x-subrip; charset=utf-8').set('X-Content-Type-Options', 'nosniff').send(formatSrt(doc));

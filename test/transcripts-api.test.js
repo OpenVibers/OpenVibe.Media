@@ -65,10 +65,12 @@ const express = require('express');
             : Number(id) === v2 ? { transcript: 'Part two.', segments: [{ start: 1, end: 2, text: 'Part two.' }], events: [] } : null;
     };
     const calls = [];
+    const viewerCalls = [];
     let down = false;
     const service = createTranscriptService({
-        fetchTranscripts: async (appId, ids) => {
+        fetchTranscripts: async (appId, ids, opts = {}) => {
             calls.push({ appId, ids });
+            viewerCalls.push(opts.viewer || null);
             if (down) throw unavailable();
             const out = {};
             for (const id of ids) { const s = source(id); if (s) out[id] = s; }
@@ -237,6 +239,57 @@ const express = require('express');
     assert.ok((await service.get(recObj, { type: 'user', subject: OWNER })).text.includes('Part two.'), 'the owner still reads every part');
     await db.run("DELETE FROM shares WHERE service = 'media' AND kind = 'vod' AND resource_id = ?", [String(v2)]);
 
+    // The legacy row must still point back to the exact canonical object. A remap, cleared mapping or missing row
+    // no longer authorizes the old object for transcript reads or the access decision.
+    {
+        const mapVod = await mk({ title: 'Mapping VOD', duration: 5, visibility: 'public' });
+        const mapVod2 = await mk({ title: 'Other mapping VOD', duration: 5, visibility: 'public' });
+        const mapObj = await obj(`legacy:live:vod:${mapVod}`);
+        const mapObj2 = await obj(`legacy:live:vod:${mapVod2}`);
+        extraSources.set(mapVod, { segments: [{ start: 0, end: 1, text: 'Mapping words.' }], events: [] });
+        assert.strictEqual((await service.get(mapObj, { type: 'anonymous' })).text, 'Mapping words.');
+        await db.run('UPDATE vods SET object_id = ? WHERE id = ?', [mapObj2, mapVod]);
+        await assert.rejects(() => service.get(mapObj, { type: 'anonymous' }), (e) => e.status === 404, 'a remapped row denies the old object');
+        assert.strictEqual(await service.checkAccess({ object_id: mapObj }, { type: 'anonymous' }), null, 'access denies a remapped old object');
+        assert.strictEqual(await service.checkAccess({ legacy_ref: `legacy:live:vod:${mapVod}` }, { type: 'anonymous' }), null, 'legacy_ref cannot resolve to a remapped row');
+        await db.run('UPDATE vods SET object_id = NULL WHERE id = ?', [mapVod]);
+        await assert.rejects(() => service.get(mapObj, { type: 'anonymous' }), (e) => e.status === 404, 'a cleared mapping denies the old object');
+        assert.strictEqual(await service.checkAccess({ object_id: mapObj }, { type: 'anonymous' }), null, 'access denies a cleared mapping');
+        await db.run('DELETE FROM vods WHERE id = ?', [mapVod]);
+        await assert.rejects(() => service.get(mapObj, { type: 'anonymous' }), (e) => e.status === 404, 'a missing legacy row denies the old object');
+        assert.strictEqual(await service.checkAccess({ legacy_ref: `legacy:live:vod:${mapVod}` }, { type: 'anonymous' }), null, 'access denies a missing legacy row');
+    }
+
+    // The GET transcript route keeps the verified owner context on the private service path with the same explicit
+    // X-OV-Viewer-Subject delegation as /access, retaining the service scope; without it a service token cannot read private.
+    {
+        const routesModule = require('../server/transcripts/routes');
+        const mediaAuth = require('../server/auth');
+        const origVerify = mediaAuth.verifyServiceToken;
+        const svcClaims = { sub: 'svc:ai', cap: ['media.timeline.read', 'media.object.read'], ns: ['live'] };
+        mediaAuth.verifyServiceToken = async (tok) => (tok === 'svc-transcript' ? svcClaims : null);
+        const app2 = express();
+        app2.use(express.json());
+        app2.use(routesModule.createRoutes({ service }));
+        const server2 = http.createServer(app2).listen(0);
+        if (!server2.listening) await new Promise((ok) => server2.once('listening', ok));
+        const base2 = `http://127.0.0.1:${server2.address().port}`;
+        try {
+            let res = await fetch(`${base2}/v1/transcripts/${privObj}`, { headers: { Authorization: 'Bearer svc-transcript', 'X-OV-Viewer-Subject': OWNER } });
+            assert.strictEqual(res.status, 200, `delegated service GET failed: ${res.status} ${await res.clone().text().catch(() => '')}`);
+            const doc = await res.json();
+            assert.strictEqual(doc.text, 'Hello world. More words. Outro.', 'the verified owner context reaches the private transcript');
+            assert.strictEqual(viewerCalls[viewerCalls.length - 1], OWNER, 'the delegated viewer is forwarded to the transcript source');
+            res = await fetch(`${base2}/v1/transcripts/${privObj}`, { headers: { Authorization: 'Bearer svc-transcript' } });
+            assert.strictEqual(res.status, 404, 'a service token without viewer delegation cannot read a private transcript');
+            res = await fetch(`${base2}/v1/transcripts/${privObj}`, { headers: { Authorization: 'Bearer svc-transcript', 'X-OV-Viewer-Subject': 'not-a-subject' } });
+            assert.strictEqual(res.status, 400, 'malformed viewer delegation is refused');
+        } finally {
+            await new Promise((ok) => server2.close(ok));
+            mediaAuth.verifyServiceToken = origVerify;
+        }
+    }
+
     // ── Side-effect-free current access decision for physical objects (used by Live's transcript source and AI's
     // object transcription): current sharing policy, exact object/legacy_ref, denied/missing alike, no transcript
     // source call and no view/Community side effects, private no-store. ──
@@ -283,6 +336,13 @@ const express = require('express');
         assert.strictEqual((await access(null, [])).status, 400);
         assert.strictEqual((await access(null, Array.from({ length: 201 }, () => ({ object_id: vodObj })))).status, 400);
         assert.strictEqual((await access(null, [{ object_id: vodObj, extra: 1 }])).status, 400);
+        // The access decision is bound to the same source plan as a transcript read: a clip whose source is private is denied.
+        const srcAObj = await obj(`legacy:live:vod:${srcA}`);
+        await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'private')`, [String(srcA), ownerJson]);
+        a = await access(null, [{ object_id: exactClipObj }]);
+        assert.strictEqual(a.body.results[0].allowed, false, 'access denies a public clip whose exact source is private');
+        await db.run("DELETE FROM shares WHERE service = 'media' AND kind = 'vod' AND resource_id = ?", [String(srcA)]);
+        assert.ok(srcAObj);
         assert.strictEqual(calls.length, beforeAccess, 'access checks never query the transcript source');
         assert.strictEqual(Number((await db.get('SELECT COALESCE(view_count,0) AS n FROM vods WHERE id = ?', [priv]))?.n || 0), viewsBefore, 'access checks count no view');
     }
