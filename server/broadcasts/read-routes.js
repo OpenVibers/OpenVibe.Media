@@ -13,18 +13,37 @@ const idSchema = { type: 'object', additionalProperties: false, required: ['obje
     object_id: { type: 'string', pattern: OBJECT.source },
 } };
 const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
-const tools = [
+const eventsSchema = { type: 'object', additionalProperties: false, required: ['object_id'], properties: {
+    object_id: { type: 'string', pattern: OBJECT.source },
+    limit: { type: 'integer', minimum: 1, maximum: 100 },
+    cursor: { type: 'string', pattern: '^[A-Za-z0-9._~-]{8,512}$' },
+} };
+const baseTools = [
     ['list', 'List your canonical broadcasts, newest object ID first.', listSchema],
     ['get', 'Read one of your canonical broadcast snapshots.', idSchema],
     ['parts', 'Read sealed parts and verified gaps of one of your broadcasts.', idSchema],
-].map(([op, description, inputSchema]) => ({ name: 'media.broadcast.' + op, description, inputSchema, annotations }));
+];
+const eventsTool = ['events', 'Read the verified part-boundary and gap event page of one of your broadcasts.', eventsSchema];
 const own = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 const obj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
 const enabledBy = (env) => env.MEDIA_TIMELINE_ENABLED === '1' && env.MEDIA_BROADCAST_READ_ENABLED === '1';
 
-function createRoutes({ verify, service = createReadService(), origin, enabled = false }) {
+function eventQuery(q = {}) {
+    const out = {};
+    if (Object.prototype.hasOwnProperty.call(q, 'limit')) {
+        out.limit = typeof q.limit === 'string' && /^\d{1,3}$/.test(q.limit) ? Number(q.limit) : NaN;
+    }
+    if (Object.prototype.hasOwnProperty.call(q, 'cursor')) out.cursor = typeof q.cursor === 'string' ? q.cursor : '';
+    return out;
+}
+
+function createRoutes({ verify, service, origin, enabled = false, eventSecret = null, now } = {}) {
     const root = express.Router();
     if (!enabled) return root;
+    const eventsReady = typeof eventSecret === 'string' && Buffer.byteLength(eventSecret) >= 32;
+    const reads = service || createReadService({ eventSecret, now });
+    const tools = [...baseTools, ...(eventsReady ? [eventsTool] : [])]
+        .map(([op, description, inputSchema]) => ({ name: 'media.broadcast.' + op, description, inputSchema, annotations }));
     const routes = express.Router();
     root.use(['/v1/broadcasts', '/api/v1/broadcasts'], routes);
     const owner = async (req, res, next) => {
@@ -55,14 +74,14 @@ function createRoutes({ verify, service = createReadService(), origin, enabled =
             return http.sendProblem(res, 503, 'broadcast.unavailable', { detail: 'Verified broadcast data is unavailable' });
         }
     };
-    routes.get('/', owner, operation((req, actor) => service.list(actor, {
+    routes.get('/', owner, operation((req, actor) => reads.list(actor, {
         limit: req.query.limit === undefined ? undefined : (
             typeof req.query.limit === 'string' && /^\d{1,2}$/.test(req.query.limit) ? Number(req.query.limit) : NaN),
         before: req.query.before,
     })));
-    routes.get('/:objectId', owner, operation((req, actor) => service.get(actor, req.params.objectId)));
-    routes.get('/:objectId/parts', owner, operation((req, actor) => service.parts(actor, req.params.objectId)));
-    routes.get('/:objectId/events', owner, operation((req, actor) => service.events(actor, req.params.objectId)));
+    routes.get('/:objectId', owner, operation((req, actor) => reads.get(actor, req.params.objectId)));
+    routes.get('/:objectId/parts', owner, operation((req, actor) => reads.parts(actor, req.params.objectId)));
+    routes.get('/:objectId/events', owner, operation((req, actor) => reads.events(actor, req.params.objectId, eventQuery(req.query))));
 
     root.get('/mcp/broadcasts', (_req, res) => res.set({ Allow: 'POST', 'Cache-Control': 'private, no-store' }).status(405).end());
     root.post('/mcp/broadcasts', owner, async (req, res) => {
@@ -106,9 +125,13 @@ function createRoutes({ verify, service = createReadService(), origin, enabled =
         }
         try {
             const actor = req.broadcastOwner;
-            const result = name === 'media.broadcast.list' ? await service.list(actor, args)
-                : name === 'media.broadcast.get' ? await service.get(actor, args.object_id)
-                    : await service.parts(actor, args.object_id);
+            const query = {};
+            if (args.limit !== undefined) query.limit = args.limit;
+            if (args.cursor !== undefined) query.cursor = args.cursor;
+            const result = name === 'media.broadcast.list' ? await reads.list(actor, args)
+                : name === 'media.broadcast.get' ? await reads.get(actor, args.object_id)
+                    : name === 'media.broadcast.events' ? await reads.events(actor, args.object_id, query)
+                        : await reads.parts(actor, args.object_id);
             return send(wrap({ content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result }));
         } catch (err) {
             const message = err?.status === 404 ? 'Broadcast not found'

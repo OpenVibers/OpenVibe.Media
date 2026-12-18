@@ -40,15 +40,18 @@ async function main() {
     const second = await make(owner);
     const theirs = await make(other);
     const entries = [[1, 0, 4000, 'unknown'], [2, 7000, 9000, 'network']];
+    const events = ['evt_' + contracts.ids.ulid(), 'evt_' + contracts.ids.ulid(), 'evt_' + contracts.ids.ulid()];
     for (const [generation, from, to, reason] of entries) {
         await db.run('INSERT INTO media_broadcast_live_aliases (live_stream_id,object_id) VALUES (?,?)', [generation, first]);
         const vod = Number((await db.createVod({ app_id: 'live', stream_id: generation, visibility: 'private' })).lastInsertRowid);
         await db.run(`INSERT INTO media_broadcast_parts (object_id,part_id,live_stream_id,legacy_vod_id,generation,
             owner_fence_digest,journal_lineage,lease_until_at,state,from_ms,to_ms,sealed_at,gap_reason,
-            first_tick,next_tick,timescale,sequence,manifest_digest)
-            VALUES (?,?,?,?,?,?,'fixture-lineage',?,'sealed',?,?,?,?,0,2,1,1,?)`,
-        [first, 'part' + generation, generation, vod, generation, 'a'.repeat(64), when, from, to, when, reason, 'b'.repeat(64)]);
+            first_tick,next_tick,timescale,sequence,manifest_digest,sealed_revision,boundary_event_id,gap_event_id)
+            VALUES (?,?,?,?,?,?,'fixture-lineage',?,'sealed',?,?,?,?,0,2,1,1,?,?,?,?)`,
+        [first, 'part' + generation, generation, vod, generation, 'a'.repeat(64), when, from, to, when, reason, 'b'.repeat(64),
+            generation, events[generation - 1], generation === 2 ? events[2] : null]);
     }
+    await db.run('UPDATE media_broadcasts SET timeline_events_covered = true WHERE object_id = ?', [first]);
 
     const app = express();
     app.use(express.json());
@@ -63,8 +66,11 @@ async function main() {
         .map(([name, value]) => [name, contracts.serviceAuth.signServiceToken({
             iss: 'https://network.example.invalid', iat: now, exp: now + 300, ...value,
         }, keys.privateKey)]));
+    const eventSecret = 'broadcast-events-test-secret-0123456789';
     app.use('/off', createRoutes({ verify, enabled: false }));
-    app.use(createRoutes({ verify, enabled: enabledBy(env), origin: 'https://media.example.invalid' }));
+    app.use('/nosecret', createRoutes({ verify, enabled: enabledBy(env), origin: 'https://media.example.invalid' }));
+    app.use('/shortsecret', createRoutes({ verify, enabled: enabledBy(env), origin: 'https://media.example.invalid', eventSecret: 'too-short' }));
+    app.use(createRoutes({ verify, enabled: enabledBy(env), origin: 'https://media.example.invalid', eventSecret }));
     const server = app.listen(0, '127.0.0.1');
     await once(server, 'listening');
     const url = 'http://127.0.0.1:' + server.address().port;
@@ -106,14 +112,44 @@ async function main() {
         assert.deepEqual([page, last].flatMap((p) => p.broadcasts.map((b) => b.object_id)).sort(), [first, second].sort());
         assert.ok(!JSON.stringify([page, last]).includes(theirs));
         assert.equal((await get('/v1/broadcasts?limit=51', 'owner')).status, 400);
-        assert.equal((await get(path + '/events', 'owner')).status, 503);
+        // Without the stable cursor secret the verified events stay dark (and are not advertised as an MCP tool).
+        assert.equal((await get('/nosecret/v1/broadcasts/' + first + '/events', 'owner')).status, 503);
+        const noSecretTools = await (await rpc({ method: 'tools/list' }, 'owner', {}, '/nosecret')).json();
+        assert.deepEqual(noSecretTools.result.tools.map((t) => t.name), ['media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts']);
+        // A too-short cursor secret is refused the same way (dark events, no events tool); only a valid >=32-byte secret works.
+        assert.equal((await get('/shortsecret/v1/broadcasts/' + first + '/events', 'owner')).status, 503);
+        const shortSecretTools = await (await rpc({ method: 'tools/list' }, 'owner', {}, '/shortsecret')).json();
+        assert.deepEqual(shortSecretTools.result.tools.map((t) => t.name), ['media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts']);
+        // With the secret, the owner reads the durable part-boundary and gap event page.
+        const eventsRes = await get(path + '/events', 'owner');
+        assert.equal(eventsRes.status, 200);
+        assert.equal(eventsRes.headers.get('cache-control'), 'private, no-store');
+        const pageEvents = await eventsRes.json();
+        assert.equal(contracts.validate('media.timeline-event-list@1', pageEvents).valid, true);
+        assert.equal(pageEvents.head_revision, 5);
+        assert.equal(pageEvents.events.length, 3);
+        assert.deepEqual([pageEvents.events[0].kind, pageEvents.events[0].at_ms, pageEvents.events[0].playback.state], ['part_boundary', 0, 'unavailable']);
+        const gapEvent = pageEvents.events.find((e) => e.kind === 'gap');
+        assert.deepEqual([gapEvent.at_ms, gapEvent.playback.state, gapEvent.payload.reason], [4000, 'gap', 'network']);
+        assert.ok(pageEvents.events.some((e) => e.kind === 'part_boundary' && e.at_ms === 7000));
+        assert.deepEqual(pageEvents.events, [...pageEvents.events].sort((a, b) => a.revision - b.revision || (a.event_id > b.event_id ? 1 : a.event_id < b.event_id ? -1 : 0)), 'events sort by revision then event ID');
+        assert.equal(pageEvents.next_cursor, null);
+        const firstEvents = await (await get(path + '/events?limit=1', 'owner')).json();
+        assert.equal(firstEvents.events.length, 1);
+        assert.ok(firstEvents.next_cursor);
+        const restEvents = await (await get(path + '/events?limit=50&cursor=' + encodeURIComponent(firstEvents.next_cursor), 'owner')).json();
+        assert.deepEqual([...firstEvents.events, ...restEvents.events], pageEvents.events);
+        assert.equal((await get(path + '/events?limit=0', 'owner')).status, 400);
+        assert.equal((await get(path + '/events?limit=abc', 'owner')).status, 400);
+        assert.equal((await get(path + '/events?cursor=' + encodeURIComponent(firstEvents.next_cursor.slice(0, -1) + 'A'), 'owner')).status, 400);
         assert.equal((await get(path + '/events', 'other')).status, 404);
+        assert.equal((await get('/v1/broadcasts/' + second + '/events', 'owner')).status, 503, 'an uncovered broadcast never looks empty');
 
         const legacy = await (await rpc({ method: 'initialize', params: { protocolVersion: '2025-11-25' } })).json();
         assert.equal(legacy.result.capabilities.tools !== undefined, true);
         const listing = await (await rpc({ method: 'tools/list' })).json();
         assert.deepEqual(listing.result.tools.map((t) => t.name), [
-            'media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts',
+            'media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts', 'media.broadcast.events',
         ]);
         assert.ok(listing.result.tools.every((t) => t.annotations.readOnlyHint === true));
         const named = (op, args) => ({ method: 'tools/call', params: { name: 'media.broadcast.' + op, arguments: args } });
@@ -123,15 +159,24 @@ async function main() {
         assert.deepEqual(parts.result.structuredContent.parts, broadcast.parts);
         const noPeek = await (await rpc(named('get', { object_id: first }), 'other')).json();
         assert.deepEqual(noPeek.result.content, [{ type: 'text', text: 'Broadcast not found' }]);
+        const modernEvents = modernRequest({ id: 1, ...named('events', { object_id: first, limit: 2 }) });
+        const eventCall = await (await rpc(modernEvents.body, 'owner', modernEvents.headers)).json();
+        assert.equal(eventCall.result.resultType, 'complete');
+        assert.equal(eventCall.result.structuredContent.events.length, 2);
+        assert.ok(eventCall.result.structuredContent.next_cursor);
+        const badEvents = await (await rpc(named('events', { object_id: first, limit: 101 }), 'owner')).json();
+        assert.equal(badEvents.result.isError, true, 'an out-of-range limit is refused');
         assert.equal((await rpc(named('get', { object_id: first, owner_subject: owner }))).status, 400);
         assert.equal((await rpc(named('end', { object_id: first }))).status, 400);
         await db.run("UPDATE media_objects SET review_status='hidden' WHERE id=?", [first]);
         assert.equal((await get(path, 'owner')).status, 404, 'no replay from cache once hidden');
+        assert.equal((await get(path + '/events', 'owner')).status, 404, 'hidden objects have no event history either');
+        assert.equal((await get(path + '/events?cursor=' + encodeURIComponent(firstEvents.next_cursor), 'owner')).status, 404, 'a cursor cannot replay a hidden object');
         const revised = await (await rpc(named('list', {}))).json();
         assert.deepEqual(revised.result.structuredContent.broadcasts.map((it) => it.object_id), [second]);
         await db.run('UPDATE media_broadcasts SET dedicated_revoked_at=? WHERE object_id=?', [when, second]);
         assert.deepEqual((await (await rpc(named('list', {}))).json()).result.structuredContent.broadcasts, []);
-        console.log('broadcast reads: owner-only GET and MCP, revocation, paging, sealed parts, flags and no write tools passed');
+        console.log('broadcast reads: owner-only GET and MCP, verified event pages with cursor and secret, revocation, paging, sealed parts, flags and no write tools passed');
     } finally {
         server.close();
         await once(server, 'close');
