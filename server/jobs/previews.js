@@ -142,13 +142,27 @@ const sampleAt = (layout, duration, i) => (layout.times
 
 const tileFilter = (layout) => `scale=${layout.tile_width}:${layout.tile_height}:force_original_aspect_ratio=decrease,pad=${layout.tile_width}:${layout.tile_height}:(ow-iw)/2:(oh-ih)/2`;
 
+/** The black-tile sidecar in the work dir: which tiles had to be filled (08:48). It rides
+ *  alongside the frame checkpoints so a retry keeps marks the files alone cannot show. */
+const blackSidecar = (dir) => path.join(dir, 'black-tiles.json');
+function loadBlack(dir) {
+    try {
+        const arr = JSON.parse(fs.readFileSync(blackSidecar(dir), 'utf8'));
+        return new Set(Array.isArray(arr) ? arr.filter((n) => Number.isInteger(n) && n >= 0) : []);
+    } catch { return new Set(); }
+}
+function markBlack(dir, black, i) {
+    black.add(i);
+    try { fs.writeFileSync(blackSidecar(dir), JSON.stringify([...black].sort((a, b) => a - b))); } catch { /* the marks are best-effort */ }
+}
+
 /** A frame that cannot be read (a gap in a recording) is black rather than failing the sheet. */
 async function blackTile(file, layout, ctx) {
     await d.ffmpeg(['-y', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', `color=c=black:s=${layout.tile_width}x${layout.tile_height}`, '-frames:v', '1', file], { signal: ctx.signal, timeoutMs: 60000 });
 }
 
 /** Assemble the grid from the per-frame tiles, adopt it as the source's sprite variant, return the job result. */
-async function finishSprite({ src, job, ctx, dir, layout, duration }) {
+async function finishSprite({ src, job, ctx, dir, layout, duration, black = null }) {
     const out = path.join(dir, 'sprite.jpg');
     const r = await d.ffmpeg(['-y', '-nostdin', '-v', 'error', '-framerate', '1', '-i', path.join(dir, 'f%04d.jpg'),
         '-vf', `tile=${layout.columns}x${layout.rows}`, '-frames:v', '1', '-q:v', '4', out], { signal: ctx.signal, timeoutMs: 10 * 60 * 1000 });
@@ -158,15 +172,18 @@ async function finishSprite({ src, job, ctx, dir, layout, duration }) {
     }
     // A frames sheet is its own variant: the seek sprite the player reads is never replaced by a handful of moments.
     const name = layout.times ? 'frames' : 'sprite';
+    // Tiles filled black for missing footage are recorded in the layout (08:48) so
+    // storyboard consumers leave those cue intervals empty instead of showing fakes.
+    const finalLayout = black && black.size ? { ...layout, black_tiles: [...black].sort((a, b) => a - b) } : layout;
     const made = await d.adopt({
         src, file: out, ext: '.jpg', job, variant: name, kind: 'asset', suffix: name,
-        relation: { method: name, ...layout },
-        metadata: { [name]: layout, source_duration_seconds: duration },
+        relation: { method: name, ...finalLayout },
+        metadata: { [name]: finalLayout, source_duration_seconds: duration },
         saveCheckpoint: ctx.saveCheckpoint,
-        checkpointFor: (id, size) => ({ object_id: id, size_bytes: size, [name]: layout }),
+        checkpointFor: (id, size) => ({ object_id: id, size_bytes: size, [name]: finalLayout }),
     });
     d.cleanupWork(job.id);
-    return { source_id: src.id, method: name, object_id: made.id, size_bytes: made.size, [name]: layout };
+    return { source_id: src.id, method: name, object_id: made.id, size_bytes: made.size, [name]: finalLayout };
 }
 
 /** The old path: one fast seek per frame over the source itself. A source with no timeline uses it. */
@@ -181,6 +198,7 @@ async function runSeekSprite(job, ctx, src, p) {
     if (meta.video === false) throw new JobError('no_video', 'The source has no video track', { permanent: true });
     const layout = p.times ? framesLayout(duration, p) : spriteLayout(duration, p);
     const dir = d.workDir(job.id);
+    const black = loadBlack(dir);
     const tile = tileFilter(layout);
     for (let i = 0; i < layout.count; i++) {
         if (ctx.signal.aborted) throw ctx.signal.reason || new Error('aborted');
@@ -189,9 +207,9 @@ async function runSeekSprite(job, ctx, src, p) {
         const at = sampleAt(layout, duration, i);
         const r = await d.ffmpeg(['-y', '-nostdin', '-v', 'error', ...d.inputArgs(source), '-ss', String(Math.max(0, at).toFixed(3)), '-i', source.input,
             '-frames:v', '1', '-vf', tile, '-q:v', '5', frame], { signal: ctx.signal, timeoutMs: 5 * 60 * 1000 });
-        if (!r.ok || !d.existing(frame)) await blackTile(frame, layout, ctx);
+        if (!r.ok || !d.existing(frame)) { await blackTile(frame, layout, ctx); markBlack(dir, black, i); }
     }
-    return finishSprite({ src, job, ctx, dir, layout, duration });
+    return finishSprite({ src, job, ctx, dir, layout, duration, black });
 }
 
 /** `length` bytes at `offset` of a local file, or null (short read, gone). */
@@ -292,6 +310,7 @@ async function runTimelineSprite(job, ctx, src, p, rows, segs) {
     if (!(duration > 0)) throw new JobError('no_duration', 'The timeline has no duration to spread frames over', { permanent: true });
     const layout = p.times ? framesLayout(duration, p) : spriteLayout(duration, p);
     const dir = d.workDir(job.id);
+    const black = loadBlack(dir);
     // Each init segment is read once and prepended to the pieces that decode with it; a media segment alone is not
     // playable. A materialized clip's edges name their own init (initRowFor), the interior uses the seq 0 init.
     const initBodies = new Map();
@@ -353,10 +372,10 @@ async function runTimelineSprite(job, ctx, src, p, rows, segs) {
                 }
             }
             if (ok) decoded++;
-            else await blackTile(frame, layout, ctx);
+            else { await blackTile(frame, layout, ctx); markBlack(dir, black, i); }
         }
         if (!decoded) throw new JobError('segment_unreadable', 'No frame could be read from the timeline segments; a retry reads the durable copies', { retryAfterS: 1800 });
-        return await finishSprite({ src, job, ctx, dir, layout, duration });
+        return await finishSprite({ src, job, ctx, dir, layout, duration, black });
     } finally {
         // However the run ends (abort, ffmpeg, no_video), the pieces go: hundreds of MB must not be left behind.
         // The frame checkpoints stay for a retry.

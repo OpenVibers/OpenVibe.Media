@@ -247,9 +247,9 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         const preview = previews && !state.private ? await previews(state.object, principal, state).catch(() => null) : null;
         return { object_id: id, revision: Number(h.revision), snapshot_at: UTC(Date.parse(h.snapshot_at)), ...summaryWithMarkers,
             hls: manifestUrl ? { url: manifestUrl } : null,
-            // The sprite layouts this admits: at least one frame per 2 s by construction, and
-            // one tile is still a useful hover stop hours apart on a long recording (08:26).
-            thumbnails: preview?.vtt_url && preview.interval_seconds >= 1 && preview.interval_seconds <= 3600 ? preview : null };
+            // The pinned contract (Contracts media/timeline.v1.json, 08:48): an https
+            // vtt_url and a 5-10 s nominal interval -- anything else is not advertised.
+            thumbnails: preview?.vtt_url && /^https:\/\//.test(preview.vtt_url) && preview.interval_seconds >= 5 && preview.interval_seconds <= 10 ? preview : null };
     }
 
     async function asset(id, epoch, leaf, principal) {
@@ -298,8 +298,10 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         const state = await view(id, principal);
         if (state.private) throw missing();
         const sp = await storyboardSource.spriteOf(state.object.id).catch(() => null);
-        if (!sp) throw missing();
-        return storyboardSource.vttFor(state.object.id, sp.layout);
+        const plan = sp && storyboardSource.planOf(sp.layout);
+        if (!sp || !plan) throw missing();
+        if (!(await storyboardSource.spriteReadable(state.object.id))) throw missing();
+        return storyboardSource.vttFor(state.object.id, sp.layout, plan);
     }
     async function sprite(id, principal) {
         if (!config.enabled) throw missing();
