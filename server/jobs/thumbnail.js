@@ -47,11 +47,146 @@ async function validate({ appId, obj, params }) {
     return t;
 }
 
+function isRemoteRow(v) {
+    return String((v && v.storage_provider) || 'local').toLowerCase() !== 'local' || Boolean(v && v.storage_key);
+}
+
+/** A source row the health scan has not marked empty or gone. */
+const healthOk = (v) => !['zero_byte', 'missing_file'].includes(String((v && v.health_status) || ''));
+/** A present local file with any bytes; too-small files still queue when no sibling is usable. */
+function fileSize(file) {
+    try { const st = fs.statSync(file); return st.isFile() ? st.size : 0; } catch { return 0; }
+}
+const fileUsable = (file) => fileSize(file) > 0;
+/** The identity of the bytes on disk (not just their length), so a same-size replacement is a new source. */
+function fileFingerprint(file) {
+    try {
+        const st = fs.statSync(file, { bigint: true });
+        if (!st.isFile()) return 'none';
+        return `${st.size}:${st.ino}:${st.mtimeNs}:${st.ctimeNs}`;
+    } catch { return 'none'; }
+}
+/** What was actually checked for a source: row, kind, and the file or stored object version. Lets a healed or replaced
+ *  source clear an old skip. A remote copy is identified by its provider ETag/version (a same-key, same-size replacement
+ *  changes it), falling back to the resolved path when the provider cannot be asked. */
+async function fingerprint(resolved, row) {
+    if (!row || row.id == null) return null;
+    const id = Number(row.id);
+    const src = resolved && resolved.source;
+    if (!src) return `${id}:none:0`;
+    if (src.kind === 'file') return `${id}:file:${fileFingerprint(src.value)}`;
+    const storage = require('../vod/vod-storage');
+    const provider = String(src.provider || row.storage_provider || 'local').toLowerCase();
+    const key = src.key ? String(src.key) : (row.storage_key ? String(row.storage_key) : (provider !== 'local' ? storage.keyForVod(row) : ''));
+    // No ETag/version from the provider (failed HEAD, missing client/object) is unknown, never a guessed generation:
+    // a transient HEAD failure must not look like a replacement, nor its recovery look like a new one.
+    let version = 'unknown';
+    if (provider !== 'local' && key && typeof storage.headObject === 'function') {
+        try { const head = await storage.headObject(provider, key); if (head && head.etag != null) version = `${String(head.etag)}:${Number(head.size) || 0}`; } catch { /* unknown */ }
+    }
+    return `${id}:${src.kind || ''}:${provider}:${key}:${version}`;
+}
+/** The usable source for a thumbnail: the row's own file/remote copy, or a surviving part of the same recording. */
+async function resolveSource(kind, row, target, virtual) {
+    if (kind === 'clip' && !virtual && row.file_path && healthOk(row) && fileUsable(row.file_path)) return { source: { kind: 'file', value: row.file_path }, row };
+    const storage = require('../vod/vod-storage');
+    let tinyDirect = null;
+    const direct = await storage.resolveMediaSource(target);
+    if (direct) {
+        if (direct.kind === 'file' ? healthOk(target) && fileUsable(direct.value) : healthOk(target)) {
+            const bytes = direct.kind === 'file' ? fileSize(direct.value) : Number(target.file_size);
+            // A tiny original does not win over a healthy sibling part; keep it as the fallback the job reports.
+            if (!(bytes > 0 && bytes < TOO_SMALL_FOR_A_FRAME)) return { source: direct, row: target };
+            tinyDirect = { source: direct, row: target };
+        }
+    }
+    // A clip's window belongs to its own file. Never treat a sibling recording part as the clip's VOD source: a
+    // materialized clip would use its own id as a VOD id, and a virtual clip would seek to the wrong place.
+    let remotePart = null;
+    if (kind !== 'clip') {
+        // A missing or zero-byte original (local or R2) may still have a healthy sibling part; keep looking before giving up.
+        const rows = await db.all(`SELECT v.id, v.object_id, v.app_id, v.file_path, v.file_size, v.health_status, v.storage_provider, v.storage_key, v.is_recording
+            FROM media_recording_parts p JOIN vods v ON v.id = p.vod_id
+            WHERE p.recording_object_id = (SELECT recording_object_id FROM media_recording_parts WHERE vod_id = ?)
+              AND v.app_id = ?`, [Number(target.id), target.app_id]);
+        for (const v of rows) {
+            if (Number(v.id) === Number(target.id) || !healthOk(v)) continue;
+            if (isRemoteRow(v)) {
+                if (!(Number(v.file_size) >= TOO_SMALL_FOR_A_FRAME)) continue;
+                const remote = await storage.resolveMediaSource(v);
+                if (remote) return { source: remote, row: v };
+                if (!remotePart) remotePart = v;
+                continue;
+            }
+            if (!v.file_path) continue;
+            try { if (fs.statSync(v.file_path).size >= TOO_SMALL_FOR_A_FRAME) return { source: { kind: 'file', value: v.file_path }, row: v }; } catch { /* try another part */ }
+        }
+    }
+    if (tinyDirect) return tinyDirect;
+    // A stored R2 copy the row names may fail to presign for now: keep it as a retryable storage source.
+    if (isRemoteRow(target) && healthOk(target)) return { source: { kind: 'remote', value: null }, row: target };
+    if (remotePart) return { source: { kind: 'remote', value: null }, row: remotePart };
+    return null;
+}
+
+async function checkSource(appId, kind, id) {
+    const row = await rowOf(appId, kind, id);
+    if (!row) return { ok: false, message: `${kind} ${id} not found`, notFound: true };
+    if (kind === 'clip' && row.status === 'failed' && !row.file_path && row.vod_id == null) {
+        return { ok: false, message: 'The clip was never cut, so it has no picture' };
+    }
+    const virtual = kind === 'clip' && !row.file_path && row.vod_id != null;
+    let target = row;
+    if (kind === 'clip' && virtual) {
+        target = await db.getVodById(row.vod_id, appId);
+        if (!target) return { ok: false, message: `The clip's recording (vod ${row.vod_id}) is gone` };
+    }
+    const resolved = await resolveSource(kind, row, target, virtual);
+    if (resolved) return { ok: true, source: resolved.source, sourceId: resolved.row && resolved.row.id != null ? Number(resolved.row.id) : null, sourceSig: await fingerprint(resolved, resolved.row) };
+    if (target.health_status === 'zero_byte') return { ok: false, message: 'The recording is empty (0 bytes)' };
+    if (target.health_status === 'missing_file') return { ok: false, message: 'The recording is missing' };
+    const localPath = kind === 'clip' && !virtual ? (row.file_path || null) : (target.file_path || null);
+    let localSize = null;
+    if (localPath) {
+        try { localSize = fs.statSync(localPath).size; } catch { localSize = null; }
+    }
+    if (localSize === 0) return { ok: false, message: 'The media file is empty (0 bytes)' };
+    return { ok: false, message: 'Media file unavailable' };
+}
+
 async function run(job) {
+    try { return await runInner(job); } catch (err) {
+        if (err && err.code === 'media_unavailable') {
+            let kind = null, id = null;
+            try { ({ kind, id } = targetOf(null, job.params)); } catch { /* keep the reason */ }
+            const out = { skipped: true, reason: 'media_unavailable', message: err.message, kind, id };
+            if (err.sourceId != null) out.source_id = Number(err.sourceId);
+            if (err.sourceSig != null) out.source_sig = String(err.sourceSig);
+            return out;
+        }
+        throw err;
+    }
+}
+
+async function runInner(job) {
     const { kind, id } = targetOf(null, job.params);
     const row = await rowOf(job.app_id, kind, id);
     if (!row) throw new JobError('not_found', `${kind} ${id} not found`, { permanent: true });
     const thumbService = require('../thumbnails/thumbnail-service');
+    let failedSourceId = row && row.id != null ? Number(row.id) : null;
+    let failedSourceSig = await fingerprint(null, row);
+    const unavailable = (message) => {
+        const err = new JobError('media_unavailable', message, { permanent: true, status: 404 });
+        err.sourceId = failedSourceId;
+        if (failedSourceSig != null) err.sourceSig = failedSourceSig;
+        return err;
+    };
+    const generationFailed = (message) => {
+        const err = new JobError('generate_failed', message);
+        err.sourceId = failedSourceId;
+        if (failedSourceSig != null) err.sourceSig = failedSourceSig;
+        return err;
+    };
     // A recording the health scan found empty or gone has no frame to take (five such VODs failed as
     // generate_failed on 2026-09-23: ffmpeg was run on 0-byte files and Live got a 500).
     // A virtual clip has no file: its frame comes from its VOD (five such clips failed every page view as
@@ -61,42 +196,49 @@ async function run(job) {
     // wrote a file). Refuse only a failed clip with no file AND no recording to read (clips 495-498 of VOD 6010,
     // 2026-10-27: their window lies in the recording's damaged end).
     if (kind === 'clip' && row.status === 'failed' && !row.file_path && row.vod_id == null) {
-        throw new JobError('media_unavailable', 'The clip was never cut, so it has no picture', { permanent: true, status: 404 });
+        throw unavailable('The clip was never cut, so it has no picture');
     }
     const virtual = kind === 'clip' && !row.file_path && row.vod_id != null;
     const recording = virtual ? await db.getVodById(row.vod_id, job.app_id) : (kind === 'vod' ? row : null);
-    if (virtual && !recording) throw new JobError('media_unavailable', `The clip's recording (vod ${row.vod_id}) is gone`, { permanent: true, status: 404 });
-    if (recording && ['zero_byte', 'missing_file'].includes(recording.health_status)) {
-        throw new JobError('media_unavailable', `The recording is ${recording.health_status === 'zero_byte' ? 'empty (0 bytes)' : 'missing'}`, { permanent: true, status: 404 });
+    if (virtual && !recording) throw unavailable(`The clip's recording (vod ${row.vod_id}) is gone`);
+    const resolved = await resolveSource(kind, row, virtual ? recording : row, virtual);
+    const sourceRow = resolved ? resolved.row : recording;
+    if (sourceRow && sourceRow.id != null) failedSourceId = Number(sourceRow.id);
+    failedSourceSig = await fingerprint(resolved, sourceRow || row);
+    if (sourceRow && ['zero_byte', 'missing_file'].includes(sourceRow.health_status)) {
+        throw unavailable(`The ${sourceRow === recording ? 'recording' : 'source part'} is ${sourceRow.health_status === 'zero_byte' ? 'empty (0 bytes)' : 'missing'}`);
     }
-    // The size the row recorded, wherever the file lives now: VOD 1803 (526 bytes) is on R2, where the local size check
-    // below never runs, and its job failed as retryable on every page that showed it (109 times on 2026-11-02).
-    const recordedSize = Number((recording || row).file_size);
+    const source = resolved && resolved.source;
+    let sourceFileSize = null;
+    if (source && source.kind === 'file') {
+        try { const st = fs.statSync(source.value); sourceFileSize = st.isFile() ? st.size : 0; } catch { sourceFileSize = 0; }
+    }
+    // Local checked files answer with the bytes actually on disk; only rows whose copy is remote rely on the recorded size
+    // (VOD 1803: 526 bytes on R2, where no local file exists; asked for a picture 109 times on 2026-11-02).
+    const recordedSize = sourceFileSize != null ? sourceFileSize : Number((sourceRow || row).file_size);
     if (Number.isFinite(recordedSize) && recordedSize > 0 && recordedSize < TOO_SMALL_FOR_A_FRAME) {
         // A recording of a few hundred bytes is a header and nothing else: rated empty, so lists, players and this
         // backfill stop offering it (12-11: VODs 1801 and 1803, 526 bytes each, were asked for a picture six times a day).
-        if (recording && kind === 'vod' && !virtual && recording.health_status !== 'zero_byte') {
+        if (recording && kind === 'vod' && !virtual && sourceRow && Number(sourceRow.id) === Number(recording.id) && recording.health_status !== 'zero_byte') {
             try { await db.updateVodHealth(recording.id, { status: 'zero_byte', issues: [`file is ${recordedSize} bytes: too small to hold a frame`] }); } catch { /* the job still answers unavailable */ }
         }
-        throw new JobError('media_unavailable', `The media file is too small to hold a picture (${recordedSize} bytes)`, { permanent: true, status: 404 });
+        throw unavailable(`The media file is too small to hold a picture (${recordedSize} bytes)`);
     }
     // A recording ffmpeg could draw no frame from three times this week will not give one on the fourth try (VOD 6030,
     // 907 KB on B2 with a clean health scan: 47 failed jobs in two days). It is answered as unavailable (404), which the
     // callers keep for a long while, instead of a 500 that every page asks about again.
-    if (await failedBefore(job.app_id, kind, id) >= GIVE_UP_AFTER) {
-        throw new JobError('media_unavailable', `No frame could be drawn from this ${kind} (${GIVE_UP_AFTER} tries this week)`, { permanent: true, status: 404 });
+    if (await failedBefore(job.app_id, kind, id, failedSourceSig) >= GIVE_UP_AFTER) {
+        throw unavailable(`No frame could be drawn from this ${kind} (${GIVE_UP_AFTER} tries this week)`);
     }
-    let source = null;
-    if (kind === 'clip' && row.file_path && require('fs').existsSync(row.file_path)) source = { kind: 'file', value: row.file_path };
-    else source = await require('../vod/vod-storage').resolveMediaSource(virtual ? recording : row);
-    if (!source) throw new JobError('media_unavailable', 'Media file unavailable', { permanent: true, status: 404 });
+    if (!source) throw unavailable('Media file unavailable');
+    // A remote copy that could not be presigned right now is a temporary storage failure: retryable, not a permanent skip.
+    if (source.kind === 'remote') throw new JobError('storage_unavailable', 'The stored copy could not be reached right now', { status: 503 });
     if (source.kind === 'file') {
-        let size = 0;
-        try { size = require('fs').statSync(source.value).size; } catch { size = 0; }
-        if (!size) throw new JobError('media_unavailable', 'The media file is empty (0 bytes)', { permanent: true, status: 404 });
+        const size = sourceFileSize == null ? 0 : sourceFileSize;
+        if (!size) throw unavailable('The media file is empty (0 bytes)');
         // A few hundred bytes hold a container header and no frame (VOD 1803: 526 bytes for "51 seconds", health "ok"):
         // ffmpeg fails every time, and a retryable failure had every page that shows it ask again (2026-11-02).
-        if (size < TOO_SMALL_FOR_A_FRAME) throw new JobError('media_unavailable', `The media file is too small to hold a picture (${size} bytes)`, { permanent: true, status: 404 });
+        if (size < TOO_SMALL_FOR_A_FRAME) throw unavailable(`The media file is too small to hold a picture (${size} bytes)`);
     }
     // An audio-only source (a browser broadcast with no camera, Media#240) has no frame to take. Its picture is the
     // streamer's avatar card, made once here and stored like any thumbnail, and the row is marked audio_only. This used
@@ -105,7 +247,7 @@ async function run(job) {
         const url = kind === 'vod'
             ? await thumbService.generateVodThumbnail(id, source.value, { audioOnly: true })
             : await thumbService.generateClipThumbnail(id, source.value, { audioOnly: true, ...(virtual ? { seekSeconds: (Number(row.start_time) || 0) + 0.5 } : {}) });
-        if (!url) throw new JobError('generate_failed', 'Failed to make the audio-only picture');
+        if (!url) throw generationFailed('Failed to make the audio-only picture');
         return { url, kind, id, audio_only: true };
     }
     const url = kind === 'vod'
@@ -114,9 +256,9 @@ async function run(job) {
     // A recording the health scan flagged for review that gives no frame is damaged where the frame was taken (VOD 6013,
     // 2026-10-27: no duration, VP9 data ffmpeg cannot decode): that is not going to change by asking again.
     if (!url && recording && recording.health_status === 'needs_review') {
-        throw new JobError('media_unavailable', 'The recording is damaged where a frame would be taken (its health scan flagged it for review)', { permanent: true, status: 404 });
+        throw unavailable('The recording is damaged where a frame would be taken (its health scan flagged it for review)');
     }
-    if (!url) throw new JobError('generate_failed', 'Failed to generate thumbnail');
+    if (!url) throw generationFailed('Failed to generate thumbnail');
     return { url, kind, id };
 }
 
@@ -126,12 +268,25 @@ const TOO_SMALL_FOR_A_FRAME = 1024;
 const GIVE_UP_AFTER = 3;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
-/** This recording's thumbnail jobs that failed to draw a frame (generate_failed) in the last week. */
-async function failedBefore(appId, kind, id) {
+/** This recording's thumbnail jobs that failed to draw a frame (generate_failed) in the last week, for one verified
+ *  source generation when sourceSig is given: failures of an older/replaced source never exhaust a replacement. */
+async function failedBefore(appId, kind, id, sourceSig = null) {
     const since = new Date(Date.now() - WEEK_MS).toISOString().replace('T', ' ').slice(0, 19);
-    const r = await db.get(`SELECT COUNT(*) AS n FROM media_jobs WHERE job_type = 'thumbnail.regenerate' AND status = 'failed'
+    const rows = await db.all(`SELECT result FROM media_jobs WHERE job_type = 'thumbnail.regenerate' AND status = 'failed'
         AND error_code = 'generate_failed' AND app_id = ? AND params = ? AND created_at > ?`, [appId, JSON.stringify({ kind, id }), since]);
-    return Number((r && r.n) || 0);
+    if (sourceSig == null) return rows.length;
+    const want = String(sourceSig);
+    // Unknown remote proof (a failed HEAD) is not a verified generation: it never consumes the give-up budget.
+    if (want.endsWith(':unknown')) return 0;
+    let n = 0;
+    for (const r of rows) {
+        let result = null;
+        try { result = typeof r.result === 'string' ? JSON.parse(r.result) : r.result; } catch { /* no provenance */ }
+        if (!result || result.source_sig == null) continue;
+        const sig = String(result.source_sig);
+        if (sig === want && !sig.endsWith(':unknown')) n++;
+    }
+    return n;
 }
 
 // ── Missing-picture backfill (due based, small batches) ──────
@@ -174,19 +329,41 @@ function hasPicture(row) {
 
 /** This item's latest thumbnail job (any status), for the due time. */
 async function lastAttempt(appId, kind, id) {
-    return await db.get(`SELECT status, error_code, created_at FROM media_jobs
+    return await db.get(`SELECT status, error_code, result, created_at FROM media_jobs
         WHERE app_id = ? AND job_type = ? AND params::jsonb ->> 'kind' = ? AND params::jsonb ->> 'id' = ?
         ORDER BY created_at DESC, id DESC LIMIT 1`, [appId, TYPE, kind, String(id)]);
 }
 
 /** The earliest moment the next attempt may run; Infinity while one is queued or running. */
-function dueAt(last) {
+function dueAt(last, sourceId = null, sourceSig = null) {
     if (!last) return 0;
     if (last.status === 'queued' || last.status === 'running') return Infinity;
+    const result = typeof last.result === 'string' ? (() => { try { return JSON.parse(last.result); } catch { return null; } })() : last.result;
+    const skippedUnavailable = (result && result.reason === 'media_unavailable') || (last.status === 'failed' && last.error_code === 'media_unavailable');
+    // A skip is tied to the source that was unusable, not the whole recording: a sibling, or a healed replacement, that
+    // becomes usable later is checked.
+    if (skippedUnavailable) {
+        // An entry from before provenance was recorded is revalidated once (bounded by the sweep's batch/candidate
+        // window); its new result carries the source identity, so a genuinely dead source then stays skipped.
+        const failed = result && result.source_id != null ? Number(result.source_id) : null;
+        const failedSig = result && result.source_sig != null ? String(result.source_sig) : null;
+        if (failed == null || failedSig == null) return 0;
+        if (sourceId == null || sourceSig == null) return Infinity;
+        if (Number(sourceId) !== failed) return 0;
+        // Missing remote proof is unknown on either side: an unknown version is never a terminal skip. A flaky HEAD
+        // and its recovery do not look like a new source (no immediate retry), but the sweep revalidates after the
+        // normal failed delay, so a later read that proves new bytes are available can still be used.
+        if (failedSig.endsWith(':unknown') || String(sourceSig).endsWith(':unknown')) {
+            const at = dbTimeMs(last.created_at);
+            return (Number.isFinite(at) ? at : 0) + RETRY_FAILED_MS;
+        }
+        if (failedSig !== String(sourceSig)) return 0;
+        return Infinity;
+    }
     const at = dbTimeMs(last.created_at);
     if (!Number.isFinite(at)) return 0;
     if (last.status === 'failed') {
-        return at + (last.error_code === 'media_unavailable' || last.error_code === 'no_video' ? RETRY_UNAVAILABLE_MS : RETRY_FAILED_MS);
+        return at + (last.error_code === 'no_video' ? RETRY_UNAVAILABLE_MS : RETRY_FAILED_MS);
     }
     return at + RETRY_SUCCEEDED_MS;
 }
@@ -220,13 +397,17 @@ async function sweepKind(app, kind, { now, batch, minAgeMs }) {
     const cursorKeyFor = kind === 'vod' ? cursorKey(app) : `thumbnail_backfill.clips.${app}`;
     const cursor = Number(await db.getSetting(cursorKeyFor)) || 0;
     const rows = kind === 'vod'
-        ? await db.all(`SELECT id, created_at, thumbnail_url FROM vods
-            WHERE app_id = ? AND (is_public = 1 OR visibility IN ('public', 'unlisted'))
-              AND COALESCE(is_recording, 0) = 0 AND COALESCE(clips_only, 0) = 0
-              AND (file_path IS NOT NULL OR object_id IS NOT NULL)
-              AND COALESCE(health_status, '') NOT IN ('missing_file', 'zero_byte')
-              AND id < ?
-            ORDER BY id DESC LIMIT ?`, [app, cursor || '9223372036854775807', CANDIDATE_WINDOW])
+        ? await db.all(`SELECT v.id, v.created_at, v.thumbnail_url FROM vods v
+            WHERE v.app_id = ? AND (v.is_public = 1 OR v.visibility IN ('public', 'unlisted'))
+              AND COALESCE(v.is_recording, 0) = 0 AND COALESCE(v.clips_only, 0) = 0
+              AND (v.file_path IS NOT NULL OR v.object_id IS NOT NULL)
+              AND (COALESCE(v.health_status, '') NOT IN ('missing_file', 'zero_byte')
+                OR EXISTS (SELECT 1 FROM media_recording_parts p
+                    JOIN media_recording_parts sib ON sib.recording_object_id = p.recording_object_id AND sib.vod_id <> p.vod_id
+                    JOIN vods sv ON sv.id = sib.vod_id AND sv.app_id = v.app_id
+                    WHERE p.vod_id = v.id AND COALESCE(sv.health_status, '') NOT IN ('missing_file', 'zero_byte')))
+              AND v.id < ?
+            ORDER BY v.id DESC LIMIT ?`, [app, cursor || '9223372036854775807', CANDIDATE_WINDOW])
         : await db.all(`SELECT id, created_at, thumbnail_url FROM clips
             WHERE app_id = ? AND (is_public = 1 OR visibility IN ('public', 'unlisted'))
               AND (file_path IS NOT NULL OR vod_id IS NOT NULL)
@@ -245,10 +426,19 @@ async function sweepKind(app, kind, { now, batch, minAgeMs }) {
         const created = dbTimeMs(row.created_at);
         if (Number.isFinite(created) && now - created < minAgeMs) continue;   // finalize/cut may still make it
         const last = await lastAttempt(app, kind, row.id);
-        if (dark && last && !['failed', 'queued', 'running'].includes(last.status)) continue;
+        if (dark && last && last.status === 'succeeded') {
+            // Only a successful draw (a frame produced) stops a dark picture being redone; a skipped job drew nothing
+            // (media_unavailable) and a cancelled or failed try produced nothing, so its source is checked again.
+            let lastResult = null;
+            try { lastResult = typeof last.result === 'string' ? JSON.parse(last.result) : last.result; } catch { /* legacy draw */ }
+            if (!(lastResult && lastResult.skipped === true)) continue;
+        }
         missing++;
-        if (now < dueAt(last)) continue;
+        if (last && (last.status === 'queued' || last.status === 'running')) continue;
         try {
+            const source = await checkSource(app, kind, row.id);
+            if (!source.ok) continue;
+            if (now < dueAt(last, source.sourceId, source.sourceSig)) continue;
             const out = await require('./queue').enqueue({
                 appId: app, type: TYPE, params: { kind, id: row.id },
                 dedupeActive: true, createdBy: 'system:thumbnail-backfill',
@@ -270,6 +460,7 @@ module.exports = {
     spec: { lane: 'light', maxAttempts: 2, timeoutMs: 2 * 60 * 1000, needsObject: false, backoffS: () => 20, validate, run },
     targetOf,
     failedBefore,
+    checkSource,
     GIVE_UP_AFTER,
     sweepMissing,
     hasPicture,

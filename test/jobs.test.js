@@ -262,8 +262,8 @@ const http = require('http');
         assert.deepStrictEqual([thumbDone.has_result, thumbDone.object_id], [true, tj.object_id]);
         assert.ok(!JSON.stringify(await jobPayloads(tj.id)).includes('/t/vod-1'), 'a thumbnail URL (of a VOD that may be private) stays out of the event');
         r = await call('POST', '/api/v1/live/thumbnails/vod/2');
-        assert.deepStrictEqual([r.status, r.body.error], [404, 'Media file unavailable'], 'no media is still a 404');
-        assert.strictEqual((await queue.get(r.body.job_id)).error_code, 'media_unavailable');
+        assert.deepStrictEqual([r.status, r.body.error, r.body.code], [404, 'Media file unavailable', 'media.unavailable'], 'no media is still a 404');
+        assert.strictEqual(r.body.job_id, undefined, 'the missing source is refused before queuing: no job is made');
         // A legacy no_video failure does not block the new avatar card (R4): the route asks again and makes one.
         await conn.prepare("INSERT INTO vods (id, app_id, user_id, title, file_path, is_public, duration_seconds) OVERRIDING SYSTEM VALUE VALUES (3, 'live', 5, 'C', ?, 1, 60) RETURNING id").run(path.join(process.env.VOD_PATH, 'rec-1.webm'));
         await require('../server/objects/model').sync('vod', 3);

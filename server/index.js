@@ -32,7 +32,7 @@ const { createPgTelemetrySink, startTelemetryRetention } = require('openvibe-sdk
 const config = require('./config');
 const db = require('./db/database');
 const auth = require('./auth');
-const { createIndexNow } = require('openvibe-shared/indexnow');
+const { createIndexNow, KEY_RE } = require('openvibe-shared/indexnow');
 
 // Tests take the app and the server once the boot has finished: require('./server/index.js').ready.
 const ready = (async () => {
@@ -134,14 +134,16 @@ const ready = (async () => {
     // which no-ops while disabled.
     let indexnow;
     try {
-        indexnow = createIndexNow({ host: config.publicUrl, key: config.indexnow.key });
+        indexnow = createIndexNow({ host: config.publicUrl, key: config.indexnow.key, cooldownMs: 0 }); // transitions are rare; the sitemap pings on each indexable one (02:37)
     } catch (err) {
         console.warn(`[IndexNow] disabled: ${err.message}`);
         indexnow = createIndexNow({ host: config.publicUrl, key: '' });
     }
     app.locals.indexnow = indexnow;
     require('./indexnow-notify').use(indexnow);
-    if (indexnow.enabled) app.use(indexnow.keyFile);
+    // Mount on the key itself, not on `enabled`: enabled also goes false while sending is
+    // silenced (NODE_ENV=test, drills), and the key file is public in both (the indexnow test).
+    if (indexnow.enabled || KEY_RE.test(config.indexnow.key || '')) app.use(indexnow.keyFile);
 
     // ── Visitor sign-in (OAuth client `media` on the Network; same module as Community/Tools) ──
     // Host-only cookies on openvibe.media. No new dependency: cookies are parsed here.
@@ -335,16 +337,28 @@ const ready = (async () => {
     app.use('/api/v1/:app/watch', require('./watch-routes'));
     app.use('/api/v1/:app/vods', require('./vod/routes'));
     app.use('/api/v1/:app/recordings', require('./vod/recordings').router);
+    // On-demand WebP frame evidence for completed Media video objects (VODs, clips, native videos). Active live
+    // recordings and live DVR asset leaves call next() so the live timeline frame routes mounted just below take them
+    // first and hover previews keep working.
+    app.use(require('./frames/routes').createRoutes({ enabled: !drill.enabled }));
     const timeline = require('./timelines/runtime').createRuntime({
         config, recorder: require('./vod/recorder'),
         enabled: !drill.enabled && process.env.MEDIA_TIMELINE_ENABLED === '1',
     });
     app.locals.timelineService = timeline.service;
     app.use(timeline.routes);
+    // Generic side-effect-free object access (used by AI screenshots, frames, audio and Live's transcript source) is
+    // independent of the transcript API switch: disabling transcripts must never break generic Media reads.
+    const transcriptRoutes = require('./transcripts/routes');
+    app.use(transcriptRoutes.createAccessRoutes({ enabled: !drill.enabled }));
+    // Subtitles/transcripts for any public media object (plan-media-brain §3): JSON, .vtt and .srt through the owning
+    // app's transcript source, under the same object access policy as timelines. Read-only; disabled in a drill.
+    app.use(transcriptRoutes.createRoutes({ enabled: !drill.enabled && process.env.MEDIA_TRANSCRIPT_API_ENABLED !== '0' }));
     timeline.publisher.start();
     if (!drill.enabled && process.env.MEDIA_TIMELINE_ENABLED === '1' && process.env.MEDIA_BROADCAST_READ_ENABLED === '1') {
         const broadcastReads = require('./broadcasts/read-routes');
-        app.use(broadcastReads.createRoutes({ verify: userAuthClient.verify, origin: new URL(config.publicUrl).origin, enabled: broadcastReads.enabledBy(process.env),
+        app.use(broadcastReads.createRoutes({ verify: userAuthClient.verify, delegatedVerify: userAuthClient.verifyDelegated,
+            origin: new URL(config.publicUrl).origin, enabled: broadcastReads.enabledBy(process.env),
             eventSecret: process.env.MEDIA_BROADCAST_EVENTS_SECRET || null }));
     }
     app.use('/api/v1/:app/clips', require('./vod/clips-routes'));

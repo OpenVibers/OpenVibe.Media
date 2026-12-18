@@ -386,6 +386,9 @@ router.get('/:id/signed-url', tenantAuth({ verb: 'read' }), async (req, res) => 
     res.json(require('../objects/signing').signedMediaUrl('vod', vod.id, req.query.ttl));
 });
 
+// Live's read-only resolution path is separate from ordinary VOD detail read-repair.
+router.get('/:id/rundown-authority', ...require('./rundown-authority'));
+
 // ── Get VOD meta ─────────────────────────────────────────────
 router.get('/:id', tenantAuth({ verb: 'read', allowUser: true }), async (req, res) => {
     const frames = req.query.fresh === '1' && req.query.frames === '1';

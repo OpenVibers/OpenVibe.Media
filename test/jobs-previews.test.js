@@ -20,6 +20,7 @@ const { spawnSync } = require('child_process');
     process.env.PASTES_PATH = dir('pastes');
     process.env.OBJECTS_PATH = dir('objects');
     process.env.MEDIA_JOBS_POLL_MS = '50';
+    process.env.MEDIA_HLS_ENABLED = '1';   // the timeline sprite path (08:58 retry scenario); row-less sources still seek
     process.env.MEDIA_INVARIANT_SCAN_HOURS = '0';
     process.env.MEDIA_UPLOAD_MIN_FREE_MB = '0';
     const stub = http.createServer((req, res) => {
@@ -150,6 +151,62 @@ const { spawnSync } = require('child_process');
 
         assert.strictEqual(JSON.stringify([await model.getObject(vodObj), await model.listLocations(vodObj)]), before, 'the source is untouched');
         assert.strictEqual(fs.readdirSync(path.join(process.env.OBJECTS_PATH, '.jobs')).length, 0, 'work directories are removed');
+
+        // A retry must not count its own black placeholders as decoded frames (08:58):
+        // segment bytes that will not decode fail every attempt -- never an all-placeholder
+        // sprite. Attempt 2 runs the same job (same work dir) with its retry made due.
+        {
+            const packaged = require('../server/objects/timeline');
+            const garbFile = path.join(process.env.OBJECTS_PATH, 'garbage-seg.mp4');
+            fs.writeFileSync(garbFile, Buffer.alloc(8192, 7));
+            const sha = require('node:crypto').createHash('sha256').update(fs.readFileSync(garbFile)).digest('hex');
+            const garbObj = await native(av, 'video/mp4');
+            const grow = (seq, start, end) => ({ seq, name: packaged.segmentName(seq), start_ms: start, end_ms: end, keyframe_ms: seq ? start : null,
+                key: `med_FIXTURE/garb/${packaged.segmentName(seq)}`, local_path: garbFile, durable_provider: null, packed_object_id: null, byte_offset: null,
+                byte_length: 8192, sha256: sha, durability: 'local' });
+            await packaged.replace(garbObj, 'source', [grow(0, 0, 0), grow(1, 0, 20000)]);
+            const gj = await call('POST', '/api/v2/live/jobs', { body: { type: 'object.sprite', object_id: garbObj, params: { frames: 4, columns: 2 } } });
+            assert.strictEqual(gj.status, 202, JSON.stringify(gj.body));
+            const g1 = await waitFor(async () => { const j = await queue.get(gj.body.job.id); return j && j.error_code === 'segment_unreadable' ? j : null; });
+            assert.ok(g1, 'attempt 1 fails segment_unreadable on undecodable segments');
+            await conn.prepare('UPDATE media_jobs SET run_after = NULL WHERE id = ?').run(gj.body.job.id);
+            const g2 = await waitFor(async () => { const j = await queue.get(gj.body.job.id); return j && j.attempts >= 2 && j.status === 'queued' && j.error_code === 'segment_unreadable' ? j : null; });
+            assert.ok(g2, 'attempt 2 fails the same way instead of publishing its placeholders as decoded');
+            assert.ok(!(await model.getVariant(garbObj, 'sprite')), 'no all-placeholder sprite was adopted');
+
+            // The placeholders were not mistaken for recovered frames (09:32): a decode
+            // that writes no new frame (ffmpeg can exit 0 into a garbage tail) must not
+            // clear a black mark. Every slot stays black-marked, none decoded, no temps.
+            const gdir = require('../server/jobs/derive').workDir(gj.body.job.id);
+            const gcount = spriteLayout(6, { frames: 4, columns: 2, tile_width: 160 }).count;
+            assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(gdir, 'black-tiles.json'), 'utf8')), [...Array(gcount).keys()], 'black marks survive the retry');
+            assert.ok(!fs.existsSync(path.join(gdir, 'decoded-tiles.json')) || JSON.parse(fs.readFileSync(path.join(gdir, 'decoded-tiles.json'), 'utf8')).length === 0, 'no slot marked decoded by a phantom recovery');
+            assert.ok(!fs.readdirSync(gdir).some((n) => n.includes('.try.')), 'no decode temp files left behind');
+        }
+        // The seek path gates the same way (08:58): a source ffmpeg cannot read at all fails
+        // instead of publishing an all-black sheet.
+        {
+            const junkFile = path.join(process.env.VOD_PATH, 'junk.mp4');
+            fs.writeFileSync(junkFile, 'this is not media at all, just text. '.repeat(120));
+            const junkObj = await model.createObject({ app_id: 'live', owner_user_id: 5, lifecycle_status: 'ready', kind: 'file', mime_type: 'video/mp4', size_bytes: 4096, metadata: { duration_seconds: 20 } });
+            await model.upsertLocation(junkObj, { provider: 'local', key: junkFile, state: 'present', size_bytes: 4096, verified: true });
+            const sj = await call('POST', '/api/v2/live/jobs', { body: { type: 'object.sprite', object_id: junkObj, params: { frames: 4, columns: 2 } } });
+            assert.strictEqual(sj.status, 202, JSON.stringify(sj.body));
+            const sfin = await waitFor(async () => { const j = await queue.get(sj.body.job.id); return j && j.error_code === 'segment_unreadable' ? j : null; });
+            assert.ok(sfin, 'the seek path refuses an all-placeholder sheet instead of publishing it');
+            assert.ok(!(await model.getVariant(junkObj, 'sprite')), 'no sprite adopted from an unreadable source');
+
+            // The media comes back: the SAME job retries and re-samples its black
+            // placeholders (09:21) instead of reusing them forever.
+            fs.copyFileSync(av, junkFile);
+            await conn.prepare('UPDATE media_jobs SET run_after = NULL WHERE id = ?').run(sj.body.job.id);
+            const recovered = await waitFor(async () => { const j = await queue.get(sj.body.job.id); return j && j.status === 'succeeded' ? j : null; }, 60000);
+            assert.ok(recovered, 'the retry of the same job succeeds after the media returns: ' + JSON.stringify(queue.jobPublic(await queue.get(sj.body.job.id))));
+            const adopted = await model.getVariant(junkObj, 'sprite');
+            assert.ok(adopted, 'the recovered retry adopts a sprite');
+            const layout = model.parseJson((await model.getObject(adopted.derived_object_id)).metadata, {}).sprite;
+            assert.ok(!layout.black_tiles || layout.black_tiles.length === 0, 'no placeholder tiles survive the recovery: ' + JSON.stringify(layout));
+        }
 
         worker.stop();
         events._reset();

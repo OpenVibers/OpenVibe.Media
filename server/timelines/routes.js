@@ -52,7 +52,7 @@ function createRoutes({ service, clip = null }) {
         return res.json(payload);
     }));
     router.get('/:objectId/hls.m3u8', read(async (req, res, actor) => {
-        const v = await service.view(req.params.objectId, actor);
+        const v = await service.view(req.params.objectId, actor, { withMarkers: false });
         const playlist = service.manifest(v);
         cors(res, actor);
         return res.type('application/vnd.apple.mpegurl').send(playlist);
@@ -64,6 +64,44 @@ function createRoutes({ service, clip = null }) {
         cors(res, actor);
         return sendBytes(req, res, bytes, leaf.endsWith('.mp4') ? 'video/mp4' : 'video/iso.segment');
     }));
+    router.get('/:objectId/storyboard.vtt', read(async (req, res, actor) => {
+        const vtt = await service.storyboard(req.params.objectId, actor);
+        cors(res, actor);
+        return res.type('text/vtt').send(vtt);
+    }));
+    router.get('/:objectId/sprite.jpg', read(async (req, res, actor) => {
+        const bytes = await service.sprite(req.params.objectId, actor);
+        cors(res, actor);
+        return sendBytes(req, res, bytes, 'image/jpeg');
+    }));
+    const markerFailure = (res, next, err) => {
+        if (res.headersSent) return next(err);
+        if (err?.status === 400) return http.sendProblem(res, 400, err.code || 'timeline.invalid_marker', { detail: err.message || 'Invalid marker' });
+        if (err?.status === 401) return http.sendProblem(res, 401, 'token.invalid', { detail: 'A verified caller is required' });
+        if (err?.status === 404 || err?.status === 403) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Timeline not found' });
+        return http.sendProblem(res, 503, 'timeline.unavailable', { detail: 'Verified timeline media is temporarily unavailable' });
+    };
+    const MARKER_KINDS = new Set(['highlight', 'chapter', 'restart']);
+    router.put('/:objectId/markers/:markerId', (req, res, next) => {
+        Promise.resolve().then(async () => {
+            const actor = await service.markerAuthenticate(req);
+            const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+            if (Object.keys(body).some((k) => k !== 'at_ms' && k !== 'kind')
+                || !Number.isInteger(body.at_ms) || body.at_ms < 0 || body.at_ms > 9007199254740991
+                || !MARKER_KINDS.has(body.kind)) {
+                return http.sendProblem(res, 400, 'timeline.invalid_marker', { detail: 'body must be { at_ms, kind } with at_ms a nonnegative safe integer and kind highlight, chapter or restart' });
+            }
+            const out = await service.setMarker(req.params.objectId, req.params.markerId, { at_ms: body.at_ms, kind: body.kind }, actor);
+            return res.status(out.created ? 201 : 200).json(out);
+        }).catch((err) => markerFailure(res, next, err));
+    });
+    router.delete('/:objectId/markers/:markerId', (req, res, next) => {
+        Promise.resolve().then(async () => {
+            const actor = await service.markerAuthenticate(req);
+            const out = await service.removeMarker(req.params.objectId, req.params.markerId, actor);
+            return res.json(out);
+        }).catch((err) => markerFailure(res, next, err));
+    });
     root.use('/v1/timelines', router);
     root.use('/api/v1/timelines', router);
     const frame = express.Router();

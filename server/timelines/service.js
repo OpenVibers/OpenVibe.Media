@@ -14,6 +14,7 @@ const { missing, uncovered, unavailable, isObjectId, parseId } = require('../cli
 const { exactRows } = require('../clip/utc-window');
 const { MAX_SHEET_MS, matches: matchesFrame } = require('./frames');
 const { isRecording } = require('../vod/recordings');
+const storyboardSource = require('./storyboard');
 
 const UTC = (n) => new Date(n).toISOString();
 const HASH = /^[a-f0-9]{64}$/;
@@ -215,14 +216,25 @@ function createTimelineService({ store, publisher, config, previews = null, fram
         return denied ? null : { rootId: parent.id, offset: Number(physical?.offset_ms || 0), physical };
     }
 
-    async function view(objectId, principal, { frameProjection = false } = {}) {
+    async function view(objectId, principal, { withMarkers = false, frameProjection = false } = {}) {
         if (!config.enabled) throw missing();
         const object = await access.objectFor(objectId, principal);
         const closed = await sourcePolicy(object, principal);
         const frame = frameProjection && frames && !closed ? await frameScope(object, principal) : null;
         const physical = frame?.physical;
-        const indexed = await store.load(physical ? frame.rootId : objectId, physical ? { id: object.id, vodId: physical.vod_id } : null);
-        if (!indexed?.rows?.length) return staticView(object, principal, closed);
+        const indexed = await store.load(physical ? frame.rootId : objectId, physical
+            ? { withMarkers: false, source: { id: object.id, vodId: physical.vod_id } } : { withMarkers });
+        const observedRevision = indexed?.head ? Number(indexed.head.revision) : null;
+        const observedSnapshotAt = indexed?.head?.snapshot_at || null;
+        const observedMarkers = withMarkers && !physical && Array.isArray(indexed?.markers) ? indexed.markers : [];
+        const frameState = { physical: !!physical, frameHead: physical ? indexed?.head : null,
+            frameRoot: frame?.rootId, frameOffset: frame?.offset || 0 };
+        if (physical && !frameState.frameHead) throw missing();
+        if (!indexed?.rows?.length) {
+            if (physical) return { object, rows: [], groups: [], inits: new Map(), growing: true, private: closed,
+                observedRevision, observedSnapshotAt, observedMarkers, ...frameState };
+            return { ...await staticView(object, principal, closed), observedRevision, observedSnapshotAt, observedMarkers, ...frameState };
+        }
         let protectedPart = false;
         const origins = new Map();
         for (const r of indexed.rows) {
@@ -251,27 +263,78 @@ function createTimelineService({ store, publisher, config, previews = null, fram
             next = Number(r.to_ms);
         }
         const growing = physical ? Number(physical.is_recording) === 1 : indexed.head.state !== 'closed';
-        return { object, rows, inits, groups: group(rows, inits, growing), growing, private: protectedPart || closed,
-            physical: !!physical, frameHead: physical ? indexed.head : null, frameRoot: frame?.rootId, frameOffset: frame?.offset || 0 };
+        return { object, rows, inits, groups: group(rows, inits, growing), growing, private: protectedPart || closed, observedRevision, observedSnapshotAt, observedMarkers, ...frameState };
     }
 
-    async function snapshot(id, principal) {
-        const state = await view(id, principal, { frameProjection: !!frames });
-        const summary = describe(state.rows);
-        const index = frames && (state.frameRoot && !state.private ? frames.descriptor(id, state, summary) : { status: 'unavailable' });
-        // Revision remains the shared byte/clock fingerprint used by the clip authority. An
-        // ephemeral preview can become ready between two reads of that same timeline revision.
-        const sig = sha256(JSON.stringify([state.growing, state.rows.map(r => [r.epoch_id, r.name, r.sha256, r.tiers]),
-            [...state.inits.values()].map(r => [r.epoch_id, r.name, r.sha256, r.tiers]), summary]));
-        const h = state.frameHead || await store.fingerprint(state.object, sig);
+    // Both callers (the authorized snapshot and the clip window) bind their signature and verified edge to the
+    // revision they observed, so an older view that finishes late is reloaded instead of publishing a stale edge
+    // under a newer revision (or leaving a null-edge clipping range event that a same-signature snapshot cannot fix).
+    function fingerprintInput(state, summary) {
+        return {
+            signature: sha256(JSON.stringify([state.growing, state.rows.map(r => [r.epoch_id, r.name, r.sha256, r.tiers]),
+                [...state.inits.values()].map(r => [r.epoch_id, r.name, r.sha256, r.tiers]), summary])),
+            observedRevision: state.observedRevision,
+            range: { live_edge_ms: summary.live_edge_ms, live_edge_at: summary.live_edge_at },
+        };
+    }
+
+    function isoAt(value) {
+        const parsed = value instanceof Date ? value.getTime() : Date.parse(value);
+        return UTC(Number.isFinite(parsed) ? parsed : Date.now());
+    }
+
+    async function snapshotResponse(id, principal, state, summary, h, stale) {
+        // A stale late view is served as its stable verified snapshot, never under a newer revision and never as a 503
+        // (playback reads must not fail because a live append or marker write moved the revision underneath them).
+        // Its stored markers come from the same transaction/lock as its rows and revision, never from a newer write.
+        const staleBound = stale && state.observedRevision != null;
+        const storedMarkers = staleBound ? (state.observedMarkers || []) : (h.markers || []);
+        const byId = new Map(summary.markers.map((m) => [m.id, m]));
+        for (const row of storedMarkers) {
+            const at_ms = Number(row.at_ms);
+            if (!Number.isSafeInteger(at_ms) || at_ms < 0 || at_ms > 9007199254740991) continue;
+            if (!['highlight', 'chapter', 'restart'].includes(row.kind)) continue;
+            byId.set(row.marker_id, { id: row.marker_id, at_ms, kind: row.kind });
+        }
+        const markers = [...byId.values()].sort((a, b) => a.at_ms - b.at_ms || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        const summaryWithMarkers = { ...summary, markers };
         const origin = new URL(config.publicUrl);
         const url = (leaf) => origin.protocol === 'https:' ? new URL('/v1/timelines/' + id + '/' + leaf, origin).href : null;
         const manifestUrl = !state.physical && !state.private && state.groups.length ? url('hls.m3u8') : null;
-        const preview = previews && !state.private ? await previews(state.object, principal, state).catch(() => null) : null;
-        return { object_id: id, revision: Number(h.revision), snapshot_at: UTC(Date.parse(h.snapshot_at)), ...summary,
+        const preview = previews && !state.physical && !state.private
+            ? await previews(state.object, principal, state).catch(() => null) : null;
+        const index = frames && (state.frameRoot && !state.private
+            ? frames.descriptor(id, state, summary) : { status: 'unavailable' });
+        const revision = staleBound ? Number(state.observedRevision) : Number(h.revision);
+        const snapshotAt = staleBound && state.observedSnapshotAt ? isoAt(state.observedSnapshotAt) : isoAt(h.snapshot_at);
+        return { object_id: id, revision, snapshot_at: snapshotAt, ...summaryWithMarkers,
             hls: manifestUrl ? { url: manifestUrl } : null,
-            thumbnails: preview?.vtt_url && preview.interval_seconds >= 5 && preview.interval_seconds <= 10 ? preview : null,
+            // The pinned contract (Contracts media/timeline.v1.json, 08:48): an https
+            // vtt_url and a 5-10 s nominal interval -- anything else is not advertised.
+            thumbnails: preview?.vtt_url && /^https:\/\//.test(preview.vtt_url) && preview.interval_seconds >= 5 && preview.interval_seconds <= 10 ? preview : null,
             ...(index ? { frames: index } : {}) };
+    }
+
+    async function snapshot(id, principal) {
+        let staleView = null;
+        for (let attempt = 0; attempt < 4; attempt++) {
+            // Only the JSON snapshot needs stored markers; the same verified view for HLS/clips skips that locked read.
+            const state = await view(id, principal, { withMarkers: true, frameProjection: !!frames });
+            const summary = describe(state.rows);
+            // The physical frame projection shares its parent's read revision, but not its clock,
+            // stored markers, or range events. Only a canonical snapshot can fingerprint writes.
+            if (state.physical) return await snapshotResponse(id, principal, state, summary, state.frameHead, false);
+            // Timeline changes fingerprint the derived rows/restarts only; stored markers are versioned by marker writes
+            // and read inside the same transaction as the revision so a delayed GET cannot pair stale markers with a
+            // newer revision (nor make a marker write bump revision again on the next GET).
+            const input = fingerprintInput(state, summary);
+            const h = await store.fingerprint(state.object, input.signature, { withMarkers: true,
+                observedRevision: input.observedRevision, range: input.range });
+            if (h?.stale) { staleView = { state, summary, h }; continue; }
+            return await snapshotResponse(id, principal, state, summary, h, false);
+        }
+        if (staleView) return await snapshotResponse(id, principal, staleView.state, staleView.summary, staleView.h, true);
+        throw unavailable();
     }
 
     async function frameObjectId(vod) {
@@ -366,6 +429,62 @@ function createTimelineService({ store, publisher, config, previews = null, fram
         return Buffer.concat(out);
     }
 
+    const MARKER_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+    // The storyboard behind a snapshot's thumbnails, under the timeline's own access: the
+    // sheet variant is a private object, so its bytes answer here, public exactly when the
+    // timeline is (08:26).
+    async function storyboard(id, principal) {
+        if (!config.enabled) throw missing();
+        const state = await view(id, principal);
+        if (state.private) throw missing();
+        const sp = await storyboardSource.spriteOf(state.object.id).catch(() => null);
+        const plan = sp && storyboardSource.planOf(sp.layout);
+        if (!sp || !plan) throw missing();
+        if (!(await storyboardSource.spriteReadable(state.object.id))) throw missing();
+        return storyboardSource.vttFor(state.object.id, sp.layout, plan);
+    }
+    async function sprite(id, principal) {
+        if (!config.enabled) throw missing();
+        const state = await view(id, principal);
+        if (state.private) throw missing();
+        const bytes = await storyboardSource.spriteBytes(state.object.id).catch(() => null);
+        if (!bytes) throw missing();
+        return bytes;
+    }
+
+    const MARKER_KINDS = new Set(['highlight', 'chapter', 'restart']);
+    const markerError = (detail) => Object.assign(new Error(detail), { status: 400, code: 'timeline.invalid_marker' });
+    function markerKey(actor) {
+        if (actor.type === 'user') return 'user:' + actor.subject;
+        return 'service:' + (actor.service?.sub || '') + ':' + (actor.forwarded ?? '');
+    }
+    async function markerAuthenticate(req) {
+        const actor = await access.authenticate(req, { capability: access.CLIP, allowAnonymous: false });
+        const obj = await access.objectFor(req.params.objectId, actor, access.CLIP);
+        if (!access.owns(obj, actor)) throw missing();
+        return actor;
+    }
+    async function setMarker(objectId, markerId, marker, actor) {
+        if (!config.enabled) throw missing();
+        if (!MARKER_ID.test(String(markerId || ''))) throw markerError('marker id must match [A-Za-z0-9][A-Za-z0-9_-]{0,127}');
+        if (!marker || !Number.isSafeInteger(marker.at_ms) || marker.at_ms < 0 || marker.at_ms > 9007199254740991) {
+            throw markerError('at_ms must be a nonnegative safe integer');
+        }
+        if (!MARKER_KINDS.has(marker.kind)) throw markerError('kind must be highlight, chapter or restart');
+        const obj = await access.objectFor(objectId, actor, access.CLIP);
+        if (!access.owns(obj, actor)) throw missing();
+        const result = await store.upsertMarker(obj.id, markerId, { at_ms: marker.at_ms, kind: marker.kind }, markerKey(actor));
+        return { marker: { id: markerId, at_ms: marker.at_ms, kind: marker.kind }, created: result.created, revision: result.revision };
+    }
+    async function removeMarker(objectId, markerId, actor) {
+        if (!config.enabled) throw missing();
+        if (!MARKER_ID.test(String(markerId || ''))) throw markerError('marker id must match [A-Za-z0-9][A-Za-z0-9_-]{0,127}');
+        const obj = await access.objectFor(objectId, actor, access.CLIP);
+        if (!access.owns(obj, actor)) throw missing();
+        const result = await store.removeMarker(obj.id, markerId);
+        return { marker_id: markerId, removed: result.removed, revision: result.revision };
+    }
+
     // Persist only a verified actor pin, never the bearer or a supplied tenant.
     async function clipAuthenticate(req, { capability }) {
         const actor = await access.authenticate(req, { capability, allowAnonymous: false });
@@ -400,28 +519,41 @@ function createTimelineService({ store, publisher, config, previews = null, fram
     }
     async function window({ objectId, principal, axis, fromMs, toMs }) {
         const actor = await clipActor(objectId, principal);
-        const state = await view(objectId, actor);
-        const poss = state.groups.filter(g => g.closed && g.part.independent && g.parts.length);
-        let chosen = [];
-        for (const g of poss) {
-            const tail = g.parts.at(-1);
-            const a = axis === 'utc' ? clockFor(g.part, Number(g.part.start_tick)) : Number(g.part.from_ms);
-            const b = axis === 'utc' ? clockFor(tail, Number(tail.end_tick)) : Number(tail.to_ms);
-            if (a == null || b == null || a < fromMs || b > toMs || b <= a) continue;
-            if ((!chosen.length && a !== fromMs) || (chosen.length && (chosen.at(-1).b !== a || chosen[0].g.epoch !== g.epoch))) break;
-            chosen.push({ g, a, b });
-            if (b === toMs) break;
+        let staleWindow = null;
+        for (let attempt = 0; attempt < 4; attempt++) {
+            const state = await view(objectId, actor);
+            const poss = state.groups.filter(g => g.closed && g.part.independent && g.parts.length);
+            let chosen = [];
+            for (const g of poss) {
+                const tail = g.parts.at(-1);
+                const a = axis === 'utc' ? clockFor(g.part, Number(g.part.start_tick)) : Number(g.part.from_ms);
+                const b = axis === 'utc' ? clockFor(tail, Number(tail.end_tick)) : Number(tail.to_ms);
+                if (a == null || b == null || a < fromMs || b > toMs || b <= a) continue;
+                if ((!chosen.length && a !== fromMs) || (chosen.length && (chosen.at(-1).b !== a || chosen[0].g.epoch !== g.epoch))) break;
+                chosen.push({ g, a, b });
+                if (b === toMs) break;
+            }
+            if (!chosen.length || chosen.at(-1).b !== toMs || chosen.length > 32) throw uncovered();
+            const first = chosen[0].g, last = chosen.at(-1).g.parts.at(-1);
+            if (state.static && (axis !== 'elapsed' || state.source.id !== objectId)) throw uncovered();
+            if (state.static) exactRows(first.init, chosen.map(c => c.g.part), fromMs, toMs, packaged);
+            const input = fingerprintInput(state, describe(state.rows));
+            const head = await store.fingerprint(state.object, input.signature, { observedRevision: input.observedRevision, range: input.range });
+            if (head?.stale) { staleWindow = { state, first, last, chosen, head }; continue; }
+            return { objectId, appId: state.object.app_id, pinObjectId: state.static ? objectId : first.part.source_id,
+                vodId: state.static ? null : Number(first.part.vod_id), format: state.static ? 'static-v1' : 'utc-v1',
+                revision: Number(head.revision), epochId: first.epoch,
+                startMs: Number(first.part.from_ms), endMs: Number(last.to_ms), chosen: chosen.map(c => c.g), actor };
         }
-        if (!chosen.length || chosen.at(-1).b !== toMs || chosen.length > 32) throw uncovered();
-        const first = chosen[0].g, last = chosen.at(-1).g.parts.at(-1);
-        if (state.static && (axis !== 'elapsed' || state.source.id !== objectId)) throw uncovered();
-        if (state.static) exactRows(first.init, chosen.map(c => c.g.part), fromMs, toMs, packaged);
-        const head = await store.fingerprint(state.object, sha256(JSON.stringify([state.growing, state.rows.map(r =>
-            [r.epoch_id, r.name, r.sha256, r.tiers]), [...state.inits.values()].map(r => [r.epoch_id, r.name, r.sha256, r.tiers]), describe(state.rows)])));
-        return { objectId, appId: state.object.app_id, pinObjectId: state.static ? objectId : first.part.source_id,
-            vodId: state.static ? null : Number(first.part.vod_id), format: state.static ? 'static-v1' : 'utc-v1',
-            revision: Number(head.revision), epochId: first.epoch,
-            startMs: Number(first.part.from_ms), endMs: Number(last.to_ms), chosen: chosen.map(c => c.g), actor };
+        if (staleWindow) {
+            const { state, first, last, chosen, head } = staleWindow;
+            return { objectId, appId: state.object.app_id, pinObjectId: state.static ? objectId : first.part.source_id,
+                vodId: state.static ? null : Number(first.part.vod_id), format: state.static ? 'static-v1' : 'utc-v1',
+                revision: state.observedRevision != null ? Number(state.observedRevision) : Number(head.revision),
+                epochId: first.epoch, startMs: Number(first.part.from_ms), endMs: Number(last.to_ms),
+                chosen: chosen.map(c => c.g), actor };
+        }
+        throw unavailable();
     }
     async function projectWindow({ source, request, clipObject }) {
         const current = await window(request);
@@ -459,7 +591,7 @@ function createTimelineService({ store, publisher, config, previews = null, fram
         return refs;
     }
 
-    return { view, snapshot, manifest, asset, frameBytes, frameObjectId, clipAuthenticate, authorize, resolveWindow: window, projectWindow,
+    return { view, snapshot, manifest, asset, frameBytes, frameObjectId, storyboard, sprite, markerAuthenticate, setMarker, removeMarker, clipAuthenticate, authorize, resolveWindow: window, projectWindow,
         previewTimeline: view };
 }
 

@@ -48,8 +48,8 @@ without `DATABASE_URL`, development uses an embedded PGlite database in `data/pg
   export and deletion), OpenVibe.Live (`live.lineage.resolve`), OpenVibe.Events (the outbox relay and
   the account and revocation subscriptions)
 - Backblaze B2 and Cloudflare R2 (S3 API) when configured; `ffmpeg`/`ffprobe` on the host
-- `openvibe-contracts` v0.472.0, `openvibe-sdk` v0.217.0 (tokens, events outbox, usage readings, per-actor limits),
-  `openvibe-shared` v4.461.0, pinned by release tarball
+- `openvibe-contracts` v0.472.0, `openvibe-sdk` v0.219.0 (tokens, events outbox, usage readings, per-actor limits),
+  `openvibe-shared` v4.466.0, pinned by release tarball
 
 ## Capabilities
 
@@ -132,7 +132,7 @@ server/
                          storage.orphans.scan (monthly storage orphan report, service-wide, report only),
                          storage.move.cleanup (the alert for placement moves whose delete keeps failing, service-wide)
   client-ip.js           trust proxy = loopback; req.ip is the only client address
-(openvibe-shared v4.461.0, openvibe-contracts v0.472.0, openvibe-sdk v0.217.0: pinned release tarballs, installed by npm)
+(openvibe-shared v4.466.0, openvibe-contracts v0.472.0, openvibe-sdk v0.219.0: pinned release tarballs, installed by npm)
 scripts/smoke-test.sh    end-to-end smoke test (boots a temp instance)
 scripts/reconcile-objects.js / object-invariant.js / no-good-copy-report.js   object-model operator tools
 scripts/media-jobs.js     list jobs, run the size-invariant scan (dry run by default), approve/cancel proposals
@@ -250,6 +250,7 @@ and in `scripts/smoke-test.sh`.
 | POST | `/vods/:id/complete` | finalize chunked upload (user JWT ok) |
 | POST | `/vods/:id/finalize` | close recording; remux, probe, thumbnail, event |
 | GET | `/vods/:id` | `{ id, watch_id, title, status, duration, playback_url, hls_url, thumbnail_url, storage_provider, readiness, … }` (`watch_id`: the item's 11-character id on openvibe.video's `/watch?v=` page, [below](#watch-ids); `readiness`: [below](#readiness); `hls_url`, with `hls_expires_at` when signed: the object's master playlist with `MEDIA_HLS_ENABLED`, docs/media-fabric.md §3) |
+| GET | `/vods/:id/rundown-authority?stream_id=…` | Internal Live-only check (`svc:live`, existing `media.object.read` grant, no user delegation). Reads the exact finished Live recording's eligibility and its current share together; 200 returns only `{ exists, visibility }` with `no-store` and `x-ov-fresh-read: 1`. Missing, mismatched or ineligible recordings return `false/null`; a failed check is not proof. |
 | GET | `/vods?limit&offset&user_id&stream_id&managed_stream_id&include_private&order&since` | list; `include_private` app-key only; `order` = newest\|oldest\|views; `since` = created at or after (ISO 8601 or `YYYY-MM-DD HH:MM:SS`, UTC) |
 | PUT | `/vods/:id` | `{ title?, description?, visibility?, stream_id? }` (`stream_id`: the app only, once: files a VOD another service recorded under the app's stream; 409 `media.vod.stream_linked` if it is filed under another) |
 | DELETE | `/vods/:id` | deletes local + B2 + R2 objects + row |
@@ -803,6 +804,6 @@ restart; afterwards `sudo ovhost rollback media --to <sha>`.
 
 <!-- versions:start -->
 - openvibe-contracts: v0.472.0
-- openvibe-sdk: v0.217.0
-- openvibe-shared: v4.461.0
+- openvibe-sdk: v0.219.0
+- openvibe-shared: v4.466.0
 <!-- versions:end -->

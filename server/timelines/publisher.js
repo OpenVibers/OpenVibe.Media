@@ -128,8 +128,8 @@ class Publisher {
             && st.size >= BigInt(row.file_offset) + BigInt(row.file_length)) tiers.push('disk');
         return tiers;
     }
-    async bytes(row) {
-        const read = await this.ring?.read(row.epoch_id, row.name, row.sha256).catch(() => null);
+    async bytes(row, opts = {}) {
+        const read = await this.ring?.read(row.epoch_id, row.name, row.sha256, opts).catch(() => null);
         if (read) return read;
         if (!await this.disk(row)) return null;
         try {

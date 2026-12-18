@@ -4,17 +4,23 @@ Media's read-only REST and MCP preview is intentionally dark. Both
 `MEDIA_TIMELINE_ENABLED=1` and `MEDIA_BROADCAST_READ_ENABLED=1` are required,
 and restore drill mode never mounts it. Leave both production values unchanged.
 This does not enable the recorder authority or register a public agent descriptor.
-Use only a real Network person token explicitly issued for audience
-`openvibe.media`. There is no new service grant, subject forwarding, cookie
-authentication, admin override, or anonymous access. If an MCP client cannot
-supply that token, it cannot use this endpoint.
+REST and owner-token MCP calls use only a real Network person token explicitly
+issued for audience `openvibe.media`. On `/mcp/broadcasts` only, a Network
+Connect first-party delegated token for service `media` (actor present, audience
+`openvibe.media`, read or write scope, ten-minute lifetime) is also accepted as
+that person; Network mcp-all mints one per call. REST still refuses delegated
+tokens. MCP protocol discovery (`initialize`, `ping`, `server/discover`,
+`tools/list`) is anonymous so the network MCP server can list these read-only
+tool declarations; every `tools/call` requires one of the two owner tokens.
+There is no service authentication, subject forwarding, cookie authentication,
+admin override, or anonymous data access.
 
 | MCP tool | Private REST equivalent | Result |
 | --- | --- | --- |
 | `media.broadcast.list` | `GET /v1/broadcasts?limit=20&before=med_…` | `broadcasts` summaries ordered by canonical object ID descending, with `next_before` when another page exists (max 50; no cross-owner count). |
 | `media.broadcast.get` | `GET /v1/broadcasts/:objectId` | Released `media.broadcast@1`: current committed snapshot, only sealed parts. |
 | `media.broadcast.parts` | `GET /v1/broadcasts/:objectId/parts` | Object ID and revision, with the same sealed parts and gaps as get. |
-| `media.broadcast.events` | `GET /v1/broadcasts/:objectId/events?limit=40&cursor=…` | The durable verified part-boundary and gap event page (`media.timeline-event-list@1`), bounded by revision snapshot with an access-bound cursor. Advertised only when `MEDIA_BROADCAST_EVENTS_SECRET` (at least 32 bytes) is configured. |
+| `media.broadcast.events` | `GET /v1/broadcasts/:objectId/events?limit=40&cursor=…` (and its timeline twin `GET /v1/timelines/:objectId/events`) | The durable verified part-boundary and gap event page (`media.timeline-event-list@1`), bounded by revision snapshot with an access-bound cursor. Advertised only when `MEDIA_BROADCAST_EVENTS_SECRET` (at least 32 bytes) is configured. |
 
 REST also accepts the existing Media API prefix `/api/v1`.
 MCP is JSON-only Streamable HTTP `POST /mcp/broadcasts`: stateless legacy

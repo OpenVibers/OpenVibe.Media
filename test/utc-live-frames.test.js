@@ -147,6 +147,18 @@ async function main() {
         assert.equal(joined.live_edge_ms, 18000);
         assert.deepEqual(joined.frames.recent.map((f) => f.at_ms), [0, 8000, 9000, 17000]);
         assert.equal(joined.frames.sheets.length, 2, 'a sheet never crosses the producing epoch');
+        const marker = await store.upsertMarker(binding.id, 'joined-highlight', { at_ms: 12000, kind: 'highlight' });
+        const joinedMarked = await (await get(rootPath)).json();
+        assert.ok(joinedMarked.markers.some(m => m.id === 'joined-highlight' && m.at_ms === 12000),
+            'main still reads stored markers at the joined clock');
+        assert.equal(joinedMarked.revision, Number(marker.revision), 'the next canonical GET does not bump a marker-only revision');
+        const partMarked = await (await get(secondPath)).json();
+        assert.ok(!partMarked.markers.some(m => m.id === 'joined-highlight'), 'physical frame metadata never projects a joined-clock marker');
+        assert.equal(partMarked.revision, joinedMarked.revision, 'the physical snapshot reports the observed parent revision without writing it');
+        assert.equal(partMarked.hls, null);
+        assert.deepEqual(partMarked.frames.recent.map(f => f.at_ms), [0, 8000]);
+        assert.equal(Number((await store.load(binding.id, { withMarkers: false })).head.revision), joinedMarked.revision,
+            'a physical read never fingerprints a joined range or bumps its revision');
         assert.equal((await get(old.replace(one.vod.object_id, two.vod.object_id))).status, 404,
             'an opaque filename cannot be replayed under another physical part');
         assert.equal((await get('/v1/frames/med_00000000000000000000000000/' + old.split('/').slice(-2).join('/'))).status, 404);
