@@ -69,6 +69,7 @@ async function main() {
     const eventSecret = 'broadcast-events-test-secret-0123456789';
     app.use('/off', createRoutes({ verify, enabled: false }));
     app.use('/nosecret', createRoutes({ verify, enabled: enabledBy(env), origin: 'https://media.example.invalid' }));
+    app.use('/shortsecret', createRoutes({ verify, enabled: enabledBy(env), origin: 'https://media.example.invalid', eventSecret: 'too-short' }));
     app.use(createRoutes({ verify, enabled: enabledBy(env), origin: 'https://media.example.invalid', eventSecret }));
     const server = app.listen(0, '127.0.0.1');
     await once(server, 'listening');
@@ -115,6 +116,10 @@ async function main() {
         assert.equal((await get('/nosecret/v1/broadcasts/' + first + '/events', 'owner')).status, 503);
         const noSecretTools = await (await rpc({ method: 'tools/list' }, 'owner', {}, '/nosecret')).json();
         assert.deepEqual(noSecretTools.result.tools.map((t) => t.name), ['media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts']);
+        // A too-short cursor secret is refused the same way (dark events, no events tool); only a valid >=32-byte secret works.
+        assert.equal((await get('/shortsecret/v1/broadcasts/' + first + '/events', 'owner')).status, 503);
+        const shortSecretTools = await (await rpc({ method: 'tools/list' }, 'owner', {}, '/shortsecret')).json();
+        assert.deepEqual(shortSecretTools.result.tools.map((t) => t.name), ['media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts']);
         // With the secret, the owner reads the durable part-boundary and gap event page.
         const eventsRes = await get(path + '/events', 'owner');
         assert.equal(eventsRes.status, 200);
