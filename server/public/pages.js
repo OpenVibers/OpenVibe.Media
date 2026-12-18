@@ -278,7 +278,7 @@ function renderWatchPage(kind, record, readiness = null) {
     // Next steps on other OpenVibe products (Shared ADR 0002, D94): real pages that work signed out, no
     // identity in the URL; the kit keeps at most four and appends ?ov_from=media.
     const nextSteps = showcase.nextSteps({ id: 'after-watch', title: 'What next?', items: [
-        ownedByLive ? { what: 'Watch on OpenVibe.Live', text: 'Chat, transcript and more on the Live page.', href: canonical, to: 'live', from: 'media' } : null,
+        ownedByLive ? { what: 'Watch on OpenVibe.Video', text: 'The watch page for this video.', href: canonical, to: 'video', from: 'media' } : null,
         sourceVod ? { what: 'See the VOD this clip came from', text: 'The full stream, auto-recorded.', href: sourceVod, from: 'media' } : null,
         playable && !isVod ? { what: 'Go live from your browser', text: 'No OBS and no follower minimum: stream on OpenVibe.Live and clip the best moments.', href: 'https://openvibe.live/', to: 'live', from: 'media' } : null,
         { what: 'Browse everything on OpenVibe.Media', text: 'Every public video, clip and file on the network.', href: `${config.publicUrl}/`, from: 'media' },
