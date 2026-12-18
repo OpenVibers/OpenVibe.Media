@@ -37,13 +37,17 @@ function eventQuery(q = {}) {
     return out;
 }
 
-function createRoutes({ verify, delegatedVerify = null, service, origin, enabled = false, eventSecret = null, now } = {}) {
+function createRoutes({ verify, delegatedVerify = null, service, origin, enabled = false, eventSecret = null, now, extraTools = [] } = {}) {
     const root = express.Router();
     if (!enabled) return root;
     const eventsReady = typeof eventSecret === 'string' && Buffer.byteLength(eventSecret) >= 32;
     const reads = service || createReadService({ eventSecret, now });
+    const extras = (Array.isArray(extraTools) ? extraTools : []).filter((tool) => tool && obj(tool.inputSchema));
+    const extraRuns = new Map(extras.map((tool) => [tool.name, tool.run]));
     const tools = [...baseTools, ...(eventsReady ? [eventsTool] : [])]
-        .map(([op, description, inputSchema]) => ({ name: 'media.broadcast.' + op, description, inputSchema, annotations }));
+        .map(([op, description, inputSchema]) => ({ name: 'media.broadcast.' + op, description, inputSchema, annotations }))
+        .concat(extras.map((tool) => ({ name: tool.name, description: tool.description,
+            inputSchema: tool.inputSchema, annotations: tool.annotations || annotations })));
     const routes = express.Router();
     root.use(['/v1/broadcasts', '/api/v1/broadcasts'], routes);
     const owner = async (req, res, next) => {
@@ -165,21 +169,24 @@ function createRoutes({ verify, delegatedVerify = null, service, origin, enabled
         const selected = tools.find((tool) => tool.name === name);
         if (!selected) return error(400, -32602, 'Unknown tool');
         const args = params.arguments === undefined ? {} : params.arguments;
-        if (!obj(args) || Object.keys(args).some((k) => !own(selected.inputSchema.properties, k))) {
+        if (!obj(args) || Object.keys(args).some((k) => !own(selected.inputSchema.properties, k))
+            || (Array.isArray(selected.inputSchema.required) && selected.inputSchema.required.some((k) => !own(args, k)))) {
             return error(400, -32602, 'Invalid tool arguments');
         }
         try {
             const query = {};
             if (args.limit !== undefined) query.limit = args.limit;
             if (args.cursor !== undefined) query.cursor = args.cursor;
-            const result = name === 'media.broadcast.list' ? await reads.list(actor, args)
-                : name === 'media.broadcast.get' ? await reads.get(actor, args.object_id)
-                    : name === 'media.broadcast.events' ? await reads.events(actor, args.object_id, query)
-                        : await reads.parts(actor, args.object_id);
+            const extra = extraRuns.get(name);
+            const result = extra ? await extra(args, { actor, authorization: req.get('Authorization') || null, req })
+                : name === 'media.broadcast.list' ? await reads.list(actor, args)
+                    : name === 'media.broadcast.get' ? await reads.get(actor, args.object_id)
+                        : name === 'media.broadcast.events' ? await reads.events(actor, args.object_id, query)
+                            : await reads.parts(actor, args.object_id);
             return send(wrap({ content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result }));
         } catch (err) {
-            const message = err?.status === 404 ? 'Broadcast not found'
-                : err?.status === 400 ? 'Invalid tool arguments' : 'Verified broadcast data is unavailable';
+            const message = err?.mcpMessage || (err?.status === 404 ? 'Broadcast not found'
+                : err?.status === 400 ? 'Invalid tool arguments' : 'Verified broadcast data is unavailable');
             return send(wrap({ isError: true, content: [{ type: 'text', text: message }] }));
         }
     });
