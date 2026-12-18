@@ -342,6 +342,26 @@ const http = require('http');
         assert.strictEqual((await countsOf('test', 'clip', 'h2')).views, 1, 'the public count still has it');
     });
 
+    await check('by kind: views split by service and kind, real fields only on real answers', async () => {
+        const now = Date.now();
+        const maker = 'usr_01JAB2C3D4E5F6G7H8J9K0MNK1';
+        await recordAt('test', 'clip', 'k1', 'watch', 5, 'kind_session_a', { now, ip: '10.9.7.1', creator: maker, start: true });
+        await recordAt('test', 'clip', 'k2', 'watch', 5, 'kind_session_b', { now, ip: '10.9.7.2', creator: maker, start: true });
+        await recordAt('other', 'post', 'k3', 'watch', 5, 'kind_session_c', { now, ip: '10.9.7.3', creator: maker, start: true });
+        await recordAt('media', 'vod', 'k4', 'watch', 5, 'kind_session_d', { now, ip: '10.9.7.4', creator: maker, start: true });
+        const base = `/aggregate?scope=creator&id=${maker}&days=7&by_kind=1`;
+        const real = (await getAuthed(`${base}&real=1`, SERVICE)).json;
+        const kinds = Object.fromEntries(real.by_kind.map((r) => [`${r.service}:${r.kind}`, r]));
+        assert.deepStrictEqual(Object.keys(kinds).sort(), ['media:vod', 'other:post', 'test:clip']);
+        assert.deepStrictEqual([kinds['test:clip'].views, kinds['test:clip'].watched, kinds['test:clip'].people], [2, 2, 2], 'the two clips grouped together');
+        assert.strictEqual(kinds['other:post'].views, 1);
+        assert.strictEqual(real.by_kind[0].views, 2, 'sorted by views');
+        const pub = (await getAuthed(base, SERVICE)).json;
+        assert.equal(pub.real, false);
+        assert.ok(pub.by_kind.every((r) => r.views >= 1 && r.watched === undefined), 'public by_kind carries views only');
+        assert.strictEqual((await get('/aggregate?scope=creator&id=' + maker + '&days=7')).json.by_kind, undefined, 'omitted unless asked');
+    });
+
     await check('new vs returning people at item scope, and the under-5 floor', async () => {
         const now = Date.now();
         const old = now - 10 * 86_400_000;

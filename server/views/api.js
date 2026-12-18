@@ -20,6 +20,8 @@
  *        &by_agent=1               (scope=item for one item, or scope=creator&id=) adds bots: [{ agent, views }], real only
  *        &by_hour=1                (scope=item for one item, or scope=creator&id=) adds hours: [{ hour, views, engaged }]
  *                                  for the last 48 UTC hours, zero-filled; real views only, real only
+ *        &by_kind=1                adds by_kind: [{ service, kind, views, peak_concurrent, ...real }] grouped by
+ *                                  service and kind for the same filters; real fields only on real answers
  *        &now=1                    adds totals.live_now (distinct people with a live heartbeat in the last
  *                                  90 s) and live_busiest (the item with most of them, counts only); bare
  *                                  site totals are open stats, anything narrower is a real answer only
@@ -144,6 +146,7 @@ router.get('/aggregate', async (req, res) => {
     const byDay = req.query.by_day === '1' || req.query.by_day === 'true';
     const byAgent = req.query.by_agent === '1' || req.query.by_agent === 'true';
     const byHour = req.query.by_hour === '1' || req.query.by_hour === 'true';
+    const byKind = req.query.by_kind === '1' || req.query.by_kind === 'true';
     const people = req.query.people === '1' || req.query.people === 'true';
     const liveNow = req.query.now === '1' || req.query.now === 'true';
     const service = req.query.service != null && req.query.service !== '' ? String(req.query.service) : null;
@@ -180,6 +183,7 @@ router.get('/aggregate', async (req, res) => {
         by_day: byDay,
         by_agent: byAgent,
         by_hour: byHour,
+        by_kind: byKind,
         people,
         live_now: liveNow && (openStats || real),
         offset_days: req.query.offset_days,
