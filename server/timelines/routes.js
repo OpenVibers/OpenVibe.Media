@@ -51,7 +51,7 @@ function createRoutes({ service, clip = null }) {
         return res.json(payload);
     }));
     router.get('/:objectId/hls.m3u8', read(async (req, res, actor) => {
-        const v = await service.view(req.params.objectId, actor);
+        const v = await service.view(req.params.objectId, actor, { withMarkers: false });
         const playlist = service.manifest(v);
         cors(res, actor);
         return res.type('application/vnd.apple.mpegurl').send(playlist);

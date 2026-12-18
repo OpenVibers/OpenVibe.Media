@@ -187,14 +187,14 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         return { object: obj, source, rows, groups, inits, static: true, growing: false, private: closed };
     }
 
-    async function view(objectId, principal) {
+    async function view(objectId, principal, { withMarkers = false } = {}) {
         if (!config.enabled) throw missing();
         const object = await access.objectFor(objectId, principal);
         const closed = await sourcePolicy(object, principal);
-        const indexed = await store.load(objectId);
+        const indexed = await store.load(objectId, { withMarkers });
         const observedRevision = indexed?.head ? Number(indexed.head.revision) : null;
         const observedSnapshotAt = indexed?.head?.snapshot_at || null;
-        const observedMarkers = Array.isArray(indexed?.markers) ? indexed.markers : [];
+        const observedMarkers = withMarkers && Array.isArray(indexed?.markers) ? indexed.markers : [];
         if (!indexed?.rows?.length) return { ...await staticView(object, principal, closed), observedRevision, observedSnapshotAt, observedMarkers };
         let protectedPart = false;
         const origins = new Map();
@@ -274,7 +274,8 @@ function createTimelineService({ store, publisher, config, previews = null }) {
     async function snapshot(id, principal) {
         let staleView = null;
         for (let attempt = 0; attempt < 4; attempt++) {
-            const state = await view(id, principal);
+            // Only the JSON snapshot needs stored markers; the same verified view for HLS/clips skips that locked read.
+            const state = await view(id, principal, { withMarkers: true });
             const summary = describe(state.rows);
             // Timeline changes fingerprint the derived rows/restarts only; stored markers are versioned by marker writes
             // and read inside the same transaction as the revision so a delayed GET cannot pair stale markers with a

@@ -93,7 +93,7 @@ function createStore({ now = Date.now, notify = async () => {} } = {}) {
         }, { retries: 1 });
     }
 
-    async function load(objectId) {
+    async function load(objectId, { withMarkers = true } = {}) {
         return db.getDb().tx(async () => {
             // Standalone VODs and clips persist a timeline head without a media_recordings row (marker and
             // availability updates still bump it), so the head is read with a LEFT JOIN and pinned FOR SHARE so a
@@ -102,11 +102,12 @@ function createStore({ now = Date.now, notify = async () => {} } = {}) {
             if (!head) return null;
             const rows = await db.all('SELECT a.*, e.source_id, e.vod_id, e.file_key, e.first_tick, e.timescale, e.elapsed_ms, e.anchor_tick, e.anchor_utc_ms, v.file_path, v.visibility AS vod_visibility FROM media_utc_epochs e JOIN media_utc_assets a ON a.epoch_id = e.id LEFT JOIN vods v ON v.id = e.vod_id AND v.object_id = e.source_id AND v.app_id = ? WHERE e.object_id = ? ORDER BY e.elapsed_ms, e.id, a.from_ms, a.file_offset LIMIT ?',
                 [head.app_id, objectId, MAX_ASSETS + 1]);
-            // Read stored markers in the same transaction and row lock as the head/rows so a stable snapshot never
-            // pairs an older revision with markers written after it.
-            const markers = await db.all('SELECT marker_id, at_ms, kind FROM media_timeline_markers WHERE object_id = ? ORDER BY at_ms, marker_id', [objectId]);
-            if (rows.length > MAX_ASSETS) return { head, rows: [], markers }; // never misstate an incomplete index
-            return { head, rows, markers };
+            // Only JSON snapshots need the stored markers; HLS playlist polls and derived views skip this locked read.
+            const markers = withMarkers
+                ? await db.all('SELECT marker_id, at_ms, kind FROM media_timeline_markers WHERE object_id = ? ORDER BY at_ms, marker_id', [objectId])
+                : null;
+            if (rows.length > MAX_ASSETS) return withMarkers ? { head, rows: [], markers } : { head, rows: [] }; // never misstate an incomplete index
+            return withMarkers ? { head, rows, markers } : { head, rows };
         });
     }
 
