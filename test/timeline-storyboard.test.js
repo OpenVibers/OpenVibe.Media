@@ -68,6 +68,15 @@ const path = require('node:path');
     await giveSprite(gappy, { ...LAYOUT6, black_tiles: [1, 2] });
     const holed = await makeObject('public', 71);
     await giveSprite(holed, { count: 30, interval_seconds: 2.4, columns: 10, rows: 3, tile_width: 160, tile_height: 90, black_tiles: [4] });
+    const phaseGappy = await makeObject('public', 71);
+    await giveSprite(phaseGappy, { count: 30, interval_seconds: 2.4, columns: 10, rows: 3, tile_width: 160, tile_height: 90,
+        black_tiles: [0, 3, 6, 9, 12, 15, 18, 21, 24, 27] });
+    const allBlack = await makeObject('public', 71);
+    await giveSprite(allBlack, { ...LAYOUT6, black_tiles: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] });
+    const dirSheet = await makeObject('public', 71);
+    await giveSprite(dirSheet, LAYOUT6);
+    { const dv = (await model.getVariant(dirSheet, 'sprite')).derived_object_id;
+      await model.upsertLocation(dv, { provider: 'local', key: tmp, state: 'present', size_bytes: 4096 }); }
     const locked = await makeObject('public', 71);
     await giveSprite(locked, LAYOUT6);
     fs.chmodSync(path.join(tmp, `sprite-${locked}.jpg`), 0o000);
@@ -125,6 +134,24 @@ const path = require('node:path');
     assert.strictEqual((await service.snapshot(locked, anon)).thumbnails, null, 'an unopenable sheet is not advertised');
     await assert.rejects(() => service.storyboard(locked, anon), (e) => e.status === 404, 'no storyboard for an unopenable sheet');
     fs.chmodSync(path.join(tmp, `sprite-${locked}.jpg`), 0o644);
+
+    // A directory where the sheet file should be: opens fine on POSIX, but it is not a
+    // sheet -- never advertised, never served (09:21).
+    assert.strictEqual((await service.snapshot(dirSheet, anon)).thumbnails, null, 'a directory sheet is not advertised');
+    await assert.rejects(() => service.storyboard(dirSheet, anon), (e) => e.status === 404, 'no storyboard for a directory sheet');
+    await assert.rejects(() => service.sprite(dirSheet, anon), (e) => e.status === 404, 'a directory is never served as sheet bytes');
+
+    // A populated stride phase (09:21): every phase-0 tile (0, 3, 6, ...) is a filled
+    // gap, so the old fixed phase sampled only gaps. Phase 1 holds the real frames.
+    const psnap = await service.snapshot(phaseGappy, anon);
+    assert.strictEqual(psnap.thumbnails && psnap.thumbnails.interval_seconds, 7.2, 'a populated phase still advertises inside the contract');
+    const pvtt = await service.storyboard(phaseGappy, anon);
+    assert.ok(pvtt.includes('00:00:02.400 --> 00:00:07.200') && pvtt.includes('#xywh=160,0,160,90'), 'cues start at tile 1, the populated phase (clipped at black tile 3)');
+    assert.ok(!pvtt.includes('00:00:00.000 -->'), 'no cue from the all-gap phase 0');
+
+    // Every tile black: no populated phase exists, so the descriptor is omitted.
+    assert.strictEqual((await service.snapshot(allBlack, anon)).thumbnails, null, 'an all-black sheet advertises nothing');
+    await assert.rejects(() => service.storyboard(allBlack, anon), (e) => e.status === 404, 'no storyboard for an all-black sheet');
 
     // An http public origin never advertises (the contract is https only).
     const httpService = createTimelineService({

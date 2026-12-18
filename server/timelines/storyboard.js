@@ -42,10 +42,32 @@ async function spriteOf(objectId) {
     return layout ? { layout, object: obj } : null;
 }
 
+/** The tiles the sprite job filled black (gaps), as a set. */
+function blackSetOf(layout) {
+    const arr = layout && Array.isArray(layout.black_tiles) ? layout.black_tiles : [];
+    return new Set(arr.filter((n) => Number.isInteger(n) && n >= 0));
+}
+
+/**
+ * The first stride phase that samples at least one real frame (09:21): phase 0 stays the
+ * default when it has cues, but a sheet whose every phase-0 tile is a filled gap must not
+ * advertise a cue-less VTT while another phase holds real frames. -1 when no phase has a
+ * real tile (the phases partition the sheet, so that means every tile is black).
+ */
+function populatedPhase(layout, stride) {
+    const black = blackSetOf(layout);
+    const count = Number(layout && layout.count) || 0;
+    for (let p = 0; p < stride; p++) {
+        for (let i = p; i < count; i += stride) if (!black.has(i)) return p;
+    }
+    return -1;
+}
+
 /**
  * The cue plan inside the pinned 5-10 s window: every k-th tile, the first stride whose
- * effective interval lands in it. A layout already at 5-10 s rides stride 1; denser sheets
- * stride up; sparser sheets (>10 s between tiles) cannot be advertised honestly -- null.
+ * effective interval lands in it, sampled through a populated phase. A layout already at
+ * 5-10 s rides stride 1; denser sheets stride up; sparser sheets (>10 s between tiles) and
+ * all-black sheets cannot be advertised honestly -- null.
  */
 function planOf(layout) {
     const base = Number(layout && layout.interval_seconds);
@@ -54,7 +76,11 @@ function planOf(layout) {
     for (let k = 1; k <= count; k++) {
         const eff = Math.round(base * k * 1000) / 1000;
         if (eff > 10) break;
-        if (eff >= 5) return { stride: k, interval_seconds: eff };
+        if (eff >= 5) {
+            const phase = populatedPhase(layout, k);
+            if (phase < 0) return null;
+            return { stride: k, interval_seconds: eff, phase };
+        }
     }
     return null;
 }
@@ -68,9 +94,12 @@ const ts = (ms) => {
 /** The storyboard WebVTT: cues at the stride's actual frame times, black tiles omitted. */
 function vttFor(objectId, layout, plan) {
     const stride = (plan && plan.stride) || 1;
-    const black = new Set(layout.black_tiles || []);
+    const black = blackSetOf(layout);
     const lines = ['WEBVTT', ''];
-    for (let i = 0; i < layout.count; i += stride) {
+    // Sample through a populated phase (09:21), never a fixed phase 0 of pure gaps.
+    const phase = plan && Number.isInteger(plan.phase) ? plan.phase : populatedPhase(layout, stride);
+    if (phase < 0) return lines.join('\n');
+    for (let i = phase; i < layout.count; i += stride) {
         if (black.has(i)) continue;   // a filled-black tile is a gap, not a preview (08:48)
         const x = (i % layout.columns) * layout.tile_width;
         const y = Math.floor(i / layout.columns) * layout.tile_height;
@@ -84,18 +113,41 @@ function vttFor(objectId, layout, plan) {
     return lines.join('\n');
 }
 
-/** Can the serving route actually read this sheet's bytes (a present local copy stands)? */
-async function spriteReadable(objectId) {
+/**
+ * The sheet's local copy opened as a bounded regular file, or null (09:21): present, a
+ * regular file with bytes, and actually readable. The descriptor and the serving route
+ * share this one check, so a directory (which opens fine on POSIX) or a file that cannot
+ * be read is never advertised and never served.
+ */
+async function openSheet(objectId) {
     const sp = await spriteOf(objectId).catch(() => null);
-    if (!sp) return false;
+    if (!sp) return null;
     const loc = (await model.listLocations(sp.object.id).catch(() => []))
         .find((l) => l.provider === 'local' && l.state === 'present');
-    if (!loc || !loc.key) return false;
-    // Stat alone is not readability (08:58): a file that cannot be opened must not advertise.
+    if (!loc || !loc.key) return null;
     let handle = null;
-    try { handle = await fs.open(loc.key, 'r'); return (await handle.stat()).size > 0; }
-    catch { return false; }
-    finally { if (handle) await handle.close().catch(() => {}); }
+    try {
+        const st = await fs.stat(loc.key);
+        if (!st.isFile() || st.size <= 0) return null;
+        handle = await fs.open(loc.key, 'r');
+        const opened = await handle.stat();
+        if (!opened.isFile() || opened.size <= 0) { await handle.close().catch(() => {}); return null; }
+        const probe = Buffer.alloc(1);
+        const { bytesRead } = await handle.read(probe, 0, 1, 0);
+        if (bytesRead < 1) { await handle.close().catch(() => {}); return null; }
+        return { handle, size: opened.size };
+    } catch {
+        if (handle) await handle.close().catch(() => {});
+        return null;
+    }
+}
+
+/** Can the serving route actually read this sheet's bytes (a present local copy stands)? */
+async function spriteReadable(objectId) {
+    const opened = await openSheet(objectId);
+    if (!opened) return false;
+    await opened.handle.close().catch(() => {});
+    return true;
 }
 
 /**
@@ -117,12 +169,23 @@ async function spritePreview(object, publicUrl) {
 
 /** The sheet's bytes from its local copy, or null when no usable local copy stands. */
 async function spriteBytes(objectId) {
-    const sp = await spriteOf(objectId).catch(() => null);
-    if (!sp) return null;
-    const loc = (await model.listLocations(sp.object.id).catch(() => []))
-        .find((l) => l.provider === 'local' && l.state === 'present');
-    if (!loc || !loc.key) return null;
-    try { return await fs.readFile(loc.key); } catch { return null; }
+    const opened = await openSheet(objectId);
+    if (!opened) return null;
+    try {
+        // Bounded by the size from the same check: a file that shrinks mid-read answers
+        // nothing rather than a torn sheet.
+        const chunks = [];
+        let read = 0;
+        const buf = Buffer.allocUnsafe(Math.min(opened.size, 1024 * 1024));
+        while (read < opened.size) {
+            const { bytesRead } = await opened.handle.read(buf, 0, Math.min(buf.length, opened.size - read), read);
+            if (!bytesRead) return null;
+            chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+            read += bytesRead;
+        }
+        return Buffer.concat(chunks, read);
+    } catch { return null; }
+    finally { await opened.handle.close().catch(() => {}); }
 }
 
-module.exports = { spritePreview, spriteOf, vttFor, spriteBytes, layoutOf, planOf, spriteReadable };
+module.exports = { spritePreview, spriteOf, vttFor, spriteBytes, layoutOf, planOf, spriteReadable, populatedPhase };

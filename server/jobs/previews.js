@@ -224,9 +224,10 @@ async function runSeekSprite(job, ctx, src, p) {
     for (let i = 0; i < layout.count; i++) {
         if (ctx.signal.aborted) throw ctx.signal.reason || new Error('aborted');
         const frame = path.join(dir, `f${String(i).padStart(4, '0')}.jpg`);
-        // A frame on disk stands only when a decode produced it or it is a marked
-        // placeholder (08:58); anything else is decoded again rather than trusted.
-        if (d.existing(frame) && (decodedSet.has(i) || black.has(i))) continue;
+        // A frame on disk stands only when a decode produced it (08:58). A black-marked
+        // placeholder is re-sampled below on every attempt (09:21): a retry after the
+        // media comes back must recover the tile, not reuse the placeholder forever.
+        if (d.existing(frame) && decodedSet.has(i) && !black.has(i)) continue;
         const at = sampleAt(layout, duration, i);
         const r = await d.ffmpeg(['-y', '-nostdin', '-v', 'error', ...d.inputArgs(source), '-ss', String(Math.max(0, at).toFixed(3)), '-i', source.input,
             '-frames:v', '1', '-vf', tile, '-q:v', '5', frame], { signal: ctx.signal, timeoutMs: 5 * 60 * 1000 });
@@ -382,7 +383,8 @@ async function runTimelineSprite(job, ctx, src, p, rows, segs) {
             if (ctx.signal.aborted) throw ctx.signal.reason || new Error('aborted');
             const frame = path.join(dir, `f${String(i).padStart(4, '0')}.jpg`);
             if (d.existing(frame) && decodedSet.has(i) && !black.has(i)) { decoded++; continue; }
-            if (d.existing(frame) && black.has(i)) continue;
+            // A black-marked placeholder falls through and is re-sampled (09:21): the
+            // retry reads the recovered segment instead of keeping the placeholder.
             const at = sampleAt(layout, duration, i);
             const row = await timeline.segmentAt(src.id, timeline.SOURCE, Math.max(0, at) * 1000);
             let ok = false;

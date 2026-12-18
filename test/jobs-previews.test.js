@@ -186,6 +186,17 @@ const { spawnSync } = require('child_process');
             const sfin = await waitFor(async () => { const j = await queue.get(sj.body.job.id); return j && j.error_code === 'segment_unreadable' ? j : null; });
             assert.ok(sfin, 'the seek path refuses an all-placeholder sheet instead of publishing it');
             assert.ok(!(await model.getVariant(junkObj, 'sprite')), 'no sprite adopted from an unreadable source');
+
+            // The media comes back: the SAME job retries and re-samples its black
+            // placeholders (09:21) instead of reusing them forever.
+            fs.copyFileSync(av, junkFile);
+            await conn.prepare('UPDATE media_jobs SET run_after = NULL WHERE id = ?').run(sj.body.job.id);
+            const recovered = await waitFor(async () => { const j = await queue.get(sj.body.job.id); return j && j.status === 'succeeded' ? j : null; }, 60000);
+            assert.ok(recovered, 'the retry of the same job succeeds after the media returns: ' + JSON.stringify(queue.jobPublic(await queue.get(sj.body.job.id))));
+            const adopted = await model.getVariant(junkObj, 'sprite');
+            assert.ok(adopted, 'the recovered retry adopts a sprite');
+            const layout = model.parseJson((await model.getObject(adopted.derived_object_id)).metadata, {}).sprite;
+            assert.ok(!layout.black_tiles || layout.black_tiles.length === 0, 'no placeholder tiles survive the recovery: ' + JSON.stringify(layout));
         }
 
         worker.stop();
