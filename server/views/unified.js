@@ -605,7 +605,7 @@ async function countsMany(refs, { realFor = () => false } = {}) {
  * creator (the route allows it to a service or an admin only). `offset_days=N` moves the window N days back (the period
  * before); `by_day: true` adds `daily: [{ day, views, peak_concurrent, …real }]` for the same window and filters.
  */
-async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false, by_agent = false, by_hour = false, by_kind = false, people = false, live_now = false } = {}) {
+async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false, by_agent = false, by_hour = false, by_kind = false, by_kind_real = null, people = false, live_now = false } = {}) {
     if (!['item', 'creator', 'site'].includes(scope)) return { error: 'views.scope' };
     const d = Math.max(1, Math.min(365, parseInt(days, 10) || 30));
     const shift = Math.max(0, Math.min(3650, parseInt(offset_days, 10) || 0));
@@ -664,12 +664,13 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
             `SELECT service, kind, ${sumCols}, ${kindPeak} FROM ${table} WHERE ${where.join(' AND ')}
              GROUP BY service, kind ORDER BY views DESC, service ASC, kind ASC LIMIT 50`,
             params);
+        const showReal = by_kind_real != null ? !!by_kind_real && !!real : !!real;
         answer.by_kind = kindRows.map((r) => ({
             service: r.service,
             kind: r.kind,
             views: n(r.views),
             peak_concurrent: r.live_peak == null ? null : n(r.live_peak),
-            ...(real ? realOfRow(r) : {}),
+            ...(showReal ? realOfRow(r) : {}),
         }));
     }
     if (by_day) {

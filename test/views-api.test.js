@@ -360,6 +360,19 @@ const http = require('http');
         assert.equal(pub.real, false);
         assert.ok(pub.by_kind.every((r) => r.views >= 1 && r.watched === undefined), 'public by_kind carries views only');
         assert.strictEqual((await get('/aggregate?scope=creator&id=' + maker + '&days=7')).json.by_kind, undefined, 'omitted unless asked');
+
+        // A bare site total is open stats, but by_kind's narrower real fields need a service/admin (or creator) authority.
+        const siteQ = '/aggregate?scope=site&days=7&real=1&by_kind=1';
+        const anon = (await get(siteQ)).json;
+        assert.strictEqual(anon.real, true, 'anonymous site totals stay real, unchanged');
+        assert.ok(anon.totals.watched !== undefined, 'anonymous totals keep real fields');
+        assert.ok(anon.by_kind.length && anon.by_kind.every((r) => r.watched === undefined && r.people === undefined), 'anonymous by_kind carries no real fields');
+        const other = (await getAuthed(siteQ, OTHER)).json;
+        assert.ok(other.by_kind.every((r) => r.watched === undefined && r.people === undefined), 'an unrelated viewer gets no by_kind real fields');
+        const svc = (await getAuthed(siteQ, SERVICE)).json;
+        assert.ok(svc.by_kind.some((r) => typeof r.watched === 'number' && typeof r.people === 'number'), 'a service sees real by_kind fields');
+        const admin = (await getAuthed(siteQ, ADMIN)).json;
+        assert.ok(admin.by_kind.some((r) => typeof r.watched === 'number' && typeof r.people === 'number'), 'an admin sees real by_kind fields');
     });
 
     await check('new vs returning people at item scope, and the under-5 floor', async () => {
