@@ -39,7 +39,9 @@ jobs, archive transfer or edge caching in any deployed service.
   the publish path (during recovery, and after a failed measurement, writes
   fall back to the disk DVR while accounting is untrusted); crash-left
   temporary files are cleaned up and accounted so they cannot consume RAM
-  outside the cap. Free space is remeasured after every eviction (an unlink
+  outside the cap. Each known file size is counted before hashing, and a file
+  that cannot be read keeps accounting untrusted for a retry. Free space is
+  remeasured after every eviction (an unlink
   that has not freed tmpfs pages never over-admits). Retention still prunes
   by part age. The same code handles no-cache admission and eviction; ingest
   is not gated by cache success.

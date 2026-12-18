@@ -177,6 +177,32 @@ const high = () => ({ block: 4096, free: 100_000_000, hostFree: 100_000_000, cgr
             assert.strictEqual(await ring.has(ep(81), 'part-1.m4s', sha256(bytesOf(81)), 4096), false);
         }
 
+        // An unreadable surviving part is counted by its known size before hashing, keeps admission off, and a retry
+        // succeeds without double counting.
+        {
+            let now = 1_000_000;
+            const root = await freshRoot();
+            await fs.mkdir(path.join(root, ep(91)), { recursive: true });
+            const file = path.join(root, ep(91), 'part-1.m4s');
+            const large = Buffer.alloc(8192, 91);
+            await fs.writeFile(file, large);
+            await fs.chmod(file, 0o000);
+            const ring = new Ring({ root, cap: 2 * 4096, retentionMs: 3600_000, now: () => now, measure: async () => high() });
+            await ring.ready();
+            assert.strictEqual(ring.trusted, false, 'an unreadable file keeps accounting untrusted');
+            assert.strictEqual(ring.used, 2 * 4096, 'the known file size is counted before hashing');
+            assert.strictEqual(await ring.put(ep(92), 'part-1.m4s', bytesOf(92), sha256(bytesOf(92))), false, 'admission stays off while occupancy is unknown');
+            await fs.chmod(file, 0o644);
+            await ring.ready();
+            assert.strictEqual(ring.trusted, true, 'a retry recovers once the file is readable');
+            assert.strictEqual(ring.used, 2 * 4096, 'the retry does not double count the known file');
+            assert.strictEqual(await ring.has(ep(91), 'part-1.m4s', sha256(large), 8192), true);
+            assert.strictEqual(await ring.put(ep(92), 'part-1.m4s', bytesOf(92), sha256(bytesOf(92))), true, 'admission resumes within the cap');
+            assert.strictEqual(ring.used, 4096, 'the 8 KiB part was evicted to admit the 4 KiB part under an 8 KiB cap');
+            assert.strictEqual(await ring.has(ep(91), 'part-1.m4s', sha256(large), 8192), false);
+            assert.strictEqual(await ring.has(ep(92), 'part-1.m4s', sha256(bytesOf(92)), 4096), true);
+        }
+
         // Retention prune drops old parts regardless of recent access.
         {
             let now = 1_000_000;

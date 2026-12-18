@@ -61,6 +61,7 @@ class Ring {
         this.queue = Promise.resolve();
         this.trusted = false;
         this.readyPromise = null;
+        this.pendingTemps = new Map();
     }
     /** Start the one-time recovery off the publish path; while it runs (or after a failure) accounting is untrusted
      * and ring operations fall back to the disk DVR instead of blocking fresh parts. */
@@ -131,55 +132,94 @@ class Ring {
         return next;
     }
     /** Recover files that survived a restart off the publish path: reconcile valid parts (size, age, digest) and
-     * account/clean crash-left temporary files so they cannot consume RAM outside the cap. */
+     * account/clean crash-left temporary files so they cannot consume RAM outside the cap. Every known file size is
+     * counted before hashing; an unreadable file or listing keeps accounting untrusted (admission off) for a retry,
+     * never marking partial occupancy trusted. */
     async recover() {
         if (!this.root) return;
         let epochDirs;
         try { epochDirs = await fs.readdir(this.root, { withFileTypes: true }); }
         catch (e) { if (e.code === 'ENOENT') return; throw e; }
         const hasAny = epochDirs.some((d) => d.isDirectory() && EPOCH.test(d.name));
-        if (!hasAny) return;
+        if (!hasAny) {
+            for (const [file, charged] of [...this.pendingTemps]) {
+                this.pendingTemps.delete(file); this.used -= charged;
+            }
+            return;
+        }
         const state = await this.inspect(this.root).catch(() => null);
         if (!state?.block || !state.inodes) throw new Error('ring measurement unavailable');
-        const seen = new Set();
+        const seenTemps = new Set();
         for (const dir of epochDirs) {
             if (!dir.isDirectory() || !EPOCH.test(dir.name)) continue;
             const folder = path.join(this.root, dir.name);
-            let files = [];
-            try { files = await fs.readdir(folder, { withFileTypes: true }); } catch { files = []; }
+            let files;
+            try { files = await fs.readdir(folder, { withFileTypes: true }); }
+            catch (e) { if (e.code === 'ENOENT') continue; throw e; }
             for (const f of files) {
                 if (!f.isFile()) continue;
                 const file = path.join(folder, f.name);
                 if (NAME.test(f.name)) {
-                    seen.add(file);
-                    if (this.entries.has(file)) continue;
-                    try {
-                        const st = await fs.lstat(file);
-                        const digest = await hashFile(file);
-                        const charged = Math.ceil(st.size / state.block) * state.block;
+                    let entry = this.entries.get(file);
+                    if (entry && entry.digest) continue;
+                    let st;
+                    try { st = await fs.lstat(file); }
+                    catch (e) {
+                        if (e.code === 'ENOENT') {
+                            if (entry) { this.entries.delete(file); this.used -= entry.charged; }
+                            continue;
+                        }
+                        throw e;
+                    }
+                    const charged = Math.ceil(st.size / state.block) * state.block;
+                    if (!entry) {
                         const at = Number(st.mtimeMs) || this.now();
-                        this.entries.set(file, { digest, bytes: st.size, charged, at, lastAccess: at, viewers: 0, reads: [], seq: ++this.seq });
+                        entry = { digest: null, bytes: st.size, charged, at, lastAccess: at, viewers: 0, reads: [], seq: ++this.seq };
+                        this.entries.set(file, entry);
                         this.used += charged;
-                    } catch { /* gone or unreadable */ }
+                    } else if (entry.charged !== charged) {
+                        this.used += charged - entry.charged;
+                        entry.charged = charged; entry.bytes = st.size;
+                        entry.at = Number(st.mtimeMs) || entry.at;
+                        entry.lastAccess = Math.max(entry.lastAccess, entry.at);
+                    }
+                    // The known size is counted before hashing. If reading the contents fails, the entry stays
+                    // counted with no digest and recovery rejects so admission remains off until a retry succeeds.
+                    try { entry.digest = await hashFile(file); }
+                    catch (e) {
+                        if (e.code === 'ENOENT') { this.entries.delete(file); this.used -= entry.charged; continue; }
+                        throw e;
+                    }
                     continue;
                 }
                 if (!f.name.endsWith('.tmp')) continue;
                 // A crash-left temporary file consumes RAM outside the entries map: account for it and remove it;
-                // if it cannot be removed it stays counted so the cap remains honest.
-                let charged = 0, added = false;
-                try {
-                    const st = await fs.lstat(file);
+                // if it cannot be removed it stays counted (tracked across retries) so the cap remains honest.
+                let charged = this.pendingTemps.get(file);
+                if (charged === undefined) {
+                    let st;
+                    try { st = await fs.lstat(file); }
+                    catch (e) { if (e.code === 'ENOENT') continue; throw e; }
                     charged = Math.ceil(st.size / state.block) * state.block;
                     this.used += charged;
-                    added = true;
+                    this.pendingTemps.set(file, charged);
+                }
+                seenTemps.add(file);
+                try {
                     await fs.unlink(file);
                     this.used -= charged;
-                    added = false;
+                    this.pendingTemps.delete(file);
                 } catch (e) {
-                    if (added && e.code === 'ENOENT') this.used -= charged;   // another cleaner removed it
-                    // any other unlink failure leaves its bytes counted in this.used
+                    if (e.code === 'ENOENT') { this.used -= charged; this.pendingTemps.delete(file); }
+                    // any other unlink failure leaves its bytes counted until a later recovery retries it
                 }
             }
+        }
+        // Pending temporary files that vanished between recovery attempts are no longer occupying RAM.
+        for (const [file, charged] of [...this.pendingTemps]) {
+            if (seenTemps.has(file)) continue;
+            try { await fs.unlink(file); this.used -= charged; this.pendingTemps.delete(file); }
+            catch (e) { if (e.code === 'ENOENT') { this.used -= charged; this.pendingTemps.delete(file); } }
         }
     }
     async evict(file, entry) {
