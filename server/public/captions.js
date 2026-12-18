@@ -20,7 +20,15 @@
  * fill the shared cache, everything restricted or person-authorized is fetched fresh. Every
  * answer is private, no-store: no browser or CDN copy can outlive a revocation (the origin
  * cache still coalesces AI reads for anonymous public items). Authorization is a verified
- * user (auth middleware), never a cookie's mere presence. Who may be served mirrors the bytes route: public/link anyone
+ * user (auth middleware), never a cookie's mere presence. Sound descriptions ride inside
+ * the captions track (M34): the description cues AI stored for the object merge in as
+ * "[laughter]"-style segments interleaved by time — the same treatment MediaHub's VOD
+ * captions get. Descriptions are stored only in the SOURCE language (Live writes them
+ * there), so they are always read in the track's source language: sound cues are
+ * language-neutral and merge into translations too, but scene prose merges only into the
+ * source track itself — prose must never pass itself off as translated. A descriptions
+ * miss never fails the captions themselves.
+ * Who may be served mirrors the bytes route: public/link anyone
  * with the URL, people only its list or the owner, private only the owner — by app key, user
  * JWT, signed URL, or a forwarded Network session AI itself accepts. Segment times are
  * seconds (the audio-lines translate contract).
@@ -268,7 +276,7 @@ async function aiHeaders(req, opts) {
 }
 
 /** One AI captions read ({found, segments, langs} or null when unreachable/refused). */
-async function fromAi(objectId, lang, req, timeoutMs, fetchOpts) {
+async function fromAi(objectId, lang, req, timeoutMs, fetchOpts, kind = 'captions') {
     const base = aiBase();
     if (!base || !objectId) return null;
     const headers = await aiHeaders(req, fetchOpts);
@@ -277,7 +285,7 @@ async function fromAi(objectId, lang, req, timeoutMs, fetchOpts) {
         const res = await fetch(`${base}/v1/audio/captions`, {
             method: 'POST',
             headers: { ...headers, 'Content-Type': 'application/json', Accept: 'application/json' },
-            body: JSON.stringify({ object_id: objectId, lang, kind: 'captions' }),
+            body: JSON.stringify({ object_id: objectId, lang, kind }),
             signal: AbortSignal.timeout(timeoutMs || 5000),
         });
         if (!res.ok) return null;
@@ -287,6 +295,21 @@ async function fromAi(objectId, lang, req, timeoutMs, fetchOpts) {
         console.warn('[Captions] AI fetch failed:', err.message);
         return null;
     }
+}
+
+/** Sound/scene description cues as caption segments (M34): sounds read "[laughter]",
+ *  scene notes as written. renderVtt interleaves them by time with the spoken lines. */
+function descriptionSegments(cues, includeProse) {
+    const out = [];
+    for (const c of cues || []) {
+        if (!c || typeof c !== 'object') continue;
+        const isSound = c.kind === 'sound' && typeof c.sound === 'string' && c.sound.trim();
+        if (!isSound && !includeProse) continue;   // scene prose only rides in its own language (Review 8)
+        const text = isSound ? `[${c.sound.trim()}]` : (typeof c.text === 'string' ? c.text : '');
+        if (!text.trim()) continue;
+        out.push({ from: c.start, to: c.end, text });
+    }
+    return out;
 }
 
 function ts(sec) {
@@ -401,7 +424,36 @@ async function handle(kind, req, res) {
     const pending = (async () => {
         const data = await fromAi(record.object_id, lang, req, undefined, fetchOptsFor(gate, req));
         if (!data || !data.found) return null;
-        return renderVtt(data.segments);
+        // Descriptions live in the SOURCE language only (Review 8): read them under the
+        // track's own source_lang whatever language is being served. A declared
+        // source_lang of 'auto' (or none) names no language at all (05:46, 06:36):
+        // resolve it from the DESCRIPTIONS inventory -- where the descriptions are
+        // actually stored -- never from caption ordering (the first sorted caption
+        // being Spanish guessed the wrong source when descriptions live in French).
+        const declaredSource = cleanLang(data.source_lang);
+        let sourceLang = declaredSource;
+        let desc = null;
+        if (!sourceLang) {
+            const inv = await fromAi(record.object_id, lang, req, 2500, fetchOptsFor(gate, req), 'descriptions').catch(() => null);
+            const invLangs = inv && Array.isArray(inv.langs) ? inv.langs : [];
+            // An exact-language inventory row beats the first-row guess (06:45): with
+            // neither row declaring a source, a French request keeps the French
+            // description track it already found instead of discarding it for Spanish.
+            const exactRow = invLangs.find((e) => cleanLang(e && e.lang) === cleanLang(lang));
+            const verified = invLangs.find((e) => { const sl = cleanLang(e && e.source_lang); return sl && sl === cleanLang(e && e.lang); })
+                || invLangs.find((e) => cleanLang(e && e.source_lang))
+                || exactRow
+                || invLangs[0];
+            sourceLang = cleanLang(verified && verified.source_lang) || cleanLang(verified && verified.lang) || lang;
+            if (cleanLang(lang) === sourceLang) desc = inv;   // the probe already asked in the source language
+        }
+        // FULL canonical tag comparison (03:37): zh-Hans is not the zh-Hant source track --
+        // a base-subtag or case-folded match would pass source-language scene prose off
+        // as translation. cleanLang canonicalizes both sides the Intl way.
+        const servingSource = cleanLang(sourceLang) === cleanLang(lang);
+        if (!desc) desc = await fromAi(record.object_id, sourceLang, req, 2500, fetchOptsFor(gate, req), 'descriptions').catch(() => null);
+        const sounds = desc && desc.found ? descriptionSegments(desc.cues, servingSource) : [];
+        return renderVtt([...(data.segments || []), ...sounds]);
     })();
     if (mayUseCache) {
         _inFlight.set(cacheKeyFor(lang), pending);
@@ -429,4 +481,4 @@ function send(res, vtt) {
     return res.send(vtt);
 }
 
-module.exports = { handle, languagesForRecord, effectiveAudience, objectBlocksAnon, renderVtt, cleanLang, CACHE_TTL_MS };
+module.exports = { handle, languagesForRecord, effectiveAudience, objectBlocksAnon, descriptionSegments, renderVtt, cleanLang, CACHE_TTL_MS };
