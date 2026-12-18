@@ -58,8 +58,15 @@ async function callerOf(req) {
     return anon;
 }
 const wantsReal = (req) => req.query.real === '1' || req.query.real === 'true';
-/** Whether this caller reads an item's real numbers, given the item's stored creator. */
-const realReader = (caller) => (creator) => caller.service || caller.admin || (!!caller.subject && !!creator && caller.subject === creator);
+/** A Wiki-owned ref: real numbers are gated to Media's trusted svc:wiki service (or an admin), never client creator data. */
+const isWikiRef = (ref) => !!ref && ref.service === 'wiki';
+const isWikiService = (caller) => !!(caller && caller.service && caller.claims && !auth.isAppPrincipal(caller.claims)
+    && String(caller.claims.sub || '') === 'svc:wiki');
+/** Whether this caller reads an item's real numbers, given the item's stored creator and ref. */
+const realReader = (caller) => (creator, ref) => {
+    if (isWikiRef(ref)) return isWikiService(caller) || caller.admin;
+    return caller.service || caller.admin || (!!caller.subject && !!creator && caller.subject === creator);
+};
 
 const router = express.Router();
 
@@ -133,7 +140,7 @@ router.get('/retention', async (req, res) => {
     if (!r.ok) return res.status(400).json({ error: 'a valid ref is required', code: r.error });
     const caller = await callerOf(req);
     const creator = await views.creatorOfStored(r.ref);
-    const allowed = caller.service || caller.admin || (!!caller.subject && !!creator && caller.subject === creator);
+    const allowed = realReader(caller)(creator, r.ref);
     if (!allowed) return res.status(403).json({ error: "Only the item's creator, an admin or a service reads its retention", code: 'views.retention' });
     return res.json({ buckets: await views.retention(r.ref) });
 });
@@ -163,7 +170,10 @@ router.get('/aggregate', async (req, res) => {
     let real = false;
     if (wantsReal(req)) {
         if (!caller) caller = await callerOf(req);
-        if (caller.service || caller.admin) real = true;
+        const wikiQuery = service === 'wiki';
+        const wikiGate = () => caller.admin || isWikiService(caller);
+        if (wikiQuery) real = wikiGate();
+        else if (caller.service || caller.admin) real = true;
         else if (openStats) real = true;
         else if (scope === 'creator') real = !!caller.subject && caller.subject === id;
         else if (creator) real = !!caller.subject && caller.subject === creator;

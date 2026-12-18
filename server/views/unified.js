@@ -173,6 +173,9 @@ function overBudget(map, key, limit, now) {
 }
 
 async function creatorOf(ref) {
+    // Wiki's item ownership lives in Wiki, not in client-supplied event data: never store a browser-provided creator
+    // attribution for wiki refs. Real Wiki numbers are read only through Media's trusted Wiki-service gate.
+    if (ref.service === 'wiki') return null;
     if (ref.creator) return ref.creator;
     if (ref.service !== 'media' || !MEDIA_KINDS.has(ref.kind)) return null;
     const table = ref.kind === 'clip' ? 'clips' : 'vods';
@@ -530,7 +533,7 @@ async function creatorOfStored(ref) {
 
 async function countsFor(ref, { realFor = () => false } = {}) {
     const row = await db.get(`SELECT ${ROW_COLS} FROM content_view_counts WHERE service = ? AND kind = ? AND item_id = ?`, [ref.service, ref.kind, ref.id]);
-    const real = !!realFor(row ? row.creator_subject : null);
+    const real = !!realFor(row ? row.creator_subject : null, ref);
     const out = countsOfRow(row, { real });
     if (real) {
         const sites = await db.all(
@@ -567,10 +570,10 @@ async function countsMany(refs, { realFor = () => false } = {}) {
             const found = new Map(rows.map((r) => [String(r.item_id), r]));
             for (const id of chunk) {
                 const row = found.get(String(id));
-                out[`${service}:${kind}:${id}`] = countsOfRow(row, { real: !!realFor(row ? row.creator_subject : null) });
+                out[`${service}:${kind}:${id}`] = countsOfRow(row, { real: !!realFor(row ? row.creator_subject : null, { service, kind, id: String(id) }) });
             }
             // A real answer names the crawlers that fetched each item too (countsFor does the same for one item).
-            const realIds = chunk.filter((id) => { const r = found.get(String(id)); return r && realFor(r.creator_subject); });
+            const realIds = chunk.filter((id) => { const r = found.get(String(id)); return r && realFor(r.creator_subject, { service, kind, id: String(id) }); });
             if (realIds.length) {
                 const botRows = await db.all(
                     `SELECT item_id, agent, SUM(views) AS views FROM content_view_bot_days
