@@ -13,12 +13,19 @@ const { createRoutes, enabledBy } = require('../server/broadcasts/read-routes');
 const owner = 'usr_01JAB2C3D4E5F6G7H8J9K0MNA1';
 const other = 'usr_01JAB2C3D4E5F6G7H8J9K0MNB2';
 const when = '2026-12-17T10:00:00.000Z';
+const delegated = { sub: owner, subject_id: owner, typ: 'delegated', svc: ['media'], act: { sub: 'ck_test_caller' }, scope: 'read', role: 'user', aud: ['openvibe.media'] };
 const claims = {
     owner: { sub: owner, aud: 'openvibe.media' },
     other: { sub: other, aud: ['openvibe.media'], role: 'admin' },
     badAudience: { sub: owner, aud: 'openvibe.live' },
     service: { sub: 'svc:live', aud: 'openvibe.media', subject_id: owner },
     typed: { sub: owner, aud: 'openvibe.media', purpose: 'export' },
+    delegatedRead: delegated,
+    delegatedWrite: { ...delegated, scope: 'write' },
+    delegatedWrongService: { ...delegated, svc: ['tools'] },
+    delegatedWrongAudience: { ...delegated, aud: ['openvibe.network'] },
+    delegatedExpired: { ...delegated, iat: Math.floor(Date.now() / 1000) - 900, exp: Math.floor(Date.now() / 1000) - 600 },
+    delegatedNoActor: { sub: owner, subject_id: owner, typ: 'delegated', svc: ['media'], scope: 'read', role: 'user', aud: ['openvibe.media'] },
 };
 
 async function main() {
@@ -58,7 +65,7 @@ async function main() {
     const keys = generateKeyPairSync('rsa', { modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' },
         privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
     require('../server/auth')._setNetworkPublicKeyForTests(keys.publicKey);
-    const { verify } = createAuthClient({ networkUrl: 'https://network.example.invalid',
+    const { verify, verifyDelegated } = createAuthClient({ networkUrl: 'https://network.example.invalid',
         networkInternalUrl: 'http://127.0.0.1:1',
         oauth: { clientId: 'media', clientSecret: '', redirectUri: 'https://media.example.invalid/auth/callback' } });
     const now = Math.floor(Date.now() / 1000);
@@ -70,7 +77,7 @@ async function main() {
     app.use('/off', createRoutes({ verify, enabled: false }));
     app.use('/nosecret', createRoutes({ verify, enabled: enabledBy(env), origin: 'https://media.example.invalid' }));
     app.use('/shortsecret', createRoutes({ verify, enabled: enabledBy(env), origin: 'https://media.example.invalid', eventSecret: 'too-short' }));
-    app.use(createRoutes({ verify, enabled: enabledBy(env), origin: 'https://media.example.invalid', eventSecret }));
+    app.use(createRoutes({ verify, delegatedVerify: verifyDelegated, enabled: enabledBy(env), origin: 'https://media.example.invalid', eventSecret }));
     const server = app.listen(0, '127.0.0.1');
     await once(server, 'listening');
     const url = 'http://127.0.0.1:' + server.address().port;
@@ -78,7 +85,7 @@ async function main() {
         headers: { ...(token ? { Authorization: 'Bearer ' + (tokens[token] ?? token) } : {}), ...extra },
     });
     const rpc = (body, token = 'owner', headers = {}, prefix = '') => fetch(url + prefix + '/mcp/broadcasts', {
-        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (tokens[token] ?? token), ...headers },
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + (tokens[token] ?? token) } : {}), ...headers },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, ...body }),
     });
     try {
@@ -87,8 +94,10 @@ async function main() {
         for (const token of [null, 'badAudience', 'service', 'typed', 'expired', 'forged']) {
             assert.equal((await get('/v1/broadcasts/' + first, token, { 'X-OV-User-Id': owner })).status, 401);
         }
-        assert.equal((await rpc({ method: 'tools/list' }, 'service')).status, 401);
-        assert.equal((await rpc({ method: 'tools/list' }, 'owner', { Origin: 'https://wrong.example.invalid' })).status, 403);
+        assert.equal((await rpc({ method: 'tools/list' }, null)).status, 200, 'the network MCP server lists the tool declarations without an owner token');
+        assert.equal((await rpc({ method: 'tools/call', params: { name: 'media.broadcast.list', arguments: {} } }, 'service')).status, 401);
+        assert.equal((await rpc({ method: 'tools/call', params: { name: 'media.broadcast.list', arguments: {} } }, null)).status, 401);
+        assert.equal((await rpc({ method: 'tools/list' }, null, { Origin: 'https://wrong.example.invalid' })).status, 403);
         const path = '/v1/broadcasts/' + first;
         const res = await get(path, 'owner');
         assert.equal(res.status, 200);
@@ -164,12 +173,22 @@ async function main() {
 
         const legacy = await (await rpc({ method: 'initialize', params: { protocolVersion: '2025-11-25' } })).json();
         assert.equal(legacy.result.capabilities.tools !== undefined, true);
-        const listing = await (await rpc({ method: 'tools/list' })).json();
+        const listing = await (await rpc({ method: 'tools/list' }, null)).json();
         assert.deepEqual(listing.result.tools.map((t) => t.name), [
             'media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts', 'media.broadcast.events',
         ]);
         assert.ok(listing.result.tools.every((t) => t.annotations.readOnlyHint === true));
         const named = (op, args) => ({ method: 'tools/call', params: { name: 'media.broadcast.' + op, arguments: args } });
+        assert.equal((await get('/v1/broadcasts/' + first, 'delegatedRead')).status, 401, 'a delegated token is accepted on MCP only');
+        for (const bad of ['delegatedWrongService', 'delegatedWrongAudience', 'delegatedExpired', 'delegatedNoActor']) {
+            assert.equal((await rpc(named('list', {}), bad)).status, 401, bad + ' is refused');
+        }
+        for (const good of ['delegatedRead', 'delegatedWrite']) {
+            const via = await rpc(named('list', {}), good);
+            assert.equal(via.status, 200, good);
+            const body = await via.json();
+            assert.deepEqual(body.result.structuredContent.broadcasts.map((b) => b.object_id).sort(), [first, second].sort());
+        }
         const modern = modernRequest({ id: 1, ...named('parts', { object_id: first }) });
         const parts = await (await rpc(modern.body, 'owner', modern.headers)).json();
         assert.equal(parts.result.resultType, 'complete');
