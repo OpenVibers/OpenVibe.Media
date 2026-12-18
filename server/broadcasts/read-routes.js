@@ -22,6 +22,7 @@ const baseTools = [
     ['list', 'List your canonical broadcasts, newest object ID first.', listSchema],
     ['get', 'Read one of your canonical broadcast snapshots.', idSchema],
     ['parts', 'Read sealed parts and verified gaps of one of your broadcasts.', idSchema],
+    ['health', 'Read interruption count, length and causes for one of your broadcasts.', idSchema],
 ];
 const eventsTool = ['events', 'Read the verified part-boundary and gap event page of one of your broadcasts.', eventsSchema];
 const own = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
@@ -122,6 +123,7 @@ function createRoutes({ verify, delegatedVerify = null, service, origin, enabled
     })));
     routes.get('/:objectId', owner, operation((req, actor) => reads.get(actor, req.params.objectId)));
     routes.get('/:objectId/parts', owner, operation((req, actor) => reads.parts(actor, req.params.objectId)));
+    routes.get('/:objectId/health', owner, operation((req, actor) => reads.health(actor, req.params.objectId)));
     routes.get('/:objectId/events', owner, operation((req, actor) => reads.events(actor, req.params.objectId, eventQuery(req.query))));
     // The timeline event twin from the same contract (docs/broadcast-owner-reads.md): a timeline object that is a
     // broadcast answers the same verified events, with the same owner token and cursor. The timeline router has no
@@ -182,7 +184,8 @@ function createRoutes({ verify, delegatedVerify = null, service, origin, enabled
                 : name === 'media.broadcast.list' ? await reads.list(actor, args)
                     : name === 'media.broadcast.get' ? await reads.get(actor, args.object_id)
                         : name === 'media.broadcast.events' ? await reads.events(actor, args.object_id, query)
-                            : await reads.parts(actor, args.object_id);
+                            : name === 'media.broadcast.health' ? await reads.health(actor, args.object_id)
+                                : await reads.parts(actor, args.object_id);
             return send(wrap({ content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result }));
         } catch (err) {
             const message = err?.mcpMessage || (err?.status === 404 ? 'Broadcast not found'

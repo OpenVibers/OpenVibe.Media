@@ -17,6 +17,30 @@ const OWNED = `FROM media_broadcasts b JOIN media_objects o ON o.id=b.object_id
     AND o.lifecycle_status IN ('ready','uploading') AND (o.review_status IS NULL OR o.review_status='clear')
     AND (o.review_category IS NULL OR o.review_category NOT IN ('minor_sexual','sex_acts'))`;
 
+const GAP_CAUSES = new Set(['restart', 'network', 'away', 'unknown']);
+
+/** Per-broadcast interruption health from one canonical snapshot: count, total/longest gap and causes. */
+function summarizeHealth(broadcast) {
+    let count = 0;
+    let totalMs = 0;
+    let longestMs = 0;
+    const causes = {};
+    for (const gap of Array.isArray(broadcast.gaps) ? broadcast.gaps : []) {
+        const ms = Number(gap.to_ms) - Number(gap.from_ms);
+        if (!Number.isFinite(ms) || ms <= 0) continue;
+        const cause = GAP_CAUSES.has(gap.reason) ? gap.reason : 'unknown';
+        count += 1;
+        totalMs += ms;
+        if (ms > longestMs) longestMs = ms;
+        const bucket = causes[cause] || { count: 0, total_ms: 0 };
+        bucket.count += 1;
+        bucket.total_ms += ms;
+        causes[cause] = bucket;
+    }
+    return { object_id: broadcast.object_id, revision: broadcast.revision, snapshot_at: broadcast.snapshot_at,
+        lifecycle: broadcast.lifecycle, interruptions: { count, total_ms: totalMs, longest_ms: longestMs, causes } };
+}
+
 function createReadService({ db = require('../db/database'), eventSecret = null, now = Date.now } = {}) {
     const needSubject = (actor) => {
         if (!has(SUBJECT, actor)) throw fault(401, 'A verified owner token is required');
@@ -74,7 +98,11 @@ function createReadService({ db = require('../db/database'), eventSecret = null,
         return await readEvents(actor, id, query);
     }
 
-    return { list, get, parts, events };
+    async function health(actor, id) {
+        return summarizeHealth(await get(actor, id));
+    }
+
+    return { list, get, parts, events, health };
 }
 
-module.exports = { createReadService, SUBJECT, OBJECT };
+module.exports = { createReadService, summarizeHealth, SUBJECT, OBJECT };
