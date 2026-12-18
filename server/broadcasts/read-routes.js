@@ -37,7 +37,7 @@ function eventQuery(q = {}) {
     return out;
 }
 
-function createRoutes({ verify, service, origin, enabled = false, eventSecret = null, now } = {}) {
+function createRoutes({ verify, delegatedVerify = null, service, origin, enabled = false, eventSecret = null, now } = {}) {
     const root = express.Router();
     if (!enabled) return root;
     const eventsReady = typeof eventSecret === 'string' && Buffer.byteLength(eventSecret) >= 32;
@@ -65,6 +65,43 @@ function createRoutes({ verify, service, origin, enabled = false, eventSecret = 
         req.broadcastOwner = subject;
         return next();
     };
+    const mcpOwner = async (req, res) => {
+        res.set('Cache-Control', 'private, no-store');
+        const token = /^Bearer ([^ ,]+)$/i.exec(req.get('Authorization') || '')?.[1];
+        if (!token) {
+            res.set('WWW-Authenticate', 'Bearer');
+            http.sendProblem(res, 401, 'token.invalid', { detail: 'A verified owner token is required' });
+            return null;
+        }
+        let claims = await verify(token);
+        let delegated = false;
+        if (!claims && typeof delegatedVerify === 'function') {
+            claims = await delegatedVerify(token);
+            delegated = Boolean(claims && claims.typ === 'delegated');
+        }
+        const audiences = Array.isArray(claims?.aud) ? claims.aud : [claims?.aud];
+        const subject = claims?.subject_id || claims?.sub;
+        if (delegated) {
+            const acts = claims && claims.act && typeof claims.act.sub === 'string' && claims.act.sub.length > 0;
+            const scopeOk = claims && (claims.scope === 'read' || claims.scope === 'write');
+            if (!audiences.includes('openvibe.media') || !subject || typeof subject !== 'string' || !SUBJECT.test(subject) || !acts || !scopeOk
+                || !Array.isArray(claims.svc) || !claims.svc.includes('media')) {
+                res.set('WWW-Authenticate', 'Bearer');
+                http.sendProblem(res, 401, 'token.invalid', { detail: 'A verified owner token is required' });
+                return null;
+            }
+            return subject;
+        }
+        const principal = /^(svc|app|mod|link):/.test(String(claims?.sub || ''))
+            || ['service', 'app', 'mod', 'link'].includes(claims?.actor_type);
+        if (principal || claims?.typ !== undefined || claims?.purpose !== undefined
+            || !audiences.includes('openvibe.media') || typeof subject !== 'string' || !SUBJECT.test(subject)) {
+            res.set('WWW-Authenticate', 'Bearer');
+            http.sendProblem(res, 401, 'token.invalid', { detail: 'A verified owner token is required' });
+            return null;
+        }
+        return subject;
+    };
     const operation = (fn) => async (req, res) => {
         try {
             res.json(await fn(req, req.broadcastOwner));
@@ -84,7 +121,9 @@ function createRoutes({ verify, service, origin, enabled = false, eventSecret = 
     routes.get('/:objectId/events', owner, operation((req, actor) => reads.events(actor, req.params.objectId, eventQuery(req.query))));
 
     root.get('/mcp/broadcasts', (_req, res) => res.set({ Allow: 'POST', 'Cache-Control': 'private, no-store' }).status(405).end());
-    root.post('/mcp/broadcasts', owner, async (req, res) => {
+    root.post('/mcp/broadcasts', async (req, res) => {
+        res.set('Cache-Control', 'private, no-store');
+        if (req.get('Origin') && req.get('Origin') !== origin) return res.status(403).end();
         const { id = null, jsonrpc, method, params = {} } = req.body || {};
         const validId = id === null || typeof id === 'string' || Number.isSafeInteger(id);
         const send = (result) => res.json({ jsonrpc: '2.0', id, result });
@@ -116,6 +155,8 @@ function createRoutes({ verify, service, origin, enabled = false, eventSecret = 
             return send(modern ? mcp.listResult('tools', tools, { ttlMs: 0 }) : { tools });
         }
         if (method !== 'tools/call') return error(404, -32601, 'Method not found');
+        const actor = await mcpOwner(req, res);
+        if (!actor) return;
         const name = params.name;
         const selected = tools.find((tool) => tool.name === name);
         if (!selected) return error(400, -32602, 'Unknown tool');
@@ -124,7 +165,6 @@ function createRoutes({ verify, service, origin, enabled = false, eventSecret = 
             return error(400, -32602, 'Invalid tool arguments');
         }
         try {
-            const actor = req.broadcastOwner;
             const query = {};
             if (args.limit !== undefined) query.limit = args.limit;
             if (args.cursor !== undefined) query.cursor = args.cursor;
