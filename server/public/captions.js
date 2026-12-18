@@ -36,6 +36,7 @@
 'use strict';
 
 const db = require('../db/database');
+const { shareViewer } = require('../sharing');   // the canonical verified subject (subject_id), never raw sub
 const drill = require('../drill');
 
 const CACHE_TTL_MS = 60_000;
@@ -80,21 +81,43 @@ async function effectiveAudience(kind, record, req) {
     let onList = false;
     const sharing = req && req.app && req.app.locals ? req.app.locals.sharing : null;
     let claimsOwner = false;
+    let shareAnswered = false;   // a share row answered (even to deny): no object fallback then (08:09)
     if (sharing) {
+        let share = null;
         try {
-            const share = await sharing.shareOf(kind, record.id);
-            if (share && ['public', 'link', 'people', 'private'].includes(share.audience)) audience = share.audience;
-            if (audience === 'people' || audience === 'private') onList = await sharing.canView(kind, record.id, req.shareClaims);
+            share = await sharing.shareOf(kind, record.id);
+        } catch (err) { console.warn('[Captions] share audience:', err.message); audience = 'private'; }   // fail closed (Review 8): a lookup error never retains the column's public audience
+        if (share) {
+            // The share row is authoritative and read FIRST (08:21): its audience and owner
+            // stand even if the membership lookup below fails -- a canView error must not
+            // discard an answered share row into the object-owner fallback.
+            shareAnswered = true;
+            if (['public', 'link', 'people', 'private'].includes(share.audience)) audience = share.audience;
             // The owner arriving via verified Network claims (06:58): attachViewer verified the
             // token into req.shareClaims, and the share row names its owner by subject. A claims
             // session whose subject is the share's owner IS the owner here -- app-local ownership
             // (ownerAccessOf) knows nothing of it, and the watch route serves this viewer.
-            if (share && req.shareClaims && req.shareClaims.sub) {
-                const sub = String(req.shareClaims.sub);
-                const who = { type: sub.slice(0, 3) === 'gst' ? 'guest' : 'user', id: sub };
-                claimsOwner = sameSubject(parseSubject(share.owner_subject), who);
-            }
-        } catch (err) { console.warn('[Captions] share audience:', err.message); audience = 'private'; onList = false; }   // fail closed (Review 8): a lookup error never retains the column's public audience
+            const who = verifiedSubjectOf(req);
+            if (who) claimsOwner = sameSubject(parseSubject(share.owner_subject), who);
+        }
+        if (audience === 'people' || audience === 'private') {
+            try { onList = await sharing.canView(kind, record.id, req.shareClaims); }
+            catch (err) { console.warn('[Captions] share membership:', err.message); onList = false; }   // membership unknown: loses list access only, the share row stands
+        }
+    }
+    // Owner fallback when the share row cannot answer (07:29 follow-up, found by the real-auth
+    // fixture): the object's own owner_subject names the same owner, so a claims-verified
+    // owner still reads during a share-store outage -- anonymously owned scope stays closed.
+    if (!claimsOwner && !shareAnswered && record.object_id) {
+        const who = verifiedSubjectOf(req);
+        if (who) {
+            try {
+                const obj = await db.get('SELECT owner_subject FROM media_objects WHERE id = ?', [record.object_id]);
+                const raw = obj && obj.owner_subject;
+                const subj = parseSubject(raw) || (typeof raw === 'string' && /^(usr_|gst_)/.test(raw) ? { type: raw.startsWith('gst_') ? 'guest' : 'user', id: raw } : null);
+                if (subj) claimsOwner = sameSubject(subj, who);
+            } catch { /* fail closed */ }
+        }
     }
     return { audience, onList: !!onList, ownerAccess: claimsOwner || ownerAccessOf(record, req, kind) };
 }
@@ -110,8 +133,15 @@ function verifiedUserOf(req) {
  *  session a real invited browser actually arrives with (06:46) -- attachViewer
  *  verified that token into req.shareClaims, so the cookie bound to it is the
  *  invitee's own authority at the AI hop. App-local ownership stays separate. */
+/** The verified subject exactly as sharing derives it (08:09): Network's canonical
+ *  subject_id -- a legacy sub alone is not an identity here. */
+function verifiedSubjectOf(req) {
+    if (!req || !req.shareClaims) return null;
+    const v = shareViewer(req.shareClaims);
+    return v ? v.subject : null;
+}
 function verifiedViewerOf(req) {
-    return verifiedUserOf(req) || !!(req && req.shareClaims && req.shareClaims.sub);
+    return verifiedUserOf(req) || !!verifiedSubjectOf(req);
 }
 
 /** Anonymous eligibility for the shared (origin) cache: no credentials of any kind rode
