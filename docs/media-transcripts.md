@@ -24,7 +24,9 @@ Every public media object with a transcript can be read through the Media API (p
   staff); each returned part must carry the expected immutable Media object id and its segments must lie inside that
   part's duration bounds. Live asks Media's side-effect-free `POST /api/v1/transcripts/access` (up to 200 exact
   `object_id`/`legacy_ref` items, private no-store) for the forwarded viewer's current decision and physical object id;
-  the same access decision endpoint lets AI check a Media object as the requester before transcribing it.
+  a service token asks as a person only with the explicit `X-OV-Viewer-Subject` delegation header, and both the
+  service token's capability + namespace scope and the viewer's current Media access must allow the exact object.
+  The same access decision endpoint lets AI check a Media object as the requester before transcribing it.
 - **Unavailable source:** `503` with problem code `transcript.unavailable`; a missing or unreadable object is `404
   resource.not_found`. Responses carry `Cache-Control: private, no-store`.
 - **Disable:** set `MEDIA_TRANSCRIPT_API_ENABLED=0`; restore-drill instances never mount the routes.

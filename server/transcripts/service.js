@@ -379,26 +379,40 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
     }
 
     /**
-     * A side-effect-free current Media access decision for one physical object, asked by a source app (or as the
-     * forwarded viewer): exact object_id or legacy_ref in, { allowed, object_id, app_id, kind, legacy_ref } or null.
-     * Denied, missing and invalid-tracking objects all answer the same (null) so existence never leaks.
+     * A side-effect-free current Media access decision for one physical object, asked by a source app (or as an
+     * explicitly delegated viewer): exact object_id or legacy_ref in,
+     * { allowed, object_id, app_id, namespace, kind, legacy_ref } or null. A delegated service principal must satisfy
+     * both its own namespace/capability scope and the viewer's current Media access. Denied, missing and
+     * invalid-tracking objects all answer the same (null) so existence never leaks.
      */
     async function checkAccess(query, principal) {
         try {
             if (!query || typeof query !== 'object') return null;
-            let obj = null;
+            let raw = null;
             if (typeof query.object_id === 'string') {
-                obj = await authorizeRequested(query.object_id, principal);
-                if (obj.legacy_ref && query.legacy_ref != null && obj.legacy_ref !== String(query.legacy_ref)) return null;
+                if (!OBJECT.test(query.object_id)) return null;
+                raw = await database.get('SELECT * FROM media_objects WHERE id = ?', [query.object_id]);
+                if (!raw) return null;
+                if (query.legacy_ref != null && raw.legacy_ref !== String(query.legacy_ref)) return null;
             } else if (typeof query.legacy_ref === 'string') {
                 const ref = /^(legacy:([a-z0-9-]{1,32}):(vod|clip):([1-9][0-9]{0,15}))$/.exec(query.legacy_ref);
                 if (!ref) return null;
-                const raw = await database.get('SELECT * FROM media_objects WHERE legacy_ref = ?', [ref[1]]);
+                raw = await database.get('SELECT * FROM media_objects WHERE legacy_ref = ?', [ref[1]]);
                 if (!raw || raw.app_id !== ref[2]) return null;
-                obj = await authorizeRequested(raw.id, principal);
-                if (!obj || obj.id !== raw.id || obj.legacy_ref !== ref[1]) return null;
             } else return null;
-            return { allowed: true, object_id: obj.id, app_id: obj.app_id, kind: obj.kind, legacy_ref: obj.legacy_ref || null };
+            let obj = null;
+            if (principal && principal.type === 'service' && principal.viewer) {
+                const capability = principal.capability || 'media.object.read';
+                const servicePrincipal = { type: 'service', service: principal.service, capability, forwarded: null };
+                // Preserve the calling service's capability + namespace scope for this object's namespace.
+                const serviceOk = await objectAccess.allow({ object: { ...raw, visibility: 'public' }, principal: servicePrincipal, capability });
+                if (!serviceOk) return null;
+                obj = await authorizeRequested(raw.id, principal.viewer);
+            } else {
+                obj = await authorizeRequested(raw.id, principal);
+            }
+            if (!obj || obj.id !== raw.id) return null;
+            return { allowed: true, object_id: obj.id, app_id: obj.app_id, namespace: obj.namespace || null, kind: obj.kind, legacy_ref: obj.legacy_ref || null };
         } catch { return null; }
     }
 

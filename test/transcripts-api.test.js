@@ -80,6 +80,14 @@ const express = require('express');
         if (who === 'owner' || req.get('Authorization') === 'Bearer owner-token') return { type: 'user', subject: OWNER, key: OWNER };
         if (who === 'friend') return { type: 'user', subject: FRIEND, key: FRIEND };
         if (who === 'staff') return { type: 'user', subject: STRANGER, key: STRANGER, staff: true };
+        if (who === 'delegated-owner') return { type: 'service', service: { sub: 'svc:ai', cap: ['media.object.read'], ns: ['live'] }, capability: 'media.object.read',
+            forwarded: null, viewer: { type: 'user', subject: OWNER, key: OWNER, staff: false } };
+        if (who === 'delegated-other-ns') return { type: 'service', service: { sub: 'svc:ai', cap: ['media.object.read'], ns: ['other'] }, capability: 'media.object.read',
+            forwarded: null, viewer: { type: 'user', subject: OWNER, key: OWNER, staff: false } };
+        if (who === 'delegated-friend') return { type: 'service', service: { sub: 'svc:ai', cap: ['media.object.read'], ns: ['live'] }, capability: 'media.object.read',
+            forwarded: null, viewer: { type: 'user', subject: FRIEND, key: FRIEND, staff: false } };
+        if (who === 'delegated-stranger') return { type: 'service', service: { sub: 'svc:ai', cap: ['media.object.read'], ns: ['live'] }, capability: 'media.object.read',
+            forwarded: null, viewer: { type: 'user', subject: STRANGER, key: STRANGER, staff: false } };
         return { type: 'anonymous' };
     };
     const app = express();
@@ -261,6 +269,17 @@ const express = require('express');
         assert.deepStrictEqual(a.body.results.map((x) => x.allowed), [true, false], 'people-share members are decided by current Media access');
         a = await access('stranger', [{ object_id: accessObj }, { legacy_ref: 'legacy:live:vod:1:2' }]);
         assert.deepStrictEqual(a.body.results.map((x) => x.allowed), [false, false], 'a non-member and a malformed ref are refused alike');
+        // Explicit viewer delegation keeps both scopes: the service token's namespace/capability and the viewer's access.
+        a = await access('delegated-owner', [{ object_id: privObj }, { object_id: vodObj }]);
+        assert.deepStrictEqual(a.body.results.map((x) => x.allowed), [true, true]);
+        assert.strictEqual(a.body.results[0].namespace, 'live', 'the authorized source namespace rides with the decision');
+        assert.strictEqual(a.body.results[0].app_id, 'live');
+        a = await access('delegated-other-ns', [{ object_id: privObj }, { object_id: vodObj }]);
+        assert.deepStrictEqual(a.body.results.map((x) => x.allowed), [false, false], 'a service namespace outside the object is refused even for the owner');
+        a = await access('delegated-friend', [{ object_id: accessObj }, { object_id: privObj }]);
+        assert.deepStrictEqual(a.body.results.map((x) => x.allowed), [true, false], 'the viewer still needs current access to the object');
+        a = await access('delegated-stranger', [{ object_id: accessObj }]);
+        assert.strictEqual(a.body.results[0].allowed, false, 'a delegated stranger is refused');
         assert.strictEqual((await access(null, [])).status, 400);
         assert.strictEqual((await access(null, Array.from({ length: 201 }, () => ({ object_id: vodObj })))).status, 400);
         assert.strictEqual((await access(null, [{ object_id: vodObj, extra: 1 }])).status, 400);
@@ -268,7 +287,24 @@ const express = require('express');
         assert.strictEqual(Number((await db.get('SELECT COALESCE(view_count,0) AS n FROM vods WHERE id = ?', [priv]))?.n || 0), viewsBefore, 'access checks count no view');
     }
 
-    // Recheck before returning bytes: access withdrawn while the transcript source is being read denies the answer.
+    // Explicit service delegation: a service token without X-OV-Viewer-Subject stays a service principal (X-OV-Subject
+    // alone does not switch viewers), and with the header both the service and the delegated viewer are carried.
+    {
+        const routes = require('../server/transcripts/routes');
+        const mediaAuth = require('../server/auth');
+        const origVerify = mediaAuth.verifyServiceToken;
+        mediaAuth.verifyServiceToken = async (tok) => (tok === 'svc-token' ? { sub: 'svc:ai', cap: ['media.object.read'], ns: ['live'] } : null);
+        try {
+            const reqOf = (headers) => ({ get: (k) => headers[String(k).toLowerCase()] || null });
+            let p = await routes.defaultAccessPrincipal(reqOf({ authorization: 'Bearer svc-token', 'x-ov-subject': OWNER }));
+            assert.deepStrictEqual([p.type, p.capability, 'viewer' in p], ['service', 'media.object.read', false], 'X-OV-Subject alone is not viewer delegation');
+            p = await routes.defaultAccessPrincipal(reqOf({ authorization: 'Bearer svc-token', 'x-ov-viewer-subject': OWNER }));
+            assert.deepStrictEqual([p.type, p.capability, p.service.sub, p.viewer.subject, p.viewer.type], ['service', 'media.object.read', 'svc:ai', OWNER, 'user'], 'explicit delegation preserves both scopes');
+            await assert.rejects(() => routes.defaultAccessPrincipal(reqOf({ authorization: 'Bearer svc-token', 'x-ov-viewer-subject': 'not-a-subject' })), (e) => e.status === 400);
+        } finally { mediaAuth.verifyServiceToken = origVerify; }
+    }
+
+    // Recheck before returning bytes: access withdrawn while the transcript source is being read denies the answer.    // Recheck before returning bytes: access withdrawn while the transcript source is being read denies the answer.
     const raceId = await mk({ title: 'Race source', duration: 10, visibility: 'public' });
     const raceObj = await obj(`legacy:live:vod:${raceId}`);
     extraSources.set(raceId, { segments: [{ start: 1, end: 2, text: 'Must not leak.' }], events: [] });

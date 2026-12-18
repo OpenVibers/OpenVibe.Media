@@ -19,16 +19,21 @@ async function defaultAccessPrincipal(req) {
     const service = await mediaAuth.verifyServiceToken(token);
     if (service) {
         const { capabilities } = require('openvibe-contracts');
-        if (!capabilities.grants(service.cap, access.READ) && !capabilities.grants(service.cap, 'media.object.read')) {
+        const hasTimeline = capabilities.grants(service.cap, access.READ);
+        if (!hasTimeline && !capabilities.grants(service.cap, 'media.object.read')) {
             throw Object.assign(new Error('Not allowed'), { status: 403 });
         }
-        const raw = String(req.get('X-OV-Subject') || '').trim();
+        const capability = hasTimeline ? access.READ : 'media.object.read';
+        // A service may ask as a person only with the explicit viewer-delegation header, and the returned principal
+        // keeps both scopes: the service token's namespace/capability and the delegated viewer.
+        const raw = String(req.get('X-OV-Viewer-Subject') || '').trim();
         if (raw) {
             const id = raw.replace(/^user:/, '');
-            if (!SUBJECT_RE.test(id)) throw Object.assign(new Error('X-OV-Subject must be a person subject'), { status: 400 });
-            return { type: 'user', subject: id, key: id, staff: false };
+            if (!SUBJECT_RE.test(id)) throw Object.assign(new Error('X-OV-Viewer-Subject must be a person subject'), { status: 400 });
+            return { type: 'service', service, capability, forwarded: null,
+                viewer: { type: 'user', subject: id, key: id, staff: false } };
         }
-        return { type: 'service', service, capability: access.READ, forwarded: null };
+        return { type: 'service', service, capability, forwarded: null };
     }
     const claims = await require('../sharing').viewerClaims(req);
     if (!claims) throw Object.assign(new Error('A verified caller is required'), { status: 401 });
