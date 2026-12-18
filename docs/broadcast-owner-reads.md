@@ -4,10 +4,16 @@ Media's read-only REST and MCP preview is intentionally dark. Both
 `MEDIA_TIMELINE_ENABLED=1` and `MEDIA_BROADCAST_READ_ENABLED=1` are required,
 and restore drill mode never mounts it. Leave both production values unchanged.
 This does not enable the recorder authority or register a public agent descriptor.
-Use only a real Network person token explicitly issued for audience
-`openvibe.media`. There is no new service grant, subject forwarding, cookie
-authentication, admin override, or anonymous access. If an MCP client cannot
-supply that token, it cannot use this endpoint.
+REST and owner-token MCP calls use only a real Network person token explicitly
+issued for audience `openvibe.media`. On `/mcp/broadcasts` only, a Network
+Connect first-party delegated token for service `media` (actor present, audience
+`openvibe.media`, read or write scope, ten-minute lifetime) is also accepted as
+that person; Network mcp-all mints one per call. REST still refuses delegated
+tokens. MCP protocol discovery (`initialize`, `ping`, `server/discover`,
+`tools/list`) is anonymous so the network MCP server can list these read-only
+tool declarations; every `tools/call` requires one of the two owner tokens.
+There is no service authentication, subject forwarding, cookie authentication,
+admin override, or anonymous data access.
 
 | MCP tool | Private REST equivalent | Result |
 | --- | --- | --- |

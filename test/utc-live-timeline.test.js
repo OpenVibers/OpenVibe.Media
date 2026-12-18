@@ -96,6 +96,7 @@ async function main() {
         const store = createStore();
         const ring = new Ring({ root: ramRoot, cap: 40_000_000, measure: async () => ({ block: 4096, free: 100_000_000,
             hostFree: 100_000_000, cgroupFree: 100_000_000, inodes: 1000 }) });
+        await ring.ready();
         const publisher = new Publisher({ store, config, recorder, ring });
         const service = createTimelineService({ store, config, publisher });
         const clip = createDefaultUtcClipService(service);

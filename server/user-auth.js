@@ -79,7 +79,22 @@ function createAuthClient(config) {
         return claims;
     }
 
-    return { client, verify };
+    /** A delegated person token for Media (Connect /mcp/all): refused as a session everywhere else. */
+    async function verifyDelegated(token) {
+        if (!token) return null;
+        let claims;
+        try {
+            claims = await verifyUserToken(String(token), {
+                ...require('./auth').networkKeys().verifyOptions, issuer: config.networkUrl, delegated: { service: 'media' },
+            });
+        } catch {
+            return null;
+        }
+        if (require('./revocations').isRevoked(claims)) return null;
+        return claims;
+    }
+
+    return { client, verify, verifyDelegated };
 }
 
 /** Token from Authorization header or the ov_token cookie. */
