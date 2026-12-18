@@ -253,7 +253,24 @@ async function main() {
         const next = await db.createVod({ app_id: 'live', stream_id: 42, user_id: 71, title: 'Synthetic reconnect',
             file_path: otherFile, visibility: 'public', meta: { timeline_v1_requested: true } });
         const retry = await db.getVodById(next.lastInsertRowid, 'live');
-        await publisher.scan(retry.id, { ...rec, filePath: otherFile, startTime: rec.startTime + 9000 });
+        // An older view that finishes late must reload under the newer revision instead of publishing its stale edge.
+        {
+            const baseFingerprint = store.fingerprint.bind(store);
+            let reached, releaseFp;
+            const reachedP = new Promise((r) => { reached = r; });
+            const gateP = new Promise((r) => { releaseFp = r; });
+            const delayedStore = Object.create(store);
+            delayedStore.fingerprint = async (...args) => { reached(); await gateP; return await baseFingerprint(...args); };
+            const delayedService = createTimelineService({ store: delayedStore, config, publisher });
+            const older = delayedService.snapshot(binding.id, { type: 'anonymous' });
+            await reachedP;
+            await publisher.scan(retry.id, { ...rec, filePath: otherFile, startTime: rec.startTime + 9000 });
+            const fresh = await (await get()).json();
+            releaseFp();
+            const late = await older;
+            assert.equal(late.live_edge_ms, 18000, 'a late older view reloads the verified edge');
+            assert.equal(late.revision, fresh.revision, 'and returns under the newer revision');
+        }
         assert.equal((await recordings.byKey('live', 'stream:42')).id, binding.id);
         const restarted = await (await get()).json();
         assert.equal(restarted.live_edge_ms, 18000);

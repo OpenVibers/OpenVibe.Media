@@ -130,13 +130,23 @@ function createStore({ now = Date.now, notify = async () => {} } = {}) {
         return await db.get('SELECT * FROM media_utc_timelines WHERE object_id = ? FOR UPDATE', [objectId]);
     }
 
-    async function fingerprint(obj, signature, { withMarkers = false, range = null } = {}) {
+    async function fingerprint(obj, signature, { withMarkers = false, range = null, observedRevision } = {}) {
         return db.getDb().tx(async () => {
             // Only when the verified byte set changed, not at request time. Marker writes share this row lock and bump
             // revision themselves, so a snapshot that reads markers inside the same transaction never pairs a stale
             // marker list with a newer revision and a marker write never bumps a second time on the next GET.
             await db.run('INSERT INTO media_utc_timelines (object_id, app_id, signature) VALUES (?, ?, ?) ON CONFLICT DO NOTHING', [obj.id, obj.app_id, signature]);
             let h = await db.get('SELECT * FROM media_utc_timelines WHERE object_id = ? AND app_id = ? FOR UPDATE', [obj.id, obj.app_id]);
+            // A view that began before a newer write must not publish its stale rows or playable edge under the newer
+            // revision (nor overwrite the newer signature). The observed revision is checked under the row lock so the
+            // caller can reload; a null observation means no row existed when the view started.
+            if (observedRevision !== undefined) {
+                const expected = observedRevision == null ? null : Number(observedRevision);
+                const current = Number(h.revision);
+                if (expected === null ? current !== 1 || h.signature !== signature : current !== expected) {
+                    return { ...h, stale: true };
+                }
+            }
             if (h.signature !== signature) {
                 if (h.signature == null) {
                     // A marker write may have created the row and already bumped its revision for this view.

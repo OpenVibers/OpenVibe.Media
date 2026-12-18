@@ -24,6 +24,8 @@ Each committed marker write also queues the internal `media.timeline.marker@1` i
 transaction (subject = the canonical Media object, payload `{ object_id, revision, operation, marker }`). Committed
 range changes (new timeline parts, calibration, or a changed availability signature) queue internal
 `media.timeline.range@1` with `{ object_id, revision, snapshot_at, live_edge_at, live_edge_ms }`; the edge is the
-snapshot's verified playable edge and is reported as null when the transaction cannot verify the bytes. Events carry no signed
+snapshot's verified playable edge and is reported as null when the transaction cannot verify the bytes. Both the
+snapshot and clip-window paths bind that edge to the timeline revision they observed, reloading a late stale view
+rather than publishing it under a newer revision. Events carry no signed
 URLs, storage paths or user data; consumers reconcile through an authorized timeline snapshot and deduplicate by
 envelope event ID. Sandbox tenants and an unconfigured outbox emit nothing.

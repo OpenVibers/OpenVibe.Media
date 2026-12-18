@@ -99,6 +99,21 @@ const path = require('path');
     assert.deepStrictEqual([rows[4].payload.revision, rows[4].payload.live_edge_ms, rows[4].payload.live_edge_at], [Number(h3.revision), 2000, '2026-12-18T07:40:02Z']);
     assert.ok(contracts.validate('media.timeline.range@1', rows[4].payload).valid, JSON.stringify(rows[4].payload));
 
+    // A view that observed an older revision cannot overwrite the newer signature or publish its stale edge.
+    const stale = await store.fingerprint({ id: objectId, app_id: 'live' }, 'sig-stale', {
+        observedRevision: Number(h3.revision) - 1, range: { live_edge_ms: 999, live_edge_at: null },
+    });
+    assert.strictEqual(stale.stale, true);
+    assert.strictEqual(Number(stale.revision), Number(h3.revision));
+    assert.strictEqual((await timelineEvents()).length, 5, 'a stale observed revision writes no range event');
+    const head = await raw.prepare('SELECT revision, signature FROM media_utc_timelines WHERE object_id = ?').get(objectId);
+    assert.deepStrictEqual([Number(head.revision), head.signature], [Number(h3.revision), 'sig-three']);
+    const bound = await store.fingerprint({ id: objectId, app_id: 'live' }, 'sig-three', {
+        observedRevision: Number(h3.revision), range: { live_edge_ms: 2000, live_edge_at: '2026-12-18T07:40:02Z' },
+    });
+    assert.ok(!bound.stale && Number(bound.revision) === Number(h3.revision), 'the observed revision passes under the lock');
+    assert.strictEqual((await timelineEvents()).length, 5, 'and the same signature still emits no duplicate event');
+
     // Calibration changes the range map: the store only knows the index, so its edge is explicitly unknown (never dead bytes).
     const epochId = 'e' + '1'.repeat(32);
     const utcAt = Date.UTC(2026, 11, 18, 7, 40, 0);
