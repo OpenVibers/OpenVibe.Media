@@ -70,10 +70,23 @@ const express = require('express');
 
     const app = express();
     app.use('/api/v1/views', require('../server/views/api'));
+    const publicRoutes = require('../server/public/routes');
+    const config = require('../server/config');
     const agentRouter = express.Router();
-    require('openvibe-shared/agent-layer').mount(agentRouter, { descriptor: require('../server/agent-descriptor') });
-    app.use((req, res, next) => (req.path === '/.well-known/agent.json' ? agentRouter(req, res, next) : next()));
-    app.use('/', require('../server/public/routes'));
+    require('openvibe-shared/agent-layer').mount(agentRouter, {
+        descriptor: require('../server/agent-descriptor'),
+        render: require('../server/agent-pages').createAgentPages({ router: publicRoutes, host: new URL(config.publicUrl).hostname, app }).renderPublicPage,
+    });
+    // Same gating as server/index.js: the manifest and Markdown twin requests go through the agent layer,
+    // including the /browse recipe that asks with Accept: text/markdown.
+    app.use((req, res, next) => {
+        if (req.path === '/.well-known/agent.json') return agentRouter(req, res, next);
+        const p = String(req.path || '');
+        if (p.endsWith('.md') || (req.query && req.query.format === 'markdown')
+            || req.accepts(['html', 'text/markdown']) === 'text/markdown') return agentRouter(req, res, next);
+        return next();
+    });
+    app.use('/', publicRoutes);
     const server = app.listen(0, '127.0.0.1');
     const get = (p, headers = {}) => new Promise((resolve, reject) => {
         http.get({ host: '127.0.0.1', port: server.address().port, path: p, headers }, (res) => {
@@ -178,6 +191,14 @@ const express = require('express');
             const { execFileSync } = require('child_process');
             const out = execFileSync('jq', ['-e', '{views: .counts.views} | .views | numbers'], { input: counts.body, encoding: 'utf8' });
             assert.strictEqual(out.trim(), String(parsed.counts.views));
+            // The documented Markdown recipe goes through Media's real agent-layer twin route.
+            const md = await get('/browse', { accept: 'text/markdown' });
+            assert.strictEqual(md.status, 200, 'Accept: text/markdown on /browse answers');
+            assert.ok(String(md.headers['content-type']).startsWith('text/markdown'), 'browse twin is Markdown');
+            assert.ok(md.body.trim().length > 0, 'browse twin carries the page');
+            const mdNamed = await get('/browse.md');
+            assert.strictEqual(mdNamed.status, 200);
+            assert.ok(String(mdNamed.headers['content-type']).startsWith('text/markdown'));
         }
 
         // ── llms-full.txt ──
