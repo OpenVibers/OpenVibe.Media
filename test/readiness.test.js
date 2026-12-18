@@ -138,6 +138,16 @@ const http = require('http');
         res = await get('/api/v2/games/objects?kind=vod', key);
         const vod2 = await vod(2);
         assert.ok(res.json().objects.find(o => o.id === vod2.object_id).readiness.reason === 'verification_pending', 'the v2 list carries it');
+        res = await get('/api/v1/games/vods/1', key);
+        const rev1 = res.json().content_revision;
+        assert.match(rev1, /^[0-9a-f]{64}$/, 'GET /vods/:id issues a content_revision (#692 contract)');
+        res = await get('/api/v1/games/vods/1', key);
+        assert.strictEqual(res.json().content_revision, rev1, 'the same canonical object keeps its revision across reads');
+        const origHash = (await db.get('SELECT content_hash FROM media_objects WHERE id = ?', [(await vod(1)).object_id])).content_hash;
+        await db.run('UPDATE media_objects SET content_hash = ? WHERE id = ?', ['f'.repeat(64), (await vod(1)).object_id]);
+        res = await get('/api/v1/games/vods/1', key);
+        assert.notStrictEqual(res.json().content_revision, rev1, 'replacing the bytes at the same path moves the issued revision');
+        await db.run('UPDATE media_objects SET content_hash = ? WHERE id = ?', [origHash, (await vod(1)).object_id]);
         console.log('✅ v1 VOD/clip JSON and v2 object JSON carry readiness (existing fields unchanged)');
 
         const hasPlayer = (html) => /<video[\s>]/.test(html);

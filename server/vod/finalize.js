@@ -101,7 +101,14 @@ async function vodPublic(vod, { readiness = false, hls, counts = false } = {}) {
     // (object.cmaf is queued for it, idempotently). Never throws.
     if (hls === undefined) Object.assign(out, await require('../objects/hls').discovery(vod.object_id) || {});
     else if (hls) Object.assign(out, hls);
-    if (readiness) out.readiness = await require('../objects/readiness').forRow(vod);
+    if (readiness) {
+        out.readiness = await require('../objects/readiness').forRow(vod);
+        // The Media-issued content revision (#692 contract), on detail reads only (lists
+        // stay light): Live binds generated caption tracks to it. Null without a canonical
+        // object row -- downstream omits its stamp rather than inventing one.
+        try { out.content_revision = vod.object_id ? objects().contentRevisionOf(await objects().getObject(vod.object_id)) : null; }
+        catch { out.content_revision = null; }
+    }
     // The one view store's numbers (server/views/unified.js): views, engaged viewers, preview share and live peak.
     // Off by default: an event payload (vod.ready) must not carry a number that is not its state change.
     // counts: 'real' (the app asked with ?real=1, after checking its viewer is the creator or staff) adds counts.real.

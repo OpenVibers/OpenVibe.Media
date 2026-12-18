@@ -14,6 +14,7 @@
  */
 'use strict';
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { ids } = require('openvibe-contracts');
@@ -88,6 +89,22 @@ const vodStorage = () => require('../vod/vod-storage');
 
 async function getObject(id) {
     return id ? await db.get('SELECT * FROM media_objects WHERE id = ?', [id]) : null;
+}
+
+/** The Media-issued content revision of a canonical object (#692 contract): a hash over
+ *  the object's recorded bytes facts (content hash, size, canonical location). Replacing
+ *  the bytes at the same path changes the hash or the size, so the revision moves even
+ *  though no URL changed. Null without an object identity to bind to. */
+function contentRevisionOf(obj) {
+    if (!obj || !obj.id) return null;
+    const canonical = {
+        v: 1, oid: String(obj.id),
+        content_hash: obj.content_hash || null,
+        size_bytes: Number(obj.size_bytes) || 0,
+        canonical_provider: obj.canonical_provider || null,
+        canonical_key: obj.canonical_key || null,
+    };
+    return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
 }
 
 async function getObjectByLegacyRef(ref) {
@@ -835,7 +852,7 @@ async function objectPublic(obj, { locations = true } = {}) {
 module.exports = {
     KINDS, VISIBILITIES, LIFECYCLES, HOLD_KINDS, HeldError, AvatarInUseError,
     mimeFor, parseJson, legacyRef, parseLegacyRef, thumbFileFromUrl,
-    getObject, getObjectByLegacyRef, resolveObject, listLocations, listHolds, inheritedHolds, isHeld, isHeldRow,
+    getObject, getObjectByLegacyRef, resolveObject, listLocations, listHolds, inheritedHolds, isHeld, isHeldRow, contentRevisionOf,
     avatarRef, avatarRefsForSubject, adoptAvatar, releaseAvatar,
     createObject, updateObject, upsertLocation, setLocationState, setRelationship, setVariant, getVariant,
     vodProjection, clipProjection, fileProjection, thumbnailProjection,
