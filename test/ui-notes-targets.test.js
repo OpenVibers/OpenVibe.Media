@@ -6,4 +6,6 @@ const pages = fs.readFileSync(path.join(__dirname, '..', 'server', 'public', 'pa
 const labels = pages.match(/Watch on OpenVibe\.Live/g) || [];
 assert.strictEqual(labels.length, 1, 'Watch on Live is a single next-step card, not a player CTA too');
 assert.match(pages, /what: 'Watch on OpenVibe\.Live'[\s\S]*?href: canonical/, 'the card points at the Live canonical');
+const limits = fs.readFileSync(path.join(__dirname, '..', 'server', 'limits.js'), 'utf8');
+assert.match(limits, /Stored bytes \(across your storage namespaces\)/, 'the storage limit names the shared namespace scope');
 console.log('ui-notes-targets: pass');

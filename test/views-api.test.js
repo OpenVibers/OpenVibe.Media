@@ -41,17 +41,21 @@ const http = require('http');
     };
     const get = async (q) => {
         const res = await fetch(`${base}${q}`);
-        return { status: res.status, json: await res.json().catch(() => null) };
+        return { status: res.status, headers: res.headers, json: await res.json().catch(() => null) };
     };
     // Tokens: the real numbers go to the creator, an admin or a service (server/views/api.js callerOf).
     const auth = require('../server/auth');
-    const SERVICE = 'svc_token_for_tests_0001', CREATOR = 'creator_token_for_tests_01', ADMIN = 'admin_token_for_tests_0001', OTHER = 'other_token_for_tests_0001';
-    auth.verifyServiceToken = async (t) => (t === SERVICE ? { sub: 'service:live' } : null);
+    const SERVICE = 'svc_token_for_tests_0001', CREATOR = 'creator_token_for_tests_01', ADMIN = 'admin_token_for_tests_0001', OTHER = 'other_token_for_tests_0001', RECORDER = 'recorder_token_for_tests_01', LIVERECORDER = 'live_recorder_token_tests', APPRECORDER = 'app_recorder_token_tests', WILDSERVICE = 'wildcard_token_for_tests_01';
+    auth.verifyServiceToken = async (t) => (t === SERVICE ? { sub: 'service:live' } : t === RECORDER ? { sub: 'service:community', cap: ['media.views.record'], ns: ['community'] }
+        : t === LIVERECORDER ? { sub: 'service:live', cap: ['media.views.record'], ns: ['live'] }
+        : t === APPRECORDER ? { sub: 'app:prj_01JAB2C3D4E5F6G7H8J9K0MNPQ', actor_type: 'app', cap: ['media.views.record'] }
+        : t === WILDSERVICE ? { sub: 'service:live', cap: ['media.*'] } : null);
     auth.viewerOf = async (t) => ({ [CREATOR]: { subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', admin: false }, [ADMIN]: { subject: 'usr_admin', admin: true },
         [OTHER]: { subject: 'usr_someone_else', admin: false } })[t] || null;
+    auth.viewerSubject = async (t) => ({ [CREATOR]: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', [ADMIN]: 'usr_admin', [OTHER]: 'usr_someone_else' })[t] || null;   // the actor a person's own post counts as (unified.js actorFor)
     const getAuthed = async (q, token) => {
         const res = await fetch(`${base}${q}`, { headers: { authorization: `Bearer ${token}` } });
-        return { status: res.status, json: await res.json().catch(() => null) };
+        return { status: res.status, headers: res.headers, json: await res.json().catch(() => null) };
     };
     const postAuthed = async (body, token) => {
         const res = await fetch(base, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
@@ -179,6 +183,17 @@ const http = require('http');
         assert.strictEqual((await getAuthed(`${q}&real=1`, OTHER)).json.bots, undefined, 'nor one for another person');
         const site = (await getAuthed('/aggregate?scope=site&days=7&by_agent=1&real=1', SERVICE)).json;
         assert.strictEqual(site.bots, undefined, 'never a whole site\'s');
+        // The item's own counts name them too (countsFor and the refs batch), real answers only.
+        const one = await realCounts('media', 'clip', '101');
+        const oneNames = Object.fromEntries((one.real.bots || []).map((b) => [b.agent, b.views]));
+        assert.strictEqual(oneNames.Googlebot, 1, 'counts real: the crawler from its user agent');
+        assert.strictEqual(oneNames.GPTBot, 1, 'counts real: the crawler a site server reported');
+        assert.strictEqual((await countsOf('media', 'clip', '101')).real, undefined, 'public counts name no crawler');
+        const refs = encodeURIComponent(JSON.stringify([{ service: 'media', kind: 'clip', id: '101' }]));
+        const batch = (await getAuthed(`/counts?refs=${refs}&real=1`, SERVICE)).json.counts['media:clip:101'];
+        const batchNames = Object.fromEntries((batch.real.bots || []).map((b) => [b.agent, b.views]));
+        assert.strictEqual(batchNames.GPTBot, 1, 'the refs batch names them as well');
+        assert.strictEqual((await getAuthed(`/counts?refs=${refs}&real=1`, OTHER)).json.counts['media:clip:101'].real, undefined, 'nor for another person');
     });
 
     await check('the real numbers: only the creator, an admin or a service', async () => {
@@ -278,6 +293,240 @@ const http = require('http');
         assert.strictEqual(real.counts.real.watched, 1);
     });
 
+    // Task D (12-16 15:05): views by hour and new vs returning people.
+    const HOUR_MS = 3_600_000;
+    const recordAt = async (service, kind, id, how, seconds, session, { now = Date.now(), ip = '10.9.0.1', creator = null, start = false } = {}) => {
+        const ref = { service, kind, id: String(id), ...(creator ? { creator } : {}) };
+        return views.record([{ ref, how, seconds, session, ...(start ? { start: true } : {}) }],
+            { req: { ip, get: () => 'Mozilla/5.0 Test' }, now });
+    };
+
+    await check('views by hour: a real view and an engagement land in their UTC hour, never an impression', async () => {
+        const now = Date.now();
+        const curHour = new Date(now).toISOString().slice(0, 13);
+        const prevHour = new Date(now - HOUR_MS).toISOString().slice(0, 13);
+        let r = await recordAt('test', 'clip', 'h1', 'watch', 5, 'hour_session_a', { now, ip: '10.9.0.1' });
+        assert.strictEqual(r.results[0].counted, true);
+        r = await recordAt('test', 'clip', 'h1', 'watch', 35, 'hour_session_b', { now: now - HOUR_MS, ip: '10.9.0.2' });
+        assert.deepStrictEqual([r.results[0].counted, r.results[0].engaged], [true, true]);
+        await recordAt('test', 'clip', 'h1', 'impression', 1, 'hour_session_c', { now, ip: '10.9.0.3' });
+        const out = (await getAuthed('/aggregate?scope=item&service=test&kind=clip&id=h1&days=7&real=1&by_hour=1', SERVICE)).json;
+        const byHour = Object.fromEntries(out.hours.map((h) => [h.hour, h]));
+        assert.deepStrictEqual(byHour[curHour], { hour: curHour, views: 1, engaged: 0 });
+        assert.deepStrictEqual(byHour[prevHour], { hour: prevHour, views: 1, engaged: 1 });
+        assert.strictEqual(out.hours.reduce((a, h) => a + h.views, 0), 2, 'only the real views');
+        assert.strictEqual((await get('/aggregate?scope=item&service=test&kind=clip&id=h1&days=7&by_hour=1')).json.hours, undefined, 'never public');
+        assert.strictEqual((await getAuthed('/aggregate?scope=item&service=test&kind=clip&id=h1&days=7&real=1&by_hour=1', OTHER)).json.hours, undefined, 'nor another person');
+    });
+
+    await check('views by hour: the last 48 hours zero-filled, oldest first', async () => {
+        const now = Date.now();
+        const endHour = Math.floor(now / HOUR_MS) * HOUR_MS;
+        const out = (await getAuthed('/aggregate?scope=item&service=test&kind=clip&id=h1&days=7&real=1&by_hour=1', SERVICE)).json;
+        assert.strictEqual(out.hours.length, 48);
+        for (let i = 0; i < out.hours.length; i++) {
+            assert.match(out.hours[i].hour, /^\d{4}-\d{2}-\d{2}T\d{2}$/);
+            assert.strictEqual(out.hours[i].hour, new Date(endHour - (47 - i) * HOUR_MS).toISOString().slice(0, 13), 'consecutive hours');
+        }
+        assert.strictEqual(out.hours.filter((h) => h.views > 0).length, 2, 'zero hours are included');
+        assert.strictEqual(out.hours.filter((h) => h.views === 0 && h.engaged === 0).length, 46);
+    });
+
+    await check('views by hour: bots are excluded', async () => {
+        const ua = 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)';
+        const r = await post({ events: [ev('test', 'clip', 'h2', 'preview', 2, 'hour_bot_session')] }, { ua });
+        assert.deepStrictEqual([r.json.results[0].public, r.json.results[0].counted, r.json.results[0].reason], [true, false, 'bot']);
+        const out = (await getAuthed('/aggregate?scope=item&service=test&kind=clip&id=h2&days=7&real=1&by_hour=1', SERVICE)).json;
+        assert.strictEqual(out.hours.length, 48);
+        assert.ok(out.hours.every((h) => h.views === 0 && h.engaged === 0), 'a bot adds no hour view');
+        assert.strictEqual((await countsOf('test', 'clip', 'h2')).views, 1, 'the public count still has it');
+    });
+
+    await check('by kind: views split by service and kind, real fields only on real answers', async () => {
+        const now = Date.now();
+        const maker = 'usr_01JAB2C3D4E5F6G7H8J9K0MNK1';
+        await recordAt('test', 'clip', 'k1', 'watch', 5, 'kind_session_a', { now, ip: '10.9.7.1', creator: maker, start: true });
+        await recordAt('test', 'clip', 'k2', 'watch', 5, 'kind_session_b', { now, ip: '10.9.7.2', creator: maker, start: true });
+        await recordAt('other', 'post', 'k3', 'watch', 5, 'kind_session_c', { now, ip: '10.9.7.3', creator: maker, start: true });
+        await recordAt('media', 'vod', 'k4', 'watch', 5, 'kind_session_d', { now, ip: '10.9.7.4', creator: maker, start: true });
+        const base = `/aggregate?scope=creator&id=${maker}&days=7&by_kind=1`;
+        const real = (await getAuthed(`${base}&real=1`, SERVICE)).json;
+        const kinds = Object.fromEntries(real.by_kind.map((r) => [`${r.service}:${r.kind}`, r]));
+        assert.deepStrictEqual(Object.keys(kinds).sort(), ['media:vod', 'other:post', 'test:clip']);
+        assert.deepStrictEqual([kinds['test:clip'].views, kinds['test:clip'].watched, kinds['test:clip'].people], [2, 2, 2], 'the two clips grouped together');
+        assert.strictEqual(kinds['other:post'].views, 1);
+        assert.strictEqual(real.by_kind[0].views, 2, 'sorted by views');
+        const pub = (await getAuthed(base, SERVICE)).json;
+        assert.equal(pub.real, false);
+        assert.ok(pub.by_kind.every((r) => r.views >= 1 && r.watched === undefined), 'public by_kind carries views only');
+        assert.strictEqual((await get('/aggregate?scope=creator&id=' + maker + '&days=7')).json.by_kind, undefined, 'omitted unless asked');
+
+        // A bare site total is open stats, but by_kind's narrower real fields need a service/admin (or creator) authority.
+        const siteQ = '/aggregate?scope=site&days=7&real=1&by_kind=1';
+        const anonRes = await get(siteQ);
+        const anon = anonRes.json;
+        assert.strictEqual(anon.real, true, 'anonymous site totals stay real, unchanged');
+        assert.strictEqual(anonRes.headers.get('cache-control'), 'public, max-age=60', 'anonymous open totals without real per-kind stay public');
+        assert.ok(anon.totals.watched !== undefined, 'anonymous totals keep real fields');
+        assert.ok(anon.by_kind.length && anon.by_kind.every((r) => r.watched === undefined && r.people === undefined), 'anonymous by_kind carries no real fields');
+        const otherRes = await getAuthed(siteQ, OTHER);
+        const other = otherRes.json;
+        assert.ok(other.by_kind.every((r) => r.watched === undefined && r.people === undefined), 'an unrelated viewer gets no by_kind real fields');
+        assert.strictEqual(otherRes.headers.get('cache-control'), 'public, max-age=60', 'unrelated viewer gets no real per-kind fields, still public');
+        const svcRes = await getAuthed(siteQ, SERVICE);
+        const svc = svcRes.json;
+        assert.ok(svc.by_kind.some((r) => typeof r.watched === 'number' && typeof r.people === 'number'), 'a service sees real by_kind fields');
+        assert.strictEqual(svcRes.headers.get('cache-control'), 'private, no-store', 'authorized real per-kind response is private');
+        assert.match(svcRes.headers.get('vary') || '', /Authorization/, 'authorized response varies by Authorization');
+        const adminRes = await getAuthed(siteQ, ADMIN);
+        const admin = adminRes.json;
+        assert.ok(admin.by_kind.some((r) => typeof r.watched === 'number' && typeof r.people === 'number'), 'an admin sees real by_kind fields');
+        assert.strictEqual(adminRes.headers.get('cache-control'), 'private, no-store', 'admin real per-kind response is private');
+    });
+
+    await check('new vs returning people at item scope, and the under-5 floor', async () => {
+        const now = Date.now();
+        const old = now - 10 * 86_400_000;
+        let ip = 1;
+        for (const s of ['item_session_n1', 'item_session_n2', 'item_session_n3', 'item_session_n4']) {
+            await recordAt('test', 'clip', 'p_item', 'watch', 5, s, { now, ip: `10.9.1.${ip++}` });
+        }
+        for (const s of ['item_session_r1', 'item_session_r2']) {
+            await recordAt('test', 'clip', 'p_item', 'watch', 5, s, { now: old, ip: `10.9.1.${ip++}` });
+            await recordAt('test', 'clip', 'p_item', 'watch', 5, s, { now, ip: `10.9.1.${ip++}` });
+        }
+        const q = '/aggregate?scope=item&service=test&kind=clip&id=p_item&days=7&real=1&people=1';
+        const out = (await getAuthed(q, SERVICE)).json;
+        assert.deepStrictEqual(out.people, { total: 6, new: 4, returning: 2 });
+        assert.ok(!JSON.stringify(out.people).includes('item_'), 'never actor ids, only counts');
+        assert.strictEqual((await get(q.replace('&real=1', ''))).json.people, undefined, 'never public');
+        for (const s of ['small_session_1', 'small_session_2', 'small_session_3', 'small_session_4']) {
+            await recordAt('test', 'clip', 'p_small', 'watch', 5, s, { now, ip: `10.9.2.${ip++}` });
+        }
+        const small = (await getAuthed('/aggregate?scope=item&service=test&kind=clip&id=p_small&days=7&real=1&people=1', SERVICE)).json;
+        assert.deepStrictEqual(small.people, { total: 4, hidden: true }, 'below 5 people the split is hidden');
+    });
+
+    await check('new vs returning people at creator scope, grouped by actor across their items', async () => {
+        const now = Date.now();
+        const old = now - 10 * 86_400_000;
+        const creator = 'usr_creator_hours_test';
+        const at = async (item, session, when, ip) => recordAt('test', 'clip', item, 'watch', 5, session, { now: when, ip, creator });
+        await at('creator_c1', 'creator_r1', old, '10.9.3.1');
+        await at('creator_c1', 'creator_r1', now, '10.9.3.2');
+        await at('creator_c1', 'creator_r2', old, '10.9.3.3');
+        await at('creator_c2', 'creator_r2', now, '10.9.3.4');
+        await at('creator_c1', 'creator_n1', now, '10.9.3.5');
+        await at('creator_c1', 'creator_n2', now, '10.9.3.6');
+        await at('creator_c2', 'creator_n2', now, '10.9.3.7');
+        await at('creator_c2', 'creator_n3', now, '10.9.3.8');
+        await at('creator_c2', 'creator_n4', now, '10.9.3.9');
+        const out = (await getAuthed(`/aggregate?scope=creator&id=${creator}&days=7&real=1&people=1`, SERVICE)).json;
+        assert.deepStrictEqual(out.people, { total: 6, new: 4, returning: 2 }, 'the same person on two items counts once; earliest first watch decides');
+        assert.ok(!JSON.stringify(out.people).includes('creator_'), 'never actor ids, only counts');
+    });
+
+    await check('new vs returning people at network scope: every item, service callers only', async () => {
+        const now = Date.now();
+        const old = now - 10 * 86_400_000;
+        const net = async () => (await getAuthed('/aggregate?scope=creator&days=7&real=1&people=1', SERVICE)).json.people;
+        const before = await net();
+        assert.ok(before && !before.hidden, 'the network total is past the privacy floor');
+        await recordAt('test', 'stream', 'net1', 'live', 5, 'network_new_1', { now, ip: '10.9.5.1', start: true });
+        await recordAt('other', 'post', 'net2', 'watch', 5, 'network_new_2', { now, ip: '10.9.5.2' });
+        await recordAt('test', 'clip', 'net3', 'watch', 5, 'network_returning', { now: old, ip: '10.9.5.3' });
+        await recordAt('media', 'vod', 'net4', 'watch', 5, 'network_returning', { now, ip: '10.9.5.4' });
+        const after = await net();
+        assert.strictEqual(after.total, before.total + 3, 'two new people and one returning person, across three services');
+        assert.strictEqual(after.new, before.new + 2);
+        assert.strictEqual(after.returning, before.returning + 1, 'first seen ten days ago, back today on another service\'s item: returning, counted once');
+        assert.strictEqual((await get('/aggregate?scope=creator&days=7&real=1&people=1')).status, 403, 'network people is a service read, never public');
+        assert.strictEqual((await getAuthed('/aggregate?scope=creator&days=7&real=1&people=1', OTHER)).status, 403, 'nor a person\'s');
+        assert.strictEqual((await get('/aggregate?scope=site&days=7&people=1')).json.people, undefined, 'site scope does not answer it');
+    });
+
+    await check('chat: a post is a chatter, an open-only visit a lurker; a post adds no public view', async () => {
+        const now = Date.now();
+        const who = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ';
+        const room = (session, how, seconds, at, ip) => recordAt('chat', 'room', 'room1', how, seconds, session, { now: at, ip, creator: who, start: how === 'open' });
+        await room('chat_chatter_1', 'open', 5, now, '10.9.6.2');
+        await room('chat_chatter_1', 'chat', 1, now + 1000, '10.9.6.2');
+        await room('chat_chatter_1', 'chat', 1, now + 2000, '10.9.6.2');
+        for (let i = 1; i <= 4; i++) await room(`chat_lurker_${i}`, 'open', 5, now, `10.9.6.${i}`);
+        const item = (await getAuthed('/aggregate?scope=item&service=chat&kind=room&id=room1&days=7&real=1&people=1', SERVICE)).json;
+        assert.strictEqual(item.people.total, 5);
+        assert.deepStrictEqual(item.people.chat, { chatters: 1, lurkers: 4 }, 'one poster and four open-only visitors');
+        const refsQ = (r) => `/counts?refs=${encodeURIComponent(JSON.stringify([r]))}`;
+        const real = (await getAuthed(`${refsQ({ service: 'chat', kind: 'room', id: 'room1' })}&real=1`, SERVICE)).json.counts['chat:room:room1'];
+        assert.strictEqual(real.real.chats, 1, 'two posts in one visit are one chatter-day');
+        assert.strictEqual(real.real.opens, 5, 'the five opens; the posts added no public view or open');
+        assert.strictEqual(real.real.engaged, 1, 'the poster engaged at once; open-only visitors stayed under 60 s');
+        assert.strictEqual((await get(refsQ({ service: 'chat', kind: 'room', id: 'room1' }))).json.counts['chat:room:room1'].real, undefined, 'chats is a real-only number: no real block publicly');
+    });
+
+    await check('watching now: live heartbeats inside 90 seconds, distinct people, busiest item named', async () => {
+        const now = Date.now();
+        await recordAt('test', 'stream', 'n1', 'live', 5, 'now_session_a1', { now, ip: '10.9.4.1', start: true });
+        await recordAt('test', 'stream', 'n1', 'live', 5, 'now_session_a2', { now, ip: '10.9.4.2', start: true });
+        await recordAt('test', 'stream', 'n1', 'live', 5, 'now_session_stale', { now: now - 120000, ip: '10.9.4.3', start: true });
+        await recordAt('test', 'stream', 'n2', 'live', 5, 'now_session_b1', { now, ip: '10.9.4.4', start: true });
+        await recordAt('test', 'stream', 'n1', 'watch', 5, 'now_session_watch', { now, ip: '10.9.4.5', start: true });
+        const item = (await getAuthed('/aggregate?scope=item&service=test&kind=stream&id=n1&days=7&real=1&now=1', SERVICE)).json;
+        assert.strictEqual(item.totals.live_now, 2, 'two fresh live viewers; the stale heartbeat and the VOD watch are not watching live');
+        assert.deepStrictEqual(item.live_busiest, { service: 'test', kind: 'stream', item_id: 'n1', live_now: 2 });
+        assert.strictEqual((await get('/aggregate?scope=item&service=test&kind=stream&id=n1&days=7&now=1')).json.totals.live_now, undefined, 'a narrower now is never public');
+        const site = (await get('/aggregate?scope=site&days=7&now=1')).json;
+        assert.ok(site.totals.live_now >= 3, 'the bare site total is public open stats');
+        assert.ok(site.live_busiest && site.live_busiest.live_now >= 2, 'and it names the busiest live item, never a person');
+        assert.ok(!JSON.stringify(site.live_busiest).includes('now_session'), 'never actor ids, only counts');
+    });
+
+    await check('a service with media.views.record records for the person it acted for; without the cap the subject is ignored', async () => {
+        const sub = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPZ';
+        // The real Community reply payload (media-views.js recordChat): one chat event under the thread ref.
+        const asSubject = (id, subject) => ({ ref: { service: 'community', kind: 'thread', id: String(id) }, how: 'chat', seconds: 0, subject });
+        let r = await postAuthed({ events: [asSubject(707, sub)] }, RECORDER);
+        assert.deepStrictEqual([r.json.results[0].accepted, r.json.results[0].counted, r.json.results[0].engaged], [true, true, true], 'the person counts, engaged, on the service\'s word');
+        const real707 = (await realCounts('community', 'thread', '707')).real;
+        assert.strictEqual(real707.people, 1, 'one person: the asserted subject');
+        assert.strictEqual(real707.engaged, 1);
+        r = await postAuthed({ events: [asSubject(707, sub)] }, RECORDER);
+        assert.strictEqual(r.json.results[0].counted, false, 'the same subject inside the window is the same actor');
+        r = await postAuthed({ events: [asSubject(708, sub)] }, SERVICE);
+        assert.strictEqual(r.json.results[0].accepted, false, 'a service without the cap cannot assert a subject');
+        assert.ok(!(await realCounts('community', 'thread', '708')).real.people, 'and nobody was counted on item 708');
+        r = await postAuthed({ events: [asSubject(709, 'usr_nope')] }, RECORDER);
+        assert.deepStrictEqual([r.json.results[0].accepted, r.json.results[0].reason], [false, 'subject'], 'a subject that is not a subject is refused');
+        r = await post({ events: [asSubject(710, sub)] });
+        assert.strictEqual(r.json.results[0].accepted, false, 'an anonymous caller cannot assert one either');
+        // A person's own token: the asserted subject is ignored and the caller counts as themself, so the
+        // same subject asserted afterwards by a real recorder is a second person, not a duplicate.
+        r = await postAuthed({ events: [asSubject(711, sub)] }, CREATOR);
+        assert.strictEqual(r.json.results[0].counted, true, 'the person counts — as themself');
+        r = await postAuthed({ events: [asSubject(711, sub)] }, RECORDER);
+        assert.strictEqual(r.json.results[0].counted, true, 'the asserted subject was not registered by the person token');
+        assert.strictEqual((await realCounts('community', 'thread', '711')).real.people, 2, 'two people on 711: the creator and the subject');
+        // A developer-app token is not a first-party service, wildcard or not.
+        r = await postAuthed({ events: [asSubject(712, sub)] }, APPRECORDER);
+        assert.strictEqual(r.json.results[0].accepted, false, 'an app token holding the cap still cannot assert a subject');
+        r = await postAuthed({ events: [asSubject(712, sub)] }, RECORDER);
+        assert.strictEqual(r.json.results[0].counted, true, 'the app token registered nobody on 712');
+        r = await postAuthed({ events: [asSubject(713, sub)] }, WILDSERVICE);
+        assert.strictEqual(r.json.results[0].accepted, false, 'a media.* wildcard does not hold media.views.record exactly');
+        r = await postAuthed({ events: [asSubject(713, sub)] }, RECORDER);
+        assert.strictEqual(r.json.results[0].counted, true, 'the wildcard service registered nobody on 713');
+        // Namespace scope is per event: Community's grant (ns ['community']) asserts nobody on a Live
+        // ref, and a live-scoped recorder conversely asserts on Live refs but not Community's (D19 review).
+        r = await postAuthed({ events: [{ ref: { service: 'live', kind: 'vod', id: '714' }, how: 'chat', seconds: 0, subject: sub }] }, RECORDER);
+        assert.strictEqual(r.json.results[0].accepted, false, 'a community-scoped recorder cannot assert a person on a live ref');
+        assert.ok(!(await realCounts('live', 'vod', '714')).real.people, 'and nobody was counted on the live ref');
+        r = await postAuthed({ events: [{ ref: { service: 'live', kind: 'vod', id: '715' }, how: 'chat', seconds: 0, subject: sub }] }, LIVERECORDER);
+        assert.strictEqual(r.json.results[0].counted, true, 'a live-scoped recorder asserts on its own namespace');
+        assert.strictEqual((await realCounts('live', 'vod', '715')).real.people, 1);
+        r = await postAuthed({ events: [asSubject(716, sub)] }, LIVERECORDER);
+        assert.strictEqual(r.json.results[0].accepted, false, 'nor on a community ref');
+    });
+
     await check('privacy: no IP, user agent or raw session id is stored', async () => {
         const raw = db.getDb();
         const rows = [
@@ -286,6 +535,7 @@ const http = require('http');
             ...await raw.prepare('SELECT * FROM content_view_days').all(),
             ...await raw.prepare('SELECT * FROM content_view_site_days').all(),
             ...await raw.prepare('SELECT * FROM content_view_addr_days').all(),
+            ...await raw.prepare('SELECT * FROM content_view_hours').all(),
         ];
         const text = JSON.stringify(rows);
         assert.ok(!text.includes('anon_session_101'), 'a raw anonymous session id');

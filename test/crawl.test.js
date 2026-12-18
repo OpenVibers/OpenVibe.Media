@@ -69,7 +69,24 @@ const express = require('express');
     for (const id of [11, 12, 13, 14, 15, 16, 17, 18, 19]) await model.sync('clip', id);
 
     const app = express();
-    app.use('/', require('../server/public/routes'));
+    app.use('/api/v1/views', require('../server/views/api'));
+    const publicRoutes = require('../server/public/routes');
+    const config = require('../server/config');
+    const agentRouter = express.Router();
+    require('openvibe-shared/agent-layer').mount(agentRouter, {
+        descriptor: require('../server/agent-descriptor'),
+        render: require('../server/agent-pages').createAgentPages({ router: publicRoutes, host: new URL(config.publicUrl).hostname, app }).renderPublicPage,
+    });
+    // Same gating as server/index.js: the manifest and Markdown twin requests go through the agent layer,
+    // including the /browse recipe that asks with Accept: text/markdown.
+    app.use((req, res, next) => {
+        if (req.path === '/.well-known/agent.json') return agentRouter(req, res, next);
+        const p = String(req.path || '');
+        if (p.endsWith('.md') || (req.query && req.query.format === 'markdown')
+            || req.accepts(['html', 'text/markdown']) === 'text/markdown') return agentRouter(req, res, next);
+        return next();
+    });
+    app.use('/', publicRoutes);
     const server = app.listen(0, '127.0.0.1');
     const get = (p, headers = {}) => new Promise((resolve, reject) => {
         http.get({ host: '127.0.0.1', port: server.address().port, path: p, headers }, (res) => {
@@ -91,7 +108,35 @@ const express = require('express');
         assert.ok(r.body.includes('Sitemap: https://media.test/sitemap.xml'));
         for (const d of ['/api/', '/auth/', '/o/', '/internal/']) assert.ok(r.body.includes(`Disallow: ${d}`), `robots keeps ${d} out`);
         assert.ok(/User-agent: GPTBot/.test(r.body) && /User-agent: ClaudeBot/.test(r.body), 'the AI-crawler policy is named');
-        console.log('✅ /robots.txt: sitemap, APIs disallowed, AI crawlers named');
+        assert.ok(r.body.startsWith('# Hello, crawlers and AI agents'), 'robots greets agents');
+        assert.ok(r.body.includes('/.well-known/mcp.json') && r.body.includes('https://openvibe.services/mcp'), 'robots names the MCP card and server');
+        console.log('✅ /robots.txt: sitemap, APIs disallowed, AI crawlers named, agents greeted');
+
+        // ── agent discovery: descriptor + MCP servers card ──
+        const descriptor = require('../server/agent-descriptor');
+        assert.equal(descriptor.mcp.url, 'https://openvibe.services/mcp');
+        assert.equal(descriptor.mcp.transport, 'streamable-http');
+        const manifest = require('openvibe-shared/agent-layer').agentManifest(descriptor);
+        assert.equal(manifest.mcp.url, 'https://openvibe.services/mcp');
+        r = await get('/.well-known/agent.json');
+        assert.strictEqual(r.status, 200);
+        const served = JSON.parse(r.body);
+        assert.equal(served.mcp.url, 'https://openvibe.services/mcp');
+        assert.equal(served.mcp.transport, 'streamable-http');
+        for (const path of ['/.well-known/mcp.json', '/.well-known/mcp']) {
+            r = await get(path);
+            assert.strictEqual(r.status, 200, `${path} answers`);
+            assert.ok(r.headers['content-type'].startsWith('application/json'));
+            assert.equal(r.headers['cache-control'], 'public, max-age=3600');
+            assert.equal(r.headers['access-control-allow-origin'], '*');
+            const card = JSON.parse(r.body);
+            assert.equal(card.network, 'OpenVibe');
+            assert.equal(card.site, 'media.test');
+            assert.ok(card.servers.some((x) => x.url === 'https://openvibe.services/mcp' && x.transport === 'streamable-http'));
+            assert.equal(card.agentCard, 'https://media.test/.well-known/agent.json');
+            assert.equal(card.llms, 'https://media.test/llms.txt');
+        }
+        console.log('✅ /.well-known/mcp.json + agent descriptor: network MCP card advertised');
 
         // ── sitemap.xml ──
         r = await get('/sitemap.xml');
@@ -127,7 +172,51 @@ const express = require('express');
         assert.ok(!/\bfree\b/i.test(r.body), 'no cost claims');
         // 11-03: recordings and clips are watched on OpenVibe.Video, and the map says so (it named Live's pages).
         assert.ok(r.body.includes('https://openvibe.video/v/<id>') && !/OpenVibe\.Live, whose \/vod/.test(r.body), 'the canonical pages are on OpenVibe.Video');
-        console.log('✅ /llms.txt maps the site');
+        // Agent command line: one block before Optional, real endpoints and agent links.
+        assert.strictEqual((r.body.match(/^## Command line$/gm) || []).length, 1, 'one Command line section');
+        const cliAt = r.body.indexOf('## Command line');
+        const optAt = r.body.indexOf('## Optional');
+        assert.ok(cliAt > 0 && optAt > cliAt, 'Command line comes before Optional');
+        assert.ok(r.body.includes('curl -fsS "https://media.test/api/v1/views/counts?service=games&kind=vod&id=1" | jq "{views: .counts.views}"'), 'counts recipe');
+        assert.ok(r.body.includes('Accept: text/markdown') && r.body.includes('https://media.test/browse'), 'Markdown twin recipe');
+        for (const link of ['https://media.test/.well-known/agent.json', 'https://media.test/.well-known/mcp.json', 'https://media.test/openapi.json', 'https://openvibe.network/agents']) assert.ok(r.body.includes(link), `${link} linked`);
+        console.log('✅ /llms.txt maps the site + agent command line');
+
+        // Run the three published Command line commands against this loopback fixture, exactly as printed
+        // in /llms.txt with only the production origin swapped for the test server.
+        {
+            const { execFile } = require('child_process');
+            const { promisify } = require('util');
+            const pexec = promisify(execFile);
+            const cmds = r.body.split('\n').filter((l) => l.startsWith('curl -fsS '));
+            assert.strictEqual(cmds.length, 3, 'three published commands');
+            const fixtureBase = `http://127.0.0.1:${server.address().port}`;
+            // Asynchronous so this process can keep answering the loopback HTTP requests while the commands run.
+            const run = async (cmd) => (await pexec('bash', ['-c', cmd.replace('https://media.test', fixtureBase)], { encoding: 'utf8', timeout: 15000 })).stdout;
+
+            const countsOut = await run(cmds[0]);             // curl .../api/v1/views/counts?... | jq "{views: .counts.views}"
+            const parsed = JSON.parse(countsOut);
+            assert.strictEqual(typeof parsed.views, 'number', 'published counts recipe prints a real number');
+            const stored = JSON.parse((await get('/api/v1/views/counts?service=games&kind=vod&id=1')).body);
+            assert.strictEqual(parsed.views, stored.counts.views);
+
+            const browseMd = await run(cmds[1]);              // curl -H Accept: text/markdown .../browse?tab=videos | head -60
+            assert.ok(browseMd.includes('Games public'), 'published Markdown command prints the seeded public VOD');
+            assert.ok(browseMd.includes('/v/1'), 'and links its watch page');
+
+            const llmsHead = await run(cmds[2]);              // curl .../llms.txt | head -20
+            assert.ok(llmsHead.includes('# OpenVibe.Media') && llmsHead.includes('> The media service'), 'published llms command prints the map');
+
+            // The documented Markdown route also answers by its named twin, and carries the seeded item.
+            const md = await get('/browse', { accept: 'text/markdown' });
+            assert.strictEqual(md.status, 200, 'Accept: text/markdown on /browse answers');
+            assert.ok(String(md.headers['content-type']).startsWith('text/markdown'), 'browse twin is Markdown');
+            assert.ok(md.body.includes('Games clip'), 'browse twin carries a seeded public item');
+            const mdNamed = await get('/browse.md');
+            assert.strictEqual(mdNamed.status, 200);
+            assert.ok(String(mdNamed.headers['content-type']).startsWith('text/markdown'));
+            assert.strictEqual(mdNamed.body, md.body, 'named twin matches Accept: text/markdown');
+        }
 
         // ── llms-full.txt ──
         r = await get('/llms-full.txt');
@@ -137,6 +226,10 @@ const express = require('express');
         assert.ok(r.body.includes('### Games public') && r.body.includes('URL: https://media.test/v/1'), 'the full text of each indexable VOD page');
         assert.ok(r.body.includes('### Games clip') && r.body.includes('URL: https://media.test/c/11'), 'and each indexable clip page');
         assert.ok(r.body.includes('### Media index') && r.body.includes('URL: https://media.test/\n'), 'the index itself');
+        assert.strictEqual((r.body.match(/^## Command line$/gm) || []).length, 1, 'one Command line section in llms-full');
+        assert.ok(r.body.indexOf('## Command line') < r.body.indexOf('### Games public'), 'recipes come before the watch pages');
+        assert.ok(r.body.includes('curl -fsS "https://media.test/api/v1/views/counts?service=games&kind=vod&id=1" | jq "{views: .counts.views}"'));
+        assert.ok(Buffer.byteLength(r.body) <= 512 * 1024, 'llms-full stays inside its byte cap');
         // SEO-33 (11-03): what Media is, in full, whatever pages it is the canonical home of (it was 368 characters).
         assert.ok(r.body.includes('### What OpenVibe.Media is') && /stores and serves the network's recorded live streams/.test(r.body));
         assert.ok(r.body.includes('/v/<id>/transcript.json') && !/\bfree\b/i.test(r.body.split('### What OpenVibe.Media is')[1].split('\n### ')[0]));

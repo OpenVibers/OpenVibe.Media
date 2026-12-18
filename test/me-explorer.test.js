@@ -97,7 +97,7 @@ const http = require('http');
     // ── Tokens: what auth.verify (the JWKS-backed verifier) would answer ──
     const AUD = ['openvibe.live', 'openvibe.media', 'openvibe.network'];
     const CLAIMS = {
-        ana: { sub: 7, subject_id: ANA, username: 'ana', role: 'user', aud: AUD },
+        ana: { sub: 7, subject_id: ANA, username: 'ana', display_name: 'Ana', role: 'user', aud: AUD },
         ben: { sub: 8, subject_id: BEN, username: 'ben', role: 'user', aud: AUD },
         admin: { sub: 1, subject_id: ALEX, username: 'alex', role: 'admin', aud: AUD },
         mod: { sub: 2, subject_id: `usr_${ids.ulid()}`, username: 'mo', role: 'global_mod', aud: AUD },
@@ -281,7 +281,7 @@ const http = require('http');
             assert.strictEqual(r.status, 200);
             const rows = r.text.match(/<tr data-id="med_/g) || [];
             assert.strictEqual(rows.length, 25, 'the first page of objects is in the HTML');
-            assert.ok(r.text.includes('Signed in as <strong data-ov-subject="' + ANA + '">@ana</strong>'));
+            assert.ok(r.text.includes('Signed in as <strong data-ov-subject="' + ANA + '">Ana</strong>'));
             assert.ok(r.text.includes('&lt;script&gt;alert(1)&lt;/script&gt;.txt') && !r.text.includes('<script>alert(1)'), 'names are escaped');
             const next = /id="me-next" rel="next" href="([^"]+)"/.exec(r.text);
             assert.ok(next && /cursor=med_/.test(next[1]) && !/me-next[^>]*hidden/.test(r.text.slice(r.text.indexOf('id="me-next"') - 40, r.text.indexOf('id="me-next"') + 200)), 'a next-page link');
