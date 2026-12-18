@@ -62,7 +62,9 @@ const express = require('express');
         assert.ok(tinyRes.body.job_id, 'a present file is a source: the job is queued and finishes with the reason');
         assert.match(tinyRes.body.reason, /too small to hold a picture \(526 bytes\)/);
         assert.strictEqual((await queue.get(tinyRes.body.job_id)).status, 'succeeded');
-        assert.strictEqual(queue.parseJson((await queue.get(tinyRes.body.job_id)).result, {}).source_id, tiny, 'the skip names the source that was unusable');
+        const tinySkip = queue.parseJson((await queue.get(tinyRes.body.job_id)).result, {});
+        assert.strictEqual(tinySkip.source_id, tiny, 'the skip names the source that was unusable');
+        assert.strictEqual(tinySkip.source_sig, `${tiny}:file:526`, 'and what was checked for it');
         // An audio-only recording (a browser broadcast with no camera; VODs 5718 and 5721 on 2026-10-12) has no frame,
         // but it is not a failure any more: the job makes the streamer's avatar card and marks the row audio_only (R4).
         if (require('child_process').spawnSync('ffmpeg', ['-version']).status === 0) {
@@ -157,6 +159,32 @@ const express = require('express');
             assert.strictEqual(tinyPick.ok, true);
             assert.strictEqual(tinyPick.source.value, bigSibFile, 'the healthy sibling beats the tiny original');
             assert.strictEqual(tinyPick.sourceId, bigSib, 'and its row is the picked source');
+            // A healthy local sibling whose row size metadata is stale small is still judged by the bytes actually on disk,
+            // and the missing original is not marked zero-byte for it.
+            const staleOrigFile = path.join(V, 'stale-size-original-gone.webm');
+            const staleOrig = Number((await db.run(`INSERT INTO vods (app_id, title, file_path, file_size, is_public, visibility, health_status)
+                VALUES ('live', 't', ?, 5000, 1, 'public', 'missing_file') RETURNING id`, [staleOrigFile])).lastInsertRowid);
+            const staleSibFile = path.join(V, 'stale-size-healthy-sibling.webm');
+            fs.writeFileSync(staleSibFile, Buffer.alloc(2048, 6));
+            const staleSib = Number((await db.run(`INSERT INTO vods (app_id, title, file_path, file_size, is_public, visibility, health_status)
+                VALUES ('live', 't', ?, 100, 1, 'public', 'ok') RETURNING id`, [staleSibFile])).lastInsertRowid);
+            const rec3 = await require('../server/objects/model').createObject({ app_id: 'live', kind: 'asset' });
+            await db.run("INSERT INTO media_recordings (object_id, app_id, group_key) VALUES (?, 'live', 'thumb-stale-size-part-fixture')", [rec3]);
+            await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, 1, ?, 0, 0)', [rec3, staleOrig]);
+            await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, 2, ?, 0, 0)', [rec3, staleSib]);
+            const thumbs = require('../server/thumbnails/thumbnail-service');
+            const realHas = thumbs.hasVideoStream, realGen = thumbs.generateVodThumbnail;
+            try {
+                thumbs.hasVideoStream = async () => true;
+                thumbs.generateVodThumbnail = async (id) => { await db.run('UPDATE vods SET thumbnail_url = ? WHERE id = ?', [`/t/vod-${id}-1.jpg`, id]); return `/t/vod-${id}-1.jpg`; };
+                const staleRes = await post(`/api/v1/live/thumbnails/vod/${staleOrig}`);
+                assert.strictEqual(staleRes.status, 200, JSON.stringify(staleRes.body));
+                assert.strictEqual(staleRes.body.url, `/t/vod-${staleOrig}-1.jpg`, 'the healthy sibling file is the source despite stale metadata');
+                assert.strictEqual((await db.get('SELECT health_status FROM vods WHERE id = ?', [staleOrig])).health_status, 'missing_file', 'the original is not marked empty for the sibling');
+            } finally {
+                thumbs.hasVideoStream = realHas;
+                thumbs.generateVodThumbnail = realGen;
+            }
         }
         // A presign/storage failure is temporary: the job fails retryably (not a permanent skip), and succeeds once storage answers.
         {

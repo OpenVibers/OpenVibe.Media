@@ -58,6 +58,15 @@ function fileSize(file) {
     try { const st = fs.statSync(file); return st.isFile() ? st.size : 0; } catch { return 0; }
 }
 const fileUsable = (file) => fileSize(file) > 0;
+/** What was actually checked for a source: row id, kind, and known bytes. Lets a healed replacement clear an old skip. */
+function fingerprint(resolved, row) {
+    if (!row || row.id == null) return null;
+    const id = Number(row.id);
+    const src = resolved && resolved.source;
+    if (!src) return `${id}:none:0`;
+    const size = src.kind === 'file' ? fileSize(src.value) : (Number(row.file_size) || 0);
+    return `${id}:${src.kind || ''}:${size}`;
+}
 /** The usable source for a thumbnail: the row's own file/remote copy, or a surviving part of the same recording. */
 async function resolveSource(kind, row, target, virtual) {
     if (kind === 'clip' && !virtual && row.file_path && healthOk(row) && fileUsable(row.file_path)) return { source: { kind: 'file', value: row.file_path }, row };
@@ -114,7 +123,7 @@ async function checkSource(appId, kind, id) {
         if (!target) return { ok: false, message: `The clip's recording (vod ${row.vod_id}) is gone` };
     }
     const resolved = await resolveSource(kind, row, target, virtual);
-    if (resolved) return { ok: true, source: resolved.source, sourceId: resolved.row && resolved.row.id != null ? Number(resolved.row.id) : null };
+    if (resolved) return { ok: true, source: resolved.source, sourceId: resolved.row && resolved.row.id != null ? Number(resolved.row.id) : null, sourceSig: fingerprint(resolved, resolved.row) };
     if (target.health_status === 'zero_byte') return { ok: false, message: 'The recording is empty (0 bytes)' };
     if (target.health_status === 'missing_file') return { ok: false, message: 'The recording is missing' };
     const localPath = kind === 'clip' && !virtual ? (row.file_path || null) : (target.file_path || null);
@@ -133,6 +142,7 @@ async function run(job) {
             try { ({ kind, id } = targetOf(null, job.params)); } catch { /* keep the reason */ }
             const out = { skipped: true, reason: 'media_unavailable', message: err.message, kind, id };
             if (err.sourceId != null) out.source_id = Number(err.sourceId);
+            if (err.sourceSig != null) out.source_sig = String(err.sourceSig);
             return out;
         }
         throw err;
@@ -145,9 +155,11 @@ async function runInner(job) {
     if (!row) throw new JobError('not_found', `${kind} ${id} not found`, { permanent: true });
     const thumbService = require('../thumbnails/thumbnail-service');
     let failedSourceId = row && row.id != null ? Number(row.id) : null;
+    let failedSourceSig = fingerprint(null, row);
     const unavailable = (message) => {
         const err = new JobError('media_unavailable', message, { permanent: true, status: 404 });
         err.sourceId = failedSourceId;
+        if (failedSourceSig != null) err.sourceSig = failedSourceSig;
         return err;
     };
     // A recording the health scan found empty or gone has no frame to take (five such VODs failed as
@@ -167,16 +179,22 @@ async function runInner(job) {
     const resolved = await resolveSource(kind, row, virtual ? recording : row, virtual);
     const sourceRow = resolved ? resolved.row : recording;
     if (sourceRow && sourceRow.id != null) failedSourceId = Number(sourceRow.id);
+    failedSourceSig = fingerprint(resolved, sourceRow || row);
     if (sourceRow && ['zero_byte', 'missing_file'].includes(sourceRow.health_status)) {
         throw unavailable(`The ${sourceRow === recording ? 'recording' : 'source part'} is ${sourceRow.health_status === 'zero_byte' ? 'empty (0 bytes)' : 'missing'}`);
     }
-    // The size the row recorded, wherever the file lives now: VOD 1803 (526 bytes) is on R2, where the local size check
-    // below never runs, and its job failed as retryable on every page that showed it (109 times on 2026-11-02).
-    const recordedSize = Number((sourceRow || row).file_size);
+    const source = resolved && resolved.source;
+    let sourceFileSize = null;
+    if (source && source.kind === 'file') {
+        try { const st = fs.statSync(source.value); sourceFileSize = st.isFile() ? st.size : 0; } catch { sourceFileSize = 0; }
+    }
+    // Local checked files answer with the bytes actually on disk; only rows whose copy is remote rely on the recorded size
+    // (VOD 1803: 526 bytes on R2, where no local file exists; asked for a picture 109 times on 2026-11-02).
+    const recordedSize = sourceFileSize != null ? sourceFileSize : Number((sourceRow || row).file_size);
     if (Number.isFinite(recordedSize) && recordedSize > 0 && recordedSize < TOO_SMALL_FOR_A_FRAME) {
         // A recording of a few hundred bytes is a header and nothing else: rated empty, so lists, players and this
         // backfill stop offering it (12-11: VODs 1801 and 1803, 526 bytes each, were asked for a picture six times a day).
-        if (recording && kind === 'vod' && !virtual && recording.health_status !== 'zero_byte') {
+        if (recording && kind === 'vod' && !virtual && sourceRow && Number(sourceRow.id) === Number(recording.id) && recording.health_status !== 'zero_byte') {
             try { await db.updateVodHealth(recording.id, { status: 'zero_byte', issues: [`file is ${recordedSize} bytes: too small to hold a frame`] }); } catch { /* the job still answers unavailable */ }
         }
         throw unavailable(`The media file is too small to hold a picture (${recordedSize} bytes)`);
@@ -187,13 +205,11 @@ async function runInner(job) {
     if (await failedBefore(job.app_id, kind, id) >= GIVE_UP_AFTER) {
         throw unavailable(`No frame could be drawn from this ${kind} (${GIVE_UP_AFTER} tries this week)`);
     }
-    const source = resolved && resolved.source;
     if (!source) throw unavailable('Media file unavailable');
     // A remote copy that could not be presigned right now is a temporary storage failure: retryable, not a permanent skip.
     if (source.kind === 'remote') throw new JobError('storage_unavailable', 'The stored copy could not be reached right now', { status: 503 });
     if (source.kind === 'file') {
-        let size = 0;
-        try { size = require('fs').statSync(source.value).size; } catch { size = 0; }
+        const size = sourceFileSize == null ? 0 : sourceFileSize;
         if (!size) throw unavailable('The media file is empty (0 bytes)');
         // A few hundred bytes hold a container header and no frame (VOD 1803: 526 bytes for "51 seconds", health "ok"):
         // ffmpeg fails every time, and a retryable failure had every page that shows it ask again (2026-11-02).
@@ -281,16 +297,20 @@ async function lastAttempt(appId, kind, id) {
 }
 
 /** The earliest moment the next attempt may run; Infinity while one is queued or running. */
-function dueAt(last, sourceId = null) {
+function dueAt(last, sourceId = null, sourceSig = null) {
     if (!last) return 0;
     if (last.status === 'queued' || last.status === 'running') return Infinity;
     const result = typeof last.result === 'string' ? (() => { try { return JSON.parse(last.result); } catch { return null; } })() : last.result;
     const skippedUnavailable = (result && result.reason === 'media_unavailable') || (last.status === 'failed' && last.error_code === 'media_unavailable');
-    // A skip is tied to the source that was unusable, not the whole recording: a sibling that becomes usable later is checked.
+    // A skip is tied to the source that was unusable, not the whole recording: a sibling, or a healed replacement, that
+    // becomes usable later is checked.
     if (skippedUnavailable) {
         const failed = result && result.source_id != null ? Number(result.source_id) : null;
-        if (failed == null || sourceId == null || Number(sourceId) === failed) return Infinity;
-        return 0;
+        if (failed == null || sourceId == null) return Infinity;
+        if (Number(sourceId) !== failed) return 0;
+        const failedSig = result && result.source_sig != null ? String(result.source_sig) : null;
+        if (failedSig && sourceSig && failedSig !== String(sourceSig)) return 0;
+        return Infinity;
     }
     const at = dbTimeMs(last.created_at);
     if (!Number.isFinite(at)) return 0;
@@ -364,7 +384,7 @@ async function sweepKind(app, kind, { now, batch, minAgeMs }) {
         try {
             const source = await checkSource(app, kind, row.id);
             if (!source.ok) continue;
-            if (now < dueAt(last, source.sourceId)) continue;
+            if (now < dueAt(last, source.sourceId, source.sourceSig)) continue;
             const out = await require('./queue').enqueue({
                 appId: app, type: TYPE, params: { kind, id: row.id },
                 dedupeActive: true, createdBy: 'system:thumbnail-backfill',
