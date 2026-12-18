@@ -92,7 +92,14 @@ const path = require('path');
     assert.strictEqual(missing.removed, false);
     assert.strictEqual((await timelineEvents()).length, 4, 'removing a missing marker writes no event');
 
-    // Calibration changes the range map: the range event carries the committed live edge and verified UTC.
+    // A snapshot-verified edge is carried verbatim; when only the store mutates, the unverified edge is reported unknown.
+    const h3 = await store.fingerprint({ id: objectId, app_id: 'live' }, 'sig-three', { range: { live_edge_ms: 2000, live_edge_at: '2026-12-18T07:40:02Z' } });
+    rows = await timelineEvents();
+    assert.strictEqual(rows.length, 5);
+    assert.deepStrictEqual([rows[4].payload.revision, rows[4].payload.live_edge_ms, rows[4].payload.live_edge_at], [Number(h3.revision), 2000, '2026-12-18T07:40:02Z']);
+    assert.ok(contracts.validate('media.timeline.range@1', rows[4].payload).valid, JSON.stringify(rows[4].payload));
+
+    // Calibration changes the range map: the store only knows the index, so its edge is explicitly unknown (never dead bytes).
     const epochId = 'e' + '1'.repeat(32);
     const utcAt = Date.UTC(2026, 11, 18, 7, 40, 0);
     await db.run(`INSERT INTO media_utc_epochs (id, object_id, source_id, vod_id, file_key, capture_generation, first_tick, timescale, elapsed_ms)
@@ -102,10 +109,10 @@ const path = require('path');
     const calibrated = await store.calibrate({ objectId, epochId, sourceObjectId: objectId, fileKey: 'fixture-file', sample: 0, timescale: 1000, utcAtMs: utcAt, uncertaintyMs: 0 });
     assert.strictEqual(calibrated, true);
     rows = await timelineEvents();
-    assert.strictEqual(rows.length, 5);
-    assert.strictEqual(rows[4].event_type, 'media.timeline.range');
-    assert.deepStrictEqual([rows[4].payload.object_id, rows[4].payload.live_edge_ms, rows[4].payload.live_edge_at], [objectId, 2000, new Date(utcAt + 1000).toISOString()]);
-    assert.ok(contracts.validate('media.timeline.range@1', rows[4].payload).valid, JSON.stringify(rows[4].payload));
+    assert.strictEqual(rows.length, 6);
+    assert.strictEqual(rows[5].event_type, 'media.timeline.range');
+    assert.deepStrictEqual([rows[5].payload.object_id, rows[5].payload.live_edge_ms, rows[5].payload.live_edge_at], [objectId, null, null]);
+    assert.ok(contracts.validate('media.timeline.range@1', rows[5].payload).valid, JSON.stringify(rows[5].payload));
 
     // No outbox: writes still commit and no timeline events are queued.
     events._reset();

@@ -230,7 +230,8 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         // newer revision (nor make a marker write bump revision again on the next GET).
         const sig = sha256(JSON.stringify([state.growing, state.rows.map(r => [r.epoch_id, r.name, r.sha256, r.tiers]),
             [...state.inits.values()].map(r => [r.epoch_id, r.name, r.sha256, r.tiers]), summary]));
-        const h = await store.fingerprint(state.object, sig, { withMarkers: true });
+        const h = await store.fingerprint(state.object, sig, { withMarkers: true,
+            range: { live_edge_ms: summary.live_edge_ms, live_edge_at: summary.live_edge_at } });
         const byId = new Map(summary.markers.map((m) => [m.id, m]));
         for (const row of h.markers || []) {
             const at_ms = Number(row.at_ms);
