@@ -42,6 +42,7 @@ const https = require('https');
         'server/vod/mp4-layout.js': 'ranged GETs of a VOD\'s first box headers on a presigned B2/R2 URL (operator-configured buckets; health-job\'s layout sweep passes only storage.presignGet\'s answer), https only',
         'server/drill.js': 'restore drill: only this server itself',
         'server/me/client.js': 'browser script, same-origin',
+        'server/public/pages.js': 'inline browser watch script only: same-origin fetch(framesUrl) of the page own /v1/timelines/<id> attribute; no server-side request (exact call pinned below)',
     };
     {
         const found = new Set();
@@ -55,6 +56,16 @@ const https = require('https');
         walk(path.join(ROOT, 'server'));
         for (const f of found) assert.ok(OUTBOUND[f], `${f} makes an outbound request: classify it in test/security-ssrf.test.js (a user-chosen address must go through a guard)`);
         for (const f of Object.keys(OUTBOUND)) assert.ok(found.has(f), `${f} no longer makes an outbound request: drop it from the inventory`);
+        // pages.js is classified for ONE browser call, not exempted as a module: the
+        // watch-page script fetches the same-origin frames URL the server printed
+        // into data-ovv-frames-url. Any second fetch in the file breaks this pin.
+        {
+            const pagesSrc = fs.readFileSync(path.join(ROOT, 'server/public/pages.js'), 'utf8');
+            const calls = pagesSrc.match(/\bfetch\(/g) || [];
+            assert.strictEqual(calls.length, 1, 'server/public/pages.js must keep exactly the one same-origin browser frames fetch');
+            assert.ok(pagesSrc.includes('fetch(framesUrl,'), 'the one fetch is the watch script framesUrl call');
+            assert.ok(pagesSrc.includes('data-ovv-frames-url="/v1/timelines/'), 'the frames URL is the same-origin path the server prints');
+        }
         // The schema and db.upsertApp retain the legacy columns, but no server code uses them
         // as an outbound destination.
         const sqlWriters = [], upserters = [];
