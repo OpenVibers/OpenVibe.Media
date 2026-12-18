@@ -42,7 +42,6 @@ const https = require('https');
         'server/vod/mp4-layout.js': 'ranged GETs of a VOD\'s first box headers on a presigned B2/R2 URL (operator-configured buckets; health-job\'s layout sweep passes only storage.presignGet\'s answer), https only',
         'server/drill.js': 'restore drill: only this server itself',
         'server/me/client.js': 'browser script, same-origin',
-        'server/public/pages.js': 'inline browser watch script only: same-origin fetch(framesUrl) of the page own /v1/timelines/<id> attribute; no server-side request (exact call pinned below)',
     };
     {
         const found = new Set();
@@ -50,7 +49,16 @@ const https = require('https');
             for (const e of fs.readdirSync(d, { withFileTypes: true })) {
                 const p = path.join(d, e.name);
                 if (e.isDirectory()) walk(p);
-                else if (p.endsWith('.js') && /\bfetch\(|\bhttps?\.(get|request)\(|\b(net|tls)\.connect\(|require\(['"](axios|got|node-fetch|undici)['"]\)/.test(fs.readFileSync(p, 'utf8'))) found.add(path.relative(ROOT, p));
+                else if (p.endsWith('.js')) {
+                    let src = fs.readFileSync(p, 'utf8');
+                    // ONE browser-only call is excepted by exact text, not by file
+                    // (04:36): the watch script same-origin frames fetch. Any other
+                    // outbound call added to pages.js still lands in the inventory.
+                    if (path.relative(ROOT, p) === 'server/public/pages.js') {
+                        src = src.replace("fetch(framesUrl, { headers: { accept: 'application/json' } })", '/* same-origin browser frames fetch (pinned below) */');
+                    }
+                    if (/\bfetch\(|\bhttps?\.(get|request)\(|\b(net|tls)\.connect\(|require\(['"](axios|got|node-fetch|undici)['"]\)/.test(src)) found.add(path.relative(ROOT, p));
+                }
             }
         };
         walk(path.join(ROOT, 'server'));
