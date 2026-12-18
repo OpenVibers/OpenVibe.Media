@@ -330,7 +330,7 @@ const jwt = require('jsonwebtoken');
             let calls = 0;
             const wrapped = { ...realDerive, ffmpeg: async (...args) => {
                 calls++;
-                if (calls >= 2) return { ok: false, stderr: 'later picture unavailable' };
+                if (calls >= 2) return { ok: false, stderr: 'Invalid data found when processing input' };
                 return await realDerive.ffmpeg(...args);
             } };
             const service = createFrameService({ deriveJobs: wrapped });
@@ -346,6 +346,105 @@ const jwt = require('jsonwebtoken');
                 assert.deepStrictEqual(body.frames.recent.map((f) => f.at_ms), [0]);
             } finally {
                 await new Promise((ok) => server8.close(ok));
+            }
+        }
+
+        // Failed work (a timeout/failed extraction) after a valid first frame is an unavailable strip, never ready.
+        {
+            const failedVod = await mk('Failed frames', 'public');
+            let calls = 0;
+            const wrapped = { ...realDerive, ffmpeg: async (...args) => {
+                calls++;
+                if (calls >= 2) return { ok: false, stderr: '[timed out]' };
+                return await realDerive.ffmpeg(...args);
+            } };
+            const service = createFrameService({ deriveJobs: wrapped });
+            const app9 = require('express')();
+            app9.use(createRoutes({ service }));
+            const server9 = http.createServer(app9).listen(0);
+            if (!server9.listening) await new Promise((ok) => server9.once('listening', ok));
+            try {
+                const res = await fetch(`http://127.0.0.1:${server9.address().port}/v1/frames/${failedVod.objId}/strip?from_ms=0&to_ms=9000&limit=2`);
+                assert.strictEqual(res.status, 503, 'a timed-out later frame is failed work, not a ready partial strip');
+                const body = await res.json();
+                assert.strictEqual(body.code, 'frames.unavailable');
+            } finally {
+                await new Promise((ok) => server9.close(ok));
+            }
+        }
+
+        // The strip uses the video stream duration, not a longer audio/container duration.
+        {
+            const tailVideo = path.join(process.env.VOD_PATH, 'video-audio-tail.mp4');
+            const made = spawnSync('ffmpeg', ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=duration=2:size=320x240:rate=10',
+                '-f', 'lavfi', '-i', 'sine=frequency=440:duration=8', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', tailVideo]);
+            assert.strictEqual(made.status, 0, `fixture audio-tail video: ${made.stderr}`);
+            const r = await db.createVod({ app_id: 'live', title: 'Audio tail frames', user_id: 7, file_path: tailVideo,
+                file_size: fs.statSync(tailVideo).size, duration_seconds: 8, visibility: 'public' });
+            const tailObj = await model.getObjectByLegacyRef(`legacy:live:vod:${Number(r.lastInsertRowid)}`);
+            const res = await request(`/v1/frames/${tailObj.id}/strip?from_ms=0&to_ms=8000&limit=3`);
+            assert.strictEqual(res.status, 200, `strip must not sample into the audio tail: ${res.status} ${res.text.slice(0, 200)}`);
+            assert.deepStrictEqual(res.body.frames.recent.map((f) => f.at_ms), [0], 'only the 2 s video picture is sampled');
+        }
+
+        // A strip pins its emitted frames until the response is built, so later writes cannot prune an earlier URL.
+        {
+            const pinnedRoot = dir('objects-strip-pin');
+            const pinnedVod = await mk('Pinned strip frames', 'public');
+            const service = createFrameService({ deriveJobs: realDerive, config: { objects: { path: pinnedRoot } }, maxDiskBytes: 1, maxDiskEntries: 1 });
+            const app10 = require('express')();
+            app10.use(createRoutes({ service }));
+            const server10 = http.createServer(app10).listen(0);
+            if (!server10.listening) await new Promise((ok) => server10.once('listening', ok));
+            const base10 = `http://127.0.0.1:${server10.address().port}`;
+            try {
+                const res = await fetch(`${base10}/v1/frames/${pinnedVod.objId}/strip?from_ms=0&to_ms=9000&limit=2`);
+                assert.strictEqual(res.status, 200, res.status + ' ' + (await res.clone().text()).slice(0, 200));
+                const body = await res.json();
+                assert.strictEqual(body.frames.recent.length, 2);
+                for (const frame of body.frames.recent) {
+                    const asset = await fetch(base10 + frame.url);
+                    assert.strictEqual(asset.status, 200, `emitted strip frame ${frame.at_ms} stays retained before the response`);
+                }
+            } finally {
+                await new Promise((ok) => server10.close(ok));
+            }
+        }
+
+        // Warm in-memory frames are served before queueing: they neither wait behind busy workers nor get a 429.
+        {
+            const warmVod = await mk('Warm frames', 'public');
+            let block = false, releaseGate;
+            const gate = new Promise((resolve) => { releaseGate = resolve; });
+            const wrapped = { ...realDerive, ffmpeg: async (...args) => {
+                if (block) { await gate; return { ok: false, stderr: 'Invalid data found when processing input' }; }
+                return await realDerive.ffmpeg(...args);
+            } };
+            const service = createFrameService({ deriveJobs: wrapped, config: { objects: { path: dir('objects-warm') } } });
+            const app11 = require('express')();
+            app11.use(createRoutes({ service }));
+            const server11 = http.createServer(app11).listen(0);
+            if (!server11.listening) await new Promise((ok) => server11.once('listening', ok));
+            const base11 = `http://127.0.0.1:${server11.address().port}`;
+            try {
+                const warm = await fetch(`${base11}/v1/frames/${warmVod.objId}?at_ms=1000`);
+                assert.strictEqual(warm.status, 200);
+                block = true;
+                const cold = [];
+                for (const at of [1500, 2000]) cold.push(fetch(`${base11}/v1/frames/${warmVod.objId}?at_ms=${at}`));
+                await new Promise((ok) => setTimeout(ok, 60));
+                for (let i = 0; i < 32; i++) cold.push(fetch(`${base11}/v1/frames/${warmVod.objId}?at_ms=${2100 + i * 10}`));
+                await new Promise((ok) => setTimeout(ok, 250));
+                const hot = await Promise.race([
+                    fetch(`${base11}/v1/frames/${warmVod.objId}?at_ms=1000`).then(async (r) => ({ ok: r.status === 200, status: r.status })),
+                    new Promise((ok) => setTimeout(() => ok({ ok: false, status: 'timeout' }), 1500)),
+                ]);
+                assert.ok(hot.ok, `a warm frame is served before the queue (${hot.status})`);
+                releaseGate();
+                await Promise.allSettled(cold);
+            } finally {
+                releaseGate();
+                await new Promise((ok) => server11.close(ok));
             }
         }
 
@@ -382,8 +481,9 @@ const jwt = require('jsonwebtoken');
             const base5 = `http://127.0.0.1:${server5.address().port}`;
             try {
                 const activeStrip = await fetch(`${base5}/v1/frames/${pub.objId}/strip?from_ms=0&to_ms=2000&limit=1`);
-                assert.strictEqual(activeStrip.status, 200, 'strip serves an authorized active recording instead of deferring to a handler that lacks the route');
-                assert.strictEqual(activeStrip.headers.get('x-live-handler'), null);
+                assert.strictEqual(activeStrip.status, 404, 'the cold path never serves a ready strip for an active recording');
+                const activeMeta = await fetch(`${base5}/v1/frames/${pub.objId}?at_ms=1000`);
+                assert.strictEqual(activeMeta.status, 404, 'the cold metadata path does not emit dead asset URLs for active recordings');
                 const activeImage = await fetch(`${base5}/v1/frames/${pub.objId}/image?at_ms=1000`);
                 assert.strictEqual(activeImage.status, 200);
                 assert.strictEqual(activeImage.headers.get('x-live-handler'), '1', 'image still defers to the live handler that serves it');
