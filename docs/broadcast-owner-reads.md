@@ -1,0 +1,46 @@
+# Owner-only broadcast reads (D21, default off)
+
+Media's read-only REST and MCP preview is intentionally dark. Both
+`MEDIA_TIMELINE_ENABLED=1` and `MEDIA_BROADCAST_READ_ENABLED=1` are required,
+and restore drill mode never mounts it. Leave both production values unchanged.
+This does not enable the recorder authority or register a public agent descriptor.
+Use only a real Network person token explicitly issued for audience
+`openvibe.media`. There is no new service grant, subject forwarding, cookie
+authentication, admin override, or anonymous access. If an MCP client cannot
+supply that token, it cannot use this endpoint.
+
+| MCP tool | Private REST equivalent | Result |
+| --- | --- | --- |
+| `media.broadcast.list` | `GET /v1/broadcasts?limit=20&before=med_…` | `broadcasts` summaries ordered by canonical object ID descending, with `next_before` when another page exists (max 50; no cross-owner count). |
+| `media.broadcast.get` | `GET /v1/broadcasts/:objectId` | Released `media.broadcast@1`: current committed snapshot, only sealed parts. |
+| `media.broadcast.parts` | `GET /v1/broadcasts/:objectId/parts` | Object ID and revision, with the same sealed parts and gaps as get. |
+| `media.broadcast.events` | `GET /v1/broadcasts/:objectId/events?limit=40&cursor=…` | The durable verified part-boundary and gap event page (`media.timeline-event-list@1`), bounded by revision snapshot with an access-bound cursor. Advertised only when `MEDIA_BROADCAST_EVENTS_SECRET` (at least 32 bytes) is configured. |
+
+REST also accepts the existing Media API prefix `/api/v1`.
+MCP is JSON-only Streamable HTTP `POST /mcp/broadcasts`: stateless legacy
+initialize/tools list/call and SDK 0.217.0 header-checked stateless requests
+are supported; no push stream or OAuth autodiscovery. An explicit Origin
+must match Media's configured origin. The read endpoints send private,
+no-store, and query the current native Media owner and object safety on
+every call. No numeric source references, storage details, writer receipts
+or credentials appear in the results. Playback timestamps are null until
+the Media authority verifies them; an empty parts array means no sealed
+parts, not that no media arrived.
+
+## Event and activation gates
+
+`media.broadcast.events` (REST and MCP) is available only when
+`MEDIA_TIMELINE_ENABLED=1`, `MEDIA_BROADCAST_READ_ENABLED=1` and
+`MEDIA_BROADCAST_EVENTS_SECRET` is set to a stable secret of at least 32 bytes.
+Without the secret the reserved path returns unavailable for a verified owner
+(and the same not-found for other or absent objects), and the MCP tool is not
+advertised. The reader uses the committed durable part-boundary and gap event
+projection (D21), same owner token and current ACL as the other reads, and
+binds its 15-minute cursor to owner, object, observed ACL and fixed head
+revision. Uncovered broadcasts return unavailable rather than looking empty;
+hidden or inaccessible objects return not-found. The existing outbox stores
+internal lifecycle invalidations and prunes them; it is never used as history.
+
+Before any activation, validate canonical recorder admission and the
+owner/audience token issuance flow in a disposable stack and check the
+broader D17 gates in [broadcast-authority-gate.md](broadcast-authority-gate.md).
