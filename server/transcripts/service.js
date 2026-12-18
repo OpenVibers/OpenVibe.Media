@@ -214,6 +214,11 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
      */
     async function authorizeMediaRow({ kind, row, object, principal, role, forObject }) {
         if (!object || !objectAccess.safe(object) || !object.namespace) throw notFound();
+        // Bind the decision to the row's CURRENTLY mapped physical object (04:19): if the
+        // legacy row has been re-pointed at a different object, the object in hand keeps
+        // no decision from this row -- it is decided (or refused) as the mapped object
+        // when that object is the one asked for.
+        if (row.object_id && row.object_id !== object.id) throw notFound();
         const base = await objectAccess.allow({ object: { ...object, visibility: 'public' }, principal, role, forObject });
         if (!base) throw notFound();
         const { audience, share } = await currentAudience(kind, Number(row.id), row);

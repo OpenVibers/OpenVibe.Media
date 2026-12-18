@@ -471,6 +471,20 @@ const express = require('express');
         }
     }
 
+    // Binding to the CURRENTLY MAPPED physical object (04:19): re-pointing the legacy
+    // row at another physical object ends the old object's decision -- neither the
+    // transcript route nor the access decision may keep authorizing it from this row.
+    {
+        await db.run('UPDATE vods SET object_id = ? WHERE id = ?', [privObj, v1]);
+        assert.strictEqual((await get(`/v1/transcripts/${vodObj}`)).status, 404, 'the old physical object loses its decision when the row maps elsewhere');
+        const accRes = await fetch(base + '/api/v1/transcripts/access', { method: 'POST',
+            headers: { 'content-type': 'application/json' }, body: JSON.stringify({ objects: [{ legacy_ref: `legacy:live:vod:${v1}` }] }) });
+        const accBody = await accRes.json();
+        assert.ok(!accBody.results[0].object_id, 'access by legacy_ref names nothing while the row maps another object');
+        await db.run('UPDATE vods SET object_id = ? WHERE id = ?', [vodObj, v1]);
+        assert.strictEqual((await get(`/v1/transcripts/${vodObj}`)).status, 200, 'restoring the mapping restores the decision bound to it');
+    }
+
     await new Promise((res) => server.close(res));
     console.log('media transcripts: VOD/clip/recording transcripts, WebVTT/SubRip, current sharing policy and unavailable source ok');
 })().catch((err) => { console.error(err); process.exit(1); });
