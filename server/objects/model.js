@@ -92,17 +92,16 @@ async function getObject(id) {
 }
 
 /** The Media-issued content revision of a canonical object (#692 contract): a hash over
- *  the object's recorded bytes facts (content hash, size, canonical location). Replacing
- *  the bytes at the same path changes the hash or the size, so the revision moves even
- *  though no URL changed. Null without an object identity to bind to. */
+ *  the object's verified byte identity (content hash + size). Proof exists only from
+ *  verified bytes: a hashless object issues null, because same-path/same-size replacement
+ *  would otherwise leave the revision unchanged. The storage provider/key stay out, so
+ *  the revision is stable when identical bytes move between copies. */
 function contentRevisionOf(obj) {
-    if (!obj || !obj.id) return null;
+    if (!obj || !obj.id || !obj.content_hash) return null;
     const canonical = {
-        v: 1, oid: String(obj.id),
-        content_hash: obj.content_hash || null,
+        v: 2, oid: String(obj.id),
+        content_hash: String(obj.content_hash),
         size_bytes: Number(obj.size_bytes) || 0,
-        canonical_provider: obj.canonical_provider || null,
-        canonical_key: obj.canonical_key || null,
     };
     return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
 }

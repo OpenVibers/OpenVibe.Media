@@ -85,7 +85,8 @@ async function compute(obj, locations = null) {
 }
 
 /** Readiness of an inherited vods/clips row, through its object (object_id). */
-async function forRow(row) {
+async function forRow(row, obj) {
+    if (obj !== undefined) return await compute(obj);
     if (!row || !row.object_id) return await compute(null);
     return await compute(await db.get('SELECT * FROM media_objects WHERE id = ?', [row.object_id]));
 }

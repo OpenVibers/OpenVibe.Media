@@ -41,7 +41,7 @@ function isFinalizing(vodId) {
 // `hls` selects the playlist fields: undefined = discover
 // them for this row (a single-item read), false = omit them (an event payload must never carry a signed
 // URL into the outbox), an object = the answer the list route already batched (objects/hls.discoveryMany).
-async function vodPublic(vod, { readiness = false, hls, counts = false } = {}) {
+async function vodPublic(vod, { readiness = false, revision = false, hls, counts = false } = {}) {
     if (!vod) return null;
     const out = {
         unique_views: vod.unique_views || 0,
@@ -102,12 +102,12 @@ async function vodPublic(vod, { readiness = false, hls, counts = false } = {}) {
     if (hls === undefined) Object.assign(out, await require('../objects/hls').discovery(vod.object_id) || {});
     else if (hls) Object.assign(out, hls);
     if (readiness) {
-        out.readiness = await require('../objects/readiness').forRow(vod);
-        // The Media-issued content revision (#692 contract), on detail reads only (lists
-        // stay light): Live binds generated caption tracks to it. Null without a canonical
-        // object row -- downstream omits its stamp rather than inventing one.
-        try { out.content_revision = vod.object_id ? objects().contentRevisionOf(await objects().getObject(vod.object_id)) : null; }
-        catch { out.content_revision = null; }
+        // Detail reads (revision: true) load the canonical object once and share it with
+        // readiness + the content revision; lists keep readiness only, no second lookup
+        // per row and no revision field.
+        const obj = revision && vod.object_id ? await objects().getObject(vod.object_id).catch(() => null) : undefined;
+        out.readiness = await require('../objects/readiness').forRow(vod, obj);
+        if (revision) out.content_revision = objects().contentRevisionOf(obj);
     }
     // The one view store's numbers (server/views/unified.js): views, engaged viewers, preview share and live peak.
     // Off by default: an event payload (vod.ready) must not carry a number that is not its state change.

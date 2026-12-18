@@ -148,6 +148,17 @@ const http = require('http');
         res = await get('/api/v1/games/vods/1', key);
         assert.notStrictEqual(res.json().content_revision, rev1, 'replacing the bytes at the same path moves the issued revision');
         await db.run('UPDATE media_objects SET content_hash = ? WHERE id = ?', [origHash, (await vod(1)).object_id]);
+        const oid1 = (await vod(1)).object_id;
+        res = await get('/api/v1/games/vods?limit=5', key);
+        assert.ok(res.json().vods.every((v) => v.content_revision === undefined), 'list reads carry no content_revision (detail-only issuance)');
+        const origLoc = await db.get('SELECT canonical_provider, canonical_key FROM media_objects WHERE id = ?', [oid1]);
+        await db.run("UPDATE media_objects SET canonical_provider = 'b2', canonical_key = 'moved/copy.mp4' WHERE id = ?", [oid1]);
+        res = await get('/api/v1/games/vods/1', key);
+        assert.strictEqual(res.json().content_revision, rev1, 'identical bytes moving to another copy keep the revision');
+        await db.run('UPDATE media_objects SET content_hash = NULL WHERE id = ?', [oid1]);
+        res = await get('/api/v1/games/vods/1', key);
+        assert.strictEqual(res.json().content_revision, null, 'a hashless object issues no revision: unverified bytes prove nothing');
+        await db.run('UPDATE media_objects SET content_hash = ?, canonical_provider = ?, canonical_key = ? WHERE id = ?', [origHash, origLoc.canonical_provider, origLoc.canonical_key, oid1]);
         console.log('✅ v1 VOD/clip JSON and v2 object JSON carry readiness (existing fields unchanged)');
 
         const hasPlayer = (html) => /<video[\s>]/.test(html);
