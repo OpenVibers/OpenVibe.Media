@@ -96,6 +96,12 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         const actor = await authenticate(req);
         const out = await service.frameStrip(req.params.objectId, from, to, actor, { limit });
         if (out && out.active) return next();
+        if (out && typeof out.release === 'function') {
+            const done = () => { try { out.release(); } catch { /* */ } };
+            res.once('finish', done);
+            res.once('close', done);
+            res.once('error', done);
+        }
         if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
         return res.json(out);
     }));

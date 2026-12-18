@@ -24,10 +24,13 @@ and a window with no sample inside the playable duration is 404 `frames.not_avai
 video stream's own duration (not a longer audio/container duration), cached per object/time/source generation, and
 returned as `recent` asset entries with the same `frame_url_template`. The probe and rebuilds share one bounded
 worker slot and total work deadline; a later timestamp with no decodable picture (for example a video shorter than
-its audio track) keeps the already valid prefix, while failed work such as a timeout returns 503 rather than a
-partial `ready` strip. The emitted strip batch is pinned against disk-cache pruning until the response is built.
-Warm in-memory frames are served before queueing and never wait behind cold rebuilds or receive 429. A cached
-in-memory frame is reused only while its disk asset still exists (otherwise it is rebuilt). Authorization runs before
+its audio track, or a successful seek past the last picture when no stream duration tag exists) keeps the already
+valid prefix, while failed work such as a timeout returns 503 rather than a partial `ready` strip. Shared probe and
+rebuild waits are bounded by the caller's deadline, and a queue wait cannot outlive the strip budget. An all-warm
+strip and warm single frames are served before queueing and never wait behind cold rebuilds or receive 429. The
+emitted strip batch is pinned against disk-cache pruning until the response finishes, and before `ready` the route
+rechecks that the recording has not reopened and that every advertised asset still exists. A cached in-memory
+frame is reused only while its disk asset still exists (otherwise it is rebuilt). Authorization runs before
 active-state decisions. Active recordings stay unavailable on the cold metadata, strip and cold-leaf routes until
 the live handler can serve their exact URLs (image/assets defer to the live timeline handler that serves them). Access
 uses the canonical Media object policy and the same source policy as playback: private objects stay with
