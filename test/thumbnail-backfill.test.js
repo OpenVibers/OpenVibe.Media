@@ -133,6 +133,25 @@ const { spawnSync } = require('child_process');
         assert.ok(darkQueued, 'the dark picture with an unknown skipped source is queued again once due');
     }
 
+    // A cancelled dark-redraw job produced no frame: it is not a completed draw, so the sweep tries again when due.
+    {
+        fs.writeFileSync(path.join(THUMB_DIR, 'vod-dark-cancelled-check-1796485436702-000000.jpg'), Buffer.from('a-black-frame'));
+        const darkSrc = path.join(process.env.VOD_PATH, 'dark-cancelled.webm');
+        fs.writeFileSync(darkSrc, Buffer.alloc(4096, 9));
+        const darkCancelled = Number((await db.run(`INSERT INTO vods (app_id, title, file_path, file_size, duration_seconds, thumbnail_url, health_status,
+                is_public, visibility, created_at)
+            VALUES ('live', 'dark cancelled redraw', ?, 4096, 60, '/t/vod-dark-cancelled-check-1796485436702-000000.jpg', 'ok', 1, 'public', ?)
+            RETURNING id`, [darkSrc, oldIso])).lastInsertRowid);
+        await db.run(`INSERT INTO media_jobs (id, app_id, job_type, status, error_code, params, result, created_at, attempts, max_attempts)
+            VALUES (?, 'live', 'thumbnail.regenerate', 'cancelled', 'cancelled', ?, NULL, ?, 1, 1)`,
+            [`mjob_test_dark_cancelled_${darkCancelled}`, JSON.stringify({ kind: 'vod', id: darkCancelled }),
+                new Date(now - 2 * 60 * 60 * 1000).toISOString().replace('T', ' ').slice(0, 19)]);
+        const cSweep = await jobs.sweepMissing({ appId: 'live', now: Date.now(), limit: 10 });
+        assert.ok(cSweep.queued >= 1, `a cancelled dark redraw is retried when due (${JSON.stringify(cSweep)})`);
+        const cQueued = await db.get("SELECT status FROM media_jobs WHERE app_id = 'live' AND job_type = 'thumbnail.regenerate' AND params = ? AND status = 'queued' ORDER BY id DESC LIMIT 1", [JSON.stringify({ kind: 'vod', id: darkCancelled })]);
+        assert.ok(cQueued, 'the cancelled redraw did not count as a draw; the dark row queued again');
+    }
+
     // A recording the health scan marked missing, whose sibling part is healthy and whose picture is gone:
     // the backfill lets that marked row through its source check and queues it.
     {
