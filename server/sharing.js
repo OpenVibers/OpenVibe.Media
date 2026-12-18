@@ -278,6 +278,9 @@ async function viewerClaims(req) {
         const auth = require('./auth');
         const claims = await verifyUserToken(String(token), { ...auth.networkKeys().verifyOptions, issuer: require('./config').network.url });
         if (!claims || require('./revocations').isRevoked(claims)) return null;
+        // The exact credential just verified (07:29): downstream hops (captions to AI) forward
+        // THIS, never a re-parse that could pick a different header than the one verified.
+        req.verifiedToken = String(token);
         return claims;
     } catch { return null; }
 }

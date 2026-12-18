@@ -154,7 +154,15 @@ const http = require('http');
     // Model attachViewer at its module seam (it overwrites req.shareClaims from the verified
     // token): the friend's session carries verified claims for the invited subject.
     const sharingLib = require('../server/sharing');
-    sharingLib.attachViewer = (req, _res, next) => { req.shareClaims = req.headers && req.headers.authorization === 'Bearer bearer-owner-token' ? { sub: 'usr_' + 'C'.repeat(26) } : (req.cookies && req.cookies.ov_token === 'friend-token' ? { sub: 'usr_' + 'B'.repeat(26) } : (req.cookies && req.cookies.ov_token === 'claims-owner-token' ? { sub: 'usr_' + 'C'.repeat(26) } : null)); next(); };
+    sharingLib.attachViewer = (req, _res, next) => {
+        // Mirror the real attachViewer: a verified session also stashes the exact token it verified (07:29).
+        req.shareClaims = null; req.verifiedToken = null;
+        if (req.headers && req.headers.authorization === 'Bearer bearer-owner-token') { req.shareClaims = { sub: 'usr_' + 'C'.repeat(26) }; req.verifiedToken = 'bearer-owner-token'; }
+        else if (req.cookies && req.cookies.ov_token === 'friend-token') { req.shareClaims = { sub: 'usr_' + 'B'.repeat(26) }; req.verifiedToken = 'friend-token'; }
+        else if (req.cookies && req.cookies.ov_token === 'claims-owner-token') { req.shareClaims = { sub: 'usr_' + 'C'.repeat(26) }; req.verifiedToken = 'claims-owner-token'; }
+        else if (req.cookies && req.cookies.ov_token === 'owner-token') { req.verifiedToken = 'owner-token'; }
+        next();
+    };
     app.use('/', require('../server/public/routes'));
     const server = app.listen(0, '127.0.0.1');
     await new Promise((r) => (server.listening ? r() : server.once('listening', r)));
