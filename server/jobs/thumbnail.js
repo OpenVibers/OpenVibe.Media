@@ -426,7 +426,13 @@ async function sweepKind(app, kind, { now, batch, minAgeMs }) {
         const created = dbTimeMs(row.created_at);
         if (Number.isFinite(created) && now - created < minAgeMs) continue;   // finalize/cut may still make it
         const last = await lastAttempt(app, kind, row.id);
-        if (dark && last && !['failed', 'queued', 'running'].includes(last.status)) continue;
+        if (dark && last && !['failed', 'queued', 'running'].includes(last.status)) {
+            // Only a real draw (a frame produced) stops a dark picture being redone; a skipped job drew nothing
+            // (media_unavailable), so its source must be checked again when its retry date comes (unknown versions).
+            let lastResult = null;
+            try { lastResult = typeof last.result === 'string' ? JSON.parse(last.result) : last.result; } catch { /* legacy draw */ }
+            if (!(lastResult && lastResult.skipped === true)) continue;
+        }
         missing++;
         if (last && (last.status === 'queued' || last.status === 'running')) continue;
         try {

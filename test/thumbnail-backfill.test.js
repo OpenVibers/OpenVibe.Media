@@ -113,6 +113,26 @@ const { spawnSync } = require('child_process');
         console.log('thumbnail-backfill: generation check skipped (ffmpeg not found)');
     }
 
+    // A dark picture whose last job was skipped (media_unavailable, no frame drawn) is not a finished redraw: the
+    // sweep checks its source again, so an unknown remote version gets its retry date and queues again.
+    {
+        fs.writeFileSync(path.join(THUMB_DIR, 'vod-dark-skipped-check-1796485436700-000000.jpg'), Buffer.from('a-black-frame'));
+        const darkSkipped = Number((await db.run(`INSERT INTO vods (app_id, title, file_path, file_size, duration_seconds, thumbnail_url, health_status,
+                is_public, visibility, created_at, storage_provider, storage_key)
+            VALUES ('live', 'dark skipped last time', ?, 4096, 60, '/t/vod-dark-skipped-check-1796485436700-000000.jpg', 'ok', 1, 'public', ?, 'r2', 'vods/dark-skipped-check.webm')
+            RETURNING id`, [path.join(process.env.VOD_PATH, 'dark-skipped-gone.webm'), oldIso])).lastInsertRowid);
+        const skippedSig = `${darkSkipped}:remote:r2:vods/dark-skipped-check.webm:unknown`;
+        await db.run(`INSERT INTO media_jobs (id, app_id, job_type, status, params, result, created_at, attempts, max_attempts)
+            VALUES (?, 'live', 'thumbnail.regenerate', 'succeeded', ?, ?, ?, 1, 1)`,
+            [`mjob_test_dark_skipped_${darkSkipped}`, JSON.stringify({ kind: 'vod', id: darkSkipped }),
+                JSON.stringify({ skipped: true, reason: 'media_unavailable', message: 'Media file unavailable', kind: 'vod', id: darkSkipped, source_id: darkSkipped, source_sig: skippedSig }),
+                new Date(now - 8 * 60 * 60 * 1000).toISOString().replace('T', ' ').slice(0, 19)]);
+        const darkSweep = await jobs.sweepMissing({ appId: 'live', now: Date.now(), limit: 10 });
+        assert.ok(darkSweep.queued >= 1, `a skipped dark job lets the sweep check its source again (${JSON.stringify(darkSweep)})`);
+        const darkQueued = await db.get("SELECT status FROM media_jobs WHERE app_id = 'live' AND job_type = 'thumbnail.regenerate' AND params = ? AND status = 'queued' ORDER BY id DESC LIMIT 1", [JSON.stringify({ kind: 'vod', id: darkSkipped })]);
+        assert.ok(darkQueued, 'the dark picture with an unknown skipped source is queued again once due');
+    }
+
     // A recording the health scan marked missing, whose sibling part is healthy and whose picture is gone:
     // the backfill lets that marked row through its source check and queues it.
     {
