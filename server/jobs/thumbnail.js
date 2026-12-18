@@ -51,23 +51,32 @@ function isRemoteRow(v) {
     return String((v && v.storage_provider) || 'local').toLowerCase() !== 'local' || Boolean(v && v.storage_key);
 }
 
+/** A source row the health scan has not marked empty or gone. */
+const healthOk = (v) => !['zero_byte', 'missing_file'].includes(String((v && v.health_status) || ''));
+/** A local file with enough bytes for a frame. */
+function fileUsable(file) {
+    try { const st = fs.statSync(file); return st.isFile() && st.size >= TOO_SMALL_FOR_A_FRAME; } catch { return false; }
+}
 /** The usable source for a thumbnail: the row's own file/remote copy, or a surviving part of the same recording. */
 async function resolveSource(kind, row, target, virtual) {
-    if (kind === 'clip' && !virtual && row.file_path && fs.existsSync(row.file_path)) return { source: { kind: 'file', value: row.file_path }, row };
+    if (kind === 'clip' && !virtual && row.file_path && healthOk(row) && fileUsable(row.file_path)) return { source: { kind: 'file', value: row.file_path }, row };
     const storage = require('../vod/vod-storage');
     const direct = await storage.resolveMediaSource(target);
-    if (direct) return { source: direct, row: target };
-    if (isRemoteRow(target)) return null;
+    if (direct) {
+        if (direct.kind === 'file' ? healthOk(target) && fileUsable(direct.value) : healthOk(target)) return { source: direct, row: target };
+    }
+    if (isRemoteRow(target) || !healthOk(target)) return null;
     // A clip's window belongs to its own file. Never treat a sibling recording part as the clip's VOD source: a
     // materialized clip would use its own id as a VOD id, and a virtual clip would seek to the wrong place.
     if (kind === 'clip') return null;
-    const rows = await db.all(`SELECT v.id, v.app_id, v.file_path, v.file_size, v.storage_provider, v.storage_key, v.is_recording
+    const rows = await db.all(`SELECT v.id, v.app_id, v.file_path, v.file_size, v.health_status, v.storage_provider, v.storage_key, v.is_recording
         FROM media_recording_parts p JOIN vods v ON v.id = p.vod_id
         WHERE p.recording_object_id = (SELECT recording_object_id FROM media_recording_parts WHERE vod_id = ?)
           AND v.app_id = ?`, [Number(target.id), target.app_id]);
     for (const v of rows) {
-        if (Number(v.id) === Number(target.id)) continue;
+        if (Number(v.id) === Number(target.id) || !healthOk(v)) continue;
         if (isRemoteRow(v)) {
+            if (!(Number(v.file_size) >= TOO_SMALL_FOR_A_FRAME)) continue;
             const remote = await storage.resolveMediaSource(v);
             if (remote) return { source: remote, row: v };
             continue;
@@ -100,7 +109,7 @@ async function checkSource(appId, kind, id) {
     }
     // Any positive local file is a queued source; size/health checks run in the job so its answer still carries
     // the reason and the row's zero-byte health update (the old route answered 404 after running the job).
-    if (localSize != null && localSize > 0) return { ok: true, source: { kind: 'file', value: localPath } };
+    if (localSize != null && localSize >= TOO_SMALL_FOR_A_FRAME && healthOk(target)) return { ok: true, source: { kind: 'file', value: localPath } };
     const resolved = await resolveSource(kind, row, target, virtual);
     if (resolved) return { ok: true, source: resolved.source };
     if (target.health_status === 'zero_byte') return { ok: false, message: 'The recording is empty (0 bytes)' };
