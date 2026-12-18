@@ -62,6 +62,7 @@ const express = require('express');
         assert.ok(tinyRes.body.job_id, 'a present file is a source: the job is queued and finishes with the reason');
         assert.match(tinyRes.body.reason, /too small to hold a picture \(526 bytes\)/);
         assert.strictEqual((await queue.get(tinyRes.body.job_id)).status, 'succeeded');
+        assert.strictEqual(queue.parseJson((await queue.get(tinyRes.body.job_id)).result, {}).source_id, tiny, 'the skip names the source that was unusable');
         // An audio-only recording (a browser broadcast with no camera; VODs 5718 and 5721 on 2026-10-12) has no frame,
         // but it is not a failure any more: the job makes the streamer's avatar card and marks the row audio_only (R4).
         if (require('child_process').spawnSync('ffmpeg', ['-version']).status === 0) {
@@ -139,6 +140,23 @@ const express = require('express');
             assert.strictEqual(r2Check.ok, true, 'a missing R2 recording falls back to its healthy sibling');
             assert.strictEqual(r2Check.source.kind, 'file');
             assert.strictEqual(r2Check.source.value, r2SiblingFile, 'the sibling file is the resolved source');
+            // A tiny original does not win over a healthy sibling either.
+            const tinyOrigFile = path.join(V, 'tiny-original-sibling-case.webm');
+            fs.writeFileSync(tinyOrigFile, Buffer.alloc(526, 4));
+            const tinyOrig = Number((await db.run(`INSERT INTO vods (app_id, title, file_path, file_size, is_public, visibility, health_status)
+                VALUES ('live', 't', ?, 526, 1, 'public', 'ok') RETURNING id`, [tinyOrigFile])).lastInsertRowid);
+            const bigSibFile = path.join(V, 'tiny-original-healthy-sibling.webm');
+            fs.writeFileSync(bigSibFile, Buffer.alloc(2048, 5));
+            const bigSib = Number((await db.run(`INSERT INTO vods (app_id, title, file_path, file_size, is_public, visibility, health_status)
+                VALUES ('live', 't', ?, ?, 1, 'public', 'ok') RETURNING id`, [bigSibFile, fs.statSync(bigSibFile).size])).lastInsertRowid);
+            const rec2 = await require('../server/objects/model').createObject({ app_id: 'live', kind: 'asset' });
+            await db.run("INSERT INTO media_recordings (object_id, app_id, group_key) VALUES (?, 'live', 'thumb-tiny-sibling-part-fixture')", [rec2]);
+            await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, 1, ?, 0, 0)', [rec2, tinyOrig]);
+            await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, 2, ?, 0, 0)', [rec2, bigSib]);
+            const tinyPick = await thumbJob.checkSource('live', 'vod', tinyOrig);
+            assert.strictEqual(tinyPick.ok, true);
+            assert.strictEqual(tinyPick.source.value, bigSibFile, 'the healthy sibling beats the tiny original');
+            assert.strictEqual(tinyPick.sourceId, bigSib, 'and its row is the picked source');
         }
         // A presign/storage failure is temporary: the job fails retryably (not a permanent skip), and succeeds once storage answers.
         {

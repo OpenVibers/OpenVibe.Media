@@ -53,17 +53,24 @@ function isRemoteRow(v) {
 
 /** A source row the health scan has not marked empty or gone. */
 const healthOk = (v) => !['zero_byte', 'missing_file'].includes(String((v && v.health_status) || ''));
-/** A present local file with any bytes; too-small files still queue and the job reports the reason. */
-function fileUsable(file) {
-    try { const st = fs.statSync(file); return st.isFile() && st.size > 0; } catch { return false; }
+/** A present local file with any bytes; too-small files still queue when no sibling is usable. */
+function fileSize(file) {
+    try { const st = fs.statSync(file); return st.isFile() ? st.size : 0; } catch { return 0; }
 }
+const fileUsable = (file) => fileSize(file) > 0;
 /** The usable source for a thumbnail: the row's own file/remote copy, or a surviving part of the same recording. */
 async function resolveSource(kind, row, target, virtual) {
     if (kind === 'clip' && !virtual && row.file_path && healthOk(row) && fileUsable(row.file_path)) return { source: { kind: 'file', value: row.file_path }, row };
     const storage = require('../vod/vod-storage');
+    let tinyDirect = null;
     const direct = await storage.resolveMediaSource(target);
     if (direct) {
-        if (direct.kind === 'file' ? healthOk(target) && fileUsable(direct.value) : healthOk(target)) return { source: direct, row: target };
+        if (direct.kind === 'file' ? healthOk(target) && fileUsable(direct.value) : healthOk(target)) {
+            const bytes = direct.kind === 'file' ? fileSize(direct.value) : Number(target.file_size);
+            // A tiny original does not win over a healthy sibling part; keep it as the fallback the job reports.
+            if (!(bytes > 0 && bytes < TOO_SMALL_FOR_A_FRAME)) return { source: direct, row: target };
+            tinyDirect = { source: direct, row: target };
+        }
     }
     // A clip's window belongs to its own file. Never treat a sibling recording part as the clip's VOD source: a
     // materialized clip would use its own id as a VOD id, and a virtual clip would seek to the wrong place.
@@ -87,6 +94,7 @@ async function resolveSource(kind, row, target, virtual) {
             try { if (fs.statSync(v.file_path).size >= TOO_SMALL_FOR_A_FRAME) return { source: { kind: 'file', value: v.file_path }, row: v }; } catch { /* try another part */ }
         }
     }
+    if (tinyDirect) return tinyDirect;
     // A stored R2 copy the row names may fail to presign for now: keep it as a retryable storage source.
     if (isRemoteRow(target) && healthOk(target)) return { source: { kind: 'remote', value: null }, row: target };
     if (remotePart) return { source: { kind: 'remote', value: null }, row: remotePart };
@@ -106,7 +114,7 @@ async function checkSource(appId, kind, id) {
         if (!target) return { ok: false, message: `The clip's recording (vod ${row.vod_id}) is gone` };
     }
     const resolved = await resolveSource(kind, row, target, virtual);
-    if (resolved) return { ok: true, source: resolved.source };
+    if (resolved) return { ok: true, source: resolved.source, sourceId: resolved.row && resolved.row.id != null ? Number(resolved.row.id) : null };
     if (target.health_status === 'zero_byte') return { ok: false, message: 'The recording is empty (0 bytes)' };
     if (target.health_status === 'missing_file') return { ok: false, message: 'The recording is missing' };
     const localPath = kind === 'clip' && !virtual ? (row.file_path || null) : (target.file_path || null);
@@ -123,7 +131,9 @@ async function run(job) {
         if (err && err.code === 'media_unavailable') {
             let kind = null, id = null;
             try { ({ kind, id } = targetOf(null, job.params)); } catch { /* keep the reason */ }
-            return { skipped: true, reason: 'media_unavailable', message: err.message, kind, id };
+            const out = { skipped: true, reason: 'media_unavailable', message: err.message, kind, id };
+            if (err.sourceId != null) out.source_id = Number(err.sourceId);
+            return out;
         }
         throw err;
     }
@@ -134,6 +144,12 @@ async function runInner(job) {
     const row = await rowOf(job.app_id, kind, id);
     if (!row) throw new JobError('not_found', `${kind} ${id} not found`, { permanent: true });
     const thumbService = require('../thumbnails/thumbnail-service');
+    let failedSourceId = row && row.id != null ? Number(row.id) : null;
+    const unavailable = (message) => {
+        const err = new JobError('media_unavailable', message, { permanent: true, status: 404 });
+        err.sourceId = failedSourceId;
+        return err;
+    };
     // A recording the health scan found empty or gone has no frame to take (five such VODs failed as
     // generate_failed on 2026-09-23: ffmpeg was run on 0-byte files and Live got a 500).
     // A virtual clip has no file: its frame comes from its VOD (five such clips failed every page view as
@@ -143,15 +159,16 @@ async function runInner(job) {
     // wrote a file). Refuse only a failed clip with no file AND no recording to read (clips 495-498 of VOD 6010,
     // 2026-10-27: their window lies in the recording's damaged end).
     if (kind === 'clip' && row.status === 'failed' && !row.file_path && row.vod_id == null) {
-        throw new JobError('media_unavailable', 'The clip was never cut, so it has no picture', { permanent: true, status: 404 });
+        throw unavailable('The clip was never cut, so it has no picture');
     }
     const virtual = kind === 'clip' && !row.file_path && row.vod_id != null;
     const recording = virtual ? await db.getVodById(row.vod_id, job.app_id) : (kind === 'vod' ? row : null);
-    if (virtual && !recording) throw new JobError('media_unavailable', `The clip's recording (vod ${row.vod_id}) is gone`, { permanent: true, status: 404 });
+    if (virtual && !recording) throw unavailable(`The clip's recording (vod ${row.vod_id}) is gone`);
     const resolved = await resolveSource(kind, row, virtual ? recording : row, virtual);
     const sourceRow = resolved ? resolved.row : recording;
+    if (sourceRow && sourceRow.id != null) failedSourceId = Number(sourceRow.id);
     if (sourceRow && ['zero_byte', 'missing_file'].includes(sourceRow.health_status)) {
-        throw new JobError('media_unavailable', `The ${sourceRow === recording ? 'recording' : 'source part'} is ${sourceRow.health_status === 'zero_byte' ? 'empty (0 bytes)' : 'missing'}`, { permanent: true, status: 404 });
+        throw unavailable(`The ${sourceRow === recording ? 'recording' : 'source part'} is ${sourceRow.health_status === 'zero_byte' ? 'empty (0 bytes)' : 'missing'}`);
     }
     // The size the row recorded, wherever the file lives now: VOD 1803 (526 bytes) is on R2, where the local size check
     // below never runs, and its job failed as retryable on every page that showed it (109 times on 2026-11-02).
@@ -162,25 +179,25 @@ async function runInner(job) {
         if (recording && kind === 'vod' && !virtual && recording.health_status !== 'zero_byte') {
             try { await db.updateVodHealth(recording.id, { status: 'zero_byte', issues: [`file is ${recordedSize} bytes: too small to hold a frame`] }); } catch { /* the job still answers unavailable */ }
         }
-        throw new JobError('media_unavailable', `The media file is too small to hold a picture (${recordedSize} bytes)`, { permanent: true, status: 404 });
+        throw unavailable(`The media file is too small to hold a picture (${recordedSize} bytes)`);
     }
     // A recording ffmpeg could draw no frame from three times this week will not give one on the fourth try (VOD 6030,
     // 907 KB on B2 with a clean health scan: 47 failed jobs in two days). It is answered as unavailable (404), which the
     // callers keep for a long while, instead of a 500 that every page asks about again.
     if (await failedBefore(job.app_id, kind, id) >= GIVE_UP_AFTER) {
-        throw new JobError('media_unavailable', `No frame could be drawn from this ${kind} (${GIVE_UP_AFTER} tries this week)`, { permanent: true, status: 404 });
+        throw unavailable(`No frame could be drawn from this ${kind} (${GIVE_UP_AFTER} tries this week)`);
     }
     const source = resolved && resolved.source;
-    if (!source) throw new JobError('media_unavailable', 'Media file unavailable', { permanent: true, status: 404 });
+    if (!source) throw unavailable('Media file unavailable');
     // A remote copy that could not be presigned right now is a temporary storage failure: retryable, not a permanent skip.
     if (source.kind === 'remote') throw new JobError('storage_unavailable', 'The stored copy could not be reached right now', { status: 503 });
     if (source.kind === 'file') {
         let size = 0;
         try { size = require('fs').statSync(source.value).size; } catch { size = 0; }
-        if (!size) throw new JobError('media_unavailable', 'The media file is empty (0 bytes)', { permanent: true, status: 404 });
+        if (!size) throw unavailable('The media file is empty (0 bytes)');
         // A few hundred bytes hold a container header and no frame (VOD 1803: 526 bytes for "51 seconds", health "ok"):
         // ffmpeg fails every time, and a retryable failure had every page that shows it ask again (2026-11-02).
-        if (size < TOO_SMALL_FOR_A_FRAME) throw new JobError('media_unavailable', `The media file is too small to hold a picture (${size} bytes)`, { permanent: true, status: 404 });
+        if (size < TOO_SMALL_FOR_A_FRAME) throw unavailable(`The media file is too small to hold a picture (${size} bytes)`);
     }
     // An audio-only source (a browser broadcast with no camera, Media#240) has no frame to take. Its picture is the
     // streamer's avatar card, made once here and stored like any thumbnail, and the row is marked audio_only. This used
@@ -198,7 +215,7 @@ async function runInner(job) {
     // A recording the health scan flagged for review that gives no frame is damaged where the frame was taken (VOD 6013,
     // 2026-10-27: no duration, VP9 data ffmpeg cannot decode): that is not going to change by asking again.
     if (!url && recording && recording.health_status === 'needs_review') {
-        throw new JobError('media_unavailable', 'The recording is damaged where a frame would be taken (its health scan flagged it for review)', { permanent: true, status: 404 });
+        throw unavailable('The recording is damaged where a frame would be taken (its health scan flagged it for review)');
     }
     if (!url) throw new JobError('generate_failed', 'Failed to generate thumbnail');
     return { url, kind, id };
@@ -264,11 +281,17 @@ async function lastAttempt(appId, kind, id) {
 }
 
 /** The earliest moment the next attempt may run; Infinity while one is queued or running. */
-function dueAt(last) {
+function dueAt(last, sourceId = null) {
     if (!last) return 0;
     if (last.status === 'queued' || last.status === 'running') return Infinity;
     const result = typeof last.result === 'string' ? (() => { try { return JSON.parse(last.result); } catch { return null; } })() : last.result;
-    if ((result && result.reason === 'media_unavailable') || (last.status === 'failed' && last.error_code === 'media_unavailable')) return Infinity;
+    const skippedUnavailable = (result && result.reason === 'media_unavailable') || (last.status === 'failed' && last.error_code === 'media_unavailable');
+    // A skip is tied to the source that was unusable, not the whole recording: a sibling that becomes usable later is checked.
+    if (skippedUnavailable) {
+        const failed = result && result.source_id != null ? Number(result.source_id) : null;
+        if (failed == null || sourceId == null || Number(sourceId) === failed) return Infinity;
+        return 0;
+    }
     const at = dbTimeMs(last.created_at);
     if (!Number.isFinite(at)) return 0;
     if (last.status === 'failed') {
@@ -337,10 +360,11 @@ async function sweepKind(app, kind, { now, batch, minAgeMs }) {
         const last = await lastAttempt(app, kind, row.id);
         if (dark && last && !['failed', 'queued', 'running'].includes(last.status)) continue;
         missing++;
-        if (now < dueAt(last)) continue;
+        if (last && (last.status === 'queued' || last.status === 'running')) continue;
         try {
             const source = await checkSource(app, kind, row.id);
             if (!source.ok) continue;
+            if (now < dueAt(last, source.sourceId)) continue;
             const out = await require('./queue').enqueue({
                 appId: app, type: TYPE, params: { kind, id: row.id },
                 dedupeActive: true, createdBy: 'system:thumbnail-backfill',
