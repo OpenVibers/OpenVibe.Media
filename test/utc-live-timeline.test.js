@@ -122,9 +122,13 @@ async function main() {
         assert.equal(snap.live_edge_ms, 9000);
         assert.equal(snap.live_edge_at, null, 'neither recorder start time nor mtime is capture UTC');
         assert.equal(snap.started_at, null);
-        const pl = await get('/hls.m3u8');
+        let pl, markerReads = 0;
+        const origAll = db.all;
+        db.all = async (sql, ...args) => { if (/media_timeline_markers/.test(String(sql))) markerReads++; return await origAll(sql, ...args); };
+        try { pl = await get('/hls.m3u8'); } finally { db.all = origAll; }
         assert.equal(pl.status, 200);
         assert.equal(pl.headers.get('access-control-allow-origin'), '*');
+        assert.equal(markerReads, 0, 'HLS playlist polls do not read stored markers');
         const manifest = await pl.text();
         assert.match(manifest, /#EXTINF:4\.000/);
         assert.match(manifest, /#EXT-X-PART:.*INDEPENDENT=YES/);
