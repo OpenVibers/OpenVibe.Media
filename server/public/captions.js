@@ -452,12 +452,18 @@ async function handle(kind, req, res) {
         // as translation. cleanLang canonicalizes both sides the Intl way.
         const servingSource = cleanLang(sourceLang) === cleanLang(lang);
         if (!desc) desc = await fromAi(record.object_id, sourceLang, req, 2500, fetchOptsFor(gate, req), 'descriptions').catch(() => null);
-        const sounds = desc && desc.found ? descriptionSegments(desc.cues, servingSource) : [];
         // The captions track's generation stamp (#692 contract): handed to send() so the
         // responder can prove these bytes belong to the current Live source. Only the
         // exact Live format passes through; anything else is unstamped, never echoed.
-        const sourceRevision = typeof data.source_revision === 'string' && /^[0-9a-f]{64}$/.test(data.source_revision) ? data.source_revision : null;
-        return { vtt: renderVtt([...(data.segments || []), ...sounds]), sourceRevision };
+        const validRev = (v) => (typeof v === 'string' && /^[0-9a-f]{64}$/.test(v) ? v : null);
+        const captionsRev = validRev(data.source_revision);
+        const descRev = desc && desc.found ? validRev(desc.source_revision) : null;
+        // The served VTT is assembled from two reads, so one stamp may only head it when
+        // both generations match: a stamped response merges descriptions solely on an
+        // exact revision match (their cues are then dropped, never silently stamped);
+        // an unstamped response merges as before and claims nothing.
+        const sounds = desc && desc.found && (captionsRev == null || descRev === captionsRev) ? descriptionSegments(desc.cues, servingSource) : [];
+        return { vtt: renderVtt([...(data.segments || []), ...sounds]), sourceRevision: captionsRev };
     })();
     if (mayUseCache) {
         _inFlight.set(cacheKeyFor(lang), pending);
