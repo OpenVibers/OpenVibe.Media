@@ -290,7 +290,7 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         throw unavailable();
     }
 
-    async function asset(id, epoch, leaf, principal) {
+    async function assetResult(id, epoch, leaf, principal) {
         if (!config.enabled) throw missing();
         // One indexed part is one exact byte object. Don't enumerate four
         // hours of DVR fragments for each one-second player request.
@@ -304,7 +304,10 @@ function createTimelineService({ store, publisher, config, previews = null }) {
                     !await access.allow({ object: src, principal, role: 'source', forObject: obj })) throw missing();
                 const bytes = await publisher.bytes(row);
                 if (!bytes) throw missing();
-                return bytes;
+                // No timeline asset leaf is publicly cacheable today: visibility and source policy are revocable
+                // after a cache warms, and Media has no verified permanently public object class. Keep every leaf
+                // private, no-store unless such a class is added; fallback segment keys also lack a repack revision.
+                return { bytes, cacheable: false };
             }
         }
         const state = await view(id, principal);
@@ -324,7 +327,11 @@ function createTimelineService({ store, publisher, config, previews = null }) {
             if (!b) throw missing(); // state changed during the request
             out.push(b);
         }
-        return Buffer.concat(out);
+        return { bytes: Buffer.concat(out), cacheable: false };
+    }
+
+    async function asset(id, epoch, leaf, principal) {
+        return (await assetResult(id, epoch, leaf, principal)).bytes;
     }
 
     const MARKER_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
@@ -489,7 +496,7 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         return refs;
     }
 
-    return { view, snapshot, manifest, asset, storyboard, sprite, markerAuthenticate, setMarker, removeMarker, clipAuthenticate, authorize, resolveWindow: window, projectWindow,
+    return { view, snapshot, manifest, asset, assetWithMeta: assetResult, storyboard, sprite, markerAuthenticate, setMarker, removeMarker, clipAuthenticate, authorize, resolveWindow: window, projectWindow,
         previewTimeline: view };
 }
 

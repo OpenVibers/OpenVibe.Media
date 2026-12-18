@@ -8,7 +8,7 @@ const { createUtcClipRouter } = require('../clip/utc-routes');
 const EPOCH = /^e[a-f0-9]{32}$/;
 const ASSET = /^(?:init(?:-[0-9]{1,6})?\.mp4|(?:part|seg)-[0-9]{1,16}\.m4s)$/;
 
-function sendBytes(req, res, bytes, type) {
+function sendBytes(req, res, bytes, type, { cacheable = false } = {}) {
     const size = bytes.length;
     res.set('Accept-Ranges', 'bytes').type(type);
     const range = req.get('Range');
@@ -23,6 +23,7 @@ function sendBytes(req, res, bytes, type) {
         }
         res.set('Content-Range', 'bytes ' + a + '-' + b + '/' + size).status(206);
     }
+    if (cacheable) res.set('Cache-Control', 'public, max-age=31536000, immutable');
     res.set('Content-Length', String(b - a + 1));
     return req.method === 'HEAD' ? res.end() : res.end(bytes.subarray(a, b + 1));
 }
@@ -59,9 +60,12 @@ function createRoutes({ service, clip = null }) {
     router.get('/:objectId/asset/:epoch/:leaf', read(async (req, res, actor) => {
         const { objectId, epoch, leaf } = req.params;
         if (!EPOCH.test(epoch) || !ASSET.test(leaf)) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Timeline not found' });
-        const bytes = await service.asset(objectId, epoch, leaf, actor);
+        const resolved = typeof service.assetWithMeta === 'function'
+            ? await service.assetWithMeta(objectId, epoch, leaf, actor)
+            : { bytes: await service.asset(objectId, epoch, leaf, actor), cacheable: false };
         cors(res, actor);
-        return sendBytes(req, res, bytes, leaf.endsWith('.mp4') ? 'video/mp4' : 'video/iso.segment');
+        return sendBytes(req, res, resolved.bytes, leaf.endsWith('.mp4') ? 'video/mp4' : 'video/iso.segment',
+            { cacheable: actor.type === 'anonymous' && resolved.cacheable === true });
     }));
     router.get('/:objectId/storyboard.vtt', read(async (req, res, actor) => {
         const vtt = await service.storyboard(req.params.objectId, actor);
