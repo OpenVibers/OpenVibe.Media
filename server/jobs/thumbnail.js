@@ -77,7 +77,7 @@ async function fingerprint(resolved, row) {
     if (src.kind === 'file') return `${id}:file:${fileFingerprint(src.value)}`;
     const storage = require('../vod/vod-storage');
     const provider = String(src.provider || row.storage_provider || 'local').toLowerCase();
-    const key = row.storage_key ? String(row.storage_key) : (provider !== 'local' ? storage.keyForVod(row) : '');
+    const key = src.key ? String(src.key) : (row.storage_key ? String(row.storage_key) : (provider !== 'local' ? storage.keyForVod(row) : ''));
     // No ETag/version from the provider (failed HEAD, missing client/object) is unknown, never a guessed generation:
     // a transient HEAD failure must not look like a replacement, nor its recovery look like a new one.
     let version = 'unknown';
@@ -105,7 +105,7 @@ async function resolveSource(kind, row, target, virtual) {
     let remotePart = null;
     if (kind !== 'clip') {
         // A missing or zero-byte original (local or R2) may still have a healthy sibling part; keep looking before giving up.
-        const rows = await db.all(`SELECT v.id, v.app_id, v.file_path, v.file_size, v.health_status, v.storage_provider, v.storage_key, v.is_recording
+        const rows = await db.all(`SELECT v.id, v.object_id, v.app_id, v.file_path, v.file_size, v.health_status, v.storage_provider, v.storage_key, v.is_recording
             FROM media_recording_parts p JOIN vods v ON v.id = p.vod_id
             WHERE p.recording_object_id = (SELECT recording_object_id FROM media_recording_parts WHERE vod_id = ?)
               AND v.app_id = ?`, [Number(target.id), target.app_id]);

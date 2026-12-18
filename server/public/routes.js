@@ -333,7 +333,7 @@ async function serveMediaRecord(kind, record, req, res) {
         const shieldFailed = require('../placement/shield').failedOf(req);
         const plan = await vodStorage.resolvePlayback(record, { session: router.sessionFor(req, `${kind}:${record.id}`), exclude: shieldFailed ? [shieldFailed] : [] });
         // A download: the store's own presigned URL, answered as an attachment (the shield's cache keeps no such header).
-        const key = plan?.kind === 'redirect' ? vodStorage.keyForVod(record) : null;
+        const key = plan?.kind === 'redirect' ? (plan.key || vodStorage.keyForVod(record)) : null;
         const asFile = key && downloadDisposition(req, kind, record, path.extname(key) || path.extname(record.file_path || ''));
         if (asFile) {
             const url = await vodStorage.presignGet(plan.provider, key, 900, { contentDisposition: asFile }).catch(() => null);

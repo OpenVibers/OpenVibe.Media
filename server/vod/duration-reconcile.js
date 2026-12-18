@@ -63,7 +63,7 @@ async function sourceFor(vod) {
     if (fs.existsSync(local)) return { kind: 'file', value: local, where: 'local' };
     if (vod.file_path && fs.existsSync(vod.file_path)) return { kind: 'file', value: vod.file_path, where: 'local' };
     if (vs.isRemote(vod)) {
-        const plan = await vs.resolvePlayback(vod);
+        const plan = await vs.resolvePlayback(vod, { purpose: 'derive' });
         if (plan && plan.kind === 'redirect') return { kind: 'url', value: plan.url, where: plan.provider };
         if (plan && plan.kind === 'file') return { kind: 'file', value: plan.path, where: 'local' };
     }
