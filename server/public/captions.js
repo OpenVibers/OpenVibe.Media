@@ -344,12 +344,17 @@ async function handle(kind, req, res) {
         const data = await fromAi(record.object_id, lang, req, undefined, fetchOptsFor(gate));
         if (!data || !data.found) return null;
         // Descriptions live in the SOURCE language only (Review 8): read them under the
-        // track's own source_lang whatever language is being served.
-        const sourceLang = typeof data.source_lang === 'string' && data.source_lang ? data.source_lang : lang;
-        // FULL tag comparison (03:37): zh-Hans is not the zh-Hant source track -- a
-        // base-subtag match would pass source-language scene prose off as translation.
-        const normTag = (t) => String(t).trim().toLowerCase().replace(/_/g, '-');
-        const servingSource = normTag(sourceLang) === normTag(lang);
+        // track's own source_lang whatever language is being served. A declared
+        // source_lang of 'auto' (or none) names no language at all (05:46): resolve it
+        // to the actual source track from the same response's inventory -- the entry
+        // that IS its own source, else the first -- never fetch descriptions as 'auto'.
+        const declaredSource = cleanLang(data.source_lang);
+        const invEntry = (Array.isArray(data.langs) ? data.langs : []).find((e) => e && cleanLang(e.lang) === cleanLang((data.langs || []).find((x) => x && x.lang === x.source_lang)?.lang || (data.langs || [])[0]?.lang));
+        const sourceLang = declaredSource || cleanLang(invEntry && invEntry.lang) || lang;
+        // FULL canonical tag comparison (03:37): zh-Hans is not the zh-Hant source track --
+        // a base-subtag or case-folded match would pass source-language scene prose off
+        // as translation. cleanLang canonicalizes both sides the Intl way.
+        const servingSource = cleanLang(sourceLang) === cleanLang(lang);
         const desc = await fromAi(record.object_id, sourceLang, req, 2500, fetchOptsFor(gate), 'descriptions').catch(() => null);
         const sounds = desc && desc.found ? descriptionSegments(desc.cues, servingSource) : [];
         return renderVtt([...(data.segments || []), ...sounds]);

@@ -45,7 +45,11 @@ const http = require('http');
                     // Stored descriptions live in the object's source language (M34):
                     // served only when asked under that exact tag; everything else: none.
                     const srcKey = [...tracks.keys()].find((k) => k.startsWith(`${objectId}|`));
-                    const srcLang = srcKey ? tracks.get(srcKey).source_lang : null;
+                    // Descriptions are stored under the ACTUAL source track's language:
+                    // the entry that is its own source, else the first stored track.
+                    const storedLangs = [...tracks.entries()].filter(([k]) => k.startsWith(`${objectId}|`)).map(([k, v]) => ({ lang: k.split('|')[1], source_lang: v.source_lang }));
+                    const srcEntry = storedLangs.find((e) => e.lang === e.source_lang) || storedLangs[0];
+                    const srcLang = srcEntry ? srcEntry.lang : null;
                     const cues = srcLang && b.lang === srcLang ? [
                         { start: 0.5, end: 1.4, kind: 'sound', sound: 'laughter' },
                         { start: 3, end: 4, kind: 'scene', text: 'The robot rolls in.' },
@@ -168,9 +172,9 @@ const http = require('http');
     assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=fr`)).status, 404, 'a language with no stored track answers 404');
     // Script+region tags end to end (06:13): the stored zh-Hant-TW track serves its own
     // bytes, and an invalid explicit tag fails closed instead of serving the default.
-    const zh = await get(`/v/${vodId}/captions.vtt?lang=zh-Hant-TW`);
-    assert.strictEqual(zh.status, 200, 'the zh-Hant-TW track serves');
-    assert.ok(zh.body.includes('大家好'), 'the zh-Hant-TW bytes serve under their own label');
+    const zhTrack = await get(`/v/${vodId}/captions.vtt?lang=zh-Hant-TW`);
+    assert.strictEqual(zhTrack.status, 200, 'the zh-Hant-TW track serves');
+    assert.ok(zhTrack.body.includes('大家好'), 'the zh-Hant-TW bytes serve under their own label');
     assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=../../etc`)).status, 404, 'an invalid explicit tag fails closed, never the default track');
     assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=zh-Hans-CN`)).status, 404, 'an unstored multi-subtag language 404s');
     assert.strictEqual((await get(`/v/999999/captions.vtt`)).status, 404, 'a missing item answers 404');
@@ -302,6 +306,22 @@ const http = require('http');
     const hant = await get(`/v/${zhId}/captions.vtt?lang=zh-Hant`);
     assert.strictEqual(hant.status, 200);
     assert.ok(hant.body.includes('The robot rolls in.'), 'scene prose rides on the source track itself');
+    // source_lang 'auto' (05:46): the declared source names no language, so descriptions
+    // resolve to the actual source track (en): sounds ride everywhere, scene prose only
+    // on the en track itself -- never fetched or labelled as 'auto'.
+    const auto = await db.createVod({ app_id: 'media', user_id: 3, title: 'Auto captioned', visibility: 'public', duration_seconds: 60 });
+    const autoId = Number(auto.lastInsertRowid);
+    const autoRecord = await db.getVodById(autoId);
+    tracks.set(`${autoRecord.object_id}|en`, { source_lang: 'auto', segments: [{ from: 0, to: 2, text: 'Hello everyone' }] });
+    tracks.set(`${autoRecord.object_id}|es`, { source_lang: 'auto', segments: [{ from: 0, to: 2, text: 'Hello everyone', translation: 'Hola a todos' }] });
+    const autoEn = await get(`/v/${autoId}/captions.vtt?lang=en`);
+    assert.strictEqual(autoEn.status, 200);
+    assert.ok(autoEn.body.includes('[laughter]'), 'auto-sourced: sound cues resolve to the actual source descriptions');
+    assert.ok(autoEn.body.includes('The robot rolls in.'), 'auto-sourced: scene prose rides on the actual source track');
+    const autoEs = await get(`/v/${autoId}/captions.vtt?lang=es`);
+    assert.strictEqual(autoEs.status, 200);
+    assert.ok(autoEs.body.includes('[laughter]'), 'auto-sourced: sound cues still ride in the translation');
+    assert.ok(!autoEs.body.includes('The robot rolls in.'), 'auto-sourced: scene prose does not pass itself off as Spanish');
     // Bound to the originally fetched object (03:48): if the row is swapped to a
     // different object while AI answers, the awaited bytes must not leave.
     const swap = await db.createVod({ app_id: 'media', user_id: 3, title: 'Swapped captioned', visibility: 'public', duration_seconds: 60 });
