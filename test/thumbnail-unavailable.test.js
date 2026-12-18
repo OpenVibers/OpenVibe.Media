@@ -212,6 +212,12 @@ const express = require('express');
                 assert.notStrictEqual(remSig2, remSig1, 'a same-size remote replacement changes the ETag identity');
                 const remSkip = { status: 'succeeded', result: { skipped: true, reason: 'media_unavailable', source_id: remoteRowId, source_sig: remSig1 } };
                 assert.strictEqual(thumbJob.dueAt(remSkip, remoteRowId, remSig2), 0, 'a remote ETag replacement clears the old skip');
+                storage.headObject = async () => { throw new Error('HEAD temporarily down'); };
+                const remUnknown = (await thumbJob.checkSource('live', 'vod', remoteRowId)).sourceSig;
+                assert.match(String(remUnknown), /:unknown$/, 'a failed HEAD gives an unknown generation');
+                assert.strictEqual(thumbJob.dueAt(remSkip, remoteRowId, remUnknown), Infinity, 'a transient HEAD failure is not a new generation');
+                const unknownSkip = { status: 'succeeded', result: { skipped: true, reason: 'media_unavailable', source_id: remoteRowId, source_sig: remUnknown } };
+                assert.strictEqual(thumbJob.dueAt(unknownSkip, remoteRowId, remSig1), Infinity, 'HEAD recovery matching the skipped source is not a new generation either');
             } finally { storage.resolveMediaSource = realResolve; storage.headObject = realHead; }
         }
         // A presign/storage failure is temporary: the job fails retryably (not a permanent skip), and succeeds once storage answers.
@@ -264,12 +270,15 @@ const express = require('express');
         fs.writeFileSync(path.join(V, 'stubborn.webm'), Buffer.alloc(4096, 7));
         const stubborn = Number((await db.run(`INSERT INTO vods (app_id, title, file_path, file_size, is_public, visibility, health_status)
             VALUES ('live', 't', ?, 4096, 1, 'public', 'ok') RETURNING id`, [path.join(V, 'stubborn.webm')])).lastInsertRowid);
-        const { failedBefore, GIVE_UP_AFTER } = require('../server/jobs/thumbnail');
+        const { failedBefore, GIVE_UP_AFTER, checkSource } = require('../server/jobs/thumbnail');
+        const stubbornSig = (await checkSource('live', 'vod', stubborn)).sourceSig;
         for (let i = 0; i < GIVE_UP_AFTER; i++) {
-            await db.run(`INSERT INTO media_jobs (id, app_id, job_type, status, params, error_code, error, attempts, max_attempts)
-                VALUES (?, 'live', 'thumbnail.regenerate', 'failed', ?, 'generate_failed', 'Failed to generate thumbnail', 1, 1)`, [`mjob_test_stubborn_${i}`, JSON.stringify({ kind: 'vod', id: stubborn })]);
+            await db.run(`INSERT INTO media_jobs (id, app_id, job_type, status, params, result, error_code, error, attempts, max_attempts)
+                VALUES (?, 'live', 'thumbnail.regenerate', 'failed', ?, ?, 'generate_failed', 'Failed to generate thumbnail', 1, 1)`, [`mjob_test_stubborn_${i}`, JSON.stringify({ kind: 'vod', id: stubborn }), JSON.stringify({ source_sig: stubbornSig })]);
         }
         assert.strictEqual(await failedBefore('live', 'vod', stubborn), GIVE_UP_AFTER);
+        assert.strictEqual(await failedBefore('live', 'vod', stubborn, stubbornSig), GIVE_UP_AFTER, 'the same generation counts its failures');
+        assert.strictEqual(await failedBefore('live', 'vod', stubborn, stubbornSig + ':replacement'), 0, 'a replacement generation is not exhausted');
         assert.strictEqual(await failedBefore('live', 'vod', remoteTiny), 0, 'counted per recording');
         const t1 = Date.now();
         const gaveUp = await post(`/api/v1/live/thumbnails/vod/${stubborn}`);

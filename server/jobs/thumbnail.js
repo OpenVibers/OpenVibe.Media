@@ -78,14 +78,13 @@ async function fingerprint(resolved, row) {
     const storage = require('../vod/vod-storage');
     const provider = String(src.provider || row.storage_provider || 'local').toLowerCase();
     const key = row.storage_key ? String(row.storage_key) : (provider !== 'local' ? storage.keyForVod(row) : '');
-    let version = '';
+    // No ETag/version from the provider (failed HEAD, missing client/object) is unknown, never a guessed generation:
+    // a transient HEAD failure must not look like a replacement, nor its recovery look like a new one.
+    let version = 'unknown';
     if (provider !== 'local' && key && typeof storage.headObject === 'function') {
-        try { const head = await storage.headObject(provider, key); if (head) version = `${head.etag != null ? String(head.etag) : ''}:${Number(head.size) || 0}`; } catch { /* fall back to the path/size */ }
+        try { const head = await storage.headObject(provider, key); if (head && head.etag != null) version = `${String(head.etag)}:${Number(head.size) || 0}`; } catch { /* unknown */ }
     }
-    if (!version && src.value) {
-        try { version = `path:${new URL(String(src.value)).pathname}`; } catch { /* keep the recorded size */ }
-    }
-    return `${id}:${src.kind || ''}:${provider}:${key}:${version || `size:${Number(row.file_size) || 0}`}`;
+    return `${id}:${src.kind || ''}:${provider}:${key}:${version}`;
 }
 /** The usable source for a thumbnail: the row's own file/remote copy, or a surviving part of the same recording. */
 async function resolveSource(kind, row, target, virtual) {
@@ -182,6 +181,12 @@ async function runInner(job) {
         if (failedSourceSig != null) err.sourceSig = failedSourceSig;
         return err;
     };
+    const generationFailed = (message) => {
+        const err = new JobError('generate_failed', message);
+        err.sourceId = failedSourceId;
+        if (failedSourceSig != null) err.sourceSig = failedSourceSig;
+        return err;
+    };
     // A recording the health scan found empty or gone has no frame to take (five such VODs failed as
     // generate_failed on 2026-09-23: ffmpeg was run on 0-byte files and Live got a 500).
     // A virtual clip has no file: its frame comes from its VOD (five such clips failed every page view as
@@ -222,7 +227,7 @@ async function runInner(job) {
     // A recording ffmpeg could draw no frame from three times this week will not give one on the fourth try (VOD 6030,
     // 907 KB on B2 with a clean health scan: 47 failed jobs in two days). It is answered as unavailable (404), which the
     // callers keep for a long while, instead of a 500 that every page asks about again.
-    if (await failedBefore(job.app_id, kind, id) >= GIVE_UP_AFTER) {
+    if (await failedBefore(job.app_id, kind, id, failedSourceSig) >= GIVE_UP_AFTER) {
         throw unavailable(`No frame could be drawn from this ${kind} (${GIVE_UP_AFTER} tries this week)`);
     }
     if (!source) throw unavailable('Media file unavailable');
@@ -242,7 +247,7 @@ async function runInner(job) {
         const url = kind === 'vod'
             ? await thumbService.generateVodThumbnail(id, source.value, { audioOnly: true })
             : await thumbService.generateClipThumbnail(id, source.value, { audioOnly: true, ...(virtual ? { seekSeconds: (Number(row.start_time) || 0) + 0.5 } : {}) });
-        if (!url) throw new JobError('generate_failed', 'Failed to make the audio-only picture');
+        if (!url) throw generationFailed('Failed to make the audio-only picture');
         return { url, kind, id, audio_only: true };
     }
     const url = kind === 'vod'
@@ -253,7 +258,7 @@ async function runInner(job) {
     if (!url && recording && recording.health_status === 'needs_review') {
         throw unavailable('The recording is damaged where a frame would be taken (its health scan flagged it for review)');
     }
-    if (!url) throw new JobError('generate_failed', 'Failed to generate thumbnail');
+    if (!url) throw generationFailed('Failed to generate thumbnail');
     return { url, kind, id };
 }
 
@@ -263,12 +268,21 @@ const TOO_SMALL_FOR_A_FRAME = 1024;
 const GIVE_UP_AFTER = 3;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
-/** This recording's thumbnail jobs that failed to draw a frame (generate_failed) in the last week. */
-async function failedBefore(appId, kind, id) {
+/** This recording's thumbnail jobs that failed to draw a frame (generate_failed) in the last week, for one verified
+ *  source generation when sourceSig is given: failures of an older/replaced source never exhaust a replacement. */
+async function failedBefore(appId, kind, id, sourceSig = null) {
     const since = new Date(Date.now() - WEEK_MS).toISOString().replace('T', ' ').slice(0, 19);
-    const r = await db.get(`SELECT COUNT(*) AS n FROM media_jobs WHERE job_type = 'thumbnail.regenerate' AND status = 'failed'
+    const rows = await db.all(`SELECT result FROM media_jobs WHERE job_type = 'thumbnail.regenerate' AND status = 'failed'
         AND error_code = 'generate_failed' AND app_id = ? AND params = ? AND created_at > ?`, [appId, JSON.stringify({ kind, id }), since]);
-    return Number((r && r.n) || 0);
+    if (sourceSig == null) return rows.length;
+    const want = String(sourceSig);
+    let n = 0;
+    for (const r of rows) {
+        let result = null;
+        try { result = typeof r.result === 'string' ? JSON.parse(r.result) : r.result; } catch { /* no provenance */ }
+        if (result && result.source_sig != null && String(result.source_sig) === want) n++;
+    }
+    return n;
 }
 
 // ── Missing-picture backfill (due based, small batches) ──────
@@ -330,9 +344,11 @@ function dueAt(last, sourceId = null, sourceSig = null) {
         const failed = result && result.source_id != null ? Number(result.source_id) : null;
         const failedSig = result && result.source_sig != null ? String(result.source_sig) : null;
         if (failed == null || failedSig == null) return 0;
-        if (sourceId == null) return Infinity;
+        if (sourceId == null || sourceSig == null) return Infinity;
         if (Number(sourceId) !== failed) return 0;
-        if (sourceSig != null && failedSig !== String(sourceSig)) return 0;
+        // Missing remote proof is unknown on either side: a flaky HEAD and its recovery never look like a new source.
+        if (failedSig.endsWith(':unknown') || String(sourceSig).endsWith(':unknown')) return Infinity;
+        if (failedSig !== String(sourceSig)) return 0;
         return Infinity;
     }
     const at = dbTimeMs(last.created_at);
