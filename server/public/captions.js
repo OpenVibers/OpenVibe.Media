@@ -367,10 +367,15 @@ async function handle(kind, req, res) {
         if (!sourceLang) {
             const inv = await fromAi(record.object_id, lang, req, 2500, fetchOptsFor(gate, req), 'descriptions').catch(() => null);
             const invLangs = inv && Array.isArray(inv.langs) ? inv.langs : [];
+            // An exact-language inventory row beats the first-row guess (06:45): with
+            // neither row declaring a source, a French request keeps the French
+            // description track it already found instead of discarding it for Spanish.
+            const exactRow = invLangs.find((e) => cleanLang(e && e.lang) === cleanLang(lang));
             const verified = invLangs.find((e) => { const sl = cleanLang(e && e.source_lang); return sl && sl === cleanLang(e && e.lang); })
                 || invLangs.find((e) => cleanLang(e && e.source_lang))
+                || exactRow
                 || invLangs[0];
-            sourceLang = cleanLang(verified && (verified.source_lang || verified.lang)) || lang;
+            sourceLang = cleanLang(verified && verified.source_lang) || cleanLang(verified && verified.lang) || lang;
             if (cleanLang(lang) === sourceLang) desc = inv;   // the probe already asked in the source language
         }
         // FULL canonical tag comparison (03:37): zh-Hans is not the zh-Hant source track --
