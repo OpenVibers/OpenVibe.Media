@@ -34,6 +34,8 @@ const jwt = require('jsonwebtoken');
     const contracts = require('openvibe-contracts');
     const sharp = require('sharp');
     const { createRoutes } = require('../server/frames/routes');
+    const { createFrameService } = require('../server/frames/service');
+    const realDerive = require('../server/jobs/derive');
     const keys = crypto.generateKeyPairSync('rsa', { modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
     auth._setNetworkPublicKeyForTests(keys.publicKey);
     const OWNER = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ';
@@ -165,6 +167,59 @@ const jwt = require('jsonwebtoken');
         assert.strictEqual((await request(retainedUrl)).status, 200);
         await db.run("UPDATE media_objects SET visibility = 'private' WHERE id = ?", [priv.objId]);
         assert.strictEqual((await request(retainedUrl)).status, 404, 'revoking access invalidates the cached asset URL');
+
+        // Concurrent misses for the same frame coalesce before probing, and the probe result is reused for other times.
+        {
+            let probeCalls = 0;
+            const wrapped = { ...realDerive, probeStreams: async (...args) => { probeCalls++; return await realDerive.probeStreams(...args); } };
+            const service = createFrameService({ deriveJobs: wrapped });
+            const app2 = require('express')();
+            app2.use(createRoutes({ service }));
+            const server2 = http.createServer(app2).listen(0);
+            if (!server2.listening) await new Promise((ok) => server2.once('listening', ok));
+            const base2 = `http://127.0.0.1:${server2.address().port}`;
+            try {
+                const url = `${base2}/v1/frames/${pub.objId}?at_ms=3000`;
+                const [a, b] = await Promise.all([fetch(url), fetch(url)]);
+                assert.strictEqual(a.status, 200);
+                assert.strictEqual(b.status, 200);
+                const [ja, jb] = [await a.json(), await b.json()];
+                assert.strictEqual(ja.frame.id, jb.frame.id, 'concurrent misses share one rebuilt frame');
+                assert.strictEqual(probeCalls, 1, 'concurrent misses probe the source once, not once per request');
+                const c = await fetch(`${base2}/v1/frames/${pub.objId}?at_ms=3300`);
+                assert.strictEqual(c.status, 200);
+                assert.strictEqual(probeCalls, 1, 'the bounded probe cache reuses the probe for another time of the same generation');
+            } finally {
+                await new Promise((ok) => server2.close(ok));
+            }
+        }
+
+        // A slow rebuild rechecks current access before returning the frame; revoked access is not served from the work.
+        {
+            const race = await mk('Race frames', 'public');
+            let entered, releaseFfmpeg;
+            const enteredP = new Promise((resolve) => { entered = resolve; });
+            const gateP = new Promise((resolve) => { releaseFfmpeg = resolve; });
+            const wrapped = { ...realDerive, ffmpeg: async (...args) => { entered(); await gateP; return await realDerive.ffmpeg(...args); } };
+            const service = createFrameService({ deriveJobs: wrapped });
+            const app3 = require('express')();
+            app3.use(createRoutes({ service }));
+            const server3 = http.createServer(app3).listen(0);
+            if (!server3.listening) await new Promise((ok) => server3.once('listening', ok));
+            const base3 = `http://127.0.0.1:${server3.address().port}`;
+            try {
+                const pending = fetch(`${base3}/v1/frames/${race.objId}?at_ms=1500`);
+                await enteredP;
+                await db.run("UPDATE media_objects SET visibility = 'private' WHERE id = ?", [race.objId]);
+                releaseFfmpeg();
+                const res = await pending;
+                assert.strictEqual(res.status, 404, 'access revoked during a slow rebuild is not returned');
+                const body = await res.json();
+                assert.strictEqual(body.code, 'resource.not_found');
+            } finally {
+                await new Promise((ok) => server3.close(ok));
+            }
+        }
 
         console.log('on-demand frames: metadata, WebP image, generation cache, source policy, retained assets and access rechecks ok');
     } finally {

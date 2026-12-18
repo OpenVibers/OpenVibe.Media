@@ -22,5 +22,8 @@ generation-bound leaf (`f<12 hex>-<32 hex>.webp`): a source change invalidates o
 that disappears keeps only already-retained cached frames. Responses are `private, no-store`. Active live timeline
 recordings defer to the live timeline frame route.
 
-Frames are cached on disk under `OBJECTS_PATH/.frames/<app>/<object>/` and coalesced in memory for concurrent
-requests of the same object/time/source generation; there is no durable pre-sampling job.
+Frames are cached on disk under `OBJECTS_PATH/.frames/<app>/<object>/` and coalesced before probing, with a bounded
+in-memory probe cache, bounded concurrent rebuild workers/queue (429 `frames.busy` with Retry-After when full),
+bounded memory entries/bytes and bounded disk entries/bytes (oldest frames pruned first). Slow rebuilds and retained
+asset reads recheck current access and the current source generation before returning. There is no durable
+pre-sampling job.

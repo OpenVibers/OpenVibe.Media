@@ -19,6 +19,7 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         if (err && err.status === 403) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Frame not found' });
         if (err && err.status === 404) return http.sendProblem(res, 404, err.code || 'resource.not_found', { detail: err.message || 'Frame not found' });
         if (err && err.status === 410) return http.sendProblem(res, 410, err.code || 'frames.vod_gone', { detail: err.message || 'The source video is gone' });
+        if (err && err.status === 429) { res.set('Retry-After', '5'); return http.sendProblem(res, 429, err.code || 'frames.busy', { detail: err.message || 'Frame rebuild queue is busy' }); }
         if (err && err.status === 503) return http.sendProblem(res, 503, err.code || 'frames.unavailable', { detail: err.message || 'Frame is unavailable' });
         return http.sendProblem(res, 503, 'frames.unavailable', { detail: 'Frame is unavailable' });
     };

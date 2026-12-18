@@ -10,7 +10,8 @@
  * A frame is rebuilt at the requested elapsed object millisecond from the object's current source (VOD, clip or
  * native video), encoded as WebP q72 at most 640 px, cached under OBJECTS_PATH/.frames by canonical object and
  * current source generation, and re-authorized on every metadata/image/asset read. Clips and recordings keep their
- * source policy. Active timeline recordings are deferred to the live timeline frame route when present.
+ * source policy. Concurrent requests for the same frame share one probe/extract; global work, memory and disk cache
+ * bounds keep the on-demand path predictable. Active timeline recordings are deferred to the live timeline frame route.
  */
 const fs = require('node:fs/promises');
 const fsSync = require('node:fs');
@@ -26,7 +27,13 @@ const sharp = require('sharp');
 const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 const LEAF = /^f[a-f0-9]{12}-[a-f0-9]{32}\.webp$/;
 const MAX_AT_MS = 9007199254740991;
-const MAX_MEMORY = 64;
+const MAX_MEMORY_ENTRIES = 64;
+const MAX_MEMORY_BYTES = 32 * 1024 * 1024;
+const MAX_PROBE_ENTRIES = 128;
+const MAX_WORKERS = 2;
+const MAX_QUEUE = 32;
+const MAX_DISK_BYTES = 256 * 1024 * 1024;
+const MAX_DISK_ENTRIES = 4096;
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
 
 function frameError(status, code, detail) {
@@ -36,8 +43,7 @@ const notFound = (detail = 'Frame not found') => frameError(404, 'resource.not_f
 const notAvailable = (detail = 'No frame is available at that time') => frameError(404, 'frames.not_available', detail);
 const vodGone = (detail = 'The source video is gone and no retained frame exists') => frameError(410, 'frames.vod_gone', detail);
 const invalid = (detail = 'at_ms must be a nonnegative integer') => frameError(400, 'frames.invalid_request', detail);
-
-const framesRoot = () => path.join(path.resolve(config.objects.path), '.frames');
+const busy = (detail = 'The frame rebuild queue is busy; retry shortly') => frameError(429, 'frames.busy', detail);
 
 function within(root, candidate) {
     const a = path.resolve(root), b = path.resolve(candidate);
@@ -54,7 +60,95 @@ function isVideoObject(obj) {
 function createFrameService({ database = db, objectAccess = access, deriveJobs = derive, config: cfg = config } = {}) {
     const root = () => path.join(path.resolve(cfg.objects.path), '.frames');
     const memory = new Map();   // object|at|generation -> { bytes, width, height, leaf }
+    let memoryBytes = 0;
     const inflight = new Map();
+    const probes = new Map();   // object|generation -> Promise<{ maxMs }>
+    const queue = [];
+    let active = 0;
+    let diskState = null;
+    let diskLock = Promise.resolve();
+
+    function pump() {
+        while (active < MAX_WORKERS && queue.length) {
+            const job = queue.shift();
+            active++;
+            Promise.resolve().then(job.fn).then(job.resolve, job.reject).finally(() => { active--; pump(); });
+        }
+    }
+    function limited(fn) {
+        return new Promise((resolve, reject) => {
+            if (queue.length >= MAX_QUEUE) return reject(busy());
+            queue.push({ fn, resolve, reject });
+            pump();
+        });
+    }
+
+    async function scanDisk() {
+        const out = [];
+        const walk = async (dir) => {
+            let entries;
+            try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
+            for (const entry of entries) {
+                if (entry.name === '.work') continue;
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) await walk(full);
+                else if (entry.isFile() && LEAF.test(entry.name)) {
+                    try { const st = await fs.stat(full); out.push({ path: full, size: st.size, mtimeMs: st.mtimeMs }); } catch { /* gone */ }
+                }
+            }
+        };
+        await walk(root());
+        return { files: out, bytes: out.reduce((n, f) => n + f.size, 0) };
+    }
+    function withDiskLock(fn) {
+        const prev = diskLock;
+        let release;
+        diskLock = new Promise((resolve) => { release = resolve; });
+        return prev.then(fn).finally(release);
+    }
+    async function pruneDiskLocked(keepPath = null) {
+        const current = await scanDisk();
+        if (current.bytes <= MAX_DISK_BYTES && current.files.length <= MAX_DISK_ENTRIES) { diskState = { bytes: current.bytes, entries: current.files.length }; return; }
+        const list = current.files.sort((a, b) => a.mtimeMs - b.mtimeMs || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+        let bytes = current.bytes, entries = current.files.length;
+        for (const file of list) {
+            if (bytes <= MAX_DISK_BYTES && entries <= MAX_DISK_ENTRIES) break;
+            if (keepPath && file.path === keepPath) continue;
+            try { await fs.unlink(file.path); bytes -= file.size; entries--; } catch { /* raced */ }
+        }
+        diskState = { bytes, entries };
+    }
+    async function noteDiskFile(file, size) {
+        await withDiskLock(async () => {
+            if (!diskState) {
+                const current = await scanDisk();
+                await pruneDiskLocked(file);
+                if (!diskState) diskState = { bytes: current.bytes, entries: current.files.length };
+                return;
+            }
+            diskState.bytes += size;
+            diskState.entries += 1;
+            if (diskState.bytes > MAX_DISK_BYTES || diskState.entries > MAX_DISK_ENTRIES) await pruneDiskLocked(file);
+        });
+    }
+
+    function remember(key, got) {
+        if (memory.has(key)) { memoryBytes -= memory.get(key).bytes.length; memory.delete(key); }
+        if (got.bytes.length > MAX_MEMORY_BYTES) return;
+        while (memory.size >= MAX_MEMORY_ENTRIES || (memory.size && memoryBytes + got.bytes.length > MAX_MEMORY_BYTES)) {
+            const old = memory.keys().next().value;
+            memoryBytes -= memory.get(old).bytes.length;
+            memory.delete(old);
+        }
+        memory.set(key, got);
+        memoryBytes += got.bytes.length;
+    }
+    function memoryHit(key) {
+        if (!memory.has(key)) return null;
+        const hit = memory.get(key);
+        memory.delete(key); memory.set(key, hit);
+        return hit;
+    }
 
     async function sourcePolicy(object, principal, visited = new Set()) {
         if (!object || visited.size >= 4 || visited.has(object.id)) throw notFound();
@@ -130,6 +224,33 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         };
     }
 
+    async function probeOnce(obj, source, generation) {
+        const key = `${obj.id}|${generation}`;
+        if (probes.has(key)) {
+            const hit = probes.get(key);
+            probes.delete(key); probes.set(key, hit);
+            return await hit;
+        }
+        const work = (async () => {
+            let info;
+            try { info = await deriveJobs.probeStreams(source, { timeoutMs: 30000 }); }
+            catch { throw frameError(503, 'frames.unavailable', 'The source video could not be probed'); }
+            if (!info || !info.video) throw notAvailable('The source has no video stream');
+            const md = model.parseJson(obj.metadata, {});
+            const duration = Number(info.duration) || Number(md.duration_seconds) || 0;
+            if (!(duration > 0)) throw notAvailable('The source has no known duration');
+            return { maxMs: Math.round(duration * 1000) };
+        })();
+        probes.set(key, work);
+        work.catch(() => { if (probes.get(key) === work) probes.delete(key); });
+        while (probes.size > MAX_PROBE_ENTRIES) {
+            const oldest = probes.keys().next().value;
+            if (oldest === key) break;
+            probes.delete(oldest);
+        }
+        return await work;
+    }
+
     async function extract(obj, atMs, source, generation) {
         const dir = path.join(root(), '.work');
         await fs.mkdir(dir, { recursive: true });
@@ -157,6 +278,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                     await fs.writeFile(tmpDest, bytes, { mode: 0o640, flag: 'wx' });
                     try { await fs.rename(tmpDest, dest); }
                     catch { if (!fsSync.existsSync(dest)) throw frameError(503, 'frames.unavailable', 'Frame cache write failed'); }
+                    await noteDiskFile(dest, bytes.length);
                 } finally { await fs.unlink(tmpDest).catch(() => {}); }
             }
             return { bytes, width: Number(meta.width), height: Number(meta.height), leaf };
@@ -165,39 +287,30 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         }
     }
 
-    async function resolveForRead(objectId, principal) {
-        const obj = await authorize(objectId, principal);
-        let source = null;
-        try { source = await deriveJobs.resolveSource(obj); } catch { source = null; }
-        const generation = source ? await sourceGeneration(obj, source) : null;
-        return { obj, source, generation };
-    }
-
     async function buildFrame(obj, atMs, source, generation) {
-        let info;
-        try { info = await deriveJobs.probeStreams(source, { timeoutMs: 30000 }); }
-        catch { throw frameError(503, 'frames.unavailable', 'The source video could not be probed'); }
-        if (!info || !info.video) throw notAvailable('The source has no video stream');
-        const md = model.parseJson(obj.metadata, {});
-        const duration = Number(info.duration) || Number(md.duration_seconds) || 0;
-        if (!(duration > 0)) throw notAvailable('The source has no known duration');
-        const maxMs = Math.round(duration * 1000);
-        if (atMs >= maxMs) throw notAvailable('at_ms is outside the playable duration');
         const key = `${obj.id}|${atMs}|${generation}`;
-        if (memory.has(key)) {
-            const hit = memory.get(key);
-            memory.delete(key); memory.set(key, hit);
-            return hit;
-        }
+        const hit = memoryHit(key);
+        if (hit) return hit;
         if (inflight.has(key)) return await inflight.get(key);
-        const work = (async () => {
+        const work = limited(async () => {
+            // Probe and extraction happen once per coalesced miss; the cache is consulted before any probe.
+            const { maxMs } = await probeOnce(obj, source, generation);
+            if (atMs >= maxMs) throw notAvailable('at_ms is outside the playable duration');
             const got = await extract(obj, atMs, source, generation);
-            while (memory.size >= MAX_MEMORY) memory.delete(memory.keys().next().value);
-            memory.set(key, got);
+            remember(key, got);
             return got;
-        })().finally(() => inflight.delete(key));
+        }).finally(() => inflight.delete(key));
         inflight.set(key, work);
         return await work;
+    }
+
+    async function recheckAfterBuild(objectId, principal, generation) {
+        const obj = await authorize(objectId, principal);
+        const source = await deriveJobs.resolveSource(obj).catch(() => null);
+        if (!source) throw vodGone();
+        const currentGeneration = await sourceGeneration(obj, source);
+        if (currentGeneration !== generation) throw notAvailable('The source changed while the frame was being built');
+        return obj;
     }
 
     async function frameAt(objectId, atMs, principal) {
@@ -208,7 +321,8 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         if (!source) throw vodGone();
         const generation = await sourceGeneration(authorized, source);
         const got = await buildFrame(authorized, atMs, source, generation);
-        return frameResult(authorized, atMs, got.width, got.height, got.leaf);
+        const current = await recheckAfterBuild(objectId, principal, generation);
+        return frameResult(current, atMs, got.width, got.height, got.leaf);
     }
 
     async function frameImage(objectId, atMs, principal) {
@@ -219,6 +333,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         if (!source) throw vodGone();
         const generation = await sourceGeneration(authorized, source);
         const got = await buildFrame(authorized, atMs, source, generation);
+        await recheckAfterBuild(objectId, principal, generation);
         return { bytes: got.bytes, mime: 'image/webp' };
     }
 
@@ -239,10 +354,18 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             if (!source) throw vodGone();
             throw notFound();
         }
+        // A slow retained read still rechecks current access and the source generation before returning bytes.
+        const current = await authorize(objectId, principal);
+        if (await isActiveRecording(current)) return { active: true };
+        const sourceNow = await deriveJobs.resolveSource(current).catch(() => null);
+        if (sourceNow) {
+            const generationNow = await sourceGeneration(current, sourceNow);
+            if (!leaf.startsWith(`f${generationNow.slice(0, 12)}-`)) throw notFound();
+        }
         return { bytes, mime: 'image/webp' };
     }
 
     return { authorize, isActiveRecording, frameAt, frameImage, frameAsset };
 }
 
-module.exports = { createFrameService, LEAF, frameError };
+module.exports = { createFrameService, LEAF, frameError, limits: { MAX_WORKERS, MAX_QUEUE, MAX_MEMORY_BYTES, MAX_DISK_BYTES, MAX_DISK_ENTRIES } };
