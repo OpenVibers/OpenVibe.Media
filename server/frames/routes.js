@@ -51,9 +51,7 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         const n = Number(raw);
         return Number.isSafeInteger(n) ? n : null;
     };
-    const isLiveRecording = async (objectId) => !!(service.isActiveRecordingId && await service.isActiveRecordingId(objectId));
     router.get('/:objectId', wrap(async (req, res, next) => {
-        if (await isLiveRecording(req.params.objectId)) return next();   // live timeline/DVR handler takes active recordings first
         const at = badAt(req, res, next);
         if (at == null) return;
         const format = formatOf(req, res, next);
@@ -65,7 +63,6 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         return res.json(out);
     }));
     router.get('/:objectId/image', wrap(async (req, res, next) => {
-        if (await isLiveRecording(req.params.objectId)) return next();
         const at = badAt(req, res, next);
         if (at == null) return;
         const format = formatOf(req, res, next);
@@ -78,7 +75,6 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         return res.send(out.bytes);
     }));
     router.get('/:objectId/strip', wrap(async (req, res, next) => {
-        if (await isLiveRecording(req.params.objectId)) return next();   // live timeline/DVR handler takes active recordings first
         const from = stripIntOf(req, 'from_ms'), to = stripIntOf(req, 'to_ms');
         let limit = 30;
         if (req.query.limit !== undefined) {
@@ -104,8 +100,8 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         return res.json(out);
     }));
     router.get('/:objectId/assets/:leaf', wrap(async (req, res, next) => {
-        // Live DVR assets and active recordings belong to the live timeline handler mounted after these cold routes.
-        if (LIVE_ASSET.test(req.params.leaf) || await isLiveRecording(req.params.objectId)) return next();
+        // Live DVR asset leaves belong to the live timeline frame handler mounted after these cold routes.
+        if (LIVE_ASSET.test(req.params.leaf)) return next();
         const actor = await authenticate(req);
         const out = await service.frameAsset(req.params.objectId, req.params.leaf, actor);
         if (out && out.active) return next();

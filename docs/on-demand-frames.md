@@ -21,7 +21,11 @@ Strips validate `from_ms` and `to_ms` as increasing safe integers inside a windo
 optional `limit` between 1 and 60 (default 30); malformed or out-of-range windows are 400 `frames.invalid_request`,
 and a window with no sample inside the playable duration is 404 `frames.not_available`. Frames are sampled from
 `from_ms` at the deterministic 5 s baseline spacing (widened only when needed to stay within `limit`), cached per
-object/time/source generation, and returned as `recent` asset entries with the same `frame_url_template`. Access
+object/time/source generation, and returned as `recent` asset entries with the same `frame_url_template`. The probe
+and rebuilds share one bounded worker slot and total work deadline; a later timestamp with no decodable picture
+(for example a video shorter than its audio track) keeps the already valid prefix. A cached in-memory frame is
+reused only while its disk asset still exists (otherwise it is rebuilt). Authorization runs before active-state
+decisions, and active recordings are deferred only to the live handler routes that actually serve image/assets. Access
 uses the canonical Media object policy and the same source policy as playback: private objects stay with
 their owner/list, clips inherit their exact `clip_of` source, and joined recordings check every part. Every metadata,
 image and asset read rechecks current access; denied and missing objects answer alike. Assets carry an opaque

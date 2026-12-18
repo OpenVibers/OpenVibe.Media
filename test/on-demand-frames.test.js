@@ -324,6 +324,82 @@ const jwt = require('jsonwebtoken');
             }
         }
 
+        // Strip uses one bounded worker job and keeps the valid prefix when a later timestamp has no decodable picture.
+        {
+            const prefixVod = await mk('Prefix frames', 'public');
+            let calls = 0;
+            const wrapped = { ...realDerive, ffmpeg: async (...args) => {
+                calls++;
+                if (calls >= 2) return { ok: false, stderr: 'later picture unavailable' };
+                return await realDerive.ffmpeg(...args);
+            } };
+            const service = createFrameService({ deriveJobs: wrapped });
+            const app8 = require('express')();
+            app8.use(createRoutes({ service }));
+            const server8 = http.createServer(app8).listen(0);
+            if (!server8.listening) await new Promise((ok) => server8.once('listening', ok));
+            try {
+                const res = await fetch(`http://127.0.0.1:${server8.address().port}/v1/frames/${prefixVod.objId}/strip?from_ms=0&to_ms=9000&limit=2`);
+                assert.strictEqual(res.status, 200, 'a later missing picture keeps the valid prefix instead of failing the strip');
+                const body = await res.json();
+                assert.strictEqual(contracts.validate('media.frames-strip-result@1', body).valid, true, JSON.stringify(body));
+                assert.deepStrictEqual(body.frames.recent.map((f) => f.at_ms), [0]);
+            } finally {
+                await new Promise((ok) => server8.close(ok));
+            }
+        }
+
+        // An in-memory frame hit whose disk asset was pruned is rebuilt, never advertised as a dead URL.
+        {
+            const cacheVod = await mk('Cache frames', 'public');
+            const hit = await request(`/v1/frames/${cacheVod.objId}?at_ms=6500`);
+            assert.strictEqual(hit.status, 200, hit.text.slice(0, 200));
+            const leaf = hit.body.frame.url.split('/').pop();
+            const cached = path.join(process.env.OBJECTS_PATH, '.frames', 'live', cacheVod.objId, leaf);
+            assert.ok(fs.existsSync(cached), 'the rebuilt frame was written to the disk cache');
+            fs.unlinkSync(cached);
+            const rebuilt = await request(`/v1/frames/${cacheVod.objId}?at_ms=6500`);
+            assert.strictEqual(rebuilt.status, 200, 'a memory hit with its disk asset evicted rebuilds the frame');
+            assert.ok(fs.existsSync(cached), 'the rebuilt frame is back on disk');
+            assert.strictEqual((await request(rebuilt.body.frame.url)).status, 200);
+        }
+
+        // Active state is decided only after authorization; strip is not deferred to the live handler (which serves
+        // image/assets only), and an inaccessible active recording still answers like a missing object.
+        {
+            const app5 = require('express')();
+            app5.use(createRoutes());
+            const liveOnly = (req, res) => {
+                if (/\/image$/.test(req.path) || /\/assets\/[^/]+$/.test(req.path)) {
+                    return res.status(200).set('X-Live-Handler', '1').json({ live: req.path });
+                }
+                return res.status(404).json({ error: 'live handler does not serve this route' });
+            };
+            app5.use('/v1/frames', liveOnly);
+            app5.use('/api/v1/frames', liveOnly);
+            const server5 = http.createServer(app5).listen(0);
+            if (!server5.listening) await new Promise((ok) => server5.once('listening', ok));
+            const base5 = `http://127.0.0.1:${server5.address().port}`;
+            try {
+                const activeStrip = await fetch(`${base5}/v1/frames/${pub.objId}/strip?from_ms=0&to_ms=2000&limit=1`);
+                assert.strictEqual(activeStrip.status, 200, 'strip serves an authorized active recording instead of deferring to a handler that lacks the route');
+                assert.strictEqual(activeStrip.headers.get('x-live-handler'), null);
+                const activeImage = await fetch(`${base5}/v1/frames/${pub.objId}/image?at_ms=1000`);
+                assert.strictEqual(activeImage.status, 200);
+                assert.strictEqual(activeImage.headers.get('x-live-handler'), '1', 'image still defers to the live handler that serves it');
+                const activePriv = await mk('Active private frames', 'private');
+                await db.run("INSERT INTO media_recordings (object_id, app_id, group_key, state) VALUES (?, 'live', 'frames-active-private', 'open')", [activePriv.objId]);
+                const deniedStrip = await request(`/v1/frames/${activePriv.objId}/strip?from_ms=0&to_ms=2000`);
+                assert.strictEqual(deniedStrip.status, 404);
+                assert.strictEqual(deniedStrip.body.code, 'resource.not_found', 'an inaccessible active object answers like a missing object');
+                const deniedImage = await fetch(`${base5}/v1/frames/${activePriv.objId}/image?at_ms=1000`);
+                assert.strictEqual(deniedImage.status, 404);
+                assert.strictEqual((await deniedImage.json()).code, 'resource.not_found', 'image authorization precedes active deferral');
+            } finally {
+                await new Promise((ok) => server5.close(ok));
+            }
+        }
+
         console.log('on-demand frames: metadata, WebP image, generation cache, source policy, retained assets and access rechecks ok');
     } finally {
         await new Promise((r) => server.close(r));
