@@ -41,7 +41,7 @@ const http = require('http');
     };
     const get = async (q) => {
         const res = await fetch(`${base}${q}`);
-        return { status: res.status, json: await res.json().catch(() => null) };
+        return { status: res.status, headers: res.headers, json: await res.json().catch(() => null) };
     };
     // Tokens: the real numbers go to the creator, an admin or a service (server/views/api.js callerOf).
     const auth = require('../server/auth');
@@ -55,7 +55,7 @@ const http = require('http');
     auth.viewerSubject = async (t) => ({ [CREATOR]: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', [ADMIN]: 'usr_admin', [OTHER]: 'usr_someone_else' })[t] || null;   // the actor a person's own post counts as (unified.js actorFor)
     const getAuthed = async (q, token) => {
         const res = await fetch(`${base}${q}`, { headers: { authorization: `Bearer ${token}` } });
-        return { status: res.status, json: await res.json().catch(() => null) };
+        return { status: res.status, headers: res.headers, json: await res.json().catch(() => null) };
     };
     const postAuthed = async (body, token) => {
         const res = await fetch(base, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
@@ -363,16 +363,25 @@ const http = require('http');
 
         // A bare site total is open stats, but by_kind's narrower real fields need a service/admin (or creator) authority.
         const siteQ = '/aggregate?scope=site&days=7&real=1&by_kind=1';
-        const anon = (await get(siteQ)).json;
+        const anonRes = await get(siteQ);
+        const anon = anonRes.json;
         assert.strictEqual(anon.real, true, 'anonymous site totals stay real, unchanged');
+        assert.strictEqual(anonRes.headers.get('cache-control'), 'public, max-age=60', 'anonymous open totals without real per-kind stay public');
         assert.ok(anon.totals.watched !== undefined, 'anonymous totals keep real fields');
         assert.ok(anon.by_kind.length && anon.by_kind.every((r) => r.watched === undefined && r.people === undefined), 'anonymous by_kind carries no real fields');
-        const other = (await getAuthed(siteQ, OTHER)).json;
+        const otherRes = await getAuthed(siteQ, OTHER);
+        const other = otherRes.json;
         assert.ok(other.by_kind.every((r) => r.watched === undefined && r.people === undefined), 'an unrelated viewer gets no by_kind real fields');
-        const svc = (await getAuthed(siteQ, SERVICE)).json;
+        assert.strictEqual(otherRes.headers.get('cache-control'), 'public, max-age=60', 'unrelated viewer gets no real per-kind fields, still public');
+        const svcRes = await getAuthed(siteQ, SERVICE);
+        const svc = svcRes.json;
         assert.ok(svc.by_kind.some((r) => typeof r.watched === 'number' && typeof r.people === 'number'), 'a service sees real by_kind fields');
-        const admin = (await getAuthed(siteQ, ADMIN)).json;
+        assert.strictEqual(svcRes.headers.get('cache-control'), 'private, no-store', 'authorized real per-kind response is private');
+        assert.match(svcRes.headers.get('vary') || '', /Authorization/, 'authorized response varies by Authorization');
+        const adminRes = await getAuthed(siteQ, ADMIN);
+        const admin = adminRes.json;
         assert.ok(admin.by_kind.some((r) => typeof r.watched === 'number' && typeof r.people === 'number'), 'an admin sees real by_kind fields');
+        assert.strictEqual(adminRes.headers.get('cache-control'), 'private, no-store', 'admin real per-kind response is private');
     });
 
     await check('new vs returning people at item scope, and the under-5 floor', async () => {

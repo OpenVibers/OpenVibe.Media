@@ -173,11 +173,11 @@ router.get('/aggregate', async (req, res) => {
             real = (await views.creatorOfStored({ service, kind, id: item_id })) === caller.subject;
         }
     }
-    res.set('Cache-Control', liveNow || (real && !openStats) ? 'private, no-store' : 'public, max-age=60');
-    if (real || liveNow) res.set('Vary', 'Origin, Authorization');
     // The bare site-total open-stats exception keeps anonymous totals real, but a narrower by-kind breakdown needs
     // its own authority (a service, an admin, or a creator for their own scope if real was granted above).
     const byKindReal = byKind && real && (!openStats || !!(caller && (caller.service || caller.admin)));
+    res.set('Cache-Control', liveNow || (real && !openStats) || byKindReal ? 'private, no-store' : 'public, max-age=60');
+    if (real || liveNow) res.set('Vary', 'Origin, Authorization');
     const out = await views.aggregate({
         real,
         scope,
