@@ -146,19 +146,36 @@ const http = require('http');
         const origHash = (await db.get('SELECT content_hash FROM media_objects WHERE id = ?', [(await vod(1)).object_id])).content_hash;
         await db.run('UPDATE media_objects SET content_hash = ? WHERE id = ?', ['f'.repeat(64), (await vod(1)).object_id]);
         res = await get('/api/v1/games/vods/1', key);
-        assert.notStrictEqual(res.json().content_revision, rev1, 'replacing the bytes at the same path moves the issued revision');
+        assert.strictEqual(res.json().content_revision, null, 'a content_hash the served copy no longer proves (copy checksum unchanged) issues no revision');
         await db.run('UPDATE media_objects SET content_hash = ? WHERE id = ?', [origHash, (await vod(1)).object_id]);
         const oid1 = (await vod(1)).object_id;
         res = await get('/api/v1/games/vods?limit=5', key);
         assert.ok(res.json().vods.every((v) => v.content_revision === undefined), 'list reads carry no content_revision (detail-only issuance)');
         const origLoc = await db.get('SELECT canonical_provider, canonical_key FROM media_objects WHERE id = ?', [oid1]);
         await db.run("UPDATE media_objects SET canonical_provider = 'b2', canonical_key = 'moved/copy.mp4' WHERE id = ?", [oid1]);
+        await db.run("UPDATE media_locations SET provider = 'b2' WHERE object_id = ? AND provider = 'local'", [oid1]);
         res = await get('/api/v1/games/vods/1', key);
         assert.strictEqual(res.json().content_revision, rev1, 'identical bytes moving to another copy keep the revision');
         await db.run('UPDATE media_objects SET content_hash = NULL WHERE id = ?', [oid1]);
         res = await get('/api/v1/games/vods/1', key);
         assert.strictEqual(res.json().content_revision, null, 'a hashless object issues no revision: unverified bytes prove nothing');
         await db.run('UPDATE media_objects SET content_hash = ?, canonical_provider = ?, canonical_key = ? WHERE id = ?', [origHash, origLoc.canonical_provider, origLoc.canonical_key, oid1]);
+        await db.run("UPDATE media_locations SET provider = 'local' WHERE object_id = ? AND provider = 'b2'", [oid1]);
+        // A same-key, <secret:8> replacement recorded with a new checksum but no new hash yet:
+        // project() invalidates the carried hash, and no revision is issued until re-verification.
+        const curObj = await model.getObject(oid1);
+        const curLocs = await model.listLocations(oid1);
+        const newHash = 'e'.repeat(64);
+        const replacedLocs = curLocs.map(l => ({ provider: l.provider, bucket: l.bucket, key: l.key, state: l.state, size_bytes: l.size_bytes, checksum: l.provider === curObj.canonical_provider ? newHash : l.checksum }));
+        const projBase = { legacy_ref: curObj.legacy_ref, existingId: oid1, app_id: curObj.app_id, kind: curObj.kind, owner_app: curObj.owner_app, owner_user_id: curObj.owner_user_id, visibility: curObj.visibility, lifecycle_status: curObj.lifecycle_status, mime_type: curObj.mime_type, size_bytes: curObj.size_bytes, canonical: curObj.canonical_provider, metadata: {} };
+        await model.project({ ...projBase, locations: replacedLocs });
+        assert.strictEqual((await db.get('SELECT content_hash FROM media_objects WHERE id = ?', [oid1])).content_hash, null, 'a replaced served copy invalidates the carried hash');
+        res = await get('/api/v1/games/vods/1', key);
+        assert.strictEqual(res.json().content_revision, null, 'no revision until the replacement is verified');
+        await model.project({ ...projBase, content_hash: newHash, locations: replacedLocs });
+        res = await get('/api/v1/games/vods/1', key);
+        assert.match(res.json().content_revision, /^[0-9a-f]{64}$/, 'the verified replacement issues a revision');
+        assert.notStrictEqual(res.json().content_revision, rev1, 'the replacement bytes carry a new revision, not the old one');
         console.log('✅ v1 VOD/clip JSON and v2 object JSON carry readiness (existing fields unchanged)');
 
         const hasPlayer = (html) => /<video[\s>]/.test(html);

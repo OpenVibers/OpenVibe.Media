@@ -107,7 +107,15 @@ async function vodPublic(vod, { readiness = false, revision = false, hls, counts
         // per row and no revision field.
         const obj = revision && vod.object_id ? await objects().getObject(vod.object_id).catch(() => null) : undefined;
         out.readiness = await require('../objects/readiness').forRow(vod, obj);
-        if (revision) out.content_revision = objects().contentRevisionOf(obj);
+        if (revision) {
+            // Proof about the bytes actually served (#692): issue a revision only when a verified
+            // copy's checksum equals content_hash (hash_verified) and the canonical copy is itself
+            // verified. A replaced, pending or contradicting copy (hash_verified false, or reason
+            // no_verified_copy / verification_pending) issues nothing until it is verified.
+            const r = out.readiness;
+            const servedProven = !!r && r.hash_verified && (!obj || !obj.canonical_provider || (r.verified_copies || []).includes(obj.canonical_provider));
+            out.content_revision = servedProven ? objects().contentRevisionOf(obj) : null;
+        }
     }
     // The one view store's numbers (server/views/unified.js): views, engaged viewers, preview share and live peak.
     // Off by default: an event payload (vod.ready) must not carry a number that is not its state change.

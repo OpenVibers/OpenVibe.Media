@@ -277,6 +277,18 @@ async function project(p) {
                 staleHash = true;
             }
         }
+        // A real replacement of the served copy's bytes (same key, same size, new recorded checksum)
+        // invalidates the carried hash until re-verification (#692): the old hash proves bytes that
+        // are no longer there, so no revision may be issued from it. The copy actually served is the
+        // canonical location, falling back to a present local copy.
+        if (!p.content_hash && fields.content_hash) {
+            const served = p.locations.find(l => l.provider === (canon && canon.provider)) || p.locations.find(l => l.provider === 'local' && l.state === 'present');
+            if (served && served.checksum && String(served.checksum) !== String(fields.content_hash)) {
+                fields.content_hash = null;
+                delete fields.metadata.hash_basis;
+                staleHash = true;
+            }
+        }
         if (found.lifecycle_status === 'deleted') fields.deleted_at = null;   // the row exists, so the object does
         // owner_subject (filled by the owner-subject job) is the subject of owner_user_id; a different owner
         // drops it until the job resolves the new one.
@@ -855,7 +867,7 @@ module.exports = {
     avatarRef, avatarRefsForSubject, adoptAvatar, releaseAvatar,
     createObject, updateObject, upsertLocation, setLocationState, setRelationship, setVariant, getVariant,
     vodProjection, clipProjection, fileProjection, thumbnailProjection,
-    syncVod, syncClip, syncFile, sync, safeSync, withObject, withObjectOrRow, afterTierMove,
+    project, syncVod, syncClip, syncFile, sync, safeSync, withObject, withObjectOrRow, afterTierMove,
     placeHold, releaseHold, holdPublic,
     objectFilePath, softDelete, restore, purgeExpired, purgeOne, usedBytes,
     legacyPublicUrl, objectPublic,
