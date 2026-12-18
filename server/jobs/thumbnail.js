@@ -105,7 +105,7 @@ async function resolveSource(kind, row, target, virtual) {
     let remotePart = null;
     if (kind !== 'clip') {
         // A missing or zero-byte original (local or R2) may still have a healthy sibling part; keep looking before giving up.
-        const rows = await db.all(`SELECT v.id, v.app_id, v.file_path, v.file_size, v.health_status, v.storage_provider, v.storage_key, v.is_recording
+        const rows = await db.all(`SELECT v.id, v.object_id, v.app_id, v.file_path, v.file_size, v.health_status, v.storage_provider, v.storage_key, v.is_recording
             FROM media_recording_parts p JOIN vods v ON v.id = p.vod_id
             WHERE p.recording_object_id = (SELECT recording_object_id FROM media_recording_parts WHERE vod_id = ?)
               AND v.app_id = ?`, [Number(target.id), target.app_id]);

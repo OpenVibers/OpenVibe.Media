@@ -46,6 +46,7 @@ const path = require('path');
 
     const realIsConfigured = providers.isConfigured, realPresign = storage.presignGet;
     const realHead = storage.headObject, realHas = thumbs.hasVideoStream, realGen = thumbs.generateVodThumbnail;
+    let siblingB2Key = null;
     try {
         signals.reset(); router.reset(); providers.reset(); demand._reset();
         providers.isConfigured = (name) => name === 'local' || name === 'b2' || name === 'r2';
@@ -59,7 +60,9 @@ const path = require('path');
         const headCalls = [];
         storage.headObject = async (provider, key) => {
             headCalls.push([provider, key]);
-            return provider === 'b2' && key === b2Key ? { size: 4096, etag: '"b2-v1"' } : null;
+            if (provider === 'b2' && key === b2Key) return { size: 4096, etag: '"b2-v1"' };
+            if (provider === 'b2' && key === siblingB2Key) return { size: 4096, etag: '"sib-b2-v1"' };
+            return null;
         };
         thumbs.hasVideoStream = async () => true;
         thumbs.generateVodThumbnail = async () => null;
@@ -86,7 +89,45 @@ const path = require('path');
         assert.ok(headCalls.some(([p, k]) => p === 'b2' && k === b2Key), 'the sweep probes the same B2 key');
         assert.strictEqual((await demand.hotness({ objectIds: [fallbackObj.id] })).get(String(fallbackObj.id)), 0,
             'background worker/sweep source resolution never counts as viewer demand');
-        console.log('thumbnail-fallback-source: selected B2 provider/key shared, no requeue, no viewer demand');
+
+        // A missing original part uses its healthy sibling part. The sibling query must carry v.object_id so the real
+        // router can find the sibling object's verified B2 replica when R2 signing fails.
+        {
+            siblingB2Key = 'b2/vods/sibling-fallback.mp4';
+            const siblingR2Key = 'vods/sibling-fallback-r2.mp4';
+            const recObjId = await model.createObject({ app_id: 'live', kind: 'asset' });
+            await db.run("INSERT INTO media_recordings (object_id, app_id, group_key) VALUES (?, 'live', ?)", [recObjId, 'fallback-sibling-test']);
+            const origVod = await db.createVod({ app_id: 'live', title: 'missing original', duration_seconds: 10, visibility: 'public', user_id: 7 });
+            const origId = Number(origVod.lastInsertRowid);
+            await db.run(`UPDATE vods SET file_path = ?, file_size = 0, thumbnail_url = NULL, health_status = 'missing_file', created_at = ?, storage_provider = 'local', storage_key = NULL WHERE id = ?`,
+                [path.join(process.env.VOD_PATH, 'sibling-missing.mp4'), oldIso, origId]);
+            const sibVod = await db.createVod({ app_id: 'live', title: 'healthy sibling', duration_seconds: 10, visibility: 'public', user_id: 7 });
+            const sibId = Number(sibVod.lastInsertRowid);
+            const sibObj = await model.getObjectByLegacyRef(`legacy:live:vod:${sibId}`);
+            assert.ok(sibObj && sibObj.id);
+            await db.run(`UPDATE vods SET file_path = ?, file_size = 4096, thumbnail_url = NULL, health_status = 'ok', created_at = ?, storage_provider = 'r2', storage_key = ? WHERE id = ?`,
+                [path.join(process.env.VOD_PATH, 'sibling-r2.mp4'), oldIso, siblingR2Key, sibId]);
+            await db.run('DELETE FROM media_locations WHERE object_id = ?', [sibObj.id]);
+            await db.run(`INSERT INTO media_locations (object_id, provider, state, key, size_bytes, verified_at) VALUES
+                (?, 'b2', 'present', ?, 4096, ov_now()), (?, 'r2', 'present', ?, 4096, ov_now())`, [sibObj.id, siblingB2Key, sibObj.id, siblingR2Key]);
+            await db.run("UPDATE media_objects SET canonical_provider = 'b2', canonical_key = ? WHERE id = ?", [siblingB2Key, sibObj.id]);
+            await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, 1, ?, 0, 0)', [recObjId, origId]);
+            await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, 2, ?, 0, 0)', [recObjId, sibId]);
+            const generated = [];
+            thumbs.generateVodThumbnail = async (id, value) => { generated.push({ id, value }); return `/t/vod-${id}-1.jpg`; };
+            const enqSib = await queue.enqueue({ appId: 'live', type: 'thumbnail.regenerate', params: { kind: 'vod', id: origId }, maxAttempts: 1, createdBy: 'test' });
+            await worker.runNow(enqSib.job.id);
+            const sibJob = await queue.get(enqSib.job.id);
+            assert.strictEqual(sibJob.status, 'succeeded', 'the healthy sibling makes the missing original part\'s thumbnail');
+            assert.strictEqual(generated.length, 1);
+            assert.strictEqual(generated[0].value, `https://b2.example/${siblingB2Key}?sig=1`, 'the sibling object_id lets the router find its B2 replica');
+            assert.ok(headCalls.some(([p, k]) => p === 'b2' && k === siblingB2Key), 'the sibling B2 key was probed');
+            const sibSource = await jobs.checkSource('live', 'vod', origId);
+            assert.strictEqual(sibSource.ok, true);
+            const sibEsc = siblingB2Key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            assert.match(String(sibSource.sourceSig), new RegExp(`:url:b2:${sibEsc}:"sib-b2-v1":4096$`), 'the sibling fingerprint names its B2 copy');
+        }
+        console.log('thumbnail-fallback-source: selected B2 provider/key shared, sibling object_id routed, no requeue, no viewer demand');
     } finally {
         providers.isConfigured = realIsConfigured;
         storage.presignGet = realPresign;
