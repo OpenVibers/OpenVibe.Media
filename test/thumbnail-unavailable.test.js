@@ -113,15 +113,33 @@ const express = require('express');
             const healthySibling = await insVod(full, 'ok');
             await db.run('UPDATE vods SET file_size = ? WHERE id = ?', [fs.statSync(full).size, healthySibling]);
             const model = require('../server/objects/model');
-            const recObj = await model.createObject({ app_id: 'live', kind: 'asset' });
-            await db.run("INSERT INTO media_recordings (object_id, app_id, group_key) VALUES (?, 'live', 'thumb-part-fixture')", [recObj.id]);
-            await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, 1, ?, 0, 0)', [recObj.id, missingOriginal]);
-            await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, 2, ?, 0, 0)', [recObj.id, healthySibling]);
+            const recId = await model.createObject({ app_id: 'live', kind: 'asset' });
+            await db.run("INSERT INTO media_recordings (object_id, app_id, group_key) VALUES (?, 'live', 'thumb-part-fixture')", [recId]);
+            await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, 1, ?, 0, 0)', [recId, missingOriginal]);
+            await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, 2, ?, 0, 0)', [recId, healthySibling]);
             const siblingRes = await post(`/api/v1/live/thumbnails/vod/${missingOriginal}`);
             assert.strictEqual(siblingRes.status, 200, JSON.stringify(siblingRes.body));
             assert.ok(siblingRes.body.job_id, 'the healthy sibling is a source');
             assert.strictEqual((await queue.get(siblingRes.body.job_id)).status, 'succeeded', 'the job opens the resolved sibling');
         } else console.log('damaged-recording case skipped (ffmpeg not found)');
+        // A missing R2 recording falls back to a healthy local sibling part before the remote row is taken as present.
+        {
+            const thumbJob = require('../server/jobs/thumbnail');
+            const r2Missing = Number((await db.run(`INSERT INTO vods (app_id, title, file_path, file_size, is_public, visibility, health_status, storage_provider, storage_key)
+                VALUES ('live', 't', ?, 5000, 1, 'public', 'missing_file', 'r2', 'vods/r2-gone.webm') RETURNING id`, [path.join(V, 'r2-gone.webm')])).lastInsertRowid);
+            const r2SiblingFile = path.join(V, 'r2-sibling.webm');
+            fs.writeFileSync(r2SiblingFile, Buffer.alloc(2048, 2));
+            const r2Sibling = Number((await db.run(`INSERT INTO vods (app_id, title, file_path, file_size, is_public, visibility, health_status)
+                VALUES ('live', 't', ?, ?, 1, 'public', 'ok') RETURNING id`, [r2SiblingFile, fs.statSync(r2SiblingFile).size])).lastInsertRowid);
+            const r2Rec = await require('../server/objects/model').createObject({ app_id: 'live', kind: 'asset' });
+            await db.run("INSERT INTO media_recordings (object_id, app_id, group_key) VALUES (?, 'live', 'thumb-r2-part-fixture')", [r2Rec]);
+            await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, 1, ?, 0, 0)', [r2Rec, r2Missing]);
+            await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, 2, ?, 0, 0)', [r2Rec, r2Sibling]);
+            const r2Check = await thumbJob.checkSource('live', 'vod', r2Missing);
+            assert.strictEqual(r2Check.ok, true, 'a missing R2 recording falls back to its healthy sibling');
+            assert.strictEqual(r2Check.source.kind, 'file');
+            assert.strictEqual(r2Check.source.value, r2SiblingFile, 'the sibling file is the resolved source');
+        }
         const markedRes = await post(`/api/v1/live/thumbnails/vod/${marked}`);
         assert.ok(/empty \(0 bytes\)/.test(markedRes.body.reason));
         assert.strictEqual((await db.all("SELECT COUNT(*) AS n FROM media_jobs WHERE error_code = 'generate_failed'"))[0].n, 0, 'none of them is a generate failure any more');

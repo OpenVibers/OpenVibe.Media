@@ -35,6 +35,9 @@ const { spawnSync } = require('child_process');
         const r = spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=duration=2:size=160x120:rate=10',
             '-c:v', 'libx264', '-pix_fmt', 'yuv420p', video], { stdio: 'ignore' });
         assert.strictEqual(r.status, 0, 'the test video was made');
+    } else {
+        // No ffmpeg in CI still leaves the fixture a real source file (size/bytes only matter to the source check).
+        fs.writeFileSync(video, Buffer.alloc(4096, 1));
     }
 
     async function insert({ title, thumb = null, file = video, audio = false, recording = false, isPublic = true, created_at = oldIso, health = 'ok', managed_stream_id = null }) {

@@ -53,9 +53,9 @@ function isRemoteRow(v) {
 
 /** A source row the health scan has not marked empty or gone. */
 const healthOk = (v) => !['zero_byte', 'missing_file'].includes(String((v && v.health_status) || ''));
-/** A local file with enough bytes for a frame. */
+/** A present local file with any bytes; too-small files still queue and the job reports the reason. */
 function fileUsable(file) {
-    try { const st = fs.statSync(file); return st.isFile() && st.size >= TOO_SMALL_FOR_A_FRAME; } catch { return false; }
+    try { const st = fs.statSync(file); return st.isFile() && st.size > 0; } catch { return false; }
 }
 /** The usable source for a thumbnail: the row's own file/remote copy, or a surviving part of the same recording. */
 async function resolveSource(kind, row, target, virtual) {
@@ -65,26 +65,28 @@ async function resolveSource(kind, row, target, virtual) {
     if (direct) {
         if (direct.kind === 'file' ? healthOk(target) && fileUsable(direct.value) : healthOk(target)) return { source: direct, row: target };
     }
-    // A missing or zero-byte original may still have a healthy sibling part; keep looking before giving up.
-    if (isRemoteRow(target)) return null;
     // A clip's window belongs to its own file. Never treat a sibling recording part as the clip's VOD source: a
     // materialized clip would use its own id as a VOD id, and a virtual clip would seek to the wrong place.
-    if (kind === 'clip') return null;
-    const rows = await db.all(`SELECT v.id, v.app_id, v.file_path, v.file_size, v.health_status, v.storage_provider, v.storage_key, v.is_recording
-        FROM media_recording_parts p JOIN vods v ON v.id = p.vod_id
-        WHERE p.recording_object_id = (SELECT recording_object_id FROM media_recording_parts WHERE vod_id = ?)
-          AND v.app_id = ?`, [Number(target.id), target.app_id]);
-    for (const v of rows) {
-        if (Number(v.id) === Number(target.id) || !healthOk(v)) continue;
-        if (isRemoteRow(v)) {
-            if (!(Number(v.file_size) >= TOO_SMALL_FOR_A_FRAME)) continue;
-            const remote = await storage.resolveMediaSource(v);
-            if (remote) return { source: remote, row: v };
-            continue;
+    if (kind !== 'clip') {
+        // A missing or zero-byte original (local or R2) may still have a healthy sibling part; keep looking before giving up.
+        const rows = await db.all(`SELECT v.id, v.app_id, v.file_path, v.file_size, v.health_status, v.storage_provider, v.storage_key, v.is_recording
+            FROM media_recording_parts p JOIN vods v ON v.id = p.vod_id
+            WHERE p.recording_object_id = (SELECT recording_object_id FROM media_recording_parts WHERE vod_id = ?)
+              AND v.app_id = ?`, [Number(target.id), target.app_id]);
+        for (const v of rows) {
+            if (Number(v.id) === Number(target.id) || !healthOk(v)) continue;
+            if (isRemoteRow(v)) {
+                if (!(Number(v.file_size) >= TOO_SMALL_FOR_A_FRAME)) continue;
+                const remote = await storage.resolveMediaSource(v);
+                if (remote) return { source: remote, row: v };
+                continue;
+            }
+            if (!v.file_path) continue;
+            try { if (fs.statSync(v.file_path).size >= TOO_SMALL_FOR_A_FRAME) return { source: { kind: 'file', value: v.file_path }, row: v }; } catch { /* try another part */ }
         }
-        if (!v.file_path) continue;
-        try { if (fs.statSync(v.file_path).size >= TOO_SMALL_FOR_A_FRAME) return { source: { kind: 'file', value: v.file_path }, row: v }; } catch { /* try another part */ }
     }
+    // A stored R2 copy the row names is still a source when it cannot be presigned here; the job answers unavailable once.
+    if (isRemoteRow(target) && healthOk(target)) return { source: { kind: 'remote', value: null }, row: target };
     return null;
 }
 
@@ -96,25 +98,19 @@ async function checkSource(appId, kind, id) {
     }
     const virtual = kind === 'clip' && !row.file_path && row.vod_id != null;
     let target = row;
-    let recording = null;
-    if (kind === 'vod') recording = row;
-    else if (virtual) {
-        recording = await db.getVodById(row.vod_id, appId);
-        if (!recording) return { ok: false, message: `The clip's recording (vod ${row.vod_id}) is gone` };
-        target = recording;
+    if (kind === 'clip' && virtual) {
+        target = await db.getVodById(row.vod_id, appId);
+        if (!target) return { ok: false, message: `The clip's recording (vod ${row.vod_id}) is gone` };
     }
+    const resolved = await resolveSource(kind, row, target, virtual);
+    if (resolved) return { ok: true, source: resolved.source };
+    if (target.health_status === 'zero_byte') return { ok: false, message: 'The recording is empty (0 bytes)' };
+    if (target.health_status === 'missing_file') return { ok: false, message: 'The recording is missing' };
     const localPath = kind === 'clip' && !virtual ? (row.file_path || null) : (target.file_path || null);
     let localSize = null;
     if (localPath) {
         try { localSize = fs.statSync(localPath).size; } catch { localSize = null; }
     }
-    // Any positive local file is a queued source; size/health checks run in the job so its answer still carries
-    // the reason and the row's zero-byte health update (the old route answered 404 after running the job).
-    if (localSize != null && localSize >= TOO_SMALL_FOR_A_FRAME && healthOk(target)) return { ok: true, source: { kind: 'file', value: localPath } };
-    const resolved = await resolveSource(kind, row, target, virtual);
-    if (resolved) return { ok: true, source: resolved.source };
-    if (target.health_status === 'zero_byte') return { ok: false, message: 'The recording is empty (0 bytes)' };
-    if (target.health_status === 'missing_file') return { ok: false, message: 'The recording is missing' };
     if (localSize === 0) return { ok: false, message: 'The media file is empty (0 bytes)' };
     return { ok: false, message: 'Media file unavailable' };
 }
@@ -172,7 +168,7 @@ async function runInner(job) {
         throw new JobError('media_unavailable', `No frame could be drawn from this ${kind} (${GIVE_UP_AFTER} tries this week)`, { permanent: true, status: 404 });
     }
     const source = resolved && resolved.source;
-    if (!source) throw new JobError('media_unavailable', 'Media file unavailable', { permanent: true, status: 404 });
+    if (!source || source.kind === 'remote') throw new JobError('media_unavailable', 'Media file unavailable', { permanent: true, status: 404 });
     if (source.kind === 'file') {
         let size = 0;
         try { size = require('fs').statSync(source.value).size; } catch { size = 0; }
