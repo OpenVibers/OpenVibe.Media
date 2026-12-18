@@ -121,8 +121,10 @@ function createTimelineAtTool({ timeline, transcript, reads } = {}) {
         let atRange = null;
         for (const p of parsed) {
             if (atMs < p.wf || atMs >= p.wt) continue;
-            const elapsed = p.ef + (atMs - p.wf);
-            if (!Number.isSafeInteger(elapsed) || elapsed < p.ef || elapsed > p.et) continue;
+            const rawElapsed = p.ef + (atMs - p.wf);
+            if (!Number.isFinite(rawElapsed)) continue;
+            const elapsed = Math.min(p.et, Math.max(p.ef, rawElapsed));
+            if (!Number.isSafeInteger(elapsed)) continue;
             atElapsed = elapsed;
             atRange = p.ref;
             break;
@@ -134,9 +136,11 @@ function createTimelineAtTool({ timeline, transcript, reads } = {}) {
             if (we <= ws) continue;
             const dFrom = ws - p.wf, dTo = we - p.wf;
             if (!Number.isSafeInteger(dFrom) || !Number.isSafeInteger(dTo)) continue;
-            const fromMs = p.ef + dFrom, toMs = p.ef + dTo;
-            if (!Number.isSafeInteger(fromMs) || !Number.isSafeInteger(toMs)
-                || fromMs < p.ef || toMs > p.et || toMs <= fromMs) continue;
+            const rawFrom = p.ef + dFrom, rawTo = p.ef + dTo;
+            if (!Number.isFinite(rawFrom) || !Number.isFinite(rawTo)) continue;
+            const fromMs = Math.min(p.et, Math.max(p.ef, rawFrom));
+            const toMs = Math.min(p.et, Math.max(p.ef, rawTo));
+            if (!Number.isSafeInteger(fromMs) || !Number.isSafeInteger(toMs) || toMs <= fromMs) continue;
             overlaps.push({ ref: p.ref, wf: p.wf, ef: p.ef, from_ms: fromMs, to_ms: toMs, wall_from: ws, wall_to: we });
         }
         overlaps.sort((a, b) => a.wall_from - b.wall_from || a.from_ms - b.from_ms);
@@ -186,6 +190,7 @@ function createTimelineAtTool({ timeline, transcript, reads } = {}) {
                 } catch { transcriptUnavailable = true; }
             } else transcriptUnavailable = true;
         }
+        await requireOwner(context, objectId);
         const overlapsOut = overlaps.map((o) => ({
             range: o.ref, from_ms: o.from_ms, to_ms: o.to_ms,
             from: iso(o.wall_from), to: iso(o.wall_to),

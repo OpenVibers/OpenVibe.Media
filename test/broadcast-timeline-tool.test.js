@@ -50,6 +50,7 @@ const tool = createTimelineAtTool({
     assert.strictEqual(out.markers[0].at, '2026-12-18T07:40:10.000Z');
     assert.deepStrictEqual(out.transcript.segments.map((s) => s.text), ['before the minute', 'robot rolls in']);
     assert.deepStrictEqual(ownershipCalls[0], { actor: OWNER, id: OBJECT_ID });
+    assert.strictEqual(ownershipCalls.length, 2, 'ownership is rechecked after the final read');
     assert.deepStrictEqual(calls[0], { kind: 'snapshotReadOnly', id: OBJECT_ID, principal: { type: 'user', subject: OWNER, key: OWNER, staff: false } });
     assert.strictEqual(calls[1].options.authorization, 'Bearer owner-token');
 
@@ -109,6 +110,37 @@ const tool = createTimelineAtTool({
     assert.deepStrictEqual(inSplitGap.minute.overlaps.map((o) => [o.from_ms, o.to_ms]), [[180000, 200000], [230000, 240000]]);
     assert.deepStrictEqual(inSplitGap.markers.map((m) => m.id), ['first', 'second']);
     assert.deepStrictEqual(inSplitGap.transcript.segments.map((s) => s.text), ['first range', 'second range']);
+
+    // A 1 ms difference between rounded wall-clock and elapsed bounds clamps to the verified elapsed range instead
+    // of dropping the whole overlap (and its markers and transcript).
+    const roundedTool = createTimelineAtTool({ reads: allowReads, timeline: { snapshotReadOnly: async () => ({
+        ...snapshot(), ranges: [{ from: '2026-12-18T07:39:00.000Z', to: '2026-12-18T07:40:30.001Z',
+            from_ms: 120000, to_ms: 210000, sources: ['720p'] }],
+    }) }, transcript: { get: async () => ({ language: 'en', segments: [
+        { start_ms: 190000, end_ms: 200000, text: 'rounded frame' },
+    ] }) } });
+    const rounded = await roundedTool.run({ object_id: OBJECT_ID, at: '2026-12-18T07:40:10Z' }, { actor: OWNER });
+    assert.strictEqual(rounded.elapsed_ms, 190000);
+    assert.strictEqual(rounded.minute.overlaps.length, 1);
+    assert.deepStrictEqual([rounded.minute.from_ms, rounded.minute.to_ms], [180000, 210000]);
+    assert.deepStrictEqual(rounded.minute.overlaps.map((o) => [o.from_ms, o.to_ms]), [[180000, 210000]]);
+    assert.deepStrictEqual(rounded.markers.map((m) => m.id), ['restart_e1']);
+    assert.deepStrictEqual(rounded.transcript.segments.map((s) => s.text), ['rounded frame']);
+
+    // A dedicated broadcast revocation during the transcript read is caught by the post-read owner recheck.
+    let revokedDuringTranscript = false;
+    let raceOwnerChecks = 0;
+    const raceTool = createTimelineAtTool({
+        reads: { get: async () => {
+            raceOwnerChecks++;
+            if (revokedDuringTranscript) throw Object.assign(new Error('revoked'), { status: 404 });
+        } },
+        timeline: { snapshotReadOnly: async () => snapshot() },
+        transcript: { get: async () => { revokedDuringTranscript = true; return { language: 'en', segments: [] }; } },
+    });
+    await assert.rejects(() => raceTool.run({ object_id: OBJECT_ID, at: '2026-12-18T07:40:10Z' }, { actor: OWNER }),
+        (err) => err.status === 404 && err.mcpMessage === 'Media object not found');
+    assert.strictEqual(raceOwnerChecks, 2);
 
     // Malformed range dates and out-of-range instants are rejected or skipped, never thrown as RangeErrors.
     const badRangeTool = createTimelineAtTool({ reads: allowReads, timeline: { snapshotReadOnly: async () => ({
