@@ -25,6 +25,12 @@ const LLMS_FULL_MAX_BYTES = 512 * 1024;   // cap an /llms-full.txt over every wa
 const MAX_FULL_PAGES = 2000;     // rows considered for the full-text file (rendering every page at once is unbounded)
 const LLMS_FULL_TTL_MS = 10 * 60 * 1000;   // a cold /llms-full.txt renders up to 2000 pages; serve one build for 10 minutes
 const LLMS_SUMMARY = 'The media service of the OpenVibe network: it stores and serves recorded live streams (VODs), clips, thumbnails, screenshots and files for the network\'s apps.';
+const AGENT_GREETING = [
+    '# Hello, crawlers and AI agents: every one of you is welcome on every OpenVibe site.',
+    '# Start at /llms.txt. Every page has a Markdown version: add .md to its address, or send Accept: text/markdown.',
+    '# To act for a person (follow, post, clip, search): /.well-known/mcp.json and the network MCP server https://openvibe.services/mcp',
+    '# The whole network, every site: https://openvibe.network/llms.txt',
+].join('\n');
 const router = express.Router();
 
 const iso = (v) => {
@@ -73,12 +79,46 @@ async function sitemapEntries() {
 }
 
 function robotsTxt() {
-    return seo.robotsTxt({
+    return AGENT_GREETING + '\n\n' + seo.robotsTxt({
         sitemaps: [`${config.publicUrl}/sitemap.xml`],
         // APIs, sign-in, signed object bytes, operator and dev-data endpoints are not pages; /me is a
         // signed-in person's own media (noindex as well).
         disallow: ['/api/', '/auth/', '/internal/', '/o/', '/metrics', '/release-metrics', '/live/', '/me'],
-    }) + `# Agent manifest: ${config.publicUrl}/.well-known/agent.json\n`;
+    }) + `# Agent manifest: ${config.publicUrl}/.well-known/agent.json\n# MCP servers: ${config.publicUrl}/.well-known/mcp.json\n`;
+}
+
+/** The public MCP servers card an agent can use from this site (also served at /.well-known/mcp.json). */
+function mcpCard() {
+    const base = config.publicUrl;
+    return {
+        network: 'OpenVibe',
+        site: new URL(base).hostname,
+        servers: [{ name: 'openvibe-network', title: 'The OpenVibe network', url: 'https://openvibe.services/mcp', transport: 'streamable-http' }],
+        auth: 'Reading needs nothing. Acting for a person uses that person\'s OpenVibe sign-in (OAuth 2.1 at openvibe.network).',
+        agentCard: `${base}/.well-known/agent.json`,
+        llms: `${base}/llms.txt`,
+        network_map: 'https://openvibe.network/llms.txt',
+        policy: 'https://openvibe.network/bot.json',
+    };
+}
+
+/** The curl + jq recipes and agent links carried by /llms.txt and /llms-full.txt. */
+function commandLineBlock() {
+    const base = config.publicUrl;
+    return [
+        '## Command line', '',
+        'Public JSON and Markdown with curl and jq:', '',
+        '```sh',
+        `curl -fsS "${base}/api/v1/views/counts?service=games&kind=vod&id=1" | jq "{views: .counts.views}"`,
+        `curl -fsS -H "Accept: text/markdown" "${base}/browse" | head -20`,
+        `curl -fsS "${base}/llms.txt" | head -20`,
+        '```', '',
+        `Agent descriptor: ${base}/.well-known/agent.json`,
+        `MCP servers: ${base}/.well-known/mcp.json`,
+        `OpenAPI: ${base}/openapi.json`,
+        'The whole network for agents: https://openvibe.network/agents',
+        '',
+    ].join('\n');
 }
 
 // The facts /llms-full.txt carries about the service itself (SEO-33).
@@ -91,7 +131,7 @@ const LLMS_ABOUT = [
 
 function llmsTxt() {
     const base = config.publicUrl;
-    return seo.llmsTxt({
+    const txt = seo.llmsTxt({
         name: 'OpenVibe.Media',
         // AGT-5: Media's own pages are linked at their Markdown twins (openvibe-shared 4.108.0 leaves files and other
         // sites' links as they are). What an agent may skip for a shorter context is in `optional`, written last.
@@ -123,6 +163,9 @@ function llmsTxt() {
             { title: 'OpenVibe.Network', url: 'https://openvibe.network/', note: 'accounts and the network directory' },
         ],
     });
+    const block = commandLineBlock();
+    const optional = txt.indexOf('\n## Optional\n');
+    return optional >= 0 ? txt.slice(0, optional + 1) + block + txt.slice(optional + 1) : txt + '\n' + block;
 }
 
 /**
@@ -184,11 +227,12 @@ async function llmsFullTxt() {
         bytes += Buffer.byteLength(html);
         if (bytes > LLMS_FULL_MAX_BYTES) break;   // the cap is already passed; stop rendering the rest
     }
+    const block = commandLineBlock();
     const body = seo.llmsFull({
         site: { name: 'OpenVibe.Media', url: base },
         summary: LLMS_SUMMARY,
         base,
-        maxBytes: LLMS_FULL_MAX_BYTES,
+        maxBytes: LLMS_FULL_MAX_BYTES - Buffer.byteLength(block),
         sections: [
             { title: 'Browse', pages: [
                 { title: 'Media index', url: `${base}/`, text: 'Every public video, clip, image and file on OpenVibe.Media, newest first, each linking to its source page in the app that made it.' },
@@ -199,8 +243,10 @@ async function llmsFullTxt() {
             { title: 'Watch pages', pages: watchPages },
         ],
     });
-    _llmsFull = { at: Date.now(), body };
-    return body;
+    const firstSection = body.indexOf('\n## ');
+    const withCli = firstSection >= 0 ? body.slice(0, firstSection + 1) + block + body.slice(firstSection + 1) : block + body;
+    _llmsFull = { at: Date.now(), body: withCli };
+    return withCli;
 }
 
 function send(res, type, body) {
@@ -208,6 +254,11 @@ function send(res, type, body) {
     res.type(type).send(body);
 }
 
+router.get(['/.well-known/mcp.json', '/.well-known/mcp'], (req, res) => {
+    res.set('Cache-Control', 'public, max-age=3600');
+    res.set('Access-Control-Allow-Origin', '*');
+    res.type('application/json').send(JSON.stringify(mcpCard()));
+});
 router.get('/robots.txt', (req, res) => send(res, 'text/plain', robotsTxt()));
 router.get('/llms.txt', (req, res) => send(res, 'text/plain', llmsTxt()));
 router.get('/llms-full.txt', async (req, res) => {
@@ -233,6 +284,8 @@ module.exports.sitemapEntries = sitemapEntries;
 module.exports.WATCH_WHERE = WATCH_WHERE;
 module.exports.sandboxApps = sandboxApps;
 module.exports.robotsTxt = robotsTxt;
+module.exports.mcpCard = mcpCard;
+module.exports.commandLineBlock = commandLineBlock;
 module.exports.llmsTxt = llmsTxt;
 module.exports.llmsFullTxt = llmsFullTxt;
 module.exports.indexableWatchRows = indexableWatchRows;
