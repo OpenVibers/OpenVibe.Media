@@ -90,6 +90,19 @@ function anonymousEligible(req) {
         && !(req && req.authType === 'app') && !(req && req.shareClaims);
 }
 
+// Access rechecked after awaited caption work (03:27): a share tightened or an object
+/// moderated while AI answered must not still ship bytes or metadata. Re-reads the record
+/// fresh (the legacy column may have moved too) and re-runs the whole gate; named readers
+/// (owner, share list) pass through the same checks, unchanged.
+async function gateStillServes(kind, record, req) {
+    const fresh = kind === 'clip' ? await db.getClipById(record.id) : await db.getVodById(record.id);
+    if (!fresh || !fresh.object_id) return false;
+    const gate = await effectiveAudience(kind, fresh, req);
+    if (!mayServeTrack(gate, req)) return false;
+    if (await objectBlocksAnon(fresh, gate.ownerAccess)) return false;
+    return gate;
+}
+
 function mayServeTrack(gate, req) {
     if (gate.audience === 'public' || gate.audience === 'link') return true;
     if (gate.audience === 'people') return gate.onList || gate.ownerAccess;
@@ -231,6 +244,7 @@ async function languagesForRecord(kind, record, req) {
         if (hit && Date.now() - hit.at < LANG_CACHE_TTL_MS) return hit.langs;
     }
     const data = await fromAi(objectId, 'en', req, 2500, fetchOptsFor(gate));
+    if (!(await gateStillServes(kind, record, req))) return [];   // revalidated after the await (03:27)
     const raw = data && Array.isArray(data.langs) ? data.langs : [];
     const langs = raw
         .filter((e) => e && cleanLang(e.lang))
@@ -279,7 +293,9 @@ async function handle(kind, req, res) {
         if (hit && Date.now() - hit.at < CACHE_TTL_MS) return send(res, hit.vtt);   // cache serves only exist on the public-anon path
         if (_inFlight.has(cacheKeyFor(lang))) {
             const vtt = await _inFlight.get(cacheKeyFor(lang));
-            return vtt ? send(res, vtt) : notFound(res);
+            if (!vtt) return notFound(res);
+            if (!(await gateStillServes(kind, record, req))) return notFound(res);
+            return send(res, vtt);
         }
     }
     const pending = (async () => {
@@ -293,6 +309,7 @@ async function handle(kind, req, res) {
     }
     const vtt = await pending;
     if (!vtt) return notFound(res);
+    if (!(await gateStillServes(kind, record, req))) return notFound(res);   // revalidated after the await (03:27): no bytes, no cache fill
     if (mayUseCache) {
         if (_cache.size > 500) {
             const cutoff = Date.now() - CACHE_TTL_MS;
