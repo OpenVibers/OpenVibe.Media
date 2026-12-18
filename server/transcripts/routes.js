@@ -49,7 +49,7 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
             const [, objectId, ext] = match;
             const asked = ext || (['vtt', 'srt'].includes(String(req.query.format || '')) ? String(req.query.format) : 'json');
             const actor = await authenticate(req, { capability: access.READ });
-            const doc = await service.get(objectId, actor);
+            const doc = await service.get(objectId, actor, { authorization: req.get('Authorization') || null });
             if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
             if (asked === 'vtt') return res.type('text/vtt; charset=utf-8').set('X-Content-Type-Options', 'nosniff').send(formatVtt(doc));
             if (asked === 'srt') return res.type('application/x-subrip; charset=utf-8').set('X-Content-Type-Options', 'nosniff').send(formatSrt(doc));
@@ -61,7 +61,8 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
             return http.sendProblem(res, 503, 'transcript.unavailable', { detail: 'The transcript source is unavailable' });
         });
     });
-    root.use(['/v1/transcripts', '/api/v1/transcripts'], router);
+    root.use('/v1/transcripts', router);
+    root.use('/api/v1/transcripts', router);
     return root;
 }
 

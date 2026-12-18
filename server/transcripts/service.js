@@ -25,12 +25,13 @@ const LEGACY = /^legacy:([^:]+):(vod|clip):(\d+)$/;
 const SUBJECT = /^(usr|gst)_[0-9A-HJKMNP-TV-Z]{26}$/;
 const unavailable = (detail = 'The transcript source is unavailable') => Object.assign(new Error(detail), { status: 503, code: 'transcript.unavailable' });
 
-function defaultFetchTranscripts(appId, vodIds) {
+function defaultFetchTranscripts(appId, vodIds, options = {}) {
     const ids = [...new Set((vodIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))].slice(0, 50);
     if (!ids.length) return Promise.resolve({});
     const base = frames.APP_INTERNAL_URLS[appId];
     if (!base) throw unavailable('The owning app has no transcript source');
-    return fetch(`${String(base).replace(/\/+$/, '')}/api/chat-ai/vod-transcripts?ids=${ids.join(',')}`, { signal: AbortSignal.timeout(5000) })
+    const root = String(base).replace(/\/+$/, '');
+    return fetch(`${root}/api/chat-ai/vod-transcripts?ids=${ids.join(',')}`, { signal: AbortSignal.timeout(5000) })
         .then(async (res) => {
             if (!res.ok) throw unavailable();
             let body;
@@ -38,7 +39,38 @@ function defaultFetchTranscripts(appId, vodIds) {
             const tx = body && body.transcripts;
             if (!tx || typeof tx !== 'object') throw unavailable();
             return tx;
-        }, () => { throw unavailable(); });
+        }, () => { throw unavailable(); })
+        .then(async (tx) => {
+            // The public batch omits private VODs. For a verified caller who forwarded their Authorization header to
+            // Live, read each omitted Live VOD through Live's authorized VOD route (it applies the caller's own
+            // access); an unauthorised or missing one is omitted exactly as before.
+            const auth = typeof options.authorization === 'string' ? options.authorization.trim() : '';
+            if (appId !== 'live' || !/^Bearer [^ ,]+$/i.test(auth)) return tx;
+            const missing = ids.filter((id) => !tx[id]);
+            if (!missing.length) return tx;
+            await Promise.all(missing.map(async (id) => {
+                try {
+                    const res = await fetch(`${root}/api/vods/${id}`, {
+                        headers: { Authorization: auth, Accept: 'application/json' }, signal: AbortSignal.timeout(5000),
+                    });
+                    if (!res.ok) return;
+                    const body = await res.json();
+                    const vod = body && body.vod;
+                    if (!vod) return;
+                    let list = vod.ai_transcript_json;
+                    if (typeof list === 'string' && list) { try { list = JSON.parse(list); } catch { list = null; } }
+                    if (list && !Array.isArray(list) && Array.isArray(list.segments)) list = list.segments;
+                    const segments = (Array.isArray(list) ? list : []).map((s) => ({
+                        start: num(s && s.start) ?? 0, end: num(s && s.end) ?? 0, text: String((s && s.text) || '').trim(),
+                    })).filter((s) => s.text && s.end >= s.start);
+                    const text = segments.length ? segments.map((s) => s.text).join(' ')
+                        : (typeof vod.ai_transcript === 'string' ? vod.ai_transcript.trim() : '');
+                    if (!segments.length && !text) return;
+                    tx[id] = { transcript: text || null, segments, events: [] };
+                } catch { /* unauthorised or unreadable: omitted like the public batch */ }
+            }));
+            return tx;
+        });
 }
 
 const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
@@ -109,7 +141,10 @@ function samePlan(a, b) {
     if ((a.sourceObject && a.sourceObject.id) !== (b.sourceObject && b.sourceObject.id)) return false;
     const ap = a.parts || [], bp = b.parts || [];
     if (ap.length !== bp.length) return false;
-    for (let i = 0; i < ap.length; i++) if (ap[i].vodId !== bp[i].vodId || ap[i].startMs !== bp[i].startMs) return false;
+    for (let i = 0; i < ap.length; i++) {
+        if (ap[i].vodId !== bp[i].vodId || ap[i].objectId !== bp[i].objectId
+            || ap[i].startMs !== bp[i].startMs || (ap[i].durationMs || 0) !== (bp[i].durationMs || 0)) return false;
+    }
     return true;
 }
 
@@ -232,7 +267,11 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
         for (const p of r.parts) {
             const v = await database.get('SELECT id, app_id, object_id, visibility, is_public, clips_only, duration_seconds FROM vods WHERE id = ? AND app_id = ?', [Number(p.vod_id), recObj.app_id]);
             const s = await authorizeVodRow(recObj.app_id, v, principal, { forObject, role: 'source' });
-            parts.push({ vodId: s.vodId, startMs: Math.max(0, Math.round(num(p.start_ms) || 0)) });
+            const partDuration = num(p.duration_ms);
+            parts.push({
+                vodId: s.vodId, objectId: s.objectId, startMs: Math.max(0, Math.round(num(p.start_ms) || 0)),
+                durationMs: partDuration != null ? Math.max(0, Math.round(partDuration)) : s.durationMs,
+            });
         }
         return { appId: recObj.app_id, parts, durationMs: Math.max(0, Math.round(num(r.duration_ms) || 0)), sourceObject: recObj };
     }
@@ -258,19 +297,19 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
             }
             const v = await database.get('SELECT id, app_id, object_id, visibility, is_public, clips_only, duration_seconds FROM vods WHERE object_id = ? AND app_id = ?', [sourceObj.id, obj.app_id]);
             const s = await authorizeVodRow(obj.app_id, v, principal, { forObject: obj, role: 'source' });
-            return { kind: 'clip', appId: obj.app_id, parts: [{ vodId: s.vodId, startMs: 0 }], window, durationMs };
+            return { kind: 'clip', appId: obj.app_id, parts: [{ vodId: s.vodId, objectId: s.objectId, startMs: 0, durationMs: s.durationMs }], window, durationMs };
         }
         // A legacy clip with no clip_of edge: its clip row names the source VOD.
         const v = await database.get('SELECT id, app_id, object_id, visibility, is_public, clips_only, duration_seconds FROM vods WHERE id = ? AND app_id = ?', [Number(clipRow.vod_id), obj.app_id]);
         const s = await authorizeVodRow(obj.app_id, v, principal, { forObject: obj, role: 'source' });
-        return { kind: 'clip', appId: obj.app_id, parts: [{ vodId: s.vodId, startMs: 0 }], window, durationMs };
+        return { kind: 'clip', appId: obj.app_id, parts: [{ vodId: s.vodId, objectId: s.objectId, startMs: 0, durationMs: s.durationMs }], window, durationMs };
     }
 
     async function resolve(obj, principal) {
         const legacy = await legacyRow(obj);
         if (legacy && legacy.kind === 'vod') {
             const s = await authorizeVodRow(obj.app_id, legacy.row, principal, { forObject: obj });
-            return { kind: 'vod', appId: s.appId, parts: [{ vodId: s.vodId, startMs: 0 }], window: null, durationMs: s.durationMs };
+            return { kind: 'vod', appId: s.appId, parts: [{ vodId: s.vodId, objectId: s.objectId, startMs: 0, durationMs: s.durationMs }], window: null, durationMs: s.durationMs };
         }
         if (legacy && legacy.kind === 'clip') return await resolveClip(obj, legacy.row, principal);
         if (isRecordingObject(obj)) {
@@ -280,12 +319,12 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, d
         throw notFound();
     }
 
-    async function get(objectId, principal) {
+    async function get(objectId, principal, options = {}) {
         if (!OBJECT.test(String(objectId))) throw notFound();
         const obj = await authorizeRequested(objectId, principal);
         const src = await resolve(obj, principal);
         const ids = src.parts.map((p) => p.vodId);
-        const tx = await fetchTranscripts(src.appId, ids);
+        const tx = await fetchTranscripts(src.appId, ids, { principal, authorization: options && options.authorization || null });
         let segments = [], events = [];
         const maxMs = src.kind === 'recording' ? (src.durationMs || Infinity) : Infinity;
         for (const part of src.parts) {

@@ -288,6 +288,52 @@ const express = require('express');
     assert.ok(shareLookupCalls > 0);
     assert.strictEqual(calls.length, callsBeforeFail, 'a failed sharing lookup never queries the transcript source');
 
+    // Joined parts keep their immutable object id and playable bounds: a part duration edit during the read invalidates
+    // the stale captions instead of returning them.
+    const durationMutation = createTranscriptService({
+        fetchTranscripts: async (_appId, ids) => {
+            await db.run('UPDATE vods SET duration_seconds = duration_seconds + 5 WHERE id = ?', [v2]);
+            return Object.fromEntries(ids.map((id) => [id, source(id)]));
+        },
+    });
+    await assert.rejects(() => durationMutation.get(recObj, { type: 'anonymous' }), (e) => e.status === 404, 'a joined part bound edit invalidates stale captions');
+
+    // Real upstream path for an owner's private VOD: the public Live batch omits it, so the forwarded caller
+    // Authorization reaches Live's authorized VOD read; without it the private transcript stays unavailable.
+    {
+        const { defaultFetchTranscripts } = require('../server/transcripts/service');
+        const liveFrames = require('../server/thumbnails/live-frame-service');
+        const origUrl = liveFrames.APP_INTERNAL_URLS.live;
+        const origGlobalFetch = global.fetch;
+        liveFrames.APP_INTERNAL_URLS.live = 'https://live.internal';
+        const requests = [];
+        global.fetch = async (url, init = {}) => {
+            const u = String(url);
+            const headers = init.headers || {};
+            requests.push({ url: u, auth: headers.Authorization || headers.authorization || null });
+            if (u.includes('/api/chat-ai/vod-transcripts')) {
+                return { ok: true, json: async () => ({ transcripts: { [v1]: { segments: [{ start: 1, end: 2, text: 'Public line.' }], events: [] } } }) };
+            }
+            if (u.endsWith(`/api/vods/${priv}`)) {
+                if ((headers.Authorization || headers.authorization) === 'Bearer owner-token') {
+                    return { ok: true, json: async () => ({ vod: { ai_transcript_json: JSON.stringify([{ start: 1, end: 3, text: 'Owner private words.' }]) } }) };
+                }
+                return { ok: false, status: 404, json: async () => ({ error: 'Not found' }) };
+            }
+            return { ok: false, status: 404, json: async () => ({ error: 'Not found' }) };
+        };
+        try {
+            const realUpstream = createTranscriptService({ fetchTranscripts: defaultFetchTranscripts });
+            const owned = await realUpstream.get(privObj, { type: 'user', subject: OWNER }, { authorization: 'Bearer owner-token' });
+            assert.strictEqual(owned.text, 'Owner private words.', 'the authorized upstream path reaches the owner private transcript');
+            assert.ok(requests.some((r) => r.url === `https://live.internal/api/vods/${priv}` && r.auth === 'Bearer owner-token'), 'the caller authorization was forwarded to Live');
+            await assert.rejects(() => realUpstream.get(privObj, { type: 'user', subject: OWNER }), (e) => e.status === 503, 'without the forwarded authorization the private transcript is not invented');
+        } finally {
+            global.fetch = origGlobalFetch;
+            liveFrames.APP_INTERNAL_URLS.live = origUrl;
+        }
+    }
+
     await new Promise((res) => server.close(res));
     console.log('media transcripts: VOD/clip/recording transcripts, WebVTT/SubRip, current sharing policy and unavailable source ok');
 })().catch((err) => { console.error(err); process.exit(1); });
