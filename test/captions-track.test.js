@@ -75,6 +75,8 @@ const http = require('http');
     assert.strictEqual(captions.renderVtt([]), null, 'no cues, no track');
     assert.strictEqual(captions.cleanLang('pt-BR'), 'pt-BR');
     assert.strictEqual(captions.cleanLang('../../etc'), null, 'a path is not a language');
+    assert.strictEqual(captions.cleanLang('zh-Hant-TW'), 'zh-Hant-TW', 'a script+region tag is a real language (06:13)');
+    assert.strictEqual(captions.cleanLang('EN-gb'), 'en-GB', 'tags canonicalize the Intl way on both services');
 
     const db = require('../server/db/database');
     const pages = require('../server/public/pages');
@@ -85,6 +87,7 @@ const http = require('http');
     assert.ok(record.object_id, 'the vod row carries its media object id');
     tracks.set(`${record.object_id}|en`, { source_lang: 'en', segments: [{ from: 0, to: 2, text: 'Hello everyone' }] });
     tracks.set(`${record.object_id}|es`, { source_lang: 'en', segments: [{ from: 0, to: 2, text: 'Hello everyone', translation: 'Hola a todos' }] });
+    tracks.set(`${record.object_id}|zh-Hant-TW`, { source_lang: 'en', segments: [{ from: 0, to: 2, text: 'Hello everyone', translation: '大家好' }] });
 
     const priv = await db.createVod({ app_id: 'media', user_id: 3, title: 'Private captioned', visibility: 'private', duration_seconds: 60 });
     const privId = Number(priv.lastInsertRowid);
@@ -135,6 +138,13 @@ const http = require('http');
     assert.strictEqual(def.status, 200);
     assert.ok(def.body.includes('Hello everyone'), 'no lang asked serves the source track');
     assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=fr`)).status, 404, 'a language with no stored track answers 404');
+    // Script+region tags end to end (06:13): the stored zh-Hant-TW track serves its own
+    // bytes, and an invalid explicit tag fails closed instead of serving the default.
+    const zh = await get(`/v/${vodId}/captions.vtt?lang=zh-Hant-TW`);
+    assert.strictEqual(zh.status, 200, 'the zh-Hant-TW track serves');
+    assert.ok(zh.body.includes('大家好'), 'the zh-Hant-TW bytes serve under their own label');
+    assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=../../etc`)).status, 404, 'an invalid explicit tag fails closed, never the default track');
+    assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=zh-Hans-CN`)).status, 404, 'an unstored multi-subtag language 404s');
     assert.strictEqual((await get(`/v/999999/captions.vtt`)).status, 404, 'a missing item answers 404');
 
     // ── Private: nothing without the owner's session, forwarded to AI ──
@@ -154,7 +164,7 @@ const http = require('http');
 
     // ── Languages probe + page emit: exactly AI's languages, source default ──
     const langs = await captions.languagesForRecord('vod', record, { cookies: {}, app });
-    assert.deepStrictEqual(langs.map((e) => [e.lang, e.isDefault]), [['en', true], ['es', false]], `probe lists stored languages with the source default (${JSON.stringify(langs)})`);
+    assert.deepStrictEqual(langs.map((e) => [e.lang, e.isDefault]), [['en', true], ['es', false], ['zh-Hant-TW', false]], `probe lists stored languages with the source default (${JSON.stringify(langs)})`);
     const pageRecord = { id: vodId, app_id: 'media', title: 'Captioned upload', file_path: '/x/v.mp4', is_public: 1, visibility: 'public', duration_seconds: 60 };
     const withTracks = pages.renderWatchPage('vod', pageRecord, null, langs);
     assert.ok(withTracks.includes(`<track kind="subtitles" srclang="en" label="English" src="https://media.test/v/${vodId}/captions.vtt?lang=en" default>`), 'the source track element, default');
@@ -169,7 +179,7 @@ const http = require('http');
     assert.ok(clipRecord && clipRecord.object_id && clipRecord.object_id !== record.object_id, 'clip shares the numeric id, not the object id');
     tracks.set(`${clipRecord.object_id}|de`, { source_lang: 'de', segments: [{ from: 0, to: 1, text: 'Hallo' }] });
     assert.deepStrictEqual((await captions.languagesForRecord('clip', clipRecord, { cookies: {}, app })).map((e) => e.lang), ['de'], 'the clip probe sees only its own languages');
-    assert.deepStrictEqual((await captions.languagesForRecord('vod', record, { cookies: {}, app })).map((e) => e.lang), ['en', 'es'], 'the vod probe is uncontaminated');
+    assert.deepStrictEqual((await captions.languagesForRecord('vod', record, { cookies: {}, app })).map((e) => e.lang), ['en', 'es', 'zh-Hant-TW'], 'the vod probe is uncontaminated');
 
     // ── Object into moderation review (Review 6): only media_objects changes ──
     assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`)).status, 200, 'the vod translation serves (and warms the cache)');

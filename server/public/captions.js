@@ -147,9 +147,17 @@ function cookieToken(req) {
     return typeof token === 'string' && token.length > 0 && token.length < 4096 ? token : null;
 }
 
+// The one tag validator, end to end (06:13): Intl canonical form, shape-checked --
+// the same rule MediaHub's canonicalTag applies. Script+region tags (zh-Hant-TW) are
+// real stored languages on both sides; a one-subtag shape here made Media serve the
+// default track under a requested multi-subtag label.
 function cleanLang(v) {
-    const s = String(v || '');
-    return /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$/.test(s) ? s : null;
+    const raw = String(v || '').trim();
+    if (!raw || raw.length > 35) return null;
+    try {
+        const [c] = Intl.getCanonicalLocales(raw);
+        return c && /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(c) ? c : null;
+    } catch { return null; }
 }
 
 function aiBase() {
@@ -255,7 +263,7 @@ async function languagesForRecord(kind, record, req) {
     const raw = data && Array.isArray(data.langs) ? data.langs : [];
     const langs = raw
         .filter((e) => e && cleanLang(e.lang))
-        .map((e) => ({ lang: e.lang, label: langLabel(e.lang), isDefault: false }));
+        .map((e) => ({ lang: cleanLang(e.lang), label: langLabel(e.lang), isDefault: false }));
     if (langs.length) {
         const source = raw.find((e) => e && e.lang === e.source_lang);
         const def = langs.find((e) => source && e.lang === source.lang) || langs[0];
@@ -285,7 +293,11 @@ async function handle(kind, req, res) {
     // that leaves the legacy row and share untouched still closes the captions.
     if (await objectBlocksAnon(record, gate.ownerAccess, gate.audience)) return notFound(res);
 
+    const langAsk = req.query && req.query.lang != null && String(req.query.lang) !== '';
     let lang = cleanLang(req.query && req.query.lang);
+    // Fail closed on an invalid EXPLICIT tag (06:13): never serve the default track
+    // under a label the viewer did not get. No ask at all still serves the source.
+    if (langAsk && !lang) return notFound(res);
     const mayUseCache = gate.audience === 'public' && anonymousEligible(req);
     const cacheKeyFor = (l) => `${record.object_id}:${l}`;
     if (!lang) {
