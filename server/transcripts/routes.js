@@ -173,6 +173,36 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
             return http.sendProblem(res, 503, 'transcript.unavailable', { detail: 'The transcript source is unavailable' });
         });
     });
+    // Translated captions (plan-media-brain §3): one stored target-language track for this canonical object, under the
+    // same access, sharing, source-plan and post-await revalidation rules as the transcript document. JSON is the
+    // normalised transcript shape in the target language; `.vtt` / `?format=vtt` and `.srt` return captions.
+    router.get('/:objectId/translations/:lang', (req, res, next) => {
+        Promise.resolve().then(async () => {
+            const objectId = String(req.params.objectId || '');
+            if (!OBJECT_ID.test(objectId)) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Translation not found' });
+            let raw = String(req.params.lang || '');
+            let ext = null;
+            const m = /^(.+)\.(vtt|srt)$/i.exec(raw);
+            if (m) { raw = m[1]; ext = m[2].toLowerCase(); }
+            const asked = ext || (['vtt', 'srt'].includes(String(req.query.format || '')) ? String(req.query.format) : 'json');
+            const reading = await readerFor(req, res);
+            if (!reading) return;
+            const { actor, viewer } = reading;
+            const doc = await service.translation(objectId, raw, actor, {
+                authorization: req.get('Authorization') || null, viewer: viewer ? viewer.subject : null,
+            });
+            if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
+            if (asked === 'vtt') return res.type('text/vtt; charset=utf-8').set('X-Content-Type-Options', 'nosniff').send(formatVtt(doc));
+            if (asked === 'srt') return res.type('application/x-subrip; charset=utf-8').set('X-Content-Type-Options', 'nosniff').send(formatSrt(doc));
+            return res.json(doc);
+        }).catch((err) => {
+            if (res.headersSent) return next(err);
+            if (err && err.status === 400) return http.sendProblem(res, 400, err.code || 'input.invalid', { detail: err.message || 'Invalid request' });
+            if (err && err.status === 401) return http.sendProblem(res, 401, 'token.invalid', { detail: 'A verified caller is required' });
+            if (err && [403, 404].includes(err.status)) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Translation not found' });
+            return http.sendProblem(res, 503, 'transcript.unavailable', { detail: 'The translation source is unavailable' });
+        });
+    });
     // Sound descriptions alone (plan-media-brain §3): the same access rules, source rechecks and clip/recording
     // windows as the transcript document, without speech segments/text.
     const audio = express.Router();
