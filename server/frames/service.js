@@ -614,6 +614,9 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                     return result;
                 }
             } catch (err) {
+                // A definitive denial (revoked access, gone source or changed generation) from the warm recheck is
+                // final; never send it through the cold rebuild queue.
+                if (err && (err.status === 403 || err.status === 404 || err.status === 410)) throw err;
                 if (warmAbandoned || Date.now() >= deadline || (err && err.code === 'frames.unavailable' && /work budget/.test(String(err.message || '')))) throw budgetError();
                 /* cold work below decides the answer within the same deadline */
             } finally {

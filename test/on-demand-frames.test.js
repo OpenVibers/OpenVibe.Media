@@ -631,6 +631,36 @@ const jwt = require('jsonwebtoken');
             }
         }
 
+        // A definitive denial during the warm recheck is preserved instead of falling through to the cold queue.
+        {
+            const denyVod = await mk('Warm denial frames', 'public');
+            const realAccess = require('../server/timelines/access');
+            let objectCalls = 0, denyAt = 0;
+            const wrappedAccess = { ...realAccess, objectFor: async (...args) => {
+                objectCalls++;
+                if (denyAt && objectCalls >= denyAt) throw new Error('access denied');
+                return await realAccess.objectFor(...args);
+            } };
+            const service = createFrameService({ objectAccess: wrappedAccess, deriveJobs: realDerive });
+            const app18 = require('express')();
+            app18.use(createRoutes({ service }));
+            const server18 = http.createServer(app18).listen(0);
+            if (!server18.listening) await new Promise((ok) => server18.once('listening', ok));
+            const base18 = `http://127.0.0.1:${server18.address().port}`;
+            try {
+                const warm = await fetch(`${base18}/v1/frames/${denyVod.objId}?at_ms=0`);
+                assert.strictEqual(warm.status, 200);
+                objectCalls = 0;
+                denyAt = 2;   // preflight authorize succeeds; the warm recheck is denied
+                const strip = await fetch(`${base18}/v1/frames/${denyVod.objId}/strip?from_ms=0&to_ms=4000&limit=1`);
+                assert.strictEqual(strip.status, 404, 'a warm recheck denial is not retried through the cold queue');
+                assert.strictEqual((await strip.json()).code, 'resource.not_found');
+                assert.strictEqual(objectCalls, 2, 'no cold recheck ran after the warm denial');
+            } finally {
+                await new Promise((ok) => server18.close(ok));
+            }
+        }
+
         // A failed active-state lookup withholds cold output instead of treating the recording as closed.
         {
             const lookupVod = await mk('Lookup fail frames', 'public');
