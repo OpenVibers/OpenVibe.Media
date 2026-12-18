@@ -179,7 +179,21 @@ const dataServer = http.createServer((req, res) => {
         await h.eventually(async () => { const ct = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`); if (!(ct > 3.5 && ct < 5.5)) throw new Error(`currentTime ${ct}`); }, { timeout: 10000 });
         const landed = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`);
         assert.ok(landed > 3.5 && landed < 5.5, `the ?t=4 landing seeks to about 4 s (${landed.toFixed(2)}s)`);
-        console.log('✅ watch timeline browser: bar mounts from the row, paused still, playing sheet once, scrub seeks, M27 gap chip');
+
+        // Explicit ranges: [] stays empty (04:20/04:25): a six-second gap must not paint
+        // as six seekable seconds. Absent ranges still fall back to the full paint.
+        const rangeWidth = () => page.evaluate(`(() => { const t = document.querySelector('.ovtl-track'); const tw = t.getBoundingClientRect().width;
+            let w = 0; for (const d of t.querySelectorAll('.ovtl-seg.is-range')) w += d.getBoundingClientRect().width; return tw ? w / tw : -1; })()`);
+        framesIx.ranges = [];
+        framesIx.gaps = [{ from_ms: 0, to_ms: 6000, reason: 'restart' }];
+        await page.goto(`${base}/v/42`);
+        await h.eventually(async () => page.evaluate(`!!document.querySelector('.ovtl-track')`), { timeout: 15000 });
+        await h.eventually(async () => { const w = await rangeWidth(); if (!(w < 0.02)) throw new Error(`seekable width ${w}`); }, { timeout: 10000 });
+        delete framesIx.ranges;
+        await page.goto(`${base}/v/42`);
+        await h.eventually(async () => page.evaluate(`!!document.querySelector('.ovtl-track')`), { timeout: 15000 });
+        await h.eventually(async () => { const w = await rangeWidth(); if (!(w > 0.9)) throw new Error(`fallback width ${w}`); }, { timeout: 10000 });
+        console.log('✅ watch timeline browser: bar mounts from the row, paused still, playing sheet once, scrub seeks, M27 gap chip, explicit empty ranges stay empty');
     } finally {
         await browser.close().catch(() => {});
         fs.rmSync(tmpDir, { recursive: true, force: true });

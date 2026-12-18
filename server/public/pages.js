@@ -171,7 +171,10 @@ const TIMELINE_BAR_SCRIPT = `<script>
                 .then(function (r) { return r.ok ? r.json() : null; })
                 .then(function (body) {
                     if (!body) return;
-                    if (Array.isArray(body.ranges) && body.ranges.length) {
+                    // An explicit ranges: [] stays empty (04:20): the timeline reports
+                    // nothing watchable, so the whole recording is a gap -- only an
+                    // ABSENT ranges field falls back to the full-duration paint.
+                    if (Array.isArray(body.ranges)) {
                         serverRanges = body.ranges.map(function (r) {
                             return { from: r.from_ms != null ? +r.from_ms : +r.from, to: r.to_ms != null ? +r.to_ms : +r.to };
                         }).filter(function (r) { return Number.isFinite(r.from) && Number.isFinite(r.to) && r.to > r.from; });
