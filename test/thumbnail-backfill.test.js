@@ -139,7 +139,7 @@ const { spawnSync } = require('child_process');
         await db.run(`INSERT INTO media_jobs (id, app_id, job_type, status, params, result, attempts, max_attempts)
             VALUES (?, 'live', 'thumbnail.regenerate', 'succeeded', ?, ?, 1, 2)`,
             [`mjob_test_skip_orig_${orig}`, JSON.stringify({ kind: 'vod', id: orig }),
-                JSON.stringify({ skipped: true, reason: 'media_unavailable', message: 'The media file is too small to hold a picture (526 bytes)', kind: 'vod', id: orig, source_id: orig, source_sig: `${orig}:file:526` })]);
+                JSON.stringify({ skipped: true, reason: 'media_unavailable', message: 'The media file is too small to hold a picture (526 bytes)', kind: 'vod', id: orig, source_id: orig, source_sig: `${orig}:file:526:1:100:100` })]);
         const sibFile = path.join(process.env.VOD_PATH, 'skip-tiny-sibling.webm');
         fs.writeFileSync(sibFile, Buffer.alloc(4096, 8));
         fs.writeFileSync(path.join(THUMB_DIR, 'vod-sib-picture2.jpg'), Buffer.from('picture'));
@@ -148,10 +148,10 @@ const { spawnSync } = require('child_process');
         await db.run("INSERT INTO media_recordings (object_id, app_id, group_key) VALUES (?, 'live', 'backfill-skip-tied-source')", [rec2]);
         await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, 1, ?, 0, 0)', [rec2, orig]);
         await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, 2, ?, 0, 0)', [rec2, sib]);
-        const oldSkip = { status: 'succeeded', result: { skipped: true, reason: 'media_unavailable', source_id: orig, source_sig: `${orig}:file:526` } };
-        assert.strictEqual(jobs.dueAt(oldSkip, sib, `${sib}:file:4096`), 0, 'a different usable source clears the old skip');
-        assert.strictEqual(jobs.dueAt(oldSkip, orig, `${orig}:file:526`), Infinity, 'the same failed source stays skipped');
-        assert.strictEqual(jobs.dueAt(oldSkip, orig, `${orig}:file:4096`), 0, 'a healthy replacement on the same row clears the old skip');
+        const oldSkip = { status: 'succeeded', result: { skipped: true, reason: 'media_unavailable', source_id: orig, source_sig: `${orig}:file:526:1:100:100` } };
+        assert.strictEqual(jobs.dueAt(oldSkip, sib, `${sib}:file:4096:2:200:200`), 0, 'a different usable source clears the old skip');
+        assert.strictEqual(jobs.dueAt(oldSkip, orig, `${orig}:file:526:1:100:100`), Infinity, 'the same failed source stays skipped');
+        assert.strictEqual(jobs.dueAt(oldSkip, orig, `${orig}:file:526:2:200:200`), 0, 'a same-length replacement on the same row clears the old skip');
         const skipSweep = await jobs.sweepMissing({ appId: 'live', now: Date.now(), limit: 10 });
         assert.ok(skipSweep.queued >= 1, `the usable sibling reopens the recording (${JSON.stringify(skipSweep)})`);
         const queuedAgain = await db.get("SELECT status FROM media_jobs WHERE app_id = 'live' AND job_type = 'thumbnail.regenerate' AND status = 'queued' AND params::jsonb ->> 'id' = ?", [String(orig)]);

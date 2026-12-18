@@ -64,7 +64,7 @@ const express = require('express');
         assert.strictEqual((await queue.get(tinyRes.body.job_id)).status, 'succeeded');
         const tinySkip = queue.parseJson((await queue.get(tinyRes.body.job_id)).result, {});
         assert.strictEqual(tinySkip.source_id, tiny, 'the skip names the source that was unusable');
-        assert.strictEqual(tinySkip.source_sig, `${tiny}:file:526`, 'and what was checked for it');
+        assert.match(tinySkip.source_sig, new RegExp(`^${tiny}:file:526:\\d+:\\d+:\\d+$`), 'and the file identity that was checked');
         // An audio-only recording (a browser broadcast with no camera; VODs 5718 and 5721 on 2026-10-12) has no frame,
         // but it is not a failure any more: the job makes the streamer's avatar card and marks the row audio_only (R4).
         if (require('child_process').spawnSync('ffmpeg', ['-version']).status === 0) {
@@ -185,6 +185,18 @@ const express = require('express');
                 thumbs.hasVideoStream = realHas;
                 thumbs.generateVodThumbnail = realGen;
             }
+            // Replacing a failed source with a different file of the same length is still a new source for the skip fingerprint.
+            const hopFile = path.join(V, 'same-length-source.webm');
+            fs.writeFileSync(hopFile, Buffer.alloc(526, 9));
+            const hop = Number((await db.run(`INSERT INTO vods (app_id, title, file_path, file_size, is_public, visibility, health_status)
+                VALUES ('live', 't', ?, 526, 1, 'public', 'ok') RETURNING id`, [hopFile])).lastInsertRowid);
+            const hopSig1 = (await thumbJob.checkSource('live', 'vod', hop)).sourceSig;
+            await new Promise((r) => setTimeout(r, 10));
+            fs.writeFileSync(hopFile, Buffer.alloc(526, 10));
+            const hopSig2 = (await thumbJob.checkSource('live', 'vod', hop)).sourceSig;
+            assert.notStrictEqual(hopSig2, hopSig1, 'a same-length replacement changes the source identity');
+            const hopSkip = { status: 'succeeded', result: { skipped: true, reason: 'media_unavailable', source_id: hop, source_sig: hopSig1 } };
+            assert.strictEqual(thumbJob.dueAt(hopSkip, hop, hopSig2), 0, 'a same-length replacement clears the old skip');
         }
         // A presign/storage failure is temporary: the job fails retryably (not a permanent skip), and succeeds once storage answers.
         {

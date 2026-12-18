@@ -58,14 +58,22 @@ function fileSize(file) {
     try { const st = fs.statSync(file); return st.isFile() ? st.size : 0; } catch { return 0; }
 }
 const fileUsable = (file) => fileSize(file) > 0;
-/** What was actually checked for a source: row id, kind, and known bytes. Lets a healed replacement clear an old skip. */
+/** The identity of the bytes on disk (not just their length), so a same-size replacement is a new source. */
+function fileFingerprint(file) {
+    try {
+        const st = fs.statSync(file, { bigint: true });
+        if (!st.isFile()) return 'none';
+        return `${st.size}:${st.ino}:${st.mtimeNs}:${st.ctimeNs}`;
+    } catch { return 'none'; }
+}
+/** What was actually checked for a source: row, kind, and the file or stored copy. Lets a healed replacement clear an old skip. */
 function fingerprint(resolved, row) {
     if (!row || row.id == null) return null;
     const id = Number(row.id);
     const src = resolved && resolved.source;
     if (!src) return `${id}:none:0`;
-    const size = src.kind === 'file' ? fileSize(src.value) : (Number(row.file_size) || 0);
-    return `${id}:${src.kind || ''}:${size}`;
+    if (src.kind === 'file') return `${id}:file:${fileFingerprint(src.value)}`;
+    return `${id}:${src.kind || ''}:${String(row.storage_provider || '')}:${String(row.storage_key || '')}:${Number(row.file_size) || 0}`;
 }
 /** The usable source for a thumbnail: the row's own file/remote copy, or a surviving part of the same recording. */
 async function resolveSource(kind, row, target, virtual) {
