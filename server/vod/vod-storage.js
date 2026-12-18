@@ -576,7 +576,7 @@ async function resolveMediaSource(vod) {
     if (fs.existsSync(local)) return { kind: 'file', value: local };
     if (isRemote(vod)) {
         const plan = await resolvePlayback(vod);
-        if (plan?.kind === 'redirect') return { kind: 'url', value: plan.url };
+        if (plan?.kind === 'redirect') return { kind: 'url', value: plan.url, provider: plan.provider || providerOf(vod) };
     }
     return null;
 }

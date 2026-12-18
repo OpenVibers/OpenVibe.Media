@@ -66,14 +66,26 @@ function fileFingerprint(file) {
         return `${st.size}:${st.ino}:${st.mtimeNs}:${st.ctimeNs}`;
     } catch { return 'none'; }
 }
-/** What was actually checked for a source: row, kind, and the file or stored copy. Lets a healed replacement clear an old skip. */
-function fingerprint(resolved, row) {
+/** What was actually checked for a source: row, kind, and the file or stored object version. Lets a healed or replaced
+ *  source clear an old skip. A remote copy is identified by its provider ETag/version (a same-key, same-size replacement
+ *  changes it), falling back to the resolved path when the provider cannot be asked. */
+async function fingerprint(resolved, row) {
     if (!row || row.id == null) return null;
     const id = Number(row.id);
     const src = resolved && resolved.source;
     if (!src) return `${id}:none:0`;
     if (src.kind === 'file') return `${id}:file:${fileFingerprint(src.value)}`;
-    return `${id}:${src.kind || ''}:${String(row.storage_provider || '')}:${String(row.storage_key || '')}:${Number(row.file_size) || 0}`;
+    const storage = require('../vod/vod-storage');
+    const provider = String(src.provider || row.storage_provider || 'local').toLowerCase();
+    const key = row.storage_key ? String(row.storage_key) : (provider !== 'local' ? storage.keyForVod(row) : '');
+    let version = '';
+    if (provider !== 'local' && key && typeof storage.headObject === 'function') {
+        try { const head = await storage.headObject(provider, key); if (head) version = `${head.etag != null ? String(head.etag) : ''}:${Number(head.size) || 0}`; } catch { /* fall back to the path/size */ }
+    }
+    if (!version && src.value) {
+        try { version = `path:${new URL(String(src.value)).pathname}`; } catch { /* keep the recorded size */ }
+    }
+    return `${id}:${src.kind || ''}:${provider}:${key}:${version || `size:${Number(row.file_size) || 0}`}`;
 }
 /** The usable source for a thumbnail: the row's own file/remote copy, or a surviving part of the same recording. */
 async function resolveSource(kind, row, target, virtual) {
@@ -131,7 +143,7 @@ async function checkSource(appId, kind, id) {
         if (!target) return { ok: false, message: `The clip's recording (vod ${row.vod_id}) is gone` };
     }
     const resolved = await resolveSource(kind, row, target, virtual);
-    if (resolved) return { ok: true, source: resolved.source, sourceId: resolved.row && resolved.row.id != null ? Number(resolved.row.id) : null, sourceSig: fingerprint(resolved, resolved.row) };
+    if (resolved) return { ok: true, source: resolved.source, sourceId: resolved.row && resolved.row.id != null ? Number(resolved.row.id) : null, sourceSig: await fingerprint(resolved, resolved.row) };
     if (target.health_status === 'zero_byte') return { ok: false, message: 'The recording is empty (0 bytes)' };
     if (target.health_status === 'missing_file') return { ok: false, message: 'The recording is missing' };
     const localPath = kind === 'clip' && !virtual ? (row.file_path || null) : (target.file_path || null);
@@ -163,7 +175,7 @@ async function runInner(job) {
     if (!row) throw new JobError('not_found', `${kind} ${id} not found`, { permanent: true });
     const thumbService = require('../thumbnails/thumbnail-service');
     let failedSourceId = row && row.id != null ? Number(row.id) : null;
-    let failedSourceSig = fingerprint(null, row);
+    let failedSourceSig = await fingerprint(null, row);
     const unavailable = (message) => {
         const err = new JobError('media_unavailable', message, { permanent: true, status: 404 });
         err.sourceId = failedSourceId;
@@ -187,7 +199,7 @@ async function runInner(job) {
     const resolved = await resolveSource(kind, row, virtual ? recording : row, virtual);
     const sourceRow = resolved ? resolved.row : recording;
     if (sourceRow && sourceRow.id != null) failedSourceId = Number(sourceRow.id);
-    failedSourceSig = fingerprint(resolved, sourceRow || row);
+    failedSourceSig = await fingerprint(resolved, sourceRow || row);
     if (sourceRow && ['zero_byte', 'missing_file'].includes(sourceRow.health_status)) {
         throw unavailable(`The ${sourceRow === recording ? 'recording' : 'source part'} is ${sourceRow.health_status === 'zero_byte' ? 'empty (0 bytes)' : 'missing'}`);
     }
@@ -313,11 +325,14 @@ function dueAt(last, sourceId = null, sourceSig = null) {
     // A skip is tied to the source that was unusable, not the whole recording: a sibling, or a healed replacement, that
     // becomes usable later is checked.
     if (skippedUnavailable) {
+        // An entry from before provenance was recorded is revalidated once (bounded by the sweep's batch/candidate
+        // window); its new result carries the source identity, so a genuinely dead source then stays skipped.
         const failed = result && result.source_id != null ? Number(result.source_id) : null;
-        if (failed == null || sourceId == null) return Infinity;
-        if (Number(sourceId) !== failed) return 0;
         const failedSig = result && result.source_sig != null ? String(result.source_sig) : null;
-        if (failedSig && sourceSig && failedSig !== String(sourceSig)) return 0;
+        if (failed == null || failedSig == null) return 0;
+        if (sourceId == null) return Infinity;
+        if (Number(sourceId) !== failed) return 0;
+        if (sourceSig != null && failedSig !== String(sourceSig)) return 0;
         return Infinity;
     }
     const at = dbTimeMs(last.created_at);

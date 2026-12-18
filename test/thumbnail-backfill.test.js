@@ -152,6 +152,8 @@ const { spawnSync } = require('child_process');
         assert.strictEqual(jobs.dueAt(oldSkip, sib, `${sib}:file:4096:2:200:200`), 0, 'a different usable source clears the old skip');
         assert.strictEqual(jobs.dueAt(oldSkip, orig, `${orig}:file:526:1:100:100`), Infinity, 'the same failed source stays skipped');
         assert.strictEqual(jobs.dueAt(oldSkip, orig, `${orig}:file:526:2:200:200`), 0, 'a same-length replacement on the same row clears the old skip');
+        assert.strictEqual(jobs.dueAt({ status: 'succeeded', result: { skipped: true, reason: 'media_unavailable' } }, orig), 0, 'a legacy skip without provenance is revalidated once');
+        assert.strictEqual(jobs.dueAt({ status: 'succeeded', result: { skipped: true, reason: 'media_unavailable', source_id: orig } }, orig), 0, 'a legacy skip without a fingerprint is revalidated once');
         const skipSweep = await jobs.sweepMissing({ appId: 'live', now: Date.now(), limit: 10 });
         assert.ok(skipSweep.queued >= 1, `the usable sibling reopens the recording (${JSON.stringify(skipSweep)})`);
         const queuedAgain = await db.get("SELECT status FROM media_jobs WHERE app_id = 'live' AND job_type = 'thumbnail.regenerate' AND status = 'queued' AND params::jsonb ->> 'id' = ?", [String(orig)]);

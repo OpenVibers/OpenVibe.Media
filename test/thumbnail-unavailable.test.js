@@ -197,6 +197,22 @@ const express = require('express');
             assert.notStrictEqual(hopSig2, hopSig1, 'a same-length replacement changes the source identity');
             const hopSkip = { status: 'succeeded', result: { skipped: true, reason: 'media_unavailable', source_id: hop, source_sig: hopSig1 } };
             assert.strictEqual(thumbJob.dueAt(hopSkip, hop, hopSig2), 0, 'a same-length replacement clears the old skip');
+            // A remote object's identity includes its provider ETag/version; a same-key, same-size replacement is new.
+            const storage = require('../server/vod/vod-storage');
+            const realResolve = storage.resolveMediaSource, realHead = storage.headObject;
+            try {
+                const remoteRowId = Number((await db.run(`INSERT INTO vods (app_id, title, file_path, file_size, is_public, visibility, health_status, storage_provider, storage_key)
+                    VALUES ('live', 't', ?, 2048, 1, 'public', 'ok', 'r2', 'vods/remote-etag.webm') RETURNING id`, [path.join(V, 'remote-etag-gone.webm')])).lastInsertRowid);
+                storage.resolveMediaSource = async () => ({ kind: 'url', value: 'https://r2.example/vods/remote-etag.webm?sig=1', provider: 'r2' });
+                storage.headObject = async () => ({ size: 2048, etag: '"v1"' });
+                const remSig1 = (await thumbJob.checkSource('live', 'vod', remoteRowId)).sourceSig;
+                storage.headObject = async () => ({ size: 2048, etag: '"v2"' });
+                const remSig2 = (await thumbJob.checkSource('live', 'vod', remoteRowId)).sourceSig;
+                assert.match(String(remSig1), /"v1":2048/, 'the remote fingerprint carries the ETag and size');
+                assert.notStrictEqual(remSig2, remSig1, 'a same-size remote replacement changes the ETag identity');
+                const remSkip = { status: 'succeeded', result: { skipped: true, reason: 'media_unavailable', source_id: remoteRowId, source_sig: remSig1 } };
+                assert.strictEqual(thumbJob.dueAt(remSkip, remoteRowId, remSig2), 0, 'a remote ETag replacement clears the old skip');
+            } finally { storage.resolveMediaSource = realResolve; storage.headObject = realHead; }
         }
         // A presign/storage failure is temporary: the job fails retryably (not a permanent skip), and succeeds once storage answers.
         {
