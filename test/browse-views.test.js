@@ -59,6 +59,7 @@ const express = require('express');
         assert.ok(gridCard.includes('2 views'), 'VOD card shows its public view count (2), not the watched count');
         assert.ok(!/watched|people|engaged|data-ov-views-real/.test(gridCard), 'the public grid card exposes no real watch data');
         assert.ok(!/data-ov-views-real/.test(r.body), 'no real numbers on the public index');
+        assert.ok(!r.body.includes('browse-watch-session-9876543210'), 'the seeded real watch session id is absent from the complete public grid response');
 
         r = await get('/?tab=clips');
         assert.ok(r.body.includes('data-ov-view="media:clip:11"'), 'clip card ref');
@@ -81,6 +82,7 @@ const express = require('express');
         assert.ok(railCard.includes('2 views'), 'home rail card shows the public count (2)');
         assert.ok(!/watched|people|engaged|data-ov-views-real/.test(railCard), 'home rail exposes no real watch data');
         assert.ok(!/data-ov-views-real/.test(r.body), 'home rail has no real attributes');
+        assert.ok(!r.body.includes('browse-watch-session-9876543210'), 'the seeded real watch session id is absent from the complete home rail response');
         console.log('browse-views: cards send view refs and show public counts (videos, clips, files, assets), home rail included');
     } finally {
         server.close();
