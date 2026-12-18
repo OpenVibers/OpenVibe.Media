@@ -173,6 +173,12 @@ const dataServer = http.createServer((req, res) => {
         // The page's own calls to openvibe.network fail CORS from 127.0.0.1 in this harness; they are not the bar's errors.
         const errors = page.state.errors.map((e) => e.text).filter((t) => !/404|favicon|openvibe\.network|ERR_FAILED/i.test(t));
         assert.deepStrictEqual(errors, [], `no page errors (${errors.join('; ')})`);
+        // A shared ?t= link seeks on landing (02:37): fresh page at t=4 of the 6 s fixture.
+        await page.goto(`${base}/v/42?t=4`);
+        await h.eventually(async () => page.evaluate(`!!document.querySelector('.ovtl-track')`), { timeout: 15000 });
+        await h.eventually(async () => { const ct = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`); if (!(ct > 3.5 && ct < 5.5)) throw new Error(`currentTime ${ct}`); }, { timeout: 10000 });
+        const landed = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`);
+        assert.ok(landed > 3.5 && landed < 5.5, `the ?t=4 landing seeks to about 4 s (${landed.toFixed(2)}s)`);
         console.log('✅ watch timeline browser: bar mounts from the row, paused still, playing sheet once, scrub seeks, M27 gap chip');
     } finally {
         await browser.close().catch(() => {});

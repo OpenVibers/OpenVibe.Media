@@ -134,7 +134,7 @@ const ready = (async () => {
     // which no-ops while disabled.
     let indexnow;
     try {
-        indexnow = createIndexNow({ host: config.publicUrl, key: config.indexnow.key });
+        indexnow = createIndexNow({ host: config.publicUrl, key: config.indexnow.key, cooldownMs: 0 }); // transitions are rare; the sitemap pings on each indexable one (02:37)
     } catch (err) {
         console.warn(`[IndexNow] disabled: ${err.message}`);
         indexnow = createIndexNow({ host: config.publicUrl, key: '' });

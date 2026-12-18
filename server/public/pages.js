@@ -125,7 +125,10 @@ const TIMELINE_BAR_SCRIPT = `<script>
             if (!tl) {
                 // M29: resume keyed to the broadcast (the timeline object id), not the part; a shared
                 // ?t= link still wins over the remembered place.
-                var hasT = /[?&]t=/.test(location.search);
+                var tRaw = null;
+                try { tRaw = new URLSearchParams(location.search).get('t'); } catch (e) { /* no t */ }
+                var tSecs = tRaw == null ? NaN : parseFloat(tRaw);
+                var hasT = Number.isFinite(tSecs) && tSecs >= 0;
                 var bcMatch = /\\/timelines\\/([^/?#]+)/.exec(framesUrl || '');
                 var createOpts = {
                     mode: 'vod',
@@ -142,9 +145,18 @@ const TIMELINE_BAR_SCRIPT = `<script>
                     },
                 };
                 if (bcMatch) createOpts.broadcastId = decodeURIComponent(bcMatch[1]);
-                if (hasT) createOpts.position = (video.currentTime || 0) * 1000;
+                if (hasT) createOpts.position = Math.min(tSecs * 1000, durationMs);
                 tl = window.OpenVibeTimeline.create(bar, createOpts);
                 tl.bindVideo(video, { startMs: 0 });
+                // A shared ?t= link seeks on landing (02:37): the search param is not a
+                // media fragment, so nothing else ever applies it. Before metadata a
+                // seek throws (and the first ensureTl may run that early), so it waits
+                // for loadedmetadata when it has to.
+                if (hasT) {
+                    var seekT = function () { try { video.currentTime = Math.min(tSecs, Number.isFinite(video.duration) && video.duration > 0 ? video.duration : tSecs); } catch (e) { /* still settling */ } };
+                    if (video.readyState >= 1) seekT();
+                    else video.addEventListener('loadedmetadata', seekT, { once: true });
+                }
                 if (!hasT && tl.position() > (video.currentTime || 0) * 1000 + 1000 && tl.position() < durationMs - 2000) {
                     try { video.currentTime = tl.position() / 1000; } catch (e) { /* metadata still settling */ }
                 }

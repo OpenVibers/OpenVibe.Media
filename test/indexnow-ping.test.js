@@ -31,7 +31,7 @@ const http = require('http');
     // The client booted in server/index.js, with a fetch that records the POST instead of sending it.
     const posts = [];
     const client = createIndexNow({
-        host: 'media.test', key: 'mediaIndexNowKey123',
+        host: 'media.test', key: 'mediaIndexNowKey123', cooldownMs: 0,   // as booted: every indexable transition pings
         fetch: async (_url, init) => { posts.push(JSON.parse(init.body)); return { status: 200 }; },
     });
     notify.use(client);
