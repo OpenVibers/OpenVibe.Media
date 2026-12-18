@@ -173,6 +173,15 @@ const { spawnSync } = require('child_process');
             const g2 = await waitFor(async () => { const j = await queue.get(gj.body.job.id); return j && j.attempts >= 2 && j.status === 'queued' && j.error_code === 'segment_unreadable' ? j : null; });
             assert.ok(g2, 'attempt 2 fails the same way instead of publishing its placeholders as decoded');
             assert.ok(!(await model.getVariant(garbObj, 'sprite')), 'no all-placeholder sprite was adopted');
+
+            // The placeholders were not mistaken for recovered frames (09:32): a decode
+            // that writes no new frame (ffmpeg can exit 0 into a garbage tail) must not
+            // clear a black mark. Every slot stays black-marked, none decoded, no temps.
+            const gdir = require('../server/jobs/derive').workDir(gj.body.job.id);
+            const gcount = spriteLayout(6, { frames: 4, columns: 2, tile_width: 160 }).count;
+            assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(gdir, 'black-tiles.json'), 'utf8')), [...Array(gcount).keys()], 'black marks survive the retry');
+            assert.ok(!fs.existsSync(path.join(gdir, 'decoded-tiles.json')) || JSON.parse(fs.readFileSync(path.join(gdir, 'decoded-tiles.json'), 'utf8')).length === 0, 'no slot marked decoded by a phantom recovery');
+            assert.ok(!fs.readdirSync(gdir).some((n) => n.includes('.try.')), 'no decode temp files left behind');
         }
         // The seek path gates the same way (08:58): a source ffmpeg cannot read at all fails
         // instead of publishing an all-black sheet.

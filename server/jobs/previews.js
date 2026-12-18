@@ -176,6 +176,25 @@ function saveDecoded(dir, decoded) {
 function markDecoded(dir, decoded, i) { decoded.add(i); saveDecoded(dir, decoded); }
 function clearDecoded(dir, decoded, i) { if (decoded.delete(i)) saveDecoded(dir, decoded); }
 
+/** A retry's decode target (09:32): ffmpeg can exit 0 yet write nothing when the seek
+ *  lands in a garbage tail, leaving the old black checkpoint byte-for-byte in place. So a
+ *  retry decodes to a fresh temp file and the checkpoint is replaced only by a newly
+ *  written nonempty frame -- an exit code alone never "recovers" a placeholder. */
+const tryFrame = (frame) => `${frame}.try.jpg`;   // keeps the .jpg ending ffmpeg picks the muxer by
+function freshTry(frame) {
+    const tmp = tryFrame(frame);
+    try { fs.unlinkSync(tmp); } catch { /* nothing stale */ }
+    return tmp;
+}
+function takeFrame(tmp, frame) {
+    try {
+        if (fs.statSync(tmp).size <= 0) return false;
+        fs.renameSync(tmp, frame);
+        return true;
+    } catch { return false; }
+}
+function dropTry(tmp) { try { fs.unlinkSync(tmp); } catch { /* gone */ } }
+
 /** A frame that cannot be read (a gap in a recording) is black rather than failing the sheet. */
 async function blackTile(file, layout, ctx) {
     await d.ffmpeg(['-y', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', `color=c=black:s=${layout.tile_width}x${layout.tile_height}`, '-frames:v', '1', file], { signal: ctx.signal, timeoutMs: 60000 });
@@ -229,9 +248,10 @@ async function runSeekSprite(job, ctx, src, p) {
         // media comes back must recover the tile, not reuse the placeholder forever.
         if (d.existing(frame) && decodedSet.has(i) && !black.has(i)) continue;
         const at = sampleAt(layout, duration, i);
+        const tmp = freshTry(frame);
         const r = await d.ffmpeg(['-y', '-nostdin', '-v', 'error', ...d.inputArgs(source), '-ss', String(Math.max(0, at).toFixed(3)), '-i', source.input,
-            '-frames:v', '1', '-vf', tile, '-q:v', '5', frame], { signal: ctx.signal, timeoutMs: 5 * 60 * 1000 });
-        if (!r.ok || !d.existing(frame)) { await blackTile(frame, layout, ctx); markBlack(dir, black, i); clearDecoded(dir, decodedSet, i); }
+            '-frames:v', '1', '-vf', tile, '-q:v', '5', tmp], { signal: ctx.signal, timeoutMs: 5 * 60 * 1000 });
+        if (!r.ok || !takeFrame(tmp, frame)) { dropTry(tmp); await blackTile(frame, layout, ctx); markBlack(dir, black, i); clearDecoded(dir, decodedSet, i); }
         else { markDecoded(dir, decodedSet, i); clearBlack(dir, black, i); }
     }
     if (![...decodedSet].some((i) => i < layout.count && !black.has(i))) {
@@ -397,9 +417,11 @@ async function runTimelineSprite(job, ctx, src, p, rows, segs) {
                 if (file) {
                     // Seek is relative to the segment's own start (ffmpeg shifts the fMP4 segment's tfdt to 0 with the init).
                     const rel = Math.max(0, at - Number(row.start_ms) / 1000);
+                    const tmp = freshTry(frame);
                     const r = await d.ffmpeg(['-y', '-nostdin', '-v', 'error', ...(rel > 0 ? ['-ss', rel.toFixed(3)] : []), '-i', file,
-                        '-frames:v', '1', '-vf', tile, '-q:v', '5', frame], { signal: ctx.signal, timeoutMs: 5 * 60 * 1000 });
-                    ok = r.ok && d.existing(frame);
+                        '-frames:v', '1', '-vf', tile, '-q:v', '5', tmp], { signal: ctx.signal, timeoutMs: 5 * 60 * 1000 });
+                    ok = r.ok && takeFrame(tmp, frame);
+                    if (!ok) dropTry(tmp);
                 }
             }
             if (ok) { decoded++; markDecoded(dir, decodedSet, i); clearBlack(dir, black, i); }
