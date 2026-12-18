@@ -98,6 +98,43 @@ const jwt = require('jsonwebtoken');
         assert.strictEqual(second.body.frame.url, jsonUrl, 'the same object/time/source generation reuses the cached asset');
         assert.strictEqual(second.body.frame.id, r.body.frame.id);
 
+        // Format negotiation: JPEG and AVIF are separate cached variants of the same authorized frame.
+        {
+            const jpeg = await request(`/v1/frames/${pub.objId}?at_ms=2500&format=jpeg`);
+            assert.strictEqual(jpeg.status, 200, jpeg.text.slice(0, 300));
+            assert.strictEqual(contracts.validate('media.frames-at-result@1', jpeg.body).valid, true, JSON.stringify(jpeg.body));
+            assert.strictEqual(jpeg.body.frame.mime, 'image/jpeg');
+            assert.match(jpeg.body.frame.url, new RegExp(`^/v1/frames/${pub.objId}/assets/f[a-f0-9]{12}-[a-f0-9]{32}\\.jpg$`));
+            const jpegBytes = await request(jpeg.body.frame.url);
+            assert.strictEqual(jpegBytes.status, 200);
+            assert.match(jpegBytes.headers.get('content-type') || '', /^image\/jpeg/);
+            assert.strictEqual((await sharp(jpegBytes.buf).metadata()).format, 'jpeg');
+            const jpegImage = await request(`/v1/frames/${pub.objId}/image?at_ms=2500&format=jpeg`);
+            assert.strictEqual(jpegImage.status, 200);
+            assert.match(jpegImage.headers.get('content-type') || '', /^image\/jpeg/);
+            assert.ok(jpegImage.buf.equals(jpegBytes.buf), 'the image route serves the same cached JPEG variant');
+            assert.strictEqual((await request(`/v1/frames/${pub.objId}?at_ms=2500&format=jpeg`)).body.frame.url, jpeg.body.frame.url, 'JPEG variants are cached by object/time/generation/format');
+            assert.notStrictEqual(jpeg.body.frame.url, jsonUrl, 'JPEG is a separate cache variant from WebP');
+
+            const avif = await request(`/v1/frames/${pub.objId}?at_ms=2500&format=avif`);
+            assert.strictEqual(avif.status, 200, avif.text.slice(0, 300));
+            assert.strictEqual(contracts.validate('media.frames-at-result@1', avif.body).valid, true, JSON.stringify(avif.body));
+            assert.strictEqual(avif.body.frame.mime, 'image/avif');
+            assert.match(avif.body.frame.url, new RegExp(`^/v1/frames/${pub.objId}/assets/f[a-f0-9]{12}-[a-f0-9]{32}\\.avif$`));
+            const avifBytes = await request(avif.body.frame.url);
+            assert.strictEqual(avifBytes.status, 200);
+            assert.match(avifBytes.headers.get('content-type') || '', /^image\/avif/);
+            assert.strictEqual((await sharp(avifBytes.buf).metadata()).format, 'heif');
+
+            const jpgAlias = await request(`/v1/frames/${pub.objId}/image?at_ms=2500&format=jpg`);
+            assert.strictEqual(jpgAlias.status, 200);
+            assert.ok(jpgAlias.buf.equals(jpegBytes.buf), 'jpg aliases jpeg');
+            const badFormat = await request(`/v1/frames/${pub.objId}?at_ms=2500&format=bmp`);
+            assert.strictEqual(badFormat.status, 400);
+            assert.strictEqual(badFormat.body.code, 'frames.invalid_request');
+            assert.strictEqual((await request(`/v1/frames/${pub.objId}/image?at_ms=2500&format=bmp`)).status, 400);
+        }
+
         // Validation and bounds.
         for (const q of ['', '?at_ms=-1', '?at_ms=1.5', '?at_ms=abc', '?at_ms=9007199254740992']) {
             const bad = await request(`/v1/frames/${pub.objId}${q}`);
