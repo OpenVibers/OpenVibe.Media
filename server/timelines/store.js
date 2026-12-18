@@ -114,7 +114,39 @@ function createStore({ now = Date.now, notify = async () => {} } = {}) {
         }, { retries: 1 });
     }
 
-    return { append, load, asset, calibrate, fingerprint };
+    async function markers(objectId) {
+        return await db.all('SELECT marker_id, at_ms, kind FROM media_timeline_markers WHERE object_id = ? ORDER BY at_ms, marker_id', [objectId]);
+    }
+
+    async function upsertMarker(objectId, markerId, { at_ms, kind }, actorKey = null) {
+        return db.getDb().tx(async () => {
+            const existing = await db.get('SELECT 1 AS found FROM media_timeline_markers WHERE object_id = ? AND marker_id = ? FOR UPDATE', [objectId, markerId]);
+            await db.run(`INSERT INTO media_timeline_markers (object_id, marker_id, at_ms, kind, updated_by, updated_at)
+                VALUES (?, ?, ?, ?, ?, statement_timestamp())
+                ON CONFLICT (object_id, marker_id) DO UPDATE SET at_ms = EXCLUDED.at_ms, kind = EXCLUDED.kind,
+                    updated_by = EXCLUDED.updated_by, updated_at = statement_timestamp()`,
+            [objectId, markerId, at_ms, kind, actorKey]);
+            await db.run('UPDATE media_utc_timelines SET revision = revision + 1, snapshot_at = statement_timestamp() WHERE object_id = ?', [objectId]);
+            const row = await db.get('SELECT revision FROM media_utc_timelines WHERE object_id = ?', [objectId]);
+            return { created: !existing, revision: Number(row?.revision || 1) };
+        }, { retries: 1 });
+    }
+
+    async function removeMarker(objectId, markerId) {
+        return db.getDb().tx(async () => {
+            const existing = await db.get('SELECT 1 AS found FROM media_timeline_markers WHERE object_id = ? AND marker_id = ? FOR UPDATE', [objectId, markerId]);
+            if (!existing) {
+                const row = await db.get('SELECT revision FROM media_utc_timelines WHERE object_id = ?', [objectId]);
+                return { removed: false, revision: Number(row?.revision || 1) };
+            }
+            await db.run('DELETE FROM media_timeline_markers WHERE object_id = ? AND marker_id = ?', [objectId, markerId]);
+            await db.run('UPDATE media_utc_timelines SET revision = revision + 1, snapshot_at = statement_timestamp() WHERE object_id = ?', [objectId]);
+            const row = await db.get('SELECT revision FROM media_utc_timelines WHERE object_id = ?', [objectId]);
+            return { removed: true, revision: Number(row?.revision || 1) };
+        }, { retries: 1 });
+    }
+
+    return { append, load, asset, calibrate, fingerprint, markers, upsertMarker, removeMarker };
 }
 
 module.exports = { createStore, sha256, ms };

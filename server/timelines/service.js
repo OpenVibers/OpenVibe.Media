@@ -225,14 +225,24 @@ function createTimelineService({ store, publisher, config, previews = null }) {
     async function snapshot(id, principal) {
         const state = await view(id, principal);
         const summary = describe(state.rows);
+        // Stored creator highlights/chapters merge with the derived restart markers; both are contract markers.
+        const byId = new Map(summary.markers.map((m) => [m.id, m]));
+        for (const row of await store.markers(id)) {
+            const at_ms = Number(row.at_ms);
+            if (!Number.isSafeInteger(at_ms) || at_ms < 0 || at_ms > 9007199254740991) continue;
+            if (!['highlight', 'chapter', 'restart'].includes(row.kind)) continue;
+            byId.set(row.marker_id, { id: row.marker_id, at_ms, kind: row.kind });
+        }
+        const markers = [...byId.values()].sort((a, b) => a.at_ms - b.at_ms || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        const summaryWithMarkers = { ...summary, markers };
         const sig = sha256(JSON.stringify([state.growing, state.rows.map(r => [r.epoch_id, r.name, r.sha256, r.tiers]),
-            [...state.inits.values()].map(r => [r.epoch_id, r.name, r.sha256, r.tiers]), summary]));
+            [...state.inits.values()].map(r => [r.epoch_id, r.name, r.sha256, r.tiers]), summaryWithMarkers]));
         const h = await store.fingerprint(state.object, sig);
         const origin = new URL(config.publicUrl);
         const url = (leaf) => origin.protocol === 'https:' ? new URL('/v1/timelines/' + id + '/' + leaf, origin).href : null;
         const manifestUrl = !state.private && state.groups.length ? url('hls.m3u8') : null;
         const preview = previews && !state.private ? await previews(state.object, principal, state).catch(() => null) : null;
-        return { object_id: id, revision: Number(h.revision), snapshot_at: UTC(Date.parse(h.snapshot_at)), ...summary,
+        return { object_id: id, revision: Number(h.revision), snapshot_at: UTC(Date.parse(h.snapshot_at)), ...summaryWithMarkers,
             hls: manifestUrl ? { url: manifestUrl } : null,
             thumbnails: preview?.vtt_url && preview.interval_seconds >= 5 && preview.interval_seconds <= 10 ? preview : null };
     }
@@ -272,6 +282,40 @@ function createTimelineService({ store, publisher, config, previews = null }) {
             out.push(b);
         }
         return Buffer.concat(out);
+    }
+
+    const MARKER_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+    const MARKER_KINDS = new Set(['highlight', 'chapter', 'restart']);
+    const markerError = (detail) => Object.assign(new Error(detail), { status: 400, code: 'timeline.invalid_marker' });
+    function markerKey(actor) {
+        if (actor.type === 'user') return 'user:' + actor.subject;
+        return 'service:' + (actor.service?.sub || '') + ':' + (actor.forwarded ?? '');
+    }
+    async function markerAuthenticate(req) {
+        const actor = await access.authenticate(req, { capability: access.CLIP, allowAnonymous: false });
+        const obj = await access.objectFor(req.params.objectId, actor, access.CLIP);
+        if (!access.owns(obj, actor)) throw missing();
+        return actor;
+    }
+    async function setMarker(objectId, markerId, marker, actor) {
+        if (!config.enabled) throw missing();
+        if (!MARKER_ID.test(String(markerId || ''))) throw markerError('marker id must match [A-Za-z0-9][A-Za-z0-9_-]{0,127}');
+        if (!marker || !Number.isSafeInteger(marker.at_ms) || marker.at_ms < 0 || marker.at_ms > 9007199254740991) {
+            throw markerError('at_ms must be a nonnegative safe integer');
+        }
+        if (!MARKER_KINDS.has(marker.kind)) throw markerError('kind must be highlight, chapter or restart');
+        const obj = await access.objectFor(objectId, actor, access.CLIP);
+        if (!access.owns(obj, actor)) throw missing();
+        const result = await store.upsertMarker(obj.id, markerId, { at_ms: marker.at_ms, kind: marker.kind }, markerKey(actor));
+        return { marker: { id: markerId, at_ms: marker.at_ms, kind: marker.kind }, created: result.created, revision: result.revision };
+    }
+    async function removeMarker(objectId, markerId, actor) {
+        if (!config.enabled) throw missing();
+        if (!MARKER_ID.test(String(markerId || ''))) throw markerError('marker id must match [A-Za-z0-9][A-Za-z0-9_-]{0,127}');
+        const obj = await access.objectFor(objectId, actor, access.CLIP);
+        if (!access.owns(obj, actor)) throw missing();
+        const result = await store.removeMarker(obj.id, markerId);
+        return { marker_id: markerId, removed: result.removed, revision: result.revision };
     }
 
     // Persist only a verified actor pin, never the bearer or a supplied tenant.
@@ -367,7 +411,7 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         return refs;
     }
 
-    return { view, snapshot, manifest, asset, clipAuthenticate, authorize, resolveWindow: window, projectWindow,
+    return { view, snapshot, manifest, asset, markerAuthenticate, setMarker, removeMarker, clipAuthenticate, authorize, resolveWindow: window, projectWindow,
         previewTimeline: view };
 }
 
