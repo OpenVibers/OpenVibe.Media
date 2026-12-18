@@ -110,7 +110,7 @@ function commandLineBlock() {
         'Public JSON and Markdown with curl and jq:', '',
         '```sh',
         `curl -fsS "${base}/api/v1/views/counts?service=games&kind=vod&id=1" | jq "{views: .counts.views}"`,
-        `curl -fsS -H "Accept: text/markdown" "${base}/browse" | head -20`,
+        `curl -fsS -H "Accept: text/markdown" "${base}/browse?tab=videos" | head -60`,
         `curl -fsS "${base}/llms.txt" | head -20`,
         '```', '',
         `Agent descriptor: ${base}/.well-known/agent.json`,

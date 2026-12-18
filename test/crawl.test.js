@@ -182,23 +182,40 @@ const express = require('express');
         for (const link of ['https://media.test/.well-known/agent.json', 'https://media.test/.well-known/mcp.json', 'https://media.test/openapi.json', 'https://openvibe.network/agents']) assert.ok(r.body.includes(link), `${link} linked`);
         console.log('✅ /llms.txt maps the site + agent command line');
 
-        // Run the documented recipe against fixtures: counts JSON -> jq .counts.views is a real number.
+        // Run the three published Command line commands against this loopback fixture, exactly as printed
+        // in /llms.txt with only the production origin swapped for the test server.
         {
-            const counts = await get('/api/v1/views/counts?service=games&kind=vod&id=1');
-            assert.strictEqual(counts.status, 200);
-            const parsed = JSON.parse(counts.body);
-            assert.strictEqual(typeof parsed.counts.views, 'number');
-            const { execFileSync } = require('child_process');
-            const out = execFileSync('jq', ['-e', '{views: .counts.views} | .views | numbers'], { input: counts.body, encoding: 'utf8' });
-            assert.strictEqual(out.trim(), String(parsed.counts.views));
-            // The documented Markdown recipe goes through Media's real agent-layer twin route.
+            const { execFile } = require('child_process');
+            const { promisify } = require('util');
+            const pexec = promisify(execFile);
+            const cmds = r.body.split('\n').filter((l) => l.startsWith('curl -fsS '));
+            assert.strictEqual(cmds.length, 3, 'three published commands');
+            const fixtureBase = `http://127.0.0.1:${server.address().port}`;
+            // Asynchronous so this process can keep answering the loopback HTTP requests while the commands run.
+            const run = async (cmd) => (await pexec('bash', ['-c', cmd.replace('https://media.test', fixtureBase)], { encoding: 'utf8', timeout: 15000 })).stdout;
+
+            const countsOut = await run(cmds[0]);             // curl .../api/v1/views/counts?... | jq "{views: .counts.views}"
+            const parsed = JSON.parse(countsOut);
+            assert.strictEqual(typeof parsed.views, 'number', 'published counts recipe prints a real number');
+            const stored = JSON.parse((await get('/api/v1/views/counts?service=games&kind=vod&id=1')).body);
+            assert.strictEqual(parsed.views, stored.counts.views);
+
+            const browseMd = await run(cmds[1]);              // curl -H Accept: text/markdown .../browse?tab=videos | head -60
+            assert.ok(browseMd.includes('Games public'), 'published Markdown command prints the seeded public VOD');
+            assert.ok(browseMd.includes('/v/1'), 'and links its watch page');
+
+            const llmsHead = await run(cmds[2]);              // curl .../llms.txt | head -20
+            assert.ok(llmsHead.includes('# OpenVibe.Media') && llmsHead.includes('> The media service'), 'published llms command prints the map');
+
+            // The documented Markdown route also answers by its named twin, and carries the seeded item.
             const md = await get('/browse', { accept: 'text/markdown' });
             assert.strictEqual(md.status, 200, 'Accept: text/markdown on /browse answers');
             assert.ok(String(md.headers['content-type']).startsWith('text/markdown'), 'browse twin is Markdown');
-            assert.ok(md.body.trim().length > 0, 'browse twin carries the page');
+            assert.ok(md.body.includes('Games clip'), 'browse twin carries a seeded public item');
             const mdNamed = await get('/browse.md');
             assert.strictEqual(mdNamed.status, 200);
             assert.ok(String(mdNamed.headers['content-type']).startsWith('text/markdown'));
+            assert.strictEqual(mdNamed.body, md.body, 'named twin matches Accept: text/markdown');
         }
 
         // ── llms-full.txt ──
