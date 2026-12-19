@@ -38,11 +38,11 @@ const freePort = () => new Promise((resolve) => {
     try {
         let up = false;
         for (let i = 0; i < 600 && !up; i++) {
-            if (child.exitCode !== null) break;
+            if (child.exitCode !== null || child.signalCode !== null) break;
             up = await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false);
             if (!up) await new Promise((r) => setTimeout(r, 100));
         }
-        assert.ok(up && child.exitCode === null, `Media did not start with both broadcast-read flags on:\n${stderr}`);
+        assert.ok(up && child.exitCode === null && child.signalCode === null, `Media did not start with both broadcast-read flags on:\n${stderr}`);
         const r = await fetch(`${base}/api/v1/broadcasts/med_01ARZ3NDEKTSV4RRFFQ69G5FAV`);
         assert.strictEqual(r.status, 401, `the owner broadcast route is mounted; got ${r.status} ${await r.clone().text().catch(() => '')}\n${stderr}`);
         const body = await r.json();
@@ -52,7 +52,7 @@ const freePort = () => new Promise((resolve) => {
         console.log('broadcast reads boot: both flags on starts Media and mounts the owner read route');
     } finally {
         child.kill('SIGKILL');
-        await new Promise((resolve) => { if (child.exitCode !== null) resolve(); else child.once('exit', resolve); });
+        await new Promise((resolve) => { if (child.exitCode !== null || child.signalCode !== null) resolve(); else child.once('exit', resolve); });
         fs.rmSync(dir, { recursive: true, force: true });
     }
 })().catch((err) => { console.error(err); process.exit(1); });
