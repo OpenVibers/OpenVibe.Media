@@ -48,7 +48,11 @@ function principalOf(value) {
     const userId = value.userId == null ? null : parseId(value.userId);
     if ((value.userId != null && userId === null) || (value.subject != null && (typeof value.subject !== 'string' || !SUBJECT.test(value.subject)))
         || (value.tenant != null && (typeof value.tenant !== 'string' || !PRINTABLE.test(value.tenant)))) throw missing();
-    return { key: value.key, userId, subject: value.subject ?? null, tenant: value.tenant ?? null };
+    const authority = value.authority == null ? (value.subject != null ? 'user' : 'service') : value.authority;
+    if (authority !== 'user' && authority !== 'service') throw missing();
+    if (value.requiresBroadcast != null && typeof value.requiresBroadcast !== 'boolean') throw missing();
+    return { key: value.key, userId, subject: value.subject ?? null, tenant: value.tenant ?? null,
+        authority, requiresBroadcast: value.requiresBroadcast === true };
 }
 
 function parseRequest(body, key, principal) {
