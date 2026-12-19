@@ -29,7 +29,8 @@ while the markers are read), and a cursor embeds that revision: after a marker w
 older cursor answers `400 frames.invalid_request` instead of repeating or shifting rows. Each page bounds successful
 frames (`limit`), frame attempts (at most 60, including markers with no decodable picture) and elapsed work (15 s,
 returning `503 frames.unavailable` when exceeded; a timed-out search removes its queued rebuild before it can start
-later). Emitted frames are built against one source generation and pinned
+later). The marker query itself is bounded: SQL token-filters and orders the index for the page and loads at most 61
+candidate markers (`LIMIT`/`OFFSET`), so a large marker set is never loaded or sorted in full by one search page. Emitted frames are built against one source generation and pinned
 until the response finishes, then rechecked for current access, generation and asset existence before `next_cursor`
 is issued.
 

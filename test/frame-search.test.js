@@ -63,6 +63,7 @@ const jwt = require('jsonwebtoken');
     const crowded = await mk('Crowded frames', 'public');
     const slow = await mk('Slow search frames', 'public');
     const pinned = await mk('Pinned search frames', 'public');
+    const bounded = await mk('Bounded marker load frames', 'public');
     await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, priv.objId]);
 
     const store = createStore();
@@ -81,6 +82,15 @@ const jwt = require('jsonwebtoken');
     await store.upsertMarker(slow.objId, 'slow_robot', { at_ms: 2000, kind: 'chapter' }, 'test');
     await store.upsertMarker(pinned.objId, 'pin_robot_a', { at_ms: 2000, kind: 'chapter' }, 'test');
     await store.upsertMarker(pinned.objId, 'pin_robot_b', { at_ms: 5000, kind: 'chapter' }, 'test');
+    await store.upsertMarker(bounded.objId, 'bound_anchor', { at_ms: 1000, kind: 'chapter' }, 'test');
+    for (let start = 0; start < 500; start += 100) {
+        const rows = Array.from({ length: 100 }, (_, j) => {
+            const i = start + j;
+            return [bounded.objId, `bound_${String(i).padStart(3, '0')}`, 2000 + i * 10, 'highlight', 'test'];
+        });
+        const values = rows.flat();
+        await db.run(`INSERT INTO media_timeline_markers (object_id, marker_id, at_ms, kind, updated_by) VALUES ${rows.map(() => '(?, ?, ?, ?, ?)').join(', ')}`, values);
+    }
     await db.run("INSERT INTO media_recordings (object_id, app_id, group_key, state) VALUES (?, 'live', 'frame-search-active', 'open')", [active.objId]);
 
     const app = require('express')();
@@ -214,6 +224,29 @@ const jwt = require('jsonwebtoken');
         valid(r.body);
         assert.deepStrictEqual(r.body.matches, []);
         assert.strictEqual(r.body.next_cursor, null, 'the remaining 10 candidates finish the bounded walk');
+
+        // Marker search is bounded: SQL token-filters and orders the index, and one page loads at most 61 candidate rows.
+        {
+            const realAll = db.all;
+            let markerQueries = 0, maxMarkerRows = 0;
+            db.all = async function (sql, params) {
+                const rows = await realAll.call(this, sql, params);
+                if (/FROM media_timeline_markers/.test(String(sql))) {
+                    markerQueries++;
+                    maxMarkerRows = Math.max(maxMarkerRows, rows.length);
+                }
+                return rows;
+            };
+            try {
+                r = await post(bounded.objId, { query: 'bound', from_ms: 0, to_ms: 9000, limit: 30 });
+            } finally { db.all = realAll; }
+            assert.strictEqual(r.status, 200, r.text.slice(0, 300));
+            valid(r.body);
+            assert.strictEqual(r.body.matches.length, 30, 'a full page of bounded marker matches');
+            assert.ok(r.body.next_cursor, 'the remaining marker matches page on');
+            assert.ok(markerQueries >= 1, 'the marker query ran');
+            assert.ok(maxMarkerRows <= 61, `one search page loaded at most 61 marker candidates (${maxMarkerRows})`);
+        }
 
         // Request validation: shape, bounds, limit, query length and unexpected fields all answer 400.
         const noBody = await fetch(`${base}/v1/frames/${pub.objId}/search`, { method: 'POST' });

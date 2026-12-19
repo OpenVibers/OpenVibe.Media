@@ -39,6 +39,9 @@ const STRIP_BUDGET_MS = 15000;
 const SEARCH_DEFAULT_LIMIT = 10;
 const SEARCH_MAX_LIMIT = 30;
 const SEARCH_MAX_ATTEMPTS = 60;
+// One page never walks more than SEARCH_MAX_ATTEMPTS candidates; fetch one extra marker candidate to know
+// whether a next_cursor exists. SQL filters/orders the marker index so search loads and sorts only this page.
+const SEARCH_MARKER_LIMIT = SEARCH_MAX_ATTEMPTS + 1;
 const SEARCH_BUDGET_MS = 15000;
 const SEARCH_MAX_WINDOW_MS = 24 * 3600 * 1000;
 const SEARCH_CURSOR = /^fs2\.([0-9a-z]{1,12})\.([0-9]{1,40})\.([a-f0-9]{16})$/;
@@ -768,6 +771,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                 throw invalid('cursor does not belong to this search');
             }
         }
+        const qTokens = searchTokens(query);
         const readSnapshot = async () => {
             const raw = typeof database.getDb === 'function' ? database.getDb() : null;
             const read = async () => {
@@ -775,8 +779,20 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                 // the marker rows read, so a page and its index revision describe one consistent snapshot.
                 const head = await database.get('SELECT revision FROM media_utc_timelines WHERE object_id = ? FOR SHARE', [objectId]);
                 if (!head) return { head: null, rows: [] };
-                const rows = await database.all('SELECT marker_id, at_ms, kind FROM media_timeline_markers WHERE object_id = ? AND at_ms >= ? AND at_ms < ? ORDER BY at_ms, marker_id',
-                    [objectId, fromMs, toMs]);
+                if (!qTokens.length) return { head, rows: [] };
+                // Token substring matching is equivalent to the marker-token match (both split on non-letter/number
+                // separators), so SQL filters to matching markers and orders them by matched tokens, time and id —
+                // exactly the search order — before LIMIT/OFFSET bounded to one page's attempts + probe row.
+                const text = "LOWER(COALESCE(marker_id, '') || ' ' || COALESCE(kind, ''))";
+                const patterns = qTokens.map((t) => `%${t.toLowerCase()}%`);
+                const score = qTokens.map(() => `CASE WHEN ${text} LIKE ? THEN 1 ELSE 0 END`).join(' + ');
+                const match = qTokens.map(() => `${text} LIKE ?`).join(' OR ');
+                const offset = cursorOffset == null ? 0 : cursorOffset;
+                const rows = await database.all(
+                    `SELECT marker_id, at_ms, kind, (${score}) AS matched FROM media_timeline_markers
+                     WHERE object_id = ? AND at_ms >= ? AND at_ms < ? AND (${match})
+                     ORDER BY matched DESC, at_ms ASC, marker_id ASC LIMIT ? OFFSET ?`,
+                    [...patterns, objectId, fromMs, toMs, ...patterns, SEARCH_MARKER_LIMIT, offset]);
                 return { head, rows };
             };
             if (raw && typeof raw.tx === 'function') return await raw.tx(read);
@@ -804,32 +820,18 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             };
         }
         const digest = searchDigest(objectId, fromMs, toMs, query, revKey);
-        const rows = snapshot.rows;
-        const qTokens = searchTokens(query);
-        const candidates = [];
-        if (qTokens.length) {
-            for (const row of rows) {
-                const atMs = Number(row.at_ms);
-                if (!Number.isSafeInteger(atMs) || atMs < fromMs || atMs >= toMs) continue;
-                const markerTokens = searchTokens(`${row.marker_id} ${row.kind}`);
-                if (!markerTokens.length) continue;
-                let matched = 0;
-                for (const qt of qTokens) if (markerTokens.some((mt) => mt === qt || mt.includes(qt))) matched++;
-                if (!matched) continue;
-                candidates.push({
-                    id: String(row.marker_id), at_ms: atMs,
-                    similarity: Math.round((matched / qTokens.length) * 1000) / 1000,
-                });
-            }
-        }
-        candidates.sort((a, b) => b.similarity - a.similarity || a.at_ms - b.at_ms || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        const baseOffset = cursorOffset === null ? 0 : cursorOffset;
+        const candidates = snapshot.rows.map((row) => ({
+            id: String(row.marker_id), at_ms: Number(row.at_ms),
+            similarity: Math.round((Number(row.matched) / qTokens.length) * 1000) / 1000,
+        }));
         const source = await timedWait(deriveJobs.resolveSource(authorized).catch(() => null), left(), budgetError().message);
         if (!source) throw vodGone();
         const generation = await timedWait(sourceGeneration(authorized, source), left(), budgetError().message);
         const batch = makePinBatch();
         try {
             const matches = [];
-            let index = cursorOffset === null ? 0 : cursorOffset;
+            let index = 0;
             let attempts = 0;
             while (index < candidates.length && matches.length < limit && attempts < SEARCH_MAX_ATTEMPTS) {
                 if (Date.now() >= deadline) throw budgetError();
@@ -856,7 +858,8 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             }
             const current = await timedWait(recheckAfterBuild(objectId, principal, generation), left(), budgetError().message);
             if (!current) return { active: true };
-            const nextCursor = index < candidates.length ? `fs2.${index.toString(36)}.${revKey}.${digest}` : null;
+            const nextIndex = baseOffset + index;
+            const nextCursor = index < candidates.length ? `fs2.${nextIndex.toString(36)}.${revKey}.${digest}` : null;
             const result = {
                 object_id: current.id, from_ms: fromMs, to_ms: toMs,
                 index_model: 'timeline-markers@1', index_revision: `tl_${Number(head.revision) || 0}`,
