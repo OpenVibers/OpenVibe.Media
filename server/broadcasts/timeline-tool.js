@@ -390,6 +390,74 @@ function createTimelineRangeTool({ timeline, transcript, reads } = {}) {
 }
 
 
+const MARKER_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const markerIdSchema = { type: 'string', pattern: MARKER_ID.source };
+const markerSetSchema = { type: 'object', additionalProperties: false, required: ['object_id', 'marker_id', 'at_ms', 'kind'], properties: {
+    object_id: { type: 'string', pattern: OBJECT.source },
+    marker_id: markerIdSchema,
+    at_ms: { type: 'integer', minimum: 0, maximum: MAX_AT_MS },
+    kind: { enum: ['highlight', 'chapter', 'restart'] },
+} };
+const markerRemoveSchema = { type: 'object', additionalProperties: false, required: ['object_id', 'marker_id'], properties: {
+    object_id: { type: 'string', pattern: OBJECT.source },
+    marker_id: markerIdSchema,
+} };
+
+function markerToolError(err) {
+    const raw = err?.status;
+    const status = raw === 400 ? 400 : raw === 401 ? 401 : raw === 403 || raw === 404 ? 404 : 503;
+    const message = status === 400 ? 'Invalid tool arguments'
+        : status === 401 ? 'A verified owner token is required'
+            : status === 404 ? 'Media object not found' : 'Verified timeline data is unavailable';
+    const out = new Error(message);
+    out.status = status;
+    out.mcpMessage = message;
+    return out;
+}
+
+function createTimelineMarkerTools({ timeline } = {}) {
+    function validArgs(args, keys) {
+        if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalid('Expected tool arguments');
+        if (Object.keys(args).some((key) => !keys.includes(key))) throw invalid('Invalid tool arguments');
+        if (typeof args.object_id !== 'string' || !OBJECT.test(args.object_id)) throw invalid('Expected a canonical media object ID');
+        if (typeof args.marker_id !== 'string' || !MARKER_ID.test(args.marker_id)) throw invalid('marker_id must match [A-Za-z0-9][A-Za-z0-9_-]{0,127}');
+    }
+    async function runSet(args, context = {}) {
+        validArgs(args, ['object_id', 'marker_id', 'at_ms', 'kind']);
+        if (!Number.isSafeInteger(args.at_ms) || args.at_ms < 0 || args.at_ms > MAX_AT_MS) throw invalid('at_ms must be a nonnegative safe integer');
+        if (!['highlight', 'chapter', 'restart'].includes(args.kind)) throw invalid('kind must be highlight, chapter or restart');
+        if (!timeline || typeof timeline.setMarker !== 'function') {
+            const err = new Error('Verified timeline data is unavailable'); err.status = 503; err.mcpMessage = err.message; throw err;
+        }
+        const actor = { type: 'user', subject: context.actor, key: context.actor };
+        try {
+            return await timeline.setMarker(args.object_id, args.marker_id, { at_ms: args.at_ms, kind: args.kind }, actor);
+        } catch (err) { throw markerToolError(err); }
+    }
+    async function runRemove(args, context = {}) {
+        validArgs(args, ['object_id', 'marker_id']);
+        if (!timeline || typeof timeline.removeMarker !== 'function') {
+            const err = new Error('Verified timeline data is unavailable'); err.status = 503; err.mcpMessage = err.message; throw err;
+        }
+        const actor = { type: 'user', subject: context.actor, key: context.actor };
+        try {
+            return await timeline.removeMarker(args.object_id, args.marker_id, actor);
+        } catch (err) { throw markerToolError(err); }
+    }
+    return [
+        { name: 'media.timeline.marker.set',
+            description: 'Create or replace one of your own timeline markers (highlight, chapter or restart) at an elapsed millisecond of one of your media objects.',
+            inputSchema: markerSetSchema,
+            annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+            run: runSet },
+        { name: 'media.timeline.marker.remove',
+            description: 'Remove one of your own timeline markers from one of your media objects.',
+            inputSchema: markerRemoveSchema,
+            annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+            run: runRemove },
+    ];
+}
+
 const snapshotInputSchema = { type: 'object', additionalProperties: false, required: ['object_id'], properties: {
     object_id: { type: 'string', pattern: OBJECT.source },
 } };
@@ -441,4 +509,5 @@ function createTimelineSnapshotTool({ timeline, reads } = {}) {
         inputSchema: snapshotInputSchema, annotations, run };
 }
 
-module.exports = { createTimelineAtTool, inputSchema, createTimelineRangeTool, rangeInputSchema, createTimelineSnapshotTool, snapshotInputSchema };
+
+module.exports = { createTimelineAtTool, inputSchema, createTimelineRangeTool, rangeInputSchema, createTimelineMarkerTools, markerSetSchema, markerRemoveSchema, createTimelineSnapshotTool, snapshotInputSchema };
