@@ -11,19 +11,19 @@ async function resolveObjectId(raw) {
     if (OBJECT.test(value)) return value;
     const match = STREAM.exec(value);
     if (!match) return value;
-    const streamId = Number(match[1]);
-    try {
-        const aliases = await db.all(
-            'SELECT object_id FROM media_broadcast_live_aliases WHERE live_stream_id = ? ORDER BY object_id LIMIT 2', [streamId]);
+    const digits = match[1];
+    const streamId = Number(digits);
+    if (!Number.isSafeInteger(streamId) || String(streamId) !== digits) return value;
+    const aliases = await db.all(
+        'SELECT object_id FROM media_broadcast_live_aliases WHERE live_stream_id = ? ORDER BY object_id LIMIT 2', [streamId]);
+    if (aliases.length) {
         if (aliases.length === 1 && OBJECT.test(aliases[0].object_id)) return aliases[0].object_id;
-        if (aliases.length > 1) return value;
-    } catch { /* alias table unavailable: fall through to the recording group key */ }
-    try {
-        const recording = await require('../vod/recordings').byKey('live', `stream:${streamId}`);
-        const id = recording && (recording.id || recording.object_id);
-        if (typeof id === 'string' && OBJECT.test(id)) return id;
-    } catch { /* not a Live recording: timeline lookup answers not found */ }
-    return value;
+        return value;
+    }
+    const recording = await db.get(
+        'SELECT object_id FROM media_recordings WHERE app_id = ? AND group_key = ?', ['live', `stream:${streamId}`]);
+    const id = recording && recording.object_id;
+    return typeof id === 'string' && OBJECT.test(id) ? id : value;
 }
 
 module.exports = { resolveObjectId };
