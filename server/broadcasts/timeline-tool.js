@@ -362,22 +362,20 @@ function createTimelineRangeTool({ timeline, transcript, reads } = {}) {
                     transcriptDoc = { language: doc?.language ?? null, segments: segments.slice(0, 500) };
                     fetched = true;
                 } catch { transcriptUnavailable = true; }
-                if (fetched && transcriptDoc) {
-                    // Parent ownership is not access to the source recording. A failed fresh read withholds every
-                    // earlier result; a successful fresh read must match only the selected overlap spans and their
-                    // source tiers, so a live append outside the window does not suppress historical captions.
-                    let confirm;
-                    try {
-                        confirm = await timeline.snapshotReadOnly(objectId, principal);
-                    } catch (err) {
-                        throw snapshotToolError(err);
-                    }
-                    const sameMapping = !!confirm
-                        && String(confirm.object_id || objectId) === String(snap.object_id || objectId)
-                        && JSON.stringify(rangePieces(confirm, fromMs, toMs).map(selectedSpanKey))
-                            === JSON.stringify(overlaps.map(selectedSpanKey));
-                    if (!sameMapping) { transcriptDoc = null; transcriptUnavailable = true; }
+                // Parent ownership is not access to the source recording, and a transcript denial may be the first
+                // sign of it. Recheck timeline access after every transcript attempt; a failed fresh read withholds
+                // every earlier result, while a successful fresh read only withholds captions on mapping mismatch.
+                let confirm;
+                try {
+                    confirm = await timeline.snapshotReadOnly(objectId, principal);
+                } catch (err) {
+                    throw snapshotToolError(err);
                 }
+                const sameMapping = !!confirm
+                    && String(confirm.object_id || objectId) === String(snap.object_id || objectId)
+                    && JSON.stringify(rangePieces(confirm, fromMs, toMs).map(selectedSpanKey))
+                        === JSON.stringify(overlaps.map(selectedSpanKey));
+                if (fetched && transcriptDoc && !sameMapping) { transcriptDoc = null; transcriptUnavailable = true; }
             } else transcriptUnavailable = true;
         }
         await assertBroadcastOwner(reads, context, objectId);

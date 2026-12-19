@@ -131,6 +131,30 @@ const splitTranscript = { language: 'en', segments: [
     );
     assert.equal(goneReads, 2);
 
+    // A transcript denial that coincides with a failed fresh timeline read still withholds the earlier markers/ranges.
+    let deniedGoneReads = 0;
+    const deniedGoneTool = createTimelineRangeTool({ reads, timeline: { snapshotReadOnly: async () => {
+        if (++deniedGoneReads === 1) return splitSnapshot();
+        throw Object.assign(new Error('gone'), { status: 404 });
+    } }, transcript: { get: async () => { throw Object.assign(new Error('denied'), { status: 404 }); } } });
+    await assert.rejects(
+        () => deniedGoneTool.run({ object_id: OBJECT_ID, from: '2026-12-18T07:40:00Z', to: '2026-12-18T07:41:00Z' }, { actor: OWNER }),
+        (err) => err.status === 404 && err.mcpMessage === 'Media object not found',
+    );
+    assert.equal(deniedGoneReads, 2);
+
+    // If the transcript fails but the fresh timeline read still authorizes the source, only captions are withheld.
+    let transcriptFailedReads = 0;
+    const transcriptFailedTool = createTimelineRangeTool({ reads, timeline: { snapshotReadOnly: async () => {
+        transcriptFailedReads++;
+        return splitSnapshot();
+    } }, transcript: { get: async () => { throw Object.assign(new Error('denied'), { status: 404 }); } } });
+    const transcriptFailed = await transcriptFailedTool.run({ object_id: OBJECT_ID, from: '2026-12-18T07:40:00Z', to: '2026-12-18T07:41:00Z' }, { actor: OWNER });
+    assert.equal(transcriptFailedReads, 2);
+    assert.strictEqual(transcriptFailed.transcript, null);
+    assert.strictEqual(transcriptFailed.transcript_unavailable, true);
+    assert.deepStrictEqual(transcriptFailed.markers.map((m) => m.id), ['first', 'second']);
+
     // If the recording mapping changes while the transcript is fetched, withhold the transcript rather than label
     // new text with the old overlap/revision.
     let remapReads = 0;
