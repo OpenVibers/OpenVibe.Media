@@ -39,6 +39,9 @@ const STRIP_BUDGET_MS = 15000;
 const SEARCH_DEFAULT_LIMIT = 10;
 const SEARCH_MAX_LIMIT = 30;
 const SEARCH_MAX_ATTEMPTS = 60;
+// Bound the marker window a search may inspect/load/sort: the query is index-ordered with LIMIT max+1, so SQL work
+// is O(max) and deep pages never OFFSET/sort the full marker window; more markers than this fail closed with 503.
+const SEARCH_MAX_MARKERS = 1000;
 const SEARCH_BUDGET_MS = 15000;
 const SEARCH_MAX_WINDOW_MS = 24 * 3600 * 1000;
 const SEARCH_CURSOR = /^fs2\.([0-9a-z]{1,12})\.([0-9]{1,40})\.([a-f0-9]{16})$/;
@@ -102,7 +105,7 @@ function isFrameObject(obj) {
     return isVideoObject(obj) || isStillImage(obj);
 }
 
-function createFrameService({ database = db, objectAccess = access, deriveJobs = derive, config: cfg = config, maxDiskBytes = MAX_DISK_BYTES, maxDiskEntries = MAX_DISK_ENTRIES, stripBudgetMs = STRIP_BUDGET_MS, searchBudgetMs = SEARCH_BUDGET_MS } = {}) {
+function createFrameService({ database = db, objectAccess = access, deriveJobs = derive, config: cfg = config, maxDiskBytes = MAX_DISK_BYTES, maxDiskEntries = MAX_DISK_ENTRIES, stripBudgetMs = STRIP_BUDGET_MS, searchBudgetMs = SEARCH_BUDGET_MS, searchMaxMarkers = SEARCH_MAX_MARKERS } = {}) {
     const root = () => path.join(path.resolve(cfg.objects.path), '.frames');
     const pinnedDisk = new Map();   // batch-emitted strip frames kept from later prune writes before the response
     const memory = new Map();   // object|at|generation -> { bytes, width, height, leaf }
@@ -768,15 +771,30 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                 throw invalid('cursor does not belong to this search');
             }
         }
+        const maxMarkers = Number.isInteger(searchMaxMarkers) && searchMaxMarkers > 0 ? searchMaxMarkers : SEARCH_MAX_MARKERS;
         const readSnapshot = async () => {
             const raw = typeof database.getDb === 'function' ? database.getDb() : null;
             const read = async () => {
                 // The head row lock (FOR SHARE) keeps marker writes from committing between the revision read and
-                // the marker rows read, so a page and its index revision describe one consistent snapshot.
+                // the marker rows read, so a page and its index revision describe one consistent snapshot. Validate a
+                // cursor against that revision before any marker query runs.
                 const head = await database.get('SELECT revision FROM media_utc_timelines WHERE object_id = ? FOR SHARE', [objectId]);
+                const revKey = head ? String(head.revision) : '0';
+                if (cursorOffset !== null) {
+                    const expectedDigest = searchDigest(objectId, fromMs, toMs, query, revKey);
+                    if (cursorRevision !== revKey || cursorDigest !== expectedDigest) {
+                        throw invalid('cursor is stale; start the search again after the marker index changed');
+                    }
+                }
                 if (!head) return { head: null, rows: [] };
-                const rows = await database.all('SELECT marker_id, at_ms, kind FROM media_timeline_markers WHERE object_id = ? AND at_ms >= ? AND at_ms < ? ORDER BY at_ms, marker_id',
-                    [objectId, fromMs, toMs]);
+                // Index-ordered bounded page: at most maxMarkers rows (+1 probe) are read/sorted, with no OFFSET over
+                // the window. Over-cap marker windows fail closed instead of loading/sorting an unbounded set.
+                const rows = await database.all(
+                    'SELECT marker_id, at_ms, kind FROM media_timeline_markers WHERE object_id = ? AND at_ms >= ? AND at_ms < ? ORDER BY at_ms, marker_id LIMIT ?',
+                    [objectId, fromMs, toMs, maxMarkers + 1]);
+                if (rows.length > maxMarkers) {
+                    throw frameError(503, 'frames.unavailable', 'The marker window has too many markers to search; narrow from_ms/to_ms');
+                }
                 return { head, rows };
             };
             if (raw && typeof raw.tx === 'function') return await raw.tx(read);
@@ -787,13 +805,6 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         if (await timedWait(isActiveRecordingId(objectId), left(), budgetError().message)) return { active: true };
         const snapshot = await timedWait(readSnapshot(), left(), budgetError().message);
         const head = snapshot.head;
-        const revKey = head ? String(head.revision) : '0';
-        if (cursorOffset !== null) {
-            const expectedDigest = searchDigest(objectId, fromMs, toMs, query, revKey);
-            if (cursorRevision !== revKey || cursorDigest !== expectedDigest) {
-                throw invalid('cursor is stale; start the search again after the marker index changed');
-            }
-        }
         if (!head) {
             const current = await timedWait(authorize(objectId, principal), left(), budgetError().message);
             if (await timedWait(isActiveRecordingId(current.id), left(), budgetError().message)) return { active: true };
@@ -803,12 +814,14 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                 matches: [], next_cursor: null,
             };
         }
+        const revKey = String(head.revision);
         const digest = searchDigest(objectId, fromMs, toMs, query, revKey);
-        const rows = snapshot.rows;
+        // Preserve the original explicit case folding (searchTokens) and JS ID tie order (UTF-16 code-unit `<`/`>`),
+        // independent of the database's LOWER/COLLATE behaviour; the bounded marker set is small enough to sort here.
         const qTokens = searchTokens(query);
         const candidates = [];
         if (qTokens.length) {
-            for (const row of rows) {
+            for (const row of snapshot.rows) {
                 const atMs = Number(row.at_ms);
                 if (!Number.isSafeInteger(atMs) || atMs < fromMs || atMs >= toMs) continue;
                 const markerTokens = searchTokens(`${row.marker_id} ${row.kind}`);
@@ -872,4 +885,4 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
     return { authorize, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset, frameStrip, frameSearch };
 }
 
-module.exports = { createFrameService, normalizeFormat, LEAF, frameError, limits: { MAX_WORKERS, MAX_QUEUE, MAX_MEMORY_BYTES, MAX_DISK_BYTES, MAX_DISK_ENTRIES, STRIP_BUDGET_MS, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SEARCH_MAX_ATTEMPTS, SEARCH_BUDGET_MS } };
+module.exports = { createFrameService, normalizeFormat, LEAF, frameError, limits: { MAX_WORKERS, MAX_QUEUE, MAX_MEMORY_BYTES, MAX_DISK_BYTES, MAX_DISK_ENTRIES, STRIP_BUDGET_MS, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SEARCH_MAX_ATTEMPTS, SEARCH_MAX_MARKERS, SEARCH_BUDGET_MS } };

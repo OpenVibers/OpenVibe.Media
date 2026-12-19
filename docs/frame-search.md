@@ -26,10 +26,14 @@ head yet); a missing match is never proof that no frame shows what the query des
 
 The timeline revision and marker rows are read from one consistent snapshot (the head row is locked `FOR SHARE`
 while the markers are read), and a cursor embeds that revision: after a marker write changes the index revision, an
-older cursor answers `400 frames.invalid_request` instead of repeating or shifting rows. Each page bounds successful
-frames (`limit`), frame attempts (at most 60, including markers with no decodable picture) and elapsed work (15 s,
-returning `503 frames.unavailable` when exceeded; a timed-out search removes its queued rebuild before it can start
-later). Emitted frames are built against one source generation and pinned
+older cursor answers `400 frames.invalid_request` before any marker query runs, instead of repeating or shifting
+rows. Each page bounds successful frames (`limit`), frame attempts (at most 60, including markers with no decodable
+picture) and elapsed work (15 s, returning `503 frames.unavailable` when exceeded; a timed-out search removes its
+queued rebuild before it can start later). The marker query itself is bounded independently of the window size: an
+index-ordered query reads at most 1,001 markers (`SEARCH_MAX_MARKERS` = 1,000 plus a probe row, no `OFFSET`), and the
+bounded candidate set is scored and sorted with the original case folding and ID tie order; a marker window with more
+than 1,000 markers answers `503 frames.unavailable` asking the caller to narrow `from_ms`/`to_ms` rather than scanning
+or sorting the full window. Emitted frames are built against one source generation and pinned
 until the response finishes, then rechecked for current access, generation and asset existence before `next_cursor`
 is issued.
 

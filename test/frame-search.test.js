@@ -63,6 +63,7 @@ const jwt = require('jsonwebtoken');
     const crowded = await mk('Crowded frames', 'public');
     const slow = await mk('Slow search frames', 'public');
     const pinned = await mk('Pinned search frames', 'public');
+    const bounded = await mk('Bounded marker load frames', 'public');
     await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, priv.objId]);
 
     const store = createStore();
@@ -81,6 +82,15 @@ const jwt = require('jsonwebtoken');
     await store.upsertMarker(slow.objId, 'slow_robot', { at_ms: 2000, kind: 'chapter' }, 'test');
     await store.upsertMarker(pinned.objId, 'pin_robot_a', { at_ms: 2000, kind: 'chapter' }, 'test');
     await store.upsertMarker(pinned.objId, 'pin_robot_b', { at_ms: 5000, kind: 'chapter' }, 'test');
+    await store.upsertMarker(bounded.objId, 'bound_anchor', { at_ms: 1000, kind: 'chapter' }, 'test');
+    for (let start = 0; start < 500; start += 100) {
+        const rows = Array.from({ length: 100 }, (_, j) => {
+            const i = start + j;
+            return [bounded.objId, `bound_${String(i).padStart(3, '0')}`, 2000 + i * 10, 'highlight', 'test'];
+        });
+        const values = rows.flat();
+        await db.run(`INSERT INTO media_timeline_markers (object_id, marker_id, at_ms, kind, updated_by) VALUES ${rows.map(() => '(?, ?, ?, ?, ?)').join(', ')}`, values);
+    }
     await db.run("INSERT INTO media_recordings (object_id, app_id, group_key, state) VALUES (?, 'live', 'frame-search-active', 'open')", [active.objId]);
 
     const app = require('express')();
@@ -137,6 +147,9 @@ const jwt = require('jsonwebtoken');
             assert.match(asset.headers.get('content-type') || '', /^image\/webp/);
         }
         const rev1 = r.body.index_revision;
+        r = await post(pub.objId, { query: 'ROBOT', from_ms: 0, to_ms: 9000 });
+        assert.strictEqual(r.status, 200, 'case folding stays case-insensitive');
+        assert.deepStrictEqual(r.body.matches.map((m) => m.frame.at_ms), [2000, 5000], 'uppercase query matches lower-case marker tokens');
 
         // Kind matching and chronological ordering within a similarity score.
         r = await post(pub.objId, { query: 'chapter', from_ms: 0, to_ms: 9000 });
@@ -193,7 +206,18 @@ const jwt = require('jsonwebtoken');
         const staleCursor = r.body.next_cursor;
         assert.ok(staleCursor);
         await store.upsertMarker(stale.objId, 'stale_early', { at_ms: 500, kind: 'chapter' }, 'test');
-        r = await post(stale.objId, { query: 'stale', from_ms: 0, to_ms: 9000, limit: 1, cursor: staleCursor });
+        {
+            const realAllStale = db.all;
+            let staleMarkerQueries = 0;
+            db.all = async function (sql, params) {
+                if (/FROM media_timeline_markers/.test(String(sql))) staleMarkerQueries++;
+                return await realAllStale.call(this, sql, params);
+            };
+            try {
+                r = await post(stale.objId, { query: 'stale', from_ms: 0, to_ms: 9000, limit: 1, cursor: staleCursor });
+            } finally { db.all = realAllStale; }
+            assert.strictEqual(staleMarkerQueries, 0, 'the stale cursor is rejected against the locked revision before any marker query');
+        }
         assert.strictEqual(r.status, 400, 'a cursor from an older index revision is rejected');
         assert.strictEqual(r.body.code, 'frames.invalid_request');
         assert.strictEqual(r.headers.get('access-control-allow-origin'), '*', 'anonymous stale-cursor 400 responses carry CORS');
@@ -214,6 +238,65 @@ const jwt = require('jsonwebtoken');
         valid(r.body);
         assert.deepStrictEqual(r.body.matches, []);
         assert.strictEqual(r.body.next_cursor, null, 'the remaining 10 candidates finish the bounded walk');
+
+        // Marker search is bounded: an index-ordered LIMIT reads at most 1,001 markers, with no OFFSET over the window.
+        {
+            const realAll = db.all;
+            let markerQueries = 0, maxMarkerRows = 0, markerSql = '';
+            db.all = async function (sql, params) {
+                const rows = await realAll.call(this, sql, params);
+                if (/FROM media_timeline_markers/.test(String(sql))) {
+                    markerQueries++;
+                    markerSql = String(sql);
+                    maxMarkerRows = Math.max(maxMarkerRows, rows.length);
+                }
+                return rows;
+            };
+            try {
+                r = await post(bounded.objId, { query: 'bound', from_ms: 0, to_ms: 9000, limit: 30 });
+            } finally { db.all = realAll; }
+            assert.strictEqual(r.status, 200, r.text.slice(0, 300));
+            valid(r.body);
+            assert.strictEqual(r.body.matches.length, 30, 'a full page of bounded marker matches');
+            assert.ok(r.body.next_cursor, 'the remaining marker matches page on');
+            assert.ok(markerQueries >= 1, 'the marker query ran');
+            assert.match(markerSql, /ORDER BY at_ms, marker_id LIMIT \?/, 'marker query is index-ordered and LIMIT-bounded');
+            assert.ok(!/OFFSET/i.test(markerSql), 'no OFFSET over the full marker window');
+            assert.ok(maxMarkerRows <= 1001, `one search page loaded at most 1,001 markers (${maxMarkerRows})`);
+        }
+
+        // A marker window above the cap fails closed after the bounded probe instead of scanning/sorting the window.
+        {
+            const capService = createFrameService({ searchMaxMarkers: 8 });
+            const capApp = require('express')();
+            capApp.use(require('express').json({ limit: '64kb' }));
+            capApp.use(createRoutes({ service: capService }));
+            const capServer = http.createServer(capApp);
+            await new Promise((r2) => capServer.listen(0, '127.0.0.1', r2));
+            const capBase = 'http://127.0.0.1:' + capServer.address().port;
+            const realAllCap = db.all;
+            let capMarkerRows = 0;
+            db.all = async function (sql, params) {
+                const rows = await realAllCap.call(this, sql, params);
+                if (/FROM media_timeline_markers/.test(String(sql))) capMarkerRows = Math.max(capMarkerRows, rows.length);
+                return rows;
+            };
+            try {
+                const res = await fetch(`${capBase}/v1/frames/${bounded.objId}/search`, {
+                    method: 'POST', headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ query: 'bound', from_ms: 0, to_ms: 9000 }),
+                });
+                const body = await res.json();
+                assert.strictEqual(res.status, 503, JSON.stringify(body));
+                assert.strictEqual(body.code, 'frames.unavailable');
+                assert.match(body.detail || body.error || '', /too many markers/);
+                assert.strictEqual(res.headers.get('access-control-allow-origin'), '*', 'anonymous over-cap 503 keeps CORS');
+                assert.ok(capMarkerRows <= 9, `the over-cap probe stopped at cap + 1 rows (${capMarkerRows})`);
+            } finally {
+                db.all = realAllCap;
+                await new Promise((r2) => capServer.close(r2));
+            }
+        }
 
         // Request validation: shape, bounds, limit, query length and unexpected fields all answer 400.
         const noBody = await fetch(`${base}/v1/frames/${pub.objId}/search`, { method: 'POST' });
