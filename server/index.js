@@ -353,7 +353,10 @@ const ready = (async () => {
     app.use(transcriptRoutes.createAccessRoutes({ enabled: !drill.enabled }));
     // Subtitles/transcripts for any public media object (plan-media-brain §3): JSON, .vtt and .srt through the owning
     // app's transcript source, under the same object access policy as timelines. Read-only; disabled in a drill.
-    app.use(transcriptRoutes.createRoutes({ enabled: !drill.enabled && process.env.MEDIA_TRANSCRIPT_API_ENABLED !== '0' }));
+    const transcriptEnabled = !drill.enabled && process.env.MEDIA_TRANSCRIPT_API_ENABLED !== '0';
+    const transcriptService = require('./transcripts/service').createTranscriptService();
+    app.locals.transcriptService = transcriptService;
+    app.use(transcriptRoutes.createRoutes({ enabled: transcriptEnabled, service: transcriptService }));
     timeline.publisher.start();
     if (!drill.enabled && process.env.MEDIA_TIMELINE_ENABLED === '1' && process.env.MEDIA_BROADCAST_READ_ENABLED === '1') {
         const broadcastReads = require('./broadcasts/read-routes');
@@ -366,6 +369,11 @@ const ready = (async () => {
                 reads: broadcastService, clip: timeline.clip, publishReady: true,
             }));
         }
+        extraTools.push(require('./broadcasts/timeline-tool').createTimelineAtTool({
+            timeline: timeline.service,
+            transcript: transcriptEnabled ? transcriptService : null,
+            reads: broadcastService,
+        }));
         app.use(broadcastReads.createRoutes({ verify: userAuthClient.verify, delegatedVerify: userAuthClient.verifyDelegated,
             origin: new URL(config.publicUrl).origin, enabled: broadcastReads.enabledBy(process.env),
             service: broadcastService, eventSecret, extraTools }));
