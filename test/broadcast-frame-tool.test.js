@@ -12,6 +12,7 @@ const OBJECT_ID = 'med_01J0000000000000000000000A';
 (async () => {
     const atCalls = [];
     let released = 0;
+    let resolveSlow = null;
     const frames = {
         frameAt: async (...args) => {
             atCalls.push(args);
@@ -21,10 +22,11 @@ const OBJECT_ID = 'med_01J0000000000000000000000A';
             atCalls.push(args);
             const out = { object_id: OBJECT_ID, from_ms: args[1], to_ms: args[2], frames: { status: 'ready', max_distance_ms: 5000, sheets: [], recent: [], frame_url_template: `/v1/frames/${OBJECT_ID}/image?at_ms={at_ms}` } };
             Object.defineProperty(out, 'release', { value: () => { released++; }, enumerable: false });
+            if (args[2] === 9) return new Promise((resolve) => { resolveSlow = () => resolve(out); });
             return out;
         },
     };
-    const reads = { get: async () => ({ broadcast: { object_id: OBJECT_ID } }) };
+    const reads = { get: async () => ({ lifecycle: { state: 'ended' } }) };
     const [atTool, stripTool] = createFrameTools({ frames, reads });
     assert.equal(atTool.name, 'media.frame.at');
     assert.equal(stripTool.name, 'media.frame.strip');
@@ -45,7 +47,7 @@ const OBJECT_ID = 'med_01J0000000000000000000000A';
     await assert.rejects(() => atTool.run({ object_id: OBJECT_ID, at_ms: 1.5 }, { actor: OWNER }), (e) => e.status === 400);
     await assert.rejects(() => atTool.run({ object_id: OBJECT_ID, at_ms: 1, format: 'bmp' }, { actor: OWNER }), (e) => e.status === 400);
 
-    const allowReads = { get: async () => ({}) };
+    const allowReads = { get: async () => ({ lifecycle: { state: 'ended' } }) };
     const activeAt = createFrameTools({ frames: { frameAt: async () => ({ active: true }) }, reads: allowReads })[0];
     await assert.rejects(() => activeAt.run({ object_id: OBJECT_ID, at_ms: 0 }, { actor: OWNER }), (e) => e.status === 503 && /Active recordings/.test(e.mcpMessage));
     for (const [status, expected] of [[403, 404], [404, 404], [410, 410], [429, 429], [503, 503], [400, 400]]) {
@@ -74,6 +76,13 @@ const OBJECT_ID = 'med_01J0000000000000000000000A';
     await assert.rejects(() => atTool.run({ object_id: OBJECT_ID, at_ms: 0, format: null }, { actor: OWNER }), (e) => e.status === 400);
     await assert.rejects(() => stripTool.run({ object_id: 123, from_ms: 0, to_ms: 1 }, { actor: OWNER }), (e) => e.status === 400);
 
+    let liveFrameCalls = 0;
+    const liveTool = createFrameTools({ frames: { frameAt: async () => { liveFrameCalls++; return {}; } },
+        reads: { get: async () => ({ lifecycle: { state: 'interrupted' } }) } })[0];
+    await assert.rejects(() => liveTool.run({ object_id: OBJECT_ID, at_ms: 0 }, { actor: OWNER }),
+        (e) => e.status === 503 && e.mcpMessage === 'Broadcast has not ended yet');
+    assert.equal(liveFrameCalls, 0);
+
     let denied = 0;
     const deniedTool = createFrameTools({ frames: { frameAt: async () => { throw new Error('must not read'); } },
         reads: { get: async () => { denied++; throw Object.assign(new Error('gone'), { status: 404 }); } } })[0];
@@ -82,7 +91,7 @@ const OBJECT_ID = 'med_01J0000000000000000000000A';
 
     let ownerChecks = 0, revoked = false, revokedReleased = 0;
     const revokedTool = createFrameTools({
-        reads: { get: async () => { ownerChecks++; if (revoked) throw Object.assign(new Error('revoked'), { status: 404 }); } },
+        reads: { get: async () => { ownerChecks++; if (revoked) throw Object.assign(new Error('revoked'), { status: 404 }); return { lifecycle: { state: 'ended' } }; } },
         frames: { frameStrip: async () => {
             revoked = true;
             const out = { object_id: OBJECT_ID, from_ms: 0, to_ms: 1, frames: { status: 'ready' } };
@@ -122,6 +131,18 @@ const OBJECT_ID = 'med_01J0000000000000000000000A';
         assert.equal(stripped.result.structuredContent.frames.status, 'ready');
         for (let i = 0; i < 20 && released === beforeRelease; i++) await new Promise((r) => setTimeout(r, 10));
         assert.equal(released, beforeRelease + 1, 'router releases strip pins after the response completes');
+        const beforeAbort = released;
+        const ctrl = new AbortController();
+        const aborted = fetch(base + '/mcp/broadcasts', { method: 'POST', signal: ctrl.signal, headers: { 'content-type': 'application/json', Authorization: 'Bearer owner-token' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'media.frame.strip', arguments: { object_id: OBJECT_ID, from_ms: 0, to_ms: 9 } } }) }).catch(() => null);
+        for (let i = 0; i < 50 && !resolveSlow; i++) await new Promise((r) => setTimeout(r, 10));
+        assert.equal(typeof resolveSlow, 'function');
+        ctrl.abort();
+        await new Promise((r) => setTimeout(r, 20));
+        resolveSlow();
+        for (let i = 0; i < 50 && released === beforeAbort; i++) await new Promise((r) => setTimeout(r, 10));
+        await aborted;
+        assert.equal(released, beforeAbort + 1, 'aborted response still releases strip pins once');
     } finally {
         await new Promise((resolve) => server.close(resolve));
     }

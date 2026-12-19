@@ -197,7 +197,12 @@ function createRoutes({ verify, delegatedVerify = null, service, origin, enabled
             const cleanup = result && typeof result.release === 'function' ? result.release.bind(result) : null;
             let cleaned = false;
             const finish = () => { if (cleaned) return; cleaned = true; try { cleanup(); } catch { /* best effort */ } };
-            if (cleanup) { res.once('finish', finish); res.once('close', finish); }
+            if (cleanup) {
+                if (res.writableEnded || res.writableFinished || res.destroyed || res.closed || req.destroyed || req.aborted) finish();
+                else {
+                    res.once('finish', finish); res.once('close', finish); res.once('error', finish); req.once('aborted', finish);
+                }
+            }
             try {
                 return send(wrap({ content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result }));
             } catch (err) { finish(); throw err; }

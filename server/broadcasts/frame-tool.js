@@ -41,12 +41,17 @@ async function requireBroadcastOwner(reads, context, objectId) {
     if (!reads || typeof reads.get !== 'function') {
         const out = new Error('Verified broadcast data is unavailable'); out.status = 503; out.mcpMessage = out.message; throw out;
     }
-    try { await reads.get(context.actor, objectId); }
+    let snapshot;
+    try { snapshot = await reads.get(context.actor, objectId); }
     catch (err) {
         const status = err && err.status === 404 ? 404 : err && err.status === 400 ? 400 : 503;
         const message = status === 404 ? 'Broadcast not found' : status === 400 ? 'Invalid tool arguments' : 'Verified broadcast data is unavailable';
         const out = new Error(message); out.status = status; out.mcpMessage = message; throw out;
     }
+    if (!snapshot || !snapshot.lifecycle || snapshot.lifecycle.state !== 'ended') {
+        const out = new Error('Broadcast has not ended yet'); out.status = 503; out.mcpMessage = out.message; throw out;
+    }
+    return snapshot;
 }
 
 function objectIdOf(args) {
