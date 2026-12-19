@@ -126,9 +126,22 @@ const OBJECT_ID = 'med_01J0000000000000000000000A';
             body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'media.frame.at', arguments: { object_id: OBJECT_ID, at_ms: 7 } } }) }).then((r) => r.json());
         assert.equal(called.result.structuredContent.at_ms, 7);
         const beforeRelease = released;
-        const stripped = await fetch(base + '/mcp/broadcasts', { method: 'POST', headers: { 'content-type': 'application/json', Authorization: 'Bearer owner-token' },
-            body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'media.frame.strip', arguments: { object_id: OBJECT_ID, from_ms: 0, to_ms: 1000 } } }) }).then((r) => r.json());
+        const realStringify = JSON.stringify;
+        let releaseAtSerialization = null;
+        JSON.stringify = function (value, ...rest) {
+            const candidate = value && value.structuredContent ? value.structuredContent : value;
+            if (releaseAtSerialization === null && candidate && candidate.object_id === OBJECT_ID && candidate.frames) {
+                releaseAtSerialization = released;
+            }
+            return realStringify(value, ...rest);
+        };
+        let stripped;
+        try {
+            stripped = await fetch(base + '/mcp/broadcasts', { method: 'POST', headers: { 'content-type': 'application/json', Authorization: 'Bearer owner-token' },
+                body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'media.frame.strip', arguments: { object_id: OBJECT_ID, from_ms: 0, to_ms: 1000 } } }) }).then((r) => r.json());
+        } finally { JSON.stringify = realStringify; }
         assert.equal(stripped.result.structuredContent.frames.status, 'ready');
+        assert.equal(releaseAtSerialization, beforeRelease, 'pins are still held while the successful response is serialized');
         for (let i = 0; i < 20 && released === beforeRelease; i++) await new Promise((r) => setTimeout(r, 10));
         assert.equal(released, beforeRelease + 1, 'router releases strip pins after the response completes');
         const beforeAbort = released;

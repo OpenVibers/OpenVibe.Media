@@ -198,7 +198,8 @@ function createRoutes({ verify, delegatedVerify = null, service, origin, enabled
             let cleaned = false;
             const finish = () => { if (cleaned) return; cleaned = true; try { cleanup(); } catch { /* best effort */ } };
             if (cleanup) {
-                if (res.writableEnded || res.writableFinished || res.destroyed || res.closed || req.destroyed || req.aborted) finish();
+                const socketGone = res.socket && res.socket.destroyed === true;
+                if (res.writableEnded || res.writableFinished || res.destroyed || res.closed === true || socketGone || req.aborted === true) finish();
                 else {
                     res.once('finish', finish); res.once('close', finish); res.once('error', finish); req.once('aborted', finish);
                 }
