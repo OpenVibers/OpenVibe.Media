@@ -20,7 +20,10 @@ jobs, archive transfer or edge caching in any deployed service.
   the time lost between uncalibrated sources. Retain source files until their
   replacement tier is independently verified.
 - `/v1/timelines/:objectId` and its `/api/v1` alias expose committed
-  elapsed coverage, including available sources and gaps. Only a verified
+  elapsed coverage, including available sources and gaps. A Live stream's
+  numeric id (also `live:<id>` or `stream:<id>`) resolves through the
+  broadcast alias table, else the Live recording group key, to the canonical
+  recording object before current access is checked. Only a verified
   source/sample calibration introduces UTC; neither wall-clock recorder
   startup nor a file timestamp is an anchor. HLS sends program date time
   only for such an epoch. The playlist carries 1 s parts and roughly 4 s

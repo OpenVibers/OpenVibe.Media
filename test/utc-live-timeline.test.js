@@ -141,6 +141,13 @@ async function main() {
         assert.equal(snap.live_edge_ms, 9000);
         assert.equal(snap.live_edge_at, null, 'neither recorder start time nor mtime is capture UTC');
         assert.equal(snap.started_at, null);
+        // A Live stream id resolves to its recording object through the Live recording group key (and no prefix/prefix forms).
+        for (const streamRef of ['42', 'stream:42', 'live:42']) {
+            const viaStream = await fetch(base + '/v1/timelines/' + streamRef);
+            assert.equal(viaStream.status, 200, streamRef + ' resolves like the canonical object id');
+            assert.deepStrictEqual(await viaStream.json(), snap, streamRef + ' returns the canonical snapshot');
+        }
+        assert.equal((await fetch(base + '/v1/timelines/999999')).status, 404, 'an unknown Live stream id is not found');
         let pl, markerReads = 0;
         const origAll = db.all;
         db.all = async (sql, ...args) => { if (/media_timeline_markers/.test(String(sql))) markerReads++; return await origAll(sql, ...args); };
