@@ -373,7 +373,7 @@ const ready = (async () => {
             extraTools.push(clipTools.createTimelineClipTool({
                 reads: broadcastService, clip: timeline.clip, publishReady: true,
             }));
-            extraTools.push(clipTools.createTimelineClipStatusTool({ clip: timeline.clip }));
+            extraTools.push(clipTools.createTimelineClipStatusTool({ reads: broadcastService, clip: timeline.clip }));
         }
         extraTools.push(require('./broadcasts/timeline-tool').createTimelineAtTool({
             timeline: timeline.service,

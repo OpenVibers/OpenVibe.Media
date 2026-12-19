@@ -21,6 +21,14 @@ const RESULT = {
 (async () => {
     // The tool reads the timeline clip service as the verified owner principal, keeping original-principal rules.
     const calls = [];
+    let ownerChecks = 0;
+    let revoke = false;
+    const reads = {
+        get: async (actor, objectId) => {
+            ownerChecks++;
+            if (revoke || actor !== OWNER || objectId !== OBJECT_ID) throw Object.assign(new Error('not owned'), { status: 404 });
+        },
+    };
     const clip = {
         read: async ({ clipObjectId, principal }) => {
             calls.push({ clipObjectId, principal });
@@ -28,7 +36,7 @@ const RESULT = {
             return RESULT;
         },
     };
-    const tool = createTimelineClipStatusTool({ clip });
+    const tool = createTimelineClipStatusTool({ reads, clip });
     assert.strictEqual(tool.name, 'media.timeline.clip.status');
     assert.strictEqual(tool.annotations.readOnlyHint, true);
     assert.strictEqual(tool.annotations.destructiveHint, false);
@@ -39,34 +47,51 @@ const RESULT = {
     assert.deepStrictEqual(calls[0], { clipObjectId: CLIP_ID, principal: {
         type: 'user', authority: 'user', requiresBroadcast: true, subject: OWNER, key: OWNER, staff: false,
     } });
+    assert.strictEqual(ownerChecks, 1, 'current owner-broadcast access is checked before returning the receipt');
     await assert.rejects(() => tool.run({ clip_object_id: CLIP_ID }, { actor: OTHER }),
         (err) => err.status === 404 && err.mcpMessage === 'Clip not found');
-    for (const bad of [null, [], {}, { clip_object_id: 'bad' }, { clip_object_id: CLIP_ID, owner: OWNER }, { clip_object_id: 3222 }]) {
+    for (const bad of [null, [], {}, { clip_object_id: 'bad' }, { clip_object_id: CLIP_ID, owner: OWNER }, { clip_object_id: 3222 },
+        { clip_object_id: new String(CLIP_ID) }, { clip_object_id: { toString: () => CLIP_ID } }]) {
         await assert.rejects(() => tool.run(bad, { actor: OWNER }),
             (err) => err.status === 400 && err.mcpMessage === 'Invalid tool arguments');
     }
     assert.strictEqual(calls.length, 2, 'invalid arguments never read a clip');
+    assert.strictEqual(ownerChecks, 1, 'non-string clip IDs are refused before any lookup');
 
-    const disabled = createTimelineClipStatusTool({ clip: null });
+    revoke = true;
+    await assert.rejects(() => tool.run({ clip_object_id: CLIP_ID }, { actor: OWNER }),
+        (err) => err.status === 404 && err.mcpMessage === 'Clip not found');
+    assert.strictEqual(calls.length, 3, 'a revoked broadcast cannot return the stored receipt');
+    assert.strictEqual(ownerChecks, 2, 'the current broadcast ownership check runs after the clip read');
+    revoke = false;
+
+    const disabled = createTimelineClipStatusTool({ reads, clip: null });
     await assert.rejects(() => disabled.run({ clip_object_id: CLIP_ID }, { actor: OWNER }),
         (err) => err.status === 503 && err.mcpMessage === 'Timeline clip is unavailable');
-    const unavailable = createTimelineClipStatusTool({ clip: {
+    const unavailable = createTimelineClipStatusTool({ reads, clip: {
         read: async () => { throw Object.assign(new Error('store down'), { status: 503 }); },
     } });
     await assert.rejects(() => unavailable.run({ clip_object_id: CLIP_ID }, { actor: OWNER }),
         (err) => err.status === 503 && err.mcpMessage === 'Timeline clip is unavailable', 'internal failure detail is not exposed');
-    const unauth = createTimelineClipStatusTool({ clip: {
+    const unauth = createTimelineClipStatusTool({ reads, clip: {
         read: async () => { throw Object.assign(new Error('owner required'), { status: 401 }); },
     } });
     await assert.rejects(() => unauth.run({ clip_object_id: CLIP_ID }, { actor: OWNER }),
         (err) => err.status === 401 && err.mcpMessage === 'A verified owner token is required');
+    const missingReads = createTimelineClipStatusTool({ clip });
+    await assert.rejects(() => missingReads.run({ clip_object_id: CLIP_ID }, { actor: OWNER }),
+        (err) => err.status === 503 && err.mcpMessage === 'Timeline clip is unavailable', 'without the current authority check no receipt is returned');
 
     // MCP surface: listed read-only, owner/read-scoped delegated callers can read, other principals get not-found.
     const app = express();
     app.use(express.json());
     const service = {
         list: async () => ({ broadcasts: [] }),
-        get: async (actor) => { if (actor !== OWNER) throw Object.assign(new Error('not found'), { status: 404 }); return { object_id: OBJECT_ID }; },
+        get: async (actor) => {
+            ownerChecks++;
+            if (revoke || actor !== OWNER) throw Object.assign(new Error('not found'), { status: 404 });
+            return { object_id: OBJECT_ID };
+        },
         parts: async () => ({}), events: async () => ({}),
     };
     app.use(createRoutes({
@@ -100,6 +125,10 @@ const RESULT = {
         assert.strictEqual(other.body.result.isError, true);
         const otherDelegated = await call('delegated-other', { clip_object_id: CLIP_ID });
         assert.strictEqual(otherDelegated.body.result.isError, true);
+        revoke = true;
+        const revoked = await call('owner-token', { clip_object_id: CLIP_ID });
+        assert.strictEqual(revoked.body.result.isError, true, 'a revoked broadcast cannot return the clip receipt');
+        revoke = false;
         const invalid = await call('owner-token', { clip_object_id: 'bad' });
         assert.strictEqual(invalid.body.result.isError, true);
         const anon = await call(null, { clip_object_id: CLIP_ID });
@@ -108,7 +137,7 @@ const RESULT = {
 
     // The server wires the read tool alongside the clip request tool only when timeline clips are enabled.
     const index = fs.readFileSync(path.join(__dirname, '..', 'server', 'index.js'), 'utf8');
-    assert.ok(/createTimelineClipStatusTool\(\{ clip: timeline\.clip \}\)/.test(index), 'index mounts the status tool with the clip service');
+    assert.ok(/createTimelineClipStatusTool\(\{ reads: broadcastService, clip: timeline\.clip \}\)/.test(index), 'index mounts the status tool with the clip service and current owner reads');
     assert.ok(/if \(config\.hls\.enabled && timeline\.clip\) \{[\s\S]*?createTimelineClipStatusTool/.test(index), 'the status tool is gated with clip publication');
     console.log('timeline clip status tool: owner/read scope, original-principal reads, validation and MCP surface pass');
 })().catch((err) => { console.error(err.stack || err); process.exit(1); });

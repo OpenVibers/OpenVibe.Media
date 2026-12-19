@@ -30,8 +30,8 @@ function parseUtc(text) {
     return ms;
 }
 
-function createTimelineClipTool({ reads, clip, publishReady = true } = {}) {
-    async function requireOwner(context, objectId) {
+function ownerCheck(reads) {
+    return async function requireOwner(context, objectId) {
         if (!reads || typeof reads.get !== 'function') {
             const err = new Error('Verified broadcast data is unavailable');
             err.status = 503;
@@ -48,7 +48,11 @@ function createTimelineClipTool({ reads, clip, publishReady = true } = {}) {
                 : status === 400 ? 'Invalid tool arguments' : 'Verified broadcast data is unavailable';
             throw out;
         }
-    }
+    };
+}
+
+function createTimelineClipTool({ reads, clip, publishReady = true } = {}) {
+    const requireOwner = ownerCheck(reads);
 
     async function run(args, context = {}) {
         if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalid();
@@ -124,12 +128,13 @@ const statusInputSchema = { type: 'object', additionalProperties: false, require
 } };
 const statusAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 
-function createTimelineClipStatusTool({ clip } = {}) {
+function createTimelineClipStatusTool({ reads, clip } = {}) {
+    const requireOwner = ownerCheck(reads);
     async function run(args, context = {}) {
         if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalid();
         if (Object.keys(args).some((key) => key !== 'clip_object_id')) throw invalid();
-        const clipObjectId = String(args.clip_object_id || '');
-        if (!OBJECT.test(clipObjectId)) throw invalid();
+        if (typeof args.clip_object_id !== 'string' || !OBJECT.test(args.clip_object_id)) throw invalid();
+        const clipObjectId = args.clip_object_id;
         if (!clip || typeof clip.read !== 'function') {
             const err = new Error('Timeline clip is unavailable');
             err.status = 503;
@@ -139,7 +144,11 @@ function createTimelineClipStatusTool({ clip } = {}) {
         const principal = { type: 'user', authority: 'user', requiresBroadcast: true,
             subject: context.actor, key: context.actor, staff: false };
         try {
-            return await clip.read({ clipObjectId, principal });
+            const receipt = await clip.read({ clipObjectId, principal });
+            // A revoked or transferred broadcast can still have a stored receipt: recheck current owner access
+            // before returning it (same current-authority check as the clip request tool).
+            await requireOwner(context, receipt.object_id);
+            return receipt;
         } catch (err) {
             const status = err?.status;
             const message = status === 400 ? 'Invalid tool arguments'
