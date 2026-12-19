@@ -361,6 +361,13 @@ const ready = (async () => {
     const transcriptService = require('./transcripts/service').createTranscriptService();
     app.locals.transcriptService = transcriptService;
     app.use(transcriptRoutes.createRoutes({ enabled: transcriptEnabled, service: transcriptService }));
+    const signalsModule = require('./timelines/signals');
+    app.use(signalsModule.createSignalsRoutes({
+        service: signalsModule.createSignalsService({ timeline: timeline.service, transcript: transcriptEnabled ? transcriptService : null }),
+        authenticate: require('./timelines/access').authenticate,
+        accessPrincipal: transcriptRoutes.defaultAccessPrincipal,
+        enabled: !drill.enabled,
+    }));
     timeline.publisher.start();
     if (!drill.enabled && process.env.MEDIA_TIMELINE_ENABLED === '1' && process.env.MEDIA_BROADCAST_READ_ENABLED === '1') {
         const broadcastReads = require('./broadcasts/read-routes');
