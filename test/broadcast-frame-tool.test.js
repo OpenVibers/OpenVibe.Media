@@ -130,6 +130,14 @@ const OBJECT_ID = 'med_01J0000000000000000000000A';
     assert.equal(searchOwnerChecks, 2);
     assert.equal(searchReleased, 1, 'a search whose post-read owner recheck fails releases its picture pins');
 
+    for (const message of ['cursor is stale; start the search again after the marker index changed',
+        'The marker window has too many markers to search; narrow from_ms/to_ms']) {
+        const status = /cursor is stale/.test(message) ? 400 : 503;
+        const guidanceTool = createFrameTools({ frames: { frameSearch: async () => { throw Object.assign(new Error(message), { status }); } }, reads: allowReads })[2];
+        await assert.rejects(() => guidanceTool.run({ object_id: OBJECT_ID, from_ms: 0, to_ms: 1000, query: 'robot' }, { actor: OWNER }),
+            (e) => e.status === status && e.mcpMessage === message);
+    }
+
     let ownerChecks = 0, revoked = false, revokedReleased = 0;
     const revokedTool = createFrameTools({
         reads: { get: async () => { ownerChecks++; if (revoked) throw Object.assign(new Error('revoked'), { status: 404 }); return { lifecycle: { state: 'ended' } }; } },

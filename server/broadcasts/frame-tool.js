@@ -20,12 +20,13 @@ function frameError(err) {
     const raw = err && Number.isInteger(err.status) ? err.status : 503;
     const status = raw === 400 ? 400 : raw === 410 ? 410 : raw === 429 ? 429 : raw === 401 ? 401
         : raw === 403 || raw === 404 ? 404 : 503;
-    const message = status === 400 ? 'Invalid tool arguments'
+    const detail = err && typeof err.message === 'string' ? err.message : '';
+    const message = status === 400 ? (/cursor is stale/i.test(detail) ? detail : 'Invalid tool arguments')
         : status === 401 ? 'A verified owner token is required'
         : status === 404 ? 'Frame not available'
         : status === 410 ? 'The source video is gone'
         : status === 429 ? 'Frame rebuild queue is busy; try again shortly'
-        : 'Frame data is unavailable';
+        : (/too many markers|narrow from_ms/i.test(detail) ? detail : 'Frame data is unavailable');
     const out = new Error(message);
     out.status = status;
     out.mcpMessage = message;

@@ -9,7 +9,9 @@ issued for audience `openvibe.media`. On `/mcp/broadcasts` only, a Network
 Connect first-party delegated token for service `media` (actor present, audience
 `openvibe.media`, read or write scope, ten-minute lifetime) is also accepted as
 that person; Network mcp-all mints one per call. REST still refuses delegated
-tokens. MCP protocol discovery (`initialize`, `ping`, `server/discover`,
+tokens except the read-only frame metadata/image/asset routes whose URLs the MCP
+frame tools return (the same verified delegated owner token fetches those URLs).
+MCP protocol discovery (`initialize`, `ping`, `server/discover`,
 `tools/list`) is anonymous so the network MCP server can list these tool
 declarations; every `tools/call` requires one of the two owner tokens. A
 delegated token with read scope reaches only the read-only tools; the clip

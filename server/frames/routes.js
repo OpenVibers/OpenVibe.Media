@@ -32,6 +32,9 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         return Number.isSafeInteger(n) ? n : null;
     };
     const wrap = (fn) => (req, res, next) => Promise.resolve().then(() => fn(req, res, next)).catch((err) => fail(res, next, err));
+    // Frame metadata/images/assets are also returned as URLs by the owner-only MCP frame tools; a verified delegated
+    // Network person token for Media (read or write scope) is accepted on these read routes as that same owner.
+    const actorOf = (req) => authenticate(req, { allowDelegated: true });
     const badAt = (req, res, next) => {
         const at = atOf(req);
         if (at == null) { fail(res, next, Object.assign(new Error('at_ms must be a nonnegative integer'), { status: 400, code: 'frames.invalid_request' })); return null; }
@@ -63,7 +66,7 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
     router.post('/:objectId/search', async (req, res, next) => {
         let actor = null;
         try {
-            actor = await authenticate(req);
+            actor = await actorOf(req);
             const out = await service.frameSearch(req.params.objectId, req.body, actor);
             if (out && out.active) return next();
             if (out && typeof out.release === 'function') {
@@ -85,7 +88,7 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         if (at == null) return;
         const format = formatOf(req, res, next);
         if (format == null) return;
-        const actor = await authenticate(req);
+        const actor = await actorOf(req);
         const out = await service.frameAt(req.params.objectId, at, actor, { format });
         if (out && out.active) return next();
         if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
@@ -96,7 +99,7 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         if (at == null) return;
         const format = formatOf(req, res, next);
         if (format == null) return;
-        const actor = await authenticate(req);
+        const actor = await actorOf(req);
         const out = await service.frameImage(req.params.objectId, at, actor, { format });
         if (out && out.active) return next();
         if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
@@ -122,7 +125,7 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         if (to - from > 4 * 3600 * 1000) {
             return fail(res, next, Object.assign(new Error('strip window must be at most four hours'), { status: 400, code: 'frames.invalid_request' }));
         }
-        const actor = await authenticate(req);
+        const actor = await actorOf(req);
         const out = await service.frameStrip(req.params.objectId, from, to, actor, { limit });
         if (out && out.active) return next();
         if (out && typeof out.release === 'function') {
@@ -136,7 +139,7 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
     router.get('/:objectId/assets/:leaf', wrap(async (req, res, next) => {
         // Live DVR asset leaves belong to the live timeline frame handler mounted after these cold routes.
         if (LIVE_ASSET.test(req.params.leaf)) return next();
-        const actor = await authenticate(req);
+        const actor = await actorOf(req);
         const out = await service.frameAsset(req.params.objectId, req.params.leaf, actor);
         if (out && out.active) return next();
         if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');

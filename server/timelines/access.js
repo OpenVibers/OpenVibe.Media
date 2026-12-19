@@ -14,7 +14,7 @@ const safe = (obj) => !!obj && ['ready', 'uploading'].includes(obj.lifecycle_sta
     && !['pending', 'hidden', 'quarantined', 'rejected'].includes(obj.review_status)
     && !['minor_sexual', 'sex_acts'].includes(obj.review_category);
 
-async function authenticate(req, { capability = READ, allowAnonymous = true } = {}) {
+async function authenticate(req, { capability = READ, allowAnonymous = true, allowDelegated = false } = {}) {
     const h = req.get('Authorization');
     if (!h && allowAnonymous) return { type: 'anonymous' };
     const token = /^Bearer ([^ ,]+)$/i.exec(h || '')?.[1];
@@ -24,6 +24,21 @@ async function authenticate(req, { capability = READ, allowAnonymous = true } = 
     if (service) {
         if (!capabilities.grants(service.cap, capability)) throw missing();
         return { type: 'service', service, capability, forwarded: parseId(req.get('X-OV-User-Id')) };
+    }
+    // A verified Network delegated person token for Media (read or write scope) is accepted only on read routes that
+    // opt in (frame metadata/images/assets, whose URLs are returned by the owner-only MCP frame tools).
+    if (allowDelegated && typeof auth.verifyDelegatedToken === 'function') {
+        const delegated = await auth.verifyDelegatedToken(token);
+        if (delegated && delegated.typ === 'delegated') {
+            const aud = Array.isArray(delegated.aud) ? delegated.aud : [delegated.aud];
+            const subject = delegated.subject_id || delegated.sub;
+            const acts = !!(delegated.act && typeof delegated.act.sub === 'string' && delegated.act.sub.length > 0);
+            const scopeOk = delegated.scope === 'read' || delegated.scope === 'write';
+            if (aud.includes('openvibe.media') && SUBJECT.test(String(subject || '')) && acts && scopeOk
+                && Array.isArray(delegated.svc) && delegated.svc.includes('media')) {
+                return { type: 'user', subject, key: subject, delegated: true };
+            }
+        }
     }
     const user = await auth.viewerOf(token);
     if (!SUBJECT.test(user?.subject)) throw new ClipProblem(401, 'token.invalid', 'A verified caller is required');
