@@ -529,6 +529,21 @@ const http = require('http');
         assert.strictEqual(r.json.results[0].accepted, false, 'nor on a community ref');
     });
 
+    await check('the network-wide creator listing is private and varies by Authorization even without real=1', async () => {
+        const listing = '/aggregate?scope=creator&days=7';
+        for (const [name, token, status] of [['anonymous', null, 403], ['a person', CREATOR, 403], ['service', SERVICE, 200]]) {
+            const r = token ? await getAuthed(listing, token) : await get(listing);
+            assert.strictEqual(r.status, status, `${name}: ${status}`);
+            assert.strictEqual(r.headers.get('cache-control'), 'private, no-store', `${name}: never a shared cache`);
+            assert.match(r.headers.get('vary') || '', /Authorization/, `${name}: varies by Authorization`);
+        }
+        const before = await get('/aggregate?scope=site&days=7');
+        assert.strictEqual(before.headers.get('cache-control'), 'public, max-age=60', 'public open site totals stay shareable');
+        const withReal = await get('/aggregate?scope=creator&days=7&real=1', SERVICE);
+        assert.strictEqual(withReal.headers.get('cache-control'), 'private, no-store');
+        assert.match(withReal.headers.get('vary') || '', /Authorization/);
+    });
+
     await check('privacy: no IP, user agent or raw session id is stored', async () => {
         const raw = db.getDb();
         const rows = [
