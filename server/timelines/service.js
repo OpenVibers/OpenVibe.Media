@@ -291,7 +291,8 @@ function createTimelineService({ store, publisher, config, previews = null }) {
     }
 
     // Read an already stored verified timeline without deriving rows, bumping a revision or recording a range event.
-    async function snapshotReadOnly(id, principal) {
+    // Callers that advertise preview links ask for the same read-only sprite descriptor the full snapshot uses.
+    async function snapshotReadOnly(id, principal, { withPreview = false } = {}) {
         if (!config.enabled) throw missing();
         const state = await view(id, principal, { withMarkers: true });
         if (state.observedRevision == null) throw unavailable();
@@ -300,7 +301,7 @@ function createTimelineService({ store, publisher, config, previews = null }) {
             revision: state.observedRevision, snapshot_at: state.observedSnapshotAt,
             markers: state.observedMarkers || [],
         };
-        return await snapshotResponse(id, principal, state, summary, h, false, false);
+        return await snapshotResponse(id, principal, state, summary, h, false, withPreview);
     }
 
     async function assetResult(id, epoch, leaf, principal) {
