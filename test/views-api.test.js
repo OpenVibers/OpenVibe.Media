@@ -45,10 +45,11 @@ const http = require('http');
     };
     // Tokens: the real numbers go to the creator, an admin or a service (server/views/api.js callerOf).
     const auth = require('../server/auth');
-    const SERVICE = 'svc_token_for_tests_0001', CREATOR = 'creator_token_for_tests_01', ADMIN = 'admin_token_for_tests_0001', OTHER = 'other_token_for_tests_0001', RECORDER = 'recorder_token_for_tests_01', LIVERECORDER = 'live_recorder_token_tests', APPRECORDER = 'app_recorder_token_tests', WILDSERVICE = 'wildcard_token_for_tests_01';
+    const SERVICE = 'svc_token_for_tests_0001', CREATOR = 'creator_token_for_tests_01', ADMIN = 'admin_token_for_tests_0001', OTHER = 'other_token_for_tests_0001', RECORDER = 'recorder_token_for_tests_01', LIVERECORDER = 'live_recorder_token_tests', APPRECORDER = 'app_recorder_token_tests', APPOWNED = 'app_owned_token_tests_01', WILDSERVICE = 'wildcard_token_for_tests_01';
     auth.verifyServiceToken = async (t) => (t === SERVICE ? { sub: 'service:live' } : t === RECORDER ? { sub: 'service:community', cap: ['media.views.record'], ns: ['community'] }
         : t === LIVERECORDER ? { sub: 'service:live', cap: ['media.views.record'], ns: ['live'] }
         : t === APPRECORDER ? { sub: 'app:prj_01JAB2C3D4E5F6G7H8J9K0MNPQ', actor_type: 'app', cap: ['media.views.record'] }
+        : t === APPOWNED ? { sub: 'app:prj_01JAB2C3D4E5F6G7H8J9K0MNPQ', actor_type: 'app', project_id: 'prj_01JAB2C3D4E5F6G7H8J9K0MNPQ', ns: ['community'], cap: ['media.views.record'] }
         : t === WILDSERVICE ? { sub: 'service:live', cap: ['media.*'] } : null);
     auth.viewerOf = async (t) => ({ [CREATOR]: { subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', admin: false }, [ADMIN]: { subject: 'usr_admin', admin: true },
         [OTHER]: { subject: 'usr_someone_else', admin: false } })[t] || null;
@@ -527,6 +528,27 @@ const http = require('http');
         assert.strictEqual((await realCounts('live', 'vod', '715')).real.people, 1);
         r = await postAuthed({ events: [asSubject(716, sub)] }, LIVERECORDER);
         assert.strictEqual(r.json.results[0].accepted, false, 'nor on a community ref');
+    });
+
+    await check('a developer-app token records only in its own namespace and reads no real numbers', async () => {
+        let r = await postAuthed({ events: [ev('community', 'post', 801, 'impression', 1, 'app_session_801')] }, APPOWNED);
+        assert.deepStrictEqual([r.json.results[0].accepted, r.json.results[0].public], [true, true], 'an app records an ordinary public event in its namespace');
+        r = await postAuthed({ events: [ev('live', 'stream', 802, 'impression', 1, 'app_session_802')] }, APPOWNED);
+        assert.deepStrictEqual([r.json.results[0].accepted, r.json.results[0].reason], [false, 'namespace'], 'an app cannot record outside its granted namespaces');
+        r = await postAuthed({ events: [{ ref: { service: 'community', kind: 'post', id: '803' }, how: 'bot', seconds: 1, agent: 'GPTBot', session: 'app_session_803' }] }, APPOWNED);
+        assert.deepStrictEqual([r.json.results[0].accepted, r.json.results[0].reason], [false, 'how'], 'an app is not a first-party service for bot events');
+        const c = (await getAuthed('/counts?service=community&kind=post&id=801&real=1', APPOWNED)).json.counts;
+        assert.ok(c && c.views >= 1, 'the app still reads its public views');
+        assert.strictEqual(c.real, undefined, 'an app never reads real numbers');
+        const agg = (await getAuthed('/aggregate?scope=item&service=community&kind=post&id=801&real=1', APPOWNED)).json;
+        assert.strictEqual(agg.real, false);
+        assert.strictEqual(agg.totals.watched, undefined, 'nor real aggregate totals');
+        const everyCreator = await getAuthed('/aggregate?scope=creator&real=1', APPOWNED);
+        assert.strictEqual(everyCreator.status, 403, 'nor every creator\'s numbers');
+        const ret = await getAuthed('/retention?service=community&kind=post&id=801', APPOWNED);
+        assert.strictEqual(ret.status, 403, 'nor an item\'s retention curve');
+        const svc = (await getAuthed('/counts?service=community&kind=post&id=801&real=1', SERVICE)).json.counts;
+        assert.ok(svc.real, 'a first-party service still reads real numbers');
     });
 
     await check('privacy: no IP, user agent or raw session id is stored', async () => {
