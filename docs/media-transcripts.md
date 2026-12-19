@@ -51,3 +51,28 @@ captions, never stored audio descriptions or another caller.
 - **Unavailable source:** `503` with problem code `transcript.unavailable`; a missing or unreadable object is `404
   resource.not_found`. Responses carry `Cache-Control: private, no-store`.
 - **Disable:** set `MEDIA_TRANSCRIPT_API_ENABLED=0`; restore-drill instances never mount the routes.
+
+## Benchmarking speech engines and transcript serving (plan-media-brain item 161)
+
+The speech engines that produce the transcripts Media serves belong to the owning app and
+OpenVibe.AI; their benchmark harness and record are in OpenVibe.AI `docs/speech-benchmark.md`
+(`POST /v1/audio/transcriptions`, batch and live modes: word error rate, latency, cost per audio
+hour and availability, from the run's own numbers only). This page records Media's half: what
+the transcript pipeline returns for authorised objects and what it costs to serve.
+
+`server/transcripts/benchmark.js` measures a transcript document and its serialized forms
+without inventing a number when a read fails:
+
+| Measure | How it is computed | When absent |
+|---|---|---|
+| Availability | successful reads / objects requested | `null` with no objects; a refused read is counted with its status, never replaced by an empty transcript |
+| Latency | p50 / p95 of the `GET /v1/transcripts/:objectId` read | `null` with no success |
+| Words | normalized words in the document (`text` or segments) | 0 only for a document that really has none |
+| Speech share | summed speech segment time / `duration_ms`, capped at 1 | `null` without a duration |
+| Representation bytes | JSON, WebVTT and SubRip byte sizes of the same document | VTT/SRT `null` when not requested |
+
+Bounds: at most 20 objects per run, 32 MB per representation, every list bounded. A benchmark run
+uses real authorised objects across kinds and languages (uploads, clips, joined recordings) and
+records the returned JSON unchanged. The recorded numbers from the harness self-check are kept
+alongside OpenVibe.AI's record; no production object list or private transcript content is stored
+in the record.
