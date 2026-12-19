@@ -27,6 +27,7 @@ const OWNER = 'usr_01ARZ3NDEKTSV4RRFFQ69G5FAV';
     assert.strictEqual(setTool.name, 'media.timeline.marker.set');
     assert.strictEqual(removeTool.name, 'media.timeline.marker.remove');
     assert.strictEqual(setTool.annotations.readOnlyHint, false);
+    assert.strictEqual(setTool.annotations.idempotentHint, true, 'identical marker sets are now a store no-op');
     assert.strictEqual(removeTool.annotations.readOnlyHint, false);
     assert.strictEqual(removeTool.annotations.destructiveHint, true);
 
