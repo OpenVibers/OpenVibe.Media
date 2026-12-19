@@ -19,4 +19,19 @@ for (const r of await t.db.prepare(`SELECT pg_get_serial_sequence(quote_ident(ta
     if (r.seq) await t.db.prepare('SELECT setval(?::regclass, 100000)').get(r.seq);
 }
 globalThis.__ovMediaTestDb = t.db;
-globalThis.__ovMediaTestDbClose = t.close;
+// The SDK leaves its PostgreSQL test lease and idle pool unref'd so tests do not linger.
+// Explicit teardown still waits for the lease socket's close event. Keep Node alive only for that
+// awaited cleanup, with a deadline so a stuck server fails the fixture instead of stalling the run.
+globalThis.__ovMediaTestDbClose = t.store === 'postgresql' ? async () => {
+    let deadline;
+    try {
+        await Promise.race([
+            new Promise((_, reject) => {
+                deadline = setTimeout(() => reject(new Error('Timed out closing the Media PostgreSQL test fixture')), 30_000);
+            }),
+            t.close(),
+        ]);
+    } finally {
+        clearTimeout(deadline);
+    }
+} : t.close;
