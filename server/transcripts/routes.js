@@ -135,7 +135,8 @@ function createAccessRoutes({ service = createTranscriptService(), accessPrincip
 }
 
 function createRoutes({ service = createTranscriptService(), authenticate = access.authenticate,
-    accessPrincipal = defaultAccessPrincipal, enabled = !require('../drill').enabled } = {}) {
+    accessPrincipal = defaultAccessPrincipal, enabled = !require('../drill').enabled,
+    indexTranscript = null } = {}) {
     const root = express.Router();
     if (!enabled) return root;
     const router = express.Router();
@@ -170,7 +171,15 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
             if (!reading) return;
             const { actor, viewer } = reading;
             const doc = await service.get(objectId, actor, { authorization: req.get('Authorization') || null, viewer: viewer ? viewer.subject : null });
-            if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
+            if (actor.type === 'anonymous') {
+                res.set('Access-Control-Allow-Origin', '*');
+                // Durable transcript indexing (item 169): anonymous access proved the transcript public; send it to
+                // Search through the existing media.index_document event. Indexing never breaks the read.
+                try {
+                    const indexer = indexTranscript || require('./index-document').indexTranscript;
+                    if (typeof indexer === 'function') await indexer({ objectId, doc, actor, now: Date.now() });
+                } catch { /* the transcript read still answers */ }
+            }
             if (asked === 'vtt') return res.type('text/vtt; charset=utf-8').set('X-Content-Type-Options', 'nosniff').send(formatVtt(doc));
             if (asked === 'srt') return res.type('application/x-subrip; charset=utf-8').set('X-Content-Type-Options', 'nosniff').send(formatSrt(doc));
             return res.json(doc);
