@@ -1,21 +1,22 @@
 'use strict';
 
-// Browser SDK calls to timeline routes use bearer auth with credentials omitted; both mounts must answer the
-// route-scoped preflight (never the tenant /api/v1/:app handler) and reflect CORS on cross-origin responses.
+// Browser SDK calls to timeline routes use bearer auth with credentials omitted; both mounts answer the
+// route-scoped preflight only for real endpoint/method pairs, other timeline paths stay with the tenant preflight,
+// and fallthrough answers never carry wildcard CORS.
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const express = require('express');
 const { createRoutes } = require('../server/timelines/routes');
+const { isTimelinePreflight } = require('../server/timelines/preflight');
 
 (async () => {
     const app = express();
     app.use(express.json({ limit: '4kb' }));
     // Same route-scoped OPTIONS exclusion the server mounts before the tenant API preflight.
-    const ROUTE_SCOPED_OPTIONS = /^\/api\/v1\/(?:frames\/[^/]+\/search|timelines(?:\/.*)?)\/?$/;
     app.options(['/api/v1/:app/*', '/api/v2/:app/*'], (req, res, next) => {
-        if (ROUTE_SCOPED_OPTIONS.test(req.path)) return next();
+        if (isTimelinePreflight(req.path, req.get('Access-Control-Request-Method'))) return next();
         res.set('X-Tenant-Options', '1');
         res.sendStatus(204);
     });
@@ -31,26 +32,68 @@ const { createRoutes } = require('../server/timelines/routes');
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${server.address().port}`;
     const OBJECT = 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV';
+    const EPOCH = 'e' + 'a'.repeat(32);
     const preflight = (pathname, method, headers = 'authorization,content-type,traceparent,x-openvibe-request-id') => fetch(base + pathname, {
         method: 'OPTIONS', headers: { Origin: 'https://openvibe.live', 'Access-Control-Request-Method': method, 'Access-Control-Request-Headers': headers },
     });
     try {
+        const endpoints = [
+            [`/${OBJECT}`, 'GET', ['GET', 'HEAD']],
+            [`/${OBJECT}/hls.m3u8`, 'GET', ['GET', 'HEAD']],
+            [`/${OBJECT}/storyboard.vtt`, 'GET', ['GET', 'HEAD']],
+            [`/${OBJECT}/sprite.jpg`, 'GET', ['GET', 'HEAD']],
+            [`/${OBJECT}/asset/${EPOCH}/init.mp4`, 'GET', ['GET', 'HEAD']],
+            [`/${OBJECT}/markers/topic_1`, 'PUT', ['PUT', 'DELETE']],
+            [`/${OBJECT}/markers/topic_1`, 'DELETE', ['PUT', 'DELETE']],
+        ];
         for (const basePath of ['/v1/timelines', '/api/v1/timelines']) {
-            for (const [suffix, method] of [[`/${OBJECT}`, 'GET'], [`/${OBJECT}/markers/topic_1`, 'PUT'], [`/${OBJECT}/markers/topic_1`, 'DELETE']]) {
+            for (const [suffix, method, allowed] of endpoints) {
                 const r = await preflight(basePath + suffix, method);
                 assert.strictEqual(r.status, 204, `${method} ${basePath}${suffix} preflight status`);
                 assert.strictEqual(r.headers.get('x-tenant-options'), null, 'tenant OPTIONS middleware must not intercept timeline routes');
                 assert.strictEqual(r.headers.get('access-control-allow-origin'), '*');
-                assert.match(r.headers.get('access-control-allow-methods') || '', /PUT/);
-                assert.match(r.headers.get('access-control-allow-methods') || '', /DELETE/);
+                assert.match(r.headers.get('access-control-allow-methods') || '', new RegExp(method));
+                for (const allow of allowed) assert.match(r.headers.get('allow') || '', new RegExp(allow));
                 assert.match(r.headers.get('access-control-allow-headers') || '', /Authorization/i);
                 assert.match(r.headers.get('access-control-allow-headers') || '', /X-OpenVibe-Request-Id/i);
                 assert.match(r.headers.get('cache-control') || '', /private, no-store/);
             }
         }
+        // Paths outside the real timeline endpoint/method pairs stay with the ordinary tenant preflight.
+        for (const [pathname, method] of [
+            [`/api/v1/timelines/${OBJECT}/not-a-route`, 'GET'],
+            [`/api/v1/timelines/${OBJECT}/events`, 'GET'],
+            [`/api/v1/timelines/${OBJECT}`, 'POST'],
+            [`/api/v1/timelines/${OBJECT}/markers/topic_1`, 'GET'],
+        ]) {
+            const r = await preflight(pathname, method);
+            assert.strictEqual(r.status, 204, `${pathname} OPTIONS status`);
+            assert.strictEqual(r.headers.get('x-tenant-options'), '1', `${method} ${pathname} goes through tenant preflight`);
+            assert.strictEqual(r.headers.get('access-control-allow-origin'), null, 'tenant preflight does not get the timeline wildcard');
+        }
         const other = await fetch(base + '/api/v1/other/thing', { method: 'OPTIONS', headers: { Origin: 'https://evil.example' } });
         assert.strictEqual(other.headers.get('x-tenant-options'), '1', 'other tenant routes keep the existing preflight');
-        // An authenticated cross-origin request without cookies receives CORS so a browser SDK can read the result.
+        // The non-API mount has no tenant handler: invalid endpoint/method pairs fall through without wildcard CORS.
+        for (const [pathname, method] of [
+            [`/v1/timelines/${OBJECT}/not-a-route`, 'GET'],
+            [`/v1/timelines/${OBJECT}`, 'POST'],
+            [`/v1/timelines/${OBJECT}/markers/topic_1`, 'GET'],
+        ]) {
+            const r = await preflight(pathname, method);
+            assert.notStrictEqual(r.status, 204, `${pathname} ${method} invalid pair is not answered by route-scoped preflight`);
+            assert.strictEqual(r.headers.get('access-control-allow-origin'), null, `${method} ${pathname} gets no wildcard CORS`);
+            assert.strictEqual(r.headers.get('access-control-max-age'), null, `${method} ${pathname} gets no preflight cache`);
+        }
+        // A non-OPTIONS fallthrough response must not inherit wildcard CORS either.
+        for (const pathname of [`/v1/timelines/${OBJECT}/not-a-route`, `/api/v1/timelines/${OBJECT}/not-a-route`]) {
+            const r = await fetch(base + pathname, { headers: { Origin: 'https://openvibe.live' } });
+            assert.strictEqual(r.status, 404, `${pathname} is a 404`);
+            assert.strictEqual(r.headers.get('access-control-allow-origin'), null, 'fallthrough response has no wildcard CORS');
+        }
+        // Matched reads and writes still reflect CORS for cross-origin browser SDK calls without cookies.
+        const read = await fetch(`${base}/v1/timelines/${OBJECT}`, { headers: { Origin: 'https://openvibe.live' } });
+        assert.strictEqual(read.status, 200);
+        assert.strictEqual(read.headers.get('access-control-allow-origin'), '*', 'matched timeline read is readable cross-origin');
         const put = await fetch(`${base}/v1/timelines/${OBJECT}/markers/topic_1`, {
             method: 'PUT', headers: { Origin: 'https://openvibe.live', Authorization: 'Bearer owner', 'Content-Type': 'application/json' },
             body: JSON.stringify({ at_ms: 1, kind: 'highlight' }),
@@ -58,7 +101,7 @@ const { createRoutes } = require('../server/timelines/routes');
         assert.strictEqual(put.status, 201);
         assert.strictEqual(put.headers.get('access-control-allow-origin'), '*', 'authenticated cross-origin marker write is readable');
         const index = fs.readFileSync(path.join(__dirname, '..', 'server', 'index.js'), 'utf8');
-        assert.ok(/ROUTE_SCOPED_OPTIONS = \/\^\\\/api\\\/v1\\\/\(\?:frames\\\/\[\^\/\]\+\\\/search\|timelines/.test(index), 'index excludes both timeline mounts from the tenant OPTIONS handler');
+        assert.ok(index.includes("isTimelinePreflight(req.path, req.get('Access-Control-Request-Method'))"), 'index excludes only real timeline endpoint/method pairs from the tenant OPTIONS handler');
     } finally { await new Promise((r) => server.close(r)); }
-    console.log('timeline cors: both mounts answer preflight for reads and marker writes, CORS works without cookies, tenant preflight preserved');
+    console.log('timeline cors: both mounts answer preflight for real timeline endpoint/method pairs, other paths stay tenant-owned, fallthrough has no wildcard CORS');
 })().catch((err) => { console.error(err.stack || err); process.exit(1); });
