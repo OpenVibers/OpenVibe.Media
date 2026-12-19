@@ -194,7 +194,13 @@ function createRoutes({ verify, delegatedVerify = null, service, origin, enabled
                         : name === 'media.broadcast.events' ? await reads.events(actor, args.object_id, query)
                             : name === 'media.broadcast.health' ? await reads.health(actor, args.object_id)
                             : await reads.parts(actor, args.object_id);
-            return send(wrap({ content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result }));
+            const cleanup = result && typeof result.release === 'function' ? result.release.bind(result) : null;
+            let cleaned = false;
+            const finish = () => { if (cleaned) return; cleaned = true; try { cleanup(); } catch { /* best effort */ } };
+            if (cleanup) { res.once('finish', finish); res.once('close', finish); }
+            try {
+                return send(wrap({ content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result }));
+            } catch (err) { finish(); throw err; }
         } catch (err) {
             const message = err?.mcpMessage || (err?.status === 404 ? 'Broadcast not found'
                 : err?.status === 400 ? 'Invalid tool arguments' : 'Verified broadcast data is unavailable');

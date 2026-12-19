@@ -37,6 +37,32 @@ function activeError() {
     return out;
 }
 
+async function requireBroadcastOwner(reads, context, objectId) {
+    if (!reads || typeof reads.get !== 'function') {
+        const out = new Error('Verified broadcast data is unavailable'); out.status = 503; out.mcpMessage = out.message; throw out;
+    }
+    try { await reads.get(context.actor, objectId); }
+    catch (err) {
+        const status = err && err.status === 404 ? 404 : err && err.status === 400 ? 400 : 503;
+        const message = status === 404 ? 'Broadcast not found' : status === 400 ? 'Invalid tool arguments' : 'Verified broadcast data is unavailable';
+        const out = new Error(message); out.status = status; out.mcpMessage = message; throw out;
+    }
+}
+
+function objectIdOf(args) {
+    if (typeof args.object_id !== 'string' || !OBJECT.test(args.object_id)) throw invalid('Expected a canonical media object ID');
+    return args.object_id;
+}
+
+function formatOf(args) {
+    if (args.format === undefined) return 'webp';
+    if (typeof args.format !== 'string') throw invalid('format must be webp, jpeg or avif');
+    let normalized;
+    try { normalized = normalizeFormat(args.format); } catch { normalized = null; }
+    if (!normalized) throw invalid('format must be webp, jpeg or avif');
+    return normalized;
+}
+
 const atSchema = {
     type: 'object', additionalProperties: false, required: ['object_id', 'at_ms'],
     properties: {
@@ -56,34 +82,32 @@ const stripSchema = {
     },
 };
 
-function createFrameTools({ frames } = {}) {
+function createFrameTools({ frames, reads } = {}) {
     async function runAt(args, context = {}) {
         if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalid('Expected tool arguments');
-        const objectId = String(args.object_id || '');
-        if (!OBJECT.test(objectId)) throw invalid('Expected a canonical media object ID');
+        const objectId = objectIdOf(args);
         if (!Number.isSafeInteger(args.at_ms) || args.at_ms < 0) throw invalid('at_ms must be a nonnegative safe integer');
-        let format = 'webp';
-        if (args.format !== undefined) {
-            const normalized = normalizeFormat(args.format);
-            if (!normalized) throw invalid('format must be webp, jpeg or avif');
-            format = normalized;
-        }
+        const format = formatOf(args);
         if (!frames || typeof frames.frameAt !== 'function') {
             const err = new Error('Frame data is unavailable'); err.status = 503; err.mcpMessage = err.message; throw err;
         }
+        await requireBroadcastOwner(reads, context, objectId);
         const principal = { type: 'user', subject: context.actor, key: context.actor, staff: false };
         let out;
         try {
             out = await frames.frameAt(objectId, args.at_ms, principal, { format });
-        } catch (err) { throw frameError(err); }
-        if (out && out.active) throw activeError();
+            if (out && out.active) throw activeError();
+            await requireBroadcastOwner(reads, context, objectId);
+        } catch (err) {
+            if (err && err.status && err.mcpMessage) throw err;
+            throw frameError(err);
+        }
         return out;
     }
 
     async function runStrip(args, context = {}) {
         if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalid('Expected tool arguments');
-        const objectId = String(args.object_id || '');
-        if (!OBJECT.test(objectId)) throw invalid('Expected a canonical media object ID');
+        const objectId = objectIdOf(args);
         if (!Number.isSafeInteger(args.from_ms) || !Number.isSafeInteger(args.to_ms) || args.from_ms < 0 || args.to_ms < 0) {
             throw invalid('from_ms and to_ms must be nonnegative safe integers');
         }
@@ -94,16 +118,19 @@ function createFrameTools({ frames } = {}) {
         if (!frames || typeof frames.frameStrip !== 'function') {
             const err = new Error('Frame data is unavailable'); err.status = 503; err.mcpMessage = err.message; throw err;
         }
+        await requireBroadcastOwner(reads, context, objectId);
         const principal = { type: 'user', subject: context.actor, key: context.actor, staff: false };
         let out;
         try {
             out = await frames.frameStrip(objectId, args.from_ms, args.to_ms, principal, { limit });
-        } catch (err) { throw frameError(err); }
-        if (out && out.active) throw activeError();
-        const release = out && typeof out.release === 'function' ? out.release.bind(out) : null;
-        const result = out && typeof out === 'object' ? { ...out } : out;
-        if (release) { try { release(); } catch { /* release is best effort */ } }
-        return result;
+            if (out && out.active) throw activeError();
+            await requireBroadcastOwner(reads, context, objectId);
+        } catch (err) {
+            if (out && typeof out.release === 'function') { try { out.release(); } catch { /* best effort */ } }
+            if (err && err.status && err.mcpMessage) throw err;
+            throw frameError(err);
+        }
+        return out;
     }
 
     return [

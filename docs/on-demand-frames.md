@@ -47,6 +47,4 @@ them) with the same access, source-generation and revocation rechecks. Frames ar
 in-memory probe cache, bounded concurrent rebuild workers/queue (429 `frames.busy` with Retry-After when full),
 bounded memory entries/bytes and bounded disk entries/bytes (oldest frames pruned first). Slow rebuilds and retained
 asset reads recheck current access and the current source generation before returning. There is no durable
-pre-sampling job. The Media MCP server exposes read-only `media.frame.at` and `media.frame.strip` tools for completed
-broadcasts with the same access, active-recording and source-generation rules; `sdk.frames(...).search()`, frame search,
-describe-this-frame and activity scores are not deployed.
+pre-sampling job.
