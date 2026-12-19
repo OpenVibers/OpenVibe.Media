@@ -168,17 +168,36 @@ const jwt = require('jsonwebtoken');
                 return { status: res.status, body };
             };
             const until = async (fn, ms = 3000) => { const end = Date.now() + ms; while (Date.now() < end) { if (fn()) return true; await new Promise((ok) => setTimeout(ok, 10)); } return false; };
+            const bounded = (url, ms = 8000) => {
+                const ctrl = new AbortController();
+                const timer = setTimeout(() => ctrl.abort(), ms);
+                return fetch(url, { signal: ctrl.signal }).then((r) => r.arrayBuffer()).catch(() => {}).finally(() => clearTimeout(timer));
+            };
+            const cold = [];
             try {
                 const warm = await getW(`/v1/frames/${pub.id}?at_ms=0`);
                 assert.strictEqual(warm.status, 200, 'still frame 0 primes the warm cache');
                 const fillers = [];
                 for (let i = 0; i < 35; i++) fillers.push(await mkImage('filler' + i));
                 block = true;
-                const cold = [];
-                for (let i = 0; i < 2; i++) cold.push(fetch(`${baseW}/v1/frames/${fillers[i].id}?at_ms=0`).then((r) => r.arrayBuffer()).catch(() => {}));
+                for (let i = 0; i < 2; i++) cold.push(bounded(`${baseW}/v1/frames/${fillers[i].id}?at_ms=0`));
                 assert.ok(await until(() => entered >= 2), 'two unrelated decodes occupy both workers');
-                for (let i = 2; i < 34; i++) cold.push(fetch(`${baseW}/v1/frames/${fillers[i].id}?at_ms=0`).then((r) => r.arrayBuffer()).catch(() => {}));
-                await new Promise((ok) => setTimeout(ok, 300));
+                for (let i = 2; i < 34; i++) cold.push(bounded(`${baseW}/v1/frames/${fillers[i].id}?at_ms=0`));
+                // Wait for confirmed queue admission with a bounded probe (a full queue answers 429 at once;
+                // a probe that slips in is aborted and bounded so cleanup never waits on the blocked workers).
+                let saturated = false;
+                const saturateBy = Date.now() + 3000;
+                while (!saturated && Date.now() < saturateBy) {
+                    const ctrl = new AbortController();
+                    const timer = setTimeout(() => ctrl.abort(), 150);
+                    try {
+                        const res = await fetch(`${baseW}/v1/frames/${fillers[34].id}?at_ms=0`, { signal: ctrl.signal });
+                        if (res.status === 429) saturated = true;
+                        await res.arrayBuffer().catch(() => {});
+                    } catch { /* probe entered the queue and was aborted; the 32 real probes fill it */ }
+                    finally { clearTimeout(timer); }
+                }
+                assert.ok(saturated, 'the cold queue is confirmed full for an uncached still');
                 for (const pathW of [
                     `/v1/frames/${pub.id}?at_ms=1`,
                     `/v1/frames/${pub.id}/image?at_ms=5000`,
@@ -191,12 +210,9 @@ const jwt = require('jsonwebtoken');
                 const cachedStrip = await getW(`/v1/frames/${pub.id}/strip?from_ms=0&to_ms=5000&limit=2`);
                 assert.strictEqual(cachedStrip.status, 200, `a cached still strip stays immediately ready under load: ${JSON.stringify(cachedStrip.body)}`);
                 assert.deepStrictEqual(cachedStrip.body.frames.recent.map((f) => f.at_ms), [0]);
-                const extra = await fetch(`${baseW}/v1/frames/${fillers[34].id}?at_ms=0`);
-                assert.strictEqual(extra.status, 429, 'the cold queue is full for an uncached still');
-                releaseGate();
-                await Promise.allSettled(cold);
             } finally {
                 releaseGate();
+                await Promise.allSettled(cold);
                 await new Promise((ok) => srvW.close(ok));
             }
         }
