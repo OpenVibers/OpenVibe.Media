@@ -32,7 +32,22 @@ function sendBytes(req, res, bytes, type, { cacheable = false } = {}) {
 function createRoutes({ service, clip = null }) {
     const root = express.Router();
     const router = express.Router();
-    router.use((_req, res, next) => { res.set('Cache-Control', 'private, no-store'); next(); });
+    router.use((req, res, next) => {
+        res.set('Cache-Control', 'private, no-store');
+        if (req.method === 'OPTIONS') {
+            res.set({
+                Allow: 'GET, HEAD, PUT, DELETE, OPTIONS',
+                'Access-Control-Allow-Origin': '*',
+                'Access-Control-Allow-Methods': 'GET, HEAD, PUT, DELETE, OPTIONS',
+                'Access-Control-Allow-Headers': 'Accept, Authorization, Content-Type, X-OpenVibe-Request-Id, traceparent',
+                'Access-Control-Max-Age': '600',
+            });
+            return res.status(204).end();
+        }
+        // Browser SDK calls use bearer auth with credentials omitted; reflect CORS on cross-origin responses without cookies.
+        if (req.get('Origin') && !req.get('Cookie')) res.set('Access-Control-Allow-Origin', '*');
+        return next();
+    });
     const read = (fn) => (req, res, next) => {
         Promise.resolve().then(async () => {
             const actor = await authenticate(req);
