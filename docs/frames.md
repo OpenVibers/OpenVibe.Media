@@ -8,6 +8,7 @@ same current access, source policy, generation and revocation rules as playback.
 | --- | --- |
 | `GET /v1/frames/:objectId?at_ms=N[&format=webp\|jpeg\|avif]` | `media.frames-at-result@1`: the requested `at_ms` and the rebuilt frame's metadata (`frame.width`, `frame.height`, `frame.mime`, generation-bound `frame.url`, `frame.score`, `frame.reasons`, `frame.source`) |
 | `GET /v1/frames/:objectId/image?at_ms=N[&format=webp\|jpeg\|avif]` | The frame bytes: WebP quality 72 by default, JPEG quality 82, or AVIF quality 50, at most 640 px on the longest edge |
+| `GET /v1/frames/:objectId/strip?from_ms=N&to_ms=M[&limit=K]` | `media.frames-strip-result@1`: deterministic thinned rebuilt frames in the half-open elapsed window (5 s baseline cadence, default 30 / max 60 frames, at most four hours) as `frames` preview metadata |
 | `GET /v1/frames/:objectId/assets/:leaf` | Cached same-object frame bytes for an authorized object and current source generation |
 
 `at_ms` is a required nonnegative safe integer; `format` is `webp`, `jpeg`/`jpg` or `avif`. Invalid arguments
@@ -15,13 +16,17 @@ answer `400 frames.invalid_request`; an out-of-range or undecodable moment answe
 missing source answers `410 frames.vod_gone` unless the retained cached frame still exists; a full rebuild queue
 answers `429 frames.busy` with `Retry-After`. Responses are `private, no-store`.
 
-Every metadata, image and asset read rechecks current object access and the current source generation. Assets carry
-an opaque generation-bound leaf; a changed source invalidates links from the old generation. Active live timeline
-recordings and live DVR asset leaves are served by the timeline frame route instead, so hover previews keep working.
-The cache is bounded in memory, disk size and disk entry count, prunes oldest entries first, and coalesces duplicate
-rebuild probes; there is no durable pre-sampling job.
+Every metadata, image, strip and asset read rechecks current object access and the current source generation. Assets
+carry an opaque generation-bound leaf; a changed source invalidates links from the old generation. These cold routes
+serve completed video objects only: active live timeline recordings return the internal `active` fallthrough, but no
+live timeline frame handler is mounted after them, and live DVR asset leaves (`[fs]-<40 hex>.webp`) are likewise not
+answered; live hover previews are not available on these routes yet. The cache is bounded in memory, disk size and
+disk entry count, prunes oldest entries first, and coalesces duplicate rebuild probes; there is no durable
+pre-sampling job.
 
-The SDK exposes the same surface as `sdk.frames(objectId)` (`at`, `strip`, `search`), and the client, types and
-behavior for the deployed route are documented in `docs/on-demand-frames.md`. The wire details, failure outcomes and
+The SDK's deployed frame surface is `sdk.frames(objectId).at()` and `.strip()` (the routes above), documented in
+`docs/on-demand-frames.md`. `sdk.frames(...).search()` calls a POST route that Media does not mount yet and answers
+404; search, describe-this-frame, activity scores and frame MCP tools are not deployed, so clients should not build
+against them. The wire details, failure outcomes and
 cache limits for the current on-demand route live there; this page is the cross-media overview for agents and API
 users.
