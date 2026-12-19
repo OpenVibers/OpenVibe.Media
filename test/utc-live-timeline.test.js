@@ -363,6 +363,34 @@ async function main() {
         assert.ok(periods.every((period) => init(period) && period.includes('#EXTINF:')));
         assert.notEqual(init(periods[0]), init(periods[1]), 'the restarted recorder uses its own initialization segment');
         assert.equal(await duplicateJobs(), beforeJobs, 'timeline bind and discovery never queue a second ingest pipeline');
+        // HLS publication off still mounts clip GET status: an accepted clip's receipt remains readable while new clips
+        // are refused by the same runtime that created the clip service.
+        {
+            const configModule = require('../server/config');
+            const hlsWas = configModule.hls.enabled;
+            configModule.hls.enabled = false;
+            let offHttp;
+            try {
+                const runtime = require('../server/timelines/runtime').createRuntime({
+                    config: { publicUrl: process.env.MEDIA_PUBLIC_URL, vod: { path: vodRoot }, hls: { enabled: false } },
+                    recorder: {}, enabled: true,
+                });
+                assert.ok(runtime.clip, 'runtime keeps the clip service mounted so GET status survives HLS-off');
+                const offApp = require('express')();
+                offApp.use(runtime.routes);
+                offHttp = createServer(offApp);
+                await new Promise((resolve) => offHttp.listen(0, '127.0.0.1', resolve));
+                const offBase = 'http://127.0.0.1:' + offHttp.address().port;
+                const statusRes = await fetch(offBase + '/v1/clips/' + accepted.clip_object_id, { headers: owner });
+                assert.equal(statusRes.status, 200, await statusRes.clone().text());
+                const receipt = await statusRes.json();
+                assert.equal(receipt.clip.status, 'ready');
+                assert.deepStrictEqual(receipt.actual, { from: '2026-12-17T09:12:00.000Z', to: '2026-12-17T09:12:04.000Z' });
+            } finally {
+                configModule.hls.enabled = hlsWas;
+                if (offHttp) await new Promise((resolve) => { offHttp.close(resolve); offHttp.closeAllConnections?.(); });
+            }
+        }
         await db.run("UPDATE media_objects SET review_status = 'pending' WHERE id = ?", [vod.object_id]);
         assert.equal((await get('', owner)).status, 404);
         console.log('utc-live-timeline: verified CMAF clocks, one stable recording, authorized HLS, RAM eviction, calibrated exact clip');
