@@ -1,6 +1,6 @@
 'use strict';
 
-// Contracts v0.472 fixtures, real DB and transactional Events writer. All
+// Pinned Contracts fixtures, real DB and transactional Events writer. All
 // actors/bytes/intent are synthetic. SDK preload selects PGlite or native PG.
 const assert = require('node:assert/strict');
 const { once } = require('node:events');
@@ -23,7 +23,9 @@ const M = (n) => ({ sequence: n, fromTick: (n - 1) * 90000, toTick: n * 90000, l
 const at = (date) => Date.parse(date);
 
 async function main() {
-    assert.equal(require('openvibe-contracts/package.json').version, '0.472.0');
+    const pin = new URL(require('../package.json').dependencies['openvibe-contracts']);
+    assert.equal(pin.pathname.split('/').pop(), `v${require('openvibe-contracts/package.json').version}.tar.gz`,
+        'installed Contracts must match the release archive pinned by Media');
     await db.upsertApp({ app_id: 'live', api_key: 'synthetic-broadcast-owner-fixture' });
     await events.initWriter(); // no relay or outbound traffic
     let now = at('2026-12-17T10:00:00.000Z');
