@@ -144,6 +144,63 @@ const jwt = require('jsonwebtoken');
         assert.strictEqual(rebuild.body.code, 'frames.vod_gone');
         fs.renameSync(gone.file + '.moved', gone.file);
 
+        // Empty still requests reject before resolving/queueing even when the worker queue is full, while a
+        // cached frame-0 strip is served from the warm path without entering it.
+        {
+            const warmRoot = dir('objects-still-warm');
+            const realDerive = require('../server/jobs/derive');
+            let block = false, entered = 0, releaseGate;
+            const gate = new Promise((resolve) => { releaseGate = resolve; });
+            const wrapped = { ...realDerive, ffmpeg: async (...args) => {
+                if (block) { entered++; await gate; return { ok: false, stderr: 'Invalid data found when processing input' }; }
+                return await realDerive.ffmpeg(...args);
+            } };
+            const service = createFrameService({ deriveJobs: wrapped, config: { objects: { path: warmRoot } } });
+            const appW = require('express')();
+            appW.use(createRoutes({ service }));
+            const srvW = http.createServer(appW).listen(0);
+            if (!srvW.listening) await new Promise((ok) => srvW.once('listening', ok));
+            const baseW = `http://127.0.0.1:${srvW.address().port}`;
+            const getW = async (p) => {
+                const res = await fetch(baseW + p);
+                const text = await res.text();
+                let body = null; try { body = JSON.parse(text); } catch { /* bytes */ }
+                return { status: res.status, body };
+            };
+            const until = async (fn, ms = 3000) => { const end = Date.now() + ms; while (Date.now() < end) { if (fn()) return true; await new Promise((ok) => setTimeout(ok, 10)); } return false; };
+            try {
+                const warm = await getW(`/v1/frames/${pub.id}?at_ms=0`);
+                assert.strictEqual(warm.status, 200, 'still frame 0 primes the warm cache');
+                const fillers = [];
+                for (let i = 0; i < 35; i++) fillers.push(await mkImage('filler' + i));
+                block = true;
+                const cold = [];
+                for (let i = 0; i < 2; i++) cold.push(fetch(`${baseW}/v1/frames/${fillers[i].id}?at_ms=0`).then((r) => r.arrayBuffer()).catch(() => {}));
+                assert.ok(await until(() => entered >= 2), 'two unrelated decodes occupy both workers');
+                for (let i = 2; i < 34; i++) cold.push(fetch(`${baseW}/v1/frames/${fillers[i].id}?at_ms=0`).then((r) => r.arrayBuffer()).catch(() => {}));
+                await new Promise((ok) => setTimeout(ok, 300));
+                for (const pathW of [
+                    `/v1/frames/${pub.id}?at_ms=1`,
+                    `/v1/frames/${pub.id}/image?at_ms=5000`,
+                    `/v1/frames/${pub.id}/strip?from_ms=1000&to_ms=5000`,
+                ]) {
+                    const r = await getW(pathW);
+                    assert.strictEqual(r.status, 404, `empty still request stays 404 under load: ${pathW}`);
+                    assert.strictEqual(r.body && r.body.code, 'frames.not_available', pathW);
+                }
+                const cachedStrip = await getW(`/v1/frames/${pub.id}/strip?from_ms=0&to_ms=5000&limit=2`);
+                assert.strictEqual(cachedStrip.status, 200, `a cached still strip stays immediately ready under load: ${JSON.stringify(cachedStrip.body)}`);
+                assert.deepStrictEqual(cachedStrip.body.frames.recent.map((f) => f.at_ms), [0]);
+                const extra = await fetch(`${baseW}/v1/frames/${fillers[34].id}?at_ms=0`);
+                assert.strictEqual(extra.status, 429, 'the cold queue is full for an uncached still');
+                releaseGate();
+                await Promise.allSettled(cold);
+            } finally {
+                releaseGate();
+                await new Promise((ok) => srvW.close(ok));
+            }
+        }
+
         // A changed image source invalidates old generation-bound asset links.
         const changed = await sharp({ create: { width: 640, height: 360, channels: 3, background: '#e5484d' } }).png().toBuffer();
         fs.writeFileSync(pub.file, changed);

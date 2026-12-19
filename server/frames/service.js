@@ -418,9 +418,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         const work = (async () => {
             // Probe and extraction share one deadline and happen once per coalesced miss; the cache is consulted before
             // any probe. Own work is awaited directly so the worker slot stays occupied until it really stops.
-            if (isStillImage(obj)) {
-                if (atMs !== 0) throw notAvailable('A still image has one frame at elapsed 0');
-            } else {
+            if (!isStillImage(obj)) {
                 const { maxMs } = await probeOnce(obj, source, generation, left());
                 if (atMs >= maxMs) throw notAvailable('at_ms is outside the playable duration');
             }
@@ -460,6 +458,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         // Authorize first; active state is never disclosed before access is confirmed. Active recordings stay with the
         // live timeline/DVR frame handler: the cold path must not advertise leaves the live handler cannot serve.
         const authorized = await authorize(objectId, principal);
+        if (isStillImage(authorized) && atMs !== 0) throw notAvailable('A still image has one frame at elapsed 0');
         if (await isActiveRecordingId(objectId)) return { active: true };
         const source = await deriveJobs.resolveSource(authorized).catch(() => null);
         if (!source) throw vodGone();
@@ -475,6 +474,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         const fmt = normalizeFormat(format);
         if (!fmt) throw invalid('format must be webp, jpeg or avif');
         const authorized = await authorize(objectId, principal);
+        if (isStillImage(authorized) && atMs !== 0) throw notAvailable('A still image has one frame at elapsed 0');
         if (await isActiveRecordingId(objectId)) return { active: true };   // live image handler serves this route
         const source = await deriveJobs.resolveSource(authorized).catch(() => null);
         if (!source) throw vodGone();
@@ -554,11 +554,12 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         // Authorize before any active-state decision. Active recordings stay unavailable on the cold path until the
         // live frame handler can serve the exact URLs this route would emit.
         const authorized = await timedWait(authorize(objectId, principal), left(), 'Frame strip could not be verified within the work budget');
+        const still = isStillImage(authorized);
+        if (still && fromMs > 0) throw notAvailable('The strip window has no frame inside the playable duration');
         if (await timedWait(isActiveRecordingId(objectId), left(), 'Frame strip could not verify recording state within the work budget')) return { active: true };
         const source = await timedWait(deriveJobs.resolveSource(authorized).catch(() => null), left(), 'Frame strip could not resolve its source within the work budget');
         if (!source) throw vodGone();
         const generation = await timedWait(sourceGeneration(authorized, source), left(), 'Frame strip could not verify its source within the work budget');
-        const still = isStillImage(authorized);
         const step = Math.max(STRIP_BASELINE_MS, Math.ceil((toMs - fromMs) / limit));
         const timesFor = (maxMs) => {
             if (still) return fromMs === 0 ? [0] : [];
@@ -595,12 +596,12 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         // An all-warm strip is served without entering the cold rebuild queue. The probe must already be cached for the
         // cadence to be known without doing cold worker work; a cold probe still runs inside the worker slot below.
         const probeKey = `${authorized.id}|${generation}`;
-        if (!still && probes.has(probeKey)) {
+        if (still || probes.has(probeKey)) {
             const warmBatch = makePinBatch();
             let warmAbandoned = false;
             let warmWork = null;
             try {
-                const { maxMs } = await probeOnce(authorized, source, generation, left());
+                const maxMs = still ? Infinity : (await probeOnce(authorized, source, generation, left())).maxMs;
                 const times = timesFor(maxMs);
                 const hits = [];
                 let warm = times.length > 0;
@@ -652,8 +653,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         // caller is answered within the deadline; if it abandons, the batch releases when the work eventually stops.
         const batch = makePinBatch();
         const work = limited(async () => {
-            const maxMs = still ? Infinity : (await probeOnce(authorized, source, generation, left())).maxMs;
-            const times = timesFor(maxMs);
+            const times = still ? [0] : timesFor((await probeOnce(authorized, source, generation, left())).maxMs);
             if (!times.length) throw notAvailable('The strip window has no frame inside the playable duration');
             const emitted = [];
             for (const at of times) {
