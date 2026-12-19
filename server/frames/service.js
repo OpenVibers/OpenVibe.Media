@@ -36,6 +36,13 @@ const STRIP_BASELINE_MS = 5000;
 const STRIP_DEFAULT_LIMIT = 30;
 const STRIP_MAX_LIMIT = 60;
 const STRIP_BUDGET_MS = 15000;
+const SEARCH_DEFAULT_LIMIT = 10;
+const SEARCH_MAX_LIMIT = 30;
+const SEARCH_MAX_ATTEMPTS = 60;
+const SEARCH_BUDGET_MS = 15000;
+const SEARCH_MAX_WINDOW_MS = 24 * 3600 * 1000;
+const SEARCH_CURSOR = /^fs2\.([0-9a-z]{1,12})\.([0-9]{1,40})\.([a-f0-9]{16})$/;
+const SEARCH_FIELDS = new Set(['from_ms', 'to_ms', 'query', 'limit', 'cursor']);
 const MAX_PREVIEW_DISTANCE_MS = 30000;
 const MAX_MEMORY_ENTRIES = 64;
 const MAX_MEMORY_BYTES = 32 * 1024 * 1024;
@@ -45,6 +52,14 @@ const MAX_QUEUE = 32;
 const MAX_DISK_BYTES = 256 * 1024 * 1024;
 const MAX_DISK_ENTRIES = 4096;
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
+
+/** Lower-cased Unicode letter/number tokens used by the local marker-evidence index. */
+function searchTokens(value) {
+    return [...new Set(String(value || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean))];
+}
+function searchDigest(objectId, fromMs, toMs, query, revision) {
+    return sha256([String(objectId), String(fromMs), String(toMs), String(query), String(revision)].join('\n')).slice(0, 16);
+}
 
 function normalizeFormat(raw) {
     if (raw == null) return 'webp';
@@ -87,7 +102,7 @@ function isFrameObject(obj) {
     return isVideoObject(obj) || isStillImage(obj);
 }
 
-function createFrameService({ database = db, objectAccess = access, deriveJobs = derive, config: cfg = config, maxDiskBytes = MAX_DISK_BYTES, maxDiskEntries = MAX_DISK_ENTRIES, stripBudgetMs = STRIP_BUDGET_MS } = {}) {
+function createFrameService({ database = db, objectAccess = access, deriveJobs = derive, config: cfg = config, maxDiskBytes = MAX_DISK_BYTES, maxDiskEntries = MAX_DISK_ENTRIES, stripBudgetMs = STRIP_BUDGET_MS, searchBudgetMs = SEARCH_BUDGET_MS } = {}) {
     const root = () => path.join(path.resolve(cfg.objects.path), '.frames');
     const pinnedDisk = new Map();   // batch-emitted strip frames kept from later prune writes before the response
     const memory = new Map();   // object|at|generation -> { bytes, width, height, leaf }
@@ -103,17 +118,27 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         while (active < MAX_WORKERS && queue.length) {
             const job = queue.shift();
             if (job.timer) { clearTimeout(job.timer); job.timer = 0; }
+            if (job.cancelled) continue;
+            if (job.deadline && Date.now() >= job.deadline) {
+                job.cancelled = true;
+                job.reject(frameError(503, 'frames.unavailable', 'Frame work did not start within its deadline'));
+                continue;
+            }
+            job.started = true;
             active++;
             Promise.resolve().then(job.fn).then(job.resolve, job.reject).finally(() => { active--; pump(); });
         }
     }
-    function limited(fn, { timeoutMs = 0 } = {}) {
+    function limited(fn, { timeoutMs = 0, deadline = 0 } = {}) {
         return new Promise((resolve, reject) => {
             if (queue.length >= MAX_QUEUE) return reject(busy());
-            const job = { fn, resolve, reject, timer: 0 };
+            const job = { fn, resolve, reject, timer: 0, started: false, cancelled: false,
+                deadline: Number.isFinite(deadline) && deadline > 0 ? deadline : 0 };
             if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
                 job.timer = setTimeout(() => {
                     job.timer = 0;
+                    if (job.started || job.cancelled) return;
+                    job.cancelled = true;
                     const at = queue.indexOf(job);
                     if (at >= 0) queue.splice(at, 1);
                     reject(frameError(503, 'frames.unavailable', 'Frame work did not start within its deadline'));
@@ -408,14 +433,15 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return null;
     }
 
-    async function frameNow(obj, atMs, source, generation, format = 'webp', { timeoutMs = 30000 } = {}) {
+    async function frameNow(obj, atMs, source, generation, format = 'webp', { timeoutMs = 30000, deadline: hardDeadline = 0 } = {}) {
         const key = `${obj.id}|${atMs}|${generation}|${format}`;
         const hit = memoryLookup(obj, atMs, generation, format);
         if (hit) return hit;
         if (inflight.has(key)) return await timedWait(inflight.get(key), timeoutMs, 'Frame rebuild did not finish within the work deadline');
-        const deadline = Date.now() + (Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30000);
+        const deadline = Number.isFinite(hardDeadline) && hardDeadline > 0 ? hardDeadline : Date.now() + (Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30000);
         const left = () => Math.max(1, deadline - Date.now());
         const work = (async () => {
+            if (hardDeadline && Date.now() >= hardDeadline) throw frameError(503, 'frames.unavailable', 'Frame work did not start within its deadline');
             // Probe and extraction share one deadline and happen once per coalesced miss; the cache is consulted before
             // any probe. Own work is awaited directly so the worker slot stays occupied until it really stops.
             if (!isStillImage(obj)) {
@@ -431,13 +457,13 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return await work;
     }
 
-    async function buildFrame(obj, atMs, source, generation, format = 'webp', timeoutMs = 30000) {
+    async function buildFrame(obj, atMs, source, generation, format = 'webp', timeoutMs = 30000, deadline = 0) {
         // A warm frame is served before taking a worker slot; only a miss waits in the bounded rebuild queue.
         const hit = memoryLookup(obj, atMs, generation, format);
         if (hit) return hit;
         const key = `${obj.id}|${atMs}|${generation}|${format}`;
         if (inflight.has(key)) return await timedWait(inflight.get(key), timeoutMs, 'Frame rebuild did not finish within the work deadline');
-        return await limited(() => frameNow(obj, atMs, source, generation, format, { timeoutMs }));
+        return await limited(() => frameNow(obj, atMs, source, generation, format, { timeoutMs, deadline }), { timeoutMs, deadline });
     }
 
     async function recheckAfterBuild(objectId, principal, generation) {
@@ -700,7 +726,150 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         }
     }
 
-    return { authorize, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset, frameStrip };
+    /**
+     * Search the retained timeline-marker evidence of one completed object in a half-open elapsed window against
+     * the local marker index (index_model timeline-markers@1). The index covers stored markers only, so coverage is
+     * partial; each verified match carries the rebuilt frame metadata at that marker's elapsed time. Matches are
+     * bounded to 30 per page with an access-bound cursor tied to the object, window and query.
+     */
+    async function frameSearch(objectId, request, principal) {
+        const deadline = Date.now() + (Number.isFinite(searchBudgetMs) && searchBudgetMs > 0 ? searchBudgetMs : SEARCH_BUDGET_MS);
+        const left = () => Math.max(1, deadline - Date.now());
+        const budgetError = () => frameError(503, 'frames.unavailable', 'Frame search could not be completed within the work budget');
+        if (!request || typeof request !== 'object' || Array.isArray(request)) throw invalid('search needs a JSON object body');
+        if (Object.keys(request).some((k) => !SEARCH_FIELDS.has(k))) throw invalid('search body has an unexpected field');
+        const fromMs = request.from_ms, toMs = request.to_ms;
+        if (!Number.isSafeInteger(fromMs) || !Number.isSafeInteger(toMs) || fromMs < 0 || toMs > MAX_AT_MS || toMs <= fromMs) {
+            throw invalid('from_ms and to_ms must be increasing nonnegative safe integers');
+        }
+        if (toMs - fromMs > SEARCH_MAX_WINDOW_MS) throw invalid('search window must be at most 24 hours');
+        if (typeof request.query !== 'string') throw invalid('query must be a string of 1 to 400 characters');
+        const query = request.query;
+        const queryLength = Array.from(query).length;
+        if (queryLength < 1 || queryLength > 400) throw invalid('query must be a string of 1 to 400 characters');
+        let limit = SEARCH_DEFAULT_LIMIT;
+        if (request.limit !== undefined) {
+            if (!Number.isInteger(request.limit) || request.limit < 1 || request.limit > SEARCH_MAX_LIMIT) {
+                throw invalid(`limit must be an integer from 1 to ${SEARCH_MAX_LIMIT}`);
+            }
+            limit = request.limit;
+        }
+        let cursorOffset = null, cursorRevision = null, cursorDigest = null;
+        if (request.cursor !== undefined) {
+            if (typeof request.cursor !== 'string' || request.cursor.length < 8 || request.cursor.length > 512 || !/^[A-Za-z0-9._~-]+$/.test(request.cursor)) {
+                throw invalid('cursor must be an opaque search cursor from a previous page');
+            }
+            const m = SEARCH_CURSOR.exec(request.cursor);
+            if (!m) throw invalid('cursor must be an opaque search cursor from a previous page');
+            cursorOffset = parseInt(m[1], 36);
+            cursorRevision = m[2];
+            cursorDigest = m[3];
+            if (!Number.isSafeInteger(cursorOffset) || cursorOffset < 0 || !/^[0-9]+$/.test(cursorRevision)) {
+                throw invalid('cursor does not belong to this search');
+            }
+        }
+        const readSnapshot = async () => {
+            const raw = typeof database.getDb === 'function' ? database.getDb() : null;
+            const read = async () => {
+                // The head row lock (FOR SHARE) keeps marker writes from committing between the revision read and
+                // the marker rows read, so a page and its index revision describe one consistent snapshot.
+                const head = await database.get('SELECT revision FROM media_utc_timelines WHERE object_id = ? FOR SHARE', [objectId]);
+                if (!head) return { head: null, rows: [] };
+                const rows = await database.all('SELECT marker_id, at_ms, kind FROM media_timeline_markers WHERE object_id = ? AND at_ms >= ? AND at_ms < ? ORDER BY at_ms, marker_id',
+                    [objectId, fromMs, toMs]);
+                return { head, rows };
+            };
+            if (raw && typeof raw.tx === 'function') return await raw.tx(read);
+            return await read();
+        };
+        // Authorize first; active recordings stay with the live timeline handler and are never disclosed before access.
+        const authorized = await timedWait(authorize(objectId, principal), left(), budgetError().message);
+        if (await timedWait(isActiveRecordingId(objectId), left(), budgetError().message)) return { active: true };
+        const snapshot = await timedWait(readSnapshot(), left(), budgetError().message);
+        const head = snapshot.head;
+        const revKey = head ? String(head.revision) : '0';
+        if (cursorOffset !== null) {
+            const expectedDigest = searchDigest(objectId, fromMs, toMs, query, revKey);
+            if (cursorRevision !== revKey || cursorDigest !== expectedDigest) {
+                throw invalid('cursor is stale; start the search again after the marker index changed');
+            }
+        }
+        if (!head) {
+            const current = await timedWait(authorize(objectId, principal), left(), budgetError().message);
+            if (await timedWait(isActiveRecordingId(current.id), left(), budgetError().message)) return { active: true };
+            return {
+                object_id: current.id, from_ms: fromMs, to_ms: toMs,
+                index_model: 'timeline-markers@1', index_revision: 'tl_0', coverage: 'none',
+                matches: [], next_cursor: null,
+            };
+        }
+        const digest = searchDigest(objectId, fromMs, toMs, query, revKey);
+        const rows = snapshot.rows;
+        const qTokens = searchTokens(query);
+        const candidates = [];
+        if (qTokens.length) {
+            for (const row of rows) {
+                const atMs = Number(row.at_ms);
+                if (!Number.isSafeInteger(atMs) || atMs < fromMs || atMs >= toMs) continue;
+                const markerTokens = searchTokens(`${row.marker_id} ${row.kind}`);
+                if (!markerTokens.length) continue;
+                let matched = 0;
+                for (const qt of qTokens) if (markerTokens.some((mt) => mt === qt || mt.includes(qt))) matched++;
+                if (!matched) continue;
+                candidates.push({
+                    id: String(row.marker_id), at_ms: atMs,
+                    similarity: Math.round((matched / qTokens.length) * 1000) / 1000,
+                });
+            }
+        }
+        candidates.sort((a, b) => b.similarity - a.similarity || a.at_ms - b.at_ms || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        const source = await timedWait(deriveJobs.resolveSource(authorized).catch(() => null), left(), budgetError().message);
+        if (!source) throw vodGone();
+        const generation = await timedWait(sourceGeneration(authorized, source), left(), budgetError().message);
+        const batch = makePinBatch();
+        try {
+            const matches = [];
+            let index = cursorOffset === null ? 0 : cursorOffset;
+            let attempts = 0;
+            while (index < candidates.length && matches.length < limit && attempts < SEARCH_MAX_ATTEMPTS) {
+                if (Date.now() >= deadline) throw budgetError();
+                const c = candidates[index++];
+                attempts++;
+                // A still image has exactly one sample at elapsed zero; a later marker has no frame to return.
+                if (isStillImage(authorized) && c.at_ms !== 0) continue;
+                let got;
+                try {
+                    got = await timedWait(buildFrame(authorized, c.at_ms, source, generation, 'webp', left(), deadline), left(), budgetError().message);
+                } catch (err) {
+                    if (err && err.status === 404 && (err.code === 'frames.not_available' || err.code === 'frames.vod_gone')) continue;
+                    throw err;
+                }
+                const leaf = got.leaf;
+                const file = framePath(authorized.app_id, authorized.id, leaf);
+                batch.pin(file);
+                matches.push({ frame: frameResult(authorized, c.at_ms, got.width, got.height, leaf).frame, similarity: c.similarity });
+            }
+            // Confirm every advertised asset still exists while pinned; never return a dead or mixed-generation URL.
+            for (const match of matches) {
+                const leaf = String(match.frame.url || '').split('/').pop();
+                if (!assetPresent(authorized, leaf)) throw frameError(503, 'frames.unavailable', 'An emitted frame is no longer available');
+            }
+            const current = await timedWait(recheckAfterBuild(objectId, principal, generation), left(), budgetError().message);
+            if (!current) return { active: true };
+            const nextCursor = index < candidates.length ? `fs2.${index.toString(36)}.${revKey}.${digest}` : null;
+            const result = {
+                object_id: current.id, from_ms: fromMs, to_ms: toMs,
+                index_model: 'timeline-markers@1', index_revision: `tl_${Number(head.revision) || 0}`,
+                coverage: 'partial', matches, next_cursor: nextCursor,
+            };
+            batch.handoff(result);
+            return result;
+        } finally {
+            if (!batch.handedOff) batch.release();
+        }
+    }
+
+    return { authorize, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset, frameStrip, frameSearch };
 }
 
-module.exports = { createFrameService, normalizeFormat, LEAF, frameError, limits: { MAX_WORKERS, MAX_QUEUE, MAX_MEMORY_BYTES, MAX_DISK_BYTES, MAX_DISK_ENTRIES, STRIP_BUDGET_MS } };
+module.exports = { createFrameService, normalizeFormat, LEAF, frameError, limits: { MAX_WORKERS, MAX_QUEUE, MAX_MEMORY_BYTES, MAX_DISK_BYTES, MAX_DISK_ENTRIES, STRIP_BUDGET_MS, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SEARCH_MAX_ATTEMPTS, SEARCH_BUDGET_MS } };

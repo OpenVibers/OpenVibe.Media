@@ -10,6 +10,7 @@ same current access, source policy, generation and revocation rules as playback.
 | `GET /v1/frames/:objectId/image?at_ms=N[&format=webp\|jpeg\|avif]` | The frame bytes: WebP quality 72 by default, JPEG quality 82, or AVIF quality 50, at most 640 px on the longest edge |
 | `GET /v1/frames/:objectId/strip?from_ms=N&to_ms=M[&limit=K]` | `media.frames-strip-result@1`: deterministic thinned rebuilt frames in the half-open elapsed window (5 s baseline cadence, default 30 / max 60 frames, at most four hours) as `frames` preview metadata |
 | `GET /v1/frames/:objectId/assets/:leaf` | Cached same-object frame bytes for an authorized object and current source generation |
+| `POST /v1/frames/:objectId/search` with `{ from_ms, to_ms, query, limit?, cursor? }` | `media.frames-search-result@1`: marker-evidence search (`timeline-markers@1`, partial coverage) with rebuilt frame metadata for each match and an access-bound cursor ([docs/frame-search.md](frame-search.md)) |
 
 `at_ms` is a required nonnegative safe integer; `format` is `webp`, `jpeg`/`jpg` or `avif`. Invalid arguments
 answer `400 frames.invalid_request`; an out-of-range or undecodable moment answers `404 frames.not_available`; a
@@ -24,10 +25,9 @@ answered; live hover previews are not available on these routes yet. The cache i
 disk entry count, prunes oldest entries first, and coalesces duplicate rebuild probes; there is no durable
 pre-sampling job.
 
-The SDK's deployed frame surface is `sdk.frames(objectId).at()` and `.strip()` (the routes above), documented in
-`docs/on-demand-frames.md`. The Media MCP server also exposes read-only `media.frame.at` and `media.frame.strip` tools
-for completed broadcasts, with the same access and active-recording rules as these cold routes. `sdk.frames(...).search()`
-calls a POST route that Media does not mount yet and answers 404; search, describe-this-frame, activity scores and
-scene webhooks are not deployed, so clients should not build against them. The wire details, failure outcomes and
-cache limits for the current on-demand route live there; this page is the cross-media overview for agents and API
-users.
+The SDK's deployed frame surface is `sdk.frames(objectId).at()`, `.strip()` and `.search()` (the routes above),
+documented in `docs/on-demand-frames.md` and `docs/frame-search.md`. The Media MCP server also exposes read-only
+`media.frame.at` and `media.frame.strip` tools for completed broadcasts, with the same access and active-recording
+rules as these cold routes. Describe-this-frame, activity scores, CLIP visual search and scene webhooks are not
+deployed, so clients should not build against them. The wire details, failure outcomes and cache limits for the
+current on-demand route live in those pages; this page is the cross-media overview for agents and API users.
