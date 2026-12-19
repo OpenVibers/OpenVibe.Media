@@ -39,8 +39,13 @@ const jwt = require('jsonwebtoken');
     const keys = crypto.generateKeyPairSync('rsa', { modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
     auth._setNetworkPublicKeyForTests(keys.publicKey);
     const OWNER = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ';
+    const OTHER = 'usr_01JAB2C3D4E5F6G7H8J9K0MNP1';
+    const MOD = 'usr_01JAB2C3D4E5F6G7H8J9K0MNP2';
     const now = Math.floor(Date.now() / 1000);
-    const ownerToken = jwt.sign({ iss: 'https://openvibe.network', sub: 7, subject_id: OWNER, aud: ['openvibe.media', 'openvibe.network'], iat: now, exp: now + 600 }, keys.privateKey, { algorithm: 'RS256' });
+    const tokenFor = (subject, extra = {}) => jwt.sign({ iss: 'https://openvibe.network', sub: 7, subject_id: subject, aud: ['openvibe.media', 'openvibe.network'], iat: now, exp: now + 600, ...extra }, keys.privateKey, { algorithm: 'RS256' });
+    const ownerToken = tokenFor(OWNER);
+    const otherToken = tokenFor(OTHER);
+    const modToken = tokenFor(MOD, { role: 'mod' });
 
     await db.upsertApp({ app_id: 'live', api_key: 'fixture-key' });
     const mk = async (title, visibility) => {
@@ -103,6 +108,13 @@ const jwt = require('jsonwebtoken');
     const valid = (body) => {
         const v = contracts.validate('media.frames-search-result@1', body);
         assert.strictEqual(v.valid, true, JSON.stringify(v.errors || v));
+    };
+    const until = async (fn, ms = 5000) => {
+        const end = Date.now() + ms;
+        while (!fn()) {
+            if (Date.now() > end) throw new Error('timed out waiting for condition');
+            await new Promise((r) => setTimeout(r, 5));
+        }
     };
 
     try {
@@ -184,6 +196,7 @@ const jwt = require('jsonwebtoken');
         r = await post(stale.objId, { query: 'stale', from_ms: 0, to_ms: 9000, limit: 1, cursor: staleCursor });
         assert.strictEqual(r.status, 400, 'a cursor from an older index revision is rejected');
         assert.strictEqual(r.body.code, 'frames.invalid_request');
+        assert.strictEqual(r.headers.get('access-control-allow-origin'), '*', 'anonymous stale-cursor 400 responses carry CORS');
         r = await post(stale.objId, { query: 'stale', from_ms: 0, to_ms: 9000, limit: 1 });
         assert.strictEqual(r.status, 200);
         assert.deepStrictEqual(r.body.matches.map((m) => m.frame.at_ms), [500], 'a fresh search starts from the updated consistent snapshot');
@@ -234,6 +247,13 @@ const jwt = require('jsonwebtoken');
         r = await post(priv.objId, { query: 'robot', from_ms: 0, to_ms: 9000 });
         assert.strictEqual(r.status, 404);
         assert.strictEqual(r.body.code, 'resource.not_found');
+        assert.strictEqual(r.headers.get('access-control-allow-origin'), null, 'a private denial does not gain anonymous CORS');
+        for (const [who, token] of [['another person', otherToken], ['a mod', modToken]]) {
+            r = await post(priv.objId, { query: 'robot', from_ms: 0, to_ms: 9000 }, { Authorization: 'Bearer ' + token });
+            assert.strictEqual(r.status, 404, `${who} cannot search a private object`);
+            assert.strictEqual(r.body.code, 'resource.not_found');
+            assert.strictEqual(r.headers.get('access-control-allow-origin'), null, `${who} refusal is not given anonymous CORS`);
+        }
         r = await post(priv.objId, { query: 'robot', from_ms: 0, to_ms: 9000 }, { Authorization: 'Bearer ' + ownerToken });
         assert.strictEqual(r.status, 200, r.text.slice(0, 300));
         valid(r.body);
@@ -316,6 +336,7 @@ const jwt = require('jsonwebtoken');
                 const elapsed = Date.now() - started;
                 assert.strictEqual(res.status, 503, `a stalled rebuild is bounded: ${res.status} ${JSON.stringify(body)}`);
                 assert.strictEqual(body.code, 'frames.unavailable');
+                assert.strictEqual(res.headers.get('access-control-allow-origin'), '*', 'anonymous retryable 503 responses carry CORS');
                 assert.ok(elapsed < 250, `the search deadline returned in ${elapsed} ms, not after the 300 ms probe`);
             } finally {
                 await new Promise((r) => slowServer.close(r));
@@ -350,6 +371,49 @@ const jwt = require('jsonwebtoken');
             } finally {
                 await new Promise((r) => pinServer.close(r));
             }
+        }
+
+        // A timed-out search's queued rebuild is cancelled and never starts later when workers free up.
+        {
+            const mkFileVod = async (title, name) => {
+                const file = path.join(process.env.VOD_PATH, name);
+                fs.copyFileSync(video, file);
+                const r = await db.createVod({ app_id: 'live', title, user_id: 7, file_path: file, file_size: fs.statSync(file).size, duration_seconds: 9, visibility: 'public' });
+                const obj = await model.getObjectByLegacyRef(`legacy:live:vod:${Number(r.lastInsertRowid)}`);
+                return obj.id;
+            };
+            const workerA = await mkFileVod('Worker A', 'worker-a.mp4');
+            const workerB = await mkFileVod('Worker B', 'worker-b.mp4');
+            const workerSearch = await mkFileVod('Worker search', 'worker-search.mp4');
+            await store.upsertMarker(workerSearch, 'worker_robot', { at_ms: 2000, kind: 'chapter' }, 'test');
+            const releases = [];
+            let searchFfmpegStarts = 0;
+            const wrapped = {
+                ...realDerive,
+                ffmpeg: async (args, opts) => {
+                    const text = args.join(' ');
+                    if (text.includes('worker-a.mp4') || text.includes('worker-b.mp4')) {
+                        await new Promise((resolve) => releases.push(resolve));
+                    }
+                    if (text.includes('worker-search.mp4')) searchFfmpegStarts++;
+                    return await realDerive.ffmpeg(args, opts);
+                },
+            };
+            const service = createFrameService({ deriveJobs: wrapped, searchBudgetMs: 60 });
+            const principal = { type: 'anonymous' };
+            const pending = [
+                service.frameAt(workerA, 1000, principal).catch((e) => e),
+                service.frameAt(workerB, 1000, principal).catch((e) => e),
+            ];
+            await until(() => releases.length === 2);
+            let err = null;
+            try { await service.frameSearch(workerSearch, { query: 'worker', from_ms: 0, to_ms: 9000 }, principal); }
+            catch (e) { err = e; }
+            assert.ok(err && err.status === 503 && err.code === 'frames.unavailable', 'the queued search rebuild times out at its own deadline');
+            for (const release of releases) release();
+            await Promise.all(pending);
+            await new Promise((r) => setTimeout(r, 120));
+            assert.strictEqual(searchFfmpegStarts, 0, 'a timed-out search frame job was removed from the queue before it could start');
         }
 
         console.log('frame-search: marker index, contract, frames, generation-proof/pins, paging/cursors, revision/attempt/budget bounds, validation, preflight, access and active deferral ok');

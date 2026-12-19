@@ -107,17 +107,27 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         while (active < MAX_WORKERS && queue.length) {
             const job = queue.shift();
             if (job.timer) { clearTimeout(job.timer); job.timer = 0; }
+            if (job.cancelled) continue;
+            if (job.deadline && Date.now() >= job.deadline) {
+                job.cancelled = true;
+                job.reject(frameError(503, 'frames.unavailable', 'Frame work did not start within its deadline'));
+                continue;
+            }
+            job.started = true;
             active++;
             Promise.resolve().then(job.fn).then(job.resolve, job.reject).finally(() => { active--; pump(); });
         }
     }
-    function limited(fn, { timeoutMs = 0 } = {}) {
+    function limited(fn, { timeoutMs = 0, deadline = 0 } = {}) {
         return new Promise((resolve, reject) => {
             if (queue.length >= MAX_QUEUE) return reject(busy());
-            const job = { fn, resolve, reject, timer: 0 };
+            const job = { fn, resolve, reject, timer: 0, started: false, cancelled: false,
+                deadline: Number.isFinite(deadline) && deadline > 0 ? deadline : 0 };
             if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
                 job.timer = setTimeout(() => {
                     job.timer = 0;
+                    if (job.started || job.cancelled) return;
+                    job.cancelled = true;
                     const at = queue.indexOf(job);
                     if (at >= 0) queue.splice(at, 1);
                     reject(frameError(503, 'frames.unavailable', 'Frame work did not start within its deadline'));
@@ -410,14 +420,15 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return null;
     }
 
-    async function frameNow(obj, atMs, source, generation, format = 'webp', { timeoutMs = 30000 } = {}) {
+    async function frameNow(obj, atMs, source, generation, format = 'webp', { timeoutMs = 30000, deadline: hardDeadline = 0 } = {}) {
         const key = `${obj.id}|${atMs}|${generation}|${format}`;
         const hit = memoryLookup(obj, atMs, generation, format);
         if (hit) return hit;
         if (inflight.has(key)) return await timedWait(inflight.get(key), timeoutMs, 'Frame rebuild did not finish within the work deadline');
-        const deadline = Date.now() + (Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30000);
+        const deadline = Number.isFinite(hardDeadline) && hardDeadline > 0 ? hardDeadline : Date.now() + (Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30000);
         const left = () => Math.max(1, deadline - Date.now());
         const work = (async () => {
+            if (hardDeadline && Date.now() >= hardDeadline) throw frameError(503, 'frames.unavailable', 'Frame work did not start within its deadline');
             // Probe and extraction share one deadline and happen once per coalesced miss; the cache is consulted before
             // any probe. Own work is awaited directly so the worker slot stays occupied until it really stops.
             const { maxMs } = await probeOnce(obj, source, generation, left());
@@ -431,13 +442,13 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return await work;
     }
 
-    async function buildFrame(obj, atMs, source, generation, format = 'webp', timeoutMs = 30000) {
+    async function buildFrame(obj, atMs, source, generation, format = 'webp', timeoutMs = 30000, deadline = 0) {
         // A warm frame is served before taking a worker slot; only a miss waits in the bounded rebuild queue.
         const hit = memoryLookup(obj, atMs, generation, format);
         if (hit) return hit;
         const key = `${obj.id}|${atMs}|${generation}|${format}`;
         if (inflight.has(key)) return await timedWait(inflight.get(key), timeoutMs, 'Frame rebuild did not finish within the work deadline');
-        return await limited(() => frameNow(obj, atMs, source, generation, format, { timeoutMs }));
+        return await limited(() => frameNow(obj, atMs, source, generation, format, { timeoutMs, deadline }), { timeoutMs, deadline });
     }
 
     async function recheckAfterBuild(objectId, principal, generation) {
@@ -807,7 +818,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                 attempts++;
                 let got;
                 try {
-                    got = await timedWait(buildFrame(authorized, c.at_ms, source, generation, 'webp', left()), left(), budgetError().message);
+                    got = await timedWait(buildFrame(authorized, c.at_ms, source, generation, 'webp', left(), deadline), left(), budgetError().message);
                 } catch (err) {
                     if (err && err.status === 404 && (err.code === 'frames.not_available' || err.code === 'frames.vod_gone')) continue;
                     throw err;

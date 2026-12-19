@@ -28,7 +28,8 @@ The timeline revision and marker rows are read from one consistent snapshot (the
 while the markers are read), and a cursor embeds that revision: after a marker write changes the index revision, an
 older cursor answers `400 frames.invalid_request` instead of repeating or shifting rows. Each page bounds successful
 frames (`limit`), frame attempts (at most 60, including markers with no decodable picture) and elapsed work (15 s,
-returning `503 frames.unavailable` when exceeded). Emitted frames are built against one source generation and pinned
+returning `503 frames.unavailable` when exceeded; a timed-out search removes its queued rebuild before it can start
+later). Emitted frames are built against one source generation and pinned
 until the response finishes, then rechecked for current access, generation and asset existence before `next_cursor`
 is issued.
 
@@ -39,7 +40,9 @@ elapsed time has no decodable picture (for example outside the playable duration
 page. Invalid bodies, fields, bounds, query lengths, limits, cursors or extra fields answer
 `400 frames.invalid_request`. Responses are `private, no-store`, with `Access-Control-Allow-Origin: *` for anonymous
 public searches. Both `/v1/frames/:objectId/search` and `/api/v1/frames/:objectId/search` answer a route-scoped
-`OPTIONS` preflight (`204`, `Allow: OPTIONS, POST`, allowed `Authorization`/`Content-Type` headers).
+`OPTIONS` preflight (`204`, `Allow: OPTIONS, POST`, allowed `Authorization`/`Content-Type` headers). Anonymous public
+callers also receive `Access-Control-Allow-Origin: *` on stale-cursor 400 and retryable 429/503 responses; private
+denials stay without CORS headers.
 
 The marker index is the first local evidence index behind the typed frame-search contract; visual/CLIP frame search
 and scene webhooks are not deployed yet, so clients should treat `coverage: "partial"` as sparse marker evidence.

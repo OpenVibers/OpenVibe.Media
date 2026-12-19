@@ -60,18 +60,26 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         return res.status(204).end();
     };
     router.options('/:objectId/search', searchPreflight);
-    router.post('/:objectId/search', wrap(async (req, res, next) => {
-        const actor = await authenticate(req);
-        const out = await service.frameSearch(req.params.objectId, req.body, actor);
-        if (out && out.active) return next();
-        if (out && typeof out.release === 'function') {
-            const done = () => { try { out.release(); } catch { /* */ } };
-            if (res.destroyed || res.writableEnded || res.closed) done();
-            else { res.once('finish', done); res.once('close', done); res.once('error', done); }
+    router.post('/:objectId/search', async (req, res, next) => {
+        let actor = null;
+        try {
+            actor = await authenticate(req);
+            const out = await service.frameSearch(req.params.objectId, req.body, actor);
+            if (out && out.active) return next();
+            if (out && typeof out.release === 'function') {
+                const done = () => { try { out.release(); } catch { /* */ } };
+                if (res.destroyed || res.writableEnded || res.closed) done();
+                else { res.once('finish', done); res.once('close', done); res.once('error', done); }
+            }
+            if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
+            return res.json(out);
+        } catch (err) {
+            // Anonymous browser callers can read stale-cursor 400s and retryable 503/429 responses; private denials
+            // stay without CORS headers and are indistinguishable from missing objects.
+            if (actor && actor.type === 'anonymous' && err && [400, 429, 503].includes(err.status)) res.set('Access-Control-Allow-Origin', '*');
+            return fail(res, next, err);
         }
-        if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
-        return res.json(out);
-    }));
+    });
     router.get('/:objectId', wrap(async (req, res, next) => {
         const at = badAt(req, res, next);
         if (at == null) return;

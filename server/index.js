@@ -208,8 +208,11 @@ const ready = (async () => {
     app.use('/auth', userAuth.createAuthRoutes(userAuthConfig, userAuthClient));
     app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
-    // CORS preflight for tenant API routes (per-app allow-list; auth-less OPTIONS).
-    app.options(['/api/v1/:app/*', '/api/v2/:app/*'], async (req, res) => {
+    // CORS preflight for tenant API routes (per-app allow-list; auth-less OPTIONS). The frame search route below is
+    // not a tenant route: its own route-scoped preflight must answer on the /api/v1 frames alias too.
+    const FRAME_SEARCH_OPTIONS = /^\/api\/v1\/frames\/[^/]+\/search\/?$/;
+    app.options(['/api/v1/:app/*', '/api/v2/:app/*'], async (req, res, next) => {
+        if (FRAME_SEARCH_OPTIONS.test(req.path)) return next();
         const origin = req.headers.origin;
         const appRow = await db.getApp(String(req.params.app || ''));
         if (origin && appRow && db.appAllowedOrigins(appRow).includes(origin)) {
