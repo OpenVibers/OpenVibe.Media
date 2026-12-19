@@ -173,6 +173,30 @@ const http = require('http');
         assert.strictEqual(r.json.results[0].public, true, 'a site server reports a crawler that fetched the page');
     });
 
+    await check('a failed crawler store does not consume the hourly slot: the retry counts', async () => {
+        const bot = { ref: { service: 'media', kind: 'clip', id: '108' }, how: 'bot', agent: 'Claude-User', seconds: 0 };
+        const originalRun = db.run;
+        let failedOnce = false;
+        db.run = async function (sql, args) {
+            if (!failedOnce && String(sql).includes('INSERT INTO content_view_counts') && args && args[2] === '108') {
+                failedOnce = true;
+                throw new Error('simulated store failure');
+            }
+            return await originalRun.call(this, sql, args);
+        };
+        try {
+            const first = await postAuthed({ events: [bot] }, SERVICE);
+            assert.deepStrictEqual([first.json.results[0].accepted, first.json.results[0].public, first.json.results[0].reason], [true, false, 'error'], 'the failed write reports no count');
+            assert.strictEqual((await countsOf('media', 'clip', '108')).views, 0, 'nothing was stored on the failed attempt');
+            const retry = await postAuthed({ events: [bot] }, SERVICE);
+            assert.strictEqual(retry.json.results[0].public, true, 'the retry within the hour is not suppressed by the failed attempt');
+            const again = await postAuthed({ events: [bot] }, SERVICE);
+            assert.strictEqual(again.json.results[0].public, false, 'once stored, the hourly dedupe still holds');
+            assert.strictEqual((await countsOf('media', 'clip', '108')).views, 1, 'exactly one public bot view was stored');
+            assert.strictEqual(failedOnce, true, 'the simulated failure ran');
+        } finally { db.run = originalRun; }
+    });
+
     await check('which crawlers looked: by name in real answers only, never in public ones', async () => {
         const q = '/aggregate?scope=item&service=media&kind=clip&id=101&days=7&by_agent=1';
         const svc = (await getAuthed(`${q}&real=1`, SERVICE)).json;

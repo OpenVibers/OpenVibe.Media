@@ -411,10 +411,11 @@ async function recordBot(ref, agent, now = Date.now()) {
     const k = `${agent}|${keyOf(ref)}`;
     const at = _bots.get(k);
     if (at != null && now - at < BOT_GAP_MS) return { counted: false, engaged: false, public: false, reason: 'bot' };
+    const creator = await creatorOf(ref);
+    // Mark the hourly slot only after the public count is stored: a failed store must not suppress the retry.
+    await bumpAll(ref, { views: 1, bot_views: 1 }, { creator }, now);
     _bots.set(k, now);
     if (_bots.size > 20000) for (const [key, t] of _bots) if (now - t >= BOT_GAP_MS) _bots.delete(key);
-    const creator = await creatorOf(ref);
-    await bumpAll(ref, { views: 1, bot_views: 1 }, { creator }, now);
     // The same count under the crawler's name, for "which crawlers looked" (0036; real answers only).
     const name = String(agent || 'bot').trim().slice(0, 40) || 'bot';
     try {
