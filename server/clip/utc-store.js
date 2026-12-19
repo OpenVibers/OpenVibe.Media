@@ -46,12 +46,13 @@ function result(row) {
 
 function safeObject(o) {
     return o && ['ready', 'uploading'].includes(o.lifecycle_status)
-        && o.review_status !== 'pending' && o.review_category !== 'minor_sexual';
+        && (o.review_status == null || o.review_status === 'clear')
+        && !['minor_sexual', 'sex_acts'].includes(o.review_category);
 }
 
 /** Lock the authorized canonical object and verify the witness before reserving or publishing a clip. */
 async function lockedResource(resource) {
-    const current = await db.get(`SELECT id, app_id, namespace, owner_user_id, visibility, lifecycle_status, review_status, review_category
+    const current = await db.get(`SELECT id, app_id, namespace, owner_user_id, owner_app, owner_subject, visibility, lifecycle_status, review_status, review_category
         FROM media_objects WHERE id = ? AND app_id = ? FOR SHARE`, [resource.objectId, resource.appId]);
     if (!safeObject(current) || current.visibility !== resource.visibility
         || (current.owner_user_id == null ? null : Number(current.owner_user_id)) !== resource.ownerUserId
@@ -60,13 +61,23 @@ async function lockedResource(resource) {
 }
 
 /** The broadcast owner and non-revocation rule, checked while the broadcast/object rows are share-locked. */
-async function lockedBroadcast(request) {
-    const row = await db.get(`SELECT b.owner_subject, b.dedicated_revoked_at, o.owner_subject AS object_owner_subject
-        FROM media_broadcasts b JOIN media_objects o ON o.id = b.object_id
-        WHERE b.object_id = ? FOR SHARE OF b, o`, [request.objectId]);
-    if (!row) return null;
-    if (!request.principal.subject || row.owner_subject !== request.principal.subject
-        || row.object_owner_subject !== row.owner_subject || row.dedicated_revoked_at != null) throw missing();
+async function lockedBroadcast(request, canonical) {
+    const row = await db.get(`SELECT owner_subject, dedicated_revoked_at FROM media_broadcasts
+        WHERE object_id = ? FOR SHARE`, [request.objectId]);
+    if (!row) {
+        if (request.principal.requiresBroadcast === true) throw missing();
+        return null;
+    }
+    if (row.owner_subject !== canonical.owner_subject || row.dedicated_revoked_at != null) throw missing();
+    const authority = request.principal.authority || (request.principal.subject != null ? 'user' : 'service');
+    if (authority === 'user') {
+        if (!request.principal.subject || row.owner_subject !== request.principal.subject) throw missing();
+    } else if (authority === 'service') {
+        if (request.principal.key !== 'svc:' + canonical.app_id + '@' + canonical.namespace
+            || request.principal.userId == null || canonical.owner_user_id == null
+            || Number(request.principal.userId) !== Number(canonical.owner_user_id)
+            || canonical.owner_app !== canonical.app_id) throw missing();
+    } else throw missing();
     return row;
 }
 
@@ -91,7 +102,7 @@ async function accept(request, source) {
         if (prior) return { replayed: true, row: prior };
         if (!config.hls.enabled) throw unavailable();
         const canonical = await lockedResource(request.resource);
-        await lockedBroadcast(request);
+        await lockedBroadcast(request, canonical);
         await lockedPin(request, source, canonical);
         const clip = await db.createClip({
             app_id: request.appId, user_id: request.principal.userId, channel_user_id: request.resource.ownerUserId,
@@ -171,7 +182,7 @@ async function publish({ id, jobId, request, source }, projectWindow) {
     const clip = await db.get(`SELECT id, object_id FROM clips WHERE object_id = ? AND app_id = ? AND utc_clip FOR UPDATE`, [id, request.appId]);
     if (!running || !clip) throw unavailable();
     const canonical = await lockedResource(request.resource);
-    await lockedBroadcast(request);
+    await lockedBroadcast(request, canonical);
     await lockedPin(request, source, canonical);
     const clipObject = await db.get('SELECT * FROM media_objects WHERE id = ? AND app_id = ? FOR UPDATE', [id, request.appId]);
     if (!safeObject(clipObject) || clipObject.visibility !== 'private' || clipObject.namespace !== canonical.namespace) throw missing();

@@ -92,7 +92,7 @@ function createTimelineClipTool({ reads, clip, publishReady = true } = {}) {
             err.mcpMessage = 'Timeline clip is unavailable';
             throw err;
         }
-        const principal = { type: 'user', subject: context.actor, key: context.actor, staff: false };
+        const principal = { type: 'user', authority: 'user', requiresBroadcast: true, subject: context.actor, key: context.actor, staff: false };
         let accepted;
         try {
             accepted = await clip.create({ body, key, principal });

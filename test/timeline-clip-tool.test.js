@@ -33,7 +33,7 @@ const OTHER = 'usr_01ARZ3NDEKTSV4RRFFQ69G5FBW';
     assert.strictEqual(calls.length, 1);
     assert.deepStrictEqual(calls[0].body, { object_id: OBJECT_ID, from_ms: 1000, to_ms: 31000 });
     assert.ok(/^mcp-clip-[a-f0-9]{48}$/.test(calls[0].key));
-    assert.deepStrictEqual(calls[0].principal, { type: 'user', subject: OWNER, key: OWNER, staff: false });
+    assert.deepStrictEqual(calls[0].principal, { type: 'user', authority: 'user', requiresBroadcast: true, subject: OWNER, key: OWNER, staff: false });
     const firstDefaultKey = calls[0].key;
 
     await tool.run({ object_id: OBJECT_ID, from_ms: 1000, to_ms: 31000 }, { actor: OWNER });
