@@ -5,6 +5,8 @@ const { normalizeFormat } = require('../frames/service');
 const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 const MAX_SAFE = 9007199254740991;
 const MAX_STRIP_MS = 4 * 60 * 60 * 1000;
+const MAX_SEARCH_MS = 24 * 60 * 60 * 1000;
+const SEARCH_CURSOR = /^[A-Za-z0-9._~-]{8,512}$/;
 const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 
 function invalid(message) {
@@ -87,6 +89,18 @@ const stripSchema = {
     },
 };
 
+const searchSchema = {
+    type: 'object', additionalProperties: false, required: ['object_id', 'from_ms', 'to_ms', 'query'],
+    properties: {
+        object_id: { type: 'string', pattern: OBJECT.source },
+        from_ms: { type: 'integer', minimum: 0, maximum: MAX_SAFE },
+        to_ms: { type: 'integer', minimum: 0, maximum: MAX_SAFE },
+        query: { type: 'string', minLength: 1, maxLength: 400 },
+        limit: { type: 'integer', minimum: 1, maximum: 30 },
+        cursor: { type: 'string', pattern: SEARCH_CURSOR.source },
+    },
+};
+
 function createFrameTools({ frames, reads } = {}) {
     async function runAt(args, context = {}) {
         if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalid('Expected tool arguments');
@@ -138,6 +152,42 @@ function createFrameTools({ frames, reads } = {}) {
         return out;
     }
 
+    async function runSearch(args, context = {}) {
+        if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalid('Expected tool arguments');
+        const objectId = objectIdOf(args);
+        if (!Number.isSafeInteger(args.from_ms) || !Number.isSafeInteger(args.to_ms) || args.from_ms < 0 || args.to_ms < 0) {
+            throw invalid('from_ms and to_ms must be nonnegative safe integers');
+        }
+        if (args.to_ms <= args.from_ms) throw invalid('to_ms must be after from_ms');
+        if (args.to_ms - args.from_ms > MAX_SEARCH_MS) throw invalid('search window must be at most 24 hours');
+        if (typeof args.query !== 'string') throw invalid('query must be a string of 1 to 400 characters');
+        const queryLength = Array.from(args.query).length;
+        if (queryLength < 1 || queryLength > 400) throw invalid('query must be a string of 1 to 400 characters');
+        const limit = args.limit === undefined ? 10 : args.limit;
+        if (!Number.isInteger(limit) || limit < 1 || limit > 30) throw invalid('limit must be an integer from 1 to 30');
+        if (args.cursor !== undefined && (typeof args.cursor !== 'string' || !SEARCH_CURSOR.test(args.cursor))) {
+            throw invalid('cursor must be an opaque search cursor from a previous page');
+        }
+        if (!frames || typeof frames.frameSearch !== 'function') {
+            const err = new Error('Frame data is unavailable'); err.status = 503; err.mcpMessage = err.message; throw err;
+        }
+        await requireBroadcastOwner(reads, context, objectId);
+        const principal = { type: 'user', subject: context.actor, key: context.actor, staff: false };
+        const request = { from_ms: args.from_ms, to_ms: args.to_ms, query: args.query, limit };
+        if (args.cursor !== undefined) request.cursor = args.cursor;
+        let out;
+        try {
+            out = await frames.frameSearch(objectId, request, principal);
+            if (out && out.active) throw activeError();
+            await requireBroadcastOwner(reads, context, objectId);
+        } catch (err) {
+            if (out && typeof out.release === 'function') { try { out.release(); } catch { /* best effort */ } }
+            if (err && err.status && err.mcpMessage) throw err;
+            throw frameError(err);
+        }
+        return out;
+    }
+
     return [
         { name: 'media.frame.at',
             description: 'Rebuild the frame on screen in one of your completed broadcasts at one elapsed millisecond, with current access and source-generation checks.',
@@ -145,7 +195,10 @@ function createFrameTools({ frames, reads } = {}) {
         { name: 'media.frame.strip',
             description: 'Return a deterministic thinned strip of rebuilt frames for one elapsed window (at most four hours, 1–60 frames) of one of your completed broadcasts.',
             inputSchema: stripSchema, annotations, run: runStrip },
+        { name: 'media.frame.search',
+            description: 'Search the retained timeline-marker evidence of one of your completed broadcasts in an elapsed window and return rebuilt frames at matching markers, paged with a cursor.',
+            inputSchema: searchSchema, annotations, run: runSearch },
     ];
 }
 
-module.exports = { createFrameTools, atSchema, stripSchema };
+module.exports = { createFrameTools, atSchema, stripSchema, searchSchema };
