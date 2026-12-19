@@ -390,6 +390,9 @@ const ready = (async () => {
             timeline: timeline.service,
             reads: broadcastService,
         }));
+        if (transcriptEnabled) {
+            extraTools.push(require('./broadcasts/transcript-tool').createTranscriptTranslateTool({ transcript: transcriptService }));
+        }
         extraTools.push(...require('./broadcasts/frame-tool').createFrameTools({ frames: frameService, reads: broadcastService }));
         app.use(broadcastReads.createRoutes({ verify: userAuthClient.verify, delegatedVerify: userAuthClient.verifyDelegated,
             origin: new URL(config.publicUrl).origin, enabled: broadcastReads.enabledBy(process.env),
