@@ -1,0 +1,157 @@
+'use strict';
+
+// Browser SDK calls to timeline routes use bearer auth with credentials omitted; both mounts answer the
+// route-scoped preflight only for real endpoint/method pairs, other timeline paths stay with the tenant preflight,
+// and fallthrough answers never carry wildcard CORS.
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const http = require('node:http');
+const express = require('express');
+const { createRoutes } = require('../server/timelines/routes');
+const { isTimelinePreflight } = require('../server/timelines/preflight');
+
+(async () => {
+    const app = express();
+    app.use(express.json({ limit: '4kb' }));
+    // Same route-scoped OPTIONS exclusion the server mounts before the tenant API preflight.
+    app.options(['/api/v1/:app/*', '/api/v2/:app/*'], (req, res, next) => {
+        if (isTimelinePreflight(req.path, req.get('Access-Control-Request-Method'))) return next();
+        res.set('X-Tenant-Options', '1');
+        res.sendStatus(204);
+    });
+    // Tenant GET handlers mounted before the timeline router take precedence for their route names.
+    for (const name of ['stats', 'views', 'watch', 'vods', 'recordings']) {
+        app.get(`/api/v1/:app/${name}`, (req, res) => res.set('X-Tenant-Get', name).json({ app: req.params.app, tenant: name }));
+    }
+    // Nested tenant recording reads under the same app alias overlap timeline subpaths when the key is a timeline suffix.
+    app.get('/api/v1/:app/recordings/:key', (req, res) => res.set('X-Tenant-Get', `recordings:${req.params.key}`)
+        .json({ app: req.params.app, tenant: `recordings:${req.params.key}` }));
+    app.get('/api/v1/:app/recordings/object/:id', (req, res) => res.set('X-Tenant-Get', `recording-object:${req.params.id}`)
+        .json({ app: req.params.app, tenant: `recording-object:${req.params.id}` }));
+    const service = {
+        snapshot: async (id) => ({ object_id: id }),
+        view: async () => ({ growing: false }), manifest: () => '#EXTM3U\n', storyboard: async () => 'WEBVTT\n',
+        markerAuthenticate: async () => ({ type: 'user', subject: 'usr_x', key: 'usr_x' }),
+        setMarker: async (id, markerId, marker) => ({ marker: { id: markerId, at_ms: marker.at_ms, kind: marker.kind }, created: true, revision: 2 }),
+        removeMarker: async (id, markerId) => ({ marker_id: markerId, removed: true, revision: 3 }),
+    };
+    app.use(createRoutes({ service }));
+    const server = http.createServer(app);
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const OBJECT = 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV';
+    const EPOCH = 'e' + 'a'.repeat(32);
+    const preflight = (pathname, method, headers = 'authorization,content-type,traceparent,x-openvibe-request-id') => fetch(base + pathname, {
+        method: 'OPTIONS', headers: { Origin: 'https://openvibe.live', 'Access-Control-Request-Method': method, 'Access-Control-Request-Headers': headers },
+    });
+    try {
+        const endpoints = [
+            [`/${OBJECT}`, 'GET', ['GET', 'HEAD']],
+            [`/${OBJECT}/hls.m3u8`, 'GET', ['GET', 'HEAD']],
+            [`/${OBJECT}/storyboard.vtt`, 'GET', ['GET', 'HEAD']],
+            [`/${OBJECT}/sprite.jpg`, 'GET', ['GET', 'HEAD']],
+            [`/${OBJECT}/asset/${EPOCH}/init.mp4`, 'GET', ['GET', 'HEAD']],
+            [`/${OBJECT}/markers/topic_1`, 'PUT', ['PUT', 'DELETE']],
+            [`/${OBJECT}/markers/topic_1`, 'DELETE', ['PUT', 'DELETE']],
+        ];
+        for (const basePath of ['/v1/timelines', '/api/v1/timelines']) {
+            for (const [suffix, method, allowed] of endpoints) {
+                const r = await preflight(basePath + suffix, method);
+                assert.strictEqual(r.status, 204, `${method} ${basePath}${suffix} preflight status`);
+                assert.strictEqual(r.headers.get('x-tenant-options'), null, 'tenant OPTIONS middleware must not intercept timeline routes');
+                assert.strictEqual(r.headers.get('access-control-allow-origin'), '*');
+                assert.match(r.headers.get('access-control-allow-methods') || '', new RegExp(method));
+                for (const allow of allowed) assert.match(r.headers.get('allow') || '', new RegExp(allow));
+                assert.match(r.headers.get('access-control-allow-headers') || '', /Authorization/i);
+                assert.match(r.headers.get('access-control-allow-headers') || '', /X-OpenVibe-Request-Id/i);
+                assert.match(r.headers.get('cache-control') || '', /private, no-store/);
+            }
+        }
+        // Paths outside the real timeline endpoint/method pairs stay with the ordinary tenant preflight.
+        for (const [pathname, method] of [
+            [`/api/v1/timelines/${OBJECT}/not-a-route`, 'GET'],
+            [`/api/v1/timelines/${OBJECT}/events`, 'GET'],
+            [`/api/v1/timelines/${OBJECT}`, 'POST'],
+            [`/api/v1/timelines/${OBJECT}/markers/topic_1`, 'GET'],
+        ]) {
+            const r = await preflight(pathname, method);
+            assert.strictEqual(r.status, 204, `${pathname} OPTIONS status`);
+            assert.strictEqual(r.headers.get('x-tenant-options'), '1', `${method} ${pathname} goes through tenant preflight`);
+            assert.strictEqual(r.headers.get('access-control-allow-origin'), null, 'tenant preflight does not get the timeline wildcard');
+        }
+        // Route-overlap regression: /api/v1/timelines/<tenant route> GET is owned by the tenant route mounted
+        // before timelines, so its preflight must stay tenant-owned and its GET must hit the tenant handler.
+        for (const name of ['stats', 'views', 'watch', 'vods', 'recordings']) {
+            const r = await preflight(`/api/v1/timelines/${name}`, 'GET');
+            assert.strictEqual(r.status, 204, `${name} tenant OPTIONS status`);
+            assert.strictEqual(r.headers.get('x-tenant-options'), '1', `/api/v1/timelines/${name} OPTIONS stays with the tenant preflight`);
+            assert.strictEqual(r.headers.get('access-control-allow-origin'), null, `${name} tenant preflight keeps tenant CORS handling`);
+            assert.strictEqual(r.headers.get('access-control-max-age'), null, `${name} tenant preflight is not answered by timeline preflight`);
+            const got = await fetch(`${base}/api/v1/timelines/${name}`);
+            assert.strictEqual(got.status, 200, `${name} tenant GET answers`);
+            assert.strictEqual(got.headers.get('x-tenant-get'), name, `${name} tenant GET takes precedence over the timeline snapshot route`);
+            assert.strictEqual((await got.clone().json()).tenant, name);
+        }
+        // Nested tenant recording reads under the alias are not timeline subpaths even when the recording key
+        // looks like a timeline suffix.
+        for (const [pathname, expected] of [
+            ['/api/v1/timelines/recordings/sprite.jpg', 'recordings:sprite.jpg'],
+            ['/api/v1/timelines/recordings/storyboard.vtt', 'recordings:storyboard.vtt'],
+            ['/api/v1/timelines/recordings/hls.m3u8', 'recordings:hls.m3u8'],
+            [`/api/v1/timelines/recordings/object/${OBJECT}`, `recording-object:${OBJECT}`],
+        ]) {
+            const r = await preflight(pathname, 'GET');
+            assert.strictEqual(r.status, 204, `${pathname} tenant OPTIONS status`);
+            assert.strictEqual(r.headers.get('x-tenant-options'), '1', `${pathname} OPTIONS stays with the tenant preflight`);
+            assert.strictEqual(r.headers.get('access-control-allow-origin'), null, `${pathname} keeps tenant CORS handling`);
+            assert.strictEqual(r.headers.get('access-control-max-age'), null, `${pathname} is not answered by timeline preflight`);
+            const got = await fetch(`${base}${pathname}`);
+            assert.strictEqual(got.status, 200, `${pathname} tenant GET answers`);
+            assert.strictEqual(got.headers.get('x-tenant-get'), expected, `${pathname} tenant GET takes precedence`);
+        }
+        // Valid Live aliases still match timeline endpoints on both mounts.
+        for (const alias of ['live:123', 'stream:456', '789']) {
+            const r = await preflight(`/v1/timelines/${alias}/storyboard.vtt`, 'GET');
+            assert.strictEqual(r.status, 204, `${alias} timeline preflight`);
+            assert.strictEqual(r.headers.get('access-control-allow-origin'), '*');
+        }
+        for (const invalid of ['not-an-object', 'recordings', 'stats']) {
+            const r = await preflight(`/v1/timelines/${invalid}`, 'GET');
+            assert.notStrictEqual(r.status, 204, `${invalid} is not a valid timeline object id`);
+            assert.strictEqual(r.headers.get('access-control-allow-origin'), null, `${invalid} gets no timeline wildcard CORS`);
+        }
+        const other = await fetch(base + '/api/v1/other/thing', { method: 'OPTIONS', headers: { Origin: 'https://evil.example' } });
+        assert.strictEqual(other.headers.get('x-tenant-options'), '1', 'other tenant routes keep the existing preflight');
+        // The non-API mount has no tenant handler: invalid endpoint/method pairs fall through without wildcard CORS.
+        for (const [pathname, method] of [
+            [`/v1/timelines/${OBJECT}/not-a-route`, 'GET'],
+            [`/v1/timelines/${OBJECT}`, 'POST'],
+            [`/v1/timelines/${OBJECT}/markers/topic_1`, 'GET'],
+        ]) {
+            const r = await preflight(pathname, method);
+            assert.notStrictEqual(r.status, 204, `${pathname} ${method} invalid pair is not answered by route-scoped preflight`);
+            assert.strictEqual(r.headers.get('access-control-allow-origin'), null, `${method} ${pathname} gets no wildcard CORS`);
+            assert.strictEqual(r.headers.get('access-control-max-age'), null, `${method} ${pathname} gets no preflight cache`);
+        }
+        // A non-OPTIONS fallthrough response must not inherit wildcard CORS either.
+        for (const pathname of [`/v1/timelines/${OBJECT}/not-a-route`, `/api/v1/timelines/${OBJECT}/not-a-route`]) {
+            const r = await fetch(base + pathname, { headers: { Origin: 'https://openvibe.live' } });
+            assert.strictEqual(r.status, 404, `${pathname} is a 404`);
+            assert.strictEqual(r.headers.get('access-control-allow-origin'), null, 'fallthrough response has no wildcard CORS');
+        }
+        // Matched reads and writes still reflect CORS for cross-origin browser SDK calls without cookies.
+        const read = await fetch(`${base}/v1/timelines/${OBJECT}`, { headers: { Origin: 'https://openvibe.live' } });
+        assert.strictEqual(read.status, 200);
+        assert.strictEqual(read.headers.get('access-control-allow-origin'), '*', 'matched timeline read is readable cross-origin');
+        const put = await fetch(`${base}/v1/timelines/${OBJECT}/markers/topic_1`, {
+            method: 'PUT', headers: { Origin: 'https://openvibe.live', Authorization: 'Bearer owner', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ at_ms: 1, kind: 'highlight' }),
+        });
+        assert.strictEqual(put.status, 201);
+        assert.strictEqual(put.headers.get('access-control-allow-origin'), '*', 'authenticated cross-origin marker write is readable');
+        const index = fs.readFileSync(path.join(__dirname, '..', 'server', 'index.js'), 'utf8');
+        assert.ok(index.includes("isTimelinePreflight(req.path, req.get('Access-Control-Request-Method'))"), 'index excludes only real timeline endpoint/method pairs from the tenant OPTIONS handler');
+    } finally { await new Promise((r) => server.close(r)); }
+    console.log('timeline cors: both mounts answer preflight for real timeline endpoint/method pairs, other paths stay tenant-owned, fallthrough has no wildcard CORS');
+})().catch((err) => { console.error(err.stack || err); process.exit(1); });
