@@ -1,0 +1,53 @@
+#!/usr/bin/env node
+'use strict';
+/**
+ * Broadcast merge dry run (plan-continuity-1217 "Tidy up what already split"): read-only, for the operator.
+ * Lists the owner's broadcast groups in the last 30 days whose sealed parts are less than 30 minutes apart and whose
+ * previous broadcast ended by grace expiry (not a deliberate creator end), without merging or changing anything.
+ *
+ *   node scripts/broadcast-merge-dry-run.js [--days 30] [--gap-minutes 30] [--now <RFC3339>] [--out <report.json>] [--json]
+ *
+ * The default report is written under <data>/reports/broadcast-merge-dry-run-<time>.json and the summary is printed.
+ * `--now` makes the 30-day cutoff and report time reproducible. Exit codes: 0 done, 1 error, 2 bad usage.
+ */
+const path = require('path');
+
+(async () => {
+    const args = process.argv.slice(2);
+    const has = (name) => args.includes(`--${name}`);
+    const arg = (name) => { const i = args.indexOf(`--${name}`); return i >= 0 && args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : null; };
+    const usage = (msg) => { console.error(`broadcast-merge-dry-run: ${msg}`); process.exit(2); };
+    if (has('apply')) usage('this is a dry run only; it never applies joins');
+    for (const flag of ['days', 'gap-minutes', 'now', 'out']) if (has(flag) && !arg(flag)) usage(`--${flag} needs a value`);
+    const days = arg('days') === null ? 30 : Number(arg('days'));
+    const gapMinutes = arg('gap-minutes') === null ? 30 : Number(arg('gap-minutes'));
+    if (!Number.isInteger(days) || days < 1 || days > 90) usage('--days must be an integer 1-90');
+    if (!Number.isInteger(gapMinutes) || gapMinutes < 1 || gapMinutes > 120) usage('--gap-minutes must be an integer 1-120');
+    const now = arg('now') === null ? Date.now() : Date.parse(arg('now'));
+    if (!Number.isFinite(now)) usage('--now must be an RFC 3339 instant');
+
+    await require('../server/db/database').initDb();   // PostgreSQL (DATABASE_URL), as the service
+    const db = require('../server/db/database');
+    const { planMergeDryRun, writeReport } = require('../server/broadcasts/merge-dry-run');
+    const text = (ms) => `${(Number(ms) / 1000).toFixed(1)} s`;
+    const report = await planMergeDryRun({ database: db, now, days, gap_minutes: gapMinutes });
+    const file = writeReport(report, arg('out') ? path.resolve(arg('out')) : null);
+    if (has('json')) {
+        console.log(JSON.stringify({ ...report, report: file }, null, 2));
+    } else {
+        const c = report.counts;
+        console.log(`Broadcast merge dry run (read-only, no writes), ${report.generated_at}`);
+        console.log(`Window ${c.eligible_broadcasts} eligible of ${c.scanned_broadcasts} scanned broadcast(s); ${c.groups} candidate group(s), ${c.broadcasts_in_groups} broadcast(s).`);
+        for (const [name, count] of Object.entries(c.skipped)) console.log(`  skipped ${name.padEnd(20)} ${count}`);
+        console.log('');
+        for (const group of report.groups) {
+            console.log(`  ${group.owner_subject}: ${group.object_ids.join(' → ')} (${group.part_count} sealed parts, ${group.from_at} … ${group.to_at}, media ${text(group.media_ms)})`);
+            for (const join of group.joins) console.log(`      ${join.from_object_id} → ${join.to_object_id}: gap ${text(join.gap_ms)}`);
+        }
+        console.log('');
+        console.log('Nothing was merged or changed. This is a dry run report only.');
+        console.log(`Report: ${file}`);
+    }
+    await db.close();
+    process.exit(0);
+})().catch((err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
