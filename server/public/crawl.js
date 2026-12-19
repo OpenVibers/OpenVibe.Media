@@ -142,6 +142,7 @@ function llmsTxt() {
             // 11-03: recordings and clips are watched on OpenVibe.Video now (Live's /vod and /clip redirect there).
             'Recordings and clips are watched on OpenVibe.Video: https://openvibe.video/v/<id> and https://openvibe.video/c/<id> are their canonical pages (chapters, captions, chat replay, the streamer\'s channel). Media\'s own /v/<id> and /c/<id> pages are noindex and name those as canonical; asked without Accept: text/html, /v/<id> answers the video bytes. Live\'s /vod/<id> and /clip/<id> redirect to OpenVibe.Video.',
             'Clips marked "AI clip" were picked and cut automatically from a stream, not made by a person.',
+            'Frames are rebuilt on demand for completed video objects: GET /v1/frames/<med_id>?at_ms=N returns media.frames-at-result@1 and /image returns WebP (or JPEG/AVIF) bytes under current object access; /assets/<leaf> serves the cached same-object frame.',
             'Private and unlisted media is never listed here or in the sitemap.',
         ].join(' '),
         sections: [
