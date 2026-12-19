@@ -1,7 +1,10 @@
 # On-demand frames
 
 Every completed Media video object (a Live VOD, a clip or an uploaded/native video) can rebuild a frame at an
-elapsed object timestamp without pre-sampling the whole video:
+elapsed object timestamp without pre-sampling the whole video. Eligible raster still images (PNG, JPEG, WebP, AVIF,
+GIF, BMP, TIFF) use the same pipeline with one sample at elapsed `0` and no fabricated duration; any other `at_ms` is
+`404 frames.not_available`, and a strip includes that sample only when its half-open window starts at `0`. SVG and
+audio-only objects offer no frame:
 
 | Request | Answer |
 | --- | --- |
@@ -14,8 +17,10 @@ elapsed object timestamp without pre-sampling the whole video:
 frames.invalid_request`; `format` must be `webp`, `jpeg`/`jpg` or `avif`, otherwise 400 `frames.invalid_request`). The
 frame is extracted from the object's current source with FFmpeg at that timestamp and
 encoded with sharp; out-of-range times, audio-only sources and frames that cannot be decoded answer 404
-`frames.not_available`. An authorized object whose backing source is gone answers 410 `frames.vod_gone` unless the
-retained cached asset still exists.
+`frames.not_available`. A still image's one sample is metadata-valid with source `sampled` and reason `base`; its
+metadata, image bytes and strip reuse the same access, format, generation and retention rules as video frames. An
+authorized object whose backing source is gone answers 410 `frames.vod_gone` unless the retained cached asset still
+exists.
 
 Strips validate `from_ms` and `to_ms` as increasing safe integers inside a window of at most four hours, with the
 optional `limit` between 1 and 60 (default 30); malformed or out-of-range windows are 400 `frames.invalid_request`,
@@ -31,15 +36,15 @@ strip and warm single frames are served before queueing and never wait behind co
 emitted strip batch is pinned against disk-cache pruning until the response finishes, and before `ready` the route
 rechecks that the recording has not reopened and that every advertised asset still exists. A cached in-memory
 frame is reused only while its disk asset still exists (otherwise it is rebuilt). Authorization runs before
-active-state decisions. Active recordings stay unavailable on the cold metadata, strip and cold-leaf routes until
-the live handler can serve their exact URLs (image/assets defer to the live timeline handler that serves them). Access
-uses the canonical Media object policy and the same source policy as playback: private objects stay with
-their owner/list, clips inherit their exact `clip_of` source, and joined recordings check every part. Every metadata,
-image and asset read rechecks current access; denied and missing objects answer alike. Assets carry an opaque
-generation-bound leaf (`f<12 hex>-<32 hex>.webp`): a source change invalidates old generation links, and a source
-that disappears keeps only already-retained cached frames. Responses are `private, no-store`. Active live timeline
-recordings (metadata/image/assets/strip after authorization) and live DVR asset leaves (`[fs]-<40 hex>.webp`) are
-passed with `next()` to the live timeline frame handler mounted after the cold routes, so hover previews keep working.
+active-state decisions. These cold routes serve completed video objects only: active live timeline recordings return
+the internal `active` fallthrough, but no live timeline frame handler is mounted after them, so active metadata,
+image, strip and asset reads stay unavailable; live DVR asset leaves (`[fs]-<40 hex>.webp`) are likewise not answered
+and live hover previews are not available on these routes yet. Access uses the canonical Media object policy and the
+same source policy as playback: private objects stay with their owner/list, clips inherit their exact `clip_of`
+source, and joined recordings check every part. Every metadata, image and asset read rechecks current access; denied
+and missing objects answer alike. Assets carry an opaque generation-bound leaf (`f<12 hex>-<32 hex>.webp`): a source
+change invalidates old generation links, and a source that disappears keeps only already-retained cached frames.
+Responses are `private, no-store`.
 
 Each request format is encoded and cached as its own variant (WebP by default; JPEG and AVIF where a reader needs
 them) with the same access, source-generation and revocation rechecks. Frames are cached on disk under
@@ -48,3 +53,7 @@ in-memory probe cache, bounded concurrent rebuild workers/queue (429 `frames.bus
 bounded memory entries/bytes and bounded disk entries/bytes (oldest frames pruned first). Slow rebuilds and retained
 asset reads recheck current access and the current source generation before returning. There is no durable
 pre-sampling job.
+
+The deployed SDK surface is `sdk.frames(objectId).at()` and `.strip()` for the routes above. `sdk.frames(...).search()`
+calls a POST route Media does not mount and answers 404; search, describe-this-frame, activity scores and frame MCP
+tools are not deployed yet.
