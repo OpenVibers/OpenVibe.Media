@@ -153,6 +153,54 @@ const OBJECT_ID = 'med_01J0000000000000000000000A';
     assert.equal(ownerChecks, 2);
     assert.equal(revokedReleased, 1);
 
+    // Owned upload/VOD/clip objects without a broadcast row are accepted through the canonical object owner check.
+    let objectChecks = 0;
+    const objects = { getObject: async (id) => {
+        objectChecks++;
+        assert.equal(id, OBJECT_ID);
+        return { id: OBJECT_ID, owner_subject: OWNER, lifecycle_status: 'ready', kind: 'vod', mime_type: 'video/mp4' };
+    } };
+    const uploadTools = createFrameTools({
+        frames: { frameAt: async (...args) => { atCalls.push(args); return { object_id: OBJECT_ID, at_ms: args[1], frame: { url: `/v1/frames/${OBJECT_ID}/assets/f1-2.webp` } }; } },
+        reads: { get: async () => { objectChecks++; throw Object.assign(new Error('not a broadcast'), { status: 404 }); } },
+        objects,
+    });
+    const uploadAt = await uploadTools[0].run({ object_id: OBJECT_ID, at_ms: 55 }, { actor: OWNER });
+    assert.equal(uploadAt.at_ms, 55, 'owned upload frame succeeds without a broadcast row');
+    assert.equal(objectChecks, 4, 'broadcast lookup and owner object checks run before and after the frame read');
+    const otherObject = createFrameTools({
+        frames: { frameAt: async () => { throw new Error('must not read'); } },
+        reads: { get: async () => { throw Object.assign(new Error('not a broadcast'), { status: 404 }); } },
+        objects: { getObject: async () => ({ id: OBJECT_ID, owner_subject: 'usr_someone_else', lifecycle_status: 'ready' }) },
+    })[0];
+    await assert.rejects(() => otherObject.run({ object_id: OBJECT_ID, at_ms: 0 }, { actor: OWNER }),
+        (e) => e.status === 404 && e.mcpMessage === 'Broadcast not found');
+    const unreadyObject = createFrameTools({
+        frames: { frameAt: async () => { throw new Error('must not read'); } },
+        reads: { get: async () => { throw Object.assign(new Error('not a broadcast'), { status: 404 }); } },
+        objects: { getObject: async () => ({ id: OBJECT_ID, owner_subject: OWNER, lifecycle_status: 'uploading' }) },
+    })[0];
+    await assert.rejects(() => unreadyObject.run({ object_id: OBJECT_ID, at_ms: 0 }, { actor: OWNER }),
+        (e) => e.status === 404 && e.mcpMessage === 'Broadcast not found');
+    let uploadRevoked = false;
+    const uploadRevokedTool = createFrameTools({
+        frames: { frameStrip: async () => {
+            uploadRevoked = true;
+            const out = { object_id: OBJECT_ID, from_ms: 0, to_ms: 1, frames: { status: 'ready' } };
+            Object.defineProperty(out, 'release', { value: () => { revokedReleased++; }, enumerable: false });
+            return out;
+        } },
+        reads: { get: async () => { throw Object.assign(new Error('not a broadcast'), { status: 404 }); } },
+        objects: { getObject: async () => {
+            if (uploadRevoked) return { id: OBJECT_ID, owner_subject: 'usr_someone_else', lifecycle_status: 'ready' };
+            return { id: OBJECT_ID, owner_subject: OWNER, lifecycle_status: 'ready' };
+        } },
+    })[1];
+    const releasedBefore = revokedReleased;
+    await assert.rejects(() => uploadRevokedTool.run({ object_id: OBJECT_ID, from_ms: 0, to_ms: 1 }, { actor: OWNER }),
+        (e) => e.status === 404 && e.mcpMessage === 'Broadcast not found');
+    assert.equal(revokedReleased, releasedBefore + 1, 'a revoked owned upload strip releases its picture pins');
+
     // Mounted MCP discovery and call through the real broadcast router with extra tools.
     const app = express();
     app.use(express.json());
