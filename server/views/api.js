@@ -166,6 +166,8 @@ router.get('/aggregate', async (req, res) => {
     let caller = null;
     if (realRequested || (liveNow && !openStats) || (scope === 'creator' && (id == null || id === ''))) caller = await callerOf(req);
     if (scope === 'creator' && (id == null || id === '') && !(caller && (caller.service || caller.admin))) {
+        res.set('Cache-Control', 'private, no-store');
+        res.set('Vary', 'Origin, Authorization');
         return res.status(403).json({ error: 'every creator\'s numbers are for a service or an admin', code: 'views.creators' });
     }
     let real = false;
@@ -187,10 +189,12 @@ router.get('/aggregate', async (req, res) => {
     // The bare site-total open-stats exception keeps anonymous totals real, but a narrower by-kind breakdown needs
     // its own authority (a service, an admin, or a creator for their own scope if real was granted above).
     const byKindReal = byKind && real && (!openStats || !!(caller && (caller.service || caller.admin)));
-    // Any real=1 aggregate depends on who is asking (Wiki's gate, creator ownership, service/admin): never in a shared
-    // cache, including a denied request whose answer is public-only, and vary by Authorization in every case.
-    res.set('Cache-Control', realRequested || liveNow || (real && !openStats) || byKindReal ? 'private, no-store' : 'public, max-age=60');
-    if (realRequested || real || liveNow) res.set('Vary', 'Origin, Authorization');
+    // Any real=1 aggregate depends on who is asking (Wiki's gate, creator ownership, service/admin), and the
+    // network-wide creator listing requires service/admin credentials even without real=1: never in a shared cache,
+    // including a denied request whose answer is public-only, and vary by Authorization in every case.
+    const creatorListing = scope === 'creator' && (id == null || id === '');
+    res.set('Cache-Control', realRequested || liveNow || (real && !openStats) || byKindReal || creatorListing ? 'private, no-store' : 'public, max-age=60');
+    if (realRequested || real || liveNow || creatorListing) res.set('Vary', 'Origin, Authorization');
     const out = await views.aggregate({
         real,
         wiki_allowed: !!(caller && (caller.admin || isWikiService(caller))),
