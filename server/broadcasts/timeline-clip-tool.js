@@ -119,4 +119,42 @@ function createTimelineClipTool({ reads, clip, publishReady = true } = {}) {
         inputSchema, annotations, run };
 }
 
-module.exports = { createTimelineClipTool, inputSchema };
+const statusInputSchema = { type: 'object', additionalProperties: false, required: ['clip_object_id'], properties: {
+    clip_object_id: { type: 'string', pattern: OBJECT.source },
+} };
+const statusAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+
+function createTimelineClipStatusTool({ clip } = {}) {
+    async function run(args, context = {}) {
+        if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalid();
+        if (Object.keys(args).some((key) => key !== 'clip_object_id')) throw invalid();
+        const clipObjectId = String(args.clip_object_id || '');
+        if (!OBJECT.test(clipObjectId)) throw invalid();
+        if (!clip || typeof clip.read !== 'function') {
+            const err = new Error('Timeline clip is unavailable');
+            err.status = 503;
+            err.mcpMessage = 'Timeline clip is unavailable';
+            throw err;
+        }
+        const principal = { type: 'user', authority: 'user', requiresBroadcast: true,
+            subject: context.actor, key: context.actor, staff: false };
+        try {
+            return await clip.read({ clipObjectId, principal });
+        } catch (err) {
+            const status = err?.status;
+            const message = status === 400 ? 'Invalid tool arguments'
+                : status === 401 ? 'A verified owner token is required'
+                    : status === 404 || status === 403 ? 'Clip not found'
+                        : 'Timeline clip is unavailable';
+            const out = new Error(message);
+            out.status = status || 503;
+            out.mcpMessage = message;
+            throw out;
+        }
+    }
+    return { name: 'media.timeline.clip.status',
+        description: 'Read the publication status and verified bounds of one of your timeline clips.',
+        inputSchema: statusInputSchema, annotations: statusAnnotations, run };
+}
+
+module.exports = { createTimelineClipTool, inputSchema, createTimelineClipStatusTool, statusInputSchema };
