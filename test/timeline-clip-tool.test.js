@@ -75,6 +75,12 @@ const OTHER = 'usr_01ARZ3NDEKTSV4RRFFQ69G5FBW';
     await assert.rejects(() => racedTool.run({ object_id: OBJECT_ID, from_ms: 0, to_ms: 1000 }, { actor: OWNER }),
         (err) => err.status === 404 && err.mcpMessage === 'Broadcast not found');
 
+    const beforeDisabled = calls.length;
+    const disabledTool = createTimelineClipTool({ reads, clip, publishReady: false });
+    await assert.rejects(() => disabledTool.run({ object_id: OBJECT_ID, from_ms: 0, to_ms: 1000 }, { actor: OWNER }),
+        (err) => err.status === 503 && err.mcpMessage === 'Timeline clip is unavailable');
+    assert.strictEqual(calls.length, beforeDisabled, 'a disabled publication never queues a clip');
+
     const failingTool = createTimelineClipTool({ reads, clip: {
         create: async () => { throw Object.assign(new Error('not covered'), { status: 422, code: 'timeline.window_unavailable' }); },
     } });

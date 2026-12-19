@@ -59,6 +59,17 @@ async function lockedResource(resource) {
     return current;
 }
 
+/** The broadcast owner and non-revocation rule, checked while the broadcast/object rows are share-locked. */
+async function lockedBroadcast(request) {
+    const row = await db.get(`SELECT b.owner_subject, b.dedicated_revoked_at, o.owner_subject AS object_owner_subject
+        FROM media_broadcasts b JOIN media_objects o ON o.id = b.object_id
+        WHERE b.object_id = ? FOR SHARE OF b, o`, [request.objectId]);
+    if (!row) return null;
+    if (!request.principal.subject || row.owner_subject !== request.principal.subject
+        || row.object_owner_subject !== row.owner_subject || row.dedicated_revoked_at != null) throw missing();
+    return row;
+}
+
 async function lockedPin(request, source, canonical) {
     const pin = source.pinObjectId === canonical.id ? canonical
         : await db.get(`SELECT id, app_id, namespace, owner_user_id, lifecycle_status, review_status, review_category FROM media_objects
@@ -78,7 +89,9 @@ async function accept(request, source) {
         await db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`media.timeline-clip:${request.scopeKey}`]);
         const prior = await find(request.scopeKey, request.appId);
         if (prior) return { replayed: true, row: prior };
+        if (!config.hls.enabled) throw unavailable();
         const canonical = await lockedResource(request.resource);
+        await lockedBroadcast(request);
         await lockedPin(request, source, canonical);
         const clip = await db.createClip({
             app_id: request.appId, user_id: request.principal.userId, channel_user_id: request.resource.ownerUserId,
@@ -158,6 +171,7 @@ async function publish({ id, jobId, request, source }, projectWindow) {
     const clip = await db.get(`SELECT id, object_id FROM clips WHERE object_id = ? AND app_id = ? AND utc_clip FOR UPDATE`, [id, request.appId]);
     if (!running || !clip) throw unavailable();
     const canonical = await lockedResource(request.resource);
+    await lockedBroadcast(request);
     await lockedPin(request, source, canonical);
     const clipObject = await db.get('SELECT * FROM media_objects WHERE id = ? AND app_id = ? FOR UPDATE', [id, request.appId]);
     if (!safeObject(clipObject) || clipObject.visibility !== 'private' || clipObject.namespace !== canonical.namespace) throw missing();

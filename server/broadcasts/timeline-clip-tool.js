@@ -30,7 +30,7 @@ function parseUtc(text) {
     return ms;
 }
 
-function createTimelineClipTool({ reads, clip } = {}) {
+function createTimelineClipTool({ reads, clip, publishReady = true } = {}) {
     async function requireOwner(context, objectId) {
         if (!reads || typeof reads.get !== 'function') {
             const err = new Error('Verified broadcast data is unavailable');
@@ -67,6 +67,12 @@ function createTimelineClipTool({ reads, clip } = {}) {
             const fromMs = parseUtc(args.from), toMs = parseUtc(args.to);
             if (fromMs == null || toMs == null || fromMs >= toMs) throw invalid();
             body = { object_id: objectId, from: args.from, to: args.to };
+        }
+        if (publishReady === false) {
+            const err = new Error('Timeline clip is unavailable');
+            err.status = 503;
+            err.mcpMessage = 'Timeline clip is unavailable';
+            throw err;
         }
         let key;
         if (args.idempotency_key !== undefined) {
