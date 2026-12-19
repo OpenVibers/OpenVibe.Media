@@ -95,6 +95,9 @@ const path = require('node:path');
     const snap = await service.snapshot(pub, anon);
     assert.deepEqual(snap.thumbnails, { vtt_url: `https://media.fixture.test/v1/timelines/${pub}/storyboard.vtt`, interval_seconds: 6 },
         'the snapshot advertises the sprite storyboard absolute-https, in-contract');
+    const roSnap = await service.snapshotReadOnly(pub, anon, { withPreview: true });
+    assert.deepEqual(roSnap.thumbnails, snap.thumbnails, 'the read-only snapshot can return the same verified preview without writes');
+    assert.strictEqual((await service.snapshotReadOnly(pub, anon)).thumbnails, null, 'read-only callers keep previews opt-in');
     assert.match(snap.thumbnails.vtt_url, /^https:\/\//, 'vtt_url matches the pinned ^https:// pattern');
     assert.ok(snap.thumbnails.interval_seconds >= 5 && snap.thumbnails.interval_seconds <= 10, 'interval inside the pinned 5-10 s');
 
