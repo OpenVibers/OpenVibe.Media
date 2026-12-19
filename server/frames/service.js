@@ -681,7 +681,13 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         }
     }
 
-    return { authorize, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset, frameStrip };
+    async function sourceStamp(obj) {
+        const source = await deriveJobs.resolveSource(obj).catch(() => null);
+        if (!source) return null;
+        return await sourceGeneration(obj, source);
+    }
+
+    return { authorize, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset, frameStrip, sourceStamp, assetPresent };
 }
 
 module.exports = { createFrameService, normalizeFormat, LEAF, frameError, limits: { MAX_WORKERS, MAX_QUEUE, MAX_MEMORY_BYTES, MAX_DISK_BYTES, MAX_DISK_ENTRIES, STRIP_BUDGET_MS } };

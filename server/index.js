@@ -417,11 +417,7 @@ const ready = (async () => {
     }
     app.use(require('./not-found').notFound);   // nothing matched: 404 with Media's CSP (Cloudflare's beacon allowed)
 
-    // eslint-disable-next-line no-unused-vars
-    app.use((err, req, res, next) => {
-        console.error('[HTTP] Unhandled error:', err.message);
-        if (!res.headersSent) res.status(err.status || 500).json({ error: err.message || 'Internal error' });
-    });
+    app.use(require('./http-errors').errorHandler());
 
     // ── Background jobs ──────────────────────────────────────────
 

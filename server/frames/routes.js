@@ -54,9 +54,8 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         return Number.isSafeInteger(n) ? n : null;
     };
     router.post('/:objectId/search', wrap(async (req, res, next) => {
-        const actor = await authenticate(req);
+        const actor = await authenticate(req, { capability: 'media.frames.search' });
         const out = await searchFrames({ service, searchIndex }, req.params.objectId, req.body, actor);
-        if (out && out.active) return next();
         if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
         return res.json(out);
     }));
