@@ -370,9 +370,11 @@ const ready = (async () => {
         const broadcastService = broadcastRead.createReadService({ eventSecret });
         const extraTools = [];
         if (config.hls.enabled && timeline.clip) {
-            extraTools.push(require('./broadcasts/timeline-clip-tool').createTimelineClipTool({
+            const clipTools = require('./broadcasts/timeline-clip-tool');
+            extraTools.push(clipTools.createTimelineClipTool({
                 reads: broadcastService, clip: timeline.clip, publishReady: true,
             }));
+            extraTools.push(clipTools.createTimelineClipStatusTool({ reads: broadcastService, clip: timeline.clip }));
         }
         extraTools.push(require('./broadcasts/timeline-tool').createTimelineAtTool({
             timeline: timeline.service,
