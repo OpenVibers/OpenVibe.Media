@@ -51,6 +51,13 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         const n = Number(raw);
         return Number.isSafeInteger(n) ? n : null;
     };
+    router.post('/:objectId/search', wrap(async (req, res, next) => {
+        const actor = await authenticate(req);
+        const out = await service.frameSearch(req.params.objectId, req.body, actor);
+        if (out && out.active) return next();
+        if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
+        return res.json(out);
+    }));
     router.get('/:objectId', wrap(async (req, res, next) => {
         const at = badAt(req, res, next);
         if (at == null) return;

@@ -33,6 +33,11 @@ const STRIP_BASELINE_MS = 5000;
 const STRIP_DEFAULT_LIMIT = 30;
 const STRIP_MAX_LIMIT = 60;
 const STRIP_BUDGET_MS = 15000;
+const SEARCH_DEFAULT_LIMIT = 10;
+const SEARCH_MAX_LIMIT = 30;
+const SEARCH_MAX_WINDOW_MS = 24 * 3600 * 1000;
+const SEARCH_CURSOR = /^fs1\.([0-9a-z]{1,12})\.([a-f0-9]{16})$/;
+const SEARCH_FIELDS = new Set(['from_ms', 'to_ms', 'query', 'limit', 'cursor']);
 const MAX_PREVIEW_DISTANCE_MS = 30000;
 const MAX_MEMORY_ENTRIES = 64;
 const MAX_MEMORY_BYTES = 32 * 1024 * 1024;
@@ -42,6 +47,14 @@ const MAX_QUEUE = 32;
 const MAX_DISK_BYTES = 256 * 1024 * 1024;
 const MAX_DISK_ENTRIES = 4096;
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
+
+/** Lower-cased Unicode letter/number tokens used by the local marker-evidence index. */
+function searchTokens(value) {
+    return [...new Set(String(value || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean))];
+}
+function searchDigest(objectId, fromMs, toMs, query) {
+    return sha256([String(objectId), String(fromMs), String(toMs), String(query)].join('\n')).slice(0, 16);
+}
 
 function normalizeFormat(raw) {
     if (raw == null) return 'webp';
@@ -681,7 +694,101 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         }
     }
 
-    return { authorize, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset, frameStrip };
+    /**
+     * Search the retained timeline-marker evidence of one completed object in a half-open elapsed window against
+     * the local marker index (index_model timeline-markers@1). The index covers stored markers only, so coverage is
+     * partial; each verified match carries the rebuilt frame metadata at that marker's elapsed time. Matches are
+     * bounded to 30 per page with an access-bound cursor tied to the object, window and query.
+     */
+    async function frameSearch(objectId, request, principal) {
+        if (!request || typeof request !== 'object' || Array.isArray(request)) throw invalid('search needs a JSON object body');
+        if (Object.keys(request).some((k) => !SEARCH_FIELDS.has(k))) throw invalid('search body has an unexpected field');
+        const fromMs = request.from_ms, toMs = request.to_ms;
+        if (!Number.isSafeInteger(fromMs) || !Number.isSafeInteger(toMs) || fromMs < 0 || toMs > MAX_AT_MS || toMs <= fromMs) {
+            throw invalid('from_ms and to_ms must be increasing nonnegative safe integers');
+        }
+        if (toMs - fromMs > SEARCH_MAX_WINDOW_MS) throw invalid('search window must be at most 24 hours');
+        if (typeof request.query !== 'string') throw invalid('query must be a string of 1 to 400 characters');
+        const query = request.query;
+        const queryLength = Array.from(query).length;
+        if (queryLength < 1 || queryLength > 400) throw invalid('query must be a string of 1 to 400 characters');
+        let limit = SEARCH_DEFAULT_LIMIT;
+        if (request.limit !== undefined) {
+            if (!Number.isInteger(request.limit) || request.limit < 1 || request.limit > SEARCH_MAX_LIMIT) {
+                throw invalid(`limit must be an integer from 1 to ${SEARCH_MAX_LIMIT}`);
+            }
+            limit = request.limit;
+        }
+        const digest = searchDigest(objectId, fromMs, toMs, query);
+        let offset = 0;
+        if (request.cursor !== undefined) {
+            if (typeof request.cursor !== 'string' || request.cursor.length < 8 || request.cursor.length > 512 || !/^[A-Za-z0-9._~-]+$/.test(request.cursor)) {
+                throw invalid('cursor must be an opaque search cursor from a previous page');
+            }
+            const m = SEARCH_CURSOR.exec(request.cursor);
+            if (!m || m[2] !== digest) throw invalid('cursor does not belong to this search');
+            offset = parseInt(m[1], 36);
+            if (!Number.isSafeInteger(offset) || offset < 0) throw invalid('cursor does not belong to this search');
+        }
+        // Authorize first, and keep active recordings on the live timeline handler rather than disclosing state.
+        const authorized = await authorize(objectId, principal);
+        if (await isActiveRecordingId(objectId)) return { active: true };
+        const head = await database.get('SELECT revision FROM media_utc_timelines WHERE object_id = ?', [authorized.id]);
+        if (!head) {
+            const current = await authorize(objectId, principal);
+            if (await isActiveRecordingId(current.id)) return { active: true };
+            return {
+                object_id: current.id, from_ms: fromMs, to_ms: toMs,
+                index_model: 'timeline-markers@1', index_revision: 'tl_0', coverage: 'none',
+                matches: [], next_cursor: null,
+            };
+        }
+        const rows = await database.all('SELECT marker_id, at_ms, kind FROM media_timeline_markers WHERE object_id = ? AND at_ms >= ? AND at_ms < ? ORDER BY at_ms, marker_id',
+            [authorized.id, fromMs, toMs]);
+        const qTokens = searchTokens(query);
+        const candidates = [];
+        if (qTokens.length) {
+            for (const row of rows) {
+                const atMs = Number(row.at_ms);
+                if (!Number.isSafeInteger(atMs) || atMs < fromMs || atMs >= toMs) continue;
+                const markerTokens = searchTokens(`${row.marker_id} ${row.kind}`);
+                if (!markerTokens.length) continue;
+                let matched = 0;
+                for (const qt of qTokens) if (markerTokens.some((mt) => mt === qt || mt.includes(qt))) matched++;
+                if (!matched) continue;
+                candidates.push({
+                    id: String(row.marker_id), at_ms: atMs,
+                    similarity: Math.round((matched / qTokens.length) * 1000) / 1000,
+                });
+            }
+        }
+        candidates.sort((a, b) => b.similarity - a.similarity || a.at_ms - b.at_ms || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        const matches = [];
+        let index = offset;
+        while (index < candidates.length && matches.length < limit) {
+            const c = candidates[index++];
+            let out;
+            try { out = await frameAt(authorized.id, c.at_ms, principal); }
+            catch (err) {
+                // A marker whose elapsed time has no decodable picture is retained evidence without a frame; skip it.
+                if (err && err.status === 404 && (err.code === 'frames.not_available' || err.code === 'frames.vod_gone')) continue;
+                throw err;
+            }
+            if (out && out.active) return { active: true };
+            if (!out || !out.frame) continue;
+            matches.push({ frame: out.frame, similarity: c.similarity });
+        }
+        const current = await authorize(objectId, principal);
+        if (await isActiveRecordingId(current.id)) return { active: true };
+        const nextCursor = index < candidates.length ? `fs1.${index.toString(36)}.${digest}` : null;
+        return {
+            object_id: current.id, from_ms: fromMs, to_ms: toMs,
+            index_model: 'timeline-markers@1', index_revision: `tl_${Number(head.revision) || 0}`,
+            coverage: 'partial', matches, next_cursor: nextCursor,
+        };
+    }
+
+    return { authorize, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset, frameStrip, frameSearch };
 }
 
-module.exports = { createFrameService, normalizeFormat, LEAF, frameError, limits: { MAX_WORKERS, MAX_QUEUE, MAX_MEMORY_BYTES, MAX_DISK_BYTES, MAX_DISK_ENTRIES, STRIP_BUDGET_MS } };
+module.exports = { createFrameService, normalizeFormat, LEAF, frameError, limits: { MAX_WORKERS, MAX_QUEUE, MAX_MEMORY_BYTES, MAX_DISK_BYTES, MAX_DISK_ENTRIES, STRIP_BUDGET_MS, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT } };
