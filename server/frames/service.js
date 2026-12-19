@@ -35,8 +35,10 @@ const STRIP_MAX_LIMIT = 60;
 const STRIP_BUDGET_MS = 15000;
 const SEARCH_DEFAULT_LIMIT = 10;
 const SEARCH_MAX_LIMIT = 30;
+const SEARCH_MAX_ATTEMPTS = 60;
+const SEARCH_BUDGET_MS = 15000;
 const SEARCH_MAX_WINDOW_MS = 24 * 3600 * 1000;
-const SEARCH_CURSOR = /^fs1\.([0-9a-z]{1,12})\.([a-f0-9]{16})$/;
+const SEARCH_CURSOR = /^fs2\.([0-9a-z]{1,12})\.([0-9]{1,40})\.([a-f0-9]{16})$/;
 const SEARCH_FIELDS = new Set(['from_ms', 'to_ms', 'query', 'limit', 'cursor']);
 const MAX_PREVIEW_DISTANCE_MS = 30000;
 const MAX_MEMORY_ENTRIES = 64;
@@ -52,8 +54,8 @@ const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex'
 function searchTokens(value) {
     return [...new Set(String(value || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean))];
 }
-function searchDigest(objectId, fromMs, toMs, query) {
-    return sha256([String(objectId), String(fromMs), String(toMs), String(query)].join('\n')).slice(0, 16);
+function searchDigest(objectId, fromMs, toMs, query, revision) {
+    return sha256([String(objectId), String(fromMs), String(toMs), String(query), String(revision)].join('\n')).slice(0, 16);
 }
 
 function normalizeFormat(raw) {
@@ -89,7 +91,7 @@ function isVideoObject(obj) {
     return String(obj.mime_type || '').toLowerCase().startsWith('video/');
 }
 
-function createFrameService({ database = db, objectAccess = access, deriveJobs = derive, config: cfg = config, maxDiskBytes = MAX_DISK_BYTES, maxDiskEntries = MAX_DISK_ENTRIES, stripBudgetMs = STRIP_BUDGET_MS } = {}) {
+function createFrameService({ database = db, objectAccess = access, deriveJobs = derive, config: cfg = config, maxDiskBytes = MAX_DISK_BYTES, maxDiskEntries = MAX_DISK_ENTRIES, stripBudgetMs = STRIP_BUDGET_MS, searchBudgetMs = SEARCH_BUDGET_MS } = {}) {
     const root = () => path.join(path.resolve(cfg.objects.path), '.frames');
     const pinnedDisk = new Map();   // batch-emitted strip frames kept from later prune writes before the response
     const memory = new Map();   // object|at|generation -> { bytes, width, height, leaf }
@@ -701,6 +703,9 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
      * bounded to 30 per page with an access-bound cursor tied to the object, window and query.
      */
     async function frameSearch(objectId, request, principal) {
+        const deadline = Date.now() + (Number.isFinite(searchBudgetMs) && searchBudgetMs > 0 ? searchBudgetMs : SEARCH_BUDGET_MS);
+        const left = () => Math.max(1, deadline - Date.now());
+        const budgetError = () => frameError(503, 'frames.unavailable', 'Frame search could not be completed within the work budget');
         if (!request || typeof request !== 'object' || Array.isArray(request)) throw invalid('search needs a JSON object body');
         if (Object.keys(request).some((k) => !SEARCH_FIELDS.has(k))) throw invalid('search body has an unexpected field');
         const fromMs = request.from_ms, toMs = request.to_ms;
@@ -719,32 +724,57 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             }
             limit = request.limit;
         }
-        const digest = searchDigest(objectId, fromMs, toMs, query);
-        let offset = 0;
+        let cursorOffset = null, cursorRevision = null, cursorDigest = null;
         if (request.cursor !== undefined) {
             if (typeof request.cursor !== 'string' || request.cursor.length < 8 || request.cursor.length > 512 || !/^[A-Za-z0-9._~-]+$/.test(request.cursor)) {
                 throw invalid('cursor must be an opaque search cursor from a previous page');
             }
             const m = SEARCH_CURSOR.exec(request.cursor);
-            if (!m || m[2] !== digest) throw invalid('cursor does not belong to this search');
-            offset = parseInt(m[1], 36);
-            if (!Number.isSafeInteger(offset) || offset < 0) throw invalid('cursor does not belong to this search');
+            if (!m) throw invalid('cursor must be an opaque search cursor from a previous page');
+            cursorOffset = parseInt(m[1], 36);
+            cursorRevision = m[2];
+            cursorDigest = m[3];
+            if (!Number.isSafeInteger(cursorOffset) || cursorOffset < 0 || !/^[0-9]+$/.test(cursorRevision)) {
+                throw invalid('cursor does not belong to this search');
+            }
         }
-        // Authorize first, and keep active recordings on the live timeline handler rather than disclosing state.
-        const authorized = await authorize(objectId, principal);
-        if (await isActiveRecordingId(objectId)) return { active: true };
-        const head = await database.get('SELECT revision FROM media_utc_timelines WHERE object_id = ?', [authorized.id]);
+        const readSnapshot = async () => {
+            const raw = typeof database.getDb === 'function' ? database.getDb() : null;
+            const read = async () => {
+                // The head row lock (FOR SHARE) keeps marker writes from committing between the revision read and
+                // the marker rows read, so a page and its index revision describe one consistent snapshot.
+                const head = await database.get('SELECT revision FROM media_utc_timelines WHERE object_id = ? FOR SHARE', [objectId]);
+                if (!head) return { head: null, rows: [] };
+                const rows = await database.all('SELECT marker_id, at_ms, kind FROM media_timeline_markers WHERE object_id = ? AND at_ms >= ? AND at_ms < ? ORDER BY at_ms, marker_id',
+                    [objectId, fromMs, toMs]);
+                return { head, rows };
+            };
+            if (raw && typeof raw.tx === 'function') return await raw.tx(read);
+            return await read();
+        };
+        // Authorize first; active recordings stay with the live timeline handler and are never disclosed before access.
+        const authorized = await timedWait(authorize(objectId, principal), left(), budgetError().message);
+        if (await timedWait(isActiveRecordingId(objectId), left(), budgetError().message)) return { active: true };
+        const snapshot = await timedWait(readSnapshot(), left(), budgetError().message);
+        const head = snapshot.head;
+        const revKey = head ? String(head.revision) : '0';
+        if (cursorOffset !== null) {
+            const expectedDigest = searchDigest(objectId, fromMs, toMs, query, revKey);
+            if (cursorRevision !== revKey || cursorDigest !== expectedDigest) {
+                throw invalid('cursor is stale; start the search again after the marker index changed');
+            }
+        }
         if (!head) {
-            const current = await authorize(objectId, principal);
-            if (await isActiveRecordingId(current.id)) return { active: true };
+            const current = await timedWait(authorize(objectId, principal), left(), budgetError().message);
+            if (await timedWait(isActiveRecordingId(current.id), left(), budgetError().message)) return { active: true };
             return {
                 object_id: current.id, from_ms: fromMs, to_ms: toMs,
                 index_model: 'timeline-markers@1', index_revision: 'tl_0', coverage: 'none',
                 matches: [], next_cursor: null,
             };
         }
-        const rows = await database.all('SELECT marker_id, at_ms, kind FROM media_timeline_markers WHERE object_id = ? AND at_ms >= ? AND at_ms < ? ORDER BY at_ms, marker_id',
-            [authorized.id, fromMs, toMs]);
+        const digest = searchDigest(objectId, fromMs, toMs, query, revKey);
+        const rows = snapshot.rows;
         const qTokens = searchTokens(query);
         const candidates = [];
         if (qTokens.length) {
@@ -763,32 +793,51 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             }
         }
         candidates.sort((a, b) => b.similarity - a.similarity || a.at_ms - b.at_ms || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-        const matches = [];
-        let index = offset;
-        while (index < candidates.length && matches.length < limit) {
-            const c = candidates[index++];
-            let out;
-            try { out = await frameAt(authorized.id, c.at_ms, principal); }
-            catch (err) {
-                // A marker whose elapsed time has no decodable picture is retained evidence without a frame; skip it.
-                if (err && err.status === 404 && (err.code === 'frames.not_available' || err.code === 'frames.vod_gone')) continue;
-                throw err;
+        const source = await timedWait(deriveJobs.resolveSource(authorized).catch(() => null), left(), budgetError().message);
+        if (!source) throw vodGone();
+        const generation = await timedWait(sourceGeneration(authorized, source), left(), budgetError().message);
+        const batch = makePinBatch();
+        try {
+            const matches = [];
+            let index = cursorOffset === null ? 0 : cursorOffset;
+            let attempts = 0;
+            while (index < candidates.length && matches.length < limit && attempts < SEARCH_MAX_ATTEMPTS) {
+                if (Date.now() >= deadline) throw budgetError();
+                const c = candidates[index++];
+                attempts++;
+                let got;
+                try {
+                    got = await timedWait(buildFrame(authorized, c.at_ms, source, generation, 'webp', left()), left(), budgetError().message);
+                } catch (err) {
+                    if (err && err.status === 404 && (err.code === 'frames.not_available' || err.code === 'frames.vod_gone')) continue;
+                    throw err;
+                }
+                const leaf = got.leaf;
+                const file = framePath(authorized.app_id, authorized.id, leaf);
+                batch.pin(file);
+                matches.push({ frame: frameResult(authorized, c.at_ms, got.width, got.height, leaf).frame, similarity: c.similarity });
             }
-            if (out && out.active) return { active: true };
-            if (!out || !out.frame) continue;
-            matches.push({ frame: out.frame, similarity: c.similarity });
+            // Confirm every advertised asset still exists while pinned; never return a dead or mixed-generation URL.
+            for (const match of matches) {
+                const leaf = String(match.frame.url || '').split('/').pop();
+                if (!assetPresent(authorized, leaf)) throw frameError(503, 'frames.unavailable', 'An emitted frame is no longer available');
+            }
+            const current = await timedWait(recheckAfterBuild(objectId, principal, generation), left(), budgetError().message);
+            if (!current) return { active: true };
+            const nextCursor = index < candidates.length ? `fs2.${index.toString(36)}.${revKey}.${digest}` : null;
+            const result = {
+                object_id: current.id, from_ms: fromMs, to_ms: toMs,
+                index_model: 'timeline-markers@1', index_revision: `tl_${Number(head.revision) || 0}`,
+                coverage: 'partial', matches, next_cursor: nextCursor,
+            };
+            batch.handoff(result);
+            return result;
+        } finally {
+            if (!batch.handedOff) batch.release();
         }
-        const current = await authorize(objectId, principal);
-        if (await isActiveRecordingId(current.id)) return { active: true };
-        const nextCursor = index < candidates.length ? `fs1.${index.toString(36)}.${digest}` : null;
-        return {
-            object_id: current.id, from_ms: fromMs, to_ms: toMs,
-            index_model: 'timeline-markers@1', index_revision: `tl_${Number(head.revision) || 0}`,
-            coverage: 'partial', matches, next_cursor: nextCursor,
-        };
     }
 
     return { authorize, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset, frameStrip, frameSearch };
 }
 
-module.exports = { createFrameService, normalizeFormat, LEAF, frameError, limits: { MAX_WORKERS, MAX_QUEUE, MAX_MEMORY_BYTES, MAX_DISK_BYTES, MAX_DISK_ENTRIES, STRIP_BUDGET_MS, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT } };
+module.exports = { createFrameService, normalizeFormat, LEAF, frameError, limits: { MAX_WORKERS, MAX_QUEUE, MAX_MEMORY_BYTES, MAX_DISK_BYTES, MAX_DISK_ENTRIES, STRIP_BUDGET_MS, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SEARCH_MAX_ATTEMPTS, SEARCH_BUDGET_MS } };

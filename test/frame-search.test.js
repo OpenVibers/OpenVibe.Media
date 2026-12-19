@@ -33,6 +33,8 @@ const jwt = require('jsonwebtoken');
     const auth = require('../server/auth');
     const contracts = require('openvibe-contracts');
     const { createRoutes } = require('../server/frames/routes');
+    const { createFrameService } = require('../server/frames/service');
+    const realDerive = require('../server/jobs/derive');
     const { createStore } = require('../server/timelines/store');
     const keys = crypto.generateKeyPairSync('rsa', { modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
     auth._setNetworkPublicKeyForTests(keys.publicKey);
@@ -52,6 +54,10 @@ const jwt = require('jsonwebtoken');
     const priv = await mk('Private searchable frames', 'private');
     const nohead = await mk('No timeline head', 'public');
     const active = await mk('Active searchable frames', 'public');
+    const stale = await mk('Stale cursor frames', 'public');
+    const crowded = await mk('Crowded frames', 'public');
+    const slow = await mk('Slow search frames', 'public');
+    const pinned = await mk('Pinned search frames', 'public');
     await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, priv.objId]);
 
     const store = createStore();
@@ -60,6 +66,16 @@ const jwt = require('jsonwebtoken');
     await store.upsertMarker(pub.objId, 'music_intro', { at_ms: 1000, kind: 'chapter' }, 'test');
     await store.upsertMarker(pub.objId, 'robot_late', { at_ms: 20000, kind: 'highlight' }, 'test');
     await store.upsertMarker(priv.objId, 'private_robot', { at_ms: 2000, kind: 'chapter' }, 'test');
+    await store.upsertMarker(stale.objId, 'stale_alpha', { at_ms: 1000, kind: 'chapter' }, 'test');
+    await store.upsertMarker(stale.objId, 'stale_beta', { at_ms: 3000, kind: 'chapter' }, 'test');
+    await store.upsertMarker(crowded.objId, 'anchor_marker', { at_ms: 1000, kind: 'chapter' }, 'test');
+    for (let i = 0; i < 70; i++) {
+        await db.run('INSERT INTO media_timeline_markers (object_id, marker_id, at_ms, kind, updated_by) VALUES (?, ?, ?, ?, ?)',
+            [crowded.objId, `ghost_${String(i).padStart(2, '0')}`, 20000 + i * 10, 'highlight', 'test']);
+    }
+    await store.upsertMarker(slow.objId, 'slow_robot', { at_ms: 2000, kind: 'chapter' }, 'test');
+    await store.upsertMarker(pinned.objId, 'pin_robot_a', { at_ms: 2000, kind: 'chapter' }, 'test');
+    await store.upsertMarker(pinned.objId, 'pin_robot_b', { at_ms: 5000, kind: 'chapter' }, 'test');
     await db.run("INSERT INTO media_recordings (object_id, app_id, group_key, state) VALUES (?, 'live', 'frame-search-active', 'open')", [active.objId]);
 
     const app = require('express')();
@@ -138,7 +154,7 @@ const jwt = require('jsonwebtoken');
         valid(r.body);
         assert.strictEqual(r.body.matches.length, 1);
         assert.strictEqual(r.body.matches[0].frame.at_ms, 2000);
-        assert.match(r.body.next_cursor, /^fs1\.[0-9a-z]+\.[a-f0-9]{16}$/);
+        assert.match(r.body.next_cursor, /^fs2\.[0-9a-z]+\.[0-9]+\.[a-f0-9]{16}$/);
         const cursor = r.body.next_cursor;
         r = await post(pub.objId, { query: 'robot', from_ms: 0, to_ms: 9000, limit: 1, cursor });
         assert.strictEqual(r.status, 200);
@@ -156,6 +172,35 @@ const jwt = require('jsonwebtoken');
         assert.strictEqual(r.body.code, 'frames.invalid_request');
         r = await post(pub.objId, { query: 'robot', from_ms: 0, to_ms: 8000, cursor });
         assert.strictEqual(r.status, 400, 'a cursor bound to one window cannot be reused for another');
+
+        // A marker write changes the revision: an older page cursor is rejected instead of repeating/shifting rows.
+        r = await post(stale.objId, { query: 'stale', from_ms: 0, to_ms: 9000, limit: 1 });
+        assert.strictEqual(r.status, 200);
+        valid(r.body);
+        assert.deepStrictEqual(r.body.matches.map((m) => m.frame.at_ms), [1000]);
+        const staleCursor = r.body.next_cursor;
+        assert.ok(staleCursor);
+        await store.upsertMarker(stale.objId, 'stale_early', { at_ms: 500, kind: 'chapter' }, 'test');
+        r = await post(stale.objId, { query: 'stale', from_ms: 0, to_ms: 9000, limit: 1, cursor: staleCursor });
+        assert.strictEqual(r.status, 400, 'a cursor from an older index revision is rejected');
+        assert.strictEqual(r.body.code, 'frames.invalid_request');
+        r = await post(stale.objId, { query: 'stale', from_ms: 0, to_ms: 9000, limit: 1 });
+        assert.strictEqual(r.status, 200);
+        assert.deepStrictEqual(r.body.matches.map((m) => m.frame.at_ms), [500], 'a fresh search starts from the updated consistent snapshot');
+        assert.ok(r.body.next_cursor);
+
+        // Attempts as well as successful frames are bounded; skipped unavailable markers page on with a cursor.
+        r = await post(crowded.objId, { query: 'ghost', from_ms: 0, to_ms: 30000, limit: 1 });
+        assert.strictEqual(r.status, 200, r.text.slice(0, 300));
+        valid(r.body);
+        assert.deepStrictEqual(r.body.matches, []);
+        assert.ok(r.body.next_cursor, 'the page stops after 60 attempts and returns a cursor for the remaining markers');
+        const ghostCursor = r.body.next_cursor;
+        r = await post(crowded.objId, { query: 'ghost', from_ms: 0, to_ms: 30000, limit: 1, cursor: ghostCursor });
+        assert.strictEqual(r.status, 200);
+        valid(r.body);
+        assert.deepStrictEqual(r.body.matches, []);
+        assert.strictEqual(r.body.next_cursor, null, 'the remaining 10 candidates finish the bounded walk');
 
         // Request validation: shape, bounds, limit, query length and unexpected fields all answer 400.
         const noBody = await fetch(`${base}/v1/frames/${pub.objId}/search`, { method: 'POST' });
@@ -225,6 +270,21 @@ const jwt = require('jsonwebtoken');
         assert.strictEqual(r.status, 404, 'authorization runs before active-state disclosure');
         assert.strictEqual(r.body.code, 'resource.not_found');
 
+        // Route-scoped browser preflight answers on both mounts without touching other frame routes.
+        for (const p of [`/v1/frames/${pub.objId}/search`, `/api/v1/frames/${pub.objId}/search`]) {
+            const pre = await fetch(base + p, {
+                method: 'OPTIONS',
+                headers: { Origin: 'https://openvibe.live', 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'authorization,content-type' },
+            });
+            assert.strictEqual(pre.status, 204, `OPTIONS ${p}`);
+            assert.strictEqual(pre.headers.get('allow'), 'OPTIONS, POST');
+            assert.strictEqual(pre.headers.get('access-control-allow-origin'), '*');
+            assert.strictEqual(pre.headers.get('access-control-allow-methods'), 'POST, OPTIONS');
+            assert.match(pre.headers.get('access-control-allow-headers') || '', /Authorization/i);
+            assert.match(pre.headers.get('access-control-allow-headers') || '', /Content-Type/i);
+            assert.strictEqual(pre.headers.get('cache-control'), 'private, no-store');
+        }
+
         // The /api/v1 prefix serves the same contract route.
         const api = await fetch(`${base}/api/v1/frames/${pub.objId}/search`, {
             method: 'POST', headers: { 'content-type': 'application/json' },
@@ -233,7 +293,66 @@ const jwt = require('jsonwebtoken');
         assert.strictEqual(api.status, 200);
         valid(await api.json());
 
-        console.log('frame-search: marker index, contract, frames, paging/cursors, validation, access and active deferral ok');
+        // Elapsed search work is bounded even when a frame rebuild stalls (returns 503 within the deadline).
+        {
+            const slowDerive = {
+                ...realDerive,
+                probeStreams: async (...args) => { await new Promise((r) => setTimeout(r, 300)); return await realDerive.probeStreams(...args); },
+            };
+            const slowService = createFrameService({ deriveJobs: slowDerive, searchBudgetMs: 50 });
+            const slowApp = require('express')();
+            slowApp.use(require('express').json({ limit: '64kb' }));
+            slowApp.use(createRoutes({ service: slowService }));
+            const slowServer = http.createServer(slowApp);
+            await new Promise((r) => slowServer.listen(0, '127.0.0.1', r));
+            const slowBase = 'http://127.0.0.1:' + slowServer.address().port;
+            const started = Date.now();
+            try {
+                const res = await fetch(`${slowBase}/v1/frames/${slow.objId}/search`, {
+                    method: 'POST', headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ query: 'robot', from_ms: 0, to_ms: 9000 }),
+                });
+                const body = await res.json();
+                const elapsed = Date.now() - started;
+                assert.strictEqual(res.status, 503, `a stalled rebuild is bounded: ${res.status} ${JSON.stringify(body)}`);
+                assert.strictEqual(body.code, 'frames.unavailable');
+                assert.ok(elapsed < 250, `the search deadline returned in ${elapsed} ms, not after the 300 ms probe`);
+            } finally {
+                await new Promise((r) => slowServer.close(r));
+                await new Promise((r) => setTimeout(r, 350));
+            }
+        }
+
+        // Emitted frames share one source generation and stay pinned against disk pruning until the response ends.
+        {
+            const pinService = createFrameService({ maxDiskBytes: 1, maxDiskEntries: 1, config: { ...require('../server/config'), objects: { path: dir('objects-pin') } } });
+            const pinApp = require('express')();
+            pinApp.use(require('express').json({ limit: '64kb' }));
+            pinApp.use(createRoutes({ service: pinService }));
+            const pinServer = http.createServer(pinApp);
+            await new Promise((r) => pinServer.listen(0, '127.0.0.1', r));
+            const pinBase = 'http://127.0.0.1:' + pinServer.address().port;
+            try {
+                const res = await fetch(`${pinBase}/v1/frames/${pinned.objId}/search`, {
+                    method: 'POST', headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ query: 'pin', from_ms: 0, to_ms: 9000 }),
+                });
+                const body = await res.json();
+                assert.strictEqual(res.status, 200, JSON.stringify(body));
+                valid(body);
+                assert.deepStrictEqual(body.matches.map((m) => m.frame.at_ms), [2000, 5000]);
+                const generations = body.matches.map((m) => (m.frame.url.match(/\/assets\/(f[a-f0-9]{12})-[a-f0-9]{32}\.webp$/) || [])[1]);
+                assert.ok(generations.every(Boolean) && generations[0] === generations[1], 'every frame URL comes from the same source generation');
+                for (const match of body.matches) {
+                    const asset = await fetch(pinBase + match.frame.url);
+                    assert.strictEqual(asset.status, 200, `pinned frame asset ${match.frame.url} survived the tiny disk cap`);
+                }
+            } finally {
+                await new Promise((r) => pinServer.close(r));
+            }
+        }
+
+        console.log('frame-search: marker index, contract, frames, generation-proof/pins, paging/cursors, revision/attempt/budget bounds, validation, preflight, access and active deferral ok');
     } finally {
         await new Promise((r) => server.close(r));
     }

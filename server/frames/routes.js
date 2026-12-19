@@ -51,10 +51,24 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         const n = Number(raw);
         return Number.isSafeInteger(n) ? n : null;
     };
+    const searchPreflight = (req, res) => {
+        res.set('Allow', 'OPTIONS, POST');
+        res.set('Access-Control-Allow-Origin', '*');
+        res.set('Access-Control-Allow-Methods', 'POST, OPTIONS');
+        res.set('Access-Control-Allow-Headers', 'Accept, Authorization, Content-Type, X-OpenVibe-Request-Id, traceparent');
+        res.set('Access-Control-Max-Age', '600');
+        return res.status(204).end();
+    };
+    router.options('/:objectId/search', searchPreflight);
     router.post('/:objectId/search', wrap(async (req, res, next) => {
         const actor = await authenticate(req);
         const out = await service.frameSearch(req.params.objectId, req.body, actor);
         if (out && out.active) return next();
+        if (out && typeof out.release === 'function') {
+            const done = () => { try { out.release(); } catch { /* */ } };
+            if (res.destroyed || res.writableEnded || res.closed) done();
+            else { res.once('finish', done); res.once('close', done); res.once('error', done); }
+        }
         if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
         return res.json(out);
     }));
