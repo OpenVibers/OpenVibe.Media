@@ -63,7 +63,43 @@ function parseRange(r) {
     const et = r.to_ms == null || r.to_ms === '' ? NaN : Number(r.to_ms);
     if (wf == null || wt == null || wt <= wf || !Number.isSafeInteger(ef) || !Number.isSafeInteger(et)
         || ef < 0 || et <= ef) return null;
-    return { ref: { from: r.from, to: r.to, from_ms: ef, to_ms: et }, wf, wt, ef, et };
+    const sources = Array.isArray(r.sources) ? r.sources.filter((v) => typeof v === 'string').slice().sort() : [];
+    return { ref: { from: r.from, to: r.to, from_ms: ef, to_ms: et }, sources, wf, wt, ef, et };
+}
+
+function rangePieces(snapshot, fromMs, toMs) {
+    const pieces = [];
+    for (const raw of Array.isArray(snapshot?.ranges) ? snapshot.ranges : []) {
+        const p = parseRange(raw);
+        if (!p) continue;
+        const wallFrom = Math.max(p.wf, fromMs), wallTo = Math.min(p.wt, toMs);
+        if (wallTo <= wallFrom) continue;
+        const deltaFrom = wallFrom - p.wf, deltaTo = wallTo - p.wf;
+        if (!Number.isSafeInteger(deltaFrom) || !Number.isSafeInteger(deltaTo)) continue;
+        const rawFrom = p.ef + deltaFrom, rawTo = p.ef + deltaTo;
+        if (!Number.isFinite(rawFrom) || !Number.isFinite(rawTo)) continue;
+        const elapsedFrom = Math.min(p.et, Math.max(p.ef, rawFrom));
+        const elapsedTo = Math.min(p.et, Math.max(p.ef, rawTo));
+        if (!Number.isSafeInteger(elapsedFrom) || !Number.isSafeInteger(elapsedTo) || elapsedTo <= elapsedFrom) continue;
+        pieces.push({ ref: p.ref, sources: p.sources, wf: p.wf, ef: p.ef,
+            from_ms: elapsedFrom, to_ms: elapsedTo, wall_from: wallFrom, wall_to: wallTo });
+    }
+    pieces.sort((a, b) => a.wall_from - b.wall_from || a.from_ms - b.from_ms);
+    return pieces;
+}
+
+function selectedSpanKey(piece) {
+    return { from_ms: piece.from_ms, to_ms: piece.to_ms,
+        from: iso(piece.wall_from), to: iso(piece.wall_to), sources: piece.sources };
+}
+
+function snapshotToolError(err) {
+    const status = err?.status === 404 ? 404 : err?.status === 400 ? 400 : 503;
+    const out = new Error(status === 404 ? 'Media object not found' : 'Verified broadcast data is unavailable');
+    out.status = status;
+    out.mcpMessage = status === 404 ? 'Media object not found'
+        : status === 400 ? 'Invalid tool arguments' : 'Verified broadcast data is unavailable';
+    return out;
 }
 
 function createTimelineAtTool({ timeline, transcript, reads } = {}) {
@@ -281,26 +317,7 @@ function createTimelineRangeTool({ timeline, transcript, reads } = {}) {
                 : status === 400 ? 'Invalid tool arguments' : 'Verified broadcast data is unavailable';
             throw out;
         }
-        const parsed = [];
-        for (const r of Array.isArray(snap.ranges) ? snap.ranges : []) {
-            const p = parseRange(r);
-            if (p) parsed.push(p);
-        }
-        const overlaps = [];
-        for (const p of parsed) {
-            const ws = Math.max(p.wf, fromMs);
-            const we = Math.min(p.wt, toMs);
-            if (we <= ws) continue;
-            const dFrom = ws - p.wf, dTo = we - p.wf;
-            if (!Number.isSafeInteger(dFrom) || !Number.isSafeInteger(dTo)) continue;
-            const rawFrom = p.ef + dFrom, rawTo = p.ef + dTo;
-            if (!Number.isFinite(rawFrom) || !Number.isFinite(rawTo)) continue;
-            const fromElapsed = Math.min(p.et, Math.max(p.ef, rawFrom));
-            const toElapsed = Math.min(p.et, Math.max(p.ef, rawTo));
-            if (!Number.isSafeInteger(fromElapsed) || !Number.isSafeInteger(toElapsed) || toElapsed <= fromElapsed) continue;
-            overlaps.push({ ref: p.ref, wf: p.wf, ef: p.ef, from_ms: fromElapsed, to_ms: toElapsed, wall_from: ws, wall_to: we });
-        }
-        overlaps.sort((a, b) => a.wall_from - b.wall_from || a.from_ms - b.from_ms);
+        const overlaps = rangePieces(snap, fromMs, toMs);
         const markerMap = new Map();
         for (const raw of Array.isArray(snap.markers) ? snap.markers : []) {
             if (!raw || typeof raw !== 'object') continue;
@@ -322,6 +339,7 @@ function createTimelineRangeTool({ timeline, transcript, reads } = {}) {
         let transcriptUnavailable = false;
         if (overlaps.length) {
             if (transcript && typeof transcript.get === 'function') {
+                let fetched = false;
                 try {
                     const doc = await transcript.get(objectId, principal, {
                         authorization: context.authorization || null, viewer: null,
@@ -342,20 +360,24 @@ function createTimelineRangeTool({ timeline, transcript, reads } = {}) {
                     }
                     segments.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
                     transcriptDoc = { language: doc?.language ?? null, segments: segments.slice(0, 500) };
-                    // The transcript source resolves its recording mapping separately from the snapshot. Re-read the
-                    // mapping (and revision) before returning transcript text so a concurrent remap can never label
-                    // new captions with the old window/revision.
-                    let sameMapping = false;
-                    try {
-                        const confirm = await timeline.snapshotReadOnly(objectId, principal);
-                        sameMapping = !!confirm
-                            && String(confirm.object_id || objectId) === String(snap.object_id || objectId)
-                            && Number(confirm.revision) === Number(snap.revision)
-                            && JSON.stringify(Array.isArray(confirm.ranges) ? confirm.ranges : [])
-                                === JSON.stringify(Array.isArray(snap.ranges) ? snap.ranges : []);
-                    } catch { sameMapping = false; }
-                    if (!sameMapping) { transcriptDoc = null; transcriptUnavailable = true; }
+                    fetched = true;
                 } catch { transcriptUnavailable = true; }
+                if (fetched && transcriptDoc) {
+                    // Parent ownership is not access to the source recording. A failed fresh read withholds every
+                    // earlier result; a successful fresh read must match only the selected overlap spans and their
+                    // source tiers, so a live append outside the window does not suppress historical captions.
+                    let confirm;
+                    try {
+                        confirm = await timeline.snapshotReadOnly(objectId, principal);
+                    } catch (err) {
+                        throw snapshotToolError(err);
+                    }
+                    const sameMapping = !!confirm
+                        && String(confirm.object_id || objectId) === String(snap.object_id || objectId)
+                        && JSON.stringify(rangePieces(confirm, fromMs, toMs).map(selectedSpanKey))
+                            === JSON.stringify(overlaps.map(selectedSpanKey));
+                    if (!sameMapping) { transcriptDoc = null; transcriptUnavailable = true; }
+                }
             } else transcriptUnavailable = true;
         }
         await assertBroadcastOwner(reads, context, objectId);

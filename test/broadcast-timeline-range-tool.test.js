@@ -95,6 +95,42 @@ const splitTranscript = { language: 'en', segments: [
     const boundary = await boundaryTool.run({ object_id: OBJECT_ID, from: '2026-12-18T07:40:00Z', to: '2026-12-18T07:41:00Z' }, { actor: OWNER });
     assert.deepStrictEqual(boundary.transcript.segments.map((s) => s.text), ['point at start', 'interval inside first', 'point in second']);
 
+    // A live append outside the requested window changes the global revision/range end, but the selected overlap
+    // spans and their sources are unchanged: historical captions must still be returned under the old snapshot.
+    const appendedRanges = splitSnapshot().ranges.map((r, i) => (i === 1
+        ? { ...r, to: '2026-12-18T07:42:30.000Z', to_ms: 300000 } : r));
+    const appendedSnapshot = { ...splitSnapshot(), revision: 10, ranges: appendedRanges };
+    let appendReads = 0;
+    const appendTool = createTimelineRangeTool({ reads, timeline: { snapshotReadOnly: async () => (++appendReads === 1 ? splitSnapshot() : appendedSnapshot) },
+        transcript: { get: async () => splitTranscript } });
+    const appended = await appendTool.run({ object_id: OBJECT_ID, from: '2026-12-18T07:40:00Z', to: '2026-12-18T07:41:00Z' }, { actor: OWNER });
+    assert.strictEqual(appended.revision, 9);
+    assert.ok(appended.transcript && appended.transcript.segments.length >= 2, 'outside-window append keeps captions');
+    assert.equal(appended.transcript_unavailable, undefined);
+    assert.equal(appendReads, 2);
+
+    // A source-tier change on a selected span is a source revision change: withhold the captions.
+    const sourced = { ...splitSnapshot(), ranges: splitSnapshot().ranges.map((r, i) => ({ ...r, sources: i === 0 ? ['ram', 'disk'] : ['disk'] })) };
+    const resourced = { ...sourced, revision: 10, ranges: sourced.ranges.map((r, i) => (i === 0 ? { ...r, sources: ['archive'] } : r)) };
+    let sourceReads = 0;
+    const sourceTool = createTimelineRangeTool({ reads, timeline: { snapshotReadOnly: async () => (++sourceReads === 1 ? sourced : resourced) },
+        transcript: { get: async () => splitTranscript } });
+    const sourceChanged = await sourceTool.run({ object_id: OBJECT_ID, from: '2026-12-18T07:40:00Z', to: '2026-12-18T07:41:00Z' }, { actor: OWNER });
+    assert.strictEqual(sourceChanged.transcript, null);
+    assert.strictEqual(sourceChanged.transcript_unavailable, true);
+
+    // A fresh read that returns 404 withholds the earlier markers/ranges instead of returning source data.
+    let goneReads = 0;
+    const goneTool = createTimelineRangeTool({ reads, timeline: { snapshotReadOnly: async () => {
+        if (++goneReads === 1) return splitSnapshot();
+        throw Object.assign(new Error('gone'), { status: 404 });
+    } }, transcript: { get: async () => splitTranscript } });
+    await assert.rejects(
+        () => goneTool.run({ object_id: OBJECT_ID, from: '2026-12-18T07:40:00Z', to: '2026-12-18T07:41:00Z' }, { actor: OWNER }),
+        (err) => err.status === 404 && err.mcpMessage === 'Media object not found',
+    );
+    assert.equal(goneReads, 2);
+
     // If the recording mapping changes while the transcript is fetched, withhold the transcript rather than label
     // new text with the old overlap/revision.
     let remapReads = 0;
