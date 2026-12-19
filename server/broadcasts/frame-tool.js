@@ -1,0 +1,119 @@
+'use strict';
+
+const { normalizeFormat } = require('../frames/service');
+
+const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
+const MAX_SAFE = 9007199254740991;
+const MAX_STRIP_MS = 4 * 60 * 60 * 1000;
+const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+
+function invalid(message) {
+    const err = new Error(message);
+    err.status = 400;
+    err.mcpMessage = 'Invalid tool arguments';
+    return err;
+}
+
+function frameError(err) {
+    const raw = err && Number.isInteger(err.status) ? err.status : 503;
+    const status = raw === 400 ? 400 : raw === 410 ? 410 : raw === 429 ? 429 : raw === 401 ? 401
+        : raw === 403 || raw === 404 ? 404 : 503;
+    const message = status === 400 ? 'Invalid tool arguments'
+        : status === 401 ? 'A verified owner token is required'
+        : status === 404 ? 'Frame not available'
+        : status === 410 ? 'The source video is gone'
+        : status === 429 ? 'Frame rebuild queue is busy; try again shortly'
+        : 'Frame data is unavailable';
+    const out = new Error(message);
+    out.status = status;
+    out.mcpMessage = message;
+    return out;
+}
+
+function activeError() {
+    const out = new Error('Active recordings have no on-demand frames yet');
+    out.status = 503;
+    out.mcpMessage = 'Active recordings have no on-demand frames yet';
+    return out;
+}
+
+const atSchema = {
+    type: 'object', additionalProperties: false, required: ['object_id', 'at_ms'],
+    properties: {
+        object_id: { type: 'string', pattern: OBJECT.source },
+        at_ms: { type: 'integer', minimum: 0, maximum: MAX_SAFE },
+        format: { type: 'string', pattern: '^(webp|jpe?g|avif)$' },
+    },
+};
+
+const stripSchema = {
+    type: 'object', additionalProperties: false, required: ['object_id', 'from_ms', 'to_ms'],
+    properties: {
+        object_id: { type: 'string', pattern: OBJECT.source },
+        from_ms: { type: 'integer', minimum: 0, maximum: MAX_SAFE },
+        to_ms: { type: 'integer', minimum: 0, maximum: MAX_SAFE },
+        limit: { type: 'integer', minimum: 1, maximum: 60 },
+    },
+};
+
+function createFrameTools({ frames } = {}) {
+    async function runAt(args, context = {}) {
+        if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalid('Expected tool arguments');
+        const objectId = String(args.object_id || '');
+        if (!OBJECT.test(objectId)) throw invalid('Expected a canonical media object ID');
+        if (!Number.isSafeInteger(args.at_ms) || args.at_ms < 0) throw invalid('at_ms must be a nonnegative safe integer');
+        let format = 'webp';
+        if (args.format !== undefined) {
+            const normalized = normalizeFormat(args.format);
+            if (!normalized) throw invalid('format must be webp, jpeg or avif');
+            format = normalized;
+        }
+        if (!frames || typeof frames.frameAt !== 'function') {
+            const err = new Error('Frame data is unavailable'); err.status = 503; err.mcpMessage = err.message; throw err;
+        }
+        const principal = { type: 'user', subject: context.actor, key: context.actor, staff: false };
+        let out;
+        try {
+            out = await frames.frameAt(objectId, args.at_ms, principal, { format });
+        } catch (err) { throw frameError(err); }
+        if (out && out.active) throw activeError();
+        return out;
+    }
+
+    async function runStrip(args, context = {}) {
+        if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalid('Expected tool arguments');
+        const objectId = String(args.object_id || '');
+        if (!OBJECT.test(objectId)) throw invalid('Expected a canonical media object ID');
+        if (!Number.isSafeInteger(args.from_ms) || !Number.isSafeInteger(args.to_ms) || args.from_ms < 0 || args.to_ms < 0) {
+            throw invalid('from_ms and to_ms must be nonnegative safe integers');
+        }
+        if (args.to_ms <= args.from_ms) throw invalid('to_ms must be after from_ms');
+        if (args.to_ms - args.from_ms > MAX_STRIP_MS) throw invalid('strip window must be at most four hours');
+        const limit = args.limit === undefined ? 30 : args.limit;
+        if (!Number.isInteger(limit) || limit < 1 || limit > 60) throw invalid('limit must be an integer from 1 to 60');
+        if (!frames || typeof frames.frameStrip !== 'function') {
+            const err = new Error('Frame data is unavailable'); err.status = 503; err.mcpMessage = err.message; throw err;
+        }
+        const principal = { type: 'user', subject: context.actor, key: context.actor, staff: false };
+        let out;
+        try {
+            out = await frames.frameStrip(objectId, args.from_ms, args.to_ms, principal, { limit });
+        } catch (err) { throw frameError(err); }
+        if (out && out.active) throw activeError();
+        const release = out && typeof out.release === 'function' ? out.release.bind(out) : null;
+        const result = out && typeof out === 'object' ? { ...out } : out;
+        if (release) { try { release(); } catch { /* release is best effort */ } }
+        return result;
+    }
+
+    return [
+        { name: 'media.frame.at',
+            description: 'Rebuild the frame on screen in one of your completed broadcasts at one elapsed millisecond, with current access and source-generation checks.',
+            inputSchema: atSchema, annotations, run: runAt },
+        { name: 'media.frame.strip',
+            description: 'Return a deterministic thinned strip of rebuilt frames for one elapsed window (at most four hours, 1–60 frames) of one of your completed broadcasts.',
+            inputSchema: stripSchema, annotations, run: runStrip },
+    ];
+}
+
+module.exports = { createFrameTools, atSchema, stripSchema };

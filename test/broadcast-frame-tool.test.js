@@ -1,0 +1,92 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const express = require('express');
+const { createFrameTools } = require('../server/broadcasts/frame-tool');
+const { createRoutes } = require('../server/broadcasts/read-routes');
+
+const OWNER = 'usr_01J0000000000000000000000A';
+const OBJECT_ID = 'med_01J0000000000000000000000A';
+
+(async () => {
+    const atCalls = [];
+    let released = 0;
+    const frames = {
+        frameAt: async (...args) => {
+            atCalls.push(args);
+            return { object_id: OBJECT_ID, at_ms: args[1], frame: { url: `/v1/frames/${OBJECT_ID}/assets/f1-2.webp`, width: 640, height: 360, mime: 'image/webp' } };
+        },
+        frameStrip: async (...args) => {
+            atCalls.push(args);
+            const out = { object_id: OBJECT_ID, from_ms: args[1], to_ms: args[2], frames: { status: 'ready', max_distance_ms: 5000, sheets: [], recent: [], frame_url_template: `/v1/frames/${OBJECT_ID}/image?at_ms={at_ms}` } };
+            Object.defineProperty(out, 'release', { value: () => { released++; }, enumerable: false });
+            return out;
+        },
+    };
+    const [atTool, stripTool] = createFrameTools({ frames });
+    assert.equal(atTool.name, 'media.frame.at');
+    assert.equal(stripTool.name, 'media.frame.strip');
+    assert.equal(atTool.annotations.readOnlyHint, true);
+    assert.equal(stripTool.annotations.readOnlyHint, true);
+
+    const at = await atTool.run({ object_id: OBJECT_ID, at_ms: 1234 }, { actor: OWNER });
+    assert.equal(at.at_ms, 1234);
+    assert.equal(atCalls[0][0], OBJECT_ID);
+    assert.equal(atCalls[0][1], 1234);
+    assert.deepStrictEqual(atCalls[0][2], { type: 'user', subject: OWNER, key: OWNER, staff: false });
+    assert.deepStrictEqual(atCalls[0][3], { format: 'webp' });
+    await atTool.run({ object_id: OBJECT_ID, at_ms: 1234, format: 'jpeg' }, { actor: OWNER });
+    assert.deepStrictEqual(atCalls[1][3], { format: 'jpeg' });
+
+    await assert.rejects(() => atTool.run({ object_id: 'bad', at_ms: 0 }, { actor: OWNER }), (e) => e.status === 400 && e.mcpMessage === 'Invalid tool arguments');
+    await assert.rejects(() => atTool.run({ object_id: OBJECT_ID, at_ms: -1 }, { actor: OWNER }), (e) => e.status === 400);
+    await assert.rejects(() => atTool.run({ object_id: OBJECT_ID, at_ms: 1.5 }, { actor: OWNER }), (e) => e.status === 400);
+    await assert.rejects(() => atTool.run({ object_id: OBJECT_ID, at_ms: 1, format: 'bmp' }, { actor: OWNER }), (e) => e.status === 400);
+
+    const activeAt = createFrameTools({ frames: { frameAt: async () => ({ active: true }) } })[0];
+    await assert.rejects(() => activeAt.run({ object_id: OBJECT_ID, at_ms: 0 }, { actor: OWNER }), (e) => e.status === 503 && /Active recordings/.test(e.mcpMessage));
+    for (const [status, expected] of [[403, 404], [404, 404], [410, 410], [429, 429], [503, 503], [400, 400]]) {
+        const errorTool = createFrameTools({ frames: { frameAt: async () => { throw Object.assign(new Error('x'), { status }); } } })[0];
+        await assert.rejects(() => errorTool.run({ object_id: OBJECT_ID, at_ms: 0 }, { actor: OWNER }), (e) => e.status === expected && Boolean(e.mcpMessage));
+    }
+
+    const strip = await stripTool.run({ object_id: OBJECT_ID, from_ms: 1000, to_ms: 9000 }, { actor: OWNER });
+    assert.equal(strip.frames.status, 'ready');
+    assert.equal(released, 1);
+    assert.equal(atCalls[2][4].limit, 30);
+    assert.equal(Object.hasOwn(strip, 'release'), false);
+    await stripTool.run({ object_id: OBJECT_ID, from_ms: 0, to_ms: 12000, limit: 3 }, { actor: OWNER });
+    assert.equal(atCalls[3][4].limit, 3);
+    await assert.rejects(() => stripTool.run({ object_id: OBJECT_ID, from_ms: 10, to_ms: 10 }, { actor: OWNER }), (e) => e.status === 400);
+    await assert.rejects(() => stripTool.run({ object_id: OBJECT_ID, from_ms: 0, to_ms: 4 * 3600 * 1000 + 1 }, { actor: OWNER }), (e) => e.status === 400);
+    await assert.rejects(() => stripTool.run({ object_id: OBJECT_ID, from_ms: 0, to_ms: 1000, limit: 61 }, { actor: OWNER }), (e) => e.status === 400);
+    const activeStrip = createFrameTools({ frames: { frameStrip: async () => ({ active: true }) } })[1];
+    await assert.rejects(() => activeStrip.run({ object_id: OBJECT_ID, from_ms: 0, to_ms: 1000 }, { actor: OWNER }), (e) => e.status === 503 && /Active recordings/.test(e.mcpMessage));
+
+    // Mounted MCP discovery and call through the real broadcast router with extra tools.
+    const app = express();
+    app.use(express.json());
+    app.use(createRoutes({
+        verify: async (token) => token === 'owner-token' ? { sub: OWNER, subject_id: OWNER, aud: ['openvibe.media'] } : null,
+        delegatedVerify: null,
+        origin: 'https://media.example', enabled: true,
+        service: { list: async () => ({ broadcasts: [] }), get: async () => ({}), parts: async () => ({}), events: async () => ({}) },
+        extraTools: [atTool, stripTool],
+    }));
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = 'http://127.0.0.1:' + server.address().port;
+    try {
+        const listed = await fetch(base + '/mcp/broadcasts', { method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }) }).then((r) => r.json());
+        assert.ok(listed.result.tools.some((t) => t.name === 'media.frame.at'));
+        assert.ok(listed.result.tools.some((t) => t.name === 'media.frame.strip'));
+        const called = await fetch(base + '/mcp/broadcasts', { method: 'POST', headers: { 'content-type': 'application/json', Authorization: 'Bearer owner-token' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'media.frame.at', arguments: { object_id: OBJECT_ID, at_ms: 7 } } }) }).then((r) => r.json());
+        assert.equal(called.result.structuredContent.at_ms, 7);
+    } finally {
+        await new Promise((resolve) => server.close(resolve));
+    }
+    console.log('broadcast frame tool: MCP tools, validation, active state, strip release and errors pass');
+})().catch((err) => { console.error(err); process.exitCode = 1; });
