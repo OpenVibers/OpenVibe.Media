@@ -1,0 +1,197 @@
+'use strict';
+
+/**
+ * Downsampled timeline signal tracks (plan-media-brain item 158): GET /v1/timelines/:objectId/signals.
+ * Reads the same authorized timeline snapshot and transcript document as the existing read routes; it never
+ * re-decides access. Tracks are chart buckets over [from_ms, to_ms), with no raw words, sound labels, URLs or
+ * identity. A transcript that is disabled, missing or unavailable reports that track unavailable instead of
+ * inventing zeroes; timeline markers always come from the authorized snapshot.
+ */
+const express = require('express');
+const { http } = require('openvibe-contracts');
+const access = require('./access');
+const { resolveObjectId } = require('./alias');
+
+const KINDS = ['speech', 'sound', 'markers'];
+const TRANSCRIPT_KINDS = new Set(['speech', 'sound']);
+const DEFAULT_BUCKETS = 120;
+const MAX_BUCKETS = 600;
+const MAX_SPAN_MS = 30 * 24 * 60 * 60 * 1000;
+
+function parseInteger(value, name) {
+    if (value == null || value === '') return null;
+    if (typeof value !== 'string' || !/^[0-9]{1,16}$/.test(value)) return { error: `${name} must be a nonnegative integer in milliseconds` };
+    const n = Number(value);
+    if (!Number.isSafeInteger(n) || n > 9007199254740991) return { error: `${name} is outside the safe integer range` };
+    return n;
+}
+
+function parseQuery(query = {}) {
+    const rawKinds = query.kinds == null || query.kinds === ''
+        ? KINDS.slice()
+        : String(query.kinds).split(',').map((s) => s.trim()).filter(Boolean);
+    if (!rawKinds.length || new Set(rawKinds).size !== rawKinds.length || rawKinds.some((k) => !KINDS.includes(k))) {
+        return { ok: false, detail: `kinds must be a comma-separated subset of ${KINDS.join(', ')}` };
+    }
+    const fromA = parseInteger(query.from, 'from'), fromB = parseInteger(query.from_ms, 'from_ms');
+    const toA = parseInteger(query.to, 'to'), toB = parseInteger(query.to_ms, 'to_ms');
+    for (const v of [fromA, fromB, toA, toB]) if (v && typeof v === 'object') return { ok: false, detail: v.error };
+    if (fromA != null && fromB != null && fromA !== fromB) return { ok: false, detail: 'from and from_ms disagree' };
+    if (toA != null && toB != null && toA !== toB) return { ok: false, detail: 'to and to_ms disagree' };
+    const fromMs = fromA ?? fromB ?? null;
+    const toMs = toA ?? toB ?? null;
+    if (fromMs != null && toMs != null && (toMs < fromMs || toMs === fromMs)) return { ok: false, detail: 'to must be greater than from' };
+    const bucket = parseInteger(query.bucket_ms, 'bucket_ms');
+    if (bucket && typeof bucket === 'object') return { ok: false, detail: bucket.error };
+    if (bucket != null && bucket < 1000) return { ok: false, detail: 'bucket_ms must be at least 1000' };
+    return { ok: true, kinds: rawKinds, fromMs, toMs, bucketMs: bucket };
+}
+
+function createSignalsService({ timeline, transcript = null } = {}) {
+    async function read(objectId, actor, query = {}, options = {}) {
+        const parsed = parseQuery(query);
+        if (!parsed.ok) throw Object.assign(new Error(parsed.detail), { status: 400, code: 'timeline.invalid_query' });
+        if (!timeline || typeof timeline.snapshot !== 'function') throw Object.assign(new Error('Timeline unavailable'), { status: 503 });
+        const snapshot = await timeline.snapshot(objectId, actor);
+        const ranges = Array.isArray(snapshot.ranges) ? snapshot.ranges : [];
+        const markers = Array.isArray(snapshot.markers) ? snapshot.markers : [];
+        const rangeEnd = Math.max(0, ...ranges.map((r) => Number(r.to_ms) || 0));
+        const markerEnd = Math.max(0, ...markers.map((m) => Number(m.at_ms) || 0));
+        const wantsTranscript = parsed.kinds.some((k) => TRANSCRIPT_KINDS.has(k));
+
+        let doc = null, transcriptState = transcript ? 'unavailable' : 'disabled';
+        if (wantsTranscript && transcript) {
+            try {
+                doc = await transcript.get(snapshot.object_id, options.transcriptPrincipal || actor, {
+                    authorization: options.authorization || null,
+                    viewer: options.viewer || null,
+                });
+                transcriptState = 'ok';
+            } catch (err) {
+                transcriptState = err && err.status === 404 ? 'missing' : 'unavailable';
+            }
+        } else if (!wantsTranscript) {
+            transcriptState = 'not-requested';
+        }
+
+        const duration = Math.max(rangeEnd, markerEnd, Number(snapshot.live_edge_ms) || 0, Number(doc && doc.duration_ms) || 0);
+        const fromMs = parsed.fromMs ?? 0;
+        const toMs = parsed.toMs ?? duration;
+        if (toMs < fromMs || (toMs === fromMs && duration === 0)) {
+            throw Object.assign(new Error('No timeline range for this object'), { status: 400, code: 'timeline.invalid_query' });
+        }
+        const span = toMs - fromMs;
+        if (span > MAX_SPAN_MS) throw Object.assign(new Error('Signal window is longer than 30 days'), { status: 400, code: 'timeline.invalid_query' });
+        const bucketMs = parsed.bucketMs ?? Math.max(1000, Math.ceil((span / DEFAULT_BUCKETS) / 1000) * 1000);
+        const buckets = span > 0 ? Math.ceil(span / bucketMs) : 0;
+        if (buckets > MAX_BUCKETS) throw Object.assign(new Error(`bucket_ms leaves more than ${MAX_BUCKETS} buckets; widen the buckets or the range`), { status: 400, code: 'timeline.invalid_query' });
+
+        const bounds = [];
+        for (let i = 0; i < buckets; i++) {
+            const a = fromMs + i * bucketMs;
+            bounds.push({ from_ms: a, to_ms: Math.min(toMs, a + bucketMs), value: 0 });
+        }
+        const idx = (ms) => Math.floor((Math.max(fromMs, Math.min(toMs, ms)) - fromMs) / bucketMs);
+        const okDoc = transcriptState === 'ok' && doc;
+
+        let speech = null, sound = null;
+        if (parsed.kinds.includes('speech')) {
+            if (okDoc) {
+                const vals = new Array(buckets).fill(0);
+                for (const s of (doc.segments || [])) {
+                    const a = Number(s.start_ms), b = Number(s.end_ms);
+                    if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a || b <= fromMs || a >= toMs) continue;
+                    const start = Math.max(fromMs, a), end = Math.min(toMs, b);
+                    const first = idx(start), last = idx(end - 1);
+                    for (let i = first; i <= last && i < buckets; i++) {
+                        const lo = Math.max(start, bounds[i].from_ms), hi = Math.min(end, bounds[i].to_ms);
+                        if (hi > lo) vals[i] += (hi - lo) / Math.max(1, bounds[i].to_ms - bounds[i].from_ms);
+                    }
+                }
+                speech = bounds.map((b, i) => ({ ...b, value: Math.min(1, Math.round(vals[i] * 1000) / 1000) }));
+            } else speech = [];
+        }
+        if (parsed.kinds.includes('sound')) {
+            if (okDoc) {
+                const vals = new Array(buckets).fill(0);
+                for (const e of (doc.sound_events || doc.events || [])) {
+                    const a = Number(e.start_ms ?? e.start), b = Number(e.end_ms ?? e.end);
+                    if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a || b <= fromMs || a >= toMs) continue;
+                    const i = idx(Math.max(fromMs, a));
+                    if (i >= 0 && i < buckets) vals[i] += 1;
+                }
+                sound = bounds.map((b, i) => ({ ...b, value: vals[i] }));
+            } else sound = [];
+        }
+        let markerTrack = null;
+        if (parsed.kinds.includes('markers')) {
+            const vals = new Array(buckets).fill(0);
+            for (const m of markers) {
+                const at = Number(m.at_ms);
+                if (!Number.isFinite(at) || at < fromMs || at >= toMs) continue;
+                const i = idx(at);
+                if (i >= 0 && i < buckets) vals[i] += 1;
+            }
+            markerTrack = bounds.map((b, i) => ({ ...b, value: vals[i] }));
+        }
+
+        const unavailable = transcriptState === 'disabled' ? 'transcript_disabled'
+            : transcriptState === 'missing' ? 'transcript_missing' : transcriptState === 'unavailable' ? 'transcript_unavailable' : null;
+        const tracks = [];
+        if (speech) tracks.push({ kind: 'speech', available: transcriptState === 'ok', ...(unavailable ? { reason: unavailable } : {}), values: speech });
+        if (sound) tracks.push({ kind: 'sound', available: transcriptState === 'ok', ...(unavailable ? { reason: unavailable } : {}), values: sound });
+        if (markerTrack) tracks.push({ kind: 'markers', available: true, values: markerTrack });
+        return {
+            object_id: snapshot.object_id,
+            revision: snapshot.revision,
+            from_ms: fromMs,
+            to_ms: toMs,
+            bucket_ms: bucketMs,
+            tracks,
+        };
+    }
+    async function readRequest(objectId, actor, query = {}, options = {}) {
+        return read(await resolveObjectId(objectId), actor, query, options);
+    }
+    return { read, readRequest };
+}
+
+function createSignalsRoutes({ service, authenticate = access.authenticate, accessPrincipal = null, enabled = true } = {}) {
+    const root = express.Router();
+    if (!enabled) return root;
+    const router = express.Router();
+    router.use((_req, res, next) => { res.set('Cache-Control', 'private, no-store'); next(); });
+    router.get('/:objectId/signals', (req, res, next) => {
+        Promise.resolve().then(async () => {
+            const actor = await authenticate(req);
+            let transcriptPrincipal = actor;
+            let viewer = null;
+            if (accessPrincipal && req.get('Authorization')) {
+                try { transcriptPrincipal = await accessPrincipal(req); } catch { transcriptPrincipal = actor; }
+            }
+            if (actor && actor.type === 'service') {
+                const raw = String(req.get('X-OV-Viewer-Subject') || '').trim();
+                const id = raw.replace(/^user:/, '');
+                if (id && /^(usr|gst)_[0-9A-HJKMNP-TV-Z]{26}$/.test(id)) viewer = id;
+            }
+            const body = await service.readRequest(req.params.objectId, actor, req.query || {}, {
+                authorization: req.get('Authorization') || null,
+                transcriptPrincipal,
+                viewer,
+            });
+            if (actor && actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
+            return res.json(body);
+        }).catch((err) => {
+            if (res.headersSent) return next(err);
+            if (err && err.status === 400) return http.sendProblem(res, 400, err.code || 'timeline.invalid_query', { detail: err.message || 'Invalid signal query' });
+            if (err && err.status === 401) return http.sendProblem(res, 401, 'token.invalid', { detail: 'A verified caller is required' });
+            if (err && (err.status === 403 || err.status === 404)) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Timeline not found' });
+            return http.sendProblem(res, 503, 'timeline.unavailable', { detail: 'Verified timeline media is temporarily unavailable' });
+        });
+    });
+    root.use('/v1/timelines', router);
+    root.use('/api/v1/timelines', router);
+    return root;
+}
+
+module.exports = { createSignalsService, createSignalsRoutes, parseQuery, KINDS, DEFAULT_BUCKETS, MAX_BUCKETS, MAX_SPAN_MS };
