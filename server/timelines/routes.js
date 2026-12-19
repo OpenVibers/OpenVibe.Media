@@ -6,6 +6,7 @@ const { authenticate } = require('./access');
 const { createUtcClipRouter } = require('../clip/utc-routes');
 const { resolveObjectId } = require('./alias');
 const { timelineEndpointMethods, isTimelinePreflight } = require('./preflight');
+const { buildRecap } = require('./recap');
 
 const EPOCH = /^e[a-f0-9]{32}$/;
 const ASSET = /^(?:init(?:-[0-9]{1,6})?\.mp4|(?:part|seg)-[0-9]{1,16}\.m4s)$/;
@@ -63,6 +64,7 @@ function createRoutes({ service, clip = null }) {
             await fn(req, res, actor);
         }).catch((err) => {
             if (res.headersSent) return next(err);
+            if (err?.status === 400) return http.sendProblem(res, 400, err.code || 'timeline.invalid_query', { detail: err.message || 'Invalid query' });
             if (err?.status === 401) return http.sendProblem(res, 401, 'token.invalid', { detail: 'A verified caller is required' });
             if (err?.status === 404 || err?.status === 403) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Timeline not found' });
             return http.sendProblem(res, 503, 'timeline.unavailable', { detail: 'Verified timeline media is temporarily unavailable' });
@@ -75,6 +77,12 @@ function createRoutes({ service, clip = null }) {
         const payload = await service.snapshot(req.params.objectId, actor);
         cors(res, actor);
         return res.json(payload);
+    }));
+    router.get('/:objectId/recap', read(async (req, res, actor) => {
+        const snapshot = await service.snapshot(req.params.objectId, actor);
+        const recap = buildRecap(snapshot, req.query || {});
+        cors(res, actor);
+        return res.json(recap);
     }));
     router.get('/:objectId/hls.m3u8', read(async (req, res, actor) => {
         const v = await service.view(req.params.objectId, actor, { withMarkers: false });

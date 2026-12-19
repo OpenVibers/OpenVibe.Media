@@ -12,7 +12,7 @@ const ASSET = '(?:init(?:-[0-9]{1,6})?\\.mp4|(?:part|seg)-[0-9]{1,16}\\.m4s)';
 const MARKER = '[A-Za-z0-9][A-Za-z0-9_-]{0,127}';
 const SNAPSHOT = new RegExp(`^${MOUNTS}/${OBJECT_ID}\\/?$`);
 const ENDPOINTS = [
-    { re: new RegExp(`^${MOUNTS}/${OBJECT_ID}/(?:hls\\.m3u8|storyboard\\.vtt|sprite\\.jpg)\\/?$`), methods: ['GET', 'HEAD'] },
+    { re: new RegExp(`^${MOUNTS}/${OBJECT_ID}/(?:recap|hls\\.m3u8|storyboard\\.vtt|sprite\\.jpg)\\/?$`), methods: ['GET', 'HEAD'] },
     { re: new RegExp(`^${MOUNTS}/${OBJECT_ID}/asset/${EPOCH}/${ASSET}\\/?$`), methods: ['GET', 'HEAD'] },
     { re: new RegExp(`^${MOUNTS}/${OBJECT_ID}/markers/${MARKER}\\/?$`), methods: ['PUT', 'DELETE'] },
 ];
