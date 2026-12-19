@@ -24,6 +24,11 @@ const { isTimelinePreflight } = require('../server/timelines/preflight');
     for (const name of ['stats', 'views', 'watch', 'vods', 'recordings']) {
         app.get(`/api/v1/:app/${name}`, (req, res) => res.set('X-Tenant-Get', name).json({ app: req.params.app, tenant: name }));
     }
+    // Nested tenant recording reads under the same app alias overlap timeline subpaths when the key is a timeline suffix.
+    app.get('/api/v1/:app/recordings/:key', (req, res) => res.set('X-Tenant-Get', `recordings:${req.params.key}`)
+        .json({ app: req.params.app, tenant: `recordings:${req.params.key}` }));
+    app.get('/api/v1/:app/recordings/object/:id', (req, res) => res.set('X-Tenant-Get', `recording-object:${req.params.id}`)
+        .json({ app: req.params.app, tenant: `recording-object:${req.params.id}` }));
     const service = {
         snapshot: async (id) => ({ object_id: id }),
         view: async () => ({ growing: false }), manifest: () => '#EXTM3U\n', storyboard: async () => 'WEBVTT\n',
@@ -87,6 +92,34 @@ const { isTimelinePreflight } = require('../server/timelines/preflight');
             assert.strictEqual(got.status, 200, `${name} tenant GET answers`);
             assert.strictEqual(got.headers.get('x-tenant-get'), name, `${name} tenant GET takes precedence over the timeline snapshot route`);
             assert.strictEqual((await got.clone().json()).tenant, name);
+        }
+        // Nested tenant recording reads under the alias are not timeline subpaths even when the recording key
+        // looks like a timeline suffix.
+        for (const [pathname, expected] of [
+            ['/api/v1/timelines/recordings/sprite.jpg', 'recordings:sprite.jpg'],
+            ['/api/v1/timelines/recordings/storyboard.vtt', 'recordings:storyboard.vtt'],
+            ['/api/v1/timelines/recordings/hls.m3u8', 'recordings:hls.m3u8'],
+            [`/api/v1/timelines/recordings/object/${OBJECT}`, `recording-object:${OBJECT}`],
+        ]) {
+            const r = await preflight(pathname, 'GET');
+            assert.strictEqual(r.status, 204, `${pathname} tenant OPTIONS status`);
+            assert.strictEqual(r.headers.get('x-tenant-options'), '1', `${pathname} OPTIONS stays with the tenant preflight`);
+            assert.strictEqual(r.headers.get('access-control-allow-origin'), null, `${pathname} keeps tenant CORS handling`);
+            assert.strictEqual(r.headers.get('access-control-max-age'), null, `${pathname} is not answered by timeline preflight`);
+            const got = await fetch(`${base}${pathname}`);
+            assert.strictEqual(got.status, 200, `${pathname} tenant GET answers`);
+            assert.strictEqual(got.headers.get('x-tenant-get'), expected, `${pathname} tenant GET takes precedence`);
+        }
+        // Valid Live aliases still match timeline endpoints on both mounts.
+        for (const alias of ['live:123', 'stream:456', '789']) {
+            const r = await preflight(`/v1/timelines/${alias}/storyboard.vtt`, 'GET');
+            assert.strictEqual(r.status, 204, `${alias} timeline preflight`);
+            assert.strictEqual(r.headers.get('access-control-allow-origin'), '*');
+        }
+        for (const invalid of ['not-an-object', 'recordings', 'stats']) {
+            const r = await preflight(`/v1/timelines/${invalid}`, 'GET');
+            assert.notStrictEqual(r.status, 204, `${invalid} is not a valid timeline object id`);
+            assert.strictEqual(r.headers.get('access-control-allow-origin'), null, `${invalid} gets no timeline wildcard CORS`);
         }
         const other = await fetch(base + '/api/v1/other/thing', { method: 'OPTIONS', headers: { Origin: 'https://evil.example' } });
         assert.strictEqual(other.headers.get('x-tenant-options'), '1', 'other tenant routes keep the existing preflight');

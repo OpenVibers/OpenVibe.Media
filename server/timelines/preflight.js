@@ -3,25 +3,23 @@
 // Route-scoped CORS preflight for the canonical timeline endpoints. Only these exact path/method pairs
 // bypass the tenant /api/v1/:app preflight; every other /api/v1/timelines path or method stays tenant-owned.
 const MOUNTS = '(?:\\/v1|\\/api\\/v1)\\/timelines';
-// Tenant routes mounted before the timeline router own these /api/v1/:app/<name> paths; GET/HEAD (and therefore
-// their OPTIONS preflight) must stay with the tenant handlers, not the timeline snapshot route.
-const TENANT_ROUTE_NAMES = new Set(['stats', 'views', 'watch', 'vods', 'recordings']);
-const SNAPSHOT = new RegExp(`^(${MOUNTS})/([^/]+)\\/?$`);
+// Timeline object parameters are canonical Media IDs or Live stream aliases (server/timelines/alias.js). Matching
+// only these throughout keeps tenant overlap paths such as /api/v1/timelines/stats or
+// /api/v1/timelines/recordings/sprite.jpg with the tenant preflight and routes mounted before timelines.
+const OBJECT_ID = '(?:med_[0-9A-HJKMNP-TV-Z]{26}|(?:live:|stream:)?[1-9][0-9]{0,15})';
+const EPOCH = 'e[a-f0-9]{32}';
+const ASSET = '(?:init(?:-[0-9]{1,6})?\\.mp4|(?:part|seg)-[0-9]{1,16}\\.m4s)';
+const MARKER = '[A-Za-z0-9][A-Za-z0-9_-]{0,127}';
+const SNAPSHOT = new RegExp(`^${MOUNTS}/${OBJECT_ID}\\/?$`);
 const ENDPOINTS = [
-    { re: new RegExp(`^${MOUNTS}/[^/]+/(?:hls\\.m3u8|storyboard\\.vtt|sprite\\.jpg)\\/?$`), methods: ['GET', 'HEAD'] },
-    { re: new RegExp(`^${MOUNTS}/[^/]+/asset/[^/]+/[^/]+\\/?$`), methods: ['GET', 'HEAD'] },
-    { re: new RegExp(`^${MOUNTS}/[^/]+/markers/[^/]+\\/?$`), methods: ['PUT', 'DELETE'] },
+    { re: new RegExp(`^${MOUNTS}/${OBJECT_ID}/(?:hls\\.m3u8|storyboard\\.vtt|sprite\\.jpg)\\/?$`), methods: ['GET', 'HEAD'] },
+    { re: new RegExp(`^${MOUNTS}/${OBJECT_ID}/asset/${EPOCH}/${ASSET}\\/?$`), methods: ['GET', 'HEAD'] },
+    { re: new RegExp(`^${MOUNTS}/${OBJECT_ID}/markers/${MARKER}\\/?$`), methods: ['PUT', 'DELETE'] },
 ];
 
 function timelineEndpointMethods(pathname) {
     const path = String(pathname || '');
-    const snapshot = SNAPSHOT.exec(path);
-    if (snapshot) {
-        // On the /api/v1 alias Express matches its tenant routes case-insensitively; those GET handlers take
-        // precedence over /:objectId. The direct /v1 mount has no tenant overlap.
-        const tenantAlias = snapshot[1] === '/api/v1/timelines' && TENANT_ROUTE_NAMES.has(snapshot[2].toLowerCase());
-        return tenantAlias ? null : ['GET', 'HEAD'];
-    }
+    if (SNAPSHOT.test(path)) return ['GET', 'HEAD'];
     for (const endpoint of ENDPOINTS) {
         if (endpoint.re.test(path)) return endpoint.methods;
     }
