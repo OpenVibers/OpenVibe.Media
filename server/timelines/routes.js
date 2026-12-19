@@ -4,6 +4,7 @@ const express = require('express');
 const { http } = require('openvibe-contracts');
 const { authenticate } = require('./access');
 const { createUtcClipRouter } = require('../clip/utc-routes');
+const { resolveObjectId } = require('./alias');
 
 const EPOCH = /^e[a-f0-9]{32}$/;
 const ASSET = /^(?:init(?:-[0-9]{1,6})?\.mp4|(?:part|seg)-[0-9]{1,16}\.m4s)$/;
@@ -35,6 +36,7 @@ function createRoutes({ service, clip = null }) {
     const read = (fn) => (req, res, next) => {
         Promise.resolve().then(async () => {
             const actor = await authenticate(req);
+            req.params.objectId = await resolveObjectId(req.params.objectId);
             await fn(req, res, actor);
         }).catch((err) => {
             if (res.headersSent) return next(err);
@@ -87,6 +89,7 @@ function createRoutes({ service, clip = null }) {
     const MARKER_KINDS = new Set(['highlight', 'chapter', 'restart']);
     router.put('/:objectId/markers/:markerId', (req, res, next) => {
         Promise.resolve().then(async () => {
+            req.params.objectId = await resolveObjectId(req.params.objectId);
             const actor = await service.markerAuthenticate(req);
             const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
             if (Object.keys(body).some((k) => k !== 'at_ms' && k !== 'kind')
@@ -100,6 +103,7 @@ function createRoutes({ service, clip = null }) {
     });
     router.delete('/:objectId/markers/:markerId', (req, res, next) => {
         Promise.resolve().then(async () => {
+            req.params.objectId = await resolveObjectId(req.params.objectId);
             const actor = await service.markerAuthenticate(req);
             const out = await service.removeMarker(req.params.objectId, req.params.markerId, actor);
             return res.json(out);
