@@ -52,6 +52,7 @@ const crypto = require('crypto');
     // ── AI stub: token endpoint + the captions read over a track store ──
     const tracks = new Map();      // "med_x|es" → { segments, source_lang }
     const descSources = new Map(); // object_id → language the descriptions are stored in (06:36)
+    const descRevs = new Map();    // object_id → source_revision the descriptions stub answers with (#692 step 3 FIX)
     const descBoth = new Set();    // object_ids with per-language descriptions, neither declaring a source (06:45)
     const privateObjects = new Set();
     let vodObjectId = null;        // set once the vod row exists (descriptions stub key)
@@ -77,7 +78,7 @@ const crypto = require('crypto');
                         const cues = b.lang === 'fr'
                             ? [{ start: 0.5, end: 1.4, kind: 'sound', sound: 'laughter' }, { start: 3, end: 4, kind: 'scene', text: 'The robot rolls in.' }]
                             : [{ start: 0.5, end: 1.4, kind: 'sound', sound: 'laughter' }];
-                        return json(200, { object_id: objectId, lang: b.lang || 'en', kind: 'descriptions', found: cues.length > 0, cues, langs: [{ lang: 'es', source_lang: 'auto' }, { lang: 'fr', source_lang: 'auto' }] });
+                        return json(200, { object_id: objectId, lang: b.lang || 'en', kind: 'descriptions', found: cues.length > 0, cues, source_revision: descRevs.get(objectId) || null, langs: [{ lang: 'es', source_lang: 'auto' }, { lang: 'fr', source_lang: 'auto' }] });
                     }
                     // Descriptions-inventory source override (06:36): when set, the stored
                     // descriptions live under that language whatever the captions declare.
@@ -87,7 +88,7 @@ const crypto = require('crypto');
                             { start: 0.5, end: 1.4, kind: 'sound', sound: 'laughter' },
                             { start: 3, end: 4, kind: 'scene', text: 'The robot rolls in.' },
                         ] : [];
-                        return json(200, { object_id: objectId, lang: b.lang || 'en', kind: 'descriptions', found: cues.length > 0, cues, langs: [{ lang: stored, source_lang: stored }] });
+                        return json(200, { object_id: objectId, lang: b.lang || 'en', kind: 'descriptions', found: cues.length > 0, cues, source_revision: descRevs.get(objectId) || null, langs: [{ lang: stored, source_lang: stored }] });
                     }
                     // Stored descriptions live in the object's source language (M34):
                     // served only when asked under that exact tag; everything else: none.
@@ -101,7 +102,7 @@ const crypto = require('crypto');
                         { start: 0.5, end: 1.4, kind: 'sound', sound: 'laughter' },
                         { start: 3, end: 4, kind: 'scene', text: 'The robot rolls in.' },
                     ] : [];
-                    return json(200, { object_id: objectId, lang: b.lang || 'en', kind: 'descriptions', found: cues.length > 0, cues, langs: storedLangs.map((e) => ({ lang: e.lang, source_lang: srcLang })) });
+                    return json(200, { object_id: objectId, lang: b.lang || 'en', kind: 'descriptions', found: cues.length > 0, cues, source_revision: descRevs.get(objectId) || null, langs: storedLangs.map((e) => ({ lang: e.lang, source_lang: srcLang })) });
                 }
                 const answer = () => {
                 const lang = String(b.lang || 'en');
@@ -111,7 +112,7 @@ const crypto = require('crypto');
                     .sort((x, y) => x.lang.localeCompare(y.lang));
                 const hit = tracks.get(`${objectId}|${lang}`);
                 if (!hit) return json(200, { object_id: objectId, lang, kind: 'captions', found: false, segments: [], langs });
-                return json(200, { object_id: objectId, lang, kind: 'captions', found: true, segments: hit.segments, source_lang: hit.source_lang, langs });
+                return json(200, { object_id: objectId, lang, kind: 'captions', found: true, segments: hit.segments, source_lang: hit.source_lang, source_revision: hit.source_revision || null, langs });
                 };
                 if (slowObjects.has(objectId)) return setTimeout(answer, 400);
                 return answer();
@@ -150,7 +151,8 @@ const crypto = require('crypto');
     assert.ok(record.object_id, 'the vod row carries its media object id');
     vodObjectId = record.object_id;
     tracks.set(`${record.object_id}|en`, { source_lang: 'en', segments: [{ from: 0, to: 2, text: 'Hello everyone' }] });
-    tracks.set(`${record.object_id}|es`, { source_lang: 'en', segments: [{ from: 0, to: 2, text: 'Hello everyone', translation: 'Hola a todos' }] });
+    tracks.set(`${record.object_id}|es`, { source_lang: 'en', source_revision: 'b'.repeat(64), segments: [{ from: 0, to: 2, text: 'Hello everyone', translation: 'Hola a todos' }] });
+    descRevs.set(record.object_id, 'b'.repeat(64));   // descriptions generated against the same source snapshot as the es track
     tracks.set(`${record.object_id}|zh-Hant-TW`, { source_lang: 'en', segments: [{ from: 0, to: 2, text: 'Hello everyone', translation: '大家好' }] });
 
     const priv = await db.createVod({ app_id: 'media', user_id: 3, title: 'Private captioned', visibility: 'private', duration_seconds: 60 });
@@ -196,9 +198,11 @@ const crypto = require('crypto');
     assert.ok(es.body.includes('[laughter]'), 'source-language sound cues ride in the translation too (Review 8)');
     assert.ok(!es.body.includes('The robot rolls in.'), 'scene prose does NOT pass itself off as translated');
     assert.match(es.headers['cache-control'], /private, no-store/, 'even a public track answers private/no-store: no CDN copy outlives a revocation');
+    assert.strictEqual(es.headers['x-ov-caption-rev'], 'b'.repeat(64), 'the stamped track passes its generation revision through as x-ov-caption-rev (#692 contract)');
     const def = await get(`/v/${vodId}/captions.vtt`);
     assert.strictEqual(def.status, 200);
     assert.ok(def.body.includes('Hello everyone'), 'no lang asked serves the source track');
+    assert.strictEqual(def.headers['x-ov-caption-rev'], undefined, 'an unstamped track carries no revision header, never an invented one');
     assert.ok(def.body.includes('[laughter]'), 'sound cues ride inside the captions track (M34)');
     assert.ok(def.body.includes('The robot rolls in.'), 'scene cues ride along as written');
     assert.ok(def.body.indexOf('Hello everyone') < def.body.indexOf('[laughter]') && def.body.indexOf('[laughter]') < def.body.indexOf('The robot rolls in.'), 'cues interleave by time with the spoken lines');
@@ -273,9 +277,30 @@ const crypto = require('crypto');
     await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', ['usr_' + 'C'.repeat(26), record.object_id]);
     await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', ['usr_' + 'C'.repeat(26), clipRecord.object_id]);
     assert.ok(clipRecord && clipRecord.object_id && clipRecord.object_id !== record.object_id, 'clip shares the numeric id, not the object id');
-    tracks.set(`${clipRecord.object_id}|de`, { source_lang: 'de', segments: [{ from: 0, to: 1, text: 'Hallo' }] });
+    tracks.set(`${clipRecord.object_id}|de`, { source_lang: 'de', source_revision: 'b'.repeat(64), segments: [{ from: 0, to: 1, text: 'Hallo' }] });
     assert.deepStrictEqual((await captions.languagesForRecord('clip', clipRecord, { cookies: {}, app })).map((e) => e.lang), ['de'], 'the clip probe sees only its own languages');
     assert.deepStrictEqual((await captions.languagesForRecord('vod', record, { cookies: {}, app })).map((e) => e.lang), ['en', 'es', 'zh-Hant-TW'], 'the vod probe is uncontaminated');
+
+    // Mixed-response stamp (13:11): sounds merge into a stamped response only on an exact
+    // generation match; fresh and cached answers carry the same decision with the bytes.
+    tracks.set(`${clipRecord.object_id}|fr`, { source_lang: 'de', source_revision: 'b'.repeat(64), segments: [{ from: 0, to: 1, text: 'Bonjour' }] });
+    tracks.set(`${clipRecord.object_id}|it`, { source_lang: 'de', source_revision: 'b'.repeat(64), segments: [{ from: 0, to: 1, text: 'Ciao' }] });
+    let mixed = await get(`/c/${vodId}/captions.vtt?lang=de`);
+    assert.strictEqual(mixed.headers['x-ov-caption-rev'], 'b'.repeat(64), 'stamped captions head the response');
+    assert.ok(!mixed.body.includes('[laughter]'), 'unstamped descriptions are NOT merged under a stamped header');
+    descRevs.set(clipRecord.object_id, 'c'.repeat(64));
+    mixed = await get(`/c/${vodId}/captions.vtt?lang=fr`);
+    assert.strictEqual(mixed.headers['x-ov-caption-rev'], 'b'.repeat(64), 'mismatched descriptions still leave the captions stamp');
+    assert.ok(!mixed.body.includes('[laughter]'), 'mismatched-generation descriptions are dropped, not silently stamped');
+    descRevs.set(clipRecord.object_id, 'b'.repeat(64));
+    mixed = await get(`/c/${vodId}/captions.vtt?lang=it`);
+    assert.strictEqual(mixed.headers['x-ov-caption-rev'], 'b'.repeat(64));
+    assert.ok(mixed.body.includes('[laughter]'), 'matching-generation descriptions merge under the shared stamp');
+    descRevs.set(clipRecord.object_id, 'c'.repeat(64));
+    const cachedMixed = await get(`/c/${vodId}/captions.vtt?lang=it`);
+    assert.strictEqual(cachedMixed.headers['x-ov-caption-rev'], 'b'.repeat(64), 'the cached response keeps its stamp');
+    assert.ok(cachedMixed.body.includes('[laughter]'), 'the cached response keeps its merged sounds (decision cached with the bytes)');
+    descRevs.delete(clipRecord.object_id);
 
     // ── Object into moderation review (Review 6): only media_objects changes ──
     assert.strictEqual((await get(`/v/${vodId}/captions.vtt?lang=es`)).status, 200, 'the vod translation serves (and warms the cache)');

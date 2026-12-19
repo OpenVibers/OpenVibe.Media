@@ -20,7 +20,9 @@ admin override, or anonymous data access.
 | `media.broadcast.list` | `GET /v1/broadcasts?limit=20&before=med_…` | `broadcasts` summaries ordered by canonical object ID descending, with `next_before` when another page exists (max 50; no cross-owner count). |
 | `media.broadcast.get` | `GET /v1/broadcasts/:objectId` | Released `media.broadcast@1`: current committed snapshot, only sealed parts. |
 | `media.broadcast.parts` | `GET /v1/broadcasts/:objectId/parts` | Object ID and revision, with the same sealed parts and gaps as get. |
+| `media.broadcast.health` | `GET /v1/broadcasts/:objectId/health` | Interruption health from the same snapshot: `interruptions.count`, `total_ms`, `longest_ms`, and `causes` (restart/network/away/unknown), plus object ID, revision, snapshot time and lifecycle. Read-only, private/no-store. |
 | `media.broadcast.events` | `GET /v1/broadcasts/:objectId/events?limit=40&cursor=…` (and its timeline twin `GET /v1/timelines/:objectId/events`) | The durable verified part-boundary and gap event page (`media.timeline-event-list@1`), bounded by revision snapshot with an access-bound cursor. Advertised only when `MEDIA_BROADCAST_EVENTS_SECRET` (at least 32 bytes) is configured. |
+| `media.timeline.at` | (MCP-only) | Verified markers and transcript around a wall-clock minute of one of the owner's broadcasts. The call requires current ownership and non-revocation, reads only the stored verified timeline without writing rows or journal events, and returns every verified overlap in the minute without bridging real gaps. The owning app's transcript source accepts a verified, scoped Media delegated credential (read or write scope, ten-minute lifetime, actor present). |
 
 REST also accepts the existing Media API prefix `/api/v1`.
 MCP is JSON-only Streamable HTTP `POST /mcp/broadcasts`: stateless legacy

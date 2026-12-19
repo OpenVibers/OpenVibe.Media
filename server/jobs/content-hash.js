@@ -82,7 +82,7 @@ async function record(c, hash, st) {
         if (!o || o.content_hash || o.lifecycle_status !== 'ready' || !l || l.key !== c.loc_key || l.state !== 'present') return;
         let md = {};
         try { md = JSON.parse(o.metadata || '{}') || {}; } catch { md = {}; }
-        md.hash_basis = { key: c.loc_key, size: st.size, at: new Date().toISOString() };
+        md.hash_basis = { key: c.loc_key, size: st.size, mtime_ms: st.mtimeMs, at: new Date().toISOString() };
         await db.run('UPDATE media_objects SET content_hash = ?, metadata = ?, updated_at = ov_now() WHERE id = ? AND content_hash IS NULL', [hash, JSON.stringify(md), c.id]);
         await db.run(`UPDATE media_locations SET checksum = ?, size_bytes = ?, verified_at = ov_now(), updated_at = ov_now()
                 WHERE id = ? AND key = ?`, [hash, st.size, c.loc_id, c.loc_key]);

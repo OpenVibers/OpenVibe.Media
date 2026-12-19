@@ -135,6 +135,49 @@ const jwt = require('jsonwebtoken');
             assert.strictEqual((await request(`/v1/frames/${pub.objId}/image?at_ms=2500&format=bmp`)).status, 400);
         }
 
+        // Strip: deterministic thinned frames in a half-open elapsed window as media.frames-strip-result@1.
+        {
+            const strip = await request(`/v1/frames/${pub.objId}/strip?from_ms=0&to_ms=9000&limit=3`);
+            assert.strictEqual(strip.status, 200, strip.text.slice(0, 300));
+            assert.strictEqual(strip.headers.get('cache-control'), 'private, no-store');
+            assert.strictEqual(strip.headers.get('access-control-allow-origin'), '*');
+            assert.strictEqual(contracts.validate('media.frames-strip-result@1', strip.body).valid, true, JSON.stringify(strip.body));
+            assert.deepStrictEqual([strip.body.object_id, strip.body.from_ms, strip.body.to_ms], [pub.objId, 0, 9000]);
+            assert.strictEqual(strip.body.frames.status, 'ready');
+            assert.strictEqual(strip.body.frames.max_distance_ms, 5000);
+            assert.deepStrictEqual(strip.body.frames.recent.map((f) => f.at_ms), [0, 5000]);
+            assert.strictEqual(strip.body.frames.frame_url_template, `/v1/frames/${pub.objId}/image?at_ms={at_ms}`);
+            assert.ok(strip.body.frames.recent.every((f) => new RegExp(`^/v1/frames/${pub.objId}/assets/f[a-f0-9]{12}-[a-f0-9]{32}\\.webp$`).test(f.url)));
+            for (const frame of strip.body.frames.recent) {
+                const assetRes = await request(frame.url);
+                assert.strictEqual(assetRes.status, 200, `strip frame URL ${frame.at_ms} works through the real asset route`);
+            }
+            const firstStripFrame = await request(strip.body.frames.recent[0].url);
+            assert.strictEqual(firstStripFrame.status, 200);
+            assert.match(firstStripFrame.headers.get('content-type') || '', /^image\/webp/);
+            assert.deepStrictEqual(firstStripFrame.buf.subarray(0, 4).toString('latin1'), 'RIFF');
+            const one = await request(`/api/v1/frames/${pub.objId}/strip?from_ms=2000&to_ms=6000&limit=1`);
+            assert.strictEqual(one.status, 200, one.text.slice(0, 200));
+            assert.strictEqual(contracts.validate('media.frames-strip-result@1', one.body).valid, true, JSON.stringify(one.body));
+            assert.deepStrictEqual(one.body.frames.recent.map((f) => f.at_ms), [2000]);
+            for (const q of ['', '?from_ms=0', '?to_ms=1', '?from_ms=-1&to_ms=100', '?from_ms=5&to_ms=5', '?from_ms=0&to_ms=14400001',
+                '?from_ms=0&to_ms=100&limit=0', '?from_ms=0&to_ms=100&limit=61', '?from_ms=0&to_ms=100&limit=x', '?from_ms=1.5&to_ms=100']) {
+                const bad = await request(`/v1/frames/${pub.objId}/strip${q}`);
+                assert.strictEqual(bad.status, 400, `strip ${q}: ${bad.status} ${bad.text}`);
+                assert.strictEqual(bad.body.code, 'frames.invalid_request');
+            }
+            const outside = await request(`/v1/frames/${pub.objId}/strip?from_ms=90000&to_ms=95000`);
+            assert.strictEqual(outside.status, 404);
+            assert.strictEqual(outside.body.code, 'frames.not_available');
+            const privStrip = await request(`/v1/frames/${priv.objId}/strip?from_ms=0&to_ms=2000`);
+            assert.strictEqual(privStrip.status, 404);
+            assert.strictEqual(privStrip.body.code, 'resource.not_found');
+            const ownedStrip = await request(`/v1/frames/${priv.objId}/strip?from_ms=0&to_ms=2000`, { Authorization: 'Bearer ' + ownerToken });
+            assert.strictEqual(ownedStrip.status, 200, ownedStrip.text.slice(0, 200));
+            assert.strictEqual(contracts.validate('media.frames-strip-result@1', ownedStrip.body).valid, true, JSON.stringify(ownedStrip.body));
+            assert.strictEqual((await request(ownedStrip.body.frames.recent[0].url)).status, 404, 'a private strip asset still needs access on every byte read');
+        }
+
         // Validation and bounds.
         for (const q of ['', '?at_ms=-1', '?at_ms=1.5', '?at_ms=abc', '?at_ms=9007199254740992']) {
             const bad = await request(`/v1/frames/${pub.objId}${q}`);
@@ -282,6 +325,449 @@ const jwt = require('jsonwebtoken');
                 assert.strictEqual(liveAssetOther.headers.get('x-live-handler'), '1');
             } finally {
                 await new Promise((ok) => server4.close(ok));
+            }
+        }
+
+        // Strip uses one bounded worker job and keeps the valid prefix when a later timestamp has no decodable picture.
+        {
+            const prefixVod = await mk('Prefix frames', 'public');
+            let calls = 0;
+            const wrapped = { ...realDerive, ffmpeg: async (...args) => {
+                calls++;
+                if (calls >= 2) return { ok: false, stderr: 'Invalid data found when processing input' };
+                return await realDerive.ffmpeg(...args);
+            } };
+            const service = createFrameService({ deriveJobs: wrapped });
+            const app8 = require('express')();
+            app8.use(createRoutes({ service }));
+            const server8 = http.createServer(app8).listen(0);
+            if (!server8.listening) await new Promise((ok) => server8.once('listening', ok));
+            try {
+                const res = await fetch(`http://127.0.0.1:${server8.address().port}/v1/frames/${prefixVod.objId}/strip?from_ms=0&to_ms=9000&limit=2`);
+                assert.strictEqual(res.status, 200, 'a later missing picture keeps the valid prefix instead of failing the strip');
+                const body = await res.json();
+                assert.strictEqual(contracts.validate('media.frames-strip-result@1', body).valid, true, JSON.stringify(body));
+                assert.deepStrictEqual(body.frames.recent.map((f) => f.at_ms), [0]);
+            } finally {
+                await new Promise((ok) => server8.close(ok));
+            }
+        }
+
+        // Failed work (a timeout/failed extraction) after a valid first frame is an unavailable strip, never ready.
+        {
+            const failedVod = await mk('Failed frames', 'public');
+            let calls = 0;
+            const wrapped = { ...realDerive, ffmpeg: async (...args) => {
+                calls++;
+                if (calls >= 2) return { ok: false, stderr: '[timed out]' };
+                return await realDerive.ffmpeg(...args);
+            } };
+            const service = createFrameService({ deriveJobs: wrapped });
+            const app9 = require('express')();
+            app9.use(createRoutes({ service }));
+            const server9 = http.createServer(app9).listen(0);
+            if (!server9.listening) await new Promise((ok) => server9.once('listening', ok));
+            try {
+                const res = await fetch(`http://127.0.0.1:${server9.address().port}/v1/frames/${failedVod.objId}/strip?from_ms=0&to_ms=9000&limit=2`);
+                assert.strictEqual(res.status, 503, 'a timed-out later frame is failed work, not a ready partial strip');
+                const body = await res.json();
+                assert.strictEqual(body.code, 'frames.unavailable');
+            } finally {
+                await new Promise((ok) => server9.close(ok));
+            }
+        }
+
+        // The strip uses the video stream duration, not a longer audio/container duration.
+        {
+            const tailVideo = path.join(process.env.VOD_PATH, 'video-audio-tail.mp4');
+            const made = spawnSync('ffmpeg', ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=duration=2:size=320x240:rate=10',
+                '-f', 'lavfi', '-i', 'sine=frequency=440:duration=8', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', tailVideo]);
+            assert.strictEqual(made.status, 0, `fixture audio-tail video: ${made.stderr}`);
+            const r = await db.createVod({ app_id: 'live', title: 'Audio tail frames', user_id: 7, file_path: tailVideo,
+                file_size: fs.statSync(tailVideo).size, duration_seconds: 8, visibility: 'public' });
+            const tailObj = await model.getObjectByLegacyRef(`legacy:live:vod:${Number(r.lastInsertRowid)}`);
+            const res = await request(`/v1/frames/${tailObj.id}/strip?from_ms=0&to_ms=8000&limit=3`);
+            assert.strictEqual(res.status, 200, `strip must not sample into the audio tail: ${res.status} ${res.text.slice(0, 200)}`);
+            assert.deepStrictEqual(res.body.frames.recent.map((f) => f.at_ms), [0], 'only the 2 s video picture is sampled');
+        }
+
+        // A successful seek past the last picture with no video-duration tag is end-of-picture (no frame), not decode
+        // failure: the strip keeps its valid prefix and a direct request answers 404 frames.not_available.
+        {
+            const noTagVideo = path.join(process.env.VOD_PATH, 'video-audio-tail-notag.mp4');
+            const made = spawnSync('ffmpeg', ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=duration=2:size=320x240:rate=10',
+                '-f', 'lavfi', '-i', 'sine=frequency=440:duration=8', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', noTagVideo]);
+            assert.strictEqual(made.status, 0, `fixture no-tag video: ${made.stderr}`);
+            const r = await db.createVod({ app_id: 'live', title: 'No tag tail frames', user_id: 7, file_path: noTagVideo,
+                file_size: fs.statSync(noTagVideo).size, duration_seconds: 8, visibility: 'public' });
+            const noTagObj = await model.getObjectByLegacyRef(`legacy:live:vod:${Number(r.lastInsertRowid)}`);
+            const wrapped = {
+                ...realDerive,
+                probeStreams: async (source, opts) => {
+                    const info = await realDerive.probeStreams(source, opts);
+                    const { duration, ...video } = info.video || {};
+                    return { ...info, video, duration: 8000 };
+                },
+                ffmpeg: async (args, opts) => {
+                    const i = args.indexOf('-ss');
+                    const at = i >= 0 ? Number(args[i + 1]) : 0;
+                    if (at >= 2) return { ok: true, stderr: '' };
+                    return await realDerive.ffmpeg(args, opts);
+                },
+            };
+            const service = createFrameService({ deriveJobs: wrapped });
+            const app12 = require('express')();
+            app12.use(createRoutes({ service }));
+            const server12 = http.createServer(app12).listen(0);
+            if (!server12.listening) await new Promise((ok) => server12.once('listening', ok));
+            const base12 = `http://127.0.0.1:${server12.address().port}`;
+            try {
+                const strip = await fetch(`${base12}/v1/frames/${noTagObj.id}/strip?from_ms=0&to_ms=8000&limit=3`);
+                assert.strictEqual(strip.status, 200, `a successful seek past the last picture keeps the prefix: ${strip.status}`);
+                const body = await strip.json();
+                assert.deepStrictEqual(body.frames.recent.map((f) => f.at_ms), [0]);
+                const asset = await fetch(base12 + body.frames.recent[0].url);
+                assert.strictEqual(asset.status, 200);
+                const none = await fetch(`${base12}/v1/frames/${noTagObj.id}?at_ms=5000`);
+                assert.strictEqual(none.status, 404, 'end-of-picture is frames.not_available, not a decode failure');
+                assert.strictEqual((await none.json()).code, 'frames.not_available');
+            } finally {
+                await new Promise((ok) => server12.close(ok));
+            }
+        }
+
+        // A strip pins its emitted frames until the response is built, so later writes cannot prune an earlier URL.
+        {
+            const pinnedRoot = dir('objects-strip-pin');
+            const pinnedVod = await mk('Pinned strip frames', 'public');
+            const service = createFrameService({ deriveJobs: realDerive, config: { objects: { path: pinnedRoot } }, maxDiskBytes: 1, maxDiskEntries: 1 });
+            const app10 = require('express')();
+            app10.use(createRoutes({ service }));
+            const server10 = http.createServer(app10).listen(0);
+            if (!server10.listening) await new Promise((ok) => server10.once('listening', ok));
+            const base10 = `http://127.0.0.1:${server10.address().port}`;
+            try {
+                const res = await fetch(`${base10}/v1/frames/${pinnedVod.objId}/strip?from_ms=0&to_ms=9000&limit=2`);
+                assert.strictEqual(res.status, 200, res.status + ' ' + (await res.clone().text()).slice(0, 200));
+                const body = await res.json();
+                assert.strictEqual(body.frames.recent.length, 2);
+                for (const frame of body.frames.recent) {
+                    const asset = await fetch(base10 + frame.url);
+                    assert.strictEqual(asset.status, 200, `emitted strip frame ${frame.at_ms} stays retained before the response`);
+                }
+                // Once the response finishes, the pins are released: a later cache write prunes the old strip files.
+                await new Promise((ok) => setTimeout(ok, 80));
+                const fresh = await fetch(`${base10}/v1/frames/${pinnedVod.objId}?at_ms=7000&format=jpeg`);
+                assert.strictEqual(fresh.status, 200, 'a later rebuild writes a new cache variant under the tiny disk cap');
+                const freshUrl = (await fresh.json()).frame.url;
+                assert.strictEqual((await fetch(base10 + freshUrl)).status, 200);
+                const oldStatuses = await Promise.all(body.frames.recent.map((f) => fetch(base10 + f.url).then((r) => r.status)));
+                assert.ok(oldStatuses.includes(404), `released pins let later writes prune the emitted batch (${oldStatuses.join(',')})`);
+            } finally {
+                await new Promise((ok) => server10.close(ok));
+            }
+        }
+
+        // Warm in-memory frames are served before queueing: they neither wait behind busy workers nor get a 429.
+        {
+            const warmVod = await mk('Warm frames', 'public');
+            let block = false, releaseGate;
+            const gate = new Promise((resolve) => { releaseGate = resolve; });
+            const wrapped = { ...realDerive, ffmpeg: async (...args) => {
+                if (block) { await gate; return { ok: false, stderr: 'Invalid data found when processing input' }; }
+                return await realDerive.ffmpeg(...args);
+            } };
+            const service = createFrameService({ deriveJobs: wrapped, config: { objects: { path: dir('objects-warm') } } });
+            const app11 = require('express')();
+            app11.use(createRoutes({ service }));
+            const server11 = http.createServer(app11).listen(0);
+            if (!server11.listening) await new Promise((ok) => server11.once('listening', ok));
+            const base11 = `http://127.0.0.1:${server11.address().port}`;
+            try {
+                for (const at of [0, 5000]) {
+                    const warm = await fetch(`${base11}/v1/frames/${warmVod.objId}?at_ms=${at}`);
+                    assert.strictEqual(warm.status, 200, `warm ${at}`);
+                }
+                block = true;
+                const cold = [];
+                for (const at of [1500, 2000]) cold.push(fetch(`${base11}/v1/frames/${warmVod.objId}?at_ms=${at}`));
+                await new Promise((ok) => setTimeout(ok, 60));
+                for (let i = 0; i < 32; i++) cold.push(fetch(`${base11}/v1/frames/${warmVod.objId}?at_ms=${2100 + i * 10}`));
+                await new Promise((ok) => setTimeout(ok, 250));
+                const hot = await Promise.race([
+                    fetch(`${base11}/v1/frames/${warmVod.objId}?at_ms=0`).then(async (r) => ({ ok: r.status === 200, status: r.status })),
+                    new Promise((ok) => setTimeout(() => ok({ ok: false, status: 'timeout' }), 1500)),
+                ]);
+                assert.ok(hot.ok, `a warm frame is served before the queue (${hot.status})`);
+                const warmStrip = await Promise.race([
+                    fetch(`${base11}/v1/frames/${warmVod.objId}/strip?from_ms=0&to_ms=9000&limit=2`).then(async (r) => ({ status: r.status, body: r.ok ? await r.json() : null })),
+                    new Promise((ok) => setTimeout(() => ok({ status: 'timeout' }), 1500)),
+                ]);
+                assert.strictEqual(warmStrip.status, 200, `an all-warm strip is served before the cold queue (${warmStrip.status})`);
+                assert.deepStrictEqual(warmStrip.body.frames.recent.map((f) => f.at_ms), [0, 5000]);
+                for (const frame of warmStrip.body.frames.recent) {
+                    assert.strictEqual((await fetch(base11 + frame.url)).status, 200, 'advertised warm strip URL works through the real asset route');
+                }
+                releaseGate();
+                await Promise.allSettled(cold);
+            } finally {
+                releaseGate();
+                await new Promise((ok) => server11.close(ok));
+            }
+        }
+
+        // Shared waits respect the strip deadline: a strip coalescing onto a slow rebuild fails within its budget.
+        {
+            const waitVod = await mk('Wait frames', 'public');
+            let entered, releaseFfmpeg;
+            const enteredP = new Promise((resolve) => { entered = resolve; });
+            const gateP = new Promise((resolve) => { releaseFfmpeg = resolve; });
+            const wrapped = { ...realDerive, ffmpeg: async (ffArgs, opts) => {
+                if (ffArgs.includes('-ss') && Number(ffArgs[ffArgs.indexOf('-ss') + 1]) === 1) { entered(); await gateP; }
+                return await realDerive.ffmpeg(ffArgs, opts);
+            } };
+            const service = createFrameService({ deriveJobs: wrapped, stripBudgetMs: 250 });
+            const app13 = require('express')();
+            app13.use(createRoutes({ service }));
+            const server13 = http.createServer(app13).listen(0);
+            if (!server13.listening) await new Promise((ok) => server13.once('listening', ok));
+            const base13 = `http://127.0.0.1:${server13.address().port}`;
+            try {
+                const cold = fetch(`${base13}/v1/frames/${waitVod.objId}?at_ms=1000`);
+                await enteredP;
+                const started = Date.now();
+                const strip = await fetch(`${base13}/v1/frames/${waitVod.objId}/strip?from_ms=1000&to_ms=2000&limit=1`);
+                const elapsed = Date.now() - started;
+                assert.strictEqual(strip.status, 503, 'a shared wait that exceeds the strip deadline fails');
+                assert.strictEqual((await strip.json()).code, 'frames.unavailable');
+                assert.ok(elapsed < 1500, `the strip obeyed its deadline (${elapsed} ms)`);
+                releaseFfmpeg();
+                await cold.catch(() => {});
+            } finally {
+                releaseFfmpeg();
+                await new Promise((ok) => server13.close(ok));
+            }
+        }
+
+        // The owning strip request is bounded by its deadline while its worker slot stays held until work stops.
+        {
+            const ownerVod = await mk('Owner deadline frames', 'public');
+            let block = true, entered = 0, releaseGate;
+            const gate = new Promise((resolve) => { releaseGate = resolve; });
+            const wrapped = { ...realDerive, ffmpeg: async (ffArgs, opts) => {
+                const i = ffArgs.indexOf('-ss');
+                const at = i >= 0 ? Number(ffArgs[i + 1]) : 0;
+                if (block) { entered++; await gate; return { ok: false, stderr: 'Invalid data found when processing input' }; }
+                return await realDerive.ffmpeg(ffArgs, opts);
+            } };
+            const service = createFrameService({ deriveJobs: wrapped, stripBudgetMs: 250 });
+            const app15 = require('express')();
+            app15.use(createRoutes({ service }));
+            const server15 = http.createServer(app15).listen(0);
+            if (!server15.listening) await new Promise((ok) => server15.once('listening', ok));
+            const base15 = `http://127.0.0.1:${server15.address().port}`;
+            const until = async (fn, ms = 2000) => { const end = Date.now() + ms; while (Date.now() < end) { if (fn()) return true; await new Promise((ok) => setTimeout(ok, 10)); } return false; };
+            try {
+                const started = Date.now();
+                const stripP = fetch(`${base15}/v1/frames/${ownerVod.objId}/strip?from_ms=0&to_ms=2000&limit=1`);
+                assert.ok(await until(() => entered >= 1), 'the strip started its rebuild');
+                const strip = await stripP;
+                const elapsed = Date.now() - started;
+                assert.strictEqual(strip.status, 503, 'the owning strip request returns within its deadline');
+                assert.strictEqual((await strip.json()).code, 'frames.unavailable');
+                assert.ok(elapsed < 1200, `the owning request obeyed its deadline (${elapsed} ms)`);
+                const cold1 = fetch(`${base15}/v1/frames/${ownerVod.objId}?at_ms=1000`);
+                assert.ok(await until(() => entered >= 2), 'the second worker starts the next frame');
+                const cold2 = fetch(`${base15}/v1/frames/${ownerVod.objId}?at_ms=2000`);
+                await new Promise((ok) => setTimeout(ok, 150));
+                assert.strictEqual(entered, 2, 'the timed-out strip still holds its worker slot, so the third job waits');
+                releaseGate();
+                await Promise.allSettled([cold1, cold2]);
+                assert.ok(await until(() => entered >= 3, 2000), 'the queued job starts after the old work stops');
+            } finally {
+                releaseGate();
+                await new Promise((ok) => server15.close(ok));
+            }
+        }
+
+        // An all-warm strip obeys the same deadline, and a slow final check never publishes late or strands its pins.
+        {
+            const slowRoot = dir('objects-slow-final');
+            const slowVod = await mk('Slow final check frames', 'public');
+            let activeCalls = 0;
+            const slowDb = Object.create(db);
+            slowDb.get = async (sql, ...args) => {
+                if (/media_recordings/.test(String(sql))) {
+                    activeCalls++;
+                    if (activeCalls === 4) await new Promise((ok) => setTimeout(ok, 450));
+                }
+                return await db.get(sql, ...args);
+            };
+            slowDb.all = (...args) => db.all(...args);
+            const service = createFrameService({ database: slowDb, deriveJobs: realDerive, config: { objects: { path: slowRoot } },
+                maxDiskBytes: 1, maxDiskEntries: 1, stripBudgetMs: 250 });
+            const app17 = require('express')();
+            app17.use(createRoutes({ service }));
+            const server17 = http.createServer(app17).listen(0);
+            if (!server17.listening) await new Promise((ok) => server17.once('listening', ok));
+            const base17 = `http://127.0.0.1:${server17.address().port}`;
+            try {
+                const warm = await fetch(`${base17}/v1/frames/${slowVod.objId}?at_ms=0`);
+                assert.strictEqual(warm.status, 200);
+                const oldUrl = (await warm.json()).frame.url;
+                const started = Date.now();
+                const strip = await fetch(`${base17}/v1/frames/${slowVod.objId}/strip?from_ms=0&to_ms=4000&limit=1`);
+                const elapsed = Date.now() - started;
+                assert.strictEqual(strip.status, 503, 'an all-warm strip never returns ready after a slow final check passes the deadline');
+                assert.strictEqual((await strip.json()).code, 'frames.unavailable');
+                assert.ok(elapsed < 1200, `the warm strip obeyed its deadline (${elapsed} ms)`);
+                await new Promise((ok) => setTimeout(ok, 500));
+                const fresh = await fetch(`${base17}/v1/frames/${slowVod.objId}?at_ms=7000&format=jpeg`);
+                assert.strictEqual(fresh.status, 200);
+                assert.strictEqual((await fetch(base17 + (await fresh.json()).frame.url)).status, 200);
+                assert.strictEqual((await fetch(base17 + oldUrl)).status, 404, 'late warm settlement released its pins, so later writes can prune them');
+            } finally {
+                await new Promise((ok) => server17.close(ok));
+            }
+        }
+
+        // A definitive denial during the warm recheck is preserved instead of falling through to the cold queue.
+        {
+            const denyVod = await mk('Warm denial frames', 'public');
+            const realAccess = require('../server/timelines/access');
+            let objectCalls = 0, denyAt = 0;
+            const wrappedAccess = { ...realAccess, objectFor: async (...args) => {
+                objectCalls++;
+                if (denyAt && objectCalls >= denyAt) throw new Error('access denied');
+                return await realAccess.objectFor(...args);
+            } };
+            const service = createFrameService({ objectAccess: wrappedAccess, deriveJobs: realDerive });
+            const app18 = require('express')();
+            app18.use(createRoutes({ service }));
+            const server18 = http.createServer(app18).listen(0);
+            if (!server18.listening) await new Promise((ok) => server18.once('listening', ok));
+            const base18 = `http://127.0.0.1:${server18.address().port}`;
+            try {
+                const warm = await fetch(`${base18}/v1/frames/${denyVod.objId}?at_ms=0`);
+                assert.strictEqual(warm.status, 200);
+                objectCalls = 0;
+                denyAt = 2;   // preflight authorize succeeds; the warm recheck is denied
+                const strip = await fetch(`${base18}/v1/frames/${denyVod.objId}/strip?from_ms=0&to_ms=4000&limit=1`);
+                assert.strictEqual(strip.status, 404, 'a warm recheck denial is not retried through the cold queue');
+                assert.strictEqual((await strip.json()).code, 'resource.not_found');
+                assert.strictEqual(objectCalls, 2, 'no cold recheck ran after the warm denial');
+            } finally {
+                await new Promise((ok) => server18.close(ok));
+            }
+        }
+
+        // A failed active-state lookup withholds cold output instead of treating the recording as closed.
+        {
+            const lookupVod = await mk('Lookup fail frames', 'public');
+            const failingDb = Object.create(db);
+            failingDb.get = async (sql, ...args) => {
+                if (/media_recordings/.test(String(sql))) throw new Error('active-state lookup unavailable');
+                return await db.get(sql, ...args);
+            };
+            failingDb.all = (...args) => db.all(...args);
+            const service = createFrameService({ database: failingDb });
+            const app16 = require('express')();
+            app16.use(createRoutes({ service }));
+            const server16 = http.createServer(app16).listen(0);
+            if (!server16.listening) await new Promise((ok) => server16.once('listening', ok));
+            const base16 = `http://127.0.0.1:${server16.address().port}`;
+            try {
+                for (const [path, method] of [
+                    [`/v1/frames/${lookupVod.objId}?at_ms=0`, 'metadata'],
+                    [`/v1/frames/${lookupVod.objId}/strip?from_ms=0&to_ms=2000&limit=1`, 'strip'],
+                    [`/v1/frames/${lookupVod.objId}/assets/f${'a'.repeat(12)}-${'b'.repeat(32)}.webp`, 'asset'],
+                ]) {
+                    const res = await fetch(base16 + path);
+                    assert.strictEqual(res.status, 503, `${method} is withheld when active-state lookup fails`);
+                    assert.strictEqual((await res.json()).code, 'frames.unavailable', method);
+                }
+            } finally {
+                await new Promise((ok) => server16.close(ok));
+            }
+        }
+
+        // An in-memory frame hit whose disk asset was pruned is rebuilt, never advertised as a dead URL.
+        {
+            const cacheVod = await mk('Cache frames', 'public');
+            const hit = await request(`/v1/frames/${cacheVod.objId}?at_ms=6500`);
+            assert.strictEqual(hit.status, 200, hit.text.slice(0, 200));
+            const leaf = hit.body.frame.url.split('/').pop();
+            const cached = path.join(process.env.OBJECTS_PATH, '.frames', 'live', cacheVod.objId, leaf);
+            assert.ok(fs.existsSync(cached), 'the rebuilt frame was written to the disk cache');
+            fs.unlinkSync(cached);
+            const rebuilt = await request(`/v1/frames/${cacheVod.objId}?at_ms=6500`);
+            assert.strictEqual(rebuilt.status, 200, 'a memory hit with its disk asset evicted rebuilds the frame');
+            assert.ok(fs.existsSync(cached), 'the rebuilt frame is back on disk');
+            assert.strictEqual((await request(rebuilt.body.frame.url)).status, 200);
+        }
+
+        // A recording that reopens while its strip is building is not advertised as cold-ready.
+        {
+            const reopenedVod = await mk('Reopened frames', 'public');
+            let calls = 0;
+            const wrapped = { ...realDerive, ffmpeg: async (...args) => {
+                const out = await realDerive.ffmpeg(...args);
+                calls++;
+                if (calls === 1) await db.run("INSERT INTO media_recordings (object_id, app_id, group_key, state) VALUES (?, 'live', 'frames-reopened', 'open')", [reopenedVod.objId]);
+                return out;
+            } };
+            const service = createFrameService({ deriveJobs: wrapped });
+            const app14 = require('express')();
+            app14.use(createRoutes({ service }));
+            app14.use('/v1/frames', (req, res) => res.status(202).set('X-Reopened-Live', '1').json({ deferred: req.path }));
+            app14.use('/api/v1/frames', (req, res) => res.status(202).set('X-Reopened-Live', '1').json({ deferred: req.path }));
+            const server14 = http.createServer(app14).listen(0);
+            if (!server14.listening) await new Promise((ok) => server14.once('listening', ok));
+            const base14 = `http://127.0.0.1:${server14.address().port}`;
+            try {
+                const res = await fetch(`${base14}/v1/frames/${reopenedVod.objId}/strip?from_ms=0&to_ms=2000&limit=1`);
+                assert.strictEqual(res.status, 202, 'a strip whose recording reopened before ready defers instead of ready');
+                assert.strictEqual(res.headers.get('x-reopened-live'), '1');
+                assert.ok(!JSON.stringify(await res.json()).includes('frames'), 'no stale ready frames are advertised');
+            } finally {
+                await new Promise((ok) => server14.close(ok));
+            }
+        }
+
+        // Active state is decided only after authorization; strip is not deferred to the live handler (which serves
+        // image/assets only), and an inaccessible active recording still answers like a missing object.
+        {
+            const app5 = require('express')();
+            app5.use(createRoutes());
+            const liveOnly = (req, res) => {
+                if (/\/image$/.test(req.path) || /\/assets\/[^/]+$/.test(req.path)) {
+                    return res.status(200).set('X-Live-Handler', '1').json({ live: req.path });
+                }
+                return res.status(404).json({ error: 'live handler does not serve this route' });
+            };
+            app5.use('/v1/frames', liveOnly);
+            app5.use('/api/v1/frames', liveOnly);
+            const server5 = http.createServer(app5).listen(0);
+            if (!server5.listening) await new Promise((ok) => server5.once('listening', ok));
+            const base5 = `http://127.0.0.1:${server5.address().port}`;
+            try {
+                const activeStrip = await fetch(`${base5}/v1/frames/${pub.objId}/strip?from_ms=0&to_ms=2000&limit=1`);
+                assert.strictEqual(activeStrip.status, 404, 'the cold path never serves a ready strip for an active recording');
+                const activeMeta = await fetch(`${base5}/v1/frames/${pub.objId}?at_ms=1000`);
+                assert.strictEqual(activeMeta.status, 404, 'the cold metadata path does not emit dead asset URLs for active recordings');
+                const activeImage = await fetch(`${base5}/v1/frames/${pub.objId}/image?at_ms=1000`);
+                assert.strictEqual(activeImage.status, 200);
+                assert.strictEqual(activeImage.headers.get('x-live-handler'), '1', 'image still defers to the live handler that serves it');
+                const activePriv = await mk('Active private frames', 'private');
+                await db.run("INSERT INTO media_recordings (object_id, app_id, group_key, state) VALUES (?, 'live', 'frames-active-private', 'open')", [activePriv.objId]);
+                const deniedStrip = await request(`/v1/frames/${activePriv.objId}/strip?from_ms=0&to_ms=2000`);
+                assert.strictEqual(deniedStrip.status, 404);
+                assert.strictEqual(deniedStrip.body.code, 'resource.not_found', 'an inaccessible active object answers like a missing object');
+                const deniedImage = await fetch(`${base5}/v1/frames/${activePriv.objId}/image?at_ms=1000`);
+                assert.strictEqual(deniedImage.status, 404);
+                assert.strictEqual((await deniedImage.json()).code, 'resource.not_found', 'image authorization precedes active deferral');
+            } finally {
+                await new Promise((ok) => server5.close(ok));
             }
         }
 

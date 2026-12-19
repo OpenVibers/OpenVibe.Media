@@ -10,6 +10,7 @@ const db = require('../server/db/database');
 const model = require('../server/objects/model');
 const { createAuthClient } = require('../server/user-auth');
 const { createRoutes, enabledBy } = require('../server/broadcasts/read-routes');
+const { summarizeHealth } = require('../server/broadcasts/read');
 const owner = 'usr_01JAB2C3D4E5F6G7H8J9K0MNA1';
 const other = 'usr_01JAB2C3D4E5F6G7H8J9K0MNB2';
 const when = '2026-12-17T10:00:00.000Z';
@@ -109,6 +110,20 @@ async function main() {
             { part_id: 'part2', from_ms: 7000, to_ms: 9000, playback: null },
         ]);
         assert.deepEqual(broadcast.gaps, [{ from_ms: 4000, to_ms: 7000, reason: 'network' }]);
+        const healthRes = await get(path + '/health', 'owner');
+        assert.equal(healthRes.status, 200);
+        assert.equal(healthRes.headers.get('cache-control'), 'private, no-store');
+        assert.deepEqual(await healthRes.json(), { object_id: first, revision: broadcast.revision,
+            snapshot_at: broadcast.snapshot_at, lifecycle: broadcast.lifecycle,
+            interruptions: { count: 1, total_ms: 3000, longest_ms: 3000, causes: { network: { count: 1, total_ms: 3000 } } } });
+        assert.equal((await get('/api/v1/broadcasts/' + first + '/health', 'owner')).status, 200);
+        assert.equal((await get(path + '/health', 'other')).status, 404);
+        assert.equal((await get(path + '/health', null)).status, 401);
+        assert.deepEqual(summarizeHealth({ object_id: first, revision: 2, snapshot_at: '2026-01-01T00:00:00.000Z', lifecycle: { state: 'ended' },
+            gaps: [{ from_ms: 0, to_ms: 1000, reason: 'restart' }, { from_ms: 2000, to_ms: 6000, reason: 'away' }, { from_ms: 7000, to_ms: 8500, reason: 'weird' }] }),
+        { object_id: first, revision: 2, snapshot_at: '2026-01-01T00:00:00.000Z', lifecycle: { state: 'ended' },
+            interruptions: { count: 3, total_ms: 6500, longest_ms: 4000,
+                causes: { restart: { count: 1, total_ms: 1000 }, away: { count: 1, total_ms: 4000 }, unknown: { count: 1, total_ms: 1500 } } } });
         const missing = await get(path, 'other', { 'X-OV-User-Id': owner });
         assert.equal(missing.status, 404);
         const notBroadcast = await get('/v1/broadcasts/' + 'med_00000000000000000000000000', 'owner');
@@ -124,11 +139,11 @@ async function main() {
         // Without the stable cursor secret the verified events stay dark (and are not advertised as an MCP tool).
         assert.equal((await get('/nosecret/v1/broadcasts/' + first + '/events', 'owner')).status, 503);
         const noSecretTools = await (await rpc({ method: 'tools/list' }, 'owner', {}, '/nosecret')).json();
-        assert.deepEqual(noSecretTools.result.tools.map((t) => t.name), ['media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts']);
+        assert.deepEqual(noSecretTools.result.tools.map((t) => t.name), ['media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts', 'media.broadcast.health']);
         // A too-short cursor secret is refused the same way (dark events, no events tool); only a valid >=32-byte secret works.
         assert.equal((await get('/shortsecret/v1/broadcasts/' + first + '/events', 'owner')).status, 503);
         const shortSecretTools = await (await rpc({ method: 'tools/list' }, 'owner', {}, '/shortsecret')).json();
-        assert.deepEqual(shortSecretTools.result.tools.map((t) => t.name), ['media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts']);
+        assert.deepEqual(shortSecretTools.result.tools.map((t) => t.name), ['media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts', 'media.broadcast.health']);
         // With the secret, the owner reads the durable part-boundary and gap event page.
         const eventsRes = await get(path + '/events', 'owner');
         assert.equal(eventsRes.status, 200);
@@ -175,7 +190,7 @@ async function main() {
         assert.equal(legacy.result.capabilities.tools !== undefined, true);
         const listing = await (await rpc({ method: 'tools/list' }, null)).json();
         assert.deepEqual(listing.result.tools.map((t) => t.name), [
-            'media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts', 'media.broadcast.events',
+            'media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts', 'media.broadcast.health', 'media.broadcast.events',
         ]);
         assert.ok(listing.result.tools.every((t) => t.annotations.readOnlyHint === true));
         const named = (op, args) => ({ method: 'tools/call', params: { name: 'media.broadcast.' + op, arguments: args } });

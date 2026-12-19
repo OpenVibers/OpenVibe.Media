@@ -14,6 +14,7 @@
  */
 'use strict';
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { ids } = require('openvibe-contracts');
@@ -65,7 +66,7 @@ function toMs(createdAt) {
 
 function statFile(p) {
     if (!p) return null;
-    try { const st = fs.statSync(p); return st.isFile() ? { size: st.size } : null; } catch { return null; }
+    try { const st = fs.statSync(p); return st.isFile() ? { size: st.size, mtimeMs: st.mtimeMs } : null; } catch { return null; }
 }
 
 function rowVisibility(row) {
@@ -88,6 +89,21 @@ const vodStorage = () => require('../vod/vod-storage');
 
 async function getObject(id) {
     return id ? await db.get('SELECT * FROM media_objects WHERE id = ?', [id]) : null;
+}
+
+/** The Media-issued content revision of a canonical object (#692 contract): a hash over
+ *  the object's verified byte identity (content hash + size). Proof exists only from
+ *  verified bytes: a hashless object issues null, because same-path/same-size replacement
+ *  would otherwise leave the revision unchanged. The storage provider/key stay out, so
+ *  the revision is stable when identical bytes move between copies. */
+function contentRevisionOf(obj) {
+    if (!obj || !obj.id || !obj.content_hash) return null;
+    const canonical = {
+        v: 2, oid: String(obj.id),
+        content_hash: String(obj.content_hash),
+        size_bytes: Number(obj.size_bytes) || 0,
+    };
+    return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
 }
 
 async function getObjectByLegacyRef(ref) {
@@ -180,7 +196,7 @@ async function updateObject(id, fields) {
  */
 async function upsertLocation(objectId, loc) {
     const existing = await db.get('SELECT * FROM media_locations WHERE object_id = ? AND provider = ?', [objectId, loc.provider]);
-    const verifiedAt = loc.verified ? new Date().toISOString().replace('T', ' ').slice(0, 19) : null;
+    const verifiedAt = loc.verified && !loc.clearChecksum ? new Date().toISOString().replace('T', ' ').slice(0, 19) : null;
     if (!existing) {
         await db.run(`INSERT INTO media_locations (object_id, provider, bucket, key, storage_class, state, checksum, size_bytes, verified_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
@@ -189,13 +205,16 @@ async function upsertLocation(objectId, loc) {
         return;
     }
     const keep = existing.key === loc.key && (loc.state || 'pending') === 'pending' && existing.state !== 'pending';
+    // A changed checksum at the same key is different bytes: the prior verified_at proved
+    // the old ones and must not carry over without re-verification.
+    const sameChecksum = loc.checksum == null || existing.checksum === loc.checksum;
     await db.run(`UPDATE media_locations SET bucket = ?, key = ?, storage_class = ?, state = ?, checksum = ?, size_bytes = ?, verified_at = ?,
                    updated_at = ov_now() WHERE id = ?`,
     [loc.bucket ?? existing.bucket, loc.key, loc.storage_class || existing.storage_class,
         keep ? existing.state : (loc.state || 'pending'),
         loc.clearChecksum ? null : (loc.checksum ?? (existing.key === loc.key ? existing.checksum : null)),
         keep ? existing.size_bytes : (loc.size_bytes ?? null),
-        keep ? existing.verified_at : (verifiedAt || (existing.key === loc.key && loc.state === existing.state ? existing.verified_at : null)),
+        loc.clearChecksum ? null : keep ? (sameChecksum ? existing.verified_at : verifiedAt) : (verifiedAt || (existing.key === loc.key && loc.state === existing.state && sameChecksum ? existing.verified_at : null)),
         existing.id]);
 }
 
@@ -250,12 +269,27 @@ async function project(p) {
         if (!fields.content_hash) fields.content_hash = found.content_hash;
         fields.metadata = { ...parseJson(found.metadata, {}), ...fields.metadata };
         // A hash the content-hash job computed (hash_basis: the local file it read) holds only while
-        // that file is unchanged: a present local copy at another path or of another size (a remux,
-        // a re-cut, a regenerated thumbnail) makes it stale. A copy that moved to B2/R2 keeps it.
+        // that file is unchanged: a present local copy at another path, of another size, or with
+        // another mtime (a same-size replacement or remux) makes it stale. A copy that moved
+        // to B2/R2 keeps it. Legacy bases without mtime keep the key/size rule only.
         const basis = fields.metadata.hash_basis;
         if (basis && fields.content_hash === found.content_hash && !p.content_hash) {
             const local = p.locations.find(l => l.provider === 'local' && l.state === 'present');
-            if (local && (local.key !== basis.key || Number(local.size_bytes) !== Number(basis.size))) {
+            if (local && (local.key !== basis.key || Number(local.size_bytes) !== Number(basis.size)
+                || basis.mtime_ms == null
+                || (local.mtime_ms != null && Number(local.mtime_ms) !== Number(basis.mtime_ms)))) {
+                fields.content_hash = null;
+                delete fields.metadata.hash_basis;
+                staleHash = true;
+            }
+        }
+        // A real replacement of the served copy's bytes (same key, same size, new recorded checksum)
+        // invalidates the carried hash until re-verification (#692): the old hash proves bytes that
+        // are no longer there, so no revision may be issued from it. The copy actually served is the
+        // canonical location, falling back to a present local copy.
+        if (!p.content_hash && fields.content_hash) {
+            const served = p.locations.find(l => l.provider === (canon && canon.provider)) || p.locations.find(l => l.provider === 'local' && l.state === 'present');
+            if (served && served.checksum && String(served.checksum) !== String(fields.content_hash)) {
                 fields.content_hash = null;
                 delete fields.metadata.hash_basis;
                 staleHash = true;
@@ -281,7 +315,7 @@ async function project(p) {
 function localLocation(candidates, { mustExist = false } = {}) {
     for (const p of candidates.filter(Boolean)) {
         const st = statFile(p);
-        if (st) return { provider: 'local', key: path.resolve(p), state: 'present', size_bytes: st.size, verified: true };
+        if (st) return { provider: 'local', key: path.resolve(p), state: 'present', size_bytes: st.size, mtime_ms: st.mtimeMs, verified: true };
     }
     if (mustExist || !candidates[0]) return null;
     return { provider: 'local', key: path.resolve(candidates[0]), state: 'missing', size_bytes: null, verified: true };
@@ -835,11 +869,11 @@ async function objectPublic(obj, { locations = true } = {}) {
 module.exports = {
     KINDS, VISIBILITIES, LIFECYCLES, HOLD_KINDS, HeldError, AvatarInUseError,
     mimeFor, parseJson, legacyRef, parseLegacyRef, thumbFileFromUrl,
-    getObject, getObjectByLegacyRef, resolveObject, listLocations, listHolds, inheritedHolds, isHeld, isHeldRow,
+    getObject, getObjectByLegacyRef, resolveObject, listLocations, listHolds, inheritedHolds, isHeld, isHeldRow, contentRevisionOf,
     avatarRef, avatarRefsForSubject, adoptAvatar, releaseAvatar,
     createObject, updateObject, upsertLocation, setLocationState, setRelationship, setVariant, getVariant,
     vodProjection, clipProjection, fileProjection, thumbnailProjection,
-    syncVod, syncClip, syncFile, sync, safeSync, withObject, withObjectOrRow, afterTierMove,
+    project, syncVod, syncClip, syncFile, sync, safeSync, withObject, withObjectOrRow, afterTierMove,
     placeHold, releaseHold, holdPublic,
     objectFilePath, softDelete, restore, purgeExpired, purgeOne, usedBytes,
     legacyPublicUrl, objectPublic,

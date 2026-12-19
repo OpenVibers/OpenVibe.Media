@@ -413,12 +413,12 @@ async function handle(kind, req, res) {
     }
     if (mayUseCache) {
         const hit = _cache.get(cacheKeyFor(lang));
-        if (hit && Date.now() - hit.at < CACHE_TTL_MS) return send(res, hit.vtt);   // cache serves only exist on the public-anon path
+        if (hit && Date.now() - hit.at < CACHE_TTL_MS) return send(res, hit.vtt, hit.sourceRevision);   // cache serves only exist on the public-anon path
         if (_inFlight.has(cacheKeyFor(lang))) {
-            const vtt = await _inFlight.get(cacheKeyFor(lang));
-            if (!vtt) return notFound(res);
+            const got = await _inFlight.get(cacheKeyFor(lang));
+            if (!got || !got.vtt) return notFound(res);
             if (!(await gateStillServes(kind, record, req))) return notFound(res);
-            return send(res, vtt);
+            return send(res, got.vtt, got.sourceRevision);
         }
     }
     const pending = (async () => {
@@ -452,31 +452,43 @@ async function handle(kind, req, res) {
         // as translation. cleanLang canonicalizes both sides the Intl way.
         const servingSource = cleanLang(sourceLang) === cleanLang(lang);
         if (!desc) desc = await fromAi(record.object_id, sourceLang, req, 2500, fetchOptsFor(gate, req), 'descriptions').catch(() => null);
-        const sounds = desc && desc.found ? descriptionSegments(desc.cues, servingSource) : [];
-        return renderVtt([...(data.segments || []), ...sounds]);
+        // The captions track's generation stamp (#692 contract): handed to send() so the
+        // responder can prove these bytes belong to the current Live source. Only the
+        // exact Live format passes through; anything else is unstamped, never echoed.
+        const validRev = (v) => (typeof v === 'string' && /^[0-9a-f]{64}$/.test(v) ? v : null);
+        const captionsRev = validRev(data.source_revision);
+        const descRev = desc && desc.found ? validRev(desc.source_revision) : null;
+        // The served VTT is assembled from two reads, so one stamp may only head it when
+        // both generations match: a stamped response merges descriptions solely on an
+        // exact revision match (their cues are then dropped, never silently stamped);
+        // an unstamped response merges as before and claims nothing.
+        const sounds = desc && desc.found && (captionsRev == null || descRev === captionsRev) ? descriptionSegments(desc.cues, servingSource) : [];
+        return { vtt: renderVtt([...(data.segments || []), ...sounds]), sourceRevision: captionsRev };
     })();
     if (mayUseCache) {
         _inFlight.set(cacheKeyFor(lang), pending);
         pending.finally(() => _inFlight.delete(cacheKeyFor(lang))).catch(() => {});
     }
-    const vtt = await pending;
-    if (!vtt) return notFound(res);
+    const got = await pending;
+    if (!got || !got.vtt) return notFound(res);
     if (!(await gateStillServes(kind, record, req))) return notFound(res);   // revalidated after the await (03:27): no bytes, no cache fill
     if (mayUseCache) {
         if (_cache.size > 500) {
             const cutoff = Date.now() - CACHE_TTL_MS;
             for (const [k, v] of _cache) { if (v.at < cutoff) _cache.delete(k); }
         }
-        _cache.set(cacheKeyFor(lang), { at: Date.now(), vtt });
+        _cache.set(cacheKeyFor(lang), { at: Date.now(), vtt: got.vtt, sourceRevision: got.sourceRevision });
     }
-    return send(res, vtt);
+    return send(res, got.vtt, got.sourceRevision);
 }
 
-function send(res, vtt) {
+function send(res, vtt, sourceRevision) {
     res.set({
         'Content-Type': 'text/vtt; charset=utf-8',
         'Cache-Control': 'private, no-store',
         'X-Content-Type-Options': 'nosniff',
+        // Only a validated Live-format stamp is ever a header (#692 contract).
+        ...(sourceRevision ? { 'x-ov-caption-rev': sourceRevision } : {}),
     });
     return res.send(vtt);
 }

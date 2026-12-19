@@ -37,7 +37,15 @@ async function defaultAccessPrincipal(req) {
         return { type: 'service', service, capability, forwarded: null };
     }
     const claims = await require('../sharing').viewerClaims(req);
-    if (!claims) throw Object.assign(new Error('A verified caller is required'), { status: 401 });
+    if (!claims) {
+        const delegated = await require('../auth').verifyDelegatedToken(token);
+        if (delegated) {
+            const subject = String(delegated.subject_id || delegated.sub || '');
+            if (!SUBJECT_RE.test(subject)) throw Object.assign(new Error('A verified caller is required'), { status: 401 });
+            return { type: 'user', subject, key: subject, staff: false };
+        }
+        throw Object.assign(new Error('A verified caller is required'), { status: 401 });
+    }
     if (claims.aud) {
         const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
         if (!aud.includes('openvibe.media')) throw Object.assign(new Error('A verified caller is required'), { status: 401 });

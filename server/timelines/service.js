@@ -243,7 +243,7 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         return UTC(Number.isFinite(parsed) ? parsed : Date.now());
     }
 
-    async function snapshotResponse(id, principal, state, summary, h, stale) {
+    async function snapshotResponse(id, principal, state, summary, h, stale, withPreview = true) {
         // A stale late view is served as its stable verified snapshot, never under a newer revision and never as a 503
         // (playback reads must not fail because a live append or marker write moved the revision underneath them).
         // Its stored markers come from the same transaction/lock as its rows and revision, never from a newer write.
@@ -261,7 +261,7 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         const origin = new URL(config.publicUrl);
         const url = (leaf) => origin.protocol === 'https:' ? new URL('/v1/timelines/' + id + '/' + leaf, origin).href : null;
         const manifestUrl = !state.private && state.groups.length ? url('hls.m3u8') : null;
-        const preview = previews && !state.private ? await previews(state.object, principal, state).catch(() => null) : null;
+        const preview = withPreview && previews && !state.private ? await previews(state.object, principal, state).catch(() => null) : null;
         const revision = staleBound ? Number(state.observedRevision) : Number(h.revision);
         const snapshotAt = staleBound && state.observedSnapshotAt ? isoAt(state.observedSnapshotAt) : isoAt(h.snapshot_at);
         return { object_id: id, revision, snapshot_at: snapshotAt, ...summaryWithMarkers,
@@ -290,7 +290,20 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         throw unavailable();
     }
 
-    async function asset(id, epoch, leaf, principal) {
+    // Read an already stored verified timeline without deriving rows, bumping a revision or recording a range event.
+    async function snapshotReadOnly(id, principal) {
+        if (!config.enabled) throw missing();
+        const state = await view(id, principal, { withMarkers: true });
+        if (state.observedRevision == null) throw unavailable();
+        const summary = describe(state.rows);
+        const h = {
+            revision: state.observedRevision, snapshot_at: state.observedSnapshotAt,
+            markers: state.observedMarkers || [],
+        };
+        return await snapshotResponse(id, principal, state, summary, h, false, false);
+    }
+
+    async function assetResult(id, epoch, leaf, principal) {
         if (!config.enabled) throw missing();
         // One indexed part is one exact byte object. Don't enumerate four
         // hours of DVR fragments for each one-second player request.
@@ -304,7 +317,10 @@ function createTimelineService({ store, publisher, config, previews = null }) {
                     !await access.allow({ object: src, principal, role: 'source', forObject: obj })) throw missing();
                 const bytes = await publisher.bytes(row);
                 if (!bytes) throw missing();
-                return bytes;
+                // No timeline asset leaf is publicly cacheable today: visibility and source policy are revocable
+                // after a cache warms, and Media has no verified permanently public object class. Keep every leaf
+                // private, no-store unless such a class is added; fallback segment keys also lack a repack revision.
+                return { bytes, cacheable: false };
             }
         }
         const state = await view(id, principal);
@@ -324,7 +340,11 @@ function createTimelineService({ store, publisher, config, previews = null }) {
             if (!b) throw missing(); // state changed during the request
             out.push(b);
         }
-        return Buffer.concat(out);
+        return { bytes: Buffer.concat(out), cacheable: false };
+    }
+
+    async function asset(id, epoch, leaf, principal) {
+        return (await assetResult(id, epoch, leaf, principal)).bytes;
     }
 
     const MARKER_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
@@ -489,7 +509,7 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         return refs;
     }
 
-    return { view, snapshot, manifest, asset, storyboard, sprite, markerAuthenticate, setMarker, removeMarker, clipAuthenticate, authorize, resolveWindow: window, projectWindow,
+    return { view, snapshot, snapshotReadOnly, manifest, assetWithMeta: assetResult, storyboard, sprite, markerAuthenticate, setMarker, removeMarker, clipAuthenticate, authorize, resolveWindow: window, projectWindow,
         previewTimeline: view };
 }
 
