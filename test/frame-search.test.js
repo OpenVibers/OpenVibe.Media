@@ -46,6 +46,12 @@ const jwt = require('jsonwebtoken');
     const ownerToken = tokenFor(OWNER);
     const otherToken = tokenFor(OTHER);
     const modToken = tokenFor(MOD, { role: 'mod' });
+    const delegatedFor = (subject) => jwt.sign({
+        iss: 'https://openvibe.network', sub: subject, subject_id: subject, typ: 'delegated', svc: ['media'],
+        act: { sub: 'svc:test' }, scope: 'read', role: 'user', aud: ['openvibe.media', 'openvibe.network'], iat: now, exp: now + 600,
+    }, keys.privateKey, { algorithm: 'RS256' });
+    const delegatedOwnerToken = delegatedFor(OWNER);
+    const delegatedOtherToken = delegatedFor(OTHER);
 
     await db.upsertApp({ app_id: 'live', api_key: 'fixture-key' });
     const mk = async (title, visibility) => {
@@ -344,6 +350,16 @@ const jwt = require('jsonwebtoken');
         const privateAsset = r.body.matches[0].frame.url;
         assert.strictEqual((await get(privateAsset)).status, 404, 'a private frame asset still needs access on every read');
         assert.strictEqual((await get(privateAsset, { Authorization: 'Bearer ' + ownerToken })).status, 200);
+        // A delegated owner token returns the same private matches and can fetch their returned asset URLs.
+        r = await post(priv.objId, { query: 'robot', from_ms: 0, to_ms: 9000 }, { Authorization: 'Bearer ' + delegatedOwnerToken });
+        assert.strictEqual(r.status, 200, r.text.slice(0, 300));
+        valid(r.body);
+        assert.deepStrictEqual(r.body.matches.map((m) => m.frame.at_ms), [2000]);
+        const delegatedAsset = r.body.matches[0].frame.url;
+        assert.strictEqual((await get(delegatedAsset, { Authorization: 'Bearer ' + delegatedOwnerToken })).status, 200,
+            'the same delegated credential fetches the returned frame asset URL');
+        r = await post(priv.objId, { query: 'robot', from_ms: 0, to_ms: 9000 }, { Authorization: 'Bearer ' + delegatedOtherToken });
+        assert.strictEqual(r.status, 404, 'a delegated token for another person cannot search a private object');
 
         // An object without a timeline head has no marker index yet (coverage none is not proof of no frame).
         r = await post(nohead.objId, { query: 'robot', from_ms: 0, to_ms: 9000 });

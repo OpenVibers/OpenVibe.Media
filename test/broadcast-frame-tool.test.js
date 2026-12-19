@@ -11,8 +11,11 @@ const OBJECT_ID = 'med_01J0000000000000000000000A';
 
 (async () => {
     const atCalls = [];
+    const searchCalls = [];
     let released = 0;
+    let searchReleased = 0;
     let resolveSlow = null;
+    let searchOwnerChecks = 0, searchRevoked = false;
     const frames = {
         frameAt: async (...args) => {
             atCalls.push(args);
@@ -25,13 +28,21 @@ const OBJECT_ID = 'med_01J0000000000000000000000A';
             if (args[2] === 9) return new Promise((resolve) => { resolveSlow = () => resolve(out); });
             return out;
         },
+        frameSearch: async (...args) => {
+            searchCalls.push(args);
+            const out = { object_id: OBJECT_ID, from_ms: args[1].from_ms, to_ms: args[1].to_ms, index_model: 'timeline-markers@1', index_revision: 'tl_1', coverage: 'partial', matches: [], next_cursor: args[1].cursor ? null : 'fs2.1.1.0123456789abcdef' };
+            Object.defineProperty(out, 'release', { value: () => { searchReleased++; }, enumerable: false });
+            return out;
+        },
     };
     const reads = { get: async () => ({ lifecycle: { state: 'ended' } }) };
-    const [atTool, stripTool] = createFrameTools({ frames, reads });
+    const [atTool, stripTool, searchTool] = createFrameTools({ frames, reads });
     assert.equal(atTool.name, 'media.frame.at');
     assert.equal(stripTool.name, 'media.frame.strip');
+    assert.equal(searchTool.name, 'media.frame.search');
     assert.equal(atTool.annotations.readOnlyHint, true);
     assert.equal(stripTool.annotations.readOnlyHint, true);
+    assert.equal(searchTool.annotations.readOnlyHint, true);
 
     const at = await atTool.run({ object_id: OBJECT_ID, at_ms: 1234 }, { actor: OWNER });
     assert.equal(at.at_ms, 1234);
@@ -89,6 +100,44 @@ const OBJECT_ID = 'med_01J0000000000000000000000A';
     await assert.rejects(() => deniedTool.run({ object_id: OBJECT_ID, at_ms: 0 }, { actor: 'usr_other' }), (e) => e.status === 404 && e.mcpMessage === 'Broadcast not found');
     assert.equal(denied, 1);
 
+    // media.frame.search: contract validation, owner checks before/after, active recordings and pin release.
+    const search = await searchTool.run({ object_id: OBJECT_ID, from_ms: 0, to_ms: 9000, query: 'robot' }, { actor: OWNER });
+    assert.equal(search.index_model, 'timeline-markers@1');
+    assert.deepStrictEqual(searchCalls[0][1], { from_ms: 0, to_ms: 9000, query: 'robot', limit: 10 });
+    assert.deepStrictEqual(searchCalls[0][2], { type: 'user', subject: OWNER, key: OWNER, staff: false });
+    await searchTool.run({ object_id: OBJECT_ID, from_ms: 0, to_ms: 9000, query: '\u{1F916}'.repeat(10), limit: 3, cursor: 'fs2.1.1.0123456789abcdef' }, { actor: OWNER });
+    assert.deepStrictEqual(searchCalls[1][1], { from_ms: 0, to_ms: 9000, query: '\u{1F916}'.repeat(10), limit: 3, cursor: 'fs2.1.1.0123456789abcdef' });
+    for (const bad of [
+        { object_id: OBJECT_ID, from_ms: 0, to_ms: 0, query: 'robot' },
+        { object_id: OBJECT_ID, from_ms: -1, to_ms: 10, query: 'robot' },
+        { object_id: OBJECT_ID, from_ms: 0, to_ms: 24 * 3600 * 1000 + 1, query: 'robot' },
+        { object_id: OBJECT_ID, from_ms: 0, to_ms: 10, query: '' },
+        { object_id: OBJECT_ID, from_ms: 0, to_ms: 10, query: 'x'.repeat(401) },
+        { object_id: OBJECT_ID, from_ms: 0, to_ms: 10, query: 42 },
+        { object_id: OBJECT_ID, from_ms: 0, to_ms: 10, query: 'robot', limit: 0 },
+        { object_id: OBJECT_ID, from_ms: 0, to_ms: 10, query: 'robot', limit: 31 },
+        { object_id: OBJECT_ID, from_ms: 0, to_ms: 10, query: 'robot', limit: 1.5 },
+        { object_id: OBJECT_ID, from_ms: 0, to_ms: 10, query: 'robot', cursor: 'short' },
+        { object_id: 'bad', from_ms: 0, to_ms: 10, query: 'robot' },
+    ]) await assert.rejects(() => searchTool.run(bad, { actor: OWNER }), (e) => e.status === 400 && e.mcpMessage === 'Invalid tool arguments');
+    const activeSearch = createFrameTools({ frames: { frameSearch: async () => ({ active: true }) }, reads: allowReads })[2];
+    await assert.rejects(() => activeSearch.run({ object_id: OBJECT_ID, from_ms: 0, to_ms: 1000, query: 'robot' }, { actor: OWNER }), (e) => e.status === 503 && /Active recordings/.test(e.mcpMessage));
+    const revokedSearch = createFrameTools({
+        reads: { get: async () => { searchOwnerChecks++; if (searchRevoked) throw Object.assign(new Error('revoked'), { status: 404 }); return { lifecycle: { state: 'ended' } }; } },
+        frames: { frameSearch: async () => { searchRevoked = true; const out = { object_id: OBJECT_ID, matches: [] }; Object.defineProperty(out, 'release', { value: () => { searchReleased++; }, enumerable: false }); return out; } },
+    })[2];
+    await assert.rejects(() => revokedSearch.run({ object_id: OBJECT_ID, from_ms: 0, to_ms: 1, query: 'robot' }, { actor: OWNER }), (e) => e.status === 404 && e.mcpMessage === 'Broadcast not found');
+    assert.equal(searchOwnerChecks, 2);
+    assert.equal(searchReleased, 1, 'a search whose post-read owner recheck fails releases its picture pins');
+
+    for (const message of ['cursor is stale; start the search again after the marker index changed',
+        'The marker window has too many markers to search; narrow from_ms/to_ms']) {
+        const status = /cursor is stale/.test(message) ? 400 : 503;
+        const guidanceTool = createFrameTools({ frames: { frameSearch: async () => { throw Object.assign(new Error(message), { status }); } }, reads: allowReads })[2];
+        await assert.rejects(() => guidanceTool.run({ object_id: OBJECT_ID, from_ms: 0, to_ms: 1000, query: 'robot' }, { actor: OWNER }),
+            (e) => e.status === status && e.mcpMessage === message);
+    }
+
     let ownerChecks = 0, revoked = false, revokedReleased = 0;
     const revokedTool = createFrameTools({
         reads: { get: async () => { ownerChecks++; if (revoked) throw Object.assign(new Error('revoked'), { status: 404 }); return { lifecycle: { state: 'ended' } }; } },
@@ -112,7 +161,7 @@ const OBJECT_ID = 'med_01J0000000000000000000000A';
         delegatedVerify: null,
         origin: 'https://media.example', enabled: true,
         service: { list: async () => ({ broadcasts: [] }), get: async () => ({}), parts: async () => ({}), events: async () => ({}) },
-        extraTools: [atTool, stripTool],
+        extraTools: [atTool, stripTool, searchTool],
     }));
     const server = http.createServer(app);
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -122,6 +171,14 @@ const OBJECT_ID = 'med_01J0000000000000000000000A';
             body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }) }).then((r) => r.json());
         assert.ok(listed.result.tools.some((t) => t.name === 'media.frame.at'));
         assert.ok(listed.result.tools.some((t) => t.name === 'media.frame.strip'));
+        assert.ok(listed.result.tools.some((t) => t.name === 'media.frame.search'));
+        const beforeSearchRelease = searchReleased;
+        const searched = await fetch(base + '/mcp/broadcasts', { method: 'POST', headers: { 'content-type': 'application/json', Authorization: 'Bearer owner-token' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'media.frame.search', arguments: { object_id: OBJECT_ID, from_ms: 0, to_ms: 9000, query: 'robot' } } }) }).then((r) => r.json());
+        assert.equal(searched.result.structuredContent.index_model, 'timeline-markers@1');
+        assert.equal(Object.keys(searched.result.structuredContent).includes('release'), false);
+        for (let i = 0; i < 20 && searchReleased === beforeSearchRelease; i++) await new Promise((r) => setTimeout(r, 10));
+        assert.equal(searchReleased, beforeSearchRelease + 1, 'router releases search picture pins after the response completes');
         const called = await fetch(base + '/mcp/broadcasts', { method: 'POST', headers: { 'content-type': 'application/json', Authorization: 'Bearer owner-token' },
             body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'media.frame.at', arguments: { object_id: OBJECT_ID, at_ms: 7 } } }) }).then((r) => r.json());
         assert.equal(called.result.structuredContent.at_ms, 7);

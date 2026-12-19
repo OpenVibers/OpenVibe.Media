@@ -9,7 +9,9 @@ issued for audience `openvibe.media`. On `/mcp/broadcasts` only, a Network
 Connect first-party delegated token for service `media` (actor present, audience
 `openvibe.media`, read or write scope, ten-minute lifetime) is also accepted as
 that person; Network mcp-all mints one per call. REST still refuses delegated
-tokens. MCP protocol discovery (`initialize`, `ping`, `server/discover`,
+tokens except the read-only frame metadata/image/asset routes whose URLs the MCP
+frame tools return (the same verified delegated owner token fetches those URLs).
+MCP protocol discovery (`initialize`, `ping`, `server/discover`,
 `tools/list`) is anonymous so the network MCP server can list these tool
 declarations; every `tools/call` requires one of the two owner tokens. A
 delegated token with read scope reaches only the read-only tools; the clip
@@ -27,6 +29,7 @@ admin override, or anonymous data access.
 | `media.timeline.clip` | `POST /v1/clips` | Request one clip in exactly one verified elapsed (`from_ms`, `to_ms`) or UTC (`from`, `to`) window for one of the owner's broadcasts. Advertised and accepted only when HLS publication is enabled. Requires write scope on a delegated token, accepts an optional `idempotency_key`, and enforces current broadcast ownership and non-revocation at durable acceptance and publication. |
 | `media.frame.at` | (MCP-only; native Media frame) | Rebuild the frame at elapsed `at_ms` (optional `format`: webp, jpeg or avif) for a completed broadcast. Current object access and source generation are rechecked; active recordings answer unavailable. Read-only, private/no-store. |
 | `media.frame.strip` | (MCP-only; native Media frame) | Deterministic thinned strip for one elapsed window (5 s baseline cadence, default 30 / max 60, at most four hours) of a completed broadcast. Same access/generation checks; active recordings answer unavailable. Read-only. |
+| `media.frame.search` | `POST /v1/frames/:objectId/search` (native Media frame search) | Search retained timeline-marker evidence (`timeline-markers@1`, partial coverage) in an elapsed window (at most 24 hours, query 1–400 code points, limit 1–30 default 10, access-bound cursor) of a completed broadcast; same owner/access, active-recording and generation checks, read-only, private/no-store. |
 | `media.timeline.at` | (MCP-only) | Verified markers and transcript around a wall-clock minute of one of the owner's broadcasts. The call requires current ownership and non-revocation, reads only the stored verified timeline without writing rows or journal events, and returns every verified overlap in the minute without bridging real gaps. The owning app's transcript source accepts a verified, scoped Media delegated credential (read or write scope, ten-minute lifetime, actor present). |
 | `media.timeline.range` | (MCP-only) | Verified markers and transcript between two wall-clock times (RFC 3339 or epoch ms, at most 24 hours) of one of the owner's broadcasts. Ownership and non-revocation are required before and after the final read; the stored verified timeline is read without writes and every overlapping verified range is returned without bridging gaps. Transcript segments are limited to 500 across the overlaps. |
 

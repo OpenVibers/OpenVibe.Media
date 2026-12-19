@@ -54,6 +54,7 @@ bounded memory entries/bytes and bounded disk entries/bytes (oldest frames prune
 asset reads recheck current access and the current source generation before returning. There is no durable
 pre-sampling job.
 
-The deployed SDK surface is `sdk.frames(objectId).at()` and `.strip()` for the routes above. `sdk.frames(...).search()`
-calls a POST route Media does not mount and answers 404; search, describe-this-frame, activity scores and frame MCP
-tools are not deployed yet.
+The deployed SDK surface is `sdk.frames(objectId).at()`, `.strip()` and `.search()`; search calls the mounted
+`POST /v1/frames/:objectId/search` route documented in `docs/frame-search.md`. The Media MCP server exposes read-only
+`media.frame.at`, `media.frame.strip` and `media.frame.search` tools for completed broadcasts. Describe-this-frame,
+activity scores and CLIP visual search are not deployed yet.
