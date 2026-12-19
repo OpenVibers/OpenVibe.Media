@@ -1,0 +1,126 @@
+'use strict';
+
+const assert = require('node:assert');
+const http = require('node:http');
+const express = require('express');
+const { createTimelineRangeTool } = require('../server/broadcasts/timeline-tool');
+const { createRoutes } = require('../server/broadcasts/read-routes');
+
+const OBJECT_ID = 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV';
+const OWNER = 'usr_01ARZ3NDEKTSV4RRFFQ69G5FAV';
+const splitSnapshot = () => ({
+    object_id: OBJECT_ID, revision: 9, snapshot_at: '2026-12-18T07:44:00.000Z',
+    ranges: [
+        { from: '2026-12-18T07:39:00.000Z', to: '2026-12-18T07:40:20.000Z', from_ms: 120000, to_ms: 200000 },
+        { from: '2026-12-18T07:40:50.000Z', to: '2026-12-18T07:41:20.000Z', from_ms: 230000, to_ms: 260000 },
+    ],
+    gaps: [{ from_ms: 200000, to_ms: 230000, reason: 'unavailable' }],
+    markers: [
+        { id: 'first', at_ms: 190000, kind: 'chapter' },
+        { id: 'gap', at_ms: 215000, kind: 'chapter' },
+        { id: 'second', at_ms: 235000, kind: 'chapter' },
+    ],
+});
+const splitTranscript = { language: 'en', segments: [
+    { start_ms: 182000, end_ms: 195000, text: 'first range' },
+    { start_ms: 205000, end_ms: 215000, text: 'gap only' },
+    { start_ms: 232000, end_ms: 238000, text: 'second range' },
+] };
+
+(async () => {
+    let owners = 0, snapshots = 0, transcriptOptions = null;
+    const reads = { get: async (actor, id) => { assert.strictEqual(actor, OWNER); assert.strictEqual(id, OBJECT_ID); owners++; } };
+    const tool = createTimelineRangeTool({
+        reads,
+        timeline: {
+            snapshot: async () => { throw new Error('the write path must not be used'); },
+            snapshotReadOnly: async (id, principal) => {
+                snapshots++;
+                assert.strictEqual(id, OBJECT_ID);
+                assert.deepStrictEqual(principal, { type: 'user', subject: OWNER, key: OWNER, staff: false });
+                return splitSnapshot();
+            },
+        },
+        transcript: { get: async (id, principal, options) => { transcriptOptions = { id, principal, options }; return splitTranscript; } },
+    });
+
+    const out = await tool.run({ object_id: OBJECT_ID, from: '2026-12-18T07:40:00Z', to: '2026-12-18T07:41:00Z' }, { actor: OWNER, authorization: 'Bearer owner-token' });
+    assert.strictEqual(out.from, '2026-12-18T07:40:00.000Z');
+    assert.strictEqual(out.to, '2026-12-18T07:41:00.000Z');
+    assert.strictEqual(out.revision, 9);
+    assert.deepStrictEqual(out.overlaps.map((o) => [o.from_ms, o.to_ms]), [[180000, 200000], [230000, 240000]]);
+    assert.deepStrictEqual(out.markers.map((m) => [m.id, m.at]), [
+        ['first', '2026-12-18T07:40:10.000Z'], ['second', '2026-12-18T07:40:55.000Z'],
+    ]);
+    assert.deepStrictEqual(out.transcript.segments.map((s) => s.text), ['first range', 'second range']);
+    assert.strictEqual(owners, 2, 'ownership is checked before and after the final read');
+    assert.strictEqual(snapshots, 1);
+    assert.strictEqual(transcriptOptions.options.authorization, 'Bearer owner-token');
+
+    const epoch = await tool.run({ object_id: OBJECT_ID, from: Date.parse('2026-12-18T07:40:00Z'), to: Date.parse('2026-12-18T07:41:00Z') }, { actor: OWNER });
+    assert.strictEqual(epoch.from, '2026-12-18T07:40:00.000Z');
+
+    const belowNoTranscript = createTimelineRangeTool({ reads, timeline: { snapshotReadOnly: async () => splitSnapshot() },
+        transcript: { get: async () => { throw Object.assign(new Error('gone'), { status: 404 }); } } });
+    const soft = await belowNoTranscript.run({ object_id: OBJECT_ID, from: '2026-12-18T07:40:00Z', to: '2026-12-18T07:41:00Z' }, { actor: OWNER });
+    assert.strictEqual(soft.transcript, null);
+    assert.strictEqual(soft.transcript_unavailable, true);
+
+    const noOverlap = createTimelineRangeTool({ reads, timeline: { snapshotReadOnly: async () => splitSnapshot() },
+        transcript: { get: async () => { throw Error('must not be called without verified overlap'); } } });
+    const empty = await noOverlap.run({ object_id: OBJECT_ID, from: '2026-12-18T07:40:30Z', to: '2026-12-18T07:40:40Z' }, { actor: OWNER });
+    assert.deepStrictEqual(empty.overlaps, []);
+    assert.deepStrictEqual(empty.markers, []);
+    assert.strictEqual(empty.transcript, null);
+
+    // Range endpoints clamp a one-ms wall/elapsed rounding difference instead of dropping the whole verified range.
+    const roundedTool = createTimelineRangeTool({ reads, timeline: { snapshotReadOnly: async () => ({
+        ...splitSnapshot(), ranges: [{ from: '2026-12-18T07:39:00.000Z', to: '2026-12-18T07:40:30.001Z', from_ms: 120000, to_ms: 210000 }],
+        markers: [{ id: 'edge', at_ms: 190000, kind: 'restart' }],
+    }) }, transcript: { get: async () => ({ language: 'en', segments: [] }) } });
+    const rounded = await roundedTool.run({ object_id: OBJECT_ID, from: '2026-12-18T07:40:00Z', to: '2026-12-18T07:41:00Z' }, { actor: OWNER });
+    assert.deepStrictEqual(rounded.overlaps.map((o) => [o.from_ms, o.to_ms]), [[180000, 210000]]);
+    assert.deepStrictEqual(rounded.markers.map((m) => m.id), ['edge']);
+
+    for (const args of [
+        { object_id: OBJECT_ID, from: '2026-12-18T07:41:00Z', to: '2026-12-18T07:41:00Z' },
+        { object_id: OBJECT_ID, from: '2026-12-18T07:41:00Z', to: '2026-12-18T07:40:00Z' },
+        { object_id: OBJECT_ID, from: '2026-12-18T07:40:00Z', to: '2026-12-19T07:40:01Z' },
+        { object_id: OBJECT_ID, from: '2026-02-30T07:40:00Z', to: '2026-12-18T07:41:00Z' },
+        { object_id: 'bad', from: '2026-12-18T07:40:00Z', to: '2026-12-18T07:41:00Z' },
+    ]) await assert.rejects(() => tool.run(args, { actor: OWNER }), (err) => err.mcpMessage === 'Invalid tool arguments');
+
+    let revoked = false;
+    const race = createTimelineRangeTool({
+        reads: { get: async () => { if (revoked) throw Object.assign(new Error('revoked'), { status: 404 }); } },
+        timeline: { snapshotReadOnly: async () => splitSnapshot() },
+        transcript: { get: async () => { revoked = true; return { language: 'en', segments: [] }; } },
+    });
+    await assert.rejects(() => race.run({ object_id: OBJECT_ID, from: '2026-12-18T07:40:00Z', to: '2026-12-18T07:41:00Z' }, { actor: OWNER }),
+        (err) => err.status === 404 && err.mcpMessage === 'Media object not found');
+
+    // MCP advertises and calls the range tool through the broadcast read route.
+    const app = express();
+    app.use(express.json());
+    app.use(createRoutes({
+        verify: async (token) => token === 'owner-token' ? { sub: OWNER, subject_id: OWNER, aud: ['openvibe.media'] } : null,
+        origin: 'https://media.example', enabled: true,
+        service: { list: async () => ({ broadcasts: [] }), get: async () => ({}), parts: async () => ({}), events: async () => ({}) },
+        extraTools: [tool],
+    }));
+    const server = http.createServer(app);
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const base = 'http://127.0.0.1:' + server.address().port;
+    try {
+        const listed = await fetch(base + '/mcp/broadcasts', { method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }) }).then((r) => r.json());
+        assert.ok(listed.result.tools.some((t) => t.name === 'media.timeline.range'));
+        const called = await fetch(base + '/mcp/broadcasts', { method: 'POST', headers: { 'content-type': 'application/json', Authorization: 'Bearer owner-token' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'media.timeline.range',
+                arguments: { object_id: OBJECT_ID, from: '2026-12-18T07:40:00Z', to: '2026-12-18T07:41:00Z' } } }) }).then((r) => r.json());
+        assert.strictEqual(called.result.isError, undefined);
+        assert.deepStrictEqual(called.result.structuredContent.markers.map((m) => m.id), ['first', 'second']);
+    } finally { await new Promise((r) => server.close(r)); }
+
+    console.log('broadcast timeline range tool: overlaps, markers, transcript, clamping, ownership recheck and MCP pass');
+})().catch((err) => { console.error(err.stack || err); process.exit(1); });

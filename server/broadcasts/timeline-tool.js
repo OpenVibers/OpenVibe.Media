@@ -206,4 +206,149 @@ function createTimelineAtTool({ timeline, transcript, reads } = {}) {
         inputSchema, annotations, run };
 }
 
-module.exports = { createTimelineAtTool, inputSchema };
+
+const RANGE_MAX_MS = 24 * 60 * 60 * 1000;
+const rangeInputSchema = { type: 'object', additionalProperties: false, required: ['object_id', 'from', 'to'], properties: {
+    object_id: { type: 'string', pattern: OBJECT.source },
+    from: { anyOf: [
+        { type: 'string', format: 'date-time', pattern: RFC3339.source },
+        { type: 'integer', minimum: 0, maximum: MAX_DATE_MS },
+    ] },
+    to: { anyOf: [
+        { type: 'string', format: 'date-time', pattern: RFC3339.source },
+        { type: 'integer', minimum: 0, maximum: MAX_DATE_MS },
+    ] },
+} };
+
+function parseBound(value, label) {
+    if (Number.isSafeInteger(value) && value >= 0 && value <= MAX_DATE_MS) return value;
+    if (typeof value === 'string') {
+        const ms = parseInstant(value, { min: 0, max: MAX_DATE_MS });
+        if (ms != null) return ms;
+    }
+    throw invalid(`Expected ${label} as an RFC 3339 instant or epoch milliseconds`);
+}
+
+async function assertBroadcastOwner(reads, context, objectId) {
+    if (!reads || typeof reads.get !== 'function') {
+        const err = new Error('Verified broadcast data is unavailable');
+        err.status = 503;
+        err.mcpMessage = 'Verified broadcast data is unavailable';
+        throw err;
+    }
+    try {
+        await reads.get(context.actor, objectId);
+    } catch (err) {
+        const status = err?.status === 404 ? 404 : err?.status === 400 ? 400 : 503;
+        const out = new Error(status === 404 ? 'Media object not found' : 'Verified broadcast data is unavailable');
+        out.status = status;
+        out.mcpMessage = status === 404 ? 'Media object not found'
+            : status === 400 ? 'Invalid tool arguments' : 'Verified broadcast data is unavailable';
+        throw out;
+    }
+}
+
+function createTimelineRangeTool({ timeline, transcript, reads } = {}) {
+    async function run(args, context = {}) {
+        if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalid('Expected tool arguments');
+        const objectId = String(args.object_id || '');
+        if (!OBJECT.test(objectId)) throw invalid('Expected a canonical media object ID');
+        const fromMs = parseBound(args.from, 'from');
+        const toMs = parseBound(args.to, 'to');
+        if (toMs <= fromMs) throw invalid('to must be after from');
+        if (toMs - fromMs > RANGE_MAX_MS) throw invalid('The range must be at most 24 hours');
+        await assertBroadcastOwner(reads, context, objectId);
+        const principal = { type: 'user', subject: context.actor, key: context.actor, staff: false };
+        let snap;
+        try {
+            if (!timeline || typeof timeline.snapshotReadOnly !== 'function') {
+                const err = new Error('Verified timeline data is unavailable');
+                err.status = 503;
+                throw err;
+            }
+            snap = await timeline.snapshotReadOnly(objectId, principal);
+        } catch (err) {
+            const status = err?.status === 404 ? 404 : err?.status === 400 ? 400 : 503;
+            const out = new Error(status === 404 ? 'Media object not found' : 'Verified broadcast data is unavailable');
+            out.status = status;
+            out.mcpMessage = status === 404 ? 'Media object not found'
+                : status === 400 ? 'Invalid tool arguments' : 'Verified broadcast data is unavailable';
+            throw out;
+        }
+        const parsed = [];
+        for (const r of Array.isArray(snap.ranges) ? snap.ranges : []) {
+            const p = parseRange(r);
+            if (p) parsed.push(p);
+        }
+        const overlaps = [];
+        for (const p of parsed) {
+            const ws = Math.max(p.wf, fromMs);
+            const we = Math.min(p.wt, toMs);
+            if (we <= ws) continue;
+            const dFrom = ws - p.wf, dTo = we - p.wf;
+            if (!Number.isSafeInteger(dFrom) || !Number.isSafeInteger(dTo)) continue;
+            const rawFrom = p.ef + dFrom, rawTo = p.ef + dTo;
+            if (!Number.isFinite(rawFrom) || !Number.isFinite(rawTo)) continue;
+            const fromElapsed = Math.min(p.et, Math.max(p.ef, rawFrom));
+            const toElapsed = Math.min(p.et, Math.max(p.ef, rawTo));
+            if (!Number.isSafeInteger(fromElapsed) || !Number.isSafeInteger(toElapsed) || toElapsed <= fromElapsed) continue;
+            overlaps.push({ ref: p.ref, wf: p.wf, ef: p.ef, from_ms: fromElapsed, to_ms: toElapsed, wall_from: ws, wall_to: we });
+        }
+        overlaps.sort((a, b) => a.wall_from - b.wall_from || a.from_ms - b.from_ms);
+        const markerMap = new Map();
+        for (const raw of Array.isArray(snap.markers) ? snap.markers : []) {
+            if (!raw || typeof raw !== 'object') continue;
+            const at = Number(raw.at_ms);
+            if (!Number.isSafeInteger(at)) continue;
+            const piece = overlaps.find((o) => at >= o.from_ms && at < o.to_ms);
+            if (!piece) continue;
+            const wallMs = piece.wf + (at - piece.ef);
+            if (!Number.isSafeInteger(wallMs) || Math.abs(wallMs) > MAX_DATE_MS) continue;
+            const atIso = iso(wallMs);
+            if (!atIso) continue;
+            const key = raw.id != null ? 'id:' + String(raw.id) : `at:${at}:${String(raw.kind || '')}`;
+            if (markerMap.has(key)) continue;
+            markerMap.set(key, { id: raw.id, kind: raw.kind, at_ms: at, at: atIso });
+        }
+        const markers = [...markerMap.values()].sort((a, b) => a.at_ms - b.at_ms
+            || (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0));
+        let transcriptDoc = null;
+        let transcriptUnavailable = false;
+        if (overlaps.length) {
+            if (transcript && typeof transcript.get === 'function') {
+                try {
+                    const doc = await transcript.get(objectId, principal, {
+                        authorization: context.authorization || null, viewer: null,
+                    });
+                    const seen = new Set();
+                    const segments = [];
+                    for (const seg of Array.isArray(doc?.segments) ? doc.segments : []) {
+                        if (!seg || typeof seg !== 'object') continue;
+                        const start = Number(seg.start_ms), end = Number(seg.end_ms);
+                        if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+                        if (!overlaps.some((o) => end >= o.from_ms && start < o.to_ms)) continue;
+                        const text = String(seg.text ?? '');
+                        const key = `${start}:${end}:${seg.speaker ?? ''}:${text}`;
+                        if (seen.has(key)) continue;
+                        seen.add(key);
+                        segments.push({ start_ms: start, end_ms: end, text,
+                            ...(seg.speaker != null ? { speaker: seg.speaker } : {}) });
+                    }
+                    segments.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+                    transcriptDoc = { language: doc?.language ?? null, segments: segments.slice(0, 500) };
+                } catch { transcriptUnavailable = true; }
+            } else transcriptUnavailable = true;
+        }
+        await assertBroadcastOwner(reads, context, objectId);
+        return { object_id: snap.object_id || objectId, revision: snap.revision, snapshot_at: snap.snapshot_at,
+            from: iso(fromMs), to: iso(toMs),
+            overlaps: overlaps.map((o) => ({ range: o.ref, from_ms: o.from_ms, to_ms: o.to_ms,
+                from: iso(o.wall_from), to: iso(o.wall_to) })),
+            markers, transcript: transcriptDoc, ...(transcriptUnavailable ? { transcript_unavailable: true } : {}) };
+    }
+    return { name: 'media.timeline.range', description: 'What happened in one of your broadcasts between two wall-clock times: verified markers and transcript across every overlapping verified range without crossing gaps (at most 24 hours).',
+        inputSchema: rangeInputSchema, annotations, run };
+}
+
+
+module.exports = { createTimelineAtTool, inputSchema, createTimelineRangeTool, rangeInputSchema };

@@ -368,9 +368,14 @@ const ready = (async () => {
             transcript: transcriptEnabled ? transcriptService : null,
             reads: broadcastService,
         });
+        const timelineRange = require('./broadcasts/timeline-tool').createTimelineRangeTool({
+            timeline: timeline.service,
+            transcript: transcriptEnabled ? transcriptService : null,
+            reads: broadcastService,
+        });
         app.use(broadcastReads.createRoutes({ verify: userAuthClient.verify, delegatedVerify: userAuthClient.verifyDelegated,
             origin: new URL(config.publicUrl).origin, enabled: broadcastReads.enabledBy(process.env),
-            service: broadcastService, eventSecret, extraTools: [timelineAt] }));
+            service: broadcastService, eventSecret, extraTools: [timelineAt, timelineRange] }));
     }
     app.use('/api/v1/:app/clips', require('./vod/clips-routes'));
     app.use('/api/v1/:app/files', require('./files/routes'));
