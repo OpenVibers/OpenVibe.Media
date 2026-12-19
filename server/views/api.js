@@ -48,41 +48,31 @@ const express = require('express');
 const views = require('./unified');
 const auth = require('../auth');
 
-/** Who is asking: { service, subject, admin }. A bad or missing token is a member of the public, never an error. */
+/** A missing or invalid credential is public. Verified non-service principals are not people or recorders. */
 async function callerOf(req) {
     const m = /^Bearer ([A-Za-z0-9._~+/=-]{10,4096})$/.exec(String(req.get('authorization') || ''));
-    const anon = { service: false, subject: null, admin: false };
+    const anon = { service: false, subject: null, admin: false, readOnly: false };
     if (!m) return anon;
     try {
-        const claims = await auth.verifyServiceToken(m[1]);
-        if (claims) {
-            const app = auth.isAppPrincipal(claims);
-            return { service: true, subject: null, admin: false, claims, app, namespaces: app ? auth.grantedNamespaces(claims) : [] };
+        const verified = await auth.verifyServiceTokenResult(m[1]);
+        // The verifier has authenticated the token before returning this refusal. Never opt sandbox
+        // credentials in or let an authenticated project silently fall through to the anonymous write path.
+        if (verified.code === 'token.sandbox_refused') return { ...anon, readOnly: true };
+        if (verified.ok) {
+            const { claims } = verified;
+            if (claims.actor_type === 'service' && /^svc:/.test(claims.sub)) return { ...anon, service: true, claims };
+            return { ...anon, readOnly: true };
         }
     } catch { /* a person, maybe */ }
-    try { const who = await auth.viewerOf(m[1]); if (who) return { service: false, subject: who.subject, admin: who.admin }; } catch { /* */ }
+    try { const who = await auth.viewerOf(m[1]); if (who) return { ...anon, subject: who.subject, admin: who.admin }; } catch { /* */ }
     return anon;
 }
-/** A first-party service only: a developer-app principal never has the service's authority. */
-const isFirstParty = (caller) => !!(caller && caller.service && !caller.app);
-/** Admins and first-party services may read every real number; an app reads only its own public views. */
-const isPrivileged = (caller) => !!(caller && (caller.admin || isFirstParty(caller)));
-/** Does a granted namespace list cover this view ref's service? Exact ids and the project wildcard app.<id>.* match. */
-function namespaceAllows(nsList, service) {
-    if (!Array.isArray(nsList) || !service) return false;
-    return nsList.some((raw) => {
-        const ns = String(raw || '').trim();
-        if (!ns) return false;
-        if (ns === service) return true;
-        if (!ns.endsWith('.*')) return false;
-        const prefix = ns.slice(0, -2);
-        return service === prefix || String(service).startsWith(prefix + '.');
-    });
-}
+/** Admins and first-party services may read real numbers, subject to the separate Wiki gate. */
+const isPrivileged = (caller) => !!(caller && (caller.admin || caller.service));
 const wantsReal = (req) => req.query.real === '1' || req.query.real === 'true';
 /** A Wiki-owned ref: real numbers are gated to Media's trusted svc:wiki service (or an admin), never client creator data. */
 const isWikiRef = (ref) => !!ref && ref.service === 'wiki';
-const isWikiService = (caller) => !!(isFirstParty(caller) && caller.claims && String(caller.claims.sub || '') === 'svc:wiki');
+const isWikiService = (caller) => !!(caller?.service && caller.claims && String(caller.claims.sub || '') === 'svc:wiki');
 /** Whether this caller reads an item's real numbers, given the item's stored creator and ref. */
 const realReader = (caller) => (creator, ref) => {
     if (isWikiRef(ref)) return isWikiService(caller) || !!(caller && caller.admin);
@@ -112,17 +102,19 @@ router.post('/', async (req, res) => {
     if (!list || !list.length) return res.status(400).json({ error: 'Send { events: [ … ] } with at least one view', code: 'views.batch_size' });
     if (list.length > views.MAX_BATCH) return res.status(400).json({ error: `At most ${views.MAX_BATCH} views in one call`, code: 'views.batch_size' });
     const caller = await callerOf(req);
+    if (caller.readOnly) {
+        return res.json({ results: list.map(() => ({ accepted: false, counted: false, engaged: false, public: false, reason: 'principal' })) });
+    }
     // Only a first-party service holding media.views.record exactly may record for the person it acted
     // for (an event's subject): never a developer-app token (verifyServiceToken accepts those too), never
     // a person's token (that path is service:false), and no wildcard grant counts for another person's name.
     // The namespaces the token may assert people in (its ns claim, from the grant's namespaces):
     // record() honors an event's subject only when the event's ref service is one of them, so
     // Community's record grant (ns ['community']) can never assert people on another site's refs.
-    const canActFor = !!(isFirstParty(caller) && caller.claims
+    const canActFor = !!(caller.service && caller.claims
         && Array.isArray(caller.claims.cap) && caller.claims.cap.includes('media.views.record'));
     const actForNamespaces = canActFor ? (Array.isArray(caller.claims.ns) ? caller.claims.ns : []) : null;
-    const namespaces = caller.app ? (Array.isArray(caller.namespaces) ? caller.namespaces : []) : null;
-    const out = await views.record(list, { req, service: isFirstParty(caller), actForNamespaces, namespaces });
+    const out = await views.record(list, { req, service: caller.service, actForNamespaces });
     if (out.error) return res.status(400).json({ error: 'At most 20 views in one call', code: out.error });
     return res.json(out);
 });

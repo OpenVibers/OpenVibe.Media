@@ -434,19 +434,6 @@ function botName(ua) {
     return k ? k[1].slice(0, 40) : 'bot';
 }
 
-/** Whether a granted namespace list covers this event's service: exact ids or the project wildcard app.<id>.*. */
-function namespaceAllows(nsList, service) {
-    if (!Array.isArray(nsList) || !service) return false;
-    return nsList.some((raw) => {
-        const ns = String(raw || '').trim();
-        if (!ns) return false;
-        if (ns === service) return true;
-        if (!ns.endsWith('.*')) return false;
-        const prefix = ns.slice(0, -2);
-        return service === prefix || String(service).startsWith(prefix + '.');
-    });
-}
-
 /**
  * Record a batch of raw events. → { results: [{ accepted, counted, engaged, public, reason? }] }
  * Invalid events are refused one by one; a caller never learns whether an item exists. A bot's events add to the
@@ -455,7 +442,7 @@ function namespaceAllows(nsList, service) {
  * from such a service holding media.views.record for the event ref's own namespace (`actForNamespaces`,
  * the caller token's ns claim; the API checks the cap, record() checks the namespace per event).
  */
-async function record(rawEvents, { req, now = Date.now(), service = false, actForNamespaces = null, namespaces = null } = {}) {
+async function record(rawEvents, { req, now = Date.now(), service = false, actForNamespaces = null } = {}) {
     const list = Array.isArray(rawEvents) ? rawEvents : [rawEvents];
     if (!list.length || list.length > MAX_BATCH) return { error: 'views.batch_size' };
     const ua = String((req && req.get('user-agent')) || '');
@@ -468,10 +455,6 @@ async function record(rawEvents, { req, now = Date.now(), service = false, actFo
         const v = normalizeEvent(raw);
         if (!v.ok) { results.push({ accepted: false, counted: false, engaged: false, public: false, reason: v.error }); continue; }
         try {
-            if (namespaces && !namespaceAllows(namespaces, v.event.ref.service)) {
-                results.push({ accepted: false, counted: false, engaged: false, public: false, reason: 'namespace' });
-                continue;
-            }
             if (v.event.how === 'bot') {
                 if (!service) { results.push({ accepted: false, counted: false, engaged: false, public: false, reason: 'how' }); continue; }
                 results.push({ accepted: true, ...(await recordBot(v.event.ref, v.event.agent || 'bot', now)) });
