@@ -343,7 +343,8 @@ const ready = (async () => {
     // On-demand WebP frame evidence for completed Media video objects (VODs, clips, native videos). Active live
     // recordings and live DVR asset leaves call next() so the live timeline frame routes mounted just below take them
     // first and hover previews keep working.
-    app.use(require('./frames/routes').createRoutes({ enabled: !drill.enabled }));
+    const frameService = require('./frames/service').createFrameService();
+    app.use(require('./frames/routes').createRoutes({ service: frameService, enabled: !drill.enabled }));
     const timeline = require('./timelines/runtime').createRuntime({
         config, recorder: require('./vod/recorder'),
         enabled: !drill.enabled && process.env.MEDIA_TIMELINE_ENABLED === '1',
@@ -382,6 +383,7 @@ const ready = (async () => {
             transcript: transcriptEnabled ? transcriptService : null,
             reads: broadcastService,
         }));
+        extraTools.push(...require('./broadcasts/frame-tool').createFrameTools({ frames: frameService, reads: broadcastService }));
         app.use(broadcastReads.createRoutes({ verify: userAuthClient.verify, delegatedVerify: userAuthClient.verifyDelegated,
             origin: new URL(config.publicUrl).origin, enabled: broadcastReads.enabledBy(process.env),
             service: broadcastService, eventSecret, extraTools }));

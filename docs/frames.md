@@ -26,7 +26,8 @@ disk entry count, prunes oldest entries first, and coalesces duplicate rebuild p
 pre-sampling job.
 
 The SDK's deployed frame surface is `sdk.frames(objectId).at()`, `.strip()` and `.search()` (the routes above),
-documented in `docs/on-demand-frames.md` and `docs/frame-search.md`. Describe-this-frame, activity scores, CLIP
-visual search and frame MCP tools are not deployed, so clients should not build against them. The wire details,
-failure outcomes and cache limits for the current on-demand route live in those pages; this page is the cross-media
-overview for agents and API users.
+documented in `docs/on-demand-frames.md` and `docs/frame-search.md`. The Media MCP server also exposes read-only
+`media.frame.at` and `media.frame.strip` tools for completed broadcasts, with the same access and active-recording
+rules as these cold routes. Describe-this-frame, activity scores, CLIP visual search and scene webhooks are not
+deployed, so clients should not build against them. The wire details, failure outcomes and cache limits for the
+current on-demand route live in those pages; this page is the cross-media overview for agents and API users.
