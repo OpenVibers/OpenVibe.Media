@@ -4,12 +4,13 @@ const express = require('express');
 const { http } = require('openvibe-contracts');
 const access = require('../timelines/access');
 const { createFrameService, normalizeFormat } = require('./service');
+const { searchFrames } = require('./search');
 
 const AT_MS = /^(0|[1-9][0-9]{0,15})$/;
 // The live DVR timeline handler's own opaque asset leaves (server/timelines/frames.js) are not cold frame leaves.
 const LIVE_ASSET = /^[fs]-[a-f0-9]{40}\.webp$/;
 
-function createRoutes({ service = createFrameService(), authenticate = access.authenticate, enabled = !require('../drill').enabled } = {}) {
+function createRoutes({ service = createFrameService(), authenticate = access.authenticate, enabled = !require('../drill').enabled, searchIndex = null } = {}) {
     const root = express.Router();
     if (!enabled) return root;
     const router = express.Router();
@@ -20,6 +21,7 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         if (err && err.status === 400) return http.sendProblem(res, 400, err.code || 'frames.invalid_request', { detail: err.message || 'Invalid frame request' });
         if (err && err.status === 403) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Frame not found' });
         if (err && err.status === 404) return http.sendProblem(res, 404, err.code || 'resource.not_found', { detail: err.message || 'Frame not found' });
+        if (err && err.status === 409) return http.sendProblem(res, 409, err.code || 'frames.cursor_stale', { detail: err.message || 'The search cursor is stale' });
         if (err && err.status === 410) return http.sendProblem(res, 410, err.code || 'frames.vod_gone', { detail: err.message || 'The source video is gone' });
         if (err && err.status === 429) { res.set('Retry-After', '5'); return http.sendProblem(res, 429, err.code || 'frames.busy', { detail: err.message || 'Frame rebuild queue is busy' }); }
         if (err && err.status === 503) return http.sendProblem(res, 503, err.code || 'frames.unavailable', { detail: err.message || 'Frame is unavailable' });
@@ -51,6 +53,13 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         const n = Number(raw);
         return Number.isSafeInteger(n) ? n : null;
     };
+    router.post('/:objectId/search', wrap(async (req, res, next) => {
+        const actor = await authenticate(req);
+        const out = await searchFrames({ service, searchIndex }, req.params.objectId, req.body, actor);
+        if (out && out.active) return next();
+        if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
+        return res.json(out);
+    }));
     router.get('/:objectId', wrap(async (req, res, next) => {
         const at = badAt(req, res, next);
         if (at == null) return;
