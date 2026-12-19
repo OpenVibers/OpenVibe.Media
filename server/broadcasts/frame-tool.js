@@ -40,21 +40,49 @@ function activeError() {
     return out;
 }
 
-async function requireBroadcastOwner(reads, context, objectId) {
+function notFoundError() {
+    const out = new Error('Broadcast not found'); out.status = 404; out.mcpMessage = out.message; return out;
+}
+
+// A frame tool caller must own the Media object. Ended broadcasts use the verified read service (including its
+// revocation checks); a completed upload, VOD or clip that is not a broadcast falls back to the canonical object
+// owner, never opening another person's media just because it has no media_broadcasts row.
+async function requireObjectOwner(reads, objects, context, objectId) {
     if (!reads || typeof reads.get !== 'function') {
         const out = new Error('Verified broadcast data is unavailable'); out.status = 503; out.mcpMessage = out.message; throw out;
     }
-    let snapshot;
-    try { snapshot = await reads.get(context.actor, objectId); }
-    catch (err) {
-        const status = err && err.status === 404 ? 404 : err && err.status === 400 ? 400 : 503;
-        const message = status === 404 ? 'Broadcast not found' : status === 400 ? 'Invalid tool arguments' : 'Verified broadcast data is unavailable';
-        const out = new Error(message); out.status = status; out.mcpMessage = message; throw out;
+    try {
+        const snapshot = await reads.get(context.actor, objectId);
+        if (!snapshot || !snapshot.lifecycle || snapshot.lifecycle.state !== 'ended') {
+            const out = new Error('Broadcast has not ended yet'); out.status = 503; out.mcpMessage = out.message; throw out;
+        }
+        return snapshot;
+    } catch (err) {
+        if (err && err.status === 503) throw err;
+        if (err && err.status === 400) {
+            const out = new Error('Invalid tool arguments'); out.status = 400; out.mcpMessage = out.message; throw out;
+        }
+        if (!err || err.status !== 404) {
+            const out = new Error('Verified broadcast data is unavailable'); out.status = 503; out.mcpMessage = out.message; throw out;
+        }
     }
-    if (!snapshot || !snapshot.lifecycle || snapshot.lifecycle.state !== 'ended') {
-        const out = new Error('Broadcast has not ended yet'); out.status = 503; out.mcpMessage = out.message; throw out;
+    // A 404 from the broadcast read can mean revoked or not owned, not merely absent. Only fall back to the canonical
+    // object owner when the read service confirms this object has no media_broadcasts row at all; otherwise fail
+    // closed, including on an unavailable confirmation or a database lookup failure.
+    if (typeof reads.isBroadcast !== 'function') throw notFoundError();
+    let broadcast;
+    try { broadcast = await reads.isBroadcast(objectId); }
+    catch {
+        const out = new Error('Verified broadcast data is unavailable'); out.status = 503; out.mcpMessage = out.message; throw out;
     }
-    return snapshot;
+    if (broadcast) throw notFoundError();
+    if (!objects || typeof objects.getObject !== 'function') throw notFoundError();
+    let obj;
+    try { obj = await objects.getObject(objectId); } catch { throw notFoundError(); }
+    if (!obj || obj.owner_subject !== context.actor || obj.lifecycle_status !== 'ready'
+        || ['pending', 'hidden', 'quarantined', 'rejected'].includes(obj.review_status)
+        || ['minor_sexual', 'sex_acts'].includes(obj.review_category)) throw notFoundError();
+    return { object_id: obj.id, lifecycle: { state: 'ready' } };
 }
 
 function objectIdOf(args) {
@@ -102,7 +130,7 @@ const searchSchema = {
     },
 };
 
-function createFrameTools({ frames, reads } = {}) {
+function createFrameTools({ frames, reads, objects } = {}) {
     async function runAt(args, context = {}) {
         if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalid('Expected tool arguments');
         const objectId = objectIdOf(args);
@@ -111,13 +139,13 @@ function createFrameTools({ frames, reads } = {}) {
         if (!frames || typeof frames.frameAt !== 'function') {
             const err = new Error('Frame data is unavailable'); err.status = 503; err.mcpMessage = err.message; throw err;
         }
-        await requireBroadcastOwner(reads, context, objectId);
+        await requireObjectOwner(reads, objects, context, objectId);
         const principal = { type: 'user', subject: context.actor, key: context.actor, staff: false };
         let out;
         try {
             out = await frames.frameAt(objectId, args.at_ms, principal, { format });
             if (out && out.active) throw activeError();
-            await requireBroadcastOwner(reads, context, objectId);
+            await requireObjectOwner(reads, objects, context, objectId);
         } catch (err) {
             if (err && err.status && err.mcpMessage) throw err;
             throw frameError(err);
@@ -138,13 +166,13 @@ function createFrameTools({ frames, reads } = {}) {
         if (!frames || typeof frames.frameStrip !== 'function') {
             const err = new Error('Frame data is unavailable'); err.status = 503; err.mcpMessage = err.message; throw err;
         }
-        await requireBroadcastOwner(reads, context, objectId);
+        await requireObjectOwner(reads, objects, context, objectId);
         const principal = { type: 'user', subject: context.actor, key: context.actor, staff: false };
         let out;
         try {
             out = await frames.frameStrip(objectId, args.from_ms, args.to_ms, principal, { limit });
             if (out && out.active) throw activeError();
-            await requireBroadcastOwner(reads, context, objectId);
+            await requireObjectOwner(reads, objects, context, objectId);
         } catch (err) {
             if (out && typeof out.release === 'function') { try { out.release(); } catch { /* best effort */ } }
             if (err && err.status && err.mcpMessage) throw err;
@@ -172,7 +200,7 @@ function createFrameTools({ frames, reads } = {}) {
         if (!frames || typeof frames.frameSearch !== 'function') {
             const err = new Error('Frame data is unavailable'); err.status = 503; err.mcpMessage = err.message; throw err;
         }
-        await requireBroadcastOwner(reads, context, objectId);
+        await requireObjectOwner(reads, objects, context, objectId);
         const principal = { type: 'user', subject: context.actor, key: context.actor, staff: false };
         const request = { from_ms: args.from_ms, to_ms: args.to_ms, query: args.query, limit };
         if (args.cursor !== undefined) request.cursor = args.cursor;
@@ -180,7 +208,7 @@ function createFrameTools({ frames, reads } = {}) {
         try {
             out = await frames.frameSearch(objectId, request, principal);
             if (out && out.active) throw activeError();
-            await requireBroadcastOwner(reads, context, objectId);
+            await requireObjectOwner(reads, objects, context, objectId);
         } catch (err) {
             if (out && typeof out.release === 'function') { try { out.release(); } catch { /* best effort */ } }
             if (err && err.status && err.mcpMessage) throw err;

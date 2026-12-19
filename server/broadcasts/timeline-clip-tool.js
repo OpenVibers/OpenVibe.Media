@@ -30,8 +30,8 @@ function parseUtc(text) {
     return ms;
 }
 
-function createTimelineClipTool({ reads, clip, publishReady = true } = {}) {
-    async function requireOwner(context, objectId) {
+function ownerCheck(reads) {
+    return async function requireOwner(context, objectId) {
         if (!reads || typeof reads.get !== 'function') {
             const err = new Error('Verified broadcast data is unavailable');
             err.status = 503;
@@ -48,7 +48,11 @@ function createTimelineClipTool({ reads, clip, publishReady = true } = {}) {
                 : status === 400 ? 'Invalid tool arguments' : 'Verified broadcast data is unavailable';
             throw out;
         }
-    }
+    };
+}
+
+function createTimelineClipTool({ reads, clip, publishReady = true } = {}) {
+    const requireOwner = ownerCheck(reads);
 
     async function run(args, context = {}) {
         if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalid();
@@ -119,4 +123,47 @@ function createTimelineClipTool({ reads, clip, publishReady = true } = {}) {
         inputSchema, annotations, run };
 }
 
-module.exports = { createTimelineClipTool, inputSchema };
+const statusInputSchema = { type: 'object', additionalProperties: false, required: ['clip_object_id'], properties: {
+    clip_object_id: { type: 'string', pattern: OBJECT.source },
+} };
+const statusAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+
+function createTimelineClipStatusTool({ reads, clip } = {}) {
+    const requireOwner = ownerCheck(reads);
+    async function run(args, context = {}) {
+        if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalid();
+        if (Object.keys(args).some((key) => key !== 'clip_object_id')) throw invalid();
+        if (typeof args.clip_object_id !== 'string' || !OBJECT.test(args.clip_object_id)) throw invalid();
+        const clipObjectId = args.clip_object_id;
+        if (!clip || typeof clip.read !== 'function') {
+            const err = new Error('Timeline clip is unavailable');
+            err.status = 503;
+            err.mcpMessage = 'Timeline clip is unavailable';
+            throw err;
+        }
+        const principal = { type: 'user', authority: 'user', requiresBroadcast: true,
+            subject: context.actor, key: context.actor, staff: false };
+        try {
+            const receipt = await clip.read({ clipObjectId, principal });
+            // A revoked or transferred broadcast can still have a stored receipt: recheck current owner access
+            // before returning it (same current-authority check as the clip request tool).
+            await requireOwner(context, receipt.object_id);
+            return receipt;
+        } catch (err) {
+            const status = err?.status;
+            const message = status === 400 ? 'Invalid tool arguments'
+                : status === 401 ? 'A verified owner token is required'
+                    : status === 404 || status === 403 ? 'Clip not found'
+                        : 'Timeline clip is unavailable';
+            const out = new Error(message);
+            out.status = status || 503;
+            out.mcpMessage = message;
+            throw out;
+        }
+    }
+    return { name: 'media.timeline.clip.status',
+        description: 'Read the publication status and verified bounds of one of your timeline clips.',
+        inputSchema: statusInputSchema, annotations: statusAnnotations, run };
+}
+
+module.exports = { createTimelineClipTool, inputSchema, createTimelineClipStatusTool, statusInputSchema };

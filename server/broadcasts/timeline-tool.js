@@ -390,4 +390,55 @@ function createTimelineRangeTool({ timeline, transcript, reads } = {}) {
 }
 
 
-module.exports = { createTimelineAtTool, inputSchema, createTimelineRangeTool, rangeInputSchema };
+const snapshotInputSchema = { type: 'object', additionalProperties: false, required: ['object_id'], properties: {
+    object_id: { type: 'string', pattern: OBJECT.source },
+} };
+
+function createTimelineSnapshotTool({ timeline, reads } = {}) {
+    async function requireOwner(context, objectId) {
+        if (!reads || typeof reads.get !== 'function') {
+            const err = new Error('Verified broadcast data is unavailable');
+            err.status = 503;
+            err.mcpMessage = 'Verified broadcast data is unavailable';
+            throw err;
+        }
+        try {
+            await reads.get(context.actor, objectId);
+        } catch (err) {
+            const status = err?.status === 404 ? 404 : err?.status === 400 ? 400 : 503;
+            const out = new Error(status === 404 ? 'Media object not found' : 'Verified broadcast data is unavailable');
+            out.status = status;
+            out.mcpMessage = status === 404 ? 'Media object not found'
+                : status === 400 ? 'Invalid tool arguments' : 'Verified broadcast data is unavailable';
+            throw out;
+        }
+    }
+
+    async function run(args, context = {}) {
+        if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalid('Expected tool arguments');
+        if (Object.keys(args).some((key) => key !== 'object_id')) throw invalid('Invalid tool arguments');
+        const objectId = String(args.object_id || '');
+        if (!OBJECT.test(objectId)) throw invalid('Expected a canonical media object ID');
+        await requireOwner(context, objectId);
+        if (!timeline || typeof timeline.snapshotReadOnly !== 'function') {
+            const err = new Error('Verified timeline data is unavailable');
+            err.status = 503;
+            err.mcpMessage = 'Verified timeline data is unavailable';
+            throw err;
+        }
+        const principal = { type: 'user', subject: context.actor, key: context.actor, staff: false };
+        let snap;
+        try {
+            snap = await timeline.snapshotReadOnly(objectId, principal, { withPreview: true });
+        } catch (err) {
+            throw snapshotToolError(err);
+        }
+        await requireOwner(context, objectId);
+        return snap;
+    }
+    return { name: 'media.timeline.snapshot',
+        description: 'Read the current verified timeline snapshot (ranges, gaps, markers, live edge and preview links) of one of your broadcasts without writing rows or events.',
+        inputSchema: snapshotInputSchema, annotations, run };
+}
+
+module.exports = { createTimelineAtTool, inputSchema, createTimelineRangeTool, rangeInputSchema, createTimelineSnapshotTool, snapshotInputSchema };

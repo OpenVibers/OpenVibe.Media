@@ -102,7 +102,15 @@ function createReadService({ db = require('../db/database'), eventSecret = null,
         return summarizeHealth(await get(actor, id));
     }
 
-    return { list, get, parts, events, health };
+    // Whether any broadcast row exists for this canonical object, regardless of who owns it, whether it was revoked or
+    // whether it has ended. Owner-only frame tools use this to keep the non-broadcast object fallback narrow: a 404
+    // from get() can mean revoked, not absent.
+    async function isBroadcast(objectId) {
+        if (!has(OBJECT, objectId)) return false;
+        return !!(await db.get('SELECT 1 AS found FROM media_broadcasts WHERE object_id = ? LIMIT 1', [objectId]));
+    }
+
+    return { list, get, parts, events, health, isBroadcast };
 }
 
 module.exports = { createReadService, summarizeHealth, SUBJECT, OBJECT };
