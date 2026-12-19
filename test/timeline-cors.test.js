@@ -20,6 +20,10 @@ const { isTimelinePreflight } = require('../server/timelines/preflight');
         res.set('X-Tenant-Options', '1');
         res.sendStatus(204);
     });
+    // Tenant GET handlers mounted before the timeline router take precedence for their route names.
+    for (const name of ['stats', 'views', 'watch', 'vods', 'recordings']) {
+        app.get(`/api/v1/:app/${name}`, (req, res) => res.set('X-Tenant-Get', name).json({ app: req.params.app, tenant: name }));
+    }
     const service = {
         snapshot: async (id) => ({ object_id: id }),
         view: async () => ({ growing: false }), manifest: () => '#EXTM3U\n', storyboard: async () => 'WEBVTT\n',
@@ -70,6 +74,19 @@ const { isTimelinePreflight } = require('../server/timelines/preflight');
             assert.strictEqual(r.status, 204, `${pathname} OPTIONS status`);
             assert.strictEqual(r.headers.get('x-tenant-options'), '1', `${method} ${pathname} goes through tenant preflight`);
             assert.strictEqual(r.headers.get('access-control-allow-origin'), null, 'tenant preflight does not get the timeline wildcard');
+        }
+        // Route-overlap regression: /api/v1/timelines/<tenant route> GET is owned by the tenant route mounted
+        // before timelines, so its preflight must stay tenant-owned and its GET must hit the tenant handler.
+        for (const name of ['stats', 'views', 'watch', 'vods', 'recordings']) {
+            const r = await preflight(`/api/v1/timelines/${name}`, 'GET');
+            assert.strictEqual(r.status, 204, `${name} tenant OPTIONS status`);
+            assert.strictEqual(r.headers.get('x-tenant-options'), '1', `/api/v1/timelines/${name} OPTIONS stays with the tenant preflight`);
+            assert.strictEqual(r.headers.get('access-control-allow-origin'), null, `${name} tenant preflight keeps tenant CORS handling`);
+            assert.strictEqual(r.headers.get('access-control-max-age'), null, `${name} tenant preflight is not answered by timeline preflight`);
+            const got = await fetch(`${base}/api/v1/timelines/${name}`);
+            assert.strictEqual(got.status, 200, `${name} tenant GET answers`);
+            assert.strictEqual(got.headers.get('x-tenant-get'), name, `${name} tenant GET takes precedence over the timeline snapshot route`);
+            assert.strictEqual((await got.clone().json()).tenant, name);
         }
         const other = await fetch(base + '/api/v1/other/thing', { method: 'OPTIONS', headers: { Origin: 'https://evil.example' } });
         assert.strictEqual(other.headers.get('x-tenant-options'), '1', 'other tenant routes keep the existing preflight');
