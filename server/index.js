@@ -386,6 +386,7 @@ const ready = (async () => {
             transcript: transcriptEnabled ? transcriptService : null,
             reads: broadcastService,
         }));
+        extraTools.push(...require('./broadcasts/timeline-tool').createTimelineMarkerTools({ timeline: timeline.service }));
         extraTools.push(require('./broadcasts/timeline-tool').createTimelineSnapshotTool({
             timeline: timeline.service,
             reads: broadcastService,
