@@ -448,7 +448,7 @@ function createTimelineMarkerTools({ timeline } = {}) {
         { name: 'media.timeline.marker.set',
             description: 'Create or replace one of your own timeline markers (highlight, chapter or restart) at an elapsed millisecond of one of your media objects.',
             inputSchema: markerSetSchema,
-            annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+            annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
             run: runSet },
         { name: 'media.timeline.marker.remove',
             description: 'Remove one of your own timeline markers from one of your media objects.',

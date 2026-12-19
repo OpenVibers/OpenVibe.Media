@@ -27,6 +27,7 @@ const OWNER = 'usr_01ARZ3NDEKTSV4RRFFQ69G5FAV';
     assert.strictEqual(setTool.name, 'media.timeline.marker.set');
     assert.strictEqual(removeTool.name, 'media.timeline.marker.remove');
     assert.strictEqual(setTool.annotations.readOnlyHint, false);
+    assert.strictEqual(setTool.annotations.destructiveHint, true, 'marker set can replace an existing marker');
     assert.strictEqual(setTool.annotations.idempotentHint, true, 'identical marker sets are now a store no-op');
     assert.strictEqual(removeTool.annotations.readOnlyHint, false);
     assert.strictEqual(removeTool.annotations.destructiveHint, true);
@@ -83,7 +84,8 @@ const OWNER = 'usr_01ARZ3NDEKTSV4RRFFQ69G5FAV';
     try {
         const listed = await fetch(base + '/mcp/broadcasts', { method: 'POST', headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }) }).then((r) => r.json());
-        assert.ok(listed.result.tools.some((t) => t.name === 'media.timeline.marker.set' && t.annotations.readOnlyHint === false));
+        assert.ok(listed.result.tools.some((t) => t.name === 'media.timeline.marker.set'
+            && t.annotations.readOnlyHint === false && t.annotations.destructiveHint === true));
         assert.ok(listed.result.tools.some((t) => t.name === 'media.timeline.marker.remove' && t.annotations.destructiveHint === true));
 
         const ownerSet = await call('owner-token', 'media.timeline.marker.set', { object_id: OBJECT_ID, marker_id: 'm1', at_ms: 500, kind: 'chapter' });
