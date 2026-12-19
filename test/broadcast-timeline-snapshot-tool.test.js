@@ -23,16 +23,18 @@ const snapshot = () => ({
         reads,
         timeline: {
             snapshot: async () => { throw new Error('the write path must not be used'); },
-            snapshotReadOnly: async (id, principal) => {
+            snapshotReadOnly: async (id, principal, options) => {
                 snapshots++;
                 assert.strictEqual(id, OBJECT_ID);
                 assert.deepStrictEqual(principal, { type: 'user', subject: OWNER, key: OWNER, staff: false });
-                return snapshot();
+                assert.deepStrictEqual(options, { withPreview: true }, 'the snapshot tool asks for verified preview links');
+                return { ...snapshot(), thumbnails: { vtt_url: `https://media.example/v1/timelines/${OBJECT_ID}/storyboard.vtt`, interval_seconds: 6 } };
             },
         },
     });
     const out = await tool.run({ object_id: OBJECT_ID }, { actor: OWNER });
-    assert.deepStrictEqual(out, snapshot(), 'the verified snapshot is returned unchanged');
+    assert.deepStrictEqual({ ...out, thumbnails: undefined }, { ...snapshot(), thumbnails: undefined }, 'the verified snapshot is returned with its preview descriptor');
+    assert.deepStrictEqual(out.thumbnails, { vtt_url: `https://media.example/v1/timelines/${OBJECT_ID}/storyboard.vtt`, interval_seconds: 6 }, 'verified previews are returned without writes');
     assert.strictEqual(owners, 2, 'ownership is checked before and after the final read');
     assert.strictEqual(snapshots, 1, 'the read-only snapshot path is used exactly once');
     assert.strictEqual(tool.annotations.readOnlyHint, true);

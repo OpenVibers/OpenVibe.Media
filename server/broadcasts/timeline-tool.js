@@ -429,7 +429,7 @@ function createTimelineSnapshotTool({ timeline, reads } = {}) {
         const principal = { type: 'user', subject: context.actor, key: context.actor, staff: false };
         let snap;
         try {
-            snap = await timeline.snapshotReadOnly(objectId, principal);
+            snap = await timeline.snapshotReadOnly(objectId, principal, { withPreview: true });
         } catch (err) {
             throw snapshotToolError(err);
         }
