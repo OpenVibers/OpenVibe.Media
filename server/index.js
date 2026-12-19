@@ -390,7 +390,7 @@ const ready = (async () => {
             timeline: timeline.service,
             reads: broadcastService,
         }));
-        extraTools.push(...require('./broadcasts/frame-tool').createFrameTools({ frames: frameService, reads: broadcastService }));
+        extraTools.push(...require('./broadcasts/frame-tool').createFrameTools({ frames: frameService, reads: broadcastService, objects: require('./objects/model') }));
         app.use(broadcastReads.createRoutes({ verify: userAuthClient.verify, delegatedVerify: userAuthClient.verifyDelegated,
             origin: new URL(config.publicUrl).origin, enabled: broadcastReads.enabledBy(process.env),
             service: broadcastService, eventSecret, extraTools }));
