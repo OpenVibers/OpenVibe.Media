@@ -1,0 +1,56 @@
+'use strict';
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const express = require('express');
+const { createSearchService, createRoutes, parseQuery } = require('../server/timelines/search');
+const OBJECT = 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV';
+(async () => {
+    assert.equal(parseQuery({ q: '  Alice  tunnel ' }).ok, true);
+    for (const bad of [{}, { q: '' }, { q: 'x'.repeat(121) }, { q: 'a', kinds: 'vision' }, { q: 'a', limit: '51' }, { q: 'a', limit: '0' }, { q: 'a', from: '9', to: '9' }, { q: 'a', from: 'x' }]) assert.equal(parseQuery(bad).ok, false, JSON.stringify(bad));
+    const snap = { object_id: OBJECT, revision: 4, live_edge_ms: 60000, ranges: [{ from_ms: 0, to_ms: 60000 }], markers: [{ at_ms: 5000, kind: 'chapter', title: 'Tunnel to Alice' }, { at_ms: 40000, kind: 'highlight' }] };
+    const doc = { duration_ms: 60000, segments: [{ start_ms: 1000, end_ms: 9000, text: 'Alice opens the Cloudflare tunnel secret' }, { start_ms: 20000, end_ms: 25000, text: 'unrelated words' }],
+        sound_events: [{ start_ms: 15000, end_ms: 17000, label: 'tunnel music' }, { start_ms: 30000, end_ms: 31000, label: 'laughter' }] };
+    const timeline = { async snapshot(id, actor) { if (id === 'med_DENIED' || (actor && actor.type === 'denied')) throw Object.assign(new Error('missing'), { status: 404 }); return snap; } };
+    const transcript = { async get() { return doc; } };
+    const service = createSearchService({ timeline, transcript });
+    const all = await service.readRequest(OBJECT, { type: 'anonymous' }, { q: 'alice tunnel' });
+    assert.deepEqual(all.matches.map((m) => [m.kind, m.at_ms]), [['transcript', 1000], ['marker', 5000]]);
+    assert.ok(all.matches[0].text.length <= 160);
+    const one = await service.readRequest(OBJECT, { type: 'anonymous' }, { q: 'tunnel', kinds: 'sound,markers' });
+    assert.deepEqual(one.matches.map((m) => m.kind), ['marker', 'sound']);
+    const ranged = await service.readRequest(OBJECT, { type: 'anonymous' }, { q: 'tunnel', from: '6000', to: '30000' });
+    assert.deepEqual(ranged.matches.map((m) => m.kind), ['sound']);
+    const limited = await service.readRequest(OBJECT, { type: 'anonymous' }, { q: 'tunnel', limit: '1' });
+    assert.equal(limited.matches.length, 1);
+    assert.equal(limited.truncated, true);
+    const broken = createSearchService({ timeline, transcript: { async get() { throw Object.assign(new Error('down'), { status: 503 }); } } });
+    const unavailable = await broken.readRequest(OBJECT, { type: 'anonymous' }, { q: 'alice' });
+    assert.equal(unavailable.matches.some((m) => m.kind === 'transcript' || m.kind === 'sound'), false);
+    assert.deepEqual(unavailable.matches.map((m) => m.kind), ['marker']);
+    assert.equal(unavailable.tracks.transcript.available, false);
+    assert.equal(unavailable.tracks.transcript.reason, 'transcript_unavailable');
+    assert.equal(unavailable.tracks.markers.available, true);
+    const disabled = createSearchService({ timeline, transcript: null });
+    const d = await disabled.readRequest(OBJECT, { type: 'anonymous' }, { q: 'tunnel', kinds: 'markers' });
+    assert.equal(d.tracks.transcript.reason, 'transcript_disabled');
+    assert.equal(d.matches.length, 1);
+    await assert.rejects(() => service.readRequest(OBJECT, { type: 'anonymous' }, { q: 'a', from: '0', to: String(31 * 24 * 3600 * 1000) }), /30 days/);
+    const app = express();
+    app.use(createRoutes({ service, authenticate: async (req) => { if (req.get('Authorization') === 'Bearer bad') throw Object.assign(new Error('token'), { status: 401 }); if (req.get('X-Test-Actor') === 'denied') return { type: 'denied' }; return { type: 'anonymous' }; }, accessPrincipal: null }));
+    const server = await new Promise((resolve) => { const s = http.createServer(app); s.listen(0, '127.0.0.1', () => resolve(s)); });
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+        const ok = await fetch(`${base}/v1/timelines/${OBJECT}/search?q=tunnel&kinds=sound,markers`);
+        assert.equal(ok.status, 200);
+        assert.equal(ok.headers.get('cache-control'), 'private, no-store');
+        assert.equal(ok.headers.get('access-control-allow-origin'), '*');
+        assert.equal((await ok.json()).matches.length, 2);
+        assert.equal((await fetch(`${base}/api/v1/timelines/${OBJECT}/search?q=tunnel`)).status, 200);
+        const bad = await fetch(`${base}/v1/timelines/${OBJECT}/search?q=tunnel&limit=0`);
+        assert.equal(bad.status, 400);
+        assert.equal((await bad.json()).code, 'timeline.invalid_query');
+        assert.equal((await fetch(`${base}/v1/timelines/med_DENIED/search?q=tunnel`)).status, 404);
+        assert.equal((await fetch(`${base}/v1/timelines/${OBJECT}/search?q=tunnel`, { headers: { authorization: 'Bearer bad' } })).status, 401);
+    } finally { await new Promise((r) => server.close(r)); }
+    console.log('timeline search: authorized transcript/sound/marker matches, bounded snippets/limits, unavailable transcripts, query/refusals and both mounts pass');
+})().catch((e) => { console.error(e.stack || e); process.exit(1); });
