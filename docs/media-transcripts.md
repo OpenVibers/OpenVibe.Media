@@ -28,6 +28,13 @@ verified against the owning app's current source revision and is returned as `nu
 invitee or delegated service viewer); AI's narrow internal read contract accepts that only for stored translated
 captions, never stored audio descriptions or another caller.
 
+- **Choosing a caption language:** `GET /v1/transcripts/:objectId` (and `.vtt`/`.srt`) accepts `?lang=<tag>` or the
+  browser's `Accept-Language` (q-ordered, wildcard ignored, at most five tags). When the preferred language differs
+  from the source, Media asks the same translation source as `/translations/:lang` for a stored track and serves it if
+  one exists; a missing track or an unavailable translation source falls back to the source document, never an error.
+  `Content-Language` names the language actually served, and a malformed explicit `?lang=` is `400 input.invalid`
+  before the transcript source is called.
+
 - **Where the words come from:** the owning app owns the transcript. For a recording Media asks the owning app's
   transcript source; for a clip cut from that recording the transcript is cut to the clip window in clip time; for a
   joined recording its parts' transcripts are concatenated in recording time.

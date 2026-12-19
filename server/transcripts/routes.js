@@ -10,6 +10,50 @@ const OBJECT_ID = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SUBJECT_RE = /^(usr|gst)_[0-9A-HJKMNP-TV-Z]{26}$/;
 const MAX_ACCESS_ITEMS = 200;
 
+const LANG_TAG_RE = /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i;
+// One canonical language tag, or null for anything that is not a well-formed tag (bounded).
+function canonicalLang(v) {
+    if (typeof v !== 'string') return null;
+    const raw = v.trim();
+    if (!raw || raw.length > 20) return null;
+    let list;
+    try { list = Intl.getCanonicalLocales(raw); } catch { return null; }
+    if (list.length !== 1) return null;
+    return LANG_TAG_RE.test(list[0]) ? list[0] : null;
+}
+
+// The language(s) a caller prefers for captions: an explicit ?lang= (must be a valid tag) or the
+// Accept-Language header (q>0, ordered by q, wildcard ignored, at most five tags). Never throws.
+function requestedLangs(req) {
+    if (req.query && req.query.lang != null && String(req.query.lang).trim() !== '') {
+        const one = canonicalLang(String(req.query.lang));
+        if (!one) return { error: 'lang must be a language tag (e.g. es, pt-BR)' };
+        return { tags: [one], explicit: true };
+    }
+    const header = String(req.get('Accept-Language') || '').slice(0, 500);
+    if (!header) return { tags: [] };
+    const seen = new Set();
+    const ranked = [];
+    header.split(',').slice(0, 8).forEach((part, i) => {
+        const [rawTag, ...params] = part.trim().split(';');
+        if (!rawTag || rawTag === '*') return;
+        const tag = canonicalLang(rawTag);
+        if (!tag) return;
+        let q = 1;
+        for (const p of params) {
+            const m = /^\s*q\s*=\s*([0-9.]+)\s*$/i.exec(p);
+            if (m) q = Number(m[1]);
+        }
+        if (!Number.isFinite(q) || q <= 0) return;
+        const key = tag.toLowerCase();
+        if (seen.has(key)) return;
+        seen.add(key);
+        ranked.push({ tag, q, i });
+    });
+    ranked.sort((a, b) => b.q - a.q || a.i - b.i);
+    return { tags: ranked.slice(0, 5).map((x) => x.tag) };
+}
+
 /** Default caller for the side-effect-free object-access decision (a source app's service token, or a person). */
 async function defaultAccessPrincipal(req) {
     const h = req.get('Authorization');
@@ -169,11 +213,29 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
             const reading = await readerFor(req, res);
             if (!reading) return;
             const { actor, viewer } = reading;
+            const wanted = requestedLangs(req);
+            if (wanted.error) return http.sendProblem(res, 400, 'input.invalid', { detail: wanted.error });
             const doc = await service.get(objectId, actor, { authorization: req.get('Authorization') || null, viewer: viewer ? viewer.subject : null });
+            // Multilingual captions (item 162): when the caller prefers a language other than the
+            // source, serve its stored translation track if one exists; a missing/unavailable track
+            // falls back to the source document (never an error for a caption read).
+            let served = doc;
+            const sourceLang = typeof doc.language === 'string' ? doc.language.trim().toLowerCase() : '';
+            for (const lang of wanted.tags) {
+                if (sourceLang && lang.toLowerCase() === sourceLang) break;
+                try {
+                    const translated = await service.translation(objectId, lang, actor, {
+                        authorization: req.get('Authorization') || null, viewer: viewer ? viewer.subject : null,
+                    });
+                    if (translated && typeof translated === 'object') { served = translated; break; }
+                } catch { /* no stored track, or the translation source is unavailable: serve the source */ }
+            }
             if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
-            if (asked === 'vtt') return res.type('text/vtt; charset=utf-8').set('X-Content-Type-Options', 'nosniff').send(formatVtt(doc));
-            if (asked === 'srt') return res.type('application/x-subrip; charset=utf-8').set('X-Content-Type-Options', 'nosniff').send(formatSrt(doc));
-            return res.json(doc);
+            const servedLang = served && typeof served.language === 'string' && served.language.trim() ? served.language.trim().slice(0, 32) : null;
+            if (servedLang) res.set('Content-Language', servedLang);
+            if (asked === 'vtt') return res.type('text/vtt; charset=utf-8').set('X-Content-Type-Options', 'nosniff').send(formatVtt(served));
+            if (asked === 'srt') return res.type('application/x-subrip; charset=utf-8').set('X-Content-Type-Options', 'nosniff').send(formatSrt(served));
+            return res.json(served);
         }).catch((err) => {
             if (res.headersSent) return next(err);
             if (err && [403, 404].includes(err.status)) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Transcript not found' });
