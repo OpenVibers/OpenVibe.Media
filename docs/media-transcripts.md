@@ -51,3 +51,13 @@ captions, never stored audio descriptions or another caller.
 - **Unavailable source:** `503` with problem code `transcript.unavailable`; a missing or unreadable object is `404
   resource.not_found`. Responses carry `Cache-Control: private, no-store`.
 - **Disable:** set `MEDIA_TRANSCRIPT_API_ENABLED=0`; restore-drill instances never mount the routes.
+
+## Moderation signals (staff only)
+
+`GET /v1/transcripts/:objectId/moderation` (media brain item 164) is a privacy-gated moderation view over one transcript
+document: the caller must be staff (`actor.staff`, i.e. a global moderator or owner) and the transcript is read through
+the same access path as `GET /v1/transcripts/:objectId`. The answer carries **only** the VIS-6 category labels
+(`sex_acts` / `minor_sexual`, the same hard floors as Live's `server/ai/explicit.js`) and their millisecond windows,
+plus existing sound-event labels and times, with counts. Transcript words are never included, a segment without a
+finite time is counted as skipped rather than given an invented one, and segments/sounds are bounded (500 each).
+Non-staff callers (the owner included) are refused 403 before any transcript read; answers are `private, no-store`.

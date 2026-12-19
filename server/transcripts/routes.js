@@ -4,6 +4,7 @@ const express = require('express');
 const { http } = require('openvibe-contracts');
 const access = require('../timelines/access');
 const { createTranscriptService } = require('./service');
+const { moderationSignals } = require('./moderation');
 
 const OBJECT_EXT = /^(med_[0-9A-HJKMNP-TV-Z]{26})(?:\.(vtt|srt))?$/;
 const OBJECT_ID = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -209,6 +210,30 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
             if (err && err.status === 401) return http.sendProblem(res, 401, 'token.invalid', { detail: 'A verified caller is required' });
             if (err && [403, 404].includes(err.status)) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Translation not found' });
             return http.sendProblem(res, 503, 'transcript.unavailable', { detail: 'The translation source is unavailable' });
+        });
+    });
+    // Privacy-gated moderation signals (media brain item 164): staff only; labels and times only.
+    // The transcript document is read through the same access path as GET /:objectId, then only
+    // the VIS-6 categories and sound labels are returned — never the words. Non-staff callers are
+    // refused before the transcript is read at all; nothing is cached.
+    router.get('/:objectId/moderation', (req, res, next) => {
+        Promise.resolve().then(async () => {
+            const objectId = String(req.params.objectId || '');
+            if (!OBJECT_ID.test(objectId)) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Transcript not found' });
+            const reading = await readerFor(req, res);
+            if (!reading) return;
+            const { actor, viewer } = reading;
+            if (actor.type !== 'user' || !actor.staff) {
+                return http.sendProblem(res, 403, 'capability.denied', { detail: 'moderators only' });
+            }
+            const doc = await service.get(objectId, actor, { authorization: req.get('Authorization') || null, viewer: viewer ? viewer.subject : null });
+            res.set('Cache-Control', 'private, no-store');
+            return res.json(moderationSignals(doc));
+        }).catch((err) => {
+            if (res.headersSent) return next(err);
+            if (err && [403, 404].includes(err.status)) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Transcript not found' });
+            if (err && err.status === 401) return http.sendProblem(res, 401, 'token.invalid', { detail: 'A verified caller is required' });
+            return http.sendProblem(res, 503, 'transcript.unavailable', { detail: 'The transcript source is unavailable' });
         });
     });
     // Sound descriptions alone (plan-media-brain §3): the same access rules, source rechecks and clip/recording
