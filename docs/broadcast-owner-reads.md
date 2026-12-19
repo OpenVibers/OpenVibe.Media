@@ -1,6 +1,6 @@
 # Owner-only broadcast reads (D21, default off)
 
-Media's read-only REST and MCP preview is intentionally dark. Both
+Media's owner-only broadcast REST and MCP surface is intentionally dark. Both
 `MEDIA_TIMELINE_ENABLED=1` and `MEDIA_BROADCAST_READ_ENABLED=1` are required,
 and restore drill mode never mounts it. Leave both production values unchanged.
 This does not enable the recorder authority or register a public agent descriptor.
@@ -10,8 +10,10 @@ Connect first-party delegated token for service `media` (actor present, audience
 `openvibe.media`, read or write scope, ten-minute lifetime) is also accepted as
 that person; Network mcp-all mints one per call. REST still refuses delegated
 tokens. MCP protocol discovery (`initialize`, `ping`, `server/discover`,
-`tools/list`) is anonymous so the network MCP server can list these read-only
-tool declarations; every `tools/call` requires one of the two owner tokens.
+`tools/list`) is anonymous so the network MCP server can list these tool
+declarations; every `tools/call` requires one of the two owner tokens. A
+delegated token with read scope reaches only the read-only tools; the clip
+request tool requires write scope.
 There is no service authentication, subject forwarding, cookie authentication,
 admin override, or anonymous data access.
 
@@ -22,6 +24,7 @@ admin override, or anonymous data access.
 | `media.broadcast.parts` | `GET /v1/broadcasts/:objectId/parts` | Object ID and revision, with the same sealed parts and gaps as get. |
 | `media.broadcast.health` | `GET /v1/broadcasts/:objectId/health` | Interruption health from the same snapshot: `interruptions.count`, `total_ms`, `longest_ms`, and `causes` (restart/network/away/unknown), plus object ID, revision, snapshot time and lifecycle. Read-only, private/no-store. |
 | `media.broadcast.events` | `GET /v1/broadcasts/:objectId/events?limit=40&cursor=…` (and its timeline twin `GET /v1/timelines/:objectId/events`) | The durable verified part-boundary and gap event page (`media.timeline-event-list@1`), bounded by revision snapshot with an access-bound cursor. Advertised only when `MEDIA_BROADCAST_EVENTS_SECRET` (at least 32 bytes) is configured. |
+| `media.timeline.clip` | `POST /v1/clips` | Request one clip in exactly one verified elapsed (`from_ms`, `to_ms`) or UTC (`from`, `to`) window for one of the owner's broadcasts. Advertised and accepted only when HLS publication is enabled. Requires write scope on a delegated token, accepts an optional `idempotency_key`, and enforces current broadcast ownership and non-revocation at durable acceptance and publication. |
 | `media.timeline.at` | (MCP-only) | Verified markers and transcript around a wall-clock minute of one of the owner's broadcasts. The call requires current ownership and non-revocation, reads only the stored verified timeline without writing rows or journal events, and returns every verified overlap in the minute without bridging real gaps. The owning app's transcript source accepts a verified, scoped Media delegated credential (read or write scope, ten-minute lifetime, actor present). |
 | `media.timeline.range` | (MCP-only) | Verified markers and transcript between two wall-clock times (RFC 3339 or epoch ms, at most 24 hours) of one of the owner's broadcasts. Ownership and non-revocation are required before and after the final read; the stored verified timeline is read without writes and every overlapping verified range is returned without bridging gaps. Transcript segments are limited to 500 across the overlaps. |
 

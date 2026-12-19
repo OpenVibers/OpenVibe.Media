@@ -151,6 +151,64 @@ test('canonical clip commits one receipt/job, rolls back stale/failed writes and
         assert.equal(await findClip(id), undefined);
         assert.deepEqual(await create('identical-clip-key'), receipts[0], 'a deleted receipt never creates another clip');
         await assert.rejects(service.read({ clipObjectId: id, principal }), { status: 404 });
+
+        // Broadcast objects use the same owner + non-revocation rule at durable acceptance and at publication.
+        const config = require('../server/config');
+        const hlsWas = config.hls.enabled;
+        try {
+            config.hls.enabled = false;
+            const hlsOffJobs = Number((await db.get("SELECT count(*) AS n FROM media_jobs WHERE job_type = 'clip.utc'")).n);
+            await assert.rejects(create('hls-off-accept'), { status: 503 });
+            assert.equal(Number((await db.get("SELECT count(*) AS n FROM media_jobs WHERE job_type = 'clip.utc'")).n), hlsOffJobs,
+                'publication readiness is enforced at durable acceptance, before any clip job is queued');
+        } finally { config.hls.enabled = hlsWas; }
+        const now = new Date().toISOString();
+        await db.run('UPDATE media_objects SET owner_subject = ?, owner_app = ? WHERE id = ?', [principal.subject, tenant, src.object_id]);
+        const noBroadcastJobs = Number((await db.get("SELECT count(*) AS n FROM media_jobs WHERE job_type = 'clip.utc'")).n);
+        await assert.rejects(create('mcp-without-broadcast', { ...principal, requiresBroadcast: true }), { status: 404 });
+        assert.equal(Number((await db.get("SELECT count(*) AS n FROM media_jobs WHERE job_type = 'clip.utc'")).n), noBroadcastJobs,
+            'an MCP clip requires its broadcast row at durable acceptance');
+        await db.run(`INSERT INTO media_broadcasts (object_id, owner_subject, source_key, revision, state, generation, changed_at)
+            VALUES (?, ?, ?, 1, 'live', 1, ?)`, [src.object_id, principal.subject, 'store-fixture-source', now]);
+        try {
+            const servicePrincipal = { key: `svc:${tenant}@${namespace}`, userId: principal.userId, tenant };
+            const serviceClip = await create('service-owned-rest', servicePrincipal);
+            assert.equal(serviceClip.clip.status, 'processing', 'service-owned REST clips carry service authority and remain valid');
+            const jobsBefore = Number((await db.get("SELECT count(*) AS n FROM media_jobs WHERE job_type = 'clip.utc'")).n);
+            await db.run('UPDATE media_broadcasts SET dedicated_revoked_at = ? WHERE object_id = ?', [now, src.object_id]);
+            await assert.rejects(create('broadcast-revoked-create'), { status: 404 });
+            assert.equal(Number((await db.get("SELECT count(*) AS n FROM media_jobs WHERE job_type = 'clip.utc'")).n), jobsBefore,
+                'a revoked broadcast queues no durable clip job');
+            await db.run('UPDATE media_broadcasts SET dedicated_revoked_at = NULL WHERE object_id = ?', [src.object_id]);
+            const allowed = await create('broadcast-owner-ok');
+            const admitted = await findClip(allowed.clip_object_id);
+            assert.equal(admitted.clip_status, 'processing');
+            await db.run('UPDATE media_broadcasts SET dedicated_revoked_at = ? WHERE object_id = ?', [now, src.object_id]);
+            const publishJob = await queue.claim([JOB], { id: admitted.job_id });
+            assert.ok(publishJob && publishJob.id === admitted.job_id);
+            await assert.rejects(service.jobSpec.run(queue.jobPublic(publishJob), {
+                signal: new AbortController().signal, attempt: 1,
+                saveCheckpoint: (checkpoint, cb) => queue.saveCheckpoint(publishJob.id, checkpoint, cb, { token: publishJob.lease_token }),
+            }), (err) => err && (err.status === 404 || err.status === 422 || err.code === 'timeline.window_unavailable'));
+            assert.equal((await service.read({ clipObjectId: allowed.clip_object_id, principal })).clip.status, 'failed');
+            assert.equal((await service.read({ clipObjectId: allowed.clip_object_id, principal })).actual, null);
+            assert.deepEqual(await timeline.list(allowed.clip_object_id), [], 'revocation at publication leaves no publishable clip bytes');
+            await db.run('UPDATE media_broadcasts SET dedicated_revoked_at = NULL WHERE object_id = ?', [src.object_id]);
+            const held = await create('moderation-held', { ...principal, requiresBroadcast: true });
+            const heldRow = await findClip(held.clip_object_id);
+            await db.run("UPDATE media_objects SET review_status = 'hidden' WHERE id = ?", [src.object_id]);
+            const heldJob = await queue.claim([JOB], { id: heldRow.job_id });
+            await assert.rejects(service.jobSpec.run(queue.jobPublic(heldJob), {
+                signal: new AbortController().signal, attempt: 1,
+                saveCheckpoint: (checkpoint, cb) => queue.saveCheckpoint(heldJob.id, checkpoint, cb, { token: heldJob.lease_token }),
+            }), (err) => Boolean(err));
+            assert.equal((await service.read({ clipObjectId: held.clip_object_id, principal })).clip.status, 'failed');
+            assert.equal((await service.read({ clipObjectId: held.clip_object_id, principal })).actual, null);
+            assert.deepEqual(await timeline.list(held.clip_object_id), [], 'a hidden source is rechecked under the publication lock and leaves no clip bytes');
+            await db.run('UPDATE media_objects SET review_status = NULL WHERE id = ?', [src.object_id]);
+        } finally {
+            await db.run('DELETE FROM media_broadcasts WHERE object_id = ?', [src.object_id]);
+        }
     } finally {
         rmSync(scratch, { recursive: true, force: true });
         await globalThis.__ovMediaTestDbClose?.();

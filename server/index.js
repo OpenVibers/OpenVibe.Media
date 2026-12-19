@@ -363,10 +363,17 @@ const ready = (async () => {
         const broadcastRead = require('./broadcasts/read');
         const eventSecret = process.env.MEDIA_BROADCAST_EVENTS_SECRET || null;
         const broadcastService = broadcastRead.createReadService({ eventSecret });
-        const timelineAt = require('./broadcasts/timeline-tool').createTimelineAtTool({
+        const extraTools = [];
+        if (config.hls.enabled && timeline.clip) {
+            extraTools.push(require('./broadcasts/timeline-clip-tool').createTimelineClipTool({
+                reads: broadcastService, clip: timeline.clip, publishReady: true,
+            }));
+        }
+        extraTools.push(require('./broadcasts/timeline-tool').createTimelineAtTool({
             timeline: timeline.service,
             transcript: transcriptEnabled ? transcriptService : null,
             reads: broadcastService,
+<<<<<<< HEAD
         });
         const timelineRange = require('./broadcasts/timeline-tool').createTimelineRangeTool({
             timeline: timeline.service,
@@ -376,6 +383,12 @@ const ready = (async () => {
         app.use(broadcastReads.createRoutes({ verify: userAuthClient.verify, delegatedVerify: userAuthClient.verifyDelegated,
             origin: new URL(config.publicUrl).origin, enabled: broadcastReads.enabledBy(process.env),
             service: broadcastService, eventSecret, extraTools: [timelineAt, timelineRange] }));
+=======
+        }));
+        app.use(broadcastReads.createRoutes({ verify: userAuthClient.verify, delegatedVerify: userAuthClient.verifyDelegated,
+            origin: new URL(config.publicUrl).origin, enabled: broadcastReads.enabledBy(process.env),
+            service: broadcastService, eventSecret, extraTools }));
+>>>>>>> origin/main
     }
     app.use('/api/v1/:app/clips', require('./vod/clips-routes'));
     app.use('/api/v1/:app/files', require('./files/routes'));

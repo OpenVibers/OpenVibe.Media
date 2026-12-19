@@ -84,6 +84,8 @@ function createRoutes({ verify, delegatedVerify = null, service, origin, enabled
             claims = await delegatedVerify(token);
             delegated = Boolean(claims && claims.typ === 'delegated');
         }
+        req.mcpDelegated = false;
+        req.mcpScope = null;
         const audiences = Array.isArray(claims?.aud) ? claims.aud : [claims?.aud];
         const subject = claims?.subject_id || claims?.sub;
         if (delegated) {
@@ -95,6 +97,8 @@ function createRoutes({ verify, delegatedVerify = null, service, origin, enabled
                 http.sendProblem(res, 401, 'token.invalid', { detail: 'A verified owner token is required' });
                 return null;
             }
+            req.mcpDelegated = true;
+            req.mcpScope = claims.scope;
             return subject;
         }
         const principal = /^(svc|app|mod|link):/.test(String(claims?.sub || ''))
@@ -170,6 +174,9 @@ function createRoutes({ verify, delegatedVerify = null, service, origin, enabled
         const name = params.name;
         const selected = tools.find((tool) => tool.name === name);
         if (!selected) return error(400, -32602, 'Unknown tool');
+        if (req.mcpDelegated && selected.annotations && selected.annotations.readOnlyHint === false && req.mcpScope !== 'write') {
+            return error(403, -32003, 'This tool requires a write-scoped delegated token');
+        }
         const args = params.arguments === undefined ? {} : params.arguments;
         if (!obj(args) || Object.keys(args).some((k) => !own(selected.inputSchema.properties, k))
             || (Array.isArray(selected.inputSchema.required) && selected.inputSchema.required.some((k) => !own(args, k)))) {
@@ -180,12 +187,13 @@ function createRoutes({ verify, delegatedVerify = null, service, origin, enabled
             if (args.limit !== undefined) query.limit = args.limit;
             if (args.cursor !== undefined) query.cursor = args.cursor;
             const extra = extraRuns.get(name);
-            const result = extra ? await extra(args, { actor, authorization: req.get('Authorization') || null, req })
+            const result = extra ? await extra(args, { actor, authorization: req.get('Authorization') || null,
+                delegated: req.mcpDelegated, scope: req.mcpScope, req })
                 : name === 'media.broadcast.list' ? await reads.list(actor, args)
                     : name === 'media.broadcast.get' ? await reads.get(actor, args.object_id)
                         : name === 'media.broadcast.events' ? await reads.events(actor, args.object_id, query)
                             : name === 'media.broadcast.health' ? await reads.health(actor, args.object_id)
-                                : await reads.parts(actor, args.object_id);
+                            : await reads.parts(actor, args.object_id);
             return send(wrap({ content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result }));
         } catch (err) {
             const message = err?.mcpMessage || (err?.status === 404 ? 'Broadcast not found'

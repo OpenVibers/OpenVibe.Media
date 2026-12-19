@@ -177,7 +177,7 @@ function createTimelineAtTool({ timeline, transcript, reads } = {}) {
                         if (!s || typeof s !== 'object') continue;
                         const start = Number(s.start_ms), end = Number(s.end_ms);
                         if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
-                        if (!overlaps.some((o) => end >= o.from_ms && start < o.to_ms)) continue;
+                        if (!overlaps.some((o) => overlapsPiece(start, end, o))) continue;
                         const text = String(s.text ?? '');
                         const key = `${start}:${end}:${s.speaker ?? ''}:${text}`;
                         if (seen.has(key)) continue;
@@ -227,6 +227,12 @@ function parseBound(value, label) {
         if (ms != null) return ms;
     }
     throw invalid(`Expected ${label} as an RFC 3339 instant or epoch milliseconds`);
+}
+
+function overlapsPiece(start, end, piece) {
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return false;
+    if (end === start) return start >= piece.from_ms && start < piece.to_ms;
+    return end > piece.from_ms && start < piece.to_ms;
 }
 
 async function assertBroadcastOwner(reads, context, objectId) {
@@ -326,7 +332,7 @@ function createTimelineRangeTool({ timeline, transcript, reads } = {}) {
                         if (!seg || typeof seg !== 'object') continue;
                         const start = Number(seg.start_ms), end = Number(seg.end_ms);
                         if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
-                        if (!overlaps.some((o) => end >= o.from_ms && start < o.to_ms)) continue;
+                        if (!overlaps.some((o) => overlapsPiece(start, end, o))) continue;
                         const text = String(seg.text ?? '');
                         const key = `${start}:${end}:${seg.speaker ?? ''}:${text}`;
                         if (seen.has(key)) continue;
@@ -336,6 +342,19 @@ function createTimelineRangeTool({ timeline, transcript, reads } = {}) {
                     }
                     segments.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
                     transcriptDoc = { language: doc?.language ?? null, segments: segments.slice(0, 500) };
+                    // The transcript source resolves its recording mapping separately from the snapshot. Re-read the
+                    // mapping (and revision) before returning transcript text so a concurrent remap can never label
+                    // new captions with the old window/revision.
+                    let sameMapping = false;
+                    try {
+                        const confirm = await timeline.snapshotReadOnly(objectId, principal);
+                        sameMapping = !!confirm
+                            && String(confirm.object_id || objectId) === String(snap.object_id || objectId)
+                            && Number(confirm.revision) === Number(snap.revision)
+                            && JSON.stringify(Array.isArray(confirm.ranges) ? confirm.ranges : [])
+                                === JSON.stringify(Array.isArray(snap.ranges) ? snap.ranges : []);
+                    } catch { sameMapping = false; }
+                    if (!sameMapping) { transcriptDoc = null; transcriptUnavailable = true; }
                 } catch { transcriptUnavailable = true; }
             } else transcriptUnavailable = true;
         }

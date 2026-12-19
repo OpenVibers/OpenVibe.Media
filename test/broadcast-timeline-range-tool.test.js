@@ -54,7 +54,7 @@ const splitTranscript = { language: 'en', segments: [
     ]);
     assert.deepStrictEqual(out.transcript.segments.map((s) => s.text), ['first range', 'second range']);
     assert.strictEqual(owners, 2, 'ownership is checked before and after the final read');
-    assert.strictEqual(snapshots, 1);
+    assert.strictEqual(snapshots, 2, 'mapping is re-read after the transcript fetch before text is released');
     assert.strictEqual(transcriptOptions.options.authorization, 'Bearer owner-token');
 
     const epoch = await tool.run({ object_id: OBJECT_ID, from: Date.parse('2026-12-18T07:40:00Z'), to: Date.parse('2026-12-18T07:41:00Z') }, { actor: OWNER });
@@ -81,6 +81,33 @@ const splitTranscript = { language: 'en', segments: [
     const rounded = await roundedTool.run({ object_id: OBJECT_ID, from: '2026-12-18T07:40:00Z', to: '2026-12-18T07:41:00Z' }, { actor: OWNER });
     assert.deepStrictEqual(rounded.overlaps.map((o) => [o.from_ms, o.to_ms]), [[180000, 210000]]);
     assert.deepStrictEqual(rounded.markers.map((m) => m.id), ['edge']);
+
+    // Half-open range overlap: a caption ending exactly at the start is excluded, a zero-length caption at the
+    // start is handled as a point, and a caption starting at the end is excluded.
+    const boundaryTool = createTimelineRangeTool({ reads, timeline: { snapshotReadOnly: async () => splitSnapshot() },
+        transcript: { get: async () => ({ language: 'en', segments: [
+            { start_ms: 170000, end_ms: 180000, text: 'ends at start' },
+            { start_ms: 180000, end_ms: 180000, text: 'point at start' },
+            { start_ms: 180000, end_ms: 190000, text: 'interval inside first' },
+            { start_ms: 230000, end_ms: 230000, text: 'point in second' },
+            { start_ms: 240000, end_ms: 250000, text: 'starts at end' },
+        ] }) } });
+    const boundary = await boundaryTool.run({ object_id: OBJECT_ID, from: '2026-12-18T07:40:00Z', to: '2026-12-18T07:41:00Z' }, { actor: OWNER });
+    assert.deepStrictEqual(boundary.transcript.segments.map((s) => s.text), ['point at start', 'interval inside first', 'point in second']);
+
+    // If the recording mapping changes while the transcript is fetched, withhold the transcript rather than label
+    // new text with the old overlap/revision.
+    let remapReads = 0;
+    const remapSnapshot = { ...splitSnapshot(), revision: 10, ranges: [
+        { from: '2026-12-18T07:39:00.000Z', to: '2026-12-18T07:40:30.000Z', from_ms: 120000, to_ms: 210000 },
+    ] };
+    const remapTool = createTimelineRangeTool({ reads, timeline: { snapshotReadOnly: async () => (++remapReads === 1 ? splitSnapshot() : remapSnapshot) },
+        transcript: { get: async () => splitTranscript } });
+    const remapped = await remapTool.run({ object_id: OBJECT_ID, from: '2026-12-18T07:40:00Z', to: '2026-12-18T07:41:00Z' }, { actor: OWNER });
+    assert.strictEqual(remapped.revision, 9);
+    assert.strictEqual(remapped.transcript, null);
+    assert.strictEqual(remapped.transcript_unavailable, true);
+    assert.strictEqual(remapReads, 2);
 
     for (const args of [
         { object_id: OBJECT_ID, from: '2026-12-18T07:41:00Z', to: '2026-12-18T07:41:00Z' },
