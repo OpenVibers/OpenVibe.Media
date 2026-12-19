@@ -360,8 +360,9 @@ const ready = (async () => {
     timeline.publisher.start();
     if (!drill.enabled && process.env.MEDIA_TIMELINE_ENABLED === '1' && process.env.MEDIA_BROADCAST_READ_ENABLED === '1') {
         const broadcastReads = require('./broadcasts/read-routes');
+        const broadcastRead = require('./broadcasts/read');
         const eventSecret = process.env.MEDIA_BROADCAST_EVENTS_SECRET || null;
-        const broadcastService = broadcastReads.createReadService({ eventSecret });
+        const broadcastService = broadcastRead.createReadService({ eventSecret });
         const timelineAt = require('./broadcasts/timeline-tool').createTimelineAtTool({
             timeline: timeline.service,
             transcript: transcriptEnabled ? transcriptService : null,
