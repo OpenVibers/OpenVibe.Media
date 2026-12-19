@@ -58,8 +58,15 @@ async function callerOf(req) {
     return anon;
 }
 const wantsReal = (req) => req.query.real === '1' || req.query.real === 'true';
-/** Whether this caller reads an item's real numbers, given the item's stored creator. */
-const realReader = (caller) => (creator) => caller.service || caller.admin || (!!caller.subject && !!creator && caller.subject === creator);
+/** A Wiki-owned ref: real numbers are gated to Media's trusted svc:wiki service (or an admin), never client creator data. */
+const isWikiRef = (ref) => !!ref && ref.service === 'wiki';
+const isWikiService = (caller) => !!(caller && caller.service && caller.claims && !auth.isAppPrincipal(caller.claims)
+    && String(caller.claims.sub || '') === 'svc:wiki');
+/** Whether this caller reads an item's real numbers, given the item's stored creator and ref. */
+const realReader = (caller) => (creator, ref) => {
+    if (isWikiRef(ref)) return isWikiService(caller) || caller.admin;
+    return caller.service || caller.admin || (!!caller.subject && !!creator && caller.subject === creator);
+};
 
 const router = express.Router();
 
@@ -133,7 +140,7 @@ router.get('/retention', async (req, res) => {
     if (!r.ok) return res.status(400).json({ error: 'a valid ref is required', code: r.error });
     const caller = await callerOf(req);
     const creator = await views.creatorOfStored(r.ref);
-    const allowed = caller.service || caller.admin || (!!caller.subject && !!creator && caller.subject === creator);
+    const allowed = realReader(caller)(creator, r.ref);
     if (!allowed) return res.status(403).json({ error: "Only the item's creator, an admin or a service reads its retention", code: 'views.retention' });
     return res.json({ buckets: await views.retention(r.ref) });
 });
@@ -155,15 +162,19 @@ router.get('/aggregate', async (req, res) => {
     // Open stats are a site's totals and nothing narrower: any creator, service, kind or item filter makes the real
     // numbers the creator's, an admin's or a service's only (12-16).
     const openStats = scope === 'site' && !creator && !service && !kind && !item_id;
+    const realRequested = wantsReal(req);
     let caller = null;
-    if (wantsReal(req) || (liveNow && !openStats) || (scope === 'creator' && (id == null || id === ''))) caller = await callerOf(req);
+    if (realRequested || (liveNow && !openStats) || (scope === 'creator' && (id == null || id === ''))) caller = await callerOf(req);
     if (scope === 'creator' && (id == null || id === '') && !(caller && (caller.service || caller.admin))) {
         return res.status(403).json({ error: 'every creator\'s numbers are for a service or an admin', code: 'views.creators' });
     }
     let real = false;
-    if (wantsReal(req)) {
+    if (realRequested) {
         if (!caller) caller = await callerOf(req);
-        if (caller.service || caller.admin) real = true;
+        const wikiQuery = service === 'wiki';
+        const wikiGate = () => caller.admin || isWikiService(caller);
+        if (wikiQuery) real = wikiGate();
+        else if (caller.service || caller.admin) real = true;
         else if (openStats) real = true;
         else if (scope === 'creator') real = !!caller.subject && caller.subject === id;
         else if (creator) real = !!caller.subject && caller.subject === creator;
@@ -176,10 +187,13 @@ router.get('/aggregate', async (req, res) => {
     // The bare site-total open-stats exception keeps anonymous totals real, but a narrower by-kind breakdown needs
     // its own authority (a service, an admin, or a creator for their own scope if real was granted above).
     const byKindReal = byKind && real && (!openStats || !!(caller && (caller.service || caller.admin)));
-    res.set('Cache-Control', liveNow || (real && !openStats) || byKindReal ? 'private, no-store' : 'public, max-age=60');
-    if (real || liveNow) res.set('Vary', 'Origin, Authorization');
+    // Any real=1 aggregate depends on who is asking (Wiki's gate, creator ownership, service/admin): never in a shared
+    // cache, including a denied request whose answer is public-only, and vary by Authorization in every case.
+    res.set('Cache-Control', realRequested || liveNow || (real && !openStats) || byKindReal ? 'private, no-store' : 'public, max-age=60');
+    if (realRequested || real || liveNow) res.set('Vary', 'Origin, Authorization');
     const out = await views.aggregate({
         real,
+        wiki_allowed: !!(caller && (caller.admin || isWikiService(caller))),
         scope,
         id,
         creator,

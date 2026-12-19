@@ -41,7 +41,7 @@ function isFinalizing(vodId) {
 // `hls` selects the playlist fields: undefined = discover
 // them for this row (a single-item read), false = omit them (an event payload must never carry a signed
 // URL into the outbox), an object = the answer the list route already batched (objects/hls.discoveryMany).
-async function vodPublic(vod, { readiness = false, hls, counts = false } = {}) {
+async function vodPublic(vod, { readiness = false, revision = false, hls, counts = false } = {}) {
     if (!vod) return null;
     const out = {
         unique_views: vod.unique_views || 0,
@@ -101,7 +101,56 @@ async function vodPublic(vod, { readiness = false, hls, counts = false } = {}) {
     // (object.cmaf is queued for it, idempotently). Never throws.
     if (hls === undefined) Object.assign(out, await require('../objects/hls').discovery(vod.object_id) || {});
     else if (hls) Object.assign(out, hls);
-    if (readiness) out.readiness = await require('../objects/readiness').forRow(vod);
+    if (readiness) {
+        // Detail reads (revision: true) load the canonical object once and share it with
+        // readiness + the content revision; lists keep readiness only, no second lookup
+        // per row and no revision field.
+        const obj = revision && vod.object_id ? await objects().getObject(vod.object_id).catch(() => null) : undefined;
+        out.readiness = await require('../objects/readiness').forRow(vod, obj);
+        if (revision) {
+            // Proof about the bytes actually served (#692): serving selects the on-disk
+            // local copy whenever one exists, else presigns the canonical remote -- so
+            // prove the candidates playback can actually serve: the canonical copy
+            // itself (a pending remote can still be presigned), every present copy,
+            // and any on-disk local file (served from disk even with no proving row).
+            // The hash basis is also re-checked at read time (path, size, mtime): a
+            // legacy basis without mtime certifies by path/size alone -- withhold.
+            let servedProven = false;
+            if (obj && obj.content_hash && obj.canonical_provider) {
+                const locs = await objects().listLocations(obj.id).catch(() => []);
+                const proven = (l) => !!l && l.state === 'present' && !!l.verified_at && l.checksum === obj.content_hash;
+                const present = locs.filter(l => l.state === 'present');
+                const canon = locs.find(l => l.provider === obj.canonical_provider && (obj.canonical_key == null || l.key === obj.canonical_key));
+                servedProven = proven(canon) && present.every(proven);
+                if (servedProven && vod.storage_key && vod.storage_provider && vod.storage_provider !== 'local'
+                    && !(vod.storage_provider === obj.canonical_provider && vod.storage_key === obj.canonical_key)) {
+                    // The row's own legacy copy: the placement resolver synthesizes it as
+                    // present (servable) when its location is pending or has no row at
+                    // all, so it must prove itself like every other selectable copy.
+                    const legacy = locs.find(l => l.provider === vod.storage_provider && l.key === vod.storage_key);
+                    if (!proven(legacy)) servedProven = false;
+                }
+                if (servedProven) {
+                    const candidates = [require('./vod-storage').localPathForVod(vod), vod.file_path].filter(Boolean);
+                    const onDisk = candidates.find(p => fs.existsSync(p));
+                    if (onDisk && !proven(locs.find(l => l.provider === 'local' && l.key === path.resolve(onDisk)))) servedProven = false;
+                }
+                if (servedProven) {
+                    const basis = (objects().parseJson(obj.metadata, {}) || {}).hash_basis;
+                    if (basis && locs.some(l => l.provider === 'local' && l.state === 'present')) {
+                        if (basis.mtime_ms == null) servedProven = false;
+                        else {
+                            try {
+                                const st = fs.statSync(basis.key);
+                                if (!st.isFile() || st.size !== Number(basis.size) || st.mtimeMs !== Number(basis.mtime_ms)) servedProven = false;
+                            } catch { servedProven = false; }
+                        }
+                    }
+                }
+            }
+            out.content_revision = servedProven ? objects().contentRevisionOf(obj) : null;
+        }
+    }
     // The one view store's numbers (server/views/unified.js): views, engaged viewers, preview share and live peak.
     // Off by default: an event payload (vod.ready) must not carry a number that is not its state change.
     // counts: 'real' (the app asked with ?real=1, after checking its viewer is the creator or staff) adds counts.real.
