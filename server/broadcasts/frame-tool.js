@@ -66,6 +66,16 @@ async function requireObjectOwner(reads, objects, context, objectId) {
             const out = new Error('Verified broadcast data is unavailable'); out.status = 503; out.mcpMessage = out.message; throw out;
         }
     }
+    // A 404 from the broadcast read can mean revoked or not owned, not merely absent. Only fall back to the canonical
+    // object owner when the read service confirms this object has no media_broadcasts row at all; otherwise fail
+    // closed, including on an unavailable confirmation or a database lookup failure.
+    if (typeof reads.isBroadcast !== 'function') throw notFoundError();
+    let broadcast;
+    try { broadcast = await reads.isBroadcast(objectId); }
+    catch {
+        const out = new Error('Verified broadcast data is unavailable'); out.status = 503; out.mcpMessage = out.message; throw out;
+    }
+    if (broadcast) throw notFoundError();
     if (!objects || typeof objects.getObject !== 'function') throw notFoundError();
     let obj;
     try { obj = await objects.getObject(objectId); } catch { throw notFoundError(); }
