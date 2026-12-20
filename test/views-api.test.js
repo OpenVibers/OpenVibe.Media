@@ -531,6 +531,21 @@ const http = require('http');
         assert.strictEqual((await get(refsQ({ service: 'chat', kind: 'room', id: 'room1' }))).json.counts['chat:room:room1'].real, undefined, 'chats is a real-only number: no real block publicly');
     });
 
+    await check('chat server audience is a separate rollup and chat ignores client creator ownership', async () => {
+        const raw = db.getDb();
+        assert.strictEqual(await raw.prepare("SELECT 1 FROM content_view_counts WHERE service = 'chat' AND kind = 'server' AND item_id = 'srv_1'").get(), undefined, 'server audience never enters the site view totals');
+        assert.ok(await raw.prepare("SELECT 1 FROM content_view_audience_counts WHERE service = 'chat' AND kind = 'server' AND item_id = 'srv_1'").get(), 'it is recorded in the separate audience rollup');
+        const before = (await get('/aggregate?scope=site&days=7')).json;
+        await post({ events: [ev('chat', 'server', 'srv_audience_only', 'open', 6, 'anon_audience_only', { start: true })] });
+        const after = (await get('/aggregate?scope=site&days=7')).json;
+        assert.deepStrictEqual(after.totals, before.totals, 'a chat server beacon changes no site totals');
+        assert.strictEqual(await raw.prepare("SELECT 1 FROM content_view_milestones WHERE service = 'chat' AND kind = 'server'").get(), undefined, 'nor creates a milestone');
+        // A forged chat creator is ignored; a person token alone cannot read the real numbers.
+        await post({ events: [{ ref: { service: 'chat', kind: 'room', id: 'forged_room', site: 'chat', creator: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ' }, how: 'open', seconds: 6, session: 'forge_session', start: true }] });
+        const forged = (await getAuthed('/counts?service=chat&kind=room&id=forged_room&real=1', CREATOR)).json.counts;
+        assert.strictEqual(forged.real, undefined, 'client-supplied chat creator does not grant real reads');
+    });
+
     await check('watching now: live heartbeats inside 90 seconds, distinct people, busiest item named', async () => {
         const now = Date.now();
         await recordAt('test', 'stream', 'n1', 'live', 5, 'now_session_a1', { now, ip: '10.9.4.1', start: true });

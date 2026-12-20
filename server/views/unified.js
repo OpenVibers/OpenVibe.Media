@@ -74,6 +74,10 @@ const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
 
 /** `service:kind:id` — one key across the store, the API and a feed's counts lookup. */
 function keyOf(ref) { return `${ref.service}:${ref.kind}:${ref.id}`; }
+/** Chat whole-server audience events are a separate rollup, never site totals or milestone items. */
+function isAudienceRef(ref) { return !!ref && ref.service === 'chat' && (ref.kind === 'server' || ref.kind === 'channel'); }
+function countTableFor(service, kind) { return isAudienceRef({ service, kind }) ? 'content_view_audience_counts' : 'content_view_counts'; }
+function actorTableFor(ref) { return isAudienceRef(ref) ? 'content_view_audience_actors' : 'content_view_actors'; }
 
 /** Validate a ref. Returns { ok, ref, error }. */
 function normalizeRef(input) {
@@ -174,8 +178,8 @@ function overBudget(map, key, limit, now) {
 
 async function creatorOf(ref) {
     // Wiki's item ownership lives in Wiki, not in client-supplied event data: never store a browser-provided creator
-    // attribution for wiki refs. Real Wiki numbers are read only through Media's trusted Wiki-service gate.
-    if (ref.service === 'wiki') return null;
+    // attribution for wiki refs. Chat ownership is derived server-side by Chat after its own owner check too.
+    if (ref.service === 'wiki' || ref.service === 'chat') return null;
     if (ref.creator) return ref.creator;
     if (ref.service !== 'media' || !MEDIA_KINDS.has(ref.kind)) return null;
     const table = ref.kind === 'clip' ? 'clips' : 'vods';
@@ -232,6 +236,25 @@ async function bumpAll(ref, d, { creator = null, livePeak = null } = {}, ms = Da
 
 // The per-address cap's key: the address under a salt made from the secret and the UTC day, so the same address on
 // another day (or in another item) can never be matched, and the salt itself is never stored.
+/** Add an audience-only rollup row (chat server channel audience; never site totals, days, milestones or events). */
+async function bumpAudience(ref, d, { creator = null, livePeak = null } = {}) {
+    const vals = COUNTERS.map((c) => Number(d[c]) || 0);
+    if (!vals.some(Boolean) && livePeak == null) return;
+    const site = ref.site || ref.service;
+    const cols = COUNTERS.join(', ');
+    const qs = COUNTERS.map(() => '?').join(', ');
+    const add = COUNTERS.map((c) => `${c} = content_view_audience_counts.${c} + excluded.${c}`).join(', ');
+    await db.run(`INSERT INTO content_view_audience_counts (service, kind, item_id, site, creator_subject, ${cols}, live_peak)
+            VALUES (?, ?, ?, ?, ?, ${qs}, ?)
+            ON CONFLICT(service, kind, item_id) DO UPDATE SET ${add},
+                site = COALESCE(content_view_audience_counts.site, excluded.site),
+                creator_subject = COALESCE(content_view_audience_counts.creator_subject, excluded.creator_subject),
+                live_peak = CASE WHEN excluded.live_peak IS NULL THEN content_view_audience_counts.live_peak
+                                 ELSE GREATEST(COALESCE(content_view_audience_counts.live_peak, 0), excluded.live_peak) END,
+                updated_at = ov_now()`,
+    [ref.service, ref.kind, ref.id, site, creator, ...vals, livePeak]);
+}
+
 async function addrKey(ip, day) {
     const secret = await legacy.hashSecret();
     const salt = crypto.createHmac('sha256', String(secret || '')).update(`addr-day:${day}`).digest();
@@ -247,12 +270,14 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
     const how = event.how;
     const seconds = event.seconds;
     const creator = await creatorOf(ref);
+    const audience = isAudienceRef(ref);
+    const actorTable = actorTableFor(ref);
     const day = dayOf(now);
-    const itemKey = keyOf(ref);
+    const itemKey = (audience ? 'aud:' : '') + keyOf(ref);
     return await db.getDb().tx(async () => {
         const prior = await db.get(
             `SELECT last_view_ms, last_public_ms, people_ms, completed_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms
-             FROM content_view_actors WHERE service = ? AND kind = ? AND item_id = ? AND actor = ?`,
+             FROM ${actorTable} WHERE service = ? AND kind = ? AND item_id = ? AND actor = ?`,
             [ref.service, ref.kind, ref.id, actor]);
         const since = (v) => (v == null ? Infinity : now - Number(v));
         const plays = how === 'watch' || how === 'live';
@@ -302,28 +327,28 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
         }
         const movedBucket = bucket !== prevBucket;
 
-        await db.run(`INSERT INTO content_view_actors (service, kind, item_id, actor, first_ms, last_view_ms, last_public_ms, people_ms,
+        await db.run(`INSERT INTO ${actorTable} (service, kind, item_id, actor, first_ms, last_view_ms, last_public_ms, people_ms,
                     completed_ms, last_seen_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(service, kind, item_id, actor) DO UPDATE SET
-                    last_view_ms = COALESCE(excluded.last_view_ms, content_view_actors.last_view_ms),
-                    last_public_ms = COALESCE(excluded.last_public_ms, content_view_actors.last_public_ms),
-                    people_ms = COALESCE(content_view_actors.people_ms, excluded.people_ms),
-                    completed_ms = COALESCE(content_view_actors.completed_ms, excluded.completed_ms),
+                    last_view_ms = COALESCE(excluded.last_view_ms, ${actorTable}.last_view_ms),
+                    last_public_ms = COALESCE(excluded.last_public_ms, ${actorTable}.last_public_ms),
+                    people_ms = COALESCE(${actorTable}.people_ms, excluded.people_ms),
+                    completed_ms = COALESCE(${actorTable}.completed_ms, excluded.completed_ms),
                     last_seen_ms = excluded.last_seen_ms,
-                    watched_seconds = GREATEST(content_view_actors.watched_seconds, excluded.watched_seconds),
-                    engaged_ms = COALESCE(content_view_actors.engaged_ms, excluded.engaged_ms),
-                    chat_ms = CASE WHEN ? THEN excluded.chat_ms ELSE content_view_actors.chat_ms END,
-                    live = CASE WHEN ? THEN true ELSE content_view_actors.live END,
+                    watched_seconds = GREATEST(${actorTable}.watched_seconds, excluded.watched_seconds),
+                    engaged_ms = COALESCE(${actorTable}.engaged_ms, excluded.engaged_ms),
+                    chat_ms = CASE WHEN ? THEN excluded.chat_ms ELSE ${actorTable}.chat_ms END,
+                    live = CASE WHEN ? THEN true ELSE ${actorTable}.live END,
                     furthest_bucket = CASE
-                        WHEN excluded.furthest_bucket IS NULL THEN content_view_actors.furthest_bucket
-                        WHEN content_view_actors.furthest_bucket IS NULL OR excluded.furthest_bucket > content_view_actors.furthest_bucket
+                        WHEN excluded.furthest_bucket IS NULL THEN ${actorTable}.furthest_bucket
+                        WHEN ${actorTable}.furthest_bucket IS NULL OR excluded.furthest_bucket > ${actorTable}.furthest_bucket
                             THEN excluded.furthest_bucket
-                        ELSE content_view_actors.furthest_bucket END`,
+                        ELSE ${actorTable}.furthest_bucket END`,
         [ref.service, ref.kind, ref.id, actor, now, real ? now : null, pub ? now : null, newPerson ? now : null,
             completed ? now : null, now, watched, engaged ? now : null, how === 'live', bucket, how === 'chat' ? now : null, how === 'chat', how === 'live']);
 
-        if (movedBucket) {
+        if (movedBucket && !audience) {
             if (prevBucket != null) {
                 await db.run('UPDATE content_view_retention SET people = GREATEST(people - 1, 0) WHERE service = ? AND kind = ? AND item_id = ? AND bucket = ?',
                     [ref.service, ref.kind, ref.id, prevBucket]);
@@ -336,12 +361,12 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
         let livePeak = null;
         if (how === 'live') {
             const seen = await db.get(
-                'SELECT COUNT(*) AS n FROM content_view_actors WHERE service = ? AND kind = ? AND item_id = ? AND live = true AND last_seen_ms >= ?',
+                `SELECT COUNT(*) AS n FROM ${actorTable} WHERE service = ? AND kind = ? AND item_id = ? AND live = true AND last_seen_ms >= ?`,
                 [ref.service, ref.kind, ref.id, now - LIVE_WINDOW_MS]);
             livePeak = Math.max(1, n(seen && seen.n));
         }
 
-        await bumpAll(ref, {
+        const delta = {
             views: pub ? 1 : 0,
             impressions: pub && how === 'impression' ? 1 : 0,
             previews: pub && how === 'preview' ? 1 : 0,
@@ -353,14 +378,16 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
             completed: completed ? 1 : 0,
             watch_seconds: spent,
             chats: chattedToday ? 1 : 0,
-        }, { creator, livePeak }, now);
+        };
+        if (audience) await bumpAudience(ref, delta, { creator, livePeak }, now);
+        else await bumpAll(ref, delta, { creator, livePeak }, now);
 
         const subject = { type: ref.kind, id: ref.id };
 
         // Milestones (Task 9, 12-16): the new person who makes the item's real people total reach 10, 100, 1,000 or
         // 10,000. content_view_milestones is insert-once (primary key) and the views.milestone event is queued in this
         // same transaction, only when the item has a creator. No viewer is named in it.
-        if (newPerson && creator) {
+        if (newPerson && creator && !audience) {
             const total = await db.get('SELECT people FROM content_view_counts WHERE service = ? AND kind = ? AND item_id = ?', [ref.service, ref.kind, ref.id]);
             const people = n(total && total.people);
             const before = people - 1;
@@ -379,7 +406,7 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
             }
         }
 
-        if (real) {
+        if (real && !audience) {
             await events.recordView('media.viewed', subject, {
                 ref: { ...ref, site: ref.site || ref.service, creator },
                 how: how === 'open' ? 'watch' : how,
@@ -389,7 +416,7 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
                 concurrent: livePeak,
             });
         }
-        if (engaged) {
+        if (engaged && !audience) {
             await events.recordView('media.engaged', subject, {
                 ref: { ...ref, site: ref.site || ref.service, creator },
                 how: how === 'open' ? 'watch' : how,
@@ -415,16 +442,19 @@ async function recordBot(ref, agent, now = Date.now()) {
     _bots.set(k, now);
     if (_bots.size > 20000) for (const [key, t] of _bots) if (now - t >= BOT_GAP_MS) _bots.delete(key);
     const creator = await creatorOf(ref);
+    const audience = isAudienceRef(ref);
     try {
         // All count rows commit together: a later statement failure rolls the earlier item count back, and the slot
         // is released so a retry stores exactly one view instead of counting the committed prefix twice.
         await db.getDb().tx(async () => {
-            await bumpAll(ref, { views: 1, bot_views: 1 }, { creator }, now);
+            if (audience) await bumpAudience(ref, { views: 1, bot_views: 1 }, { creator }, now);
+            else await bumpAll(ref, { views: 1, bot_views: 1 }, { creator }, now);
         });
     } catch (err) {
         if (_bots.get(k) === now) _bots.delete(k);
         throw err;
     }
+    if (audience) return { counted: false, engaged: false, public: true, reason: 'bot' };
     // The same count under the crawler's name, for "which crawlers looked" (0036; real answers only).
     const name = String(agent || 'bot').trim().slice(0, 40) || 'bot';
     try {
@@ -537,15 +567,17 @@ const ROW_COLS = `creator_subject, live_peak, ${COUNTERS.join(', ')}`;
 
 /** The creator a stored item names (a canonical subject when the caller sent one), or null. */
 async function creatorOfStored(ref) {
-    const row = await db.get('SELECT creator_subject FROM content_view_counts WHERE service = ? AND kind = ? AND item_id = ?', [ref.service, ref.kind, ref.id]);
+    const table = countTableFor(ref.service, ref.kind);
+    const row = await db.get(`SELECT creator_subject FROM ${table} WHERE service = ? AND kind = ? AND item_id = ?`, [ref.service, ref.kind, ref.id]);
     return row && row.creator_subject ? String(row.creator_subject) : null;
 }
 
 async function countsFor(ref, { realFor = () => false } = {}) {
-    const row = await db.get(`SELECT ${ROW_COLS} FROM content_view_counts WHERE service = ? AND kind = ? AND item_id = ?`, [ref.service, ref.kind, ref.id]);
+    const table = countTableFor(ref.service, ref.kind);
+    const row = await db.get(`SELECT ${ROW_COLS} FROM ${table} WHERE service = ? AND kind = ? AND item_id = ?`, [ref.service, ref.kind, ref.id]);
     const real = !!realFor(row ? row.creator_subject : null, ref);
     const out = countsOfRow(row, { real });
-    if (real) {
+    if (real && !isAudienceRef(ref)) {
         const sites = await db.all(
             `SELECT site, ${COUNTERS.map((c) => `SUM(${c}) AS ${c}`).join(', ')} FROM content_view_site_days
              WHERE service = ? AND kind = ? AND item_id = ? GROUP BY site ORDER BY SUM(views) DESC, site ASC LIMIT 50`,
@@ -571,10 +603,12 @@ async function countsMany(refs, { realFor = () => false } = {}) {
     for (const [k, list] of groups) {
         const [service, kind] = k.split('\u0000');
         const ids = [...new Set(list.map((r) => r.id))];
+        const table = countTableFor(service, kind);
+        const audience = isAudienceRef({ service, kind });
         for (let i = 0; i < ids.length; i += 200) {
             const chunk = ids.slice(i, i + 200);
             const rows = await db.all(
-                `SELECT item_id, ${ROW_COLS} FROM content_view_counts
+                `SELECT item_id, ${ROW_COLS} FROM ${table}
                  WHERE service = ? AND kind = ? AND item_id IN (${chunk.map(() => '?').join(',')})`,
                 [service, kind, ...chunk]);
             const found = new Map(rows.map((r) => [String(r.item_id), r]));
@@ -583,7 +617,7 @@ async function countsMany(refs, { realFor = () => false } = {}) {
                 out[`${service}:${kind}:${id}`] = countsOfRow(row, { real: !!realFor(row ? row.creator_subject : null, { service, kind, id: String(id) }) });
             }
             // A real answer names the crawlers that fetched each item too (countsFor does the same for one item).
-            const realIds = chunk.filter((id) => { const r = found.get(String(id)); return r && realFor(r.creator_subject, { service, kind, id: String(id) }); });
+            const realIds = audience ? [] : chunk.filter((id) => { const r = found.get(String(id)); return r && realFor(r.creator_subject, { service, kind, id: String(id) }); });
             if (realIds.length) {
                 const botRows = await db.all(
                     `SELECT item_id, agent, SUM(views) AS views FROM content_view_bot_days
