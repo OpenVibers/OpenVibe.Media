@@ -186,7 +186,11 @@ function createStore({ now = Date.now, notify = async () => {} } = {}) {
         return db.getDb().tx(async () => {
             const head = await lockTimeline(objectId);
             if (!head) throw Object.assign(new Error('Timeline object not found'), { status: 404 });
-            const existing = await db.get('SELECT 1 AS found FROM media_timeline_markers WHERE object_id = ? AND marker_id = ? FOR UPDATE', [objectId, markerId]);
+            const existing = await db.get('SELECT at_ms, kind FROM media_timeline_markers WHERE object_id = ? AND marker_id = ? FOR UPDATE', [objectId, markerId]);
+            // Repeating the exact same marker values is a no-op: no revision bump, no duplicate invalidation event.
+            if (existing && Number(existing.at_ms) === Number(at_ms) && String(existing.kind) === String(kind)) {
+                return { created: false, revision: Number(head.revision) };
+            }
             await db.run(`INSERT INTO media_timeline_markers (object_id, marker_id, at_ms, kind, updated_by, updated_at)
                 VALUES (?, ?, ?, ?, ?, statement_timestamp())
                 ON CONFLICT (object_id, marker_id) DO UPDATE SET at_ms = EXCLUDED.at_ms, kind = EXCLUDED.kind,

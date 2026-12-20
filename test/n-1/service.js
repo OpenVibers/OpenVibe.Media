@@ -34,14 +34,28 @@ function baseEnv(dataDir, extra) {
     return env;
 }
 
-// The release's database is an embedded PGlite directory under dataDir, which
-// the seed and then the drill-mode boot open one after the other (never both at once).
+// Recording a previous release keeps its on-disk seed/boot pair unchanged. In the
+// compatibility test, seed the same data into an isolated migrated PGlite in the
+// server child so the test doesn't open two engines before the requests even start.
 const pgDir = (dataDir) => path.join(dataDir, 'pglite');
 const SEED_PG = `
+    const originalLog = console.log;
+    const originalWarn = console.warn;
     console.log = () => {}; console.warn = () => {};
     const fs = require('fs'); const path = require('path');
-    const db = require('./server/db/database');
+    const bootAfterSeed = process.env.N1_BOOT_SEEDED === '1';
     (async () => {
+        if (bootAfterSeed) {
+            // The real entry normally installs these; install them before this test's seed as well.
+            const drill = require('./server/drill');
+            drill.assertSafe();
+            drill.installGuards();
+            const { createTestDb } = require('openvibe-sdk/testing');
+            const { db: fixture } = await createTestDb({ migrations: path.resolve('migrations'), store: 'pglite', service: 'media' });
+            // Don't use the general test preload here: the recorded URLs expect VOD and clip id 1.
+            globalThis.__ovMediaTestDb = fixture;
+        }
+        const db = require('./server/db/database');
         await db.initDb();
         await db.upsertApp({ app_id: 'live', name: 'OpenVibe.Live', api_key: ${JSON.stringify(APP_BEARER)} });
         const put = (dir, name) => { const f = path.join(process.env[dir], name); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, 'bytes of ' + name); return f; };
@@ -54,8 +68,14 @@ const SEED_PG = `
         await projectRows({ onlyMissing: true });
         const obj = await db.get("SELECT id FROM media_objects WHERE kind = 'vod' ORDER BY created_at, id LIMIT 1");
         fs.writeFileSync(path.join(process.env.N1_DATA, 'n1-ids.json'), JSON.stringify({ object: obj ? obj.id : null }));
-        await db.close();
-        process.exit(0);
+        if (bootAfterSeed) {
+            console.log = originalLog;
+            console.warn = originalWarn;
+            await require('./server/index.js').ready;
+        } else {
+            await db.close();
+            process.exit(0);
+        }
     })().catch((err) => { process.stderr.write(String(err.stack || err)); process.exit(1); });
 `;
 
@@ -96,11 +116,16 @@ module.exports = {
     },
 
     /** Boots the release in `dir` → { url, headers(auth), close() }; 'user' is the SDK's app key. */
-    async boot({ dir, dataDir }) {
+    async boot({ dir, dataDir, seedFixture = false }) {
         const port = await freePort();
-        const child = spawn(process.execPath, ['-r', PRELOAD, 'server/index.js'], {
+        const entry = seedFixture ? ['-e', SEED_PG] : ['server/index.js'];
+        const fixtureEnv = seedFixture ? {
+            N1_BOOT_SEEDED: '1', N1_DATA: dataDir,
+            OV_TEST_SNAPSHOT_DIR: process.env.OV_TEST_SNAPSHOT_DIR, OV_TEST_SNAPSHOT: process.env.OV_TEST_SNAPSHOT,
+        } : {};
+        const child = spawn(process.execPath, ['-r', PRELOAD, ...entry], {
             cwd: dir,
-            env: baseEnv(dataDir, { MEDIA_DRILL: '1', HOST: '127.0.0.1', PORT: String(port), MEDIA_PGLITE_DIR: pgDir(dataDir) }),
+            env: baseEnv(dataDir, { MEDIA_DRILL: '1', HOST: '127.0.0.1', PORT: String(port), MEDIA_PGLITE_DIR: pgDir(dataDir), ...fixtureEnv }),
             stdio: ['ignore', 'pipe', 'pipe'],
         });
         let log = '';

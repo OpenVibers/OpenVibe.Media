@@ -80,6 +80,12 @@ const path = require('path');
     assert.strictEqual(rows.length, 3);
     assert.deepStrictEqual([rows[2].payload.operation, rows[2].payload.revision, rows[2].payload.marker],
         ['upsert', Number(up2.revision), { id: 'topic_1', at_ms: 5000, kind: 'highlight' }]);
+    const repeat = await store.upsertMarker(objectId, 'topic_1', { at_ms: 5000, kind: 'highlight' }, 'user:other');
+    assert.strictEqual(repeat.created, false);
+    assert.strictEqual(Number(repeat.revision), Number(up2.revision), 'an identical marker retry does not advance the revision');
+    assert.strictEqual((await timelineEvents()).length, 3, 'an identical marker retry emits no duplicate event');
+    const unchangedHead = await raw.prepare('SELECT revision FROM media_utc_timelines WHERE object_id = ?').get(objectId);
+    assert.strictEqual(Number(unchangedHead.revision), Number(up2.revision));
     const rm = await store.removeMarker(objectId, 'topic_1');
     rows = await timelineEvents();
     assert.strictEqual(rows.length, 4);

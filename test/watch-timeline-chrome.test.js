@@ -115,23 +115,36 @@ const dataServer = http.createServer((req, res) => {
     const os = require('os');
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-timeline-'));
     const browser = await h.launch({ tmpDir, args: ['--autoplay-policy=no-user-gesture-required'] });
-    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     try {
-        const page = await h.openPage(browser, await browser.newContext(), { width: 1100, height: 800 });
-        await page.goto(`${base}/v/42`);
-        await h.eventually(async () => page.evaluate(`!!document.querySelector('.ovtl-track')`), { timeout: 15000 });
+        const page = await h.openPage(browser, await browser.newContext(), { width: 1100, height: 800,
+            block: ['*://openvibe.network/*'] });
+        const gotoWatch = async (query = '') => {
+            // The timed readiness checks below, not a network-idle delay, own the assertion.
+            await page.goto(`${base}/v/42${query}`, { quietMs: 25, minMs: 0 });
+            await h.eventually(async () => {
+                assert.ok(await page.evaluate(`!!document.querySelector('.ovtl-track')`), 'the timeline track mounts');
+            }, { timeout: 15000 });
+        };
+        await gotoWatch();
 
         const hover = (frac) => page.evaluate(`(() => { const f = ${JSON.stringify(frac)}; const t = document.querySelector('.ovtl-track'); const r = t.getBoundingClientRect();
-            t.dispatchEvent(new PointerEvent('pointermove', { clientX: r.left + r.width * f, clientY: r.top + 10, pointerType: 'mouse', bubbles: true })); })()`);
+            t.dispatchEvent(new PointerEvent('pointermove', { clientX: r.left + r.width * f, clientY: r.top + 10, pointerType: 'mouse', bubbles: true }));
+            // The component paints on its next animation frame; don't coalesce the repeated hovers.
+            return new Promise((resolve) => requestAnimationFrame(() => resolve())); })()`);
         const thumb = () => page.evaluate(`(() => {
             const th = document.querySelector('.ovtl-thumb');
             return { bg: th.style.backgroundImage, empty: th.classList.contains('is-empty'), shown: document.querySelector('.ovtl-preview').classList.contains('is-show'), title: document.querySelector('.ovtl-preview-t b').textContent };
         })()`);
 
         // Paused (preload=none, never played): the 640 px still at a real frame time.
-        await hover(0.45);
-        await wait(500);
-        let t = await thumb();
+        // The track initially renders before the asynchronous index has populated its frames.
+        // Keep the same paused hover until its actual index-backed paint is visible.
+        let t = await h.eventually(async () => {
+            await hover(0.45);
+            const drawn = await thumb();
+            assert.ok(drawn.shown && !drawn.empty && /at_ms=\d+/.test(drawn.bg), 'the paused hover waits for its template frame');
+            return drawn;
+        });
         assert.ok(t.shown && !t.empty, 'the paused hover shows a frame');
         assert.ok(/at_ms=\d+/.test(t.bg), `the paused still comes from the template (${t.bg})`);
         assert.ok(/^url\(\"https?:\/\//.test(t.bg), `the still URL is absolute, resolved against the frames index base, not the watch page (${t.bg.slice(0, 110)})`);
@@ -140,9 +153,11 @@ const dataServer = http.createServer((req, res) => {
 
         // Playing: the sheet tile, loaded once across repeated hovers.
         await page.evaluate(`(() => { const v = document.querySelector('video[data-ov-player]'); v.muted = true; v.play(); })()`);
-        await h.eventually(async () => page.evaluate(`!document.querySelector('video[data-ov-player]').paused`), { timeout: 10000 });
+        await h.eventually(async () => {
+            assert.ok(await page.evaluate(`!document.querySelector('video[data-ov-player]').paused`), 'the video is playing');
+        }, { timeout: 10000 });
         const before = hits['/frames/s0.webp'] || 0;
-        for (const f of [0.25, 0.3, 0.25]) { await hover(f); await wait(300); }
+        for (const f of [0.25, 0.3, 0.25]) await hover(f);
         t = await thumb();
         assert.ok(t.bg.includes('/frames/s0.webp'), `the playing hover paints the sheet tile (${t.bg})`);
         // Re-check (exact-head): the tile URL is the index-relative sheet URL resolved against the
@@ -154,11 +169,25 @@ const dataServer = http.createServer((req, res) => {
         // A scrub on the bar seeks the video (down/move/up across frames, as a finger does).
         const scrubTo = (frac, type) => page.evaluate(`(() => { const [f, ty] = ${JSON.stringify([frac, type])}; const t = document.querySelector('.ovtl-track'); const r = t.getBoundingClientRect();
             const x = r.left + r.width * f;
-            t.dispatchEvent(new PointerEvent(ty, { clientX: x, clientY: r.top + 10, pointerType: 'mouse', buttons: 1, bubbles: true })); })()`);
-        await scrubTo(0.75, 'pointerdown'); await wait(300);
-        await scrubTo(0.75, 'pointermove'); await wait(300);
-        await scrubTo(0.75, 'pointerup'); await wait(600);
-        const ct = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`);
+            t.dispatchEvent(new PointerEvent(ty, { clientX: x, clientY: r.top + 10, pointerType: 'mouse', buttons: 1, bubbles: true }));
+            return new Promise((resolve) => requestAnimationFrame(() => resolve())); })()`);
+        await page.evaluate(`(() => {
+            window.__watchTestSeeked = false;
+            document.querySelector('video[data-ov-player]').addEventListener('seeked', () => {
+                window.__watchTestSeeked = true;
+            }, { once: true });
+        })()`);
+        await scrubTo(0.75, 'pointerdown');
+        await scrubTo(0.75, 'pointermove');
+        await scrubTo(0.75, 'pointerup');
+        const ct = await h.eventually(async () => {
+            const { time, seeking, seeked } = await page.evaluate(`(() => {
+                const v = document.querySelector('video[data-ov-player]');
+                return { time: v.currentTime, seeking: v.seeking, seeked: window.__watchTestSeeked };
+            })()`);
+            assert.ok(seeked && !seeking && time > 2.2 && time < 3.8, `the video finished the snapped seek (${time})`);
+            return time;
+        });
         // The scrub aimed at 4.5 s but snaps to the restart marker at 2.5 s (the bar's 5 s snap
         // radius on a 6 s clip): the landing proves both the seek and the marker snap.
         assert.ok(ct > 2.2 && ct < 3.8, `the bar scrub seeks the video, snapping to the restart marker (${ct.toFixed(2)}s of 6s)`);
@@ -167,15 +196,19 @@ const dataServer = http.createServer((req, res) => {
         const ticks = await page.evaluate(`[...document.querySelectorAll('.ovtl-marker')].map((d) => d.dataset.kind || '')`);
         assert.ok(ticks.includes('restart'), `the restart tick draws (${ticks.join(',')})`);
         await page.evaluate(`(() => { const v = document.querySelector('video[data-ov-player]'); v.pause(); v.currentTime = 2; v.dispatchEvent(new Event('timeupdate')); })()`);
-        await wait(400);
-        const ov = await page.evaluate(`(() => { const o = document.querySelector('.ovv-reconnecting'); return o ? { hidden: o.hidden, text: o.textContent } : null; })()`);
+        const ov = await h.eventually(async () => {
+            const badge = await page.evaluate(`(() => { const o = document.querySelector('.ovv-reconnecting'); return o ? { hidden: o.hidden, text: o.textContent } : null; })()`);
+            assert.ok(badge && !badge.hidden, 'the gap chip becomes visible');
+            return badge;
+        });
         assert.ok(ov && !ov.hidden && ov.text.includes('Reconnecting') && ov.text.includes('Stream restarted'), `the reconnecting chip names the gap (${JSON.stringify(ov)})`);
         // The page's own calls to openvibe.network fail CORS from 127.0.0.1 in this harness; they are not the bar's errors.
-        const errors = page.state.errors.map((e) => e.text).filter((t) => !/404|favicon|openvibe\.network|ERR_FAILED/i.test(t));
+        const errors = page.state.errors
+            .filter(({ url, text }) => !/^https?:\/\/openvibe\.network\//i.test(url) && !/404|favicon|openvibe\.network|ERR_FAILED/i.test(text))
+            .map((e) => e.text);
         assert.deepStrictEqual(errors, [], `no page errors (${errors.join('; ')})`);
         // A shared ?t= link seeks on landing (02:37): fresh page at t=4 of the 6 s fixture.
-        await page.goto(`${base}/v/42?t=4`);
-        await h.eventually(async () => page.evaluate(`!!document.querySelector('.ovtl-track')`), { timeout: 15000 });
+        await gotoWatch('?t=4');
         await h.eventually(async () => { const ct = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`); if (!(ct > 3.5 && ct < 5.5)) throw new Error(`currentTime ${ct}`); }, { timeout: 10000 });
         const landed = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`);
         assert.ok(landed > 3.5 && landed < 5.5, `the ?t=4 landing seeks to about 4 s (${landed.toFixed(2)}s)`);
@@ -183,15 +216,15 @@ const dataServer = http.createServer((req, res) => {
         // Explicit ranges: [] stays empty (04:20/04:25): a six-second gap must not paint
         // as six seekable seconds. Absent ranges still fall back to the full paint.
         const rangeWidth = () => page.evaluate(`(() => { const t = document.querySelector('.ovtl-track'); const tw = t.getBoundingClientRect().width;
+            // The restart marker is from the index response, not the initial duration-only bar.
+            if (!t.querySelector('.ovtl-marker[data-kind="restart"]')) return -1;
             let w = 0; for (const d of t.querySelectorAll('.ovtl-seg.is-range')) w += d.getBoundingClientRect().width; return tw ? w / tw : -1; })()`);
         framesIx.ranges = [];
         framesIx.gaps = [{ from_ms: 0, to_ms: 6000, reason: 'restart' }];
-        await page.goto(`${base}/v/42`);
-        await h.eventually(async () => page.evaluate(`!!document.querySelector('.ovtl-track')`), { timeout: 15000 });
-        await h.eventually(async () => { const w = await rangeWidth(); if (!(w < 0.02)) throw new Error(`seekable width ${w}`); }, { timeout: 10000 });
+        await gotoWatch();
+        await h.eventually(async () => { const w = await rangeWidth(); if (!(w >= 0 && w < 0.02)) throw new Error(`seekable width ${w}`); }, { timeout: 10000 });
         delete framesIx.ranges;
-        await page.goto(`${base}/v/42`);
-        await h.eventually(async () => page.evaluate(`!!document.querySelector('.ovtl-track')`), { timeout: 15000 });
+        await gotoWatch();
         await h.eventually(async () => { const w = await rangeWidth(); if (!(w > 0.9)) throw new Error(`fallback width ${w}`); }, { timeout: 10000 });
         console.log('✅ watch timeline browser: bar mounts from the row, paused still, playing sheet once, scrub seeks, M27 gap chip, explicit empty ranges stay empty');
     } finally {
