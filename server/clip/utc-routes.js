@@ -10,7 +10,22 @@ const READ = 'media.timeline.read';
 function createUtcClipRouter({ service, authenticate }) {
     if (!service || typeof authenticate !== 'function') throw new TypeError('UTC clips require an authenticated service');
     const router = express.Router();
-    router.use((_req, res, next) => { res.set('Cache-Control', 'private, no-store'); next(); });
+    router.use((_req, res, next) => {
+        res.set('Cache-Control', 'private, no-store');
+        res.set('Access-Control-Allow-Origin', '*');
+        res.set('Access-Control-Expose-Headers', 'Location, Retry-After, X-OpenVibe-Request-Id');
+        next();
+    });
+    const preflight = (methods, headers) => (req, res) => {
+        res.set('Allow', `OPTIONS, ${methods}`);
+        res.set('Access-Control-Allow-Origin', '*');
+        res.set('Access-Control-Allow-Methods', `${methods}, OPTIONS`);
+        res.set('Access-Control-Allow-Headers', headers);
+        res.set('Access-Control-Max-Age', '600');
+        return res.status(204).end();
+    };
+    router.options('/', preflight('POST', 'Accept, Authorization, Content-Type, Idempotency-Key, X-OpenVibe-Request-Id, traceparent'));
+    router.options('/:clipObjectId', preflight('GET', 'Accept, Authorization, X-OpenVibe-Request-Id, traceparent'));
 
     function run(capability, fn) {
         return (req, res, next) => {
