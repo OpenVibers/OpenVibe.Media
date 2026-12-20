@@ -70,8 +70,7 @@ async function check(name, fn) {
         assert.deepStrictEqual(bad, [], 'a migration N-1 ran was removed or edited: write a new one instead');
     });
     try {
-        svc.seed({ dir: ROOT, dataDir });
-        server = await svc.boot({ dir: ROOT, dataDir });
+        server = await svc.boot({ dir: ROOT, dataDir, seedFixture: true });
         const manifest = await (await fetch(`${server.url}/release.json`)).json();
 
         console.log('n-1: the N-1 client against this server');
