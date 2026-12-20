@@ -130,7 +130,9 @@ const TIMELINE_BAR_SCRIPT = `<script>
                     return Math.max(0, Math.min(durationMs, elapsed));
                 }
             }
-            if (serverStartedAt != null) return Math.max(0, Math.min(durationMs, utc - serverStartedAt));
+            // Only an uncalibrated timeline may extrapolate from started_at; with verified ranges, a gap or a time
+            // outside them has no wall-clock link.
+            if (serverStartedAt != null && !serverWallRanges.length) return Math.max(0, Math.min(durationMs, utc - serverStartedAt));
             return null;
         }
         function elapsedToUtc(atMs) {
@@ -138,7 +140,7 @@ const TIMELINE_BAR_SCRIPT = `<script>
                 var r = serverWallRanges[i];
                 if (atMs >= r.fromMs && atMs <= r.toMs) return r.utcFrom + (atMs - r.fromMs);
             }
-            return serverStartedAt != null ? serverStartedAt + atMs : null;
+            return serverStartedAt != null && !serverWallRanges.length ? serverStartedAt + atMs : null;
         }
         function momentIso(ms) {
             return new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(/\\.\\d{3}Z$/, 'Z');
