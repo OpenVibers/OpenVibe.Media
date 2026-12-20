@@ -40,71 +40,176 @@ function momentId(objectId, fromMs, toMs) {
     return 'hl_' + crypto.createHash('sha256').update(`${objectId}:${fromMs}:${toMs}`).digest('hex').slice(0, 20);
 }
 
-function createHighlightsService({ timeline, transcript = null } = {}) {
+const SUBJECT = /^(usr|gst)_[0-9A-HJKMNP-TV-Z]{26}$/;
+
+function invalid(detail) {
+    return Object.assign(new Error(detail), { status: 400, code: 'timeline.invalid_query' });
+}
+
+function mergeIntervals(list) {
+    const out = [];
+    for (const r of list) {
+        const a = Number(r && r[0]), b = Number(r && r[1]);
+        if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a) continue;
+        out.push([a, b]);
+    }
+    out.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+    const merged = [];
+    for (const [a, b] of out) {
+        const last = merged[merged.length - 1];
+        if (last && a <= last[1]) last[1] = Math.max(last[1], b);
+        else merged.push([a, b]);
+    }
+    return merged;
+}
+
+function clipIntervals(list, from, to) {
+    return list.map(([a, b]) => [Math.max(from, a), Math.min(to, b)]).filter(([a, b]) => b > a);
+}
+
+function subtractIntervals(list, cuts) {
+    let out = list;
+    for (const [ca, cb] of cuts) {
+        const next = [];
+        for (const [a, b] of out) {
+            if (cb <= a || ca >= b) { next.push([a, b]); continue; }
+            if (ca > a) next.push([a, ca]);
+            if (cb < b) next.push([cb, b]);
+        }
+        out = next;
+    }
+    return out.filter(([a, b]) => b > a);
+}
+
+function lowerBound(arr, value) {
+    let lo = 0, hi = arr.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (arr[mid] < value) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+function overlapMs(intervals, from, to) {
+    let total = 0;
+    for (const [a, b] of intervals) {
+        if (b <= from) continue;
+        if (a >= to) break;
+        total += Math.min(b, to) - Math.max(a, from);
+    }
+    return total;
+}
+
+function createHighlightsService({ timeline, transcript = null, resolveId = resolveObjectId } = {}) {
     async function read(objectId, actor, query = {}, options = {}) {
         const parsed = parseQuery(query);
-        if (!parsed.ok) throw Object.assign(new Error(parsed.detail), { status: 400, code: 'timeline.invalid_query' });
+        if (!parsed.ok) throw invalid(parsed.detail);
+        // Known explicit spans are refused before any timeline or transcript read.
+        if (parsed.toMs != null) {
+            const knownSpan = parsed.toMs - (parsed.fromMs ?? 0);
+            if (knownSpan > MAX_SPAN_MS) throw invalid('Highlight window is longer than 30 days');
+        }
         if (!timeline || typeof timeline.snapshot !== 'function') throw Object.assign(new Error('Timeline unavailable'), { status: 503 });
-        const snapshot = await timeline.snapshot(objectId, actor);
-        const ranges = Array.isArray(snapshot.ranges) ? snapshot.ranges : [];
-        const markers = Array.isArray(snapshot.markers) ? snapshot.markers : [];
+        let snapshot = await timeline.snapshot(objectId, actor);
+        const initialObjectId = snapshot && snapshot.object_id;
+        const requestedId = options.requestedId != null ? options.requestedId : objectId;
         let doc = null, transcriptState = transcript ? 'unavailable' : 'disabled';
         if (transcript) {
             try {
                 doc = await transcript.get(snapshot.object_id, options.transcriptPrincipal || actor, { authorization: options.authorization || null, viewer: options.viewer || null });
                 transcriptState = 'ok';
             } catch (err) { transcriptState = err && err.status === 404 ? 'missing' : 'unavailable'; }
+            // Revalidate the requested alias and object after the transcript await; valid appends, recuts and
+            // marker-only updates on the same object use the refreshed snapshot and its playable ranges/markers.
+            const resolvedNow = await resolveId(requestedId);
+            if (!initialObjectId || resolvedNow !== initialObjectId) {
+                throw Object.assign(new Error('Timeline media changed during the read'), { status: 404 });
+            }
+            snapshot = await timeline.snapshot(resolvedNow, actor);
+            if (!snapshot || snapshot.object_id !== initialObjectId) {
+                throw Object.assign(new Error('Timeline media changed during the read'), { status: 404 });
+            }
+            if (doc && typeof doc.object_id === 'string' && doc.object_id !== initialObjectId) {
+                throw Object.assign(new Error('Transcript belongs to another object'), { status: 404 });
+            }
         }
+        const ranges = Array.isArray(snapshot.ranges) ? snapshot.ranges : [];
+        const gaps = Array.isArray(snapshot.gaps) ? snapshot.gaps : [];
+        const markers = Array.isArray(snapshot.markers) ? snapshot.markers : [];
         const rangeEnd = Math.max(0, ...ranges.map((r) => Number(r.to_ms) || 0));
-        const markerEnd = Math.max(0, ...markers.map((m) => Number(m.at_ms) || 0));
-        const duration = Math.max(rangeEnd, markerEnd, Number(snapshot.live_edge_ms) || 0, Number(doc && doc.duration_ms) || 0);
+        const liveEdge = Number(snapshot.live_edge_ms);
+        const duration = rangeEnd > 0 ? rangeEnd : (Number.isFinite(liveEdge) && liveEdge > 0 ? liveEdge : 0);
         const fromMs = parsed.fromMs ?? 0;
         const toMs = parsed.toMs ?? duration;
-        if (toMs <= fromMs) throw Object.assign(new Error('No timeline range for this object'), { status: 400, code: 'timeline.invalid_query' });
-        if (toMs - fromMs > MAX_SPAN_MS) throw Object.assign(new Error('Highlight window is longer than 30 days'), { status: 400, code: 'timeline.invalid_query' });
-        const bucketMs = Math.max(1000, Math.ceil(((toMs - fromMs) / MAX_BUCKETS) / 1000) * 1000);
-        const count = Math.ceil((toMs - fromMs) / bucketMs);
-        const bounds = Array.from({ length: count }, (_, i) => ({ from_ms: fromMs + i * bucketMs, to_ms: Math.min(toMs, fromMs + (i + 1) * bucketMs) }));
-        const speech = new Array(count).fill(0), sound = new Array(count).fill(0), mark = new Array(count).fill(0);
-        const idx = (ms) => Math.max(0, Math.min(count - 1, Math.floor((ms - fromMs) / bucketMs)));
-        const okDoc = transcriptState === 'ok' && doc;
+        if (duration === 0 || toMs <= fromMs) throw invalid('No timeline range for this object');
+        const span = toMs - fromMs;
+        if (span > MAX_SPAN_MS) throw invalid('Highlight window is longer than 30 days');
+        const bucketMs = Math.max(1000, Math.ceil((span / MAX_BUCKETS) / 1000) * 1000);
+        const effectiveWindowMs = Math.min(parsed.windowMs, span);
+        const windowMs = effectiveWindowMs;
+        // Only playable ranges inside the requested window can produce playable moments; gaps are subtracted.
+        let playable = mergeIntervals(ranges.map((r) => [Number(r.from_ms), Number(r.to_ms)]));
+        playable = clipIntervals(playable, fromMs, toMs);
+        if (gaps.length) {
+            playable = subtractIntervals(playable, mergeIntervals(gaps.map((g) => [Number(g.from_ms), Number(g.to_ms)])));
+        }
+        const speechOk = transcriptState === 'ok';
+        const okDoc = speechOk && doc;
+        let speechIntervals = [];
+        let soundOnsets = [];
         if (okDoc) {
+            const spans = [];
             for (const s of (doc.segments || [])) {
                 const a = Number(s.start_ms), b = Number(s.end_ms);
                 if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a || b <= fromMs || a >= toMs) continue;
-                const start = Math.max(fromMs, a), end = Math.min(toMs, b);
-                for (let i = idx(start); i <= idx(end - 1); i++) {
-                    const lo = Math.max(start, bounds[i].from_ms), hi = Math.min(end, bounds[i].to_ms);
-                    if (hi > lo) speech[i] += (hi - lo) / Math.max(1, bounds[i].to_ms - bounds[i].from_ms);
-                }
+                spans.push([Math.max(fromMs, a), Math.min(toMs, b)]);
             }
+            speechIntervals = mergeIntervals(spans);
+            const starts = [];
             for (const e of (doc.sound_events || doc.events || [])) {
-                const a = Number(e.start_ms ?? e.start), b = Number(e.end_ms ?? e.end);
-                if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a || b <= fromMs || a >= toMs) continue;
-                sound[idx(Math.max(fromMs, a))] += 1;
+                if (e && (e.clipped === true || e.started_before_window === true)) continue;
+                const a = Number(e && (e.start_ms ?? e.start)), b = Number(e && (e.end_ms ?? e.end));
+                if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a) continue;
+                if (a >= fromMs && a < toMs) starts.push(a);
+            }
+            soundOnsets = starts.sort((a, b) => a - b);
+        }
+        const markerAt = [];
+        for (const m of markers) {
+            const at = Number(m && m.at_ms);
+            if (Number.isFinite(at) && at >= fromMs && at < toMs) markerAt.push(at);
+        }
+        markerAt.sort((a, b) => a - b);
+        const candidates = [];
+        for (const [rStart, rEnd] of playable) {
+            const rangeLen = rEnd - rStart;
+            const winLen = Math.min(effectiveWindowMs, rangeLen);
+            if (winLen <= 0) continue;
+            const starts = [];
+            const lastStart = rEnd - winLen;
+            for (let st = rStart; st <= lastStart; st += bucketMs) starts.push(st);
+            if (starts.length === 0 || starts[starts.length - 1] !== lastStart) starts.push(lastStart);
+            for (const s of starts) {
+                const e = s + winLen;
+                const speechMs = okDoc ? overlapMs(speechIntervals, s, e) : 0;
+                const spAvg = speechOk ? speechMs / Math.max(1, e - s) : 0;
+                let so = 0, mk = 0;
+                if (okDoc) {
+                    const hit = lowerBound(soundOnsets, s), after = lowerBound(soundOnsets, e);
+                    so = Math.max(0, after - hit);
+                }
+                mk = Math.max(0, lowerBound(markerAt, e) - lowerBound(markerAt, s));
+                const score = Math.max(0, Math.min(100, Math.round(spAvg * 55 + Math.min(1, so / 4) * 25 + Math.min(1, mk / 2) * 20)));
+                if (score < parsed.minScore || score === 0) continue;
+                const reasons = [];
+                if (speechOk && spAvg > 0) reasons.push(`speech ${Math.round(spAvg * 100)}%`);
+                if (speechOk && so > 0) reasons.push(`${so} sound event${so === 1 ? '' : 's'}`);
+                if (mk > 0) reasons.push(`${mk} timeline marker${mk === 1 ? '' : 's'}`);
+                candidates.push({ from_ms: s, to_ms: e, score, reasons });
             }
         }
-        for (const m of markers) {
-            const at = Number(m.at_ms);
-            if (Number.isFinite(at) && at >= fromMs && at < toMs) mark[idx(at)] += 1;
-        }
-        const speechOk = transcriptState === 'ok';
-        const wb = Math.max(1, Math.ceil(parsed.windowMs / bucketMs));
-        const candidates = [];
-        for (let i = 0; i + wb <= count; i++) {
-            const slice = bounds.slice(i, i + wb);
-            let sp = 0, so = 0, mk = 0;
-            for (let j = i; j < i + wb; j++) { if (speechOk) sp += Math.min(1, speech[j]); so += speechOk ? sound[j] : 0; mk += mark[j]; }
-            const spAvg = speechOk ? sp / wb : 0;
-            const score = Math.max(0, Math.min(100, Math.round(spAvg * 55 + Math.min(1, so / 4) * 25 + Math.min(1, mk / 2) * 20)));
-            if (score < parsed.minScore || score === 0) continue;
-            const reasons = [];
-            if (speechOk && spAvg > 0) reasons.push(`speech ${Math.round(spAvg * 100)}%`);
-            if (speechOk && so > 0) reasons.push(`${so} sound event${so === 1 ? '' : 's'}`);
-            if (mk > 0) reasons.push(`${mk} timeline marker${mk === 1 ? '' : 's'}`);
-            candidates.push({ from_ms: slice[0].from_ms, to_ms: slice.at(-1).to_ms, score, reasons });
-        }
-        candidates.sort((a, b) => b.score - a.score || a.from_ms - b.from_ms);
+        candidates.sort((a, b) => b.score - a.score || a.from_ms - b.from_ms || a.to_ms - b.to_ms);
         const picked = [];
         for (const c of candidates) {
             if (picked.length >= parsed.limit) break;
@@ -112,18 +217,22 @@ function createHighlightsService({ timeline, transcript = null } = {}) {
             picked.push({ id: momentId(snapshot.object_id, c.from_ms, c.to_ms), object_id: snapshot.object_id, from_ms: c.from_ms, to_ms: c.to_ms, score: c.score, reasons: c.reasons });
         }
         picked.sort((a, b) => a.from_ms - b.from_ms);
+        const unavailable = transcriptState === 'disabled' ? 'transcript_disabled' : transcriptState === 'missing' ? 'transcript_missing' : 'transcript_unavailable';
         return {
             object_id: snapshot.object_id, revision: snapshot.revision,
-            from_ms: fromMs, to_ms: toMs, bucket_ms: bucketMs, window_ms: wb * bucketMs,
+            from_ms: fromMs, to_ms: toMs, bucket_ms: bucketMs, window_ms: windowMs,
             tracks: {
-                speech: { available: speechOk, reason: speechOk ? undefined : transcriptState === 'disabled' ? 'transcript_disabled' : transcriptState === 'missing' ? 'transcript_missing' : 'transcript_unavailable' },
-                sound: { available: speechOk, reason: speechOk ? undefined : transcriptState === 'disabled' ? 'transcript_disabled' : transcriptState === 'missing' ? 'transcript_missing' : 'transcript_unavailable' },
+                speech: { available: speechOk, reason: speechOk ? undefined : unavailable },
+                sound: { available: speechOk, reason: speechOk ? undefined : unavailable },
                 markers: { available: true },
             },
             moments: picked,
         };
     }
-    async function readRequest(objectId, actor, query = {}, options = {}) { return read(await resolveObjectId(objectId), actor, query, options); }
+    async function readRequest(objectId, actor, query = {}, options = {}) {
+        const resolved = await resolveId(objectId);
+        return read(resolved, actor, query, { ...options, requestedId: objectId });
+    }
     return { read, readRequest };
 }
 
@@ -133,22 +242,43 @@ function createRoutes({ service, authenticate = access.authenticate, accessPrinc
     const router = express.Router();
     router.use((_req, res, next) => { res.set('Cache-Control', 'private, no-store'); next(); });
     router.get('/:objectId', (req, res, next) => {
+        let actor = null;
         Promise.resolve().then(async () => {
-            const actor = await authenticate(req);
-            let transcriptPrincipal = actor, viewer = null;
-            if (accessPrincipal && req.get('Authorization')) {
-                try { transcriptPrincipal = await accessPrincipal(req); } catch { transcriptPrincipal = actor; }
+            actor = await authenticate(req);
+            let transcriptPrincipal = actor;
+            let viewer = null;
+            const rawViewerHeader = req.get('X-OV-Viewer-Subject');
+            let explicitViewer = null;
+            if (rawViewerHeader != null && String(rawViewerHeader).trim() !== '') {
+                const id = String(rawViewerHeader).trim().replace(/^user:/, '');
+                if (!SUBJECT.test(id)) {
+                    throw Object.assign(new Error('X-OV-Viewer-Subject must be a person subject'), { status: 400, code: 'input.invalid' });
+                }
+                explicitViewer = id;
             }
-            if (actor && actor.type === 'service') {
-                const id = String(req.get('X-OV-Viewer-Subject') || '').trim().replace(/^user:/, '');
-                if (/^(usr|gst)_[0-9A-HJKMNP-TV-Z]{26}$/.test(id)) viewer = id;
+            if (accessPrincipal && req.get('Authorization')) {
+                const principal = await accessPrincipal(req);
+                transcriptPrincipal = actor && actor.type === 'service' && principal && principal.type === 'service'
+                    && principal.forwarded == null && actor.forwarded != null
+                    ? { ...principal, forwarded: actor.forwarded } : principal;
+                if (principal && principal.viewer && principal.viewer.type === 'user') {
+                    const id = String(principal.viewer.subject || '').replace(/^user:/, '');
+                    if (!SUBJECT.test(id)) {
+                        throw Object.assign(new Error('X-OV-Viewer-Subject must be a person subject'), { status: 400, code: 'input.invalid' });
+                    }
+                    viewer = id;
+                }
+            }
+            if (explicitViewer && ((actor && actor.type === 'service') || (transcriptPrincipal && transcriptPrincipal.type === 'service')) && !viewer) {
+                viewer = explicitViewer;
             }
             const body = await service.readRequest(req.params.objectId, actor, req.query || {}, { authorization: req.get('Authorization') || null, transcriptPrincipal, viewer });
             if (actor && actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
             return res.json(body);
         }).catch((err) => {
             if (res.headersSent) return next(err);
-            if (err && err.status === 400) return http.sendProblem(res, 400, err.code || 'timeline.invalid_query', { detail: err.message || 'Invalid highlight query' });
+            if (actor && actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
+            if (err && err.status === 400) return http.sendProblem(res, 400, err.code || 'input.invalid', { detail: err.message || 'Invalid highlight query' });
             if (err && err.status === 401) return http.sendProblem(res, 401, 'token.invalid', { detail: 'A verified caller is required' });
             if (err && (err.status === 403 || err.status === 404)) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Timeline not found' });
             return http.sendProblem(res, 503, 'timeline.unavailable', { detail: 'Verified timeline media is temporarily unavailable' });

@@ -32,7 +32,8 @@ const DENIED = 'med_01ARZ3NDEKTSV4RRFFQ69G5FAW';
         if (id === DENIED || (actor && actor.type === 'denied')) throw Object.assign(new Error('missing'), { status: 404 });
         return snap;
     } };
-    const transcript = { async get() { return doc; } };
+    let seenTranscript = null;
+    const transcript = { async get(id, principal, options) { seenTranscript = { id, principal, options }; return doc; } };
     const service = createHighlightsService({ timeline, transcript });
 
     const out = await service.readRequest(OBJECT, { type: 'anonymous' }, { window_ms: '10000', limit: '3' });
@@ -62,6 +63,80 @@ const DENIED = 'med_01ARZ3NDEKTSV4RRFFQ69G5FAW';
     assert.equal(out.tracks.sound.available, true);
     assert.equal(out.tracks.markers.available, true);
 
+    // Playable range bounds: 22s clips and 2s subranges score; a 5s request can never yield a 432s moment.
+    const clipTimeline = { async snapshot() { return { object_id: OBJECT, revision: 2, ranges: [{ from_ms: 0, to_ms: 22000 }], gaps: [], markers: [], live_edge_ms: 22000 }; } };
+    const clipDoc = { duration_ms: 22000, segments: [{ start_ms: 0, end_ms: 22000 }], sound_events: [] };
+    const clipService = createHighlightsService({ timeline: clipTimeline, transcript: { async get() { return clipDoc; } } });
+    const clipOut = await clipService.readRequest(OBJECT, { type: 'anonymous' }, {});
+    assert.equal(clipOut.moments.length, 1);
+    assert.deepEqual([clipOut.moments[0].from_ms, clipOut.moments[0].to_ms], [0, 22000]);
+    const sub2 = await clipService.readRequest(OBJECT, { type: 'anonymous' }, { from: '0', to: '2000', window_ms: '5000', limit: '1' });
+    assert.equal(sub2.moments.length, 1);
+    assert.deepEqual([sub2.moments[0].from_ms, sub2.moments[0].to_ms], [0, 2000]);
+    const hugeTimeline = { async snapshot() { return { object_id: OBJECT, revision: 2, ranges: [{ from_ms: 0, to_ms: 259200000 }], gaps: [], markers: [], live_edge_ms: 259200000 }; } };
+    const hugeDoc = { duration_ms: 259200000, segments: [{ start_ms: 0, end_ms: 5000 }], sound_events: [] };
+    const hugeOut = await createHighlightsService({ timeline: hugeTimeline, transcript: { async get() { return hugeDoc; } } })
+        .readRequest(OBJECT, { type: 'anonymous' }, { window_ms: '5000', limit: '1' });
+    assert.equal(hugeOut.window_ms, 5000);
+    assert.equal(hugeOut.moments.length, 1);
+    assert.ok(hugeOut.moments.every((m) => m.to_ms - m.from_ms <= 5000));
+    const gapTimeline = { async snapshot() { return { object_id: OBJECT, revision: 3, ranges: [{ from_ms: 0, to_ms: 20000 }], gaps: [{ from_ms: 8000, to_ms: 12000, reason: 'restart' }], markers: [], live_edge_ms: 20000 }; } };
+    const gapDoc = { duration_ms: 20000, segments: [{ start_ms: 0, end_ms: 20000 }], sound_events: [] };
+    const gapOut = await createHighlightsService({ timeline: gapTimeline, transcript: { async get() { return gapDoc; } } })
+        .readRequest(OBJECT, { type: 'anonymous' }, { window_ms: '10000', limit: '3' });
+    assert.equal(gapOut.moments.length, 2);
+    assert.ok(gapOut.moments.every((m) => !(m.from_ms < 12000 && m.to_ms > 8000)), 'moment never crosses a gap');
+    assert.deepEqual(gapOut.moments.map((m) => [m.from_ms, m.to_ms, m.score]), [[0, 8000, 55], [12000, 20000, 55]]);
+    const markerOnly = createHighlightsService({ timeline: { async snapshot() { return { object_id: OBJECT, revision: 1, ranges: [], gaps: [], markers: [{ at_ms: 5000, kind: 'chapter', id: 'x' }], live_edge_ms: null }; } }, transcript: null });
+    await assert.rejects(() => markerOnly.readRequest(OBJECT, { type: 'anonymous' }, {}), /No timeline range/);
+
+    // Union speech over the exact window; carry-in/clipped/out-of-window sounds never count; last partial bucket exact.
+    const unionTimeline = { async snapshot() { return { object_id: OBJECT, revision: 4, ranges: [{ from_ms: 0, to_ms: 22500 }], gaps: [], markers: [], live_edge_ms: 22500 }; } };
+    const unionDoc = { duration_ms: 22500,
+        segments: [{ start_ms: 0, end_ms: 10000 }, { start_ms: 0, end_ms: 10000 }, { start_ms: 15000, end_ms: 22500 }],
+        sound_events: [{ start_ms: 0, end_ms: 1000, clipped: true }, { start_ms: 4000, end_ms: 6000 }, { start_ms: 6000, end_ms: 7000 }] };
+    const unionOut = await createHighlightsService({ timeline: unionTimeline, transcript: { async get() { return unionDoc; } } })
+        .readRequest(OBJECT, { type: 'anonymous' }, { from: '5000', to: '15000', window_ms: '10000', limit: '1' });
+    assert.equal(unionOut.tracks.sound.available, true);
+    assert.equal((await createHighlightsService({ timeline: unionTimeline, transcript: { async get() { return unionDoc; } } })
+        .readRequest(OBJECT, { type: 'anonymous' }, { from: '5000', to: '15000', window_ms: '10000', limit: '1' })).moments.length <= 1, true);
+    const exact = await createHighlightsService({ timeline: unionTimeline, transcript: { async get() { return { duration_ms: 22500, segments: [{ start_ms: 15000, end_ms: 22500 }], sound_events: [] }; } } })
+        .readRequest(OBJECT, { type: 'anonymous' }, { window_ms: '10000', limit: '1' });
+    assert.equal(exact.moments[0].from_ms, 12500);
+    assert.equal(exact.moments[0].to_ms, 22500);
+    assert.equal(exact.moments[0].score, 41);
+    const clipSound = await createHighlightsService({ timeline: { async snapshot() { return { object_id: OBJECT, revision: 1, ranges: [{ from_ms: 0, to_ms: 20000 }], gaps: [], markers: [], live_edge_ms: 20000 }; } },
+        transcript: { async get() { return { duration_ms: 20000, segments: [], sound_events: [{ start_ms: 0, end_ms: 1000, clipped: true }, { start_ms: 6000, end_ms: 7000 }] }; } } })
+        .readRequest(OBJECT, { type: 'anonymous' }, { from: '5000', to: '15000', window_ms: '10000', limit: '1' });
+    assert.equal(clipSound.moments[0].score, 6);
+    assert.deepEqual(clipSound.moments[0].reasons, ['1 sound event']);
+
+    // Known explicit spans over 30 days are rejected before any timeline or transcript read.
+    let hiSnaps = 0, hiTranscripts = 0;
+    const guardedHighlights = createHighlightsService({ timeline: { async snapshot() { hiSnaps++; return snap; } }, transcript: { async get() { hiTranscripts++; return doc; } } });
+    await assert.rejects(() => guardedHighlights.readRequest(OBJECT, { type: 'anonymous' }, { from: '0', to: String(31 * 24 * 3600 * 1000) }), /30 days/);
+    assert.equal(hiSnaps, 0); assert.equal(hiTranscripts, 0);
+
+    // Revalidation after transcript read: alias remap/withdrawal reject; recut markers and shortened window refresh.
+    let mapCount = 0;
+    const remapHighlights = createHighlightsService({ timeline: { async snapshot(id) { return { ...snap, object_id: id }; } }, transcript: { async get() { return doc; } },
+        resolveId: async () => (mapCount++ === 0 ? OBJECT : DENIED) });
+    await assert.rejects(() => remapHighlights.readRequest(OBJECT, { type: 'anonymous' }, { window_ms: '10000' }), (e) => e.status === 404);
+    let snapCount = 0;
+    const withdrawnHighlights = createHighlightsService({ timeline: { async snapshot() { snapCount++; if (snapCount > 1) throw Object.assign(new Error('gone'), { status: 404 }); return snap; } }, transcript: { async get() { return doc; } } });
+    await assert.rejects(() => withdrawnHighlights.readRequest(OBJECT, { type: 'anonymous' }, { window_ms: '10000' }), (e) => e.status === 404);
+    let recutStage = 0;
+    const recutTimeline = { async snapshot() { recutStage++; return recutStage === 1 ? snap : { ...snap, revision: 13, markers: [{ at_ms: 35000, kind: 'highlight', id: 'h1' }] }; } };
+    const recutOut = await createHighlightsService({ timeline: recutTimeline, transcript: { async get() { return doc; } } })
+        .readRequest(OBJECT, { type: 'anonymous' }, { window_ms: '10000', limit: '1' });
+    assert.equal(recutOut.revision, 13);
+    assert.equal(recutOut.moments[0].from_ms, 30000);
+    const shortenedTimeline = { async snapshot() { return recutStage === 0 ? (recutStage++, snap) : { ...snap, revision: 14, ranges: [{ from_ms: 0, to_ms: 10000 }], live_edge_ms: 10000, markers: [] }; } };
+    const shortOut = await createHighlightsService({ timeline: shortenedTimeline, transcript: { async get() { return { duration_ms: 60000, segments: [{ start_ms: 0, end_ms: 60000 }], sound_events: [] }; } } })
+        .readRequest(OBJECT, { type: 'anonymous' }, { window_ms: '10000', limit: '1' });
+    assert.equal(shortOut.to_ms, 10000);
+    assert.ok(shortOut.moments.every((m) => m.to_ms <= 10000));
+
     // Transcript failure/disabled: markers still score; no invented silence/music.
     const broken = createHighlightsService({ timeline, transcript: { async get() { throw Object.assign(new Error('down'), { status: 503 }); } } });
     const b = await broken.readRequest(OBJECT, { type: 'anonymous' }, { window_ms: '10000', limit: '1', min_score: '0' });
@@ -87,10 +162,16 @@ const DENIED = 'med_01ARZ3NDEKTSV4RRFFQ69G5FAW';
         service,
         authenticate: async (req) => {
             if (req.get('Authorization') === 'Bearer bad') throw Object.assign(new Error('token'), { status: 401 });
+            if (req.get('Authorization') === 'Bearer service') return { type: 'service', service: { sub: 'svc:live', cap: {} }, capability: 'media.timeline.read', forwarded: 4242 };
             if (req.get('X-Test-Actor') === 'denied') return { type: 'denied' };
             return { type: 'anonymous' };
         },
-        accessPrincipal: null,
+        accessPrincipal: async (req) => {
+            if (req.get('Authorization') !== 'Bearer service') return { type: 'anonymous' };
+            const raw = String(req.get('X-OV-Viewer-Subject') || '').trim();
+            return { type: 'service', service: { sub: 'svc:live', cap: {} }, capability: 'media.timeline.read', forwarded: null,
+                ...(raw ? { viewer: { type: 'user', subject: raw, key: raw, staff: false } } : {}) };
+        },
     }));
     const server = await new Promise((resolve) => { const s = http.createServer(app); s.listen(0, '127.0.0.1', () => resolve(s)); });
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -103,10 +184,34 @@ const DENIED = 'med_01ARZ3NDEKTSV4RRFFQ69G5FAW';
         assert.equal((await fetch(`${base}/api/v1/moments/${OBJECT}?window_ms=10000`)).status, 200);
         const bad = await fetch(`${base}/v1/moments/${OBJECT}?limit=0`);
         assert.equal(bad.status, 400);
+        assert.equal(bad.headers.get('access-control-allow-origin'), '*');
         assert.equal((await bad.json()).code, 'timeline.invalid_query');
         const denied = await fetch(`${base}/v1/moments/${DENIED}`);
         assert.equal(denied.status, 404);
+        assert.equal(denied.headers.get('access-control-allow-origin'), '*');
         assert.equal((await denied.json()).code, 'resource.not_found');
+        const badApi = await fetch(`${base}/api/v1/moments/${OBJECT}?limit=0`);
+        assert.equal(badApi.status, 400);
+        assert.equal(badApi.headers.get('access-control-allow-origin'), '*');
+        const deniedApi = await fetch(`${base}/api/v1/moments/${DENIED}`);
+        assert.equal(deniedApi.status, 404);
+        assert.equal(deniedApi.headers.get('access-control-allow-origin'), '*');
+        const viewer = 'usr_01ARZ3NDEKTSV4RRFFQ69G5FAV';
+        seenTranscript = null;
+        const svc = await fetch(`${base}/v1/moments/${OBJECT}?window_ms=10000&limit=1`, {
+            headers: { authorization: 'Bearer service', 'x-ov-viewer-subject': viewer },
+        });
+        assert.equal(svc.status, 200);
+        assert.equal(seenTranscript.principal.forwarded, 4242);
+        assert.equal(seenTranscript.principal.viewer.subject, viewer);
+        assert.equal(seenTranscript.options.viewer, viewer);
+        seenTranscript = null;
+        const badViewer = await fetch(`${base}/v1/moments/${OBJECT}?window_ms=10000`, {
+            headers: { authorization: 'Bearer service', 'x-ov-viewer-subject': 'not-a-person' },
+        });
+        assert.equal(badViewer.status, 400);
+        assert.equal((await badViewer.json()).code, 'input.invalid');
+        assert.equal(seenTranscript, null);
         const unauth = await fetch(`${base}/v1/moments/${OBJECT}`, { headers: { authorization: 'Bearer bad' } });
         assert.equal(unauth.status, 401);
         assert.equal((await unauth.json()).code, 'token.invalid');
