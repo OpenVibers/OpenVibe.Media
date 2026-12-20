@@ -56,7 +56,7 @@ function mountPublicCapabilities(app, { config, contracts = require('openvibe-co
             } catch { return unavailable(); }
         });
     }
-    app.route(PATH).head(get).get(get).options((req, res, next) => exact(req, res, next, () => {
+    app.route(PATH).get(get).options((req, res, next) => exact(req, res, next, () => {
         res.set('Cache-Control', 'no-store');
         const method = req.get('Access-Control-Request-Method');
         const headers = String(req.get('Access-Control-Request-Headers') || '').toLowerCase().split(',').map((x) => x.trim()).filter(Boolean);
