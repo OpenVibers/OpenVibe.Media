@@ -103,6 +103,39 @@ const express = require('express');
                 if (aiMode === 'no-lang') return json(200, { object_id: body.object_id, kind: 'captions', found: true, source_lang: 'en', segments: [] });
                 if (aiMode === 'wrong-lang' || body.lang === 'xx') return json(200, { object_id: body.object_id, lang: 'fr', kind: 'captions', found: true, source_lang: 'en', segments: [] });
                 if (aiMode === 'no-source-text') return json(200, { object_id: body.object_id, lang: body.lang, kind: 'captions', found: true, source_lang: 'en', segments: [{ from: 0.5, to: 1.5, translation: 'Hola mundo' }] });
+                if (aiMode === 'oversized-bytes') {
+                    // A valid, normal translation padded past the byte cap: without the cap this would return 200.
+                    const prefix = JSON.stringify({
+                        object_id: body.object_id, lang: body.lang, kind: 'captions', found: true, source_lang: 'en', segments: [
+                            { from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' },
+                            { from: 2, to: 3, text: 'Second line', translation: 'Segunda línea' },
+                        ],
+                    }).slice(0, -1) + ',"padding":"';
+                    res.writeHead(200, { 'content-type': 'application/json' });
+                    res.on('error', () => { /* the client cancels after the cap */ });
+                    const chunk = 'x'.repeat(256 * 1024);
+                    let remaining = MAX_TRANSLATION_BYTES + 1024 * 1024;
+                    const pump = () => {
+                        if (res.destroyed) return;
+                        while (remaining > 0 && !res.destroyed) {
+                            const piece = remaining < chunk.length ? chunk.slice(0, remaining) : chunk;
+                            remaining -= piece.length;
+                            if (!res.write(piece)) { res.once('drain', pump); return; }
+                            if (remaining > 0) { setImmediate(pump); return; }
+                        }
+                        if (!res.destroyed) res.write('"}');
+                        if (!res.destroyed) res.end();
+                    };
+                    res.write(prefix);
+                    pump();
+                    return;
+                }
+                if (aiMode === 'oversized-segments') {
+                    const segments = Array.from({ length: MAX_TRANSLATION_SEGMENTS + 1 }, (_, i) => ({
+                        from: i / 2, to: i / 2 + 0.4, text: 'x', translation: 'y',
+                    }));
+                    return json(200, { object_id: body.object_id, lang: body.lang, kind: 'captions', found: true, source_lang: 'en', segments });
+                }
                 const override = translations.get(`${body.object_id}|${body.lang}`);
                 if (override) return json(200, override);
                 return json(200, { object_id: body.object_id, lang: body.lang, kind: 'captions', found: true, source_lang: 'en', segments: [
@@ -123,7 +156,7 @@ const express = require('express');
     const db = require('../server/db/database');
     const model = require('../server/objects/model');
     const recordings = require('../server/vod/recordings');
-    const { createTranscriptService, defaultFetchTranslation, cleanLanguage, unavailable } = require('../server/transcripts/service');
+    const { createTranscriptService, defaultFetchTranslation, cleanLanguage, unavailable, MAX_TRANSLATION_BYTES, MAX_TRANSLATION_SEGMENTS } = require('../server/transcripts/service');
     const { createRoutes } = require('../server/transcripts/routes');
     await db.upsertApp({ app_id: 'live', api_key: 'fixture-key' });
     const mk = async (o) => Number((await db.createVod({ app_id: 'live', title: o.title, duration_seconds: o.duration, visibility: o.visibility, user_id: 7 })).lastInsertRowid);
@@ -251,6 +284,13 @@ const express = require('express');
     r = await get(`/v1/transcripts/${vodObj}/translations/xx`);
     assert.strictEqual(r.status, 503, r.text);
     assert.strictEqual(JSON.parse(r.text).code, 'transcript.unavailable');
+    // Oversized AI answers (bytes over the read cap, or too many segments) are bounded 503s, never full reads/iteration.
+    for (const mode of ['oversized-bytes', 'oversized-segments']) {
+        aiMode = mode;
+        r = await get(`/v1/transcripts/${vodObj}/translations/es`);
+        assert.strictEqual(r.status, 503, `${mode}: ${r.status} ${r.text}`);
+        assert.strictEqual(JSON.parse(r.text).code, 'transcript.unavailable', `${mode} is an unavailable translation source`);
+    }
     for (const mode of ['wrong-object', 'wrong-kind', 'no-lang']) {
         aiMode = mode;
         r = await get(`/v1/transcripts/${vodObj}/translations/es`);
@@ -500,6 +540,20 @@ const express = require('express');
         await assert.rejects(() => withdrawnGet.get(getObj, { type: 'anonymous' }), (e) => e.status === 404, 'GET transcript rechecks a withdrawn source on read failure');
     }
 
+    // The service also caps translation segment lists before iterating/building response text (defence for injected providers).
+    {
+        let segmentReads = 0;
+        const huge = new Array(MAX_TRANSLATION_SEGMENTS + 1);
+        Object.defineProperty(huge, 0, { get() { segmentReads++; return { from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' }; } });
+        const cappedService = createTranscriptService({
+            fetchTranscripts: fetchTranscriptsStub,
+            fetchTranslation: async (objectId, lang) => ({ object_id: objectId, lang, kind: 'captions', found: true, source_lang: 'en', segments: huge }),
+        });
+        await assert.rejects(() => cappedService.translation(vodObj, 'es', { type: 'anonymous' }),
+            (e) => e.status === 503 && e.code === 'transcript.unavailable', 'an oversized translation segment list is unavailable');
+        assert.strictEqual(segmentReads, 0, 'an oversized translation segment list is refused before iterating its entries');
+    }
+
     // Injected unavailable source maps to 503 on the route.
     {
         const downService = createTranscriptService({
@@ -516,6 +570,50 @@ const express = require('express');
             assert.strictEqual(r2.status, 503);
             assert.strictEqual((await r2.json()).code, 'transcript.unavailable');
         } finally { await new Promise((ok) => s2.close(ok)); }
+    }
+
+    // defaultFetchTranslation bounds bytes before parsing across streamed Response bodies and plain test fakes.
+    {
+        const realFetch = globalThis.fetch;
+        const okBody = { object_id: vodObj, lang: 'es', kind: 'captions', found: true, source_lang: 'en', segments: [] };
+        const text = JSON.stringify(okBody);
+        const fakeReader = () => {
+            let sent = false;
+            return { async read() {
+                if (sent) return { done: true, value: undefined };
+                sent = true;
+                return { done: false, value: Buffer.from(text) };
+            }, cancel() {} };
+        };
+        try {
+            const fakes = [
+                { ok: true, json: async () => okBody },
+                { ok: true, text: async () => text },
+                { ok: true, headers: new Headers(), body: { getReader: fakeReader } },
+            ];
+            for (const fake of fakes) {
+                globalThis.fetch = async () => fake;
+                const body = await defaultFetchTranslation(vodObj, 'es', { viewer: null });
+                assert.deepStrictEqual(body, okBody);
+            }
+            let reads = 0, cancelled = false;
+            const chunk = Buffer.alloc(256 * 1024, 120);
+            const totalChunks = Math.ceil((MAX_TRANSLATION_BYTES + 2 * chunk.length) / chunk.length);
+            globalThis.fetch = async () => ({ ok: true, headers: new Headers(), body: { getReader: () => ({
+                async read() { if (reads >= totalChunks) return { done: true, value: undefined }; reads++; return { done: false, value: chunk }; },
+                cancel() { cancelled = true; },
+            }) } });
+            await assert.rejects(() => defaultFetchTranslation(vodObj, 'es', { viewer: null }),
+                (e) => e.status === 503 && e.code === 'transcript.unavailable', 'an oversized streamed answer is unavailable');
+            assert.strictEqual(cancelled, true, 'an oversized stream cancels its reader');
+            assert.ok(reads < totalChunks, 'an oversized stream stops reading at the cap');
+            globalThis.fetch = async () => ({ ok: true, text: async () => JSON.stringify({ ...okBody, padding: 'x'.repeat(MAX_TRANSLATION_BYTES + 1) }) });
+            await assert.rejects(() => defaultFetchTranslation(vodObj, 'es', { viewer: null }),
+                (e) => e.status === 503 && e.code === 'transcript.unavailable', 'an oversized text() response is unavailable');
+            globalThis.fetch = async () => ({ ok: true, json: async () => ({ ...okBody, segments: new Array(MAX_TRANSLATION_SEGMENTS + 1).fill({ from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' }) }) });
+            await assert.rejects(() => defaultFetchTranslation(vodObj, 'es', { viewer: null }),
+                (e) => e.status === 503 && e.code === 'transcript.unavailable', 'a json()-only fake with too many segments is unavailable');
+        } finally { globalThis.fetch = realFetch; }
     }
 
     assert.strictEqual(typeof defaultFetchTranslation, 'function');

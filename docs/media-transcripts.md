@@ -49,5 +49,6 @@ captions, never stored audio descriptions or another caller.
   `GET /v1/transcripts/:objectId` keeps that same verified viewer context on the private service path. AI uses the
   generic object-access decision for screenshots, frames and transcription alike.
 - **Unavailable source:** `503` with problem code `transcript.unavailable`; a missing or unreadable object is `404
-  resource.not_found`. Responses carry `Cache-Control: private, no-store`.
+  resource.not_found`. The stored translation answer is bounded at 4 MiB and 10000 segments, so an oversized AI response
+  is an unavailable source rather than a full read or segment iteration. Responses carry `Cache-Control: private, no-store`.
 - **Disable:** set `MEDIA_TRANSCRIPT_API_ENABLED=0`; restore-drill instances never mount the routes.

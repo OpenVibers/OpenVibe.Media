@@ -30,6 +30,8 @@ const unavailable = (detail = 'The transcript source is unavailable') => Object.
 // to fail there as an unavailable translation source.
 const LANGUAGE_RE = /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/;
 const MAX_LANGUAGE_LENGTH = 20;
+const MAX_TRANSLATION_BYTES = 4 * 1024 * 1024;
+const MAX_TRANSLATION_SEGMENTS = 10000;
 let _translationTokens = null;
 
 /** Canonical language tag accepted by AI's cleanLang (same Intl rule as public/captions.js), or null for an invalid tag. */
@@ -40,6 +42,53 @@ function cleanLanguage(value) {
         if (!canonical || canonical.length > MAX_LANGUAGE_LENGTH) return null;
         return LANGUAGE_RE.test(canonical.toLowerCase()) ? canonical : null;
     } catch { return null; }
+}
+
+/**
+ * Read a JSON answer with a hard byte cap before parsing. A streamed web Response is cut off and cancelled as soon
+ * as it exceeds the cap; plain text() and minimal json()-only test fakes remain supported.
+ */
+async function readBoundedJson(res, maxBytes) {
+    const declared = res && res.headers && typeof res.headers.get === 'function' ? Number(res.headers.get('content-length')) : NaN;
+    if (Number.isFinite(declared) && declared > maxBytes) {
+        try {
+            const cancelled = res.body && typeof res.body.cancel === 'function' ? res.body.cancel() : null;
+            if (cancelled && typeof cancelled.catch === 'function') cancelled.catch(() => { /* gone */ });
+        } catch { /* gone */ }
+        throw new Error('Translation response is too large');
+    }
+    const parse = (text) => {
+        if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > maxBytes) throw new Error('Translation response is too large');
+        return JSON.parse(text);
+    };
+    const stream = res && res.body;
+    if (stream && typeof stream.getReader === 'function') {
+        const reader = stream.getReader();
+        const chunks = [];
+        let total = 0;
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value == null) continue;
+            const chunk = Buffer.isBuffer(value) ? value
+                : typeof value === 'string' ? Buffer.from(value, 'utf8')
+                    : ArrayBuffer.isView(value) ? Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+                        : value instanceof ArrayBuffer ? Buffer.from(value) : Buffer.from(String(value), 'utf8');
+            total += chunk.length;
+            if (total > maxBytes) {
+                try {
+                    const cancelled = typeof reader.cancel === 'function' ? reader.cancel() : null;
+                    if (cancelled && typeof cancelled.catch === 'function') cancelled.catch(() => { /* gone */ });
+                } catch { /* gone */ }
+                throw new Error('Translation response is too large');
+            }
+            chunks.push(chunk);
+        }
+        return parse(Buffer.concat(chunks, total).toString('utf8'));
+    }
+    if (res && typeof res.text === 'function') return parse(await res.text());
+    if (res && typeof res.json === 'function') return await res.json();
+    throw new Error('Translation response is unreadable');
 }
 
 /** Read one stored translated caption track from OpenVibe.AI (/v1/audio/captions; fixed operator URL). */
@@ -85,8 +134,11 @@ async function defaultFetchTranslation(objectId, lang, options = {}) {
     // authorization failures from AI) is an unavailable translation source, never a missing record.
     if (!res.ok) throw unavailable('The translation source is unavailable');
     let body;
-    try { body = await res.json(); } catch { throw unavailable('The translation source is unavailable'); }
+    try { body = await readBoundedJson(res, MAX_TRANSLATION_BYTES); } catch { throw unavailable('The translation source is unavailable'); }
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw unavailable('The translation source is unavailable');
+    if (Array.isArray(body.segments) && body.segments.length > MAX_TRANSLATION_SEGMENTS) {
+        throw unavailable('The translation source returned too many segments');
+    }
     return body;
 }
 
@@ -599,6 +651,9 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
         if (!data || typeof data !== 'object' || Array.isArray(data) || data.found !== true || !Array.isArray(data.segments)) {
             throw unavailable('The translation source returned an invalid answer');
         }
+        if (data.segments.length > MAX_TRANSLATION_SEGMENTS) {
+            throw unavailable('The translation source returned too many segments');
+        }
         if (data.object_id !== obj.id) throw unavailable('The translation source returned another object');
         if (data.kind !== 'captions') throw unavailable('The translation source returned another caption kind');
         if (typeof data.lang !== 'string' || cleanLanguage(data.lang) !== clean) {
@@ -683,4 +738,7 @@ function sanitizeMs(n) {
     return Number.isFinite(v) && v >= 0 ? Math.min(Math.round(v), 8.64e15) : 0;
 }
 
-module.exports = { createTranscriptService, defaultFetchTranscripts, defaultFetchTranslation, cleanLanguage, normalise, sliceWindow, unavailable };
+module.exports = {
+    createTranscriptService, defaultFetchTranscripts, defaultFetchTranslation, cleanLanguage, normalise, sliceWindow, unavailable,
+    MAX_TRANSLATION_BYTES, MAX_TRANSLATION_SEGMENTS,
+};
