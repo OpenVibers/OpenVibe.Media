@@ -7,6 +7,7 @@
  * unavailable contract registry answers 503 no-store; a real booted Media answers it on the HTTP port.
  */
 const assert = require('assert');
+const http = require('http');
 const fs = require('fs');
 const os = require('os');
 const net = require('net');
@@ -118,6 +119,18 @@ const freePort = () => new Promise((resolve) => {
         const badHeader = await req(base, PATH, { method: 'OPTIONS', headers: { 'Access-Control-Request-Headers': 'X-Evil' } });
         assert.strictEqual(badHeader.status, 403);
 
+        const s3Req = (method) => new Promise((resolve, reject) => {
+            const r = http.request({ hostname: '127.0.0.1', port, path: PATH, method, headers: { Host: 's3.openvibe.media' } }, (res) => {
+                const chunks = []; res.on('data', (c) => chunks.push(c));
+                res.on('end', () => resolve({ status: res.statusCode, type: res.headers['content-type'] || '', text: Buffer.concat(chunks).toString('utf8') }));
+            });
+            r.on('error', reject); r.end();
+        });
+        for (const method of ['GET', 'HEAD']) {
+            const s3r = await s3Req(method);
+            assert.notStrictEqual(s3r.status, 200, `${method} on the S3 host reaches the S3 handler, not the capabilities route`);
+            assert.ok(!/\"service\":\"media\"/.test(s3r.text), `${method} on the S3 host does not return capabilities JSON`);
+        }
         const other = await req(base, '/api/v1/streaming/not-a-route');
         assert.strictEqual(other.status, 404, 'control: an unknown path is a plain 404');
         const post = await req(base, PATH, { method: 'POST' });
