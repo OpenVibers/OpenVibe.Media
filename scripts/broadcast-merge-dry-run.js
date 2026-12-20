@@ -12,11 +12,20 @@
  */
 const path = require('path');
 
-(async () => {
-    const args = process.argv.slice(2);
+async function run(args, { log = console.log, error = console.error } = {}) {
+    try {
+        await main(args, log);
+        return 0;
+    } catch (err) {
+        error(err.exitCode === 2 ? err.message : (err.stack || err));
+        return err.exitCode === 2 ? 2 : 1;
+    }
+}
+
+async function main(args, log) {
     const has = (name) => args.includes(`--${name}`);
     const arg = (name) => { const i = args.indexOf(`--${name}`); return i >= 0 && args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : null; };
-    const usage = (msg) => { console.error(`broadcast-merge-dry-run: ${msg}`); process.exit(2); };
+    const usage = (msg) => { throw Object.assign(new Error(`broadcast-merge-dry-run: ${msg}`), { exitCode: 2 }); };
     if (has('apply')) usage('this is a dry run only; it never applies joins');
     for (const flag of ['days', 'gap-minutes', 'now', 'out']) if (has(flag) && !arg(flag)) usage(`--${flag} needs a value`);
     const days = arg('days') === null ? 30 : Number(arg('days'));
@@ -40,20 +49,23 @@ const path = require('path');
     }
     const file = writeReport(report, arg('out') ? path.resolve(arg('out')) : null);
     if (has('json')) {
-        console.log(JSON.stringify({ ...report, report: file }, null, 2));
+        log(JSON.stringify({ ...report, report: file }, null, 2));
     } else {
         const c = report.counts;
-        console.log(`Broadcast merge dry run (read-only, no writes), ${report.generated_at}`);
-        console.log(`Window ${c.eligible_broadcasts} eligible of ${c.scanned_broadcasts} scanned broadcast(s); ${c.groups} candidate group(s), ${c.broadcasts_in_groups} broadcast(s).`);
-        for (const [name, count] of Object.entries(c.skipped)) console.log(`  skipped ${name.padEnd(20)} ${count}`);
-        console.log('');
+        log(`Broadcast merge dry run (read-only, no writes), ${report.generated_at}`);
+        log(`Window ${c.eligible_broadcasts} eligible of ${c.scanned_broadcasts} scanned broadcast(s); ${c.groups} candidate group(s), ${c.broadcasts_in_groups} broadcast(s).`);
+        for (const [name, count] of Object.entries(c.skipped)) log(`  skipped ${name.padEnd(20)} ${count}`);
+        log('');
         for (const group of report.groups) {
-            console.log(`  ${group.owner_subject}: ${group.object_ids.join(' → ')} (${group.part_count} sealed parts, media ${text(group.media_ms)}, elapsed ${text(group.elapsed_ms)}, gaps ${text(group.gap_ms)})`);
+            log(`  ${group.owner_subject}: ${group.object_ids.join(' → ')} (${group.part_count} sealed parts, media ${text(group.media_ms)}, elapsed ${text(group.elapsed_ms)}, gaps ${text(group.gap_ms)})`);
             for (const join of group.joins) console.log(`      ${join.from_object_id} → ${join.to_object_id}: gap ${text(join.gap_ms)}`);
         }
-        console.log('');
-        console.log('Nothing was merged or changed. This is a dry run report only.');
-        console.log(`Report: ${file}`);
+        log('');
+        log('Nothing was merged or changed. This is a dry run report only.');
+        log(`Report: ${file}`);
     }
-    process.exit(0);
-})().catch((err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
+}
+
+// A piped stdout may still have pending writes after close() returns. Do not force exit.
+if (require.main === module) run(process.argv.slice(2)).then((code) => { process.exitCode = code; });
+module.exports = { run };

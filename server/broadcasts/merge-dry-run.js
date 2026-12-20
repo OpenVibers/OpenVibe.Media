@@ -66,18 +66,23 @@ const captureEpochsOf = (value) => {
     if (typeof value === 'string') { try { list = JSON.parse(value); } catch { return []; } }
     return Array.isArray(list) ? list : [];
 };
-/** Origin UTC (epoch ms) of an anchored Media UTC epoch, or null when its anchor is invalid. */
-function captureOriginOf(epoch) {
-    if (!epoch || typeof epoch !== 'object') return null;
-    if (epoch.anchor_utc_ms == null || epoch.anchor_tick == null) return null;
-    const anchorUtc = Number(epoch.anchor_utc_ms);
-    const anchorTick = Number(epoch.anchor_tick);
-    const firstTick = Number(epoch.first_tick);
-    const timescale = Number(epoch.timescale);
-    const elapsed = Number(epoch.elapsed_ms);
-    if (![anchorUtc, anchorTick, firstTick, timescale, elapsed].every(Number.isFinite) || timescale <= 0 || firstTick < 0 || elapsed < 0) return null;
-    const origin = anchorUtc - Math.round(((anchorTick - firstTick) * 1000) / timescale) - elapsed;
-    return Number.isSafeInteger(origin) ? origin : null;
+/** UTC for this part's first tick, not the broadcast-wide or recording-index elapsed clock. */
+function captureStartOf(epoch, part) {
+    if (!epoch || typeof epoch !== 'object' || part.legacy_source_id == null
+        || intOf(epoch.vod_id) !== part.legacy_vod_id || epoch.source_id !== part.legacy_source_id
+        || part.dedicated_source_id != null) return null;
+    const utc = intOf(epoch.anchor_utc_ms);
+    const tick = intOf(epoch.anchor_tick);
+    const first = intOf(part.first_tick);
+    const next = intOf(part.next_tick);
+    const scale = intOf(part.timescale);
+    if (utc == null || utc <= 0 || utc > 8.64e15 || tick == null || first == null || next == null || !scale
+        || first !== intOf(epoch.first_tick) || scale !== intOf(epoch.timescale) || tick < first || tick >= next) return null;
+    const elapsed = (BigInt(next - first) * 1000n) / BigInt(scale);
+    if (elapsed !== BigInt(part.to_ms - part.from_ms)) return null;
+    const offset = ((BigInt(tick - first) * 2000n) + BigInt(scale)) / (2n * BigInt(scale));
+    const start = utc - Number(offset);
+    return Number.isSafeInteger(start) ? start : null;
 }
 
 function rejectWindow(days, gapMinutes, now) {
@@ -93,9 +98,9 @@ function rejectWindow(days, gapMinutes, now) {
 /**
  * Read-only continuity dry run (plan-continuity-1217 "Tidy up what already split").
  *
- * Cross-broadcast gaps require a verified shared capture clock: each broadcast must have an anchored Media UTC
- * timeline epoch (calibrated capture UTC) so its sealed-part elapsed media bounds `[from_ms, to_ms]` map onto the
- * common UTC capture timeline. Per-broadcast elapsed clocks and commit/seal times never prove a gap; a broadcast
+ * Cross-broadcast gaps require a verified shared capture clock: each sealed part must have its own anchored Media UTC
+ * timeline epoch (calibrated capture UTC) and a matching source/tick interval. Its duration is projected from
+ * its own first captured tick, never from a cumulative broadcast or VOD offset. Per-broadcast elapsed clocks and commit/seal times never prove a gap; a broadcast
  * without a verified shared clock is reported unresolved rather than guessed. Media duration is the sum of sealed
  * part durations, separate from elapsed span and known gaps. Barriers (intentional End, unsettled/incomplete/partless,
  * filtered object rows) share one lifecycle chronology and never expose private row details. Window bounds use the
@@ -111,33 +116,47 @@ async function planMergeDryRun({ database = require('../db/database'), owner = n
     const sinceMs = now - days * DAY_MS;
     const gapMs = gap_minutes * 60 * 1000;
     // One day of margin below the window lets a near-boundary row be counted as outside_window. Ended rows are
-    // selected by their immutable ended_at (mutable changed_at can move after a later reconciliation seal); all
-    // epochs for the broadcast and for its source VODs are loaded so anchors can be verified per part.
+    // selected by their immutable ended_at (mutable changed_at can move after a later reconciliation seal); only
+    // matching source VOD, stream and witnessed fragment bytes can supply a part's capture epoch.
     const lower = iso(sinceMs - DAY_MS);
     const upper = iso(now);
-    const params = [lower, upper, lower, upper, lower, upper];
+    const utcText = (value) => value.slice(0, 19).replace('T', ' ');
+    const params = [lower, upper, utcText(lower), utcText(upper), lower, upper];
     let ownerClause = '';
     if (owner) { ownerClause = 'AND b.owner_subject = ?'; params.push(owner); }
     params.push(MAX_SCAN_ROWS + 1);
     const rows = await database.all(`SELECT b.object_id, b.owner_subject, b.source_key, b.state, b.end_reason,
-            b.changed_at, b.ended_at, b.dedicated_revoked_at,
+            b.ended_at, b.dedicated_revoked_at, o.created_at AS object_created_at,
             o.visibility, o.app_id AS object_app_id, o.kind AS object_kind, o.owner_subject AS object_owner_subject,
             o.lifecycle_status, o.review_status, o.review_category,
+            EXISTS (SELECT 1 FROM media_broadcast_operations op
+                WHERE op.object_id = b.object_id AND op.action = 'end') AS creator_end_receipt,
             (SELECT json_agg(json_build_object(
-                'id', e.id, 'vod_id', e.vod_id, 'source_id', e.source_id,
-                'anchor_utc_ms', e.anchor_utc_ms, 'anchor_tick', e.anchor_tick, 'first_tick', e.first_tick,
-                'timescale', e.timescale, 'elapsed_ms', e.elapsed_ms))
-             FROM media_utc_epochs e WHERE e.object_id = b.object_id
-               OR (e.vod_id IS NOT NULL AND e.vod_id IN (
-                    SELECT p3.legacy_vod_id FROM media_broadcast_parts p3
-                    WHERE p3.object_id = b.object_id AND p3.legacy_vod_id IS NOT NULL))) AS capture_epochs,
+                'vod_id', e.vod_id, 'source_id', e.source_id, 'anchor_utc_ms', e.anchor_utc_ms,
+                'anchor_tick', e.anchor_tick, 'first_tick', e.first_tick, 'timescale', e.timescale))
+             FROM media_utc_epochs e
+             WHERE e.object_id = r.object_id AND e.vod_id = v.id AND e.source_id = v.object_id
+                AND e.first_tick = p.first_tick AND e.timescale = p.timescale
+                AND e.anchor_tick IS NOT NULL AND e.anchor_utc_ms IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM media_utc_assets a JOIN media_broadcast_fragments f
+                      ON f.object_id = p.object_id AND f.part_id = p.part_id
+                      AND f.from_tick = a.start_tick AND f.to_tick = a.end_tick
+                      AND f.timescale = e.timescale AND f.digest = a.sha256 AND f.length = a.file_length
+                    WHERE a.epoch_id = e.id AND a.start_tick = e.anchor_tick AND a.independent = true
+                )) AS capture_epochs,
             p.part_id, p.generation, p.state AS part_state, p.from_ms, p.to_ms, p.sealed_at,
-            p.dedicated_source_id, p.legacy_vod_id
+            p.dedicated_source_id, p.legacy_vod_id, p.first_tick, p.next_tick, p.timescale,
+            v.object_id AS legacy_source_id
         FROM media_broadcasts b LEFT JOIN media_objects o ON o.id = b.object_id
         LEFT JOIN media_broadcast_parts p ON p.object_id = b.object_id
+        LEFT JOIN vods v ON v.id = p.legacy_vod_id AND v.app_id = 'live' AND v.stream_id = p.live_stream_id
+        LEFT JOIN media_recording_parts rp ON rp.vod_id = v.id
+        LEFT JOIN media_recordings r ON r.object_id = rp.recording_object_id AND r.app_id = 'live'
+            AND r.group_key = ('stream:' || p.live_stream_id::text)
         WHERE (
                 (b.state = 'ended' AND b.ended_at >= ? AND b.ended_at <= ?)
-                OR (b.state <> 'ended' AND b.changed_at >= ? AND b.changed_at <= ?)
+                OR (b.state <> 'ended' AND left(replace(o.created_at, 'T', ' '), 19) BETWEEN ? AND ?)
                 OR EXISTS (SELECT 1 FROM media_broadcast_parts p2
                     WHERE p2.object_id = b.object_id AND p2.state = 'sealed'
                       AND p2.sealed_at >= ? AND p2.sealed_at <= ?)
@@ -159,11 +178,11 @@ async function planMergeDryRun({ database = require('../db/database'), owner = n
             broadcast = {
                 object_id: row.object_id, owner_subject: row.owner_subject,
                 source_key: row.source_key == null ? null : String(row.source_key),
-                state: row.state, end_reason: row.end_reason || null, visibility: row.visibility,
-                changed_at_ms: msOf(row.changed_at), ended_at_ms: msOf(row.ended_at),
-                changed_at_invalid: row.changed_at != null && msOf(row.changed_at) == null,
+                state: row.state, end_reason: row.creator_end_receipt === true ? 'creator_end' : (row.end_reason || null),
+                visibility: row.visibility, object_created_at_ms: msOf(row.object_created_at),
+                ended_at_ms: msOf(row.ended_at),
                 ended_at_invalid: row.ended_at != null && msOf(row.ended_at) == null,
-                filtered_reason: null, capture_epochs: captureEpochsOf(row.capture_epochs),
+                filtered_reason: null,
                 revoked: row.dedicated_revoked_at != null,
                 object_app_id: row.object_app_id, object_kind: row.object_kind,
                 object_owner_subject: row.object_owner_subject, lifecycle_status: row.lifecycle_status,
@@ -185,7 +204,10 @@ async function planMergeDryRun({ database = require('../db/database'), owner = n
                 state: row.part_state == null ? null : String(row.part_state),
                 from_ms: row.from_ms, to_ms: row.to_ms, sealed_at_ms: msOf(row.sealed_at),
                 sealed_at_invalid: row.sealed_at != null && msOf(row.sealed_at) == null,
-                legacy_vod_id: row.legacy_vod_id == null ? null : Number(row.legacy_vod_id),
+                legacy_vod_id: intOf(row.legacy_vod_id),
+                legacy_source_id: row.legacy_source_id == null ? null : String(row.legacy_source_id),
+                first_tick: row.first_tick, next_tick: row.next_tick, timescale: row.timescale,
+                capture_epochs: captureEpochsOf(row.capture_epochs),
                 dedicated_source_id: row.dedicated_source_id == null ? null : String(row.dedicated_source_id),
             });
         }
@@ -199,21 +221,20 @@ async function planMergeDryRun({ database = require('../db/database'), owner = n
         let skip = null;
         const fail = (key) => { skip = key; skipped[key] += 1; return null; };
         const partSealTimes = broadcast.parts.map((part) => part.sealed_at_ms).filter((value) => value != null);
-        const lastSeal = partSealTimes.length ? Math.max(...partSealTimes) : null;
-        // An ended broadcast is ordered by its immutable ended_at: a later reconciliation seal must not move an
-        // explicit End past a broadcast that happened between the End and the recovery.
+        const firstSeal = partSealTimes.length ? Math.min(...partSealTimes) : null;
+        // Reconciliation and renewal can move changed_at. They must not move an intervening barrier.
         const chronology = broadcast.state === 'ended'
-            ? (broadcast.ended_at_ms ?? broadcast.changed_at_ms ?? lastSeal ?? 0)
-            : (broadcast.changed_at_ms ?? broadcast.ended_at_ms ?? lastSeal ?? 0);
+            ? (broadcast.ended_at_ms ?? firstSeal ?? broadcast.object_created_at_ms)
+            : (firstSeal ?? broadcast.object_created_at_ms);
 
         if (broadcast.filtered_reason) fail('filtered');
-        if (!skip && (broadcast.changed_at_invalid || broadcast.ended_at_invalid)) fail('unusable_times');
+        if (!skip && broadcast.ended_at_invalid) fail('unusable_times');
         if (!skip && broadcast.state === 'ended') {
             if (broadcast.ended_at_ms == null) fail('unusable_times');
             else if (broadcast.ended_at_ms > now || broadcast.ended_at_ms < sinceMs) fail('outside_window');
         } else if (!skip) {
-            if (broadcast.changed_at_ms == null) fail('unusable_times');
-            else if (broadcast.changed_at_ms > now || broadcast.changed_at_ms < sinceMs) fail('outside_window');
+            if (chronology == null) fail('unusable_times');
+            else if (chronology > now || chronology < sinceMs) fail('outside_window');
         }
         if (!skip && broadcast.state !== 'ended') fail('not_ended');
 
@@ -249,7 +270,7 @@ async function planMergeDryRun({ database = require('../db/database'), owner = n
                 else if (!sealed.length) fail('no_sealed_parts');
                 else if (kinds.size !== 1) fail('mixed_source_kinds');
                 else {
-                    sealed.sort((a, b) => a.from_ms - b.from_ms || a.to_ms - b.to_ms || a.generation - b.generation);
+                    sealed.sort((a, b) => a.generation - b.generation);
                     for (let i = 1; i < sealed.length; i++) {
                         if (sealed[i].from_ms < sealed[i - 1].to_ms) { fail('unusable_times'); break; }
                     }
@@ -265,35 +286,28 @@ async function planMergeDryRun({ database = require('../db/database'), owner = n
             if (!Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs) || endMs <= startMs) {
                 fail('unusable_times');
             } else {
-                // Verified per-part anchors: each sealed part resolves its own calibrated Media UTC epoch (by its
-                // source VOD, or a dedicated source id) and maps its own bounds onto capture UTC. Different origins
-                // are allowed when a real outage separated parts; a part without a calibrated anchor is unresolved.
-                const epochs = broadcast.capture_epochs;
+                // A dedicated source ID is not a legacy Media object, and this recorder does not publish a
+                // verified UTC sample for it. No relevant anchor (or two contradictory anchors) is unresolved.
                 const partAnchors = [];
                 let clockFail = null;
                 for (const part of sealed) {
-                    let candidates = [];
-                    if (part.legacy_vod_id != null) {
-                        candidates = epochs.filter((epoch) => epoch && Number(epoch.vod_id) === Number(part.legacy_vod_id));
-                    } else if (part.dedicated_source_id != null) {
-                        candidates = epochs.filter((epoch) => epoch && String(epoch.source_id || '') === String(part.dedicated_source_id));
-                    }
-                    if (!candidates.length && sealed.length === 1 && epochs.length === 1) candidates = epochs;
-                    const origins = [...new Set(candidates.map(captureOriginOf).filter((value) => value != null))];
-                    if (origins.length !== 1) { clockFail = 'unresolved_clock'; break; }
-                    const partFromMs = origins[0] + part.from_ms;
-                    const partToMs = origins[0] + part.to_ms;
+                    const starts = [...new Set(part.capture_epochs.map((epoch) => captureStartOf(epoch, part))
+                        .filter((value) => value != null))];
+                    if (starts.length !== 1) { clockFail = 'unresolved_clock'; break; }
+                    const partFromMs = starts[0];
+                    const partToMs = partFromMs + (part.to_ms - part.from_ms);
                     if (!Number.isSafeInteger(partFromMs) || !Number.isSafeInteger(partToMs) || partFromMs < 0 || partToMs <= partFromMs) {
                         clockFail = 'unusable_times'; break;
                     }
                     if (partFromMs > now || partToMs > now) { clockFail = 'outside_window'; break; }
                     if (partFromMs > part.sealed_at_ms || partToMs > part.sealed_at_ms) { clockFail = 'unusable_times'; break; }
+                    if (partAnchors.length && partFromMs < partAnchors.at(-1).to_ms) { clockFail = 'unusable_times'; break; }
                     partAnchors.push({ part, from_ms: partFromMs, to_ms: partToMs });
                 }
                 if (clockFail) fail(clockFail);
                 else {
-                    const captureFromMs = Math.min(...partAnchors.map((entry) => entry.from_ms));
-                    const captureToMs = Math.max(...partAnchors.map((entry) => entry.to_ms));
+                    const captureFromMs = partAnchors[0].from_ms;
+                    const captureToMs = partAnchors.at(-1).to_ms;
                     const parts = partAnchors.map(({ part, from_ms, to_ms }) => ({ ...part, capture_from_ms: from_ms, capture_to_ms: to_ms }));
                     const elapsedMs = captureToMs - captureFromMs;
                     item = {
@@ -314,8 +328,11 @@ async function planMergeDryRun({ database = require('../db/database'), owner = n
         if (!item) {
             // Every row — skipped, unresolved, filtered or intentionally ended — stays in the timeline as a barrier on
             // the same lifecycle chronology. Its private details are never included in the report.
+            const times = [broadcast.object_created_at_ms, firstSeal, broadcast.ended_at_ms]
+                .filter((value) => value != null);
             item = { eligible: false, owner_subject: broadcast.owner_subject, object_id: broadcast.object_id,
-                order_ms: Number.isFinite(chronology) ? chronology : 0 };
+                order_ms: chronology, barrier_start_ms: times.length ? Math.min(...times) : null,
+                barrier_end_ms: times.length ? Math.max(...times) : null };
         }
         items.push(item);
     }
@@ -366,7 +383,20 @@ async function planMergeDryRun({ database = require('../db/database'), owner = n
     for (const ownerKey of owners) {
         const list = byOwner.get(ownerKey);
         // One shared chronology for every row (candidates and all barrier kinds): lifecycle commit ordering.
-        list.sort((a, b) => a.order_ms - b.order_ms || a.object_id.localeCompare(b.object_id));
+        if (list.some((item) => item.order_ms == null)) continue; // unknown barrier position; do not guess
+        list.sort((a, b) => a.order_ms - b.order_ms || Number(a.eligible) - Number(b.eligible) || a.object_id.localeCompare(b.object_id));
+        // A barrier's stable evidence can straddle a candidate's order. Do not pick one of those times to
+        // justify a join across the others; move monotonically through the ranges with the sorted candidates.
+        const barriers = list.filter((item) => !item.eligible)
+            .sort((a, b) => a.barrier_start_ms - b.barrier_start_ms);
+        let scannedBarriers = 0;
+        let latestBarrierEnd = -Infinity;
+        const crossesBarrier = (from, to) => {
+            while (scannedBarriers < barriers.length && barriers[scannedBarriers].barrier_start_ms <= to) {
+                latestBarrierEnd = Math.max(latestBarrierEnd, barriers[scannedBarriers++].barrier_end_ms);
+            }
+            return latestBarrierEnd >= from;
+        };
         let chain = null;
         const flush = () => { if (chain && chain.length >= 2) groups.push(makeGroup(chain)); chain = null; };
         for (const item of list) {
@@ -376,6 +406,7 @@ async function planMergeDryRun({ database = require('../db/database'), owner = n
             const gap = item.capture_from_ms - previous.capture_to_ms;
             const epochs = chain.reduce((total, entry) => total + entry.epoch_count, 0) + item.epoch_count;
             const joinable = previous.end_reason === 'grace_expired'
+                && !crossesBarrier(previous.order_ms, item.order_ms)
                 && gap >= 0 && gap < gapMs
                 && item.source_kind === previous.source_kind
                 && item.source_key === previous.source_key
@@ -403,7 +434,7 @@ async function planMergeDryRun({ database = require('../db/database'), owner = n
         coverage: {
             scope: 'media_broadcast_authority',
             clock: 'verified_shared_capture_utc',
-            note: 'Only media_broadcasts rows are in coverage; legacy VODs without an authority row are outside this dry run, and legacy source-kind rows are labeled source_kind=legacy. Cross-broadcast gaps require calibrated Media UTC anchors; broadcasts without one are unresolved.',
+            note: 'Only media_broadcasts rows are in coverage; legacy VODs without an authority row are outside this dry run, and legacy source-kind rows are labeled source_kind=legacy. Each sealed part needs a matching calibrated Media UTC anchor. Dedicated recorder parts and any legacy parts without that proof are unresolved.',
         },
         unresolved: { clock: skipped.unresolved_clock },
         truncated: totalGroups > returnedGroups.length,
