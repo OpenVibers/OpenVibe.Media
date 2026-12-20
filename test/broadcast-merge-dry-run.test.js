@@ -30,15 +30,20 @@ const endToElapsed = (ms) => ms - CLOCK_BASE;
         visibility = 'private', sourceKind = 'legacy', sourceKey = null, parts = null, changedAt = null, endedAt = null } = {}) {
         const id = await model.createObject({ app_id: 'live', owner_subject: owner, kind: 'asset',
             lifecycle_status: 'ready', mime_type: 'video/mp4', visibility });
-        // A verified shared capture clock: one calibrated Media UTC epoch per broadcast maps its elapsed object
-        // timeline onto the common UTC capture timeline (origin CLOCK_BASE for every fixture broadcast).
-        await db.run('INSERT INTO media_utc_timelines (object_id, app_id) VALUES (?, ?)', [id, 'live']);
-        await db.run(`INSERT INTO media_utc_epochs (id, object_id, source_id, vod_id, file_key, capture_generation,
-            first_tick, timescale, elapsed_ms, anchor_tick, anchor_utc_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-        ['cap_' + id, id, id, ++streamSeq, 'fixture-key', 'fixture-gen', 0, 1000, 0, 0, CLOCK_BASE]);
         const key = sourceKey || ('source-' + owner);
         const list = parts === null ? [{ sealedAt: endAt, durationMs, sourceKind,
             fromMs: endAt - durationMs - CLOCK_BASE, toMs: endAt - CLOCK_BASE }] : parts;
+        // A verified shared capture clock: the recorder path creates one Media UTC epoch per source VOD/part
+        // (media_utc_epochs.vod_id matches the part's legacy_vod_id), calibrated here to the common capture base.
+        await db.run('INSERT INTO media_utc_timelines (object_id, app_id) VALUES (?, ?)', [id, 'live']);
+        for (const [index, part] of list.entries()) {
+            const kind = part.sourceKind || sourceKind;
+            const legacyVod = kind === 'dedicated' ? null : ++legacySeq;
+            part._legacyVod = legacyVod;
+            await db.run(`INSERT INTO media_utc_epochs (id, object_id, source_id, vod_id, file_key, capture_generation,
+                first_tick, timescale, elapsed_ms, anchor_tick, anchor_utc_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+            ['cap_' + id + '_' + index, id, id, legacyVod ?? ++streamSeq, 'fixture-key', 'fixture-gen-' + index, 0, 1000, 0, 0, CLOCK_BASE]);
+        }
         const committed = changedAt ?? (list.length ? Math.max(...list.map((part) => part.sealedAt)) : endAt);
         if (state === 'ended') {
             await db.run(`INSERT INTO media_broadcasts (object_id,owner_subject,source_key,revision,state,generation,changed_at,ended_at,end_reason)
@@ -52,7 +57,7 @@ const endToElapsed = (ms) => ms - CLOCK_BASE;
             const liveStreamId = ++streamSeq;
             await db.run('INSERT INTO media_broadcast_live_aliases (live_stream_id,object_id) VALUES (?,?)', [liveStreamId, id]);
             const kind = part.sourceKind || sourceKind;
-            const legacyVod = kind === 'dedicated' ? null : ++legacySeq;
+            const legacyVod = part._legacyVod;
             const dedicated = kind === 'dedicated' ? 'src_' + String(dedicatedSeq++).padStart(32, '0') : null;
             const fromMs = part.fromMs ?? 0;
             const toMs = part.toMs ?? part.durationMs ?? durationMs;
@@ -160,10 +165,10 @@ const endToElapsed = (ms) => ms - CLOCK_BASE;
         object_owner_subject: extra.object_owner_subject ?? owner, lifecycle_status: extra.lifecycle_status ?? 'ready',
         review_status: extra.review_status ?? null, review_category: extra.review_category ?? null,
         capture_epochs: 'capture_epochs' in extra ? extra.capture_epochs
-            : [{ anchor_utc_ms: extra.origin_ms ?? 0, anchor_tick: 0, first_tick: 0, timescale: 1000, elapsed_ms: 0 }],
+            : [{ vod_id: 1, anchor_utc_ms: extra.origin_ms ?? 0, anchor_tick: 0, first_tick: 0, timescale: 1000, elapsed_ms: 0 }],
         part_id: 'part_id' in extra ? extra.part_id : 'part1', generation: extra.generation || 1, part_state: extra.part_state || 'sealed',
         from_ms: 'from_ms' in extra ? extra.from_ms : 0, to_ms: 'to_ms' in extra ? extra.to_ms : 1000, sealed_at: sealedAt,
-        dedicated_source_id: extra.dedicated || null, legacy_vod_id: extra.dedicated ? null : 1,
+        dedicated_source_id: extra.dedicated || null, legacy_vod_id: 'legacy_vod_id' in extra ? extra.legacy_vod_id : (extra.dedicated ? null : 1),
     });
     const synthetic = [];
     synthetic.push(row('usr_overlap', rid(1), '2026-12-19T10:00:00.000Z'));
@@ -246,6 +251,71 @@ const endToElapsed = (ms) => ms - CLOCK_BASE;
     assert.strictEqual(syntheticReport.unresolved.clock, 2);
     assert.strictEqual(syntheticReport.counts.skipped.outside_window, 2);
     assert.ok(syntheticReport.counts.skipped.unusable_times >= 1, 'overlapping/incomplete parts counted unusable');
+
+    // Verified per-part anchors: two calibrated parts after a real outage with different origins are both projected
+    // from their own epoch; a broadcast whose later part epoch is uncalibrated is unresolved; captures after --now or
+    // after their part's seal are refused.
+    {
+        const epoch = (vod, origin, anchor = true) => ({ id: 'e' + vod, vod_id: vod, source_id: 'src_fixture',
+            anchor_utc_ms: anchor ? origin : null, anchor_tick: anchor ? 0 : null, first_tick: 0, timescale: 1000, elapsed_ms: 0 });
+        const outage = at(9, 55), afterOutage = at(9, 56), later = at(9, 57);
+        const outageRows = [
+            row('usr_perpart', rid(60), iso(at(10, 0)), { changed_at: iso(at(10, 0)), ended_at: iso(at(10, 0)),
+                legacy_vod_id: 101, part_id: 'p1', generation: 1, from_ms: 0, to_ms: 1000,
+                capture_epochs: [epoch(101, outage), epoch(102, afterOutage), epoch(103, later)] }),
+            row('usr_perpart', rid(60), iso(at(10, 0)), { changed_at: iso(at(10, 0)), ended_at: iso(at(10, 0)),
+                legacy_vod_id: 102, part_id: 'p2', generation: 2, from_ms: 1000, to_ms: 2000 }),
+            row('usr_perpart', rid(61), iso(at(10, 1)), { changed_at: iso(at(10, 1)), ended_at: iso(at(10, 1)),
+                legacy_vod_id: 103, from_ms: 0, to_ms: 1000, capture_epochs: [epoch(103, later)] }),
+            // Later part uncalibrated: must not be projected from the first part's anchor.
+            row('usr_uncalibrated', rid(62), iso(at(10, 0)), { changed_at: iso(at(10, 0)), ended_at: iso(at(10, 0)),
+                legacy_vod_id: 201, part_id: 'p1', generation: 1, from_ms: 0, to_ms: 1000,
+                capture_epochs: [epoch(201, outage), epoch(202, afterOutage, false)] }),
+            row('usr_uncalibrated', rid(62), iso(at(10, 0)), { changed_at: iso(at(10, 0)), ended_at: iso(at(10, 0)),
+                legacy_vod_id: 202, part_id: 'p2', generation: 2, from_ms: 1000, to_ms: 2000 }),
+            // Capture after --now; capture after its own seal (but before now).
+            row('usr_capture_future', rid(63), iso(at(10, 0)), { changed_at: iso(at(10, 0)), ended_at: iso(at(10, 0)),
+                from_ms: 0, to_ms: 1000, capture_epochs: [epoch(1, NOW + 1000)] }),
+            row('usr_capture_seal', rid(64), iso(at(10, 0)), { changed_at: iso(at(10, 0)), ended_at: iso(at(10, 0)),
+                from_ms: 0, to_ms: 1000, capture_epochs: [epoch(1, at(10, 5))] }),
+        ];
+        const r = await planMergeDryRun({ database: { all: async () => outageRows }, now: NOW });
+        const group = r.groups.find((entry) => entry.object_ids.includes(rid(60)));
+        assert.deepStrictEqual(group.object_ids, [rid(60), rid(61)], 'calibrated parts after an outage join from their own anchors');
+        assert.strictEqual(group.joins[0].gap_ms, 58000);
+        assert.strictEqual(group.broadcasts[0].media_ms, 2000, 'media duration is the sum of the parts, not the outage');
+        assert.ok(group.broadcasts[0].elapsed_ms >= 60000, 'the outage is in the elapsed capture span');
+        assert.ok(r.groups.every((entry) => !entry.object_ids.includes(rid(62))), 'an uncalibrated later part is unresolved');
+        assert.strictEqual(r.counts.skipped.unresolved_clock, 1);
+        assert.ok(r.groups.every((entry) => !entry.object_ids.includes(rid(63))), 'a capture after --now is outside_window');
+        assert.ok(r.groups.every((entry) => !entry.object_ids.includes(rid(64))), 'a capture after its part seal is unusable');
+        assert.ok(r.counts.skipped.outside_window >= 1 && r.counts.skipped.unusable_times >= 1);
+    }
+
+    // Explicit End ordering: an ended broadcast uses its immutable ended_at, not a later reconciliation changed_at;
+    // the explicit End stays between the candidates even when its changed_at is after --now.
+    {
+        const rowsExplicit = [
+            row('usr_explicit_end', rid(70), iso(at(10, 0)), { changed_at: iso(at(10, 0)), ended_at: iso(at(10, 0)),
+                from_ms: 0, to_ms: 1000, origin_ms: at(9, 55) }),
+            row('usr_explicit_end', rid(71), iso(at(10, 3)), { changed_at: iso(NOW + 3600000), ended_at: iso(at(10, 3)),
+                end_reason: 'creator_end', from_ms: 0, to_ms: 1000, origin_ms: at(9, 57) }),
+            row('usr_explicit_end', rid(72), iso(at(10, 6)), { changed_at: iso(at(10, 6)), ended_at: iso(at(10, 6)),
+                from_ms: 0, to_ms: 1000, origin_ms: at(9, 59) }),
+        ];
+        const r = await planMergeDryRun({ database: { all: async () => rowsExplicit }, now: NOW });
+        const first = r.groups.find((entry) => entry.object_ids.includes(rid(70)));
+        assert.deepStrictEqual(first.object_ids, [rid(70), rid(71)], 'the explicit End is the chain tail where it ended');
+        assert.ok(r.groups.every((entry) => !entry.object_ids.includes(rid(72))), 'no chain crosses the explicit End');
+    }
+
+    // Impossible dates are rejected, not normalised by Date.parse.
+    {
+        const badRows = [row('usr_bad_date', rid(73), '2026-02-30T10:00:00.000Z', { changed_at: '2026-02-30T10:00:00.000Z', ended_at: '2026-02-30T10:00:00.000Z' })];
+        const r = await planMergeDryRun({ database: { all: async () => badRows }, now: NOW });
+        assert.strictEqual(r.counts.eligible_broadcasts, 0);
+        assert.ok(r.counts.skipped.unusable_times >= 1 || r.counts.skipped.outside_window >= 1);
+    }
 
     // As-of upper bound and bounded scan/results.
     const futureReport = await planMergeDryRun({ database: { all: async () => [
@@ -362,5 +432,18 @@ const endToElapsed = (ms) => ms - CLOCK_BASE;
     const noZone = await runScript(script, ['--now', '2026-12-19T12:00:00', '--out', path.join(tmp, 'nozone.json')]);
     assert.strictEqual(noZone.code, 2, '--now requires a timezone-qualified RFC 3339 instant');
     assert.match(noZone.err, /timezone-qualified RFC 3339/);
-    console.log('broadcast merge dry run: verified shared capture clock, unresolved labelling, one chronology barriers, seal window, overlap rejection, epoch cap, gaps, bounds, private report, injected DB, REST/MCP and read-only script pass');
+    const impossibleNow = await runScript(script, ['--now', '2026-02-30T12:00:00Z', '--out', path.join(tmp, 'impossible.json')]);
+    assert.strictEqual(impossibleNow.code, 2, '--now rejects an impossible calendar date');
+    assert.match(impossibleNow.err, /timezone-qualified RFC 3339/);
+    // A real DB ended row whose changed_at was moved after --now by a later reconciliation still scans as-of by
+    // its immutable ended_at, and stays an explicit creator_end barrier.
+    const EXPLICIT_OWNER = 'usr_01JAB2C3D4E5F6G7H8J9K0MND4';
+    const explicitReal = await makeBroadcast({ owner: EXPLICIT_OWNER, endReason: 'creator_end', endAt: at(10, 0),
+        changedAt: iso(NOW + 3600000), endedAt: at(10, 0) });
+    const explicitReport = await planMergeDryRun({ database: db, owner: EXPLICIT_OWNER, now: NOW });
+    assert.strictEqual(explicitReport.counts.scanned_broadcasts, 1, 'an ended row with a later changed_at is still scanned');
+    assert.strictEqual(explicitReport.counts.eligible_broadcasts, 1);
+    assert.strictEqual(explicitReport.groups.length, 0, 'one broadcast forms no group');
+    assert.ok(explicitReal);
+    console.log('broadcast merge dry run: verified per-part capture anchors after outage, unresolved labelling, explicit End chronology, seal window, overlap rejection, epoch cap, gaps, bounds, timestamps, private report, injected DB, REST/MCP and read-only script pass');
 })().catch((err) => { console.error(err.stack || err); process.exit(1); });

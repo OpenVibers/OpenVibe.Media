@@ -24,12 +24,11 @@ const path = require('path');
     if (!Number.isInteger(days) || days < 1 || days > 90) usage('--days must be an integer 1-90');
     if (!Number.isInteger(gapMinutes) || gapMinutes < 1 || gapMinutes > 120) usage('--gap-minutes must be an integer 1-120');
     const nowArg = arg('now');
-    const RFC3339_TZ = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
-    const now = nowArg === null ? Date.now() : (RFC3339_TZ.test(nowArg) ? Date.parse(nowArg) : NaN);
-    if (!Number.isFinite(now)) usage('--now must be a timezone-qualified RFC 3339 instant');
 
     const database = require('../server/db/database');
-    const { planMergeDryRun, writeReport } = require('../server/broadcasts/merge-dry-run');
+    const { planMergeDryRun, writeReport, parseNowArg } = require('../server/broadcasts/merge-dry-run');
+    const now = nowArg === null ? Date.now() : parseNowArg(nowArg);
+    if (!Number.isFinite(now)) usage('--now must be a timezone-qualified RFC 3339 instant with a real calendar date');
     const text = (ms) => `${(Number(ms) / 1000).toFixed(1)} s`;
     // Read reports use a SELECT-only handle: no owner migrations, no direct migration URL, no writes.
     const reader = await database.openReadOnly();
