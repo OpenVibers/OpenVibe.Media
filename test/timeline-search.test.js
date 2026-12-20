@@ -19,7 +19,7 @@ const OBJECT = 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV';
     const one = await service.readRequest(OBJECT, { type: 'anonymous' }, { q: 'tunnel', kinds: 'sound,markers' });
     assert.deepEqual(one.matches.map((m) => m.kind), ['marker', 'sound']);
     const ranged = await service.readRequest(OBJECT, { type: 'anonymous' }, { q: 'tunnel', from: '6000', to: '30000' });
-    assert.deepEqual(ranged.matches.map((m) => m.kind), ['sound']);
+    assert.deepEqual(ranged.matches.map((m) => [m.kind, m.at_ms]), [['transcript', 6000], ['sound', 15000]]);
     const limited = await service.readRequest(OBJECT, { type: 'anonymous' }, { q: 'tunnel', limit: '1' });
     assert.equal(limited.matches.length, 1);
     assert.equal(limited.truncated, true);
@@ -35,6 +35,40 @@ const OBJECT = 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV';
     assert.equal(d.tracks.transcript.reason, 'transcript_disabled');
     assert.equal(d.matches.length, 1);
     await assert.rejects(() => service.readRequest(OBJECT, { type: 'anonymous' }, { q: 'a', from: '0', to: String(31 * 24 * 3600 * 1000) }), /30 days/);
+    let oversizeTranscriptCalls = 0;
+    const oversizeGuarded = createSearchService({ timeline, transcript: { async get() { oversizeTranscriptCalls++; return doc; } } });
+    await assert.rejects(() => oversizeGuarded.readRequest(OBJECT, { type: 'anonymous' }, { q: 'alice', from: '0', to: String(31 * 24 * 3600 * 1000) }), /30 days/);
+    assert.equal(oversizeTranscriptCalls, 0, 'oversized explicit range is refused before the transcript read');
+
+    const manyTermsService = createSearchService({ timeline, transcript: { async get() { return { duration_ms: 5000, segments: [{ start_ms: 0, end_ms: 5000, text: 'a b c d e f g h i j k l' }], sound_events: [] }; } } });
+    const manyTerms = await manyTermsService.readRequest(OBJECT, { type: 'anonymous' }, { q: 'a b c d e f g h i j k l m' });
+    assert.equal(manyTerms.matches.length, 0, 'the thirteenth distinct term is not silently ignored');
+
+    const crossService = createSearchService({
+        timeline: { async snapshot() { return { object_id: OBJECT, revision: 5, live_edge_ms: 20000, ranges: [{ from_ms: 0, to_ms: 20000 }], markers: [] }; } },
+        transcript: { async get() { return { duration_ms: 20000, segments: [{ start_ms: 1000, end_ms: 9000, text: 'crossing alice words' }], sound_events: [{ start_ms: 4000, end_ms: 12000, label: 'tunnel crossing music' }] }; } },
+    });
+    const crossSpeech = await crossService.readRequest(OBJECT, { type: 'anonymous' }, { q: 'alice', from: '5000', to: '15000' });
+    assert.deepEqual(crossSpeech.matches.map((m) => [m.kind, m.at_ms, m.end_ms]), [['transcript', 5000, 9000]], 'speech crossing the left bound is clipped into the window');
+    const crossSound = await crossService.readRequest(OBJECT, { type: 'anonymous' }, { q: 'tunnel', from: '5000', to: '15000' });
+    assert.deepEqual(crossSound.matches.map((m) => [m.kind, m.at_ms, m.end_ms]), [['sound', 5000, 12000]], 'sound crossing the left bound is clipped into the window');
+
+    const markerAt = (overrides) => createSearchService({ timeline: { async snapshot() { return { object_id: OBJECT, revision: 6, live_edge_ms: null, ranges: [], markers: [], ...overrides }; } }, transcript: null });
+    const zeroOnly = await markerAt({ markers: [{ at_ms: 0, kind: 'chapter', title: 'tunnel zero' }] }).readRequest(OBJECT, { type: 'anonymous' }, { q: 'tunnel', kinds: 'markers' });
+    assert.equal(zeroOnly.matches.length, 1, 'a sole marker at zero is included in the implicit range');
+    assert.equal(zeroOnly.to_ms, 1);
+    const finalEnd = await markerAt({ ranges: [{ from_ms: 0, to_ms: 60000 }], markers: [{ at_ms: 60000, kind: 'highlight', title: 'tunnel final' }] }).readRequest(OBJECT, { type: 'anonymous' }, { q: 'tunnel', kinds: 'markers' });
+    assert.equal(finalEnd.matches.length, 1, 'a final marker at the implicit end is included');
+    const far = await markerAt({ ranges: [{ from_ms: 0, to_ms: 60000 }], markers: [{ at_ms: 31 * 24 * 3600 * 1000, kind: 'highlight', title: 'tunnel far' }] }).readRequest(OBJECT, { type: 'anonymous' }, { q: 'tunnel', kinds: 'markers' });
+    assert.equal(far.matches.length, 0, 'a distant marker does not stretch the default range past 30 days');
+    assert.equal(far.to_ms, 60000);
+    const empty = await markerAt({}).readRequest(OBJECT, { type: 'anonymous' }, { q: 'tunnel' });
+    assert.deepEqual(empty.matches, [], 'an empty timeline searches as empty');
+    const markersOnly = await service.readRequest(OBJECT, { type: 'anonymous' }, { q: 'tunnel', kinds: 'markers' });
+    assert.equal(markersOnly.tracks.transcript.available, false, 'unqueried transcript is not reported available');
+    assert.equal(markersOnly.tracks.sound.available, false, 'unqueried sound is not reported available');
+    assert.equal(markersOnly.tracks.transcript.reason, 'not_requested');
+    assert.equal(markersOnly.tracks.markers.available, true);
     const app = express();
     app.use(createRoutes({ service, authenticate: async (req) => { if (req.get('Authorization') === 'Bearer bad') throw Object.assign(new Error('token'), { status: 401 }); if (req.get('X-Test-Actor') === 'denied') return { type: 'denied' }; return { type: 'anonymous' }; }, accessPrincipal: null }));
     const server = await new Promise((resolve) => { const s = http.createServer(app); s.listen(0, '127.0.0.1', () => resolve(s)); });

@@ -33,7 +33,7 @@ function parseQuery(query = {}) {
     const lim = limit == null ? 20 : limit;
     if (lim > 50) return { ok: false, detail: 'limit must be between 1 and 50' };
     if (from != null && to != null && to <= from) return { ok: false, detail: 'to must be greater than from' };
-    const terms = [...new Set(q.toLowerCase().split(/\s+/).filter(Boolean))].slice(0, 12);
+    const terms = [...new Set(q.toLowerCase().split(/\s+/).filter(Boolean))];
     if (!terms.length) return { ok: false, detail: 'q must be 1..120 characters' };
     return { ok: true, q, terms, kinds: rawKinds, limit: lim, fromMs: from, toMs: to };
 }
@@ -47,11 +47,17 @@ function createSearchService({ timeline, transcript = null } = {}) {
     async function read(objectId, actor, query = {}, options = {}) {
         const p = parseQuery(query);
         if (!p.ok) throw Object.assign(new Error(p.detail), { status: 400, code: 'timeline.invalid_query' });
+        if (p.toMs != null && p.toMs - (p.fromMs ?? 0) > MAX_SPAN_MS) throw Object.assign(new Error('Search range must be 0..30 days'), { status: 400, code: 'timeline.invalid_query' });
         if (!timeline || typeof timeline.snapshot !== 'function') throw Object.assign(new Error('Timeline unavailable'), { status: 503 });
         const snapshot = await timeline.snapshot(objectId, actor);
         const ranges = Array.isArray(snapshot.ranges) ? snapshot.ranges : [];
         const markers = Array.isArray(snapshot.markers) ? snapshot.markers : [];
-        const rangeEnd = Math.max(0, ...ranges.map((r) => Number(r.to_ms) || 0), ...markers.map((m) => Number(m.at_ms) || 0), Number(snapshot.live_edge_ms) || 0);
+        const rangeEnd = Math.max(0, ...ranges.map((r) => Number(r.to_ms) || 0), Number(snapshot.live_edge_ms) || 0);
+        let markerMax = null;
+        for (const m of markers) {
+            const at = Number(m && m.at_ms);
+            if (Number.isFinite(at) && at >= 0 && (markerMax == null || at > markerMax)) markerMax = at;
+        }
         let doc = null, transcriptState = transcript ? 'unavailable' : 'disabled';
         if (transcript && p.kinds.some((k) => k === 'transcript' || k === 'sound')) {
             try {
@@ -59,42 +65,56 @@ function createSearchService({ timeline, transcript = null } = {}) {
                 transcriptState = 'ok';
             } catch (err) { transcriptState = err && err.status === 404 ? 'missing' : 'unavailable'; }
         } else if (transcript && !p.kinds.some((k) => k === 'transcript' || k === 'sound')) transcriptState = 'ok';
-        const spanEnd = rangeEnd || Math.max(0, Number(doc && doc.duration_ms) || 0);
+        const docDuration = Math.max(0, Number(doc && doc.duration_ms) || 0);
+        const timelineEnd = rangeEnd || docDuration;
         const fromMs = p.fromMs ?? 0;
-        const toMs = p.toMs ?? spanEnd;
+        let defaultEnd = timelineEnd;
+        if (markerMax != null) {
+            const withMarker = Math.min(Number.MAX_SAFE_INTEGER, markerMax + 1);
+            if (withMarker - fromMs <= MAX_SPAN_MS) defaultEnd = Math.max(defaultEnd, withMarker);
+            else if (!timelineEnd) defaultEnd = fromMs + MAX_SPAN_MS;
+        }
+        const toMs = p.toMs ?? defaultEnd;
         if (fromMs < 0 || toMs < fromMs || toMs - fromMs > MAX_SPAN_MS) throw Object.assign(new Error('Search range must be 0..30 days'), { status: 400, code: 'timeline.invalid_query' });
-        const inRange = (a, b) => a >= fromMs && a < toMs && (b == null || b >= fromMs);
+        const overlaps = (a, b) => Number.isFinite(a) && Number.isFinite(b) && b > fromMs && a < toMs;
         const matches = [];
         const okDoc = transcriptState === 'ok' && doc;
         if (okDoc && p.kinds.includes('transcript')) {
             for (const s of (doc.segments || [])) {
                 const a = Number(s.start_ms), b = Number(s.end_ms);
-                if (!Number.isFinite(a) || !Number.isFinite(b) || !inRange(a, b) || !matchesAll(s.text, p.terms)) continue;
+                if (!overlaps(a, b) || !matchesAll(s.text, p.terms)) continue;
                 matches.push({ kind: 'transcript', at_ms: Math.max(a, fromMs), end_ms: Math.min(b, toMs), text: clean(s.text) });
             }
         }
         if (okDoc && p.kinds.includes('sound')) {
             for (const e of (doc.sound_events || doc.events || [])) {
                 const a = Number(e.start_ms ?? e.start), b = Number(e.end_ms ?? e.end);
-                if (!Number.isFinite(a) || !Number.isFinite(b) || !inRange(a, b) || !matchesAll(e.label, p.terms)) continue;
+                if (!overlaps(a, b) || !matchesAll(e.label, p.terms)) continue;
                 matches.push({ kind: 'sound', at_ms: Math.max(a, fromMs), end_ms: Math.min(b, toMs), label: clean(e.label) });
             }
         }
         if (p.kinds.includes('markers')) {
             for (const m of markers) {
                 const at = Number(m.at_ms);
-                if (!Number.isFinite(at) || !inRange(at) || !matchesAll(`${m.kind || ''} ${m.label || ''} ${m.title || ''}`, p.terms)) continue;
+                if (!Number.isFinite(at) || at < fromMs || at >= toMs || !matchesAll(`${m.kind || ''} ${m.label || ''} ${m.title || ''}`, p.terms)) continue;
                 matches.push({ kind: 'marker', at_ms: at, marker_kind: m.kind || null, ...(m.label ? { label: clean(m.label) } : {}), ...(m.title ? { title: clean(m.title) } : {}) });
             }
         }
         matches.sort((a, b) => a.at_ms - b.at_ms || a.kind.localeCompare(b.kind) || String(a.text || a.label || a.title || '').localeCompare(String(b.text || b.label || b.title || '')));
         const limited = matches.slice(0, p.limit);
         const reason = transcriptState === 'disabled' ? 'transcript_disabled' : transcriptState === 'missing' ? 'transcript_missing' : 'transcript_unavailable';
+        const queried = (kind) => p.kinds.includes(kind);
+        const track = (kind) => {
+            const available = transcriptState === 'ok' && queried(kind);
+            if (available) return { available: true };
+            if (transcriptState !== 'ok') return { available: false, reason };
+            return { available: false, reason: 'not_requested' };
+        };
         return {
             object_id: snapshot.object_id, revision: snapshot.revision, query: p.q, from_ms: fromMs, to_ms: toMs,
             tracks: {
-                transcript: { available: transcriptState === 'ok', ...(transcriptState === 'ok' ? {} : { reason }) },
-                sound: { available: transcriptState === 'ok', ...(transcriptState === 'ok' ? {} : { reason }) },
+                transcript: track('transcript'),
+                sound: track('sound'),
                 markers: { available: true },
             },
             matches: limited, truncated: matches.length > limited.length,
