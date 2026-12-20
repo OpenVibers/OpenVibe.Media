@@ -70,9 +70,11 @@ async function present(rec, { derive: deriveOpt } = {}) {
     });
     const obj = await model.getObject(rec.object_id);
     const derive = deriveOpt === true || (deriveOpt === undefined && model.parseJson(obj?.metadata, {}).timeline_v1 !== true);
-    // derive === false is a plain lookup (caption/source-plan reads): no HLS discovery at all, so the read can
-    // never queue object.cmaf/rendition derivation jobs (joinedRows/discoveryForObject queue per uncut part).
-    const hls = derive === false ? null : await require('../objects/hls').discoveryForObject(obj, { derive }).catch(() => null);
+    // derive === false is a plain lookup (caption/source-plan reads): discovery still answers the playlist
+    // for an already-cut recording, but with derive off it queues nothing (joinedRows/discoveryForObject
+    // only derive — object.cmaf/rendition jobs per uncut part — when derive is on). Playback reads by key
+    // or id keep their exact prior discovery behaviour.
+    const hls = await require('../objects/hls').discoveryForObject(obj, { derive }).catch(() => null);
     return {
         id: rec.object_id, key: rec.group_key, state: rec.state, duration_ms: at, duration_seconds: Math.round(at / 1000),
         vod_id: out.length ? out[0].vod_id : null, parts: out, ...(hls || {}),
