@@ -20,12 +20,19 @@ const MAX_ROWS = 5000;
 const MAX_ORIGINS = 30;
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T/;
 
+function intNum(v, { min = 0 } = {}) {
+    if (v == null || v === '' || typeof v === 'boolean') return null;
+    if (typeof v === 'string' && !/^-?\d+$/.test(v.trim())) return null;
+    const n = Number(v);
+    if (!Number.isFinite(n) || !Number.isInteger(n) || n < min) return null;
+    return n;
+}
 function num(v, { min = 0 } = {}) {
     if (v == null || v === '' || typeof v === 'boolean') return null;
     const n = Number(v);
     return Number.isFinite(n) && n >= min ? n : null;
 }
-const round = (n, digits = 4) => Math.round(n * 10 ** digits) / 10 ** digits;
+const round = (n, digits = 4) => Number.isFinite(n) ? Math.round(n * 10 ** digits) / 10 ** digits : null;
 const hours = (ms) => ms / 3_600_000;
 function percentile(values, p) {
     const sorted = values.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
@@ -37,7 +44,7 @@ function emptyBucket() {
     return {
         streams: 0, media_ms: 0, expected: 0, kept: 0, bytes: 0,
         cpu_ms: 0, cpu_kept: 0, cpu_rows: 0,
-        deduped: 0, dedupe_rows: 0,
+        deduped: 0, dedupe_rows: 0, dedupe_kept: 0,
         coverages: [],
     };
 }
@@ -50,13 +57,13 @@ function addValid(bucket, row, v) {
     bucket.bytes += v.bytes;
     bucket.coverages.push(round(v.kept / v.expected, 6));
     if (v.cpu != null) { bucket.cpu_ms += v.cpu; bucket.cpu_kept += v.kept; bucket.cpu_rows++; }
-    if (v.deduped != null) { bucket.deduped += v.deduped; bucket.dedupe_rows++; }
+    if (v.deduped != null) { bucket.deduped += v.deduped; bucket.dedupe_rows++; bucket.dedupe_kept += v.kept; }
 }
 
 function view(bucket) {
     const mediaHours = bucket.media_ms > 0 ? hours(bucket.media_ms) : 0;
     const hasKept = bucket.streams > 0;
-    const dedupeBase = bucket.dedupe_rows ? bucket.kept + bucket.deduped : 0;
+    const dedupeBase = bucket.dedupe_rows ? bucket.dedupe_kept + bucket.deduped : 0;
     return {
         streams: bucket.streams,
         media_hours: hasKept ? round(mediaHours, 4) : null,
@@ -70,6 +77,7 @@ function view(bucket) {
         bytes: hasKept ? bucket.bytes : null,
         bytes_per_stream_hour: mediaHours > 0 ? round(bucket.bytes / mediaHours, 0) : null,
         cpu_ms_per_frame: bucket.cpu_rows > 0 && bucket.cpu_kept > 0 ? round(bucket.cpu_ms / bucket.cpu_kept, 3) : null,
+        cpu_ms_per_stream_hour: bucket.cpu_rows > 0 && mediaHours > 0 ? round(bucket.cpu_ms / mediaHours, 3) : null,
         deduped_frames: bucket.dedupe_rows > 0 ? bucket.deduped : null,
         dedupe_ratio: bucket.dedupe_rows > 0 && dedupeBase > 0 ? round(bucket.deduped / dedupeBase, 4) : null,
     };
@@ -84,17 +92,19 @@ function frameCoverageBenchmark(rows) {
     for (const row of rows) {
         if (!row || typeof row !== 'object') { skipped++; continue; }
         const media = num(row.media_ms, { min: 1 });
-        const expected = num(row.expected_frames, { min: 1 });
-        const kept = num(row.kept_frames, { min: 0 });
-        const bytes = num(row.bytes, { min: 0 });
-        const cpu = row.cpu_ms == null ? null : num(row.cpu_ms, { min: 0 });
-        const deduped = row.deduped_frames == null ? null : num(row.deduped_frames, { min: 0 });
+        const expected = intNum(row.expected_frames, { min: 1 });
+        const kept = intNum(row.kept_frames, { min: 0 });
+        const bytes = intNum(row.bytes, { min: 0 });
+        const cpu = row.cpu_ms == null ? null : intNum(row.cpu_ms, { min: 0 });
+        const deduped = row.deduped_frames == null ? null : intNum(row.deduped_frames, { min: 0 });
         if (media == null || expected == null || kept == null || bytes == null
             || (row.cpu_ms != null && cpu == null) || (row.deduped_frames != null && deduped == null)
             || kept > expected) { skipped++; continue; }
         const v = { media, expected, kept, bytes, cpu, deduped };
         addValid(total, row, v);
-        const origin = String(row.origin || 'unknown').slice(0, 40);
+        const rawOrigin = row.origin;
+        if (rawOrigin != null && typeof rawOrigin !== 'string') { skipped++; continue; }
+        const origin = String(rawOrigin || 'unknown').trim().slice(0, 40) || 'unknown';
         if (!origins.has(origin)) {
             if (origins.size >= MAX_ORIGINS) continue;
             origins.set(origin, emptyBucket());
