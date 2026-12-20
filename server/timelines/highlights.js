@@ -40,6 +40,39 @@ function momentId(objectId, fromMs, toMs) {
     return 'hl_' + crypto.createHash('sha256').update(`${objectId}:${fromMs}:${toMs}`).digest('hex').slice(0, 20);
 }
 
+function rangeShape(snapshot) {
+    const ranges = Array.isArray(snapshot && snapshot.ranges) ? snapshot.ranges : [];
+    return ranges.map((r) => [Number(r.from_ms), Number(r.to_ms), Array.isArray(r.sources) ? r.sources.join(',') : ''])
+        .filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && b > a)
+        .sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+}
+
+function gapShape(snapshot) {
+    const gaps = Array.isArray(snapshot && snapshot.gaps) ? snapshot.gaps : [];
+    return gaps.map((g) => [Number(g.from_ms), Number(g.to_ms)])
+        .filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && b > a)
+        .sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+}
+
+function compatibleSource(before, after) {
+    if (!before || !after) return false;
+    if (before.object_id && after.object_id && before.object_id !== after.object_id) return false;
+    const ar = rangeShape(before), br = rangeShape(after);
+    if (ar.length) {
+        if (br.length < ar.length) return false;
+        for (let i = 0; i < ar.length; i++) {
+            const [af, at, as] = ar[i], [bf, bt, bs] = br[i];
+            if (af !== bf || (as && bs && as !== bs)) return false;
+            if (i < ar.length - 1 ? bt !== at : bt < at) return false;
+        }
+    }
+    const ag = gapShape(before), bg = gapShape(after);
+    for (const [ga, gb] of ag) {
+        if (!bg.some(([a, b]) => a === ga && b === gb)) return false;
+    }
+    return true;
+}
+
 const SUBJECT = /^(usr|gst)_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 function invalid(detail) {
@@ -112,6 +145,7 @@ function createHighlightsService({ timeline, transcript = null, resolveId = reso
         }
         if (!timeline || typeof timeline.snapshot !== 'function') throw Object.assign(new Error('Timeline unavailable'), { status: 503 });
         let snapshot = await timeline.snapshot(objectId, actor);
+        const initialSnapshot = snapshot;
         const initialObjectId = snapshot && snapshot.object_id;
         const requestedId = options.requestedId != null ? options.requestedId : objectId;
         let doc = null, transcriptState = transcript ? 'unavailable' : 'disabled';
@@ -120,19 +154,25 @@ function createHighlightsService({ timeline, transcript = null, resolveId = reso
                 doc = await transcript.get(snapshot.object_id, options.transcriptPrincipal || actor, { authorization: options.authorization || null, viewer: options.viewer || null });
                 transcriptState = 'ok';
             } catch (err) { transcriptState = err && err.status === 404 ? 'missing' : 'unavailable'; }
-            // Revalidate the requested alias and object after the transcript await; valid appends, recuts and
-            // marker-only updates on the same object use the refreshed snapshot and its playable ranges/markers.
-            const resolvedNow = await resolveId(requestedId);
-            if (!initialObjectId || resolvedNow !== initialObjectId) {
-                throw Object.assign(new Error('Timeline media changed during the read'), { status: 404 });
-            }
-            snapshot = await timeline.snapshot(resolvedNow, actor);
-            if (!snapshot || snapshot.object_id !== initialObjectId) {
-                throw Object.assign(new Error('Timeline media changed during the read'), { status: 404 });
-            }
-            if (doc && typeof doc.object_id === 'string' && doc.object_id !== initialObjectId) {
-                throw Object.assign(new Error('Transcript belongs to another object'), { status: 404 });
-            }
+        }
+        // Recheck alias, access and the source cut after the last read, including transcripts-off paths. Compatible
+        // appends and marker-only edits stay valid; a recut or alias remap is refused.
+        const resolvedNow = await resolveId(requestedId);
+        if (!initialObjectId || resolvedNow !== initialObjectId) {
+            throw Object.assign(new Error('Timeline media changed during the read'), { status: 404 });
+        }
+        snapshot = await timeline.snapshot(resolvedNow, actor);
+        if (!snapshot || snapshot.object_id !== initialObjectId) {
+            throw Object.assign(new Error('Timeline media changed during the read'), { status: 404 });
+        }
+        if ((await resolveId(requestedId)) !== initialObjectId) {
+            throw Object.assign(new Error('Timeline media changed during the read'), { status: 404 });
+        }
+        if (!compatibleSource(initialSnapshot, snapshot)) {
+            throw Object.assign(new Error('Timeline media changed during the read'), { status: 404 });
+        }
+        if (doc && typeof doc.object_id === 'string' && doc.object_id !== initialObjectId) {
+            throw Object.assign(new Error('Transcript belongs to another object'), { status: 404 });
         }
         const ranges = Array.isArray(snapshot.ranges) ? snapshot.ranges : [];
         const gaps = Array.isArray(snapshot.gaps) ? snapshot.gaps : [];
@@ -186,10 +226,23 @@ function createHighlightsService({ timeline, transcript = null, resolveId = reso
             const rangeLen = rEnd - rStart;
             const winLen = Math.min(effectiveWindowMs, rangeLen);
             if (winLen <= 0) continue;
-            const starts = [];
             const lastStart = rEnd - winLen;
-            for (let st = rStart; st <= lastStart; st += bucketMs) starts.push(st);
-            if (starts.length === 0 || starts[starts.length - 1] !== lastStart) starts.push(lastStart);
+            const starts = new Set();
+            const add = (value) => {
+                const v = Number(value);
+                if (Number.isFinite(v)) starts.add(Math.max(rStart, Math.min(lastStart, v)));
+            };
+            for (let st = rStart; st <= lastStart; st += bucketMs) add(st);
+            add(lastStart);
+            for (let i = lowerBound(markerAt, rStart); i < markerAt.length && markerAt[i] < rEnd; i++) add(markerAt[i]);
+            if (okDoc) {
+                for (let i = lowerBound(soundOnsets, rStart); i < soundOnsets.length && soundOnsets[i] < rEnd; i++) add(soundOnsets[i]);
+                for (const [a, b] of speechIntervals) {
+                    if (b <= rStart || a >= rEnd) continue;
+                    add(a);
+                    add(b - winLen);
+                }
+            }
             for (const s of starts) {
                 const e = s + winLen;
                 const speechMs = okDoc ? overlapMs(speechIntervals, s, e) : 0;
@@ -210,6 +263,7 @@ function createHighlightsService({ timeline, transcript = null, resolveId = reso
             }
         }
         candidates.sort((a, b) => b.score - a.score || a.from_ms - b.from_ms || a.to_ms - b.to_ms);
+        if (candidates.length > MAX_BUCKETS) candidates.length = MAX_BUCKETS;
         const picked = [];
         for (const c of candidates) {
             if (picked.length >= parsed.limit) break;
@@ -230,6 +284,9 @@ function createHighlightsService({ timeline, transcript = null, resolveId = reso
         };
     }
     async function readRequest(objectId, actor, query = {}, options = {}) {
+        const parsed = parseQuery(query);
+        if (!parsed.ok) throw invalid(parsed.detail);
+        if (parsed.toMs != null && parsed.toMs - (parsed.fromMs ?? 0) > MAX_SPAN_MS) throw invalid('Highlight window is longer than 30 days');
         const resolved = await resolveId(objectId);
         return read(resolved, actor, query, { ...options, requestedId: objectId });
     }

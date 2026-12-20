@@ -185,9 +185,11 @@ function normalise(tx) {
 function sliceWindow(segments, events, fromMs, toMs) {
     const cut = (list, textKey) => list.map((x) => {
         if (x.end_ms <= fromMs || x.start_ms >= toMs) return null;
+        const clipped = x.start_ms < fromMs;
         const start_ms = Math.max(0, x.start_ms - fromMs), end_ms = Math.min(toMs, x.end_ms) - fromMs;
         if (end_ms <= start_ms) return null;
-        return { ...x, start_ms, end_ms, ...(textKey ? { text: String(x[textKey]).trim() } : {}) };
+        return { ...x, start_ms, end_ms, ...(textKey ? { text: String(x[textKey]).trim() } : {}),
+            ...(textKey && textKey !== 'text' && clipped ? { clipped: true } : {}) };
     }).filter(Boolean);
     return { segments: cut(segments, 'text'), events: cut(events, 'label') };
 }

@@ -111,27 +111,55 @@ const DENIED = 'med_01ARZ3NDEKTSV4RRFFQ69G5FAW';
     assert.equal(clipSound.moments[0].score, 6);
     assert.deepEqual(clipSound.moments[0].reasons, ['1 sound event']);
 
-    // Known explicit spans over 30 days are rejected before any timeline or transcript read.
-    let hiSnaps = 0, hiTranscripts = 0;
-    const guardedHighlights = createHighlightsService({ timeline: { async snapshot() { hiSnaps++; return snap; } }, transcript: { async get() { hiTranscripts++; return doc; } } });
+    // Known explicit spans over 30 days are rejected before any timeline, alias or transcript read.
+    let hiSnaps = 0, hiTranscripts = 0, hiAliases = 0;
+    const guardedHighlights = createHighlightsService({ timeline: { async snapshot() { hiSnaps++; return snap; } }, transcript: { async get() { hiTranscripts++; return doc; } }, resolveId: async () => { hiAliases++; return OBJECT; } });
     await assert.rejects(() => guardedHighlights.readRequest(OBJECT, { type: 'anonymous' }, { from: '0', to: String(31 * 24 * 3600 * 1000) }), /30 days/);
-    assert.equal(hiSnaps, 0); assert.equal(hiTranscripts, 0);
+    assert.equal(hiSnaps, 0); assert.equal(hiTranscripts, 0); assert.equal(hiAliases, 0);
 
-    // Revalidation after transcript read: alias remap/withdrawal reject; recut markers and shortened window refresh.
+    // Revalidation after transcript read: alias remap/withdrawal reject; compatible appends and marker edits refresh.
     let mapCount = 0;
     const remapHighlights = createHighlightsService({ timeline: { async snapshot(id) { return { ...snap, object_id: id }; } }, transcript: { async get() { return doc; } },
         resolveId: async () => (mapCount++ === 0 ? OBJECT : DENIED) });
     await assert.rejects(() => remapHighlights.readRequest(OBJECT, { type: 'anonymous' }, { window_ms: '10000' }), (e) => e.status === 404);
-    let snapCount = 0;
-    const withdrawnHighlights = createHighlightsService({ timeline: { async snapshot() { snapCount++; if (snapCount > 1) throw Object.assign(new Error('gone'), { status: 404 }); return snap; } }, transcript: { async get() { return doc; } } });
-    await assert.rejects(() => withdrawnHighlights.readRequest(OBJECT, { type: 'anonymous' }, { window_ms: '10000' }), (e) => e.status === 404);
+    let finalAliasCount = 0;
+    const finalRemap = createHighlightsService({ timeline, transcript: { async get() { return doc; } },
+        resolveId: async () => (++finalAliasCount === 3 ? DENIED : OBJECT) });
+    await assert.rejects(() => finalRemap.readRequest(OBJECT, { type: 'anonymous' }, { window_ms: '10000' }), (e) => e.status === 404, 'alias remap after the final snapshot is refused');
+    let noTranscriptSnaps = 0;
+    const noTranscriptWithdrawn = createHighlightsService({ timeline: { async snapshot() { noTranscriptSnaps++; if (noTranscriptSnaps > 1) throw Object.assign(new Error('gone'), { status: 404 }); return snap; } }, transcript: null });
+    await assert.rejects(() => noTranscriptWithdrawn.readRequest(OBJECT, { type: 'anonymous' }, { window_ms: '10000' }), (e) => e.status === 404, 'transcripts-off reads still recheck access');
     let recutStage = 0;
     const recutTimeline = { async snapshot() { recutStage++; return recutStage === 1 ? snap : { ...snap, revision: 13, markers: [{ at_ms: 35000, kind: 'highlight', id: 'h1' }] }; } };
     const recutOut = await createHighlightsService({ timeline: recutTimeline, transcript: { async get() { return doc; } } })
         .readRequest(OBJECT, { type: 'anonymous' }, { window_ms: '10000', limit: '1' });
     assert.equal(recutOut.revision, 13);
     assert.equal(recutOut.moments[0].from_ms, 30000);
-    const shortenedTimeline = { async snapshot() { return recutStage === 0 ? (recutStage++, snap) : { ...snap, revision: 14, ranges: [{ from_ms: 0, to_ms: 10000 }], live_edge_ms: 10000, markers: [] }; } };
+    let shortRecutStage = 0;
+    const shortRecut = { async snapshot() { return shortRecutStage++ === 0 ? snap : { ...snap, revision: 14, ranges: [{ from_ms: 0, to_ms: 10000, sources: ['disk'] }], live_edge_ms: 10000, markers: [] }; } };
+    await assert.rejects(() => createHighlightsService({ timeline: shortRecut, transcript: { async get() { return doc; } } })
+        .readRequest(OBJECT, { type: 'anonymous' }, { window_ms: '10000', limit: '1' }), (e) => e.status === 404, 'shorter recut after the transcript read is refused');
+    let sameDurStage = 0;
+    const sameDurTimeline = { async snapshot() { return sameDurStage++ === 0 ? snap : { ...snap, revision: 15, ranges: [{ from_ms: 1000, to_ms: 61000, sources: ['disk'] }], live_edge_ms: 61000, markers: [] }; } };
+    await assert.rejects(() => createHighlightsService({ timeline: sameDurTimeline, transcript: { async get() { return doc; } } })
+        .readRequest(OBJECT, { type: 'anonymous' }, { window_ms: '10000', limit: '1' }), (e) => e.status === 404, 'same-duration recut after the transcript read is refused');
+    let appendStage = 0;
+    const appendTimeline = { async snapshot() { return appendStage++ === 0 ? snap : { ...snap, revision: 16, ranges: [{ from_ms: 0, to_ms: 90000, sources: ['disk'] }], live_edge_ms: 90000 }; } };
+    const appendedOut = await createHighlightsService({ timeline: appendTimeline, transcript: { async get() { return doc; } } })
+        .readRequest(OBJECT, { type: 'anonymous' }, { window_ms: '10000', limit: '1' });
+    assert.equal(appendedOut.revision, 16);
+    assert.equal(appendedOut.to_ms, 90000);
+    const longTimeline = { async snapshot() { return { object_id: OBJECT, revision: 3, ranges: [{ from_ms: 0, to_ms: 30 * 24 * 3600 * 1000 }], gaps: [], markers: [{ at_ms: 36 * 60 * 1000, kind: 'chapter', id: 'mid' }], live_edge_ms: 30 * 24 * 3600 * 1000 }; } };
+    const longOut = await createHighlightsService({ timeline: longTimeline, transcript: null })
+        .readRequest(OBJECT, { type: 'anonymous' }, { window_ms: '5000', limit: '1' });
+    assert.deepEqual([longOut.moments[0].from_ms, longOut.moments[0].to_ms], [36 * 60 * 1000, 36 * 60 * 1000 + 5000], 'a real 5s moment between coarse sample starts is found');
+    const fragmentedRanges = Array.from({ length: 700 }, (_, i) => ({ from_ms: i * 3000, to_ms: i * 3000 + 1000, sources: ['disk'] }));
+    const fragmentedTimeline = { async snapshot() { return { object_id: OBJECT, revision: 4, ranges: fragmentedRanges, gaps: [], markers: [{ at_ms: 699 * 3000 + 500, kind: 'chapter', id: 'tail' }], live_edge_ms: 700 * 3000 }; } };
+    const fragmentedOut = await createHighlightsService({ timeline: fragmentedTimeline, transcript: null })
+        .readRequest(OBJECT, { type: 'anonymous' }, { window_ms: '5000', limit: '1' });
+    assert.equal(fragmentedOut.moments.length, 1);
+    assert.equal(fragmentedOut.moments[0].score, 10);
+    const shortenedTimeline = { async snapshot() { return { ...snap, revision: 17, ranges: [{ from_ms: 0, to_ms: 10000, sources: ['disk'] }], live_edge_ms: 10000, markers: [] }; } };
     const shortOut = await createHighlightsService({ timeline: shortenedTimeline, transcript: { async get() { return { duration_ms: 60000, segments: [{ start_ms: 0, end_ms: 60000 }], sound_events: [] }; } } })
         .readRequest(OBJECT, { type: 'anonymous' }, { window_ms: '10000', limit: '1' });
     assert.equal(shortOut.to_ms, 10000);
