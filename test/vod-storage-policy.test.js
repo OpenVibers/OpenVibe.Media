@@ -22,18 +22,12 @@ const assert = require('assert');
     const disk = (usePct, freeGb, totalGb = 96) => ({ total: totalGb * GB, used: (totalGb - freeGb) * GB, available: freeGb * GB, usePct, mount: '/' });
 
     // ── Candidate selection: only rows with a real, non-quarantined local file ──
-    // A database of its own with just the columns the rule reads (PGlite).
-    // The runner's migrated database (test/helpers/pg-preload.mjs, already open for the tier inits above):
-    // a TEMP vods shadows the real one for this session, so no second PGlite boots (~3.5 s saved).
-    // Under the pg test store connections rotate, so temp tables are unsafe there: keep the own database.
-    const pgStore = process.env.MEDIA_TEST_STORE === 'pg';
-    const db = pgStore ? require('openvibe-sdk/db').createDb({ pglite: true, service: 'policy-test' }) : require('../server/db/database').getDb();
-    await db.exec(`CREATE ${pgStore ? '' : 'TEMP '}TABLE vods (
-        id bigint PRIMARY KEY, file_path text, file_size bigint, storage_provider text,
-        is_recording bigint, health_status text, view_count bigint, last_accessed_at text,
-        created_at text DEFAULT to_char((now() AT TIME ZONE 'UTC') - interval '2 days', 'YYYY-MM-DD HH24:MI:SS')
-    )`);
-    const ins = db.prepare('INSERT INTO vods (id, file_path, file_size, storage_provider, is_recording, health_status) VALUES (?, ?, ?, ?, ?, ?) RETURNING id');
+    // The test already has a migrated Media fixture for the revisioned policies (the runner's database,
+    // test/helpers/pg-preload.mjs — no second PostgreSQL/PGlite boots for this file).
+    // Exercise the exact query against its actual VOD schema, not a shadow table.
+    const db = require('../server/db/database').getDb();
+    const ins = db.prepare(`INSERT INTO vods (id, file_path, file_size, storage_provider, is_recording, health_status, created_at)
+        OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?, ?, ?, datetime('now', '-2 days')) RETURNING id`);
     await ins.run(1, '/data/vods/real-a.mp4', 15 * GB, 'local', 0, 'ok');          // real recording
     await ins.run(2, '/data/vods/real-b.webm', 2 * GB, null, 0, null);              // real, provider/health NULL (legacy rows)
     await ins.run(3, null, 0, 'local', 0, null);                                    // ghost: never got a file
