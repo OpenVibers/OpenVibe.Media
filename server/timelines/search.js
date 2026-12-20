@@ -50,13 +50,14 @@ function createSearchService({ timeline, transcript = null } = {}) {
         if (p.toMs != null && p.toMs - (p.fromMs ?? 0) > MAX_SPAN_MS) throw Object.assign(new Error('Search range must be 0..30 days'), { status: 400, code: 'timeline.invalid_query' });
         if (!timeline || typeof timeline.snapshot !== 'function') throw Object.assign(new Error('Timeline unavailable'), { status: 503 });
         const snapshot = await timeline.snapshot(objectId, actor);
+        const fromMs = p.fromMs ?? 0;
         const ranges = Array.isArray(snapshot.ranges) ? snapshot.ranges : [];
         const markers = Array.isArray(snapshot.markers) ? snapshot.markers : [];
         const rangeEnd = Math.max(0, ...ranges.map((r) => Number(r.to_ms) || 0), Number(snapshot.live_edge_ms) || 0);
         let markerMax = null;
         for (const m of markers) {
             const at = Number(m && m.at_ms);
-            if (Number.isFinite(at) && at >= 0 && (markerMax == null || at > markerMax)) markerMax = at;
+            if (Number.isFinite(at) && at >= fromMs && at - fromMs < MAX_SPAN_MS && (markerMax == null || at > markerMax)) markerMax = at;
         }
         let doc = null, transcriptState = transcript ? 'unavailable' : 'disabled';
         if (transcript && p.kinds.some((k) => k === 'transcript' || k === 'sound')) {
@@ -67,14 +68,13 @@ function createSearchService({ timeline, transcript = null } = {}) {
         } else if (transcript && !p.kinds.some((k) => k === 'transcript' || k === 'sound')) transcriptState = 'ok';
         const docDuration = Math.max(0, Number(doc && doc.duration_ms) || 0);
         const timelineEnd = rangeEnd || docDuration;
-        const fromMs = p.fromMs ?? 0;
         let defaultEnd = timelineEnd;
         if (markerMax != null) {
             const withMarker = Math.min(Number.MAX_SAFE_INTEGER, markerMax + 1);
-            if (withMarker - fromMs <= MAX_SPAN_MS) defaultEnd = Math.max(defaultEnd, withMarker);
-            else if (!timelineEnd) defaultEnd = fromMs + MAX_SPAN_MS;
+            defaultEnd = Math.max(defaultEnd, withMarker);
         }
-        const toMs = p.toMs ?? defaultEnd;
+        let toMs = p.toMs != null ? p.toMs : defaultEnd;
+        if (p.toMs == null && !timelineEnd && markerMax == null) toMs = fromMs;
         if (fromMs < 0 || toMs < fromMs || toMs - fromMs > MAX_SPAN_MS) throw Object.assign(new Error('Search range must be 0..30 days'), { status: 400, code: 'timeline.invalid_query' });
         const overlaps = (a, b) => Number.isFinite(a) && Number.isFinite(b) && b > fromMs && a < toMs;
         const matches = [];
