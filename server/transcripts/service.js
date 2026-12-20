@@ -46,20 +46,24 @@ function cleanLanguage(value) {
 
 /**
  * Read a JSON answer with a hard byte cap before parsing. A streamed web Response is cut off and cancelled as soon
- * as it exceeds the cap; plain text() and minimal json()-only test fakes remain supported.
+ * as it exceeds the cap; plain text() and minimal json()-only test fakes remain supported. Returns the parsed value
+ * and the bytes actually read/estimated so callers can share one budget across several responses.
  */
-async function readBoundedJson(res, maxBytes) {
+async function readBoundedJsonBytes(res, maxBytes, label = 'Translation response') {
+    const tooLarge = () => new Error(`${label} is too large`);
     const declared = res && res.headers && typeof res.headers.get === 'function' ? Number(res.headers.get('content-length')) : NaN;
     if (Number.isFinite(declared) && declared > maxBytes) {
         try {
             const cancelled = res.body && typeof res.body.cancel === 'function' ? res.body.cancel() : null;
             if (cancelled && typeof cancelled.catch === 'function') cancelled.catch(() => { /* gone */ });
         } catch { /* gone */ }
-        throw new Error('Translation response is too large');
+        throw tooLarge();
     }
     const parse = (text) => {
-        if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > maxBytes) throw new Error('Translation response is too large');
-        return JSON.parse(text);
+        if (typeof text !== 'string') throw tooLarge();
+        const bytes = Buffer.byteLength(text, 'utf8');
+        if (bytes > maxBytes) throw tooLarge();
+        return { value: JSON.parse(text), bytes };
     };
     const stream = res && res.body;
     if (stream && typeof stream.getReader === 'function') {
@@ -80,15 +84,50 @@ async function readBoundedJson(res, maxBytes) {
                     const cancelled = typeof reader.cancel === 'function' ? reader.cancel() : null;
                     if (cancelled && typeof cancelled.catch === 'function') cancelled.catch(() => { /* gone */ });
                 } catch { /* gone */ }
-                throw new Error('Translation response is too large');
+                throw tooLarge();
             }
             chunks.push(chunk);
         }
-        return parse(Buffer.concat(chunks, total).toString('utf8'));
+        const text = Buffer.concat(chunks, total).toString('utf8');
+        return { value: JSON.parse(text), bytes: total };
     }
     if (res && typeof res.text === 'function') return parse(await res.text());
-    if (res && typeof res.json === 'function') return await res.json();
+    if (res && typeof res.json === 'function') {
+        const value = await res.json();
+        const bytes = estimateJsonBytes(value);
+        if (bytes > maxBytes) throw tooLarge();
+        return { value, bytes };
+    }
     throw new Error('Translation response is unreadable');
+}
+
+/**
+ * Byte estimate for a json()-only test fake that has no raw body to read. Object keys and strings are counted;
+ * arrays are counted from their length without reading elements, so an injected huge array still refuses on its
+ * row count before anything iterates it.
+ */
+function estimateJsonBytes(value, depth = 0, seen = new Set()) {
+    if (depth > 20) return 32;
+    if (value == null) return 4;
+    if (typeof value === 'string') return Buffer.byteLength(value, 'utf8') + 2;
+    if (typeof value === 'number' || typeof value === 'boolean') return String(value).length;
+    if (typeof value !== 'object') return 2;
+    if (seen.has(value)) return 2;
+    seen.add(value);
+    let bytes = 2;
+    if (Array.isArray(value)) {
+        bytes += value.length * 2;
+    } else {
+        for (const key of Object.keys(value)) {
+            bytes += Buffer.byteLength(key, 'utf8') + 4 + estimateJsonBytes(value[key], depth + 1, seen);
+        }
+    }
+    seen.delete(value);
+    return bytes;
+}
+
+async function readBoundedJson(res, maxBytes, label = 'Translation response') {
+    return (await readBoundedJsonBytes(res, maxBytes, label)).value;
 }
 
 /** Read one stored translated caption track from OpenVibe.AI (/v1/audio/captions; fixed operator URL). */
@@ -143,6 +182,10 @@ async function defaultFetchTranslation(objectId, lang, options = {}) {
 }
 
 const FETCH_BATCH = 50;   // Live's batch source takes 50 ids per request; recordings may have up to 200 parts.
+// One recording can read up to four batches: the byte and row budgets are shared across all of them, checked before
+// parsing/merging/spreading, so a popular or malicious part cannot make the MCP translation call unbounded.
+const MAX_SOURCE_TRANSCRIPT_BYTES = MAX_TRANSLATION_BYTES;
+const MAX_SOURCE_TRANSCRIPT_ROWS = MAX_TRANSLATION_SEGMENTS;
 
 function defaultFetchTranscripts(appId, vodIds, options = {}) {
     const ids = [...new Set((vodIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))].slice(0, 200);
@@ -158,20 +201,39 @@ function defaultFetchTranscripts(appId, vodIds, options = {}) {
     // The owning app's side-effect-free batch source returns one physical VOD part's transcript per id (never a joined
     // recording or page view): Live asks Media for the current decision on each physical part, authorizes a private
     // part for the forwarded viewer, and returns its immutable object id, which is checked against the part plan below.
-    return Promise.all(batches.map(async (batch) => {
-        let res;
-        try {
-            res = await fetch(`${root}/api/chat-ai/vod-transcripts?ids=${batch.join(',')}`, { headers, signal: AbortSignal.timeout(5000) });
-        } catch { throw unavailable(); }
-        if (!res.ok) throw unavailable();
-        let body;
-        try { body = await res.json(); } catch { throw unavailable(); }
-        const tx = body && body.transcripts;
-        if (!tx || typeof tx !== 'object') throw unavailable();
-        return tx;
-    })).then((parts) => {
-        const tx = Object.assign({}, ...parts);
+    return (async () => {
+        const tx = {};
         const expected = new Map((Array.isArray(options.parts) ? options.parts : []).map((p) => [Number(p.vodId), p]));
+        let totalBytes = 0;
+        let totalRows = 0;
+        for (const batch of batches) {
+            const remaining = MAX_SOURCE_TRANSCRIPT_BYTES - totalBytes;
+            if (remaining <= 0) throw unavailable('The transcript source returned too much data');
+            let res;
+            try {
+                res = await fetch(`${root}/api/chat-ai/vod-transcripts?ids=${batch.join(',')}`, { headers, signal: AbortSignal.timeout(5000) });
+            } catch { throw unavailable(); }
+            if (!res.ok) throw unavailable();
+            let parsed;
+            try {
+                parsed = await readBoundedJsonBytes(res, remaining, 'Transcript response');
+            } catch {
+                throw unavailable('The transcript source returned too much data');
+            }
+            totalBytes += parsed.bytes;
+            if (totalBytes > MAX_SOURCE_TRANSCRIPT_BYTES) throw unavailable('The transcript source returned too much data');
+            const body = parsed.value;
+            const partMap = body && body.transcripts;
+            if (!partMap || typeof partMap !== 'object' || Array.isArray(partMap)) throw unavailable();
+            for (const key of Object.keys(partMap)) {
+                const t = partMap[key];
+                if (!t || typeof t !== 'object' || Array.isArray(t)) continue;
+                totalRows += (Array.isArray(t.segments) ? t.segments.length : 0)
+                    + (Array.isArray(t.events) ? t.events.length : 0);
+                if (totalRows > MAX_SOURCE_TRANSCRIPT_ROWS) throw unavailable('The transcript source returned too many rows');
+            }
+            Object.assign(tx, partMap);
+        }
         for (const id of ids) {
             const t = tx[id], part = expected.get(Number(id));
             if (!t || !part) continue;
@@ -183,17 +245,19 @@ function defaultFetchTranscripts(appId, vodIds, options = {}) {
             const durationMs = Number(part.durationMs);
             if (Number.isFinite(durationMs) && durationMs > 0) {
                 const maxSec = durationMs / 1000 + 1;
-                const list = [...t.segments, ...(Array.isArray(t.events) ? t.events : [])];
-                for (const s of list) {
-                    const start = num(s && s.start), end = num(s && s.end);
-                    if (start == null || end == null || start < 0 || end < start || end > maxSec) {
-                        throw unavailable('The transcript source returned segments outside the part bounds');
+                const lists = [t.segments, ...(Array.isArray(t.events) ? [t.events] : [])];
+                for (const list of lists) {
+                    for (const s of list) {
+                        const start = num(s && s.start), end = num(s && s.end);
+                        if (start == null || end == null || start < 0 || end < start || end > maxSec) {
+                            throw unavailable('The transcript source returned segments outside the part bounds');
+                        }
                     }
                 }
             }
         }
         return tx;
-    });
+    })();
 }
 
 const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };

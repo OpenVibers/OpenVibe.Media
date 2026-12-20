@@ -616,7 +616,128 @@ const express = require('express');
         } finally { globalThis.fetch = realFetch; }
     }
 
+    // The MCP translation tool's original-source read shares one byte and row budget across its up to four Live
+    // caption batches, refuses oversized source answers before spreading/iterating them, and stays a retryable 503.
+    {
+        const liveFrames = require('../server/thumbnails/live-frame-service');
+        const { defaultFetchTranscripts } = require('../server/transcripts/service');
+        const { createTranscriptTranslateTool } = require('../server/broadcasts/transcript-tool');
+        const origLiveUrl = liveFrames.APP_INTERNAL_URLS.live;
+        let srcMode = 'rows';
+        let srcCalls = 0;
+        const srcServer = http.createServer((req, res) => {
+            srcCalls++;
+            const u = new URL(req.url, 'http://upstream.test');
+            const ids = String(u.searchParams.get('ids') || '').split(',').filter(Boolean);
+            if (srcMode === 'rows') {
+                const segments = Array.from({ length: MAX_TRANSLATION_SEGMENTS + 1 }, (_, i) => ({ start: i / 1000, end: i / 1000 + 0.4, text: 'x' }));
+                res.writeHead(200, { 'content-type': 'application/json' });
+                return res.end(JSON.stringify({ transcripts: { [ids[0]]: { object_id: 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV', segments, events: [] } } }));
+            }
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.on('error', () => { /* the client cancels past the cap */ });
+            res.write('{"transcripts":{"1":{"object_id":"med_01ARZ3NDEKTSV4RRFFQ69G5FAV","segments":[],"events":[],"padding":"');
+            const chunk = 'x'.repeat(256 * 1024);
+            let remaining = MAX_TRANSLATION_BYTES + 2 * chunk.length;
+            const pump = () => {
+                if (res.destroyed) return;
+                while (remaining > 0 && !res.destroyed) {
+                    const piece = remaining < chunk.length ? chunk.slice(0, remaining) : chunk;
+                    remaining -= piece.length;
+                    if (!res.write(piece)) { res.once('drain', pump); return; }
+                }
+                if (!res.destroyed) res.end('"}}');
+            };
+            pump();
+        });
+        await new Promise((ok) => srcServer.listen(0, '127.0.0.1', ok));
+        liveFrames.APP_INTERNAL_URLS.live = `http://127.0.0.1:${srcServer.address().port}`;
+        try {
+            const srcVod = await mk({ title: 'MCP oversized original source', duration: 20, visibility: 'public' });
+            const srcObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${srcVod}`)).id;
+            await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, srcObj]);
+            const sourceService = createTranscriptService({
+                fetchTranscripts: defaultFetchTranscripts,
+                fetchTranslation: async (objectId, lang) => ({ object_id: objectId, lang, kind: 'captions', found: true, source_lang: 'en', segments: [
+                    { from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' },
+                ] }),
+            });
+            const tool = createTranscriptTranslateTool({ transcript: sourceService, objects: { getObject: async (id) => ({ id, owner_subject: OWNER, lifecycle_status: 'ready' }) } });
+            for (const mode of ['rows', 'bytes']) {
+                srcMode = mode;
+                srcCalls = 0;
+                await assert.rejects(() => tool.run({ object_id: srcObj, language: 'es' }, { actor: OWNER, authorization: 'Bearer owner-token' }),
+                    (e) => e.status === 503 && e.mcpMessage === 'Translated captions are unavailable', `${mode}: oversized original source is unavailable through the MCP call`);
+                assert.strictEqual(srcCalls, 1, `${mode}: the MCP call reached the source batch read`);
+            }
+        } finally {
+            liveFrames.APP_INTERNAL_URLS.live = origLiveUrl;
+            await new Promise((ok) => srcServer.close(ok));
+        }
+
+        const realFetch = globalThis.fetch;
+        const origLiveUrl2 = liveFrames.APP_INTERNAL_URLS.live;
+        liveFrames.APP_INTERNAL_URLS.live = 'http://live.test';
+        try {
+            // A streamed original-source answer aborts at the byte cap and cancels its reader.
+            let cancelled = false, reads = 0;
+            const chunk = Buffer.alloc(256 * 1024, 120);
+            const totalChunks = Math.ceil((MAX_TRANSLATION_BYTES + 2 * chunk.length) / chunk.length);
+            globalThis.fetch = async () => ({ ok: true, headers: new Headers(), body: { getReader: () => ({
+                async read() { if (reads >= totalChunks) return { done: true, value: undefined }; reads++; return { done: false, value: chunk }; },
+                cancel() { cancelled = true; },
+            }) } });
+            await assert.rejects(() => defaultFetchTranscripts('live', [11]),
+                (e) => e.status === 503 && e.code === 'transcript.unavailable', 'oversized streamed source bytes are unavailable');
+            assert.strictEqual(cancelled, true, 'an oversized source stream cancels its reader');
+            assert.ok(reads < totalChunks, 'an oversized source stream stops reading at the cap');
+
+            // Two batches each under the cap still share one total budget, and oversized row arrays are refused
+            // from their length alone (never iterated/spread).
+            let calls = 0;
+            const padded = '{"transcripts":{},"padding":"' + 'x'.repeat(Math.floor(MAX_TRANSLATION_BYTES * 0.75)) + '"}';
+            globalThis.fetch = async () => {
+                calls++;
+                return { ok: true, text: async () => padded };
+            };
+            await assert.rejects(() => defaultFetchTranscripts('live', Array.from({ length: 51 }, (_, i) => i + 1)),
+                (e) => e.status === 503 && e.code === 'transcript.unavailable', 'batches share one total byte budget');
+            assert.strictEqual(calls, 2, 'the second batch is refused when the first used 75% of the byte budget');
+            calls = 0;
+            let segmentReads = 0;
+            const hugeRows = new Array(MAX_TRANSLATION_SEGMENTS + 1);
+            Object.defineProperty(hugeRows, 0, { get() { segmentReads++; return { start: 0, end: 1, text: 'x' }; } });
+            globalThis.fetch = async () => {
+                calls++;
+                const segments = calls === 1 ? hugeRows : new Array(1).fill({ start: 0, end: 1, text: 'x' });
+                return { ok: true, json: async () => ({ transcripts: { 1: { object_id: 'med_x', segments, events: [] } } }) };
+            };
+            await assert.rejects(() => defaultFetchTranscripts('live', [1, 2]),
+                (e) => e.status === 503 && e.code === 'transcript.unavailable', 'rows are refused from array lengths before spreading');
+            assert.strictEqual(segmentReads, 0, 'oversized original-source rows are never iterated');
+            assert.strictEqual(calls, 1, 'the oversized first batch fails before later batches are fetched');
+
+            // Live's four-batch 200-part read stays within the shared row budget for normal sized parts.
+            calls = 0;
+            const ids200 = Array.from({ length: 200 }, (_, i) => 3000 + i);
+            globalThis.fetch = async (url) => {
+                calls++;
+                const ids = String(new URL(String(url)).searchParams.get('ids') || '').split(',').filter(Boolean);
+                const transcripts = {};
+                for (const id of ids) transcripts[id] = { object_id: 'med_x', segments: [{ start: 0, end: 0.5, text: 'ok' }], events: [] };
+                return { ok: true, json: async () => ({ transcripts }) };
+            };
+            const merged = await defaultFetchTranscripts('live', ids200);
+            assert.strictEqual(Object.keys(merged).length, 200, 'four batches of normal 50-part transcripts still merge');
+            assert.strictEqual(calls, 4, '200 parts still take four batches');
+        } finally {
+            globalThis.fetch = realFetch;
+            liveFrames.APP_INTERNAL_URLS.live = origLiveUrl2;
+        }
+    }
+
     assert.strictEqual(typeof defaultFetchTranslation, 'function');
+
     assert.ok(transcriptCalls.length > 0);
     await new Promise((ok) => server.close(ok));
     await new Promise((ok) => ai.close(ok));
