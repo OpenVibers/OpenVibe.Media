@@ -306,7 +306,7 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
                     completed_ms, last_seen_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(service, kind, item_id, actor) DO UPDATE SET
-                    last_view_ms = COALESCE(excluded.last_view_ms, content_view_actors.last_view_ms),
+                    last_view_ms = CASE WHEN excluded.last_view_ms IS NULL THEN content_view_actors.last_view_ms WHEN content_view_actors.last_view_ms IS NULL OR excluded.last_view_ms > content_view_actors.last_view_ms THEN excluded.last_view_ms ELSE content_view_actors.last_view_ms END,
                     last_public_ms = COALESCE(excluded.last_public_ms, content_view_actors.last_public_ms),
                     people_ms = COALESCE(content_view_actors.people_ms, excluded.people_ms),
                     completed_ms = COALESCE(content_view_actors.completed_ms, excluded.completed_ms),
@@ -847,7 +847,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     // scope narrows through that creator's items; which delivering site a viewer came through cannot narrow it.
     // The route decides who may ask (bare site totals are open stats; anything narrower is a real answer only).
     if (live_now) {
-        const aw = ['a.live = true', 'a.last_seen_ms >= ?'];
+        const aw = ['a.live = true', 'a.last_seen_ms >= ?', 'a.last_seen_ms <= ?'];
         const ap = [];
         let join = '';
         if (oneCreator || owner) {
@@ -857,6 +857,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         }
         if (excludeWikiLive) aw.push("a.service <> 'wiki'");
         ap.push(Date.now() - LIVE_WINDOW_MS);
+        ap.push(Date.now());
         if (oneItem) {
             aw.push('a.service = ?', 'a.kind = ?', 'a.item_id = ?');
             ap.push(String(service || ''), String(kind || ''), String(id || ''));
