@@ -310,7 +310,7 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
                     last_public_ms = COALESCE(excluded.last_public_ms, content_view_actors.last_public_ms),
                     people_ms = COALESCE(content_view_actors.people_ms, excluded.people_ms),
                     completed_ms = COALESCE(content_view_actors.completed_ms, excluded.completed_ms),
-                    last_seen_ms = excluded.last_seen_ms,
+                    last_seen_ms = CASE WHEN ? THEN excluded.last_seen_ms ELSE content_view_actors.last_seen_ms END,
                     watched_seconds = GREATEST(content_view_actors.watched_seconds, excluded.watched_seconds),
                     engaged_ms = COALESCE(content_view_actors.engaged_ms, excluded.engaged_ms),
                     chat_ms = CASE WHEN ? THEN excluded.chat_ms ELSE content_view_actors.chat_ms END,
@@ -321,7 +321,8 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
                             THEN excluded.furthest_bucket
                         ELSE content_view_actors.furthest_bucket END`,
         [ref.service, ref.kind, ref.id, actor, now, real ? now : null, pub ? now : null, newPerson ? now : null,
-            completed ? now : null, now, watched, engaged ? now : null, how === 'live', bucket, how === 'chat' ? now : null, how === 'chat', how === 'live']);
+            completed ? now : null, now, watched, engaged ? now : null, how === 'live', bucket, how === 'chat' ? now : null,
+            how === 'live', how === 'chat', how === 'live']);
 
         if (movedBucket) {
             if (prevBucket != null) {

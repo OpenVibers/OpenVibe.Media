@@ -538,8 +538,10 @@ const http = require('http');
         await recordAt('test', 'stream', 'n1', 'live', 5, 'now_session_stale', { now: now - 120000, ip: '10.9.4.3', start: true });
         await recordAt('test', 'stream', 'n2', 'live', 5, 'now_session_b1', { now, ip: '10.9.4.4', start: true });
         await recordAt('test', 'stream', 'n1', 'watch', 5, 'now_session_watch', { now, ip: '10.9.4.5', start: true });
+        // Ordinary traffic from an expired live viewer must not refresh live freshness without a new live heartbeat.
+        await recordAt('test', 'stream', 'n1', 'watch', 5, 'now_session_stale', { now, ip: '10.9.4.3', start: true });
         const item = (await getAuthed('/aggregate?scope=item&service=test&kind=stream&id=n1&days=7&real=1&now=1', SERVICE)).json;
-        assert.strictEqual(item.totals.live_now, 2, 'two fresh live viewers; the stale heartbeat and the VOD watch are not watching live');
+        assert.strictEqual(item.totals.live_now, 2, 'two fresh live viewers; the stale heartbeat (even after ordinary traffic) and the VOD watch are not watching live');
         assert.deepStrictEqual(item.live_busiest, { service: 'test', kind: 'stream', item_id: 'n1', live_now: 2 });
         assert.strictEqual((await get('/aggregate?scope=item&service=test&kind=stream&id=n1&days=7&now=1')).json.totals.live_now, undefined, 'a narrower now is never public');
         const site = (await get('/aggregate?scope=site&days=7&now=1')).json;
