@@ -23,17 +23,27 @@ function cached(key, fn) {
     if (_inFlight.has(key)) return _inFlight.get(key);
     const p = Promise.resolve().then(fn)
         .then((out) => {
+            _inFlight.delete(key);
+            // A retryable upstream failure (503) is never cached as a successful empty or stale answer.
+            if (out && out.status >= 500) return out;
             if (_cache.size > 500) {
                 const cutoff = Date.now() - CACHE_TTL_MS;
                 for (const [k, v] of _cache) { if (v.at < cutoff) _cache.delete(k); }
             }
             _cache.set(key, { at: Date.now(), out });
-            _inFlight.delete(key);
             return out;
         })
         .catch((err) => { _inFlight.delete(key); throw err; });
     _inFlight.set(key, p);
     return p;
+}
+
+class UpstreamUnavailable extends Error {
+    constructor() { super('Transcript source temporarily unavailable'); this.status = 503; }
+}
+
+function _retryable() {
+    return { status: 503, body: { error: 'Transcripts are temporarily unavailable' } };
 }
 
 async function _appJson(appId, apiPath) {
@@ -108,8 +118,18 @@ const VOD_COLS = 'id, title, created_at, duration_seconds, visibility, is_record
 async function _appTranscripts(appId, vodIds) {
     const ids = (vodIds || []).filter(Boolean);
     if (!ids.length) return {};
-    const data = await _appJson(appId, `/api/chat-ai/vod-transcripts?ids=${ids.join(',')}`);
-    return (data && data.transcripts) || {};
+    const base = frames.APP_INTERNAL_URLS[appId];
+    if (!base) return {};
+    try {
+        const res = await fetch(`${String(base).replace(/\/+$/, '')}/api/chat-ai/vod-transcripts?ids=${ids.join(',')}`, { signal: AbortSignal.timeout(5000) });
+        if (!res.ok) throw new UpstreamUnavailable();
+        const data = await res.json();
+        if (!data || typeof data !== 'object' || !data.transcripts || typeof data.transcripts !== 'object') throw new UpstreamUnavailable();
+        return data.transcripts;
+    } catch (err) {
+        console.warn('[DevData] transcript fetch failed:', appId, err.message);
+        throw new UpstreamUnavailable();
+    }
 }
 
 /** Streamer-level extras from the app: chat insight + streamer overview + memories. */
@@ -147,7 +167,9 @@ function getTranscriptTimeline(appId, sel, limit) {
         const current = rows.find(v => v.is_recording) || null;
         const sessions = rows.filter(v => !v.is_recording);
         const extras = await _streamerExtras(appId, uid);
-        const txs = await _appTranscripts(appId, rows.map(v => v.id));
+        let txs;
+        try { txs = await _appTranscripts(appId, rows.map(v => v.id)); }
+        catch (err) { if (err instanceof UpstreamUnavailable) return _retryable(); throw err; }
         return {
             status: 200,
             body: {
@@ -171,7 +193,9 @@ function getVodTranscript(vodId) {
         // source recordings answer exactly like a missing id — the same rule /v/:id applies.
         const hidden = v && ((v.visibility || (v.is_public ? 'public' : 'private')) === 'private' || v.clips_only);
         if (!v || hidden) return { status: 404, body: { error: 'VOD not found' } };
-        const txs = await _appTranscripts(v.app_id, [v.id]);
+        let txs;
+        try { txs = await _appTranscripts(v.app_id, [v.id]); }
+        catch (err) { if (err instanceof UpstreamUnavailable) return _retryable(); throw err; }
         return { status: 200, body: { ..._vodEntry(v, { tx: txs[v.id] }), app_id: v.app_id, generated_at: new Date().toISOString() } };
     });
 }

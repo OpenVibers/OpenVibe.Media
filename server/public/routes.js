@@ -675,7 +675,7 @@ function _devDataRoute(handler) {
         try {
             res.set('Access-Control-Allow-Origin', '*');
             const { status, body } = await handler(req);
-            res.status(status).set('Cache-Control', 'public, max-age=15').json(body);
+            res.status(status).set('Cache-Control', status >= 500 ? 'no-store' : 'public, max-age=15').json(body);
         } catch (err) {
             console.error('[Public] dev-data error:', err.message);
             if (!res.headersSent) res.status(500).json({ error: 'Failed to load data' });
