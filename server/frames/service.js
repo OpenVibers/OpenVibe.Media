@@ -545,16 +545,20 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         if (!fmt) throw invalid('format must be webp, jpeg or avif');
         // Authorize first; active state is never disclosed before access is confirmed. Active recordings stay with the
         // live timeline/DVR frame handler: the cold path must not advertise leaves the live handler cannot serve.
-        const authorized = await authorize(objectId, principal);
+        let authorized = await authorize(objectId, principal);
         if (isStillImage(authorized) && atMs !== 0) throw notAvailable('A still image has one frame at elapsed 0');
         if (await isActiveRecordingId(objectId)) return { active: true };
-        const source = await deriveJobs.resolveSource(authorized).catch(() => null);
+        let source = await deriveJobs.resolveSource(authorized).catch(() => null);
         if (!source) {
             const retained = await retainedFrame(authorized, atMs, fmt);
             if (!retained) throw vodGone();
             const current = await authorize(objectId, principal);
             if (await isActiveRecordingId(current.id)) return { active: true };
-            return frameResult(current, atMs, retained.width, retained.height, retained.leaf);
+            // A source restored while the retained index/asset was read must win: rebuild instead of returning stale
+            // retained metadata under the old address.
+            source = await deriveJobs.resolveSource(current).catch(() => null);
+            if (!source) return frameResult(current, atMs, retained.width, retained.height, retained.leaf);
+            authorized = current;
         }
         const generation = await sourceGeneration(authorized, source);
         const got = await buildFrame(authorized, atMs, source, generation, fmt);
@@ -567,10 +571,10 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         if (!Number.isSafeInteger(atMs) || atMs < 0 || atMs > MAX_AT_MS) throw invalid();
         const fmt = normalizeFormat(format);
         if (!fmt) throw invalid('format must be webp, jpeg or avif');
-        const authorized = await authorize(objectId, principal);
+        let authorized = await authorize(objectId, principal);
         if (isStillImage(authorized) && atMs !== 0) throw notAvailable('A still image has one frame at elapsed 0');
         if (await isActiveRecordingId(objectId)) return { active: true };   // live image handler serves this route
-        const source = await deriveJobs.resolveSource(authorized).catch(() => null);
+        let source = await deriveJobs.resolveSource(authorized).catch(() => null);
         if (!source) {
             const retained = await retainedFrame(authorized, atMs, fmt);
             if (!retained) throw vodGone();
@@ -579,7 +583,10 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             catch { throw vodGone(); }
             const current = await authorize(objectId, principal);
             if (await isActiveRecordingId(current.id)) return { active: true };
-            return { bytes, mime: mimeOfLeaf(retained.leaf) };
+            // The source may have come back while the retained bytes were read; a present source wins and rebuilds.
+            source = await deriveJobs.resolveSource(current).catch(() => null);
+            if (!source) return { bytes, mime: mimeOfLeaf(retained.leaf) };
+            authorized = current;
         }
         const generation = await sourceGeneration(authorized, source);
         const got = await buildFrame(authorized, atMs, source, generation, fmt);

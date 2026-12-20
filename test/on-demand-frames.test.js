@@ -262,6 +262,46 @@ const jwt = require('jsonwebtoken');
         assert.strictEqual(gone.body.code, 'frames.vod_gone');
         fs.renameSync(goneFile, privateFile);
 
+        // A source restored between the initial miss and the final authorization wins over the retained frame:
+        // both metadata and image routes rebuild instead of returning the stale retained entry. Each route gets a
+        // fresh service so the memory cache does not hide whether the rebuild actually ran.
+        {
+            let resolveCalls = 0, ffmpegCalls = 0;
+            const wrapped = {
+                ...realDerive,
+                resolveSource: async (obj) => {
+                    resolveCalls++;
+                    if (resolveCalls === 1) return null;
+                    return await realDerive.resolveSource(obj);
+                },
+                ffmpeg: async (...args) => { ffmpegCalls++; return await realDerive.ffmpeg(...args); },
+            };
+            const runFresh = async (path) => {
+                const service = createFrameService({ deriveJobs: wrapped });
+                const appRestore = require('express')();
+                appRestore.use(createRoutes({ service }));
+                const serverRestore = http.createServer(appRestore).listen(0);
+                if (!serverRestore.listening) await new Promise((ok) => serverRestore.once('listening', ok));
+                try {
+                    resolveCalls = 0; ffmpegCalls = 0;
+                    const res = await fetch(`http://127.0.0.1:${serverRestore.address().port}${path}`, { headers: { Authorization: 'Bearer ' + ownerToken } });
+                    const buf = Buffer.from(await res.arrayBuffer());
+                    return { status: res.status, contentType: res.headers.get('content-type') || '', resolveCalls, ffmpegCalls, buf };
+                } finally {
+                    await new Promise((ok) => serverRestore.close(ok));
+                }
+            };
+            const metaRes = await runFresh(`/v1/frames/${priv.objId}?at_ms=2000`);
+            assert.strictEqual(metaRes.status, 200, 'metadata route rebuilds when the source is restored');
+            assert.ok(metaRes.resolveCalls >= 2, 'metadata rechecked source availability after the retained read');
+            assert.ok(metaRes.ffmpegCalls >= 1, 'metadata fell through to a rebuild');
+            const imgRes = await runFresh(`/v1/frames/${priv.objId}/image?at_ms=2000`);
+            assert.strictEqual(imgRes.status, 200, 'image route rebuilds when the source is restored');
+            assert.match(imgRes.contentType, /^image\/webp/);
+            assert.ok(imgRes.resolveCalls >= 2, 'image rechecked source availability after the retained read');
+            assert.ok(imgRes.ffmpegCalls >= 1, 'image fell through to a rebuild');
+        }
+
         // A revoked viewer loses the cached asset on the next fetch.
         await db.run('UPDATE media_objects SET visibility = ?, owner_subject = NULL WHERE id = ?', ['public', priv.objId]);
         assert.strictEqual((await request(retainedUrl)).status, 200);
