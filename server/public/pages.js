@@ -487,6 +487,15 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null) {
 
     // Next steps on other OpenVibe products (Shared ADR 0002, D94): real pages that work signed out, no
     // identity in the URL; the kit keeps at most four and appends ?ov_from=media.
+    // Elsewhere on OpenVibe (plan 10r(c)): Shared ov-related.js fills this place with relatives from the other
+    // sites (the navbar loads it for the mark; at Media's current Shared pin the place simply stays empty and
+    // takes no room). Public, titled items only — the same gate as the sibling adoptions (Blog, Deals, Pics,
+    // Video, Community): a private or unlisted item's title never leaves this service as a search query.
+    const mediaHost = (() => { try { return new URL(config.publicUrl).hostname; } catch { return 'openvibe.media'; } })();
+    const related = (record.visibility || (record.is_public ? 'public' : 'private')) === 'public' && record.title
+        ? `<section class="ovm-related" data-ov-related data-q="${esc(snip(record.title, 120))}" data-site="${esc(mediaHost)}" data-limit="6"></section>\n  `
+        : '';
+
     const nextSteps = showcase.nextSteps({ id: 'after-watch', title: 'What next?', items: [
         ownedByLive ? { what: 'Watch on OpenVibe.Video', text: 'The watch page for this video.', href: canonical, to: 'video', from: 'media' } : null,
         sourceVod ? { what: 'See the VOD this clip came from', text: 'The full stream, auto-recorded.', href: sourceVod, from: 'media' } : null,
@@ -506,7 +515,7 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null) {
   </div>
   ${record.description ? `<p class="desc">${esc(snip(record.description, 2000))}</p>` : ''}
   ${record.ai_overview && record.ai_overview !== record.description ? `<section><h2 class="h2">Overview</h2><p class="desc">${esc(snip(record.ai_overview, 3000))}</p></section>` : ''}
-  ${nextSteps}`;
+  ${related}${nextSteps}`;
 
     const css = `
   .player { position: relative; background: #000; border-radius: 12px; overflow: hidden; border: 1px solid var(--line); margin: 0 0 1rem; }

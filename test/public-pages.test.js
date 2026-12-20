@@ -51,6 +51,19 @@ const http = require('http');
     assert.deepStrictEqual([historyMeta.type, historyMeta.title, historyMeta.private, historyMeta.mature], ['vod', 'Late night <build>', false, false]);
     assert.ok(historyMeta.image_url, 'the history row carries the video thumbnail');
     assert.ok(html.includes('data-variant="compact"'), 'the server-rendered footer is compact');
+    // Elsewhere on OpenVibe (plan 10r(c)): public titled items carry the related place; private, unlisted and
+    // untitled items never send their title out as a search query.
+    assert.ok(html.includes('data-ov-related data-q="Late night &lt;build&gt;"'), 'related queries the public VOD title (escaped)');
+    assert.ok(html.includes('data-site="media.test"'), 'related excludes this site by its configured host');
+    assert.ok(html.indexOf('data-ov-related') < html.indexOf('What next?'), 'related sits with the content, before the product next steps');
+    const privateHtml = pages.renderWatchPage('vod', { ...vod, id: 43, visibility: 'private', is_public: 0 });
+    assert.ok(!privateHtml.includes('data-ov-related'), 'no related place on a private item');
+    const unlistedHtml = pages.renderWatchPage('clip', { ...vod, id: 44, visibility: 'unlisted', is_public: 0, title: 'Secret "cut" <x>' });
+    assert.ok(!unlistedHtml.includes('data-ov-related'), 'no related place on an unlisted item');
+    const untitledHtml = pages.renderWatchPage('vod', { ...vod, id: 45, title: '' });
+    assert.ok(!untitledHtml.includes('data-ov-related'), 'no related place without a title to query with');
+    const clipHtml = pages.renderWatchPage('clip', { ...vod, id: 46, title: 'A "quoted" clip' });
+    assert.ok(clipHtml.includes('data-ov-related data-q="A &quot;quoted&quot; clip"'), 'a public clip relates too, quote escaped in the attribute');
     // openvibe-shared/shell v2.10.0 boots the navbar but not the footer; page-frame adds the init so
     // the "shipped X ago" line fills and the site's links survive a client render.
     assert.ok(html.includes('OpenVibeFooter.init('), 'the footer is initialised client-side');
