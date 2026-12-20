@@ -26,11 +26,70 @@ function invalid(detail) {
 function checkKnownWindow(parsed) {
     if (parsed.toMs == null) return;
     const from = parsed.fromMs ?? 0;
+    if (parsed.toMs - from < 0) throw invalid('to must be greater than from');
     const span = parsed.toMs - from;
     if (span > MAX_SPAN_MS) throw invalid('Signal window is longer than 30 days');
     if (parsed.bucketMs != null && Math.ceil(span / parsed.bucketMs) > MAX_BUCKETS) {
         throw invalid(`bucket_ms leaves more than ${MAX_BUCKETS} buckets; widen the buckets or the range`);
     }
+}
+
+function rangeShape(snapshot) {
+    const ranges = Array.isArray(snapshot && snapshot.ranges) ? snapshot.ranges : [];
+    return ranges.map((r) => [Number(r.from_ms), Number(r.to_ms), Array.isArray(r.sources) ? r.sources.join(',') : ''])
+        .filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && b > a)
+        .sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+}
+
+function gapShape(snapshot) {
+    const gaps = Array.isArray(snapshot && snapshot.gaps) ? snapshot.gaps : [];
+    return gaps.map((g) => [Number(g.from_ms), Number(g.to_ms)])
+        .filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && b > a)
+        .sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+}
+
+function compatibleSource(before, after) {
+    if (!before || !after) return false;
+    if (before.object_id && after.object_id && before.object_id !== after.object_id) return false;
+    const ar = rangeShape(before), br = rangeShape(after);
+    if (ar.length) {
+        if (br.length < ar.length) return false;
+        for (let i = 0; i < ar.length; i++) {
+            const [af, at, as] = ar[i], [bf, bt, bs] = br[i];
+            if (af !== bf || (as && bs && as !== bs)) return false;
+            if (i < ar.length - 1 ? bt !== at : bt < at) return false;
+        }
+    }
+    const ag = gapShape(before), bg = gapShape(after);
+    for (const [ga, gb] of ag) {
+        if (!bg.some(([a, b]) => a === ga && b === gb)) return false;
+    }
+    return true;
+}
+
+function resolveBounds(snapshot, parsed, doc, { provisional = false } = {}) {
+    const ranges = Array.isArray(snapshot.ranges) ? snapshot.ranges : [];
+    const markers = Array.isArray(snapshot.markers) ? snapshot.markers : [];
+    const rangeEnd = Math.max(0, ...ranges.map((r) => Number(r.to_ms) || 0));
+    const liveEdge = Number(snapshot.live_edge_ms);
+    const timelineEnd = rangeEnd > 0 ? rangeEnd : (Number.isFinite(liveEdge) && liveEdge > 0 ? liveEdge : 0);
+    let markerMax = null;
+    for (const m of markers) {
+        const at = Number(m && m.at_ms);
+        if (Number.isSafeInteger(at) && at >= 0 && (markerMax == null || at > markerMax)) markerMax = at;
+    }
+    const fallbackEnd = markerMax == null ? 0 : Math.min(Number.MAX_SAFE_INTEGER, markerMax + 1);
+    const docDuration = Math.max(0, Number(doc && doc.duration_ms) || 0);
+    const duration = timelineEnd > 0 ? timelineEnd : Math.max(docDuration, fallbackEnd);
+    const fromMs = parsed.fromMs ?? 0;
+    const toMs = parsed.toMs != null ? parsed.toMs : duration;
+    if (toMs < fromMs || (!provisional && toMs === fromMs && duration === 0)) throw invalid('No timeline range for this object');
+    const span = toMs - fromMs;
+    if (span > MAX_SPAN_MS) throw invalid('Signal window is longer than 30 days');
+    const bucketMs = parsed.bucketMs ?? Math.max(1000, Math.ceil((span / DEFAULT_BUCKETS) / 1000) * 1000);
+    const buckets = span > 0 ? Math.ceil(span / bucketMs) : 0;
+    if (buckets > MAX_BUCKETS) throw invalid(`bucket_ms leaves more than ${MAX_BUCKETS} buckets; widen the buckets or the range`);
+    return { fromMs, toMs, span, bucketMs, buckets, ranges, markers, rangeEnd, liveEdge, timelineEnd };
 }
 
 function parseInteger(value, name) {
@@ -68,15 +127,17 @@ function createSignalsService({ timeline, transcript = null, resolveId = resolve
         if (!parsed.ok) throw invalid(parsed.detail);
         checkKnownWindow(parsed);
         if (!timeline || typeof timeline.snapshot !== 'function') throw Object.assign(new Error('Timeline unavailable'), { status: 503 });
-        let snapshot = await timeline.snapshot(objectId, actor);
-        const initialObjectId = snapshot && snapshot.object_id;
+        const initialSnapshot = await timeline.snapshot(objectId, actor);
+        const initialObjectId = initialSnapshot && initialSnapshot.object_id;
         const requestedId = options.requestedId != null ? options.requestedId : objectId;
         const wantsTranscript = parsed.kinds.some((k) => TRANSCRIPT_KINDS.has(k));
+        // Reject snapshot-known overlimits before any transcript I/O.
+        resolveBounds(initialSnapshot || {}, parsed, null, { provisional: true });
 
         let doc = null, transcriptState = transcript ? 'unavailable' : 'disabled';
         if (wantsTranscript && transcript) {
             try {
-                doc = await transcript.get(snapshot.object_id, options.transcriptPrincipal || actor, {
+                doc = await transcript.get(initialSnapshot.object_id, options.transcriptPrincipal || actor, {
                     authorization: options.authorization || null,
                     viewer: options.viewer || null,
                 });
@@ -84,47 +145,33 @@ function createSignalsService({ timeline, transcript = null, resolveId = resolve
             } catch (err) {
                 transcriptState = err && err.status === 404 ? 'missing' : 'unavailable';
             }
-            // Revalidate the requested alias and object after the transcript await: a withdrawal or remap during
-            // the read must not return the previous object or a transcript from another source. Valid append and
-            // marker-only updates on the same object are accepted and the refreshed snapshot supplies the window.
-            const resolvedNow = await resolveId(requestedId);
-            if (!initialObjectId || resolvedNow !== initialObjectId) {
-                throw Object.assign(new Error('Timeline media changed during the read'), { status: 404 });
-            }
-            snapshot = await timeline.snapshot(resolvedNow, actor);
-            if (!snapshot || snapshot.object_id !== initialObjectId) {
-                throw Object.assign(new Error('Timeline media changed during the read'), { status: 404 });
-            }
-            if (doc && typeof doc.object_id === 'string' && doc.object_id !== initialObjectId) {
-                throw Object.assign(new Error('Transcript belongs to another object'), { status: 404 });
-            }
-        } else if (!wantsTranscript) {
+        } else if (!wantsTranscript && transcript) {
             transcriptState = 'not-requested';
         }
 
-        const ranges = Array.isArray(snapshot.ranges) ? snapshot.ranges : [];
-        const markers = Array.isArray(snapshot.markers) ? snapshot.markers : [];
-        const rangeEnd = Math.max(0, ...ranges.map((r) => Number(r.to_ms) || 0));
-        const liveEdge = Number(snapshot.live_edge_ms);
-        // A marker never invents a timeline: real ranges (or a verified live edge when ranges are absent) set the
-        // default window. Marker-only timelines fall back just past their latest marker so boundary markers count.
-        const timelineEnd = rangeEnd > 0 ? rangeEnd : (Number.isFinite(liveEdge) && liveEdge > 0 ? liveEdge : 0);
-        let markerMax = null;
-        for (const m of markers) {
-            const at = Number(m && m.at_ms);
-            if (Number.isSafeInteger(at) && at >= 0 && (markerMax == null || at > markerMax)) markerMax = at;
+        // Recheck alias, access and the source cut after the last read on every path (mixed, markers-only and
+        // transcripts-off). Compatible appends and marker-only edits stay valid; a recut is refused.
+        const resolvedNow = await resolveId(requestedId);
+        if (!initialObjectId || resolvedNow !== initialObjectId) {
+            throw Object.assign(new Error('Timeline media changed during the read'), { status: 404 });
         }
-        const fromMs = parsed.fromMs ?? 0;
-        const fallbackEnd = markerMax == null ? 0 : Math.min(Number.MAX_SAFE_INTEGER, markerMax + 1);
-        const duration = timelineEnd > 0 ? timelineEnd : fallbackEnd;
-        const toMs = parsed.toMs != null ? parsed.toMs : duration;
-        if (toMs < fromMs || (toMs === fromMs && duration === 0)) throw invalid('No timeline range for this object');
-        const span = toMs - fromMs;
-        if (span > MAX_SPAN_MS) throw invalid('Signal window is longer than 30 days');
-        const bucketMs = parsed.bucketMs ?? Math.max(1000, Math.ceil((span / DEFAULT_BUCKETS) / 1000) * 1000);
-        const buckets = span > 0 ? Math.ceil(span / bucketMs) : 0;
-        if (buckets > MAX_BUCKETS) throw invalid(`bucket_ms leaves more than ${MAX_BUCKETS} buckets; widen the buckets or the range`);
-        const clipToMs = timelineEnd > 0 && timelineEnd < toMs ? timelineEnd : toMs;
+        const snapshot = await timeline.snapshot(resolvedNow, actor);
+        if (!snapshot || snapshot.object_id !== initialObjectId) {
+            throw Object.assign(new Error('Timeline media changed during the read'), { status: 404 });
+        }
+        if ((await resolveId(requestedId)) !== initialObjectId) {
+            throw Object.assign(new Error('Timeline media changed during the read'), { status: 404 });
+        }
+        if (!compatibleSource(initialSnapshot, snapshot)) {
+            throw Object.assign(new Error('Timeline media changed during the read'), { status: 404 });
+        }
+        if (doc && typeof doc.object_id === 'string' && doc.object_id !== initialObjectId) {
+            throw Object.assign(new Error('Transcript belongs to another object'), { status: 404 });
+        }
+
+        const okDoc = transcriptState === 'ok' && doc;
+        const bounded = resolveBounds(snapshot, parsed, okDoc ? doc : null);
+        const { fromMs, toMs, bucketMs, buckets, markers, rangeEnd, liveEdge, timelineEnd } = bounded;
 
         const bounds = [];
         for (let i = 0; i < buckets; i++) {
@@ -132,7 +179,7 @@ function createSignalsService({ timeline, transcript = null, resolveId = resolve
             bounds.push({ from_ms: a, to_ms: Math.min(toMs, a + bucketMs), value: 0 });
         }
         const idx = (ms) => Math.floor((Math.max(fromMs, Math.min(toMs, ms)) - fromMs) / bucketMs);
-        const okDoc = transcriptState === 'ok' && doc;
+        const clipToMs = timelineEnd > 0 && timelineEnd < toMs ? timelineEnd : toMs;
 
         let speech = null, sound = null;
         if (parsed.kinds.includes('speech')) {
@@ -204,6 +251,9 @@ function createSignalsService({ timeline, transcript = null, resolveId = resolve
         };
     }
     async function readRequest(objectId, actor, query = {}, options = {}) {
+        const parsed = parseQuery(query);
+        if (!parsed.ok) throw invalid(parsed.detail);
+        checkKnownWindow(parsed);
         const resolved = await resolveId(objectId);
         return read(resolved, actor, query, { ...options, requestedId: objectId });
     }
@@ -224,7 +274,7 @@ function createSignalsRoutes({ service, authenticate = access.authenticate, acce
             // invalid value as anonymous. Valid viewers reach the transcript read only as service delegation.
             const rawViewerHeader = req.get('X-OV-Viewer-Subject');
             let explicitViewer = null;
-            if (rawViewerHeader != null && String(rawViewerHeader).trim() !== '') {
+            if (rawViewerHeader != null) {
                 const id = String(rawViewerHeader).trim().replace(/^user:/, '');
                 if (!SUBJECT.test(id)) {
                     throw Object.assign(new Error('X-OV-Viewer-Subject must be a person subject'), { status: 400, code: 'input.invalid' });
