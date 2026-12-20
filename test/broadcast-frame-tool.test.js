@@ -153,6 +153,111 @@ const OBJECT_ID = 'med_01J0000000000000000000000A';
     assert.equal(ownerChecks, 2);
     assert.equal(revokedReleased, 1);
 
+    // Owned upload/VOD/clip objects without a broadcast row are accepted through the canonical object owner check.
+    let objectChecks = 0;
+    const objects = { getObject: async (id) => {
+        objectChecks++;
+        assert.equal(id, OBJECT_ID);
+        return { id: OBJECT_ID, owner_subject: OWNER, lifecycle_status: 'ready', kind: 'vod', mime_type: 'video/mp4' };
+    } };
+    const uploadTools = createFrameTools({
+        frames: { frameAt: async (...args) => { atCalls.push(args); return { object_id: OBJECT_ID, at_ms: args[1], frame: { url: `/v1/frames/${OBJECT_ID}/assets/f1-2.webp` } }; } },
+        reads: { get: async () => { objectChecks++; throw Object.assign(new Error('not a broadcast'), { status: 404 }); }, isBroadcast: async () => false },
+        objects,
+    });
+    const uploadAt = await uploadTools[0].run({ object_id: OBJECT_ID, at_ms: 55 }, { actor: OWNER });
+    assert.equal(uploadAt.at_ms, 55, 'owned upload frame succeeds without a broadcast row');
+    assert.equal(objectChecks, 4, 'broadcast lookup and owner object checks run before and after the frame read');
+    const otherObject = createFrameTools({
+        frames: { frameAt: async () => { throw new Error('must not read'); } },
+        reads: { get: async () => { throw Object.assign(new Error('not a broadcast'), { status: 404 }); }, isBroadcast: async () => false },
+        objects: { getObject: async () => ({ id: OBJECT_ID, owner_subject: 'usr_someone_else', lifecycle_status: 'ready' }) },
+    })[0];
+    await assert.rejects(() => otherObject.run({ object_id: OBJECT_ID, at_ms: 0 }, { actor: OWNER }),
+        (e) => e.status === 404 && e.mcpMessage === 'Broadcast not found');
+    const unreadyObject = createFrameTools({
+        frames: { frameAt: async () => { throw new Error('must not read'); } },
+        reads: { get: async () => { throw Object.assign(new Error('not a broadcast'), { status: 404 }); }, isBroadcast: async () => false },
+        objects: { getObject: async () => ({ id: OBJECT_ID, owner_subject: OWNER, lifecycle_status: 'uploading' }) },
+    })[0];
+    await assert.rejects(() => unreadyObject.run({ object_id: OBJECT_ID, at_ms: 0 }, { actor: OWNER }),
+        (e) => e.status === 404 && e.mcpMessage === 'Broadcast not found');
+    let uploadRevoked = false;
+    const uploadRevokedTool = createFrameTools({
+        frames: { frameStrip: async () => {
+            uploadRevoked = true;
+            const out = { object_id: OBJECT_ID, from_ms: 0, to_ms: 1, frames: { status: 'ready' } };
+            Object.defineProperty(out, 'release', { value: () => { revokedReleased++; }, enumerable: false });
+            return out;
+        } },
+        reads: { get: async () => { throw Object.assign(new Error('not a broadcast'), { status: 404 }); }, isBroadcast: async () => false },
+        objects: { getObject: async () => {
+            if (uploadRevoked) return { id: OBJECT_ID, owner_subject: 'usr_someone_else', lifecycle_status: 'ready' };
+            return { id: OBJECT_ID, owner_subject: OWNER, lifecycle_status: 'ready' };
+        } },
+    })[1];
+    const releasedBefore = revokedReleased;
+    await assert.rejects(() => uploadRevokedTool.run({ object_id: OBJECT_ID, from_ms: 0, to_ms: 1 }, { actor: OWNER }),
+        (e) => e.status === 404 && e.mcpMessage === 'Broadcast not found');
+    assert.equal(revokedReleased, releasedBefore + 1, 'a revoked owned upload strip releases its picture pins');
+
+    // A broadcast object whose verified read returns 404 (revoked / not owned) is never accepted by the generic owner fallback.
+    let fallbackReads = 0;
+    const revokedBroadcast = createFrameTools({
+        frames: { frameAt: async () => { fallbackReads++; throw new Error('must not read'); } },
+        reads: {
+            get: async () => { throw Object.assign(new Error('revoked broadcast'), { status: 404 }); },
+            isBroadcast: async () => true,
+        },
+        objects: { getObject: async () => ({ id: OBJECT_ID, owner_subject: OWNER, lifecycle_status: 'ready', kind: 'vod' }) },
+    })[0];
+    await assert.rejects(() => revokedBroadcast.run({ object_id: OBJECT_ID, at_ms: 0 }, { actor: OWNER }),
+        (e) => e.status === 404 && e.mcpMessage === 'Broadcast not found');
+    assert.equal(fallbackReads, 0, 'a broadcast 404 never falls back to the generic object owner');
+    const unknownReads = createFrameTools({
+        frames: { frameAt: async () => { fallbackReads++; throw new Error('must not read'); } },
+        reads: { get: async () => { throw Object.assign(new Error('not a broadcast'), { status: 404 }); } },
+        objects: { getObject: async () => ({ id: OBJECT_ID, owner_subject: OWNER, lifecycle_status: 'ready' }) },
+    })[0];
+    await assert.rejects(() => unknownReads.run({ object_id: OBJECT_ID, at_ms: 0 }, { actor: OWNER }),
+        (e) => e.status === 404 && e.mcpMessage === 'Broadcast not found', 'without broadcast confirmation the fallback fails closed');
+    const lookupFailed = createFrameTools({
+        frames: { frameAt: async () => { fallbackReads++; throw new Error('must not read'); } },
+        reads: { get: async () => { throw Object.assign(new Error('not a broadcast'), { status: 404 }); }, isBroadcast: async () => { throw new Error('db down'); } },
+        objects: { getObject: async () => ({ id: OBJECT_ID, owner_subject: OWNER, lifecycle_status: 'ready' }) },
+    })[0];
+    await assert.rejects(() => lookupFailed.run({ object_id: OBJECT_ID, at_ms: 0 }, { actor: OWNER }),
+        (e) => e.status === 503 && /Verified broadcast data/.test(e.mcpMessage));
+    assert.equal(fallbackReads, 0);
+
+    // Every frame tool's pre-read and post-read ownership checks refuse a broadcast 404 instead of falling back.
+    for (const [label, toolArgs, frameKey, frameResult] of [
+        ['at', { object_id: OBJECT_ID, at_ms: 5 }, 'frameAt', { object_id: OBJECT_ID, at_ms: 5, frame: { url: '/v1/frames/x/assets/f1-2.webp' } }],
+        ['strip', { object_id: OBJECT_ID, from_ms: 0, to_ms: 1000 }, 'frameStrip', { object_id: OBJECT_ID, from_ms: 0, to_ms: 1000, frames: { status: 'ready', recent: [] } }],
+        ['search', { object_id: OBJECT_ID, from_ms: 0, to_ms: 1000, query: 'robot' }, 'frameSearch', { object_id: OBJECT_ID, matches: [] }],
+    ]) {
+        let objectsRead = 0;
+        const readDeniesAfter = (() => {
+            let n = 0;
+            return async () => { if (n++ > 0) throw Object.assign(new Error('revoked'), { status: 404 }); return { lifecycle: { state: 'ended' } }; };
+        })();
+        const postTool = createFrameTools({
+            frames: { [frameKey]: async () => frameResult },
+            reads: { get: readDeniesAfter, isBroadcast: async () => true },
+            objects: { getObject: async () => { objectsRead++; return { id: OBJECT_ID, owner_subject: OWNER, lifecycle_status: 'ready' }; } },
+        }).find((t) => t.name === `media.frame.${label}`);
+        await assert.rejects(() => postTool.run(toolArgs, { actor: OWNER }), (e) => e.status === 404 && e.mcpMessage === 'Broadcast not found');
+        assert.strictEqual(objectsRead, 0, `${label}: post-read broadcast revocation never uses the object fallback`);
+        let preObjectsRead = 0;
+        const preTool = createFrameTools({
+            frames: { [frameKey]: async () => { throw new Error('must not run'); } },
+            reads: { get: async () => { throw Object.assign(new Error('revoked'), { status: 404 }); }, isBroadcast: async () => true },
+            objects: { getObject: async () => { preObjectsRead++; return { id: OBJECT_ID, owner_subject: OWNER, lifecycle_status: 'ready' }; } },
+        }).find((t) => t.name === `media.frame.${label}`);
+        await assert.rejects(() => preTool.run(toolArgs, { actor: OWNER }), (e) => e.status === 404 && e.mcpMessage === 'Broadcast not found');
+        assert.strictEqual(preObjectsRead, 0, `${label}: pre-read broadcast 404 never uses the object fallback`);
+    }
+
     // Mounted MCP discovery and call through the real broadcast router with extra tools.
     const app = express();
     app.use(express.json());

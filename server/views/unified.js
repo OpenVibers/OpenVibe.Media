@@ -411,10 +411,20 @@ async function recordBot(ref, agent, now = Date.now()) {
     const k = `${agent}|${keyOf(ref)}`;
     const at = _bots.get(k);
     if (at != null && now - at < BOT_GAP_MS) return { counted: false, engaged: false, public: false, reason: 'bot' };
+    // Hold the slot before awaiting anything: a concurrent request for the same crawler and item must not count.
     _bots.set(k, now);
     if (_bots.size > 20000) for (const [key, t] of _bots) if (now - t >= BOT_GAP_MS) _bots.delete(key);
     const creator = await creatorOf(ref);
-    await bumpAll(ref, { views: 1, bot_views: 1 }, { creator }, now);
+    try {
+        // All count rows commit together: a later statement failure rolls the earlier item count back, and the slot
+        // is released so a retry stores exactly one view instead of counting the committed prefix twice.
+        await db.getDb().tx(async () => {
+            await bumpAll(ref, { views: 1, bot_views: 1 }, { creator }, now);
+        });
+    } catch (err) {
+        if (_bots.get(k) === now) _bots.delete(k);
+        throw err;
+    }
     // The same count under the crawler's name, for "which crawlers looked" (0036; real answers only).
     const name = String(agent || 'bot').trim().slice(0, 40) || 'bot';
     try {

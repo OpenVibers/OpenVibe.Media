@@ -45,11 +45,24 @@ const http = require('http');
     };
     // Tokens: the real numbers go to the creator, an admin or a service (server/views/api.js callerOf).
     const auth = require('../server/auth');
-    const SERVICE = 'svc_token_for_tests_0001', CREATOR = 'creator_token_for_tests_01', ADMIN = 'admin_token_for_tests_0001', OTHER = 'other_token_for_tests_0001', RECORDER = 'recorder_token_for_tests_01', LIVERECORDER = 'live_recorder_token_tests', APPRECORDER = 'app_recorder_token_tests', WILDSERVICE = 'wildcard_token_for_tests_01';
-    auth.verifyServiceToken = async (t) => (t === SERVICE ? { sub: 'service:live' } : t === RECORDER ? { sub: 'service:community', cap: ['media.views.record'], ns: ['community'] }
-        : t === LIVERECORDER ? { sub: 'service:live', cap: ['media.views.record'], ns: ['live'] }
-        : t === APPRECORDER ? { sub: 'app:prj_01JAB2C3D4E5F6G7H8J9K0MNPQ', actor_type: 'app', cap: ['media.views.record'] }
-        : t === WILDSERVICE ? { sub: 'service:live', cap: ['media.*'] } : null);
+    const SERVICE = 'svc_token_for_tests_0001', CREATOR = 'creator_token_for_tests_01', ADMIN = 'admin_token_for_tests_0001', OTHER = 'other_token_for_tests_0001';
+    const RECORDER = 'recorder_token_for_tests_01', LIVERECORDER = 'live_recorder_token_tests', APPRECORDER = 'app_recorder_token_tests';
+    const APPSCOPED = 'app_scoped_token_tests_01', SANDBOX = 'app_sandbox_token_tests_01', MOD = 'mod_token_for_tests_01', WILDSERVICE = 'wildcard_token_for_tests_01';
+    const appPrincipal = { actor_type: 'app', sub: 'app:app_01JAB2C3D4E5F6G7H8J9K0MNPQ', project_id: 'prj_01JAB2C3D4E5F6G7H8J9K0MNPQ', cap: ['media.views.record'] };
+    const principals = {
+        [SERVICE]: { actor_type: 'service', sub: 'svc:live' },
+        [RECORDER]: { actor_type: 'service', sub: 'svc:community', cap: ['media.views.record'], ns: ['community'] },
+        [LIVERECORDER]: { actor_type: 'service', sub: 'svc:live', cap: ['media.views.record'], ns: ['live'] },
+        [APPRECORDER]: appPrincipal,
+        [APPSCOPED]: { ...appPrincipal, ns: ['community'] },
+        [MOD]: { actor_type: 'mod', sub: 'mod:mod_01JAB2C3D4E5F6G7H8J9K0MNPQ', cap: ['media.views.record'], ns: ['community'] },
+        [WILDSERVICE]: { actor_type: 'service', sub: 'svc:live', cap: ['media.*'] },
+    };
+    auth.verifyServiceTokenResult = async (t, opts) => {
+        assert.notStrictEqual(opts?.acceptSandbox, true, 'the view API never opts in to sandbox credentials');
+        if (t === SANDBOX) return { ok: false, code: 'token.sandbox_refused' };
+        return principals[t] ? { ok: true, claims: principals[t] } : { ok: false, code: 'token.invalid_claims' };
+    };
     auth.viewerOf = async (t) => ({ [CREATOR]: { subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', admin: false }, [ADMIN]: { subject: 'usr_admin', admin: true },
         [OTHER]: { subject: 'usr_someone_else', admin: false } })[t] || null;
     auth.viewerSubject = async (t) => ({ [CREATOR]: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', [ADMIN]: 'usr_admin', [OTHER]: 'usr_someone_else' })[t] || null;   // the actor a person's own post counts as (unified.js actorFor)
@@ -171,6 +184,58 @@ const http = require('http');
         assert.deepStrictEqual([r.json.results[0].accepted, r.json.results[0].reason], [false, 'how'], 'only a service says a bot fetched a page');
         r = await postAuthed({ events: [bot] }, SERVICE);
         assert.strictEqual(r.json.results[0].public, true, 'a site server reports a crawler that fetched the page');
+    });
+
+    await check('a later write failure rolls back the crawler count, releases the slot and retries once', async () => {
+        const bot = { ref: { service: 'media', kind: 'clip', id: '108' }, how: 'bot', agent: 'Claude-User', seconds: 0 };
+        const originalRun = db.run;
+        let failedOnce = false;
+        db.run = async function (sql, args) {
+            // Fail the second counting statement after content_view_counts has already run in the transaction.
+            if (!failedOnce && String(sql).includes('INSERT INTO content_view_days') && args && args[2] === '108') {
+                failedOnce = true;
+                throw new Error('simulated later store failure');
+            }
+            return await originalRun.call(this, sql, args);
+        };
+        try {
+            const first = await postAuthed({ events: [bot] }, SERVICE);
+            assert.deepStrictEqual([first.json.results[0].accepted, first.json.results[0].public, first.json.results[0].reason], [true, false, 'error'], 'the failed write reports no count');
+            assert.strictEqual((await countsOf('media', 'clip', '108')).views, 0, 'the item count rolled back with the later failed statement');
+            const retry = await postAuthed({ events: [bot] }, SERVICE);
+            assert.strictEqual(retry.json.results[0].public, true, 'the retry within the hour is not suppressed by the failed attempt');
+            const again = await postAuthed({ events: [bot] }, SERVICE);
+            assert.strictEqual(again.json.results[0].public, false, 'once stored, the hourly dedupe still holds');
+            assert.strictEqual((await countsOf('media', 'clip', '108')).views, 1, 'exactly one public bot view was stored after the retry');
+            assert.strictEqual(failedOnce, true, 'the simulated failure ran');
+        } finally { db.run = originalRun; }
+    });
+
+    await check('concurrent requests for the same crawler and item count once', async () => {
+        const bot = { ref: { service: 'media', kind: 'clip', id: '109' }, how: 'bot', agent: 'Claude-User', seconds: 0 };
+        const originalRun = db.run;
+        let release = null;
+        let started = null;
+        const gate = new Promise((resolve) => { release = resolve; });
+        const entered = new Promise((resolve) => { started = resolve; });
+        db.run = async function (sql, args) {
+            if (String(sql).includes('INSERT INTO content_view_counts') && args && args[2] === '109') {
+                started();
+                await gate;
+            }
+            return await originalRun.call(this, sql, args);
+        };
+        try {
+            const firstPromise = postAuthed({ events: [bot] }, SERVICE);
+            await entered;
+            const second = await postAuthed({ events: [bot] }, SERVICE);
+            assert.strictEqual(second.json.results[0].public, false, 'the concurrent duplicate sees the held slot');
+            assert.strictEqual(second.json.results[0].reason, 'bot');
+            release();
+            const first = await firstPromise;
+            assert.strictEqual(first.json.results[0].public, true, 'only the first request counts');
+            assert.strictEqual((await countsOf('media', 'clip', '109')).views, 1, 'one stored public view');
+        } finally { db.run = originalRun; }
     });
 
     await check('which crawlers looked: by name in real answers only, never in public ones', async () => {
@@ -527,6 +592,56 @@ const http = require('http');
         assert.strictEqual((await realCounts('live', 'vod', '715')).real.people, 1);
         r = await postAuthed({ events: [asSubject(716, sub)] }, LIVERECORDER);
         assert.strictEqual(r.json.results[0].accepted, false, 'nor on a community ref');
+    });
+
+    await check('non-service principals can read public views but cannot record or read private counts', async () => {
+        const own = ev('community', 'post', 801, 'impression', 1, 'beacon_session_801');
+        const foreign = ev('live', 'stream', 802, 'impression', 1, 'beacon_session_802');
+        const bot = { ref: { service: 'community', kind: 'post', id: '803' }, how: 'bot', seconds: 1, agent: 'TestBot' };
+        for (const [role, token] of [['app', APPRECORDER], ['scoped app', APPSCOPED], ['sandbox', SANDBOX], ['moderator', MOD]]) {
+            const r = await postAuthed({ events: [own, foreign, bot] }, token);
+            assert.strictEqual(r.status, 200, role);
+            assert.deepStrictEqual(r.json.results, Array.from({ length: 3 }, () => ({
+                accepted: false, counted: false, engaged: false, public: false, reason: 'principal',
+            })), role);
+        }
+        for (const ref of [own.ref, foreign.ref, bot.ref]) {
+            const publicCounts = await countsOf(ref.service, ref.kind, ref.id);
+            assert.ok(!publicCounts || publicCounts.views === 0, 'refused batches did not record anything');
+        }
+        // Public browser beacons and signed-in people retain their existing recording path.
+        assert.strictEqual((await post({ events: [own] })).json.results[0].public, true);
+        assert.strictEqual((await postAuthed({ events: [foreign] }, CREATOR)).json.results[0].public, true);
+        for (const token of [APPRECORDER, APPSCOPED, SANDBOX, MOD]) {
+            const c = await getAuthed('/counts?service=community&kind=post&id=801&real=1', token);
+            assert.ok(c.json.counts.views >= 1, 'public views are still readable');
+            assert.strictEqual(c.json.counts.real, undefined);
+            assert.strictEqual(c.headers.get('cache-control'), 'private, no-store');
+            assert.match(c.headers.get('vary') || '', /Authorization/);
+            const agg = await getAuthed('/aggregate?scope=item&service=community&kind=post&id=801&real=1', token);
+            assert.strictEqual(agg.json.real, false);
+            assert.strictEqual(agg.json.totals.watched, undefined);
+            assert.strictEqual(agg.headers.get('cache-control'), 'private, no-store');
+            assert.match(agg.headers.get('vary') || '', /Authorization/);
+            const ret = await getAuthed('/retention?service=community&kind=post&id=801', token);
+            assert.strictEqual(ret.status, 403);
+        }
+        assert.ok((await realCounts('community', 'post', '801')).real, 'first-party service still reads real numbers');
+    });
+
+    await check('the network-wide creator listing is private and varies by Authorization even without real=1', async () => {
+        const listing = '/aggregate?scope=creator&days=7';
+        for (const [name, token, status] of [['anonymous', null, 403], ['a person', CREATOR, 403], ['a scoped app', APPSCOPED, 403], ['a moderator', MOD, 403], ['service', SERVICE, 200]]) {
+            const r = token ? await getAuthed(listing, token) : await get(listing);
+            assert.strictEqual(r.status, status, `${name}: ${status}`);
+            assert.strictEqual(r.headers.get('cache-control'), 'private, no-store', `${name}: never a shared cache`);
+            assert.match(r.headers.get('vary') || '', /Authorization/, `${name}: varies by Authorization`);
+        }
+        const before = await get('/aggregate?scope=site&days=7');
+        assert.strictEqual(before.headers.get('cache-control'), 'public, max-age=60', 'public open site totals stay shareable');
+        const withReal = await get('/aggregate?scope=creator&days=7&real=1', SERVICE);
+        assert.strictEqual(withReal.headers.get('cache-control'), 'private, no-store');
+        assert.match(withReal.headers.get('vary') || '', /Authorization/);
     });
 
     await check('privacy: no IP, user agent or raw session id is stored', async () => {
