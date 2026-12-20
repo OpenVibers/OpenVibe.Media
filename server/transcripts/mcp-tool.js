@@ -25,10 +25,12 @@ function toolError(status, mcpMessage) {
 function createTranscriptTranslationTool({ transcript } = {}) {
     async function run(args, context = {}) {
         if (!args || typeof args !== 'object' || Array.isArray(args)) throw toolError(400, 'Invalid tool arguments');
-        const objectId = String(args.object_id || '');
+        // Advertised types are enforced here, before any service read: an array or number would otherwise
+        // coerce (String(['med_…']) joins into a passing id) and an overlong lang would reach the service.
+        const objectId = typeof args.object_id === 'string' ? args.object_id : '';
         if (!OBJECT.test(objectId)) throw toolError(400, 'Invalid tool arguments');
-        const lang = String(args.lang || '');
-        if (!lang) throw toolError(400, 'Invalid tool arguments');
+        const lang = typeof args.lang === 'string' ? args.lang : '';
+        if (lang.length < 2 || lang.length > 35) throw toolError(400, 'Invalid tool arguments');
         if (!transcript || typeof transcript.translation !== 'function') {
             throw toolError(503, 'Verified broadcast data is unavailable');
         }

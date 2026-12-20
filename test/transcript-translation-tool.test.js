@@ -40,7 +40,12 @@ const doc = {
     assert.strictEqual(calls[0].options.authorization, AUTH);
 
     // Bad arguments are refused before the service is touched.
-    for (const bad of [null, 'es', [], {}, { object_id: 'nope', lang: 'es' }, { object_id: OBJECT_ID }, { object_id: OBJECT_ID, lang: '' }]) {
+    for (const bad of [null, 'es', [], {}, { object_id: 'nope', lang: 'es' }, { object_id: OBJECT_ID }, { object_id: OBJECT_ID, lang: '' },
+        // Advertised types/lengths are enforced before any read: arrays/numbers must not coerce into valid
+        // values (String([OBJECT_ID]) would pass the id pattern), and lang is bounded to the schema's 2..35.
+        { object_id: [OBJECT_ID], lang: 'es' }, { object_id: OBJECT_ID, lang: ['es'] }, { object_id: 42, lang: 'es' },
+        { object_id: OBJECT_ID, lang: 123 }, { object_id: OBJECT_ID, lang: 'e' }, { object_id: OBJECT_ID, lang: 'x'.repeat(36) },
+        { object_id: OBJECT_ID, lang: { toString: () => 'es' } }]) {
         await assert.rejects(tool.run(bad, { actor: OWNER }),
             (err) => err.status === 400 && err.mcpMessage === 'Invalid tool arguments');
     }
@@ -71,5 +76,46 @@ const doc = {
             (err) => err.status === 503 && err.mcpMessage === 'Verified broadcast data is unavailable');
     }
 
-    console.log('transcript translation tool: stored-track read, principal, and error mapping pass');
+    // A joined-recording caption read resolves its source plan through a PLAIN recording lookup
+    // ({ derive: false }): the deriving present()/discovery path queues HLS derivation jobs per uncut part,
+    // and a read must never do that. Stubbed service + recording service; every recording get must carry it.
+    {
+        const { createTranscriptService } = require('../server/transcripts/service');
+        const REC_ID = 'med_01ARZ3NDEKTSV4RRFFQ69G5FBV';
+        const P1 = 'med_01ARZ3NDEKTSV4RRFFQ69G5FCV';
+        const P2 = 'med_01ARZ3NDEKTSV4RRFFQ69G5FDV';
+        const recObj = { id: REC_ID, app_id: 'live', namespace: 'live', kind: 'asset', visibility: 'public', owner_subject: OWNER, legacy_ref: null, metadata: JSON.stringify({ recording: true, virtual: true }) };
+        const partObjs = {
+            [P1]: { id: P1, app_id: 'live', namespace: 'live', kind: 'asset', visibility: 'public', owner_subject: OWNER, legacy_ref: null, metadata: '{}' },
+            [P2]: { id: P2, app_id: 'live', namespace: 'live', kind: 'asset', visibility: 'public', owner_subject: OWNER, legacy_ref: null, metadata: '{}' },
+        };
+        const vodRows = {
+            11: { id: 11, app_id: 'live', object_id: P1, visibility: 'public', is_public: true, clips_only: false, duration_seconds: 6 },
+            12: { id: 12, app_id: 'live', object_id: P2, visibility: 'public', is_public: true, clips_only: false, duration_seconds: 6 },
+        };
+        const recCalls = [];
+        const svc = createTranscriptService({
+            database: { get: async (sql, params = []) => {
+                if (sql.includes('FROM vods WHERE id')) return vodRows[params[0]] || null;
+                if (sql.includes('FROM media_objects WHERE id')) return partObjs[params[0]] || null;
+                return null;   // clips/shares lookups: no legacy row, public visibility column decides
+            } },
+            objectAccess: { objectFor: async (id) => (id === REC_ID ? recObj : partObjs[id] || null), allow: async () => true, safe: () => true, owns: (o, p) => o.owner_subject === p.subject },
+            recordingService: { get: async (appId, id, opts) => {
+                recCalls.push({ appId, id, opts });
+                return { parts: [{ vod_id: 11, start_ms: 0, duration_ms: 6000 }, { vod_id: 12, start_ms: 6000, duration_ms: 6000 }], duration_ms: 12000 };
+            } },
+            fetchTranscripts: async () => ({ 11: { segments: [{ start: 0.5, end: 1.5, text: 'Hello world' }], events: [] }, 12: { segments: [{ start: 0.5, end: 1.5, text: 'Part two' }], events: [] } }),
+            fetchTranslation: async (objectId, lang) => ({ object_id: objectId, lang, kind: 'captions', found: true, source_lang: 'en', segments: [
+                { from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' },
+                { from: 6.5, to: 7.5, text: 'Part two', translation: 'Segunda parte' } ] }),
+        });
+        const joined = await svc.translation(REC_ID, 'es', { type: 'user', subject: OWNER, key: OWNER, staff: false });
+        assert.strictEqual(joined.segments.length, 2);
+        assert.strictEqual(joined.text, 'Hola mundo Segunda parte');
+        assert.ok(recCalls.length >= 2, 'the plan resolves and rechecks');
+        for (const c of recCalls) assert.deepStrictEqual(c.opts, { derive: false }, 'caption reads use a plain recording lookup, never the deriving one');
+    }
+
+    console.log('transcript translation tool: stored-track read, principal, error mapping, strict args and plain source lookup pass');
 })().catch((err) => { console.error(err); process.exit(1); });

@@ -57,7 +57,7 @@ async function partLengths(parts) {
 }
 
 /** A recording's public answer: its object id, state, length and parts with their place (recording time, ms). */
-async function present(rec) {
+async function present(rec, { derive: deriveOpt } = {}) {
     if (!rec) return null;
     const parts = await partsOf(rec.object_id);
     const lengths = await partLengths(parts);
@@ -69,8 +69,10 @@ async function present(rec) {
         return part;
     });
     const obj = await model.getObject(rec.object_id);
-    const derive = model.parseJson(obj?.metadata, {}).timeline_v1 !== true;
-    const hls = await require('../objects/hls').discoveryForObject(obj, { derive }).catch(() => null);
+    const derive = deriveOpt === true || (deriveOpt === undefined && model.parseJson(obj?.metadata, {}).timeline_v1 !== true);
+    // derive === false is a plain lookup (caption/source-plan reads): no HLS discovery at all, so the read can
+    // never queue object.cmaf/rendition derivation jobs (joinedRows/discoveryForObject queue per uncut part).
+    const hls = derive === false ? null : await require('../objects/hls').discoveryForObject(obj, { derive }).catch(() => null);
     return {
         id: rec.object_id, key: rec.group_key, state: rec.state, duration_ms: at, duration_seconds: Math.round(at / 1000),
         vod_id: out.length ? out[0].vod_id : null, parts: out, ...(hls || {}),
@@ -83,9 +85,9 @@ async function byKey(appId, key) {
     return rec ? await present(rec) : null;
 }
 
-async function get(appId, objectId) {
+async function get(appId, objectId, options = {}) {
     const rec = await db.get('SELECT * FROM media_recordings WHERE app_id = ? AND object_id = ?', [appId, String(objectId)]);
-    return rec ? await present(rec) : null;
+    return rec ? await present(rec, options) : null;
 }
 
 async function forVod(appId, vodId) {
