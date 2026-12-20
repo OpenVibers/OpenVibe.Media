@@ -26,11 +26,17 @@ const path = require('path');
     const now = arg('now') === null ? Date.now() : Date.parse(arg('now'));
     if (!Number.isFinite(now)) usage('--now must be an RFC 3339 instant');
 
-    await require('../server/db/database').initDb();   // PostgreSQL (DATABASE_URL), as the service
-    const db = require('../server/db/database');
+    const database = require('../server/db/database');
     const { planMergeDryRun, writeReport } = require('../server/broadcasts/merge-dry-run');
     const text = (ms) => `${(Number(ms) / 1000).toFixed(1)} s`;
-    const report = await planMergeDryRun({ database: db, now, days, gap_minutes: gapMinutes });
+    // Read reports use a SELECT-only handle: no owner migrations, no direct migration URL, no writes.
+    const reader = await database.openReadOnly();
+    let report;
+    try {
+        report = await reader.read(async (view) => await planMergeDryRun({ database: view, now, days, gap_minutes: gapMinutes }));
+    } finally {
+        await reader.close();
+    }
     const file = writeReport(report, arg('out') ? path.resolve(arg('out')) : null);
     if (has('json')) {
         console.log(JSON.stringify({ ...report, report: file }, null, 2));
@@ -41,13 +47,12 @@ const path = require('path');
         for (const [name, count] of Object.entries(c.skipped)) console.log(`  skipped ${name.padEnd(20)} ${count}`);
         console.log('');
         for (const group of report.groups) {
-            console.log(`  ${group.owner_subject}: ${group.object_ids.join(' → ')} (${group.part_count} sealed parts, ${group.from_at} … ${group.to_at}, media ${text(group.media_ms)})`);
+            console.log(`  ${group.owner_subject}: ${group.object_ids.join(' → ')} (${group.part_count} sealed parts, media ${text(group.media_ms)}, elapsed ${text(group.elapsed_ms)}, gaps ${text(group.gap_ms)})`);
             for (const join of group.joins) console.log(`      ${join.from_object_id} → ${join.to_object_id}: gap ${text(join.gap_ms)}`);
         }
         console.log('');
         console.log('Nothing was merged or changed. This is a dry run report only.');
         console.log(`Report: ${file}`);
     }
-    await db.close();
     process.exit(0);
 })().catch((err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); });

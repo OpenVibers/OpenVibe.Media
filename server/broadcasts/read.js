@@ -115,7 +115,7 @@ function createReadService({ db = require('../db/database'), eventSecret = null,
     async function mergeDryRun(actor, { days, gap_minutes: gapMinutes } = {}) {
         needSubject(actor);
         return await planMergeDryRun({
-            db, owner: actor, now: typeof now === 'function' ? now() : Date.now(),
+            database: db, owner: actor, now: typeof now === 'function' ? now() : Date.now(),
             ...(days === undefined ? {} : { days }), ...(gapMinutes === undefined ? {} : { gap_minutes: gapMinutes }),
         });
     }

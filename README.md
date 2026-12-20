@@ -141,8 +141,8 @@ scripts/vod-duration-reconcile.js   stored VOD durations vs the real files (dry 
 scripts/vods-orphans-report.js      read-only report on the B2 vods-orphans/ prefix (matches, sizes, recommendations);
                                     --storage: the whole storage against the database (files and keys no row names,
                                     copies that are not there, open multipart uploads), as the monthly job does
-scripts/broadcast-merge-dry-run.js  read-only 30-day broadcast merge dry run (sealed parts under 30 minutes apart,
-                                    not after creator_end); writes a JSON report, merges nothing
+scripts/broadcast-merge-dry-run.js  read-only 30-day broadcast merge dry run over verified media clocks (SELECT-only
+                                    report connection, private non-overwriting JSON report; merges nothing)
 ```
 
 ## Visitor sign-in
