@@ -3,6 +3,7 @@
 const express = require('express');
 const { http } = require('openvibe-contracts');
 const { ClipProblem, createUtcClipService } = require('./utc-service');
+const { clipEndpointMethods, isClipPreflight } = require('./preflight');
 
 const CREATE = 'media.timeline.clip.create';
 const READ = 'media.timeline.read';
@@ -11,9 +12,28 @@ function createUtcClipRouter({ service, authenticate }) {
     if (!service || typeof authenticate !== 'function') throw new TypeError('UTC clips require an authenticated service');
     const router = express.Router();
     router.use((_req, res, next) => { res.set('Cache-Control', 'private, no-store'); next(); });
+    // Route-scoped preflight only for the real clip endpoint/method pairs (mirrors timelines): the
+    // tenant /api/v1/:app preflight keeps every other clips path (server/index.js excludes these pairs).
+    router.options('*', (req, res, next) => {
+        const path = `${req.baseUrl || ''}${req.path || ''}`;
+        if (!isClipPreflight(path, req.get('Access-Control-Request-Method'))) return next();
+        const methods = clipEndpointMethods(path);
+        res.set('Cache-Control', 'private, no-store');
+        res.set({
+            Allow: [...methods, 'OPTIONS'].join(', '),
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': [...methods, 'OPTIONS'].join(', '),
+            'Access-Control-Allow-Headers': 'Accept, Authorization, Content-Type, Idempotency-Key, X-OpenVibe-Request-Id, traceparent',
+            'Access-Control-Max-Age': '600',
+        });
+        return res.status(204).end();
+    });
 
     function run(capability, fn) {
         return (req, res, next) => {
+            // Browser SDK calls use bearer auth with credentials omitted; matched routes reflect CORS
+            // without cookies (mirrors timelines' withCors — fallthrough answers get no wildcard).
+            if (req.get('Origin') && !req.get('Cookie')) res.set('Access-Control-Allow-Origin', '*');
             Promise.resolve().then(async () => {
                 // The authenticated principal and canonical object grant bind the tenant, never an input app hint.
                 const principal = await authenticate(req, { capability });

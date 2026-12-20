@@ -212,8 +212,9 @@ const ready = (async () => {
     // timeline routes below are not tenant routes: their route-scoped preflight must answer on the /api/v1 alias too.
     const FRAME_SEARCH_OPTIONS = /^\/api\/v1\/frames\/[^/]+\/search\/?$/;
     const { isTimelinePreflight } = require('./timelines/preflight');
+    const { isClipPreflight } = require('./clip/preflight');
     app.options(['/api/v1/:app/*', '/api/v2/:app/*'], async (req, res, next) => {
-        if (FRAME_SEARCH_OPTIONS.test(req.path) || isTimelinePreflight(req.path, req.get('Access-Control-Request-Method'))) return next();
+        if (FRAME_SEARCH_OPTIONS.test(req.path) || isTimelinePreflight(req.path, req.get('Access-Control-Request-Method')) || isClipPreflight(req.path, req.get('Access-Control-Request-Method'))) return next();
         const origin = req.headers.origin;
         const appRow = await db.getApp(String(req.params.app || ''));
         if (origin && appRow && db.appAllowedOrigins(appRow).includes(origin)) {

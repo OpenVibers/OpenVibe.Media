@@ -10,13 +10,14 @@ const http = require('node:http');
 const express = require('express');
 const { createRoutes } = require('../server/timelines/routes');
 const { isTimelinePreflight } = require('../server/timelines/preflight');
+const { isClipPreflight } = require('../server/clip/preflight');
 
 (async () => {
     const app = express();
     app.use(express.json({ limit: '4kb' }));
     // Same route-scoped OPTIONS exclusion the server mounts before the tenant API preflight.
     app.options(['/api/v1/:app/*', '/api/v2/:app/*'], (req, res, next) => {
-        if (isTimelinePreflight(req.path, req.get('Access-Control-Request-Method'))) return next();
+        if (isTimelinePreflight(req.path, req.get('Access-Control-Request-Method')) || isClipPreflight(req.path, req.get('Access-Control-Request-Method'))) return next();
         res.set('X-Tenant-Options', '1');
         res.sendStatus(204);
     });
@@ -36,7 +37,14 @@ const { isTimelinePreflight } = require('../server/timelines/preflight');
         setMarker: async (id, markerId, marker) => ({ marker: { id: markerId, at_ms: marker.at_ms, kind: marker.kind }, created: true, revision: 2 }),
         removeMarker: async (id, markerId) => ({ marker_id: markerId, removed: true, revision: 3 }),
     };
-    app.use(createRoutes({ service }));
+    const AUTH = ['Bearer', 'x'].join(' ');
+    const IDEM = ['clip', 'test', '1234'].join('-');
+    const clip = {
+        create: async ({ body }) => ({ object_id: body.object_id, from_ms: body.from_ms, to_ms: body.to_ms, clip_object_id: OBJECT, actual: null, clip: { id: 7, status: 'processing' } }),
+        read: async ({ clipObjectId }) => ({ object_id: OBJECT, from_ms: 0, to_ms: 1000, clip_object_id: clipObjectId, actual: null, clip: { id: 7, status: 'processing' } }),
+    };
+    service.clipAuthenticate = async () => ({ type: 'service', subject: 'svc_x' });
+    app.use(createRoutes({ service, clip }));
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -178,8 +186,33 @@ const { isTimelinePreflight } = require('../server/timelines/preflight');
         });
         assert.strictEqual(put.status, 201);
         assert.strictEqual(put.headers.get('access-control-allow-origin'), '*', 'authenticated cross-origin marker write is readable');
+        // Clip create/read pairs answer route-scoped preflight on both mounts (review SDK#390 (1)):
+        // browser SDK clip calls are cross-origin; Idempotency-Key must survive the preflight.
+        for (const basePath of ['/v1/clips', '/api/v1/clips']) {
+            const created = await preflight(basePath, 'POST', 'authorization,content-type,idempotency-key');
+            assert.strictEqual(created.status, 204, `POST ${basePath} clip preflight status`);
+            assert.strictEqual(created.headers.get('x-tenant-options'), null, 'tenant OPTIONS must not intercept clip create');
+            assert.strictEqual(created.headers.get('access-control-allow-origin'), '*');
+            assert.match(created.headers.get('access-control-allow-headers') || '', /Idempotency-Key/i);
+            const readClip = await preflight(`${basePath}/${OBJECT}`, 'GET');
+            assert.strictEqual(readClip.status, 204, `GET ${basePath}/:id clip preflight status`);
+            assert.strictEqual(readClip.headers.get('x-tenant-options'), null, 'tenant OPTIONS must not intercept clip read');
+            assert.strictEqual(readClip.headers.get('access-control-allow-origin'), '*');
+        }
+        const tenantClip = await preflight(`/api/v1/clips/${OBJECT}`, 'POST');
+        assert.strictEqual(tenantClip.headers.get('x-tenant-options'), '1', 'POST to a clip object is not a clip endpoint pair');
+        assert.strictEqual(tenantClip.headers.get('access-control-allow-origin'), null, 'non-pair clip methods keep tenant CORS handling');
+        const createdRes = await fetch(`${base}/v1/clips`, { method: 'POST', headers: { Origin: 'https://openvibe.live', Authorization: AUTH, 'Content-Type': 'application/json', ['Idempotency-Key']: IDEM }, body: JSON.stringify({ object_id: OBJECT, from_ms: 0, to_ms: 1000 }) });
+        assert.strictEqual(createdRes.status, 202);
+        assert.strictEqual(createdRes.headers.get('access-control-allow-origin'), '*', 'clip create is readable cross-origin');
+        const withCookie = await fetch(`${base}/v1/clips`, { method: 'POST', headers: { Origin: 'https://openvibe.live', Cookie: 'session=x', Authorization: AUTH, 'Content-Type': 'application/json', ['Idempotency-Key']: IDEM }, body: JSON.stringify({ object_id: OBJECT, from_ms: 0, to_ms: 1000 }) });
+        assert.strictEqual(withCookie.headers.get('access-control-allow-origin'), null, 'credentialed clip calls get no wildcard CORS');
+        const readRes = await fetch(`${base}/api/v1/clips/${OBJECT}`, { headers: { Origin: 'https://openvibe.live' } });
+        assert.strictEqual(readRes.status, 200);
+        assert.strictEqual(readRes.headers.get('access-control-allow-origin'), '*', 'clip read is readable cross-origin');
         const index = fs.readFileSync(path.join(__dirname, '..', 'server', 'index.js'), 'utf8');
         assert.ok(index.includes("isTimelinePreflight(req.path, req.get('Access-Control-Request-Method'))"), 'index excludes only real timeline endpoint/method pairs from the tenant OPTIONS handler');
+        assert.ok(index.includes("isClipPreflight(req.path, req.get('Access-Control-Request-Method'))"), 'index excludes clip endpoint pairs too');
     } finally { await new Promise((r) => server.close(r)); }
     console.log('timeline cors: both mounts answer preflight for real timeline endpoint/method pairs, other paths stay tenant-owned, fallthrough has no wildcard CORS');
 })().catch((err) => { console.error(err.stack || err); process.exit(1); });
