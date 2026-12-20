@@ -52,11 +52,7 @@ function createSignalsService({ timeline, transcript = null } = {}) {
         const parsed = parseQuery(query);
         if (!parsed.ok) throw Object.assign(new Error(parsed.detail), { status: 400, code: 'timeline.invalid_query' });
         if (!timeline || typeof timeline.snapshot !== 'function') throw Object.assign(new Error('Timeline unavailable'), { status: 503 });
-        const snapshot = await timeline.snapshot(objectId, actor);
-        const ranges = Array.isArray(snapshot.ranges) ? snapshot.ranges : [];
-        const markers = Array.isArray(snapshot.markers) ? snapshot.markers : [];
-        const rangeEnd = Math.max(0, ...ranges.map((r) => Number(r.to_ms) || 0));
-        const markerEnd = Math.max(0, ...markers.map((m) => Number(m.at_ms) || 0));
+        let snapshot = await timeline.snapshot(objectId, actor);
         const wantsTranscript = parsed.kinds.some((k) => TRANSCRIPT_KINDS.has(k));
 
         let doc = null, transcriptState = transcript ? 'unavailable' : 'disabled';
@@ -70,10 +66,17 @@ function createSignalsService({ timeline, transcript = null } = {}) {
             } catch (err) {
                 transcriptState = err && err.status === 404 ? 'missing' : 'unavailable';
             }
+            // Recheck timeline access after the transcript await: a withdrawal or remap during the read must not
+            // return signals, and the returned revision/markers are the refreshed authorized snapshot.
+            snapshot = await timeline.snapshot(snapshot.object_id, actor);
         } else if (!wantsTranscript) {
             transcriptState = 'not-requested';
         }
 
+        const ranges = Array.isArray(snapshot.ranges) ? snapshot.ranges : [];
+        const markers = Array.isArray(snapshot.markers) ? snapshot.markers : [];
+        const rangeEnd = Math.max(0, ...ranges.map((r) => Number(r.to_ms) || 0));
+        const markerEnd = Math.max(0, ...markers.map((m) => Number(m.at_ms) || 0));
         const duration = Math.max(rangeEnd, markerEnd, Number(snapshot.live_edge_ms) || 0, Number(doc && doc.duration_ms) || 0);
         const fromMs = parsed.fromMs ?? 0;
         const toMs = parsed.toMs ?? duration;
@@ -98,10 +101,21 @@ function createSignalsService({ timeline, transcript = null } = {}) {
         if (parsed.kinds.includes('speech')) {
             if (okDoc) {
                 const vals = new Array(buckets).fill(0);
+                const spans = [];
                 for (const s of (doc.segments || [])) {
                     const a = Number(s.start_ms), b = Number(s.end_ms);
                     if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a || b <= fromMs || a >= toMs) continue;
-                    const start = Math.max(fromMs, a), end = Math.min(toMs, b);
+                    spans.push([Math.max(fromMs, a), Math.min(toMs, b)]);
+                }
+                // Speech coverage is the union of the intervals, so overlapping words/segments are not counted twice.
+                spans.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+                const merged = [];
+                for (const span of spans) {
+                    const last = merged[merged.length - 1];
+                    if (last && span[0] <= last[1]) last[1] = Math.max(last[1], span[1]);
+                    else merged.push([span[0], span[1]]);
+                }
+                for (const [start, end] of merged) {
                     const first = idx(start), last = idx(end - 1);
                     for (let i = first; i <= last && i < buckets; i++) {
                         const lo = Math.max(start, bounds[i].from_ms), hi = Math.min(end, bounds[i].to_ms);
@@ -116,8 +130,9 @@ function createSignalsService({ timeline, transcript = null } = {}) {
                 const vals = new Array(buckets).fill(0);
                 for (const e of (doc.sound_events || doc.events || [])) {
                     const a = Number(e.start_ms ?? e.start), b = Number(e.end_ms ?? e.end);
-                    if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a || b <= fromMs || a >= toMs) continue;
-                    const i = idx(Math.max(fromMs, a));
+                    if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a || a < fromMs || a >= toMs) continue;
+                    // A sound counts only when it starts inside the requested window, never when it started earlier.
+                    const i = idx(a);
                     if (i >= 0 && i < buckets) vals[i] += 1;
                 }
                 sound = bounds.map((b, i) => ({ ...b, value: vals[i] }));
@@ -167,9 +182,19 @@ function createSignalsRoutes({ service, authenticate = access.authenticate, acce
             let transcriptPrincipal = actor;
             let viewer = null;
             if (accessPrincipal && req.get('Authorization')) {
-                try { transcriptPrincipal = await accessPrincipal(req); } catch { transcriptPrincipal = actor; }
+                try {
+                    const principal = await accessPrincipal(req);
+                    // Keep the service owner (X-OV-User-Id) that the timeline route already verified, while keeping
+                    // the transcript route's namespace/capability and viewer-delegation scopes.
+                    transcriptPrincipal = actor && actor.type === 'service' && principal && principal.type === 'service'
+                        && principal.forwarded == null && actor.forwarded != null
+                        ? { ...principal, forwarded: actor.forwarded } : principal;
+                    if (principal && principal.viewer && principal.viewer.type === 'user' && principal.viewer.subject) {
+                        viewer = principal.viewer.subject;
+                    }
+                } catch { transcriptPrincipal = actor; }
             }
-            if (actor && actor.type === 'service') {
+            if (actor && actor.type === 'service' && !viewer) {
                 const raw = String(req.get('X-OV-Viewer-Subject') || '').trim();
                 const id = raw.replace(/^user:/, '');
                 if (id && /^(usr|gst)_[0-9A-HJKMNP-TV-Z]{26}$/.test(id)) viewer = id;

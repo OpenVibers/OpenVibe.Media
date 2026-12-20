@@ -41,7 +41,8 @@ function snapshot(overrides = {}) {
         segments: [{ start_ms: 5000, end_ms: 15000, text: 'secret transcript words' }, { start_ms: 55000, end_ms: 65000, text: 'more secret words' }],
         sound_events: [{ start_ms: 15000, end_ms: 16000, label: 'secret music label' }, { start_ms: 25000, end_ms: 30000, label: 'secret laughter label' }],
     };
-    const transcript = { async get() { return doc; } };
+    let seenTranscript = null;
+    const transcript = { async get(id, principal, options) { seenTranscript = { id, principal, options }; return doc; } };
     const service = createSignalsService({ timeline, transcript });
 
     const out = await service.readRequest(OBJECT, { type: 'anonymous' }, { from: '0', to: '60000', bucket_ms: '10000' });
@@ -59,6 +60,30 @@ function snapshot(overrides = {}) {
     const wire = JSON.stringify(out);
     for (const secret of ['secret transcript words', 'secret music label', 'secret laughter label']) assert.ok(!wire.includes(secret), 'no raw text or labels');
     assert.equal(out.tracks.every((t) => t.values.every((b) => b.from_ms >= 0 && b.to_ms <= 60000 && b.to_ms > b.from_ms)), true);
+
+    // Overlapping speech intervals are united (never double counted) and a sound starting before the window is ignored.
+    const overlapDoc = { duration_ms: 60000,
+        segments: [{ start_ms: 5000, end_ms: 20000 }, { start_ms: 15000, end_ms: 25000 }, { start_ms: 50000, end_ms: 60000 }],
+        sound_events: [{ start_ms: 4000, end_ms: 12000 }, { start_ms: 20000, end_ms: 21000 }] };
+    const overlapService = createSignalsService({ timeline, transcript: { async get() { return overlapDoc; } } });
+    const overlap = await overlapService.readRequest(OBJECT, { type: 'anonymous' }, { kinds: 'speech,sound', from: '10000', to: '30000', bucket_ms: '10000' });
+    assert.deepEqual(overlap.tracks.find((t) => t.kind === 'speech').values.map((v) => v.value), [1, 0.5]);
+    assert.deepEqual(overlap.tracks.find((t) => t.kind === 'sound').values.map((v) => v.value), [0, 1]);
+
+    // Timeline access is rechecked after the transcript read; a withdrawal answers 404, a changed snapshot is used.
+    let recheckCalls = 0, denyOnRecheck = true;
+    const recheckTimeline = { async snapshot() {
+        recheckCalls++;
+        if (recheckCalls > 1 && denyOnRecheck) throw Object.assign(new Error('gone'), { status: 404 });
+        return snapshot({ revision: 8, markers: [{ at_ms: 30000, kind: 'highlight', id: 'h2' }] });
+    } };
+    const recheckService = createSignalsService({ timeline: recheckTimeline, transcript: { async get() { return doc; } } });
+    await assert.rejects(() => recheckService.readRequest(OBJECT, { type: 'anonymous' }, { kinds: 'speech', from: '0', to: '60000', bucket_ms: '10000' }), (e) => e.status === 404);
+    denyOnRecheck = false; recheckCalls = 0;
+    const refreshed = await recheckService.readRequest(OBJECT, { type: 'anonymous' }, { kinds: 'markers,speech', from: '0', to: '60000', bucket_ms: '10000' });
+    assert.equal(recheckCalls, 2);
+    assert.equal(refreshed.revision, 8);
+    assert.deepEqual(refreshed.tracks.find((t) => t.kind === 'markers').values.map((v) => v.value), [0, 0, 0, 1, 0, 0]);
 
     // Default buckets are bounded (at most 120) and the span is half-open.
     const defaulted = await service.readRequest(OBJECT, { type: 'anonymous' }, { kinds: 'markers' });
@@ -89,11 +114,17 @@ function snapshot(overrides = {}) {
         service,
         authenticate: async (req) => {
             if (req.get('Authorization') === 'Bearer bad') throw Object.assign(new Error('token'), { status: 401 });
+            if (req.get('Authorization') === 'Bearer service') return { type: 'service', service: { sub: 'svc:live', cap: {} }, capability: 'media.timeline.read', forwarded: 4242 };
             if (req.get('X-Test-Actor') === 'denied') return { type: 'denied' };
             if (req.get('X-Test-Actor') === 'user') return { type: 'user', subject: 'usr_01ARZ3NDEKTSV4RRFFQ69G5FAV' };
             return { type: 'anonymous' };
         },
-        accessPrincipal: null,
+        accessPrincipal: async (req) => {
+            if (req.get('Authorization') !== 'Bearer service') return { type: 'anonymous' };
+            const raw = String(req.get('X-OV-Viewer-Subject') || '').trim();
+            return { type: 'service', service: { sub: 'svc:live', cap: {} }, capability: 'media.timeline.read', forwarded: null,
+                ...(raw ? { viewer: { type: 'user', subject: raw, key: raw, staff: false } } : {}) };
+        },
     }));
     const server = await new Promise((resolve) => { const s = http.createServer(app); s.listen(0, '127.0.0.1', () => resolve(s)); });
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -114,6 +145,14 @@ function snapshot(overrides = {}) {
         const unauth = await fetch(`${base}/v1/timelines/${OBJECT}/signals`, { headers: { authorization: 'Bearer bad' } });
         assert.equal(unauth.status, 401);
         assert.equal((await unauth.json()).code, 'token.invalid');
+        const viewer = 'usr_01ARZ3NDEKTSV4RRFFQ69G5FAV';
+        const svc = await fetch(`${base}/v1/timelines/${OBJECT}/signals?from=0&to=60000&bucket_ms=10000`, {
+            headers: { authorization: 'Bearer service', 'x-ov-viewer-subject': viewer },
+        });
+        assert.equal(svc.status, 200);
+        assert.equal(seenTranscript.principal.forwarded, 4242, 'service owner from the timeline route survives');
+        assert.equal(seenTranscript.principal.viewer.subject, viewer);
+        assert.equal(seenTranscript.options.viewer, viewer);
     } finally { await new Promise((r) => server.close(r)); }
 
     console.log('timeline signals: downsampled speech/sound/markers, privacy, bounds, refusals and both mounts pass');
