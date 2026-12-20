@@ -74,6 +74,11 @@ const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
 
 /** `service:kind:id` — one key across the store, the API and a feed's counts lookup. */
 function keyOf(ref) { return `${ref.service}:${ref.kind}:${ref.id}`; }
+const PROFILE_SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
+const isNetworkProfile = (ref) => !!ref && ref.service === 'network' && ref.kind === 'profile';
+const stableProfileSubject = (id) => PROFILE_SUBJECT_RE.test(String(id || '')) ? String(id) : null;
+/** Network profiles whose item key is the immutable subject carry that subject as their trusted creator. */
+const effectiveViewCreator = (alias = 't') => `CASE WHEN ${alias}.service = 'network' AND ${alias}.kind = 'profile' AND ${alias}.item_id ~ '^usr_[0-9A-HJKMNP-TV-Z]{26}$' THEN ${alias}.item_id ELSE ${alias}.creator_subject END`;
 
 /** Validate a ref. Returns { ok, ref, error }. */
 function normalizeRef(input) {
@@ -178,10 +183,7 @@ async function creatorOf(ref) {
     if (ref.service === 'wiki') return null;
     // Network profiles use the immutable Network subject as their stable item key; the creator is that key,
     // verified server-side (never a client-supplied creator, and handle reuse cannot retain an old owner).
-    if (ref.service === 'network' && ref.kind === 'profile') {
-        const id = String(ref.id || '');
-        return /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(id) ? id : null;
-    }
+    if (isNetworkProfile(ref)) return stableProfileSubject(ref.id);
     if (ref.creator) return ref.creator;
     if (ref.service !== 'media' || !MEDIA_KINDS.has(ref.kind)) return null;
     const table = ref.kind === 'clip' ? 'clips' : 'vods';
@@ -191,10 +193,21 @@ async function creatorOf(ref) {
     } catch { return null; }
 }
 
+/** Correct any historical rows of a stable-subject network profile to the trusted owner on the next write. */
+async function correctProfileOwner(ref, creator) {
+    if (!isNetworkProfile(ref) || !creator || stableProfileSubject(ref.id) !== creator) return;
+    for (const table of ['content_view_counts', 'content_view_days', 'content_view_site_days', 'content_view_hours', 'content_view_bot_days']) {
+        await db.run(`UPDATE ${table} SET creator_subject = ?
+            WHERE service = ? AND kind = 'profile' AND item_id = ? AND creator_subject IS DISTINCT FROM ?`,
+        [creator, ref.service, ref.id, creator]);
+    }
+}
+
 /** Add `d` (a counter → amount map) to the item's total, its UTC day and its site's day. */
 async function bumpAll(ref, d, { creator = null, livePeak = null } = {}, ms = Date.now()) {
     const vals = COUNTERS.map((c) => Number(d[c]) || 0);
     if (!vals.some(Boolean) && livePeak == null) return;
+    if (isNetworkProfile(ref) && creator) await correctProfileOwner(ref, creator);
     const site = ref.site || ref.service;
     const day = dayOf(ms);
     const cols = COUNTERS.join(', ');
@@ -206,21 +219,27 @@ async function bumpAll(ref, d, { creator = null, livePeak = null } = {}, ms = Da
             VALUES (?, ?, ?, ?, ?, ${qs}, ?)
             ON CONFLICT(service, kind, item_id) DO UPDATE SET ${add('content_view_counts')},
                 site = COALESCE(content_view_counts.site, excluded.site),
-                creator_subject = COALESCE(content_view_counts.creator_subject, excluded.creator_subject),
+                creator_subject = CASE WHEN excluded.service = 'network' AND excluded.kind = 'profile'
+                    THEN COALESCE(excluded.creator_subject, content_view_counts.creator_subject)
+                    ELSE COALESCE(content_view_counts.creator_subject, excluded.creator_subject) END,
                 ${peak('content_view_counts')}, updated_at = ov_now()`,
     [ref.service, ref.kind, ref.id, site, creator, ...vals, livePeak]);
     await db.run(`INSERT INTO content_view_days (service, kind, item_id, day, site, creator_subject, ${cols}, live_peak)
             VALUES (?, ?, ?, ?, ?, ?, ${qs}, ?)
             ON CONFLICT(service, kind, item_id, day) DO UPDATE SET ${add('content_view_days')},
                 site = COALESCE(content_view_days.site, excluded.site),
-                creator_subject = COALESCE(content_view_days.creator_subject, excluded.creator_subject),
+                creator_subject = CASE WHEN excluded.service = 'network' AND excluded.kind = 'profile'
+                    THEN COALESCE(excluded.creator_subject, content_view_days.creator_subject)
+                    ELSE COALESCE(content_view_days.creator_subject, excluded.creator_subject) END,
                 ${peak('content_view_days')}`,
     [ref.service, ref.kind, ref.id, day, site, creator, ...vals, livePeak]);
     if (!vals.some(Boolean)) return;
     await db.run(`INSERT INTO content_view_site_days (service, kind, item_id, site, day, creator_subject, ${cols})
             VALUES (?, ?, ?, ?, ?, ?, ${qs})
             ON CONFLICT(service, kind, item_id, site, day) DO UPDATE SET ${add('content_view_site_days')},
-                creator_subject = COALESCE(content_view_site_days.creator_subject, excluded.creator_subject)`,
+                creator_subject = CASE WHEN excluded.service = 'network' AND excluded.kind = 'profile'
+                    THEN COALESCE(excluded.creator_subject, content_view_site_days.creator_subject)
+                    ELSE COALESCE(content_view_site_days.creator_subject, excluded.creator_subject) END`,
     [ref.service, ref.kind, ref.id, site, day, creator, ...vals]);
     // Views by hour (Task D; 0037): real views and engagements only, never bots or public-only sightings.
     const realViews = Number(d.watched) || 0;
@@ -231,7 +250,9 @@ async function bumpAll(ref, d, { creator = null, livePeak = null } = {}, ms = Da
                 ON CONFLICT(service, kind, item_id, hour) DO UPDATE SET
                     views = content_view_hours.views + excluded.views,
                     engaged = content_view_hours.engaged + excluded.engaged,
-                    creator_subject = COALESCE(content_view_hours.creator_subject, excluded.creator_subject)`,
+                    creator_subject = CASE WHEN excluded.service = 'network' AND excluded.kind = 'profile'
+                        THEN COALESCE(excluded.creator_subject, content_view_hours.creator_subject)
+                        ELSE COALESCE(content_view_hours.creator_subject, excluded.creator_subject) END`,
         [ref.service, ref.kind, ref.id, hourOf(ms), creator, realViews, engagedViews]);
     }
 }
@@ -436,7 +457,9 @@ async function recordBot(ref, agent, now = Date.now()) {
     try {
         await db.run(`INSERT INTO content_view_bot_days (service, kind, item_id, day, agent, creator_subject, views) VALUES (?, ?, ?, ?, ?, ?, 1)
                 ON CONFLICT (service, kind, item_id, day, agent) DO UPDATE SET views = content_view_bot_days.views + 1,
-                    creator_subject = COALESCE(content_view_bot_days.creator_subject, excluded.creator_subject)`,
+                    creator_subject = CASE WHEN excluded.service = 'network' AND excluded.kind = 'profile'
+                        THEN COALESCE(excluded.creator_subject, content_view_bot_days.creator_subject)
+                        ELSE COALESCE(content_view_bot_days.creator_subject, excluded.creator_subject) END`,
         [ref.service, ref.kind, ref.id, dayOf(now), name, creator]);
     } catch { /* the total above is the count; the name is a detail */ }
     return { counted: false, engaged: false, public: true, reason: 'bot' };
@@ -543,13 +566,18 @@ const ROW_COLS = `creator_subject, live_peak, ${COUNTERS.join(', ')}`;
 
 /** The creator a stored item names (a canonical subject when the caller sent one), or null. */
 async function creatorOfStored(ref) {
+    if (isNetworkProfile(ref)) {
+        const stable = stableProfileSubject(ref.id);
+        if (stable) return stable;
+    }
     const row = await db.get('SELECT creator_subject FROM content_view_counts WHERE service = ? AND kind = ? AND item_id = ?', [ref.service, ref.kind, ref.id]);
     return row && row.creator_subject ? String(row.creator_subject) : null;
 }
 
 async function countsFor(ref, { realFor = () => false } = {}) {
     const row = await db.get(`SELECT ${ROW_COLS} FROM content_view_counts WHERE service = ? AND kind = ? AND item_id = ?`, [ref.service, ref.kind, ref.id]);
-    const real = !!realFor(row ? row.creator_subject : null, ref);
+    const creator = isNetworkProfile(ref) && stableProfileSubject(ref.id) ? stableProfileSubject(ref.id) : (row ? row.creator_subject : null);
+    const real = !!realFor(creator, ref);
     const out = countsOfRow(row, { real });
     if (real) {
         const sites = await db.all(
@@ -584,12 +612,20 @@ async function countsMany(refs, { realFor = () => false } = {}) {
                  WHERE service = ? AND kind = ? AND item_id IN (${chunk.map(() => '?').join(',')})`,
                 [service, kind, ...chunk]);
             const found = new Map(rows.map((r) => [String(r.item_id), r]));
+            const creatorFor = (id) => {
+                const r = found.get(String(id));
+                if (service === 'network' && kind === 'profile') {
+                    const stable = stableProfileSubject(id);
+                    if (stable) return stable;
+                }
+                return r ? r.creator_subject : null;
+            };
             for (const id of chunk) {
                 const row = found.get(String(id));
-                out[`${service}:${kind}:${id}`] = countsOfRow(row, { real: !!realFor(row ? row.creator_subject : null, { service, kind, id: String(id) }) });
+                out[`${service}:${kind}:${id}`] = countsOfRow(row, { real: !!realFor(creatorFor(id), { service, kind, id: String(id) }) });
             }
             // A real answer names the crawlers that fetched each item too (countsFor does the same for one item).
-            const realIds = chunk.filter((id) => { const r = found.get(String(id)); return r && realFor(r.creator_subject, { service, kind, id: String(id) }); });
+            const realIds = chunk.filter((id) => { const r = found.get(String(id)); return r && realFor(creatorFor(id), { service, kind, id: String(id) }); });
             if (realIds.length) {
                 const botRows = await db.all(
                     `SELECT item_id, agent, SUM(views) AS views FROM content_view_bot_days
@@ -630,23 +666,24 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     const shift = Math.max(0, Math.min(3650, parseInt(offset_days, 10) || 0));
     const to = dayOf(Date.now() - shift * 86_400_000);
     const from = dayOf(Date.now() - (shift + d - 1) * 86_400_000);
-    const where = ['day >= ?', 'day <= ?'];
+    const where = ['t.day >= ?', 't.day <= ?'];
     const params = [from, to];
     const owner = creator == null || creator === '' ? null : String(creator);
     // A site's numbers come from the site-day rows (the site that delivered each view, with the creator); the rest
-    // from the item days.
+    // from the item days. Chat creator attribution is always read through Chat's trusted owner table, never the
+    // browser-supplied creator_subject stored by legacy rows.
     const table = scope === 'site' ? 'content_view_site_days' : 'content_view_days';
-    if (scope === 'creator' && id != null && id !== '') { where.push('creator_subject = ?'); params.push(String(id)); }
-    if (scope === 'site' && id) { where.push('site = ?'); params.push(String(id)); }
+    if (scope === 'creator' && id != null && id !== '') { where.push(`${effectiveViewCreator('t')} = ?`); params.push(String(id)); }
+    if (scope === 'site' && id) { where.push('t.site = ?'); params.push(String(id)); }
     if (scope === 'item' && !owner) {
-        where.push('service = ?', 'kind = ?', 'item_id = ?');
+        where.push('t.service = ?', 't.kind = ?', 't.item_id = ?');
         params.push(String(service || ''), String(kind || ''), String(id || ''));
     } else {
-        if (service) { where.push('service = ?'); params.push(String(service)); }
-        if (kind) { where.push('kind = ?'); params.push(String(kind)); }
-        if (item_id != null && item_id !== '') { where.push('item_id = ?'); params.push(String(item_id)); }
+        if (service) { where.push('t.service = ?'); params.push(String(service)); }
+        if (kind) { where.push('t.kind = ?'); params.push(String(kind)); }
+        if (item_id != null && item_id !== '') { where.push('t.item_id = ?'); params.push(String(item_id)); }
     }
-    if (owner) { where.push('creator_subject = ?'); params.push(owner); }
+    if (owner) { where.push(`${effectiveViewCreator('t')} = ?`); params.push(owner); }
     // Restricted Wiki rows: block historical/untrusted Wiki attribution from creator grouping/filters everywhere, block
     // restricted real breakdowns unless the caller is the trusted Wiki service or an admin, and gate live actor counts
     // independently of `real`. Public views use one public row set (including ordinary Wiki views) at every grouping
@@ -657,19 +694,20 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     const excludeWikiReal = !wiki_allowed && real;
     const excludeWikiBreakdown = excludeWikiCreator || excludeWikiReal;
     const excludeWikiLive = !wiki_allowed;
-    const publicWhere = excludeWikiCreator ? [...where, "service <> 'wiki'"] : where;
+    const publicWhere = excludeWikiCreator ? [...where, "t.service <> 'wiki'"] : where;
     const restrictReal = real && excludeWikiReal && !excludeWikiCreator;
-    const group = scope === 'item' ? 'service, kind, item_id' : scope === 'creator' ? 'creator_subject' : 'site';
-    const creatorExpr = wiki_allowed ? 'MAX(creator_subject)' : "MAX(CASE WHEN service <> 'wiki' THEN creator_subject END)";
+    const creatorCol = effectiveViewCreator('t');
+    const group = scope === 'item' ? 't.service, t.kind, t.item_id' : scope === 'creator' ? creatorCol : 't.site';
+    const creatorExpr = wiki_allowed ? `MAX(${creatorCol})` : `MAX(CASE WHEN t.service <> 'wiki' THEN ${creatorCol} END)`;
     const select = scope === 'item'
-        ? `service, kind, item_id, MAX(site) AS site, ${creatorExpr} AS creator`
-        : scope === 'creator' ? `creator_subject, MAX(site) AS site, ${creatorExpr} AS creator` : `site, ${creatorExpr} AS creator`;
-    const sumCols = COUNTERS.map((c) => `SUM(${c})${c === 'watch_seconds' ? '' : '::bigint'} AS ${c}`).join(', ');
+        ? `t.service, t.kind, t.item_id, MAX(t.site) AS site, ${creatorExpr} AS creator`
+        : scope === 'creator' ? `${creatorCol} AS creator_subject, MAX(t.site) AS site, ${creatorExpr} AS creator` : `t.site, ${creatorExpr} AS creator`;
+    const sumCols = COUNTERS.map((c) => `SUM(t.${c})${c === 'watch_seconds' ? '' : '::bigint'} AS ${c}`).join(', ');
     const restrictedCols = restrictReal
-        ? ', ' + COUNTERS.map((c) => `SUM(CASE WHEN service <> 'wiki' THEN ${c} ELSE 0 END)${c === 'watch_seconds' ? '' : '::bigint'} AS __r_${c}`).join(', ')
-            + ", COUNT(CASE WHEN service <> 'wiki' THEN 1 END) AS __r_rows"
+        ? ', ' + COUNTERS.map((c) => `SUM(CASE WHEN t.service <> 'wiki' THEN t.${c} ELSE 0 END)${c === 'watch_seconds' ? '' : '::bigint'} AS __r_${c}`).join(', ')
+            + ", COUNT(CASE WHEN t.service <> 'wiki' THEN 1 END) AS __r_rows"
         : '';
-    const peakCol = table === 'content_view_days' ? 'MAX(live_peak) AS live_peak' : 'NULL AS live_peak';
+    const peakCol = table === 'content_view_days' ? 'MAX(t.live_peak) AS live_peak' : 'NULL AS live_peak';
     const restrictedRow = (r) => {
         if (!restrictReal) return r;
         if (!r || !(Number(r.__r_rows) > 0)) return null;
@@ -679,7 +717,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     };
     const rows = await db.all(
         `SELECT ${select}, ${sumCols}, ${peakCol}${restrictedCols}
-         FROM ${table} WHERE ${publicWhere.join(' AND ')}
+         FROM ${table} t WHERE ${publicWhere.join(' AND ')}
          GROUP BY ${group} ORDER BY views DESC, ${group} ASC LIMIT ?`,
         [...params, Math.max(1, Math.min(500, parseInt(limit, 10) || 100))]);
     const out = rows.map((r) => {
@@ -698,7 +736,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         return base;
     });
     const totalsRow = await db.get(
-        `SELECT ${sumCols}, ${peakCol}${restrictedCols} FROM ${table} WHERE ${publicWhere.join(' AND ')}`,
+        `SELECT ${sumCols}, ${peakCol}${restrictedCols} FROM ${table} t WHERE ${publicWhere.join(' AND ')}`,
         params);
     const realTotalsRow = restrictReal ? (restrictedRow(totalsRow) || {}) : totalsRow;
     const totals = { views: n(totalsRow && totalsRow.views), peak_concurrent: totalsRow && totalsRow.live_peak != null ? n(totalsRow.live_peak) : null,
@@ -706,10 +744,10 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     const answer = { scope, id: id || null, days: d, from, to, real: !!real, rows: out, totals };
     // By kind (12-17, plan views step 4: Report's by-kind breakdown): the same filtered days grouped by service and kind.
     if (by_kind) {
-        const kindPeak = table === 'content_view_days' ? 'MAX(live_peak) AS live_peak' : 'NULL AS live_peak';
+        const kindPeak = table === 'content_view_days' ? 'MAX(t.live_peak) AS live_peak' : 'NULL AS live_peak';
         const kindRows = await db.all(
-            `SELECT service, kind, ${sumCols}, ${kindPeak}${restrictedCols} FROM ${table} WHERE ${publicWhere.join(' AND ')}
-             GROUP BY service, kind ORDER BY views DESC, service ASC, kind ASC LIMIT 50`,
+            `SELECT t.service, t.kind, ${sumCols}, ${kindPeak}${restrictedCols} FROM ${table} t WHERE ${publicWhere.join(' AND ')}
+             GROUP BY t.service, t.kind ORDER BY views DESC, t.service ASC, t.kind ASC LIMIT 50`,
             params);
         const showReal = by_kind_real != null ? !!by_kind_real && !!real : !!real;
         answer.by_kind = kindRows.map((r) => {
@@ -728,7 +766,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     }
     if (by_day) {
         const dayRows = await db.all(
-            `SELECT day, ${sumCols}, ${peakCol}${restrictedCols} FROM ${table} WHERE ${publicWhere.join(' AND ')} GROUP BY day ORDER BY day ASC`,
+            `SELECT t.day, ${sumCols}, ${peakCol}${restrictedCols} FROM ${table} t WHERE ${publicWhere.join(' AND ')} GROUP BY t.day ORDER BY t.day ASC`,
             params);
         answer.daily = dayRows.map((r) => {
             const row = {
@@ -747,13 +785,13 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     const oneItem = scope === 'item' && !owner;
     const oneCreator = scope === 'creator' && id != null && id !== '';
     if (by_agent && real && (oneItem || oneCreator)) {
-        const bw = ['day >= ?', 'day <= ?'];
+        const bw = ['b.day >= ?', 'b.day <= ?'];
         const bp = [from, to];
-        if (oneItem) { bw.push('service = ?', 'kind = ?', 'item_id = ?'); bp.push(String(service || ''), String(kind || ''), String(id || '')); }
-        else { bw.push('creator_subject = ?'); bp.push(String(id)); }
-        if (excludeWikiBreakdown) bw.push("service <> 'wiki'");
+        if (oneItem) { bw.push('b.service = ?', 'b.kind = ?', 'b.item_id = ?'); bp.push(String(service || ''), String(kind || ''), String(id || '')); }
+        else { bw.push(`${effectiveViewCreator('b')} = ?`); bp.push(String(id)); }
+        if (excludeWikiBreakdown) bw.push("b.service <> 'wiki'");
         const botRows = await db.all(
-            `SELECT agent, SUM(views) AS views FROM content_view_bot_days WHERE ${bw.join(' AND ')} GROUP BY agent ORDER BY SUM(views) DESC, agent ASC LIMIT 20`,
+            `SELECT b.agent, SUM(b.views) AS views FROM content_view_bot_days b WHERE ${bw.join(' AND ')} GROUP BY b.agent ORDER BY SUM(b.views) DESC, b.agent ASC LIMIT 20`,
             bp);
         answer.bots = botRows.map((r) => ({ agent: r.agent, views: n(r.views) }));
     }
@@ -762,15 +800,15 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         const HOUR_MS = 3_600_000;
         const endMs = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
         const startMs = endMs - 47 * HOUR_MS;
-        const hw = ['hour >= ?', 'hour <= ?'];
+        const hw = ['h.hour >= ?', 'h.hour <= ?'];
         const hp = [hourOf(startMs), hourOf(endMs)];
         if (oneItem) {
-            hw.push('service = ?', 'kind = ?', 'item_id = ?');
+            hw.push('h.service = ?', 'h.kind = ?', 'h.item_id = ?');
             hp.push(String(service || ''), String(kind || ''), String(id || ''));
-        } else { hw.push('creator_subject = ?'); hp.push(String(id)); }
-        if (excludeWikiBreakdown) hw.push("service <> 'wiki'");
+        } else { hw.push(`${effectiveViewCreator('h')} = ?`); hp.push(String(id)); }
+        if (excludeWikiBreakdown) hw.push("h.service <> 'wiki'");
         const hourRows = await db.all(
-            `SELECT hour, SUM(views) AS views, SUM(engaged) AS engaged FROM content_view_hours WHERE ${hw.join(' AND ')} GROUP BY hour`,
+            `SELECT h.hour, SUM(h.views) AS views, SUM(h.engaged) AS engaged FROM content_view_hours h WHERE ${hw.join(' AND ')} GROUP BY h.hour`,
             hp);
         const byHour = new Map(hourRows.map((r) => [String(r.hour), r]));
         answer.hours = [];
@@ -821,7 +859,8 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         } else {
             row = await db.get(
                 `WITH creator_items AS (
-                     SELECT DISTINCT service, kind, item_id FROM content_view_days WHERE creator_subject = ?${excludeWikiBreakdown ? " AND service <> 'wiki'" : ''}
+                     SELECT DISTINCT d.service, d.kind, d.item_id FROM content_view_days d
+                     WHERE ${effectiveViewCreator('d')} = ?${excludeWikiBreakdown ? " AND d.service <> 'wiki'" : ''}
                  ), actors AS (
                      SELECT a.actor, MIN(a.first_ms) AS first_ms,
                             MAX(CASE WHEN a.last_view_ms >= ? AND a.last_view_ms < ? THEN 1 ELSE 0 END) AS seen,
@@ -856,7 +895,8 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         const ap = [];
         let join = '';
         if (oneCreator || owner) {
-            join = `JOIN (SELECT DISTINCT service, kind, item_id FROM content_view_days WHERE creator_subject = ?${excludeWikiLive ? " AND service <> 'wiki'" : ''}) ci
+            join = `JOIN (SELECT DISTINCT d.service, d.kind, d.item_id FROM content_view_days d
+                    WHERE ${effectiveViewCreator('d')} = ?${excludeWikiLive ? " AND d.service <> 'wiki'" : ''}) ci
                     ON ci.service = a.service AND ci.kind = a.kind AND ci.item_id = a.item_id`;
             ap.push(oneCreator ? String(id) : owner);
         }

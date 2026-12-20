@@ -531,14 +531,63 @@ const http = require('http');
         assert.strictEqual((await get(refsQ({ service: 'chat', kind: 'room', id: 'room1' }))).json.counts['chat:room:room1'].real, undefined, 'chats is a real-only number: no real block publicly');
     });
 
-    await check('network profiles: creator is derived from the stable subject key, not client creator', async () => {
+    await check('network profiles: stable subject keys correct all five rollups; legacy handles are never reassigned', async () => {
         const raw = db.getDb();
-        const subject = 'usr_01JZ0000000000000000000AAA';
-        const other = 'usr_01JZ0000000000000000000BBB';
-        await post({ events: [{ ref: { service: 'network', kind: 'profile', id: subject, site: 'network', creator: other }, how: 'open', seconds: 6, session: 'profile_session_a', start: true }] });
-        const row = await raw.prepare("SELECT creator_subject FROM content_view_counts WHERE service = 'network' AND kind = 'profile' AND item_id = ?").get(subject);
-        assert.strictEqual(row.creator_subject, subject, 'creator is the stable subject key, not a client-supplied creator');
-        await post({ events: [{ ref: { service: 'network', kind: 'profile', id: 'not-a-subject', site: 'network', creator: other }, how: 'open', seconds: 6, session: 'profile_session_b', start: true }] });
+        const A = 'usr_01JZ0000000000000000000AAA';
+        const B = 'usr_01JZ0000000000000000000BBB';
+        const C = 'usr_01JZ0000000000000000000CCC';
+        const day = new Date().toISOString().slice(0, 10);
+        const hour = new Date().toISOString().slice(0, 13);
+        const human = (id, session, creator = B) => ({ events: [{ ref: { service: 'network', kind: 'profile', id, site: 'network', creator }, how: 'watch', seconds: 30, of_seconds: 40, session, start: true }] });
+        const crawler = async (id, ua) => {
+            const res = await fetch(base, { method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': ua }, body: JSON.stringify({ events: [{ ref: { service: 'network', kind: 'profile', id, site: 'network', creator: B }, how: 'open', seconds: 6, session: `crawl_${id}`, start: true }] }) });
+            return res.status;
+        };
+        const readCreator = async (table, id) => {
+            const row = table === 'content_view_bot_days'
+                ? await raw.prepare("SELECT creator_subject FROM content_view_bot_days WHERE service = 'network' AND kind = 'profile' AND item_id = ? ORDER BY day DESC LIMIT 1").get(id)
+                : table === 'content_view_hours'
+                    ? await raw.prepare("SELECT creator_subject FROM content_view_hours WHERE service = 'network' AND kind = 'profile' AND item_id = ? ORDER BY hour DESC LIMIT 1").get(id)
+                    : await raw.prepare(`SELECT creator_subject FROM ${table} WHERE service = 'network' AND kind = 'profile' AND item_id = ?${table === 'content_view_days' || table === 'content_view_site_days' ? " ORDER BY day DESC LIMIT 1" : ''}`).get(id);
+            return row ? row.creator_subject : undefined;
+        };
+        // Fresh human and crawler visits: creator is the stable subject key, not the forged client creator.
+        await post(human(A, 'profile_fresh_human'));
+        assert.strictEqual(await crawler(A, 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)'), 200);
+        for (const table of ['content_view_counts', 'content_view_days', 'content_view_site_days', 'content_view_hours', 'content_view_bot_days']) {
+            assert.strictEqual(await readCreator(table, A), A, `${table}: fresh stable subject owner, never the client creator`);
+        }
+        // Historical rows keyed by a stable subject but carrying an old/null/mismatched owner are corrected by writes.
+        for (const id of [B, C]) {
+            for (const [table, cols, vals] of [
+                ['content_view_counts', 'service, kind, item_id, site, creator_subject, views', ['network', 'profile', id, 'network', A, 3]],
+                ['content_view_days', 'service, kind, item_id, day, site, creator_subject, views', ['network', 'profile', id, day, 'network', null, 3]],
+                ['content_view_site_days', 'service, kind, item_id, site, day, creator_subject, views', ['network', 'profile', id, 'network', day, A, 3]],
+                ['content_view_hours', 'service, kind, item_id, hour, creator_subject, views, engaged', ['network', 'profile', id, hour, A, 2, 1]],
+                ['content_view_bot_days', 'service, kind, item_id, day, agent, creator_subject, views', ['network', 'profile', id, day, 'OldBot', A, 2]],
+            ]) await raw.prepare(`INSERT INTO ${table} (${cols}) VALUES (${vals.map(() => '?').join(', ')})`).run(...vals);
+        }
+        // Current reads already trust the stable key even before a write corrects the stored row.
+        const before = (await getAuthed(`/aggregate?scope=item&service=network&kind=profile&id=${C}&days=7&real=1`, SERVICE)).json.rows[0];
+        assert.strictEqual(before.creator, C, 'Report derives a stable-subject profile owner from its item key');
+        assert.ok((await getAuthed(`/counts?service=network&kind=profile&id=${C}&real=1`, SERVICE)).json.counts.real, 'real counts answer for a stable subject key');
+        assert.strictEqual((await getAuthed(`/retention?service=network&kind=profile&id=${C}`, SERVICE)).status, 200, 'retention reads a stable subject key');
+        // Human visit updates counts/days/site_days/hours; crawler visit updates counts/days/site_days/bot_days.
+        await post(human(B, 'profile_fix_human'));
+        assert.strictEqual(await crawler(B, 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)'), 200);
+        for (const table of ['content_view_counts', 'content_view_days', 'content_view_site_days', 'content_view_hours', 'content_view_bot_days']) {
+            assert.strictEqual(await readCreator(table, B), B, `${table}: historical mismatched/null owner corrected to the stable subject`);
+        }
+        const after = await raw.prepare(`SELECT creator_subject FROM content_view_counts WHERE service = 'network' AND kind = 'profile' AND item_id = ?`).get(B);
+        assert.strictEqual(after.creator_subject, B);
+        const report = (await getAuthed(`/aggregate?scope=item&service=network&kind=profile&id=${B}&days=7&real=1`, SERVICE)).json.rows[0];
+        assert.strictEqual(report.creator, B, 'Report shows the corrected stable subject owner');
+        // Legacy handle-keyed rows stay untouched: a new write never reassigns them to today's owner.
+        await raw.prepare(`INSERT INTO content_view_counts (service, kind, item_id, site, creator_subject, views) VALUES ('network', 'profile', 'legacy_handle', 'network', ?, 4)`).run(A);
+        await post(human('legacy_handle', 'profile_legacy_human', B));
+        const legacy = await raw.prepare("SELECT creator_subject FROM content_view_counts WHERE service = 'network' AND kind = 'profile' AND item_id = 'legacy_handle'").get();
+        assert.strictEqual(legacy.creator_subject, A, 'a legacy handle row keeps its historical owner and is not reassigned to the current subject');
+        await post(human('not-a-subject', 'profile_bad_id', B));
         const bogus = await raw.prepare("SELECT creator_subject FROM content_view_counts WHERE service = 'network' AND kind = 'profile' AND item_id = 'not-a-subject'").get();
         assert.strictEqual(bogus.creator_subject, null, 'a non-subject profile key gets no creator');
     });
