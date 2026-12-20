@@ -6,7 +6,9 @@ const MOUNTS = '(?:\\/v1|\\/api\\/v1)\\/timelines';
 // Timeline object parameters are canonical Media IDs or Live stream aliases (server/timelines/alias.js). Matching
 // only these throughout keeps tenant overlap paths such as /api/v1/timelines/stats or
 // /api/v1/timelines/recordings/sprite.jpg with the tenant preflight and routes mounted before timelines.
-const OBJECT_ID = '(?:med_[0-9A-HJKMNP-TV-Z]{26}|(?:live:|stream:)?[1-9][0-9]{0,15})';
+// Express keeps req.path percent-encoded while route params are decoded, so Live alias prefixes accept both the
+// literal colon and the URL-encoded %3A/%3a form browsers and clients send.
+const OBJECT_ID = '(?:med_[0-9A-HJKMNP-TV-Z]{26}|(?:(?:live|stream)(?::|%3[Aa]))?[1-9][0-9]{0,15})';
 const EPOCH = 'e[a-f0-9]{32}';
 const ASSET = '(?:init(?:-[0-9]{1,6})?\\.mp4|(?:part|seg)-[0-9]{1,16}\\.m4s)';
 const MARKER = '[A-Za-z0-9][A-Za-z0-9_-]{0,127}';
