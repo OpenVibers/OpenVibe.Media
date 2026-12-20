@@ -23,8 +23,12 @@ const assert = require('assert');
 
     // ── Candidate selection: only rows with a real, non-quarantined local file ──
     // A database of its own with just the columns the rule reads (PGlite).
-    const db = require('openvibe-sdk/db').createDb({ pglite: true, service: 'policy-test' });
-    await db.exec(`CREATE TABLE vods (
+    // The runner's migrated database (test/helpers/pg-preload.mjs, already open for the tier inits above):
+    // a TEMP vods shadows the real one for this session, so no second PGlite boots (~3.5 s saved).
+    // Under the pg test store connections rotate, so temp tables are unsafe there: keep the own database.
+    const pgStore = process.env.MEDIA_TEST_STORE === 'pg';
+    const db = pgStore ? require('openvibe-sdk/db').createDb({ pglite: true, service: 'policy-test' }) : require('../server/db/database').getDb();
+    await db.exec(`CREATE ${pgStore ? '' : 'TEMP '}TABLE vods (
         id bigint PRIMARY KEY, file_path text, file_size bigint, storage_provider text,
         is_recording bigint, health_status text, view_count bigint, last_accessed_at text,
         created_at text DEFAULT to_char((now() AT TIME ZONE 'UTC') - interval '2 days', 'YYYY-MM-DD HH24:MI:SS')
