@@ -4,7 +4,6 @@ const http = require('node:http');
 const express = require('express');
 const { buildRecap, parseQuery } = require('../server/timelines/recap');
 const { createRoutes } = require('../server/timelines/routes');
-const { timelineEndpointMethods } = require('../server/timelines/preflight');
 const OBJECT = 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV';
 (async () => {
     for (const bad of [{ max_ms: '0' }, { max_ms: '300001' }, { max_ms: '1.5' }, { span_ms: '999' }, { span_ms: '60001' }, { span_ms: 'x' }, { limit: '0' }, { limit: '13' }, { limit: '-' }, { limit: '2', max_ms: 'big' }]) {
@@ -55,8 +54,6 @@ const OBJECT = 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV';
     assert.deepEqual(none.picks, []);
     assert.equal(none.reason, 'no_markers');
     assert.throws(() => buildRecap(snap, { limit: '0' }), (e) => e.status === 400 && e.code === 'timeline.invalid_query');
-    assert.equal(timelineEndpointMethods(`/v1/timelines/${OBJECT}/recap`)[0], 'GET');
-    assert.equal(timelineEndpointMethods(`/api/v1/timelines/${OBJECT}/recap`)[0], 'GET');
 
     const service = { async snapshot(id, actor) { if (id === 'med_DENIED' || (actor && actor.type === 'denied')) throw Object.assign(new Error('missing'), { status: 404 }); return snap; } };
     const app = express();

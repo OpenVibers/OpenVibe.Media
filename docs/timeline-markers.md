@@ -46,6 +46,5 @@ less than a second of media left are not eligible). The answer is chronological:
 `{ object_id, revision, duration_ms, max_ms, span_ms, picks: [{ marker_id, kind, from_ms, to_ms, duration_ms }],
 total_ms, markers, truncated }`; with no usable marker it answers `picks: []`, `reason: "no_markers"`.
 Malformed query values answer 400 `timeline.invalid_query`; access/refusals follow the snapshot (404/401/503),
-private/no-store, anonymous gets `Access-Control-Allow-Origin: *`, and CORS preflight treats `/recap` as a
-GET/HEAD timeline endpoint. Live's per-channel daily reels remain in OpenVibe.Live (#1581); this is the
+private/no-store, anonymous gets `Access-Control-Allow-Origin: *`. (Timeline CORS preflight for `/recap` is left to open PR #737's `preflight.js`, which this PR does not edit.) Live's per-channel daily reels remain in OpenVibe.Live (#1581); this is the
 per-object recap for every media type.
