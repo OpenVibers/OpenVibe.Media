@@ -46,6 +46,8 @@ async function main() {
     }
     const first = await make(owner);
     const second = await make(owner);
+    // The second broadcast ended deliberately: the list must say so (and why), not just its state word.
+    await db.run(`UPDATE media_broadcasts SET state='ended', ended_at=?, end_reason='creator_end', changed_at=? WHERE object_id = ?`, [when, when, second]);
     const theirs = await make(other);
     const entries = [[1, 0, 4000, 'unknown'], [2, 7000, 9000, 'network']];
     const events = ['evt_' + contracts.ids.ulid(), 'evt_' + contracts.ids.ulid(), 'evt_' + contracts.ids.ulid()];
@@ -134,6 +136,9 @@ async function main() {
         const last = await (await get('/v1/broadcasts?limit=1&before=' + page.next_before, 'owner')).json();
         assert.equal(last.broadcasts.length, 1);
         assert.deepEqual([page, last].flatMap((p) => p.broadcasts.map((b) => b.object_id)).sort(), [first, second].sort());
+        assert.deepEqual([page, last].flatMap((p) => p.broadcasts).find((b) => b.object_id === second).lifecycle,
+            { state: 'ended', ended_at: when, reason: 'creator_end' }, 'list items carry the same lifecycle as get (why it ended matters for joins)');
+        assert.deepEqual([page, last].flatMap((p) => p.broadcasts).find((b) => b.object_id === first).lifecycle, { state: 'live' });
         assert.ok(!JSON.stringify([page, last]).includes(theirs));
         assert.equal((await get('/v1/broadcasts?limit=51', 'owner')).status, 400);
         // Without the stable cursor secret the verified events stay dark (and are not advertised as an MCP tool).
