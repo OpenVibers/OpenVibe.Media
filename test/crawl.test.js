@@ -160,6 +160,22 @@ const express = require('express');
         assert.ok((await page('vod', await byId('vods', 8))).includes('content="noindex, follow"'), 'a page without a player never indexes');
         console.log('✅ /sitemap.xml: public playable items Media is canonical for; private, unlisted, sandbox, Live-owned, AI, recording, failed and unverified never');
 
+        // ── video sitemap entries (M5-1): a listed watch page with a thumbnail carries a
+        // <video:video> (title, description, thumbnail, player page); one without a thumbnail
+        // carries none, and nothing private/unlisted gains one. ──
+        assert.ok(r.body.includes('<video:video>'), 'sitemap carries video entries');
+        assert.ok(r.body.includes('<video:title>Games public</video:title>'), 'video entry titles the VOD');
+        assert.ok(r.body.includes('<video:thumbnail_loc>https://media.test/t/g1.jpg</video:thumbnail_loc>'), 'video entry names the thumbnail');
+        assert.ok(r.body.includes('<video:player_loc>https://media.test/v/1</video:player_loc>'), 'video entry names the watch page');
+        assert.ok(!r.body.includes('Games private') && !r.body.includes('Games unlisted'), 'no video entry for private or unlisted items');
+        console.log('✅ /sitemap.xml video entries: thumbnail-bearing public items only');
+
+        // ── media index head (M5-1): the search terms people type, in title and description ──
+        r = await get('/');
+        assert.strictEqual(r.status, 200);
+        assert.match(r.body, /<title>[^<]*video hosting[^<]*<\/title>/i, 'index title carries "video hosting"');
+        assert.match(r.body, /<meta name="description" content="[^"]*without an account[^"]*"/i, 'index description says no account needed');
+
         // ── llms.txt ──
         r = await get('/llms.txt');
         assert.strictEqual(r.status, 200);

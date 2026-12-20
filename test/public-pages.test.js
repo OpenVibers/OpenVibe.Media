@@ -215,7 +215,7 @@ const http = require('http');
         assert.ok(r.body.includes('<meta name="robots" content="index, follow">'));
         // The front page is also Media's public home for developers: what it does, how an app uses it, the limits it
         // enforces (limitsOf, the same numbers as /limits.json) and the questions, which are FAQPage data too.
-        assert.ok(r.body.includes('<title>OpenVibe.Media: open media and object storage'), 'the title says what it is');
+        assert.ok(r.body.includes('<title>OpenVibe.Media: video hosting, clips and public media'), 'the title says what it is');
         for (const id of ['media', 'what', 'api', 'questions']) assert.ok(r.body.includes(`id="${id}"`), `the home has #${id}`);
         assert.ok(r.body.includes('sc-limits') && r.body.includes('/limits.json'), 'the limits table and its source');
         const faq = ld.find((x) => x['@type'] === 'FAQPage');

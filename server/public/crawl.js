@@ -58,21 +58,41 @@ async function sandboxApps() {
     return new Set((await db.all("SELECT app_id FROM apps WHERE env = 'sandbox'")).map(r => r.app_id));
 }
 
-/** The indexable watch pages, newest first: [{ loc, lastmod, images }]. */
+/** A video-sitemap entry (openvibe-shared seo.sitemapXml videos) for one listed watch page, or null without a thumbnail. */
+function sitemapVideo(kind, row, loc) {
+    const thumb = row.thumbnail_url ? abs(row.thumbnail_url) : null;
+    if (!thumb || !/^https?:\/\//i.test(thumb)) return null;
+    const title = String(row.title || (kind === 'vod' ? `VOD #${row.id}` : `Clip #${row.id}`)).trim();
+    const description = String(row.description || row.ai_overview || `${kind === 'vod' ? 'A recorded live stream' : 'A clip from a live stream'} on the OpenVibe network.`).trim();
+    if (!title || !description) return null;
+    return {
+        thumbnail_loc: thumb, title, description,
+        player_loc: loc,
+        ...(Number(row.duration_seconds) > 0 ? { duration: Math.round(Number(row.duration_seconds)) } : {}),
+        ...(iso(row.created_at) ? { publication_date: iso(row.created_at) } : {}),
+        ...(Number(row.view_count) > 0 ? { view_count: Math.round(Number(row.view_count)) } : {}),
+    };
+}
+
+/** The indexable watch pages, newest first: [{ loc, lastmod, images, videos? }]. */
 async function sitemapEntries() {
     const sandbox = await sandboxApps();
     const out = [];
-    const vods = await db.all(`SELECT id, app_id, visibility, is_public, thumbnail_url, created_at FROM vods
+    const vods = await db.all(`SELECT id, app_id, visibility, is_public, title, description, ai_overview, thumbnail_url, duration_seconds, view_count, created_at FROM vods
         WHERE ${WATCH_WHERE.vod} ORDER BY created_at DESC LIMIT ?`, [MAX_URLS]);
     for (const v of vods) {
         if (sandbox.has(v.app_id) || !pages.watchIndexable('vod', v)) continue;
-        out.push({ loc: `${config.publicUrl}/v/${v.id}`, lastmod: iso(v.created_at), images: v.thumbnail_url ? [abs(v.thumbnail_url)] : [] });
+        const loc = `${config.publicUrl}/v/${v.id}`;
+        const video = sitemapVideo('vod', v, loc);
+        out.push({ loc, lastmod: iso(v.created_at), images: v.thumbnail_url ? [abs(v.thumbnail_url)] : [], ...(video ? { videos: [video] } : {}) });
     }
-    const clips = await db.all(`SELECT id, app_id, visibility, is_public, auto_generated, thumbnail_url, created_at FROM clips
+    const clips = await db.all(`SELECT id, app_id, visibility, is_public, auto_generated, title, description, ai_overview, thumbnail_url, duration_seconds, view_count, created_at FROM clips
         WHERE ${WATCH_WHERE.clip} ORDER BY created_at DESC LIMIT ?`, [MAX_URLS]);
     for (const c of clips) {
         if (sandbox.has(c.app_id) || !pages.watchIndexable('clip', c)) continue;
-        out.push({ loc: `${config.publicUrl}/c/${c.id}`, lastmod: iso(c.created_at), images: c.thumbnail_url ? [abs(c.thumbnail_url)] : [] });
+        const loc = `${config.publicUrl}/c/${c.id}`;
+        const video = sitemapVideo('clip', c, loc);
+        out.push({ loc, lastmod: iso(c.created_at), images: c.thumbnail_url ? [abs(c.thumbnail_url)] : [], ...(video ? { videos: [video] } : {}) });
     }
     out.sort((a, b) => String(b.lastmod || '').localeCompare(String(a.lastmod || '')));
     return out.slice(0, MAX_URLS - 1);
@@ -152,6 +172,11 @@ function llmsTxt() {
             { title: 'URLs', links: [
                 // Real pages, not templates (SEO-34: /v/{id} and /c/{id} as links answered 404); the shapes are in the notes.
                 { title: 'Browse public recordings and clips', url: `${base}/browse`, note: `each recording's page is ${base}/v/<id> (?raw=1 returns the video bytes), each clip's ${base}/c/<id>, and a public recording's transcript and AI overview ${base}/v/<id>/transcript.json` },
+            ] },
+            { title: 'Watch and stream on the network', links: [
+                { title: 'Watch recordings and upload videos online on OpenVibe.Video', url: 'https://openvibe.video/', note: 'the canonical watch pages for recordings and clips, with chapters, captions and chat replay; anyone with an OpenVibe account can upload a video or record in the browser' },
+                { title: 'Go live from your browser on OpenVibe.Live', url: 'https://openvibe.live/', note: 'live streaming with or without OBS: browser and phone streaming, RTMP for OBS, every stream recorded here as a VOD' },
+                { title: 'Group chat and chat rooms on OpenVibe.Chat', url: 'https://openvibe.chat/', note: 'the global chat room, servers with voice channels, group chats and calls under the same OpenVibe account' },
             ] },
         ],
         // llmstxt.org's "## Optional": what an agent may skip when it needs a shorter context.
