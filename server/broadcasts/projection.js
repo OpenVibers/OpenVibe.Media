@@ -3,6 +3,15 @@
 const { validate } = require('openvibe-contracts');
 const iso = (v) => new Date(v).toISOString();
 
+function projectLifecycle(row) {
+    return row.state === 'interrupted'
+        ? { state: 'interrupted', interrupted_at: iso(row.interrupted_at), rejoin_until_at: iso(row.rejoin_until_at),
+            reason: row.interruption_reason }
+        : row.state === 'ended'
+            ? { state: 'ended', ended_at: iso(row.ended_at), reason: row.end_reason }
+            : { state: 'live' };
+}
+
 function projectBroadcast(row, sealed) {
     const parts = sealed.map((p) => ({
         part_id: p.part_id, from_ms: Number(p.from_ms), to_ms: Number(p.to_ms), playback: null,
@@ -13,12 +22,7 @@ function projectBroadcast(row, sealed) {
             gaps.push({ from_ms: parts[i - 1].to_ms, to_ms: parts[i].from_ms, reason: sealed[i].gap_reason });
         }
     }
-    const lifecycle = row.state === 'interrupted'
-        ? { state: 'interrupted', interrupted_at: iso(row.interrupted_at), rejoin_until_at: iso(row.rejoin_until_at),
-            reason: row.interruption_reason }
-        : row.state === 'ended'
-            ? { state: 'ended', ended_at: iso(row.ended_at), reason: row.end_reason }
-            : { state: 'live' };
+    const lifecycle = projectLifecycle(row);
     // No calibrated UTC, compressed playback map, or lineage is
     // invented by this recorder ownership slice.
     const value = {
@@ -30,4 +34,4 @@ function projectBroadcast(row, sealed) {
     return value;
 }
 
-module.exports = { projectBroadcast };
+module.exports = { projectBroadcast, projectLifecycle };
