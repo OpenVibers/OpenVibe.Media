@@ -110,11 +110,39 @@ const { isTimelinePreflight } = require('../server/timelines/preflight');
             assert.strictEqual(got.status, 200, `${pathname} tenant GET answers`);
             assert.strictEqual(got.headers.get('x-tenant-get'), expected, `${pathname} tenant GET takes precedence`);
         }
-        // Valid Live aliases still match timeline endpoints on both mounts.
+        // Valid Live aliases still match timeline endpoints on both mounts, including aliases whose colon arrives
+        // percent-encoded (the route params are decoded while req.path stays encoded).
         for (const alias of ['live:123', 'stream:456', '789']) {
             const r = await preflight(`/v1/timelines/${alias}/storyboard.vtt`, 'GET');
             assert.strictEqual(r.status, 204, `${alias} timeline preflight`);
             assert.strictEqual(r.headers.get('access-control-allow-origin'), '*');
+        }
+        const encodedAliasEndpoints = [
+            ['', 'GET', ['GET', 'HEAD']],
+            ['/hls.m3u8', 'GET', ['GET', 'HEAD']],
+            ['/storyboard.vtt', 'GET', ['GET', 'HEAD']],
+            ['/sprite.jpg', 'GET', ['GET', 'HEAD']],
+            [`/asset/${EPOCH}/init.mp4`, 'GET', ['GET', 'HEAD']],
+            ['/markers/topic_1', 'PUT', ['PUT', 'DELETE']],
+            ['/markers/topic_1', 'DELETE', ['PUT', 'DELETE']],
+        ];
+        for (const basePath of ['/v1/timelines', '/api/v1/timelines']) {
+            for (const alias of ['live%3A123', 'stream%3A456', 'live%3a123']) {
+                for (const [suffix, method, allowed] of encodedAliasEndpoints) {
+                    const r = await preflight(`${basePath}/${alias}${suffix}`, method);
+                    assert.strictEqual(r.status, 204, `${method} ${basePath}/${alias}${suffix} URL-encoded alias preflight status`);
+                    assert.strictEqual(r.headers.get('x-tenant-options'), null, `${basePath}/${alias}${suffix} URL-encoded alias must not be intercepted by tenant OPTIONS`);
+                    assert.strictEqual(r.headers.get('access-control-allow-origin'), '*', `${basePath}/${alias}${suffix} URL-encoded alias gets timeline wildcard CORS`);
+                    for (const allow of allowed) assert.match(r.headers.get('allow') || '', new RegExp(allow));
+                }
+            }
+        }
+        // Malformed or double-encoded alias prefixes still belong to the tenant preflight (no timeline wildcard).
+        for (const invalid of ['live%3A', 'stream%3Aabc', 'live%3A0', 'live%253A12']) {
+            const r = await preflight(`/api/v1/timelines/${invalid}`, 'GET');
+            assert.strictEqual(r.status, 204, `${invalid} tenant OPTIONS status`);
+            assert.strictEqual(r.headers.get('x-tenant-options'), '1', `${invalid} stays with the tenant preflight`);
+            assert.strictEqual(r.headers.get('access-control-allow-origin'), null, `${invalid} gets no timeline wildcard CORS`);
         }
         for (const invalid of ['not-an-object', 'recordings', 'stats']) {
             const r = await preflight(`/v1/timelines/${invalid}`, 'GET');

@@ -22,14 +22,11 @@ const assert = require('assert');
     const disk = (usePct, freeGb, totalGb = 96) => ({ total: totalGb * GB, used: (totalGb - freeGb) * GB, available: freeGb * GB, usePct, mount: '/' });
 
     // ── Candidate selection: only rows with a real, non-quarantined local file ──
-    // A database of its own with just the columns the rule reads (PGlite).
-    const db = require('openvibe-sdk/db').createDb({ pglite: true, service: 'policy-test' });
-    await db.exec(`CREATE TABLE vods (
-        id bigint PRIMARY KEY, file_path text, file_size bigint, storage_provider text,
-        is_recording bigint, health_status text, view_count bigint, last_accessed_at text,
-        created_at text DEFAULT to_char((now() AT TIME ZONE 'UTC') - interval '2 days', 'YYYY-MM-DD HH24:MI:SS')
-    )`);
-    const ins = db.prepare('INSERT INTO vods (id, file_path, file_size, storage_provider, is_recording, health_status) VALUES (?, ?, ?, ?, ?, ?) RETURNING id');
+    // The test already has a migrated Media fixture for the revisioned policies.
+    // Exercise the exact query against its actual VOD schema, not a second PostgreSQL instance.
+    const db = require('../server/db/database').getDb();
+    const ins = db.prepare(`INSERT INTO vods (id, file_path, file_size, storage_provider, is_recording, health_status, created_at)
+        OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?, ?, ?, datetime('now', '-2 days')) RETURNING id`);
     await ins.run(1, '/data/vods/real-a.mp4', 15 * GB, 'local', 0, 'ok');          // real recording
     await ins.run(2, '/data/vods/real-b.webm', 2 * GB, null, 0, null);              // real, provider/health NULL (legacy rows)
     await ins.run(3, null, 0, 'local', 0, null);                                    // ghost: never got a file
