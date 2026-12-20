@@ -147,6 +147,7 @@ async function recordPlacement(eventType, appId, subject, payload, { priority = 
 
 // Timeline invalidation events keep the contract payload exact (no app_id field); the object subject carries identity.
 const TIMELINE_TYPES = new Set(['media.timeline.marker', 'media.timeline.range']);
+const FRAME_TYPES = new Set(['media.frame.scene']);
 
 /**
  * Queue a timeline marker/range invalidation inside the transaction that changes the timeline.
@@ -161,6 +162,30 @@ async function recordTimeline(eventType, objectId, payload, { priority = 'low' }
     if (await db.isSandboxTenant(obj.app_id)) return null;
     const env = await outbox.enqueue(raw, {
         event_type: eventType,
+        actor: { type: 'service', id: 'media' },
+        subject: { type: 'object', id: String(objectId) },
+        visibility: 'internal',
+        priority,
+        payload,
+    });
+    stats.queued++;
+    return env;
+}
+
+/**
+ * Queue a media.frame.scene scene-change notification (plan-frames-1217) inside the transaction that commits
+ * the preview/scan that found it. Keyed to the canonical Media object and elapsed frame time; never a URL, raw
+ * signal, hash, subject identity, query or embedding.
+ */
+async function recordFrameScene(objectId, payload, { priority = 'low' } = {}) {
+    if (!FRAME_TYPES.has('media.frame.scene')) throw new Error('unknown frame event media.frame.scene');
+    if (!outbox) return null;
+    const raw = inTx();
+    const obj = await raw.prepare('SELECT app_id FROM media_objects WHERE id = ?').get(String(objectId));
+    if (!obj) return null;
+    if (await db.isSandboxTenant(obj.app_id)) return null;
+    const env = await outbox.enqueue(raw, {
+        event_type: 'media.frame.scene',
         actor: { type: 'service', id: 'media' },
         subject: { type: 'object', id: String(objectId) },
         visibility: 'internal',
@@ -393,4 +418,4 @@ function _reset() {
 }
 
 module.exports = {
-    recordView, init, initWriter, record, publish, recordPlacement, recordTimeline, recordIndexDocument, recordModeration, recordJob, recordUsage, checkUsage, recordObjectChanges, drainObjectChanges, discardObjectChanges, objectChangeEvent, kick, status, TYPES, PLACEMENT_TYPES, TIMELINE_TYPES, JOB_TRANSITIONS, _reset };
+    recordView, init, initWriter, record, publish, recordPlacement, recordTimeline, recordFrameScene, recordIndexDocument, recordModeration, recordJob, recordUsage, checkUsage, recordObjectChanges, drainObjectChanges, discardObjectChanges, objectChangeEvent, kick, status, TYPES, PLACEMENT_TYPES, TIMELINE_TYPES, FRAME_TYPES, JOB_TRANSITIONS, _reset };

@@ -25,6 +25,7 @@ const db = require('../db/database');
 const config = require('../config');
 const { JobError } = require('./queue');
 const previews = require('../thumbnails/preview-service');
+const events = require('../events');
 
 const TYPE = 'preview.make';
 const MIN_SOURCE_SECONDS = 1.5;
@@ -74,13 +75,20 @@ async function firstSceneChange(input, remote, from, scanSeconds, ctx) {
     const r = await require('./derive').ffmpeg([
         '-hide_banner', '-nostdin', '-v', 'info', ...require('./derive').inputArgs({ remote }),
         '-ss', from.toFixed(2), '-t', scanSeconds.toFixed(2), '-i', input,
-        '-an', '-vf', "select='gt(scene,0.08)',showinfo", '-f', 'null', '-',
-    ], { signal: ctx.signal, timeoutMs: 5 * 60 * 1000 });
+        '-an', '-vf', "select='gt(scene,0.08)',metadata=print:file=-", '-f', 'null', '-',
+    ], { signal: ctx.signal, timeoutMs: 5 * 60 * 1000, captureStdout: true });
     if (!r.ok) return null;
-    const m = /pts_time:([0-9.]+)/.exec(String(r.stderr || ''));
+    return parseSceneOutput(r.stdout);
+}
+
+/** Parse ffmpeg metadata=print output for one selected frame: the elapsed time and the actual scene score. */
+function parseSceneOutput(text) {
+    const m = /pts_time:([0-9.]+)[\s\S]*?lavfi\.scene_score=([0-9.]+)/.exec(String(text || ''));
     if (!m) return null;
     const at = Number(m[1]);
-    return Number.isFinite(at) && at >= 0 ? at : null;
+    const score = Number(m[2]);
+    if (!Number.isFinite(at) || at < 0 || !Number.isFinite(score) || score < 0 || score > 1) return null;
+    return { at, score };
 }
 
 /** Where the preview starts (seconds inside the item's own window) and how long it is. */
@@ -144,11 +152,12 @@ async function run(job, ctx) {
     const { len, anchor } = pickWindow(duration);
     // A moment with motion: the first scene change in a 20 s window just before the 10% mark.
     let start = anchor;
+    let scene = null;
     const scanStart = Math.max(0, anchor - 4);
     const scanLen = Math.min(20, Math.max(0, duration - scanStart));
     if (scanLen > 1) {
-        const at = await firstSceneChange(src.input, src.remote, src.offset + scanStart, scanLen, { signal: ctx && ctx.signal }).catch(() => null);
-        if (at != null && at + len <= scanLen + 0.25) start = scanStart + at;
+        scene = await firstSceneChange(src.input, src.remote, src.offset + scanStart, scanLen, { signal: ctx && ctx.signal }).catch(() => null);
+        if (scene && scene.at + len <= scanLen + 0.25) start = scanStart + scene.at;
     }
     start = Math.max(0, Math.min(start, Math.max(0, duration - len)));
     const names = previews.previewNames(kind, id);
@@ -171,7 +180,18 @@ async function run(job, ctx) {
     const webmUrl = webm ? previews.previewUrl(names.webm) : null;
     const old = { preview_url: row.preview_url, preview_webm_url: row.preview_webm_url };
     const table = kind === 'vod' ? 'vods' : 'clips';
-    await db.run(`UPDATE ${table} SET preview_url = ?, preview_webm_url = ? WHERE id = ? AND app_id = ?`, [previewUrl, webmUrl, id, job.app_id]);
+    const objectId = typeof row.object_id === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(row.object_id) ? row.object_id : null;
+    const sceneEvent = scene && objectId ? {
+        object_id: objectId,
+        id: `preview_${kind}_${id}`,
+        at_ms: Math.max(0, Math.min(Math.round(duration * 1000), Math.round((scanStart + scene.at) * 1000))),
+        score: Math.round(scene.score * 1e6) / 1e6,
+        at: new Date().toISOString(),
+    } : null;
+    await db.getDb().tx(async () => {
+        await db.run(`UPDATE ${table} SET preview_url = ?, preview_webm_url = ? WHERE id = ? AND app_id = ?`, [previewUrl, webmUrl, id, job.app_id]);
+        if (sceneEvent) await events.recordFrameScene(objectId, sceneEvent);
+    });
     previews.removePreviewFiles(old.preview_url, old.preview_webm_url);
     return { kind, id, preview_url: previewUrl, preview_webm_url: webmUrl, start_seconds: Math.round(startAbs * 1000) / 1000, seconds: len, bytes: mp4 || webm, webm_bytes: webm || 0 };
 }
@@ -278,5 +298,5 @@ async function sweepMissing({ now = Date.now(), limit = null, appId = null, minA
 
 module.exports = {
     spec: { lane: 'light', maxAttempts: 2, timeoutMs: 5 * 60 * 1000, needsObject: false, backoffS: () => 120, validate, run },
-    targetOf, pickWindow, sourceOf, queuePreview, sweepMissing, dueAt,
+    targetOf, pickWindow, sourceOf, queuePreview, sweepMissing, dueAt, parseSceneOutput,
 };
