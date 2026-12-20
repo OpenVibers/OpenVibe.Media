@@ -45,6 +45,7 @@
 const express = require('express');
 const fs = require('fs');
 const { pipeFile } = require('./pipe-file');
+const { clampRangeEnd } = require('../range-cap');
 const path = require('path');
 const crypto = require('crypto');
 const { ids, http } = require('openvibe-contracts');
@@ -1093,6 +1094,7 @@ function sliceRange(header, length) {
     let start = m[1] ? Number(m[1]) : Math.max(0, length - Number(m[2]));
     let end = m[1] && m[2] ? Math.min(Number(m[2]), length - 1) : length - 1;
     if (start >= length || end < start) return false;
+    end = clampRangeEnd(start, end, length);
     return { start, end };
 }
 

@@ -28,6 +28,7 @@ const cache = require('openvibe-shared/cache-policy');
 const path = require('path');
 const fs = require('fs');
 const config = require('../config');
+const { clampRangeEnd } = require('../range-cap');
 const db = require('../db/database');
 const tools = require('../vod/media-tools');
 const { optionalIdentity } = require('../auth');
@@ -121,16 +122,17 @@ function streamFileWithRange(req, res, filePath, extraHeaders = {}) {
             res.writeHead(416, { 'Content-Range': `bytes */${stat.size}`, ...extraHeaders });
             return res.end();
         }
-        const chunkSize = Math.min(end, stat.size - 1) - start + 1;
+        const cappedEnd = clampRangeEnd(start, end, stat.size);
+        const chunkSize = cappedEnd - start + 1;
         res.writeHead(206, {
-            'Content-Range': `bytes ${start}-${Math.min(end, stat.size - 1)}/${stat.size}`,
+            'Content-Range': `bytes ${start}-${cappedEnd}/${stat.size}`,
             'Accept-Ranges': 'bytes',
             'Content-Length': chunkSize,
             'Content-Type': contentType,
             'X-Content-Type-Options': 'nosniff',
             ...extraHeaders,
         });
-        sendFileStream(res, filePath, { start, end: Math.min(end, stat.size - 1) });
+        sendFileStream(res, filePath, { start, end: cappedEnd });
     } else {
         res.writeHead(200, {
             'Content-Length': stat.size,
