@@ -108,6 +108,86 @@ function snapshot(overrides = {}) {
     await assert.rejects(() => service.readRequest(OBJECT, { type: 'anonymous' }, { from: '0', to: String(31 * 24 * 3600 * 1000), bucket_ms: '3600000' }), /30 days/);
     await assert.rejects(() => service.readRequest(OBJECT, { type: 'anonymous' }, { from: '0', to: '700000', bucket_ms: '1000' }), /more than 600 buckets/);
 
+    // Window shortening after the transcript read uses the refreshed timeline, never the transcript's old duration;
+    // clipped carry-in sounds and genuine onsets at zero are distinguished.
+    let shortened = false;
+    const shortenTimeline = { async snapshot() {
+        return shortened
+            ? snapshot({ ranges: [{ from_ms: 0, to_ms: 10000 }], live_edge_ms: 10000, markers: [] })
+            : snapshot();
+    } };
+    const shortenDoc = { duration_ms: 60000,
+        segments: [{ start_ms: 5000, end_ms: 15000 }, { start_ms: 15000, end_ms: 20000 }],
+        sound_events: [{ start_ms: 0, end_ms: 1000, clipped: true }, { start_ms: 0, end_ms: 1000 }, { start_ms: 15000, end_ms: 16000 }] };
+    const shortenService = createSignalsService({ timeline: shortenTimeline, transcript: { async get() { shortened = true; return shortenDoc; } } });
+    const short = await shortenService.readRequest(OBJECT, { type: 'anonymous' }, { kinds: 'speech,sound', bucket_ms: '5000' });
+    assert.equal(short.to_ms, 10000);
+    assert.deepEqual(short.tracks.find((t) => t.kind === 'speech').values.map((v) => v.value), [0, 1]);
+    assert.deepEqual(short.tracks.find((t) => t.kind === 'sound').values.map((v) => v.value), [1, 0]);
+
+    // Valid appends and marker-only updates on the same object are accepted with the refreshed window/revision.
+    let snapStage = 0;
+    const appendedTimeline = { async snapshot() {
+        snapStage++;
+        return snapStage === 1 ? snapshot() : snapshot({ revision: 9, ranges: [{ from_ms: 0, to_ms: 90000 }], live_edge_ms: 90000,
+            markers: [{ at_ms: 30000, kind: 'highlight', id: 'h2' }] });
+    } };
+    const appendedService = createSignalsService({ timeline: appendedTimeline,
+        transcript: { async get() { return { duration_ms: 60000, segments: [{ start_ms: 5000, end_ms: 15000 }], sound_events: [] }; } } });
+    const appended = await appendedService.readRequest(OBJECT, { type: 'anonymous' }, { kinds: 'speech,markers', bucket_ms: '30000' });
+    assert.equal(appended.revision, 9);
+    assert.equal(appended.to_ms, 90000);
+    assert.deepEqual(appended.tracks.find((t) => t.kind === 'markers').values.map((v) => v.value), [0, 1, 0]);
+    assert.deepEqual(appended.tracks.find((t) => t.kind === 'speech').values.map((v) => v.value), [0.333, 0, 0]);
+
+    // A remapped request alias during the transcript read is rejected rather than returning the old object.
+    let resolves = 0;
+    const remapService = createSignalsService({
+        timeline: { async snapshot(id) { return snapshot({ object_id: id }); } },
+        transcript: { async get() { return doc; } },
+        resolveId: async () => (resolves++ === 0 ? OBJECT : DENIED),
+    });
+    await assert.rejects(() => remapService.readRequest(OBJECT, { type: 'anonymous' }, { kinds: 'speech', from: '0', to: '60000', bucket_ms: '10000' }), (e) => e.status === 404);
+
+    // Default bounds: a marker at zero, a sole later marker, and a distant marker outside a real timeline;
+    // explicit bounds remain exactly as requested.
+    const zeroMarker = createSignalsService({ timeline: { async snapshot() {
+        return snapshot({ ranges: [], live_edge_ms: null, markers: [{ at_ms: 0, kind: 'chapter', id: 'z' }] });
+    } }, transcript: null });
+    const zero = await zeroMarker.readRequest(OBJECT, { type: 'anonymous' }, { kinds: 'markers' });
+    assert.equal(zero.from_ms, 0);
+    assert.equal(zero.to_ms, 1);
+    assert.equal(zero.tracks[0].values.reduce((n, b) => n + b.value, 0), 1);
+    const laterMarker = createSignalsService({ timeline: { async snapshot() {
+        return snapshot({ ranges: [], live_edge_ms: null, markers: [{ at_ms: 5000, kind: 'chapter', id: 'l' }] });
+    } }, transcript: null });
+    const later = await laterMarker.readRequest(OBJECT, { type: 'anonymous' }, { kinds: 'markers' });
+    assert.equal(later.to_ms, 5001);
+    assert.equal(later.tracks[0].values.reduce((n, b) => n + b.value, 0), 1);
+    const distantTimeline = { async snapshot() {
+        return snapshot({ ranges: [{ from_ms: 0, to_ms: 10000 }], live_edge_ms: 10000,
+            markers: [{ at_ms: 0, kind: 'chapter', id: 'z' }, { at_ms: 60000, kind: 'highlight', id: 'far' }] });
+    } };
+    const distant = await createSignalsService({ timeline: distantTimeline, transcript: null }).readRequest(OBJECT, { type: 'anonymous' }, { kinds: 'markers' });
+    assert.equal(distant.to_ms, 10000);
+    assert.equal(distant.tracks[0].values.reduce((n, b) => n + b.value, 0), 1);
+    const explicit = await createSignalsService({ timeline: distantTimeline, transcript: null }).readRequest(OBJECT, { type: 'anonymous' }, { kinds: 'markers', from: '0', to: '70000', bucket_ms: '10000' });
+    assert.equal(explicit.from_ms, 0);
+    assert.equal(explicit.to_ms, 70000);
+    assert.equal(explicit.tracks[0].values.reduce((n, b) => n + b.value, 0), 2);
+
+    // Known overlong/overbucket windows are rejected before any timeline or transcript read.
+    let guardSnapshots = 0, guardTranscripts = 0;
+    const guarded = createSignalsService({
+        timeline: { async snapshot() { guardSnapshots++; return snapshot(); } },
+        transcript: { async get() { guardTranscripts++; return doc; } },
+    });
+    await assert.rejects(() => guarded.readRequest(OBJECT, { type: 'anonymous' }, { from: '0', to: String(31 * 24 * 3600 * 1000), bucket_ms: '3600000' }), /30 days/);
+    assert.equal(guardSnapshots, 0);
+    await assert.rejects(() => guarded.readRequest(OBJECT, { type: 'anonymous' }, { from: '0', to: '700000', bucket_ms: '1000' }), /more than 600 buckets/);
+    assert.equal(guardSnapshots, 0);
+    assert.equal(guardTranscripts, 0);
+
     // Route surface: both mounts, no-store, anonymous CORS, invalid query 400, denied/missing 404, auth 401.
     const app = express();
     app.use(createSignalsRoutes({
@@ -153,6 +233,13 @@ function snapshot(overrides = {}) {
         assert.equal(seenTranscript.principal.forwarded, 4242, 'service owner from the timeline route survives');
         assert.equal(seenTranscript.principal.viewer.subject, viewer);
         assert.equal(seenTranscript.options.viewer, viewer);
+        seenTranscript = null;
+        const badViewer = await fetch(`${base}/v1/timelines/${OBJECT}/signals?from=0&to=60000&bucket_ms=10000`, {
+            headers: { authorization: 'Bearer service', 'x-ov-viewer-subject': 'not-a-person' },
+        });
+        assert.equal(badViewer.status, 400);
+        assert.equal((await badViewer.json()).code, 'input.invalid');
+        assert.equal(seenTranscript, null, 'invalid explicit viewer fails closed before the transcript read');
     } finally { await new Promise((r) => server.close(r)); }
 
     console.log('timeline signals: downsampled speech/sound/markers, privacy, bounds, refusals and both mounts pass');

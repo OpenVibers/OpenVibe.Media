@@ -17,6 +17,21 @@ const TRANSCRIPT_KINDS = new Set(['speech', 'sound']);
 const DEFAULT_BUCKETS = 120;
 const MAX_BUCKETS = 600;
 const MAX_SPAN_MS = 30 * 24 * 60 * 60 * 1000;
+const SUBJECT = /^(usr|gst)_[0-9A-HJKMNP-TV-Z]{26}$/;
+
+function invalid(detail) {
+    return Object.assign(new Error(detail), { status: 400, code: 'timeline.invalid_query' });
+}
+
+function checkKnownWindow(parsed) {
+    if (parsed.toMs == null) return;
+    const from = parsed.fromMs ?? 0;
+    const span = parsed.toMs - from;
+    if (span > MAX_SPAN_MS) throw invalid('Signal window is longer than 30 days');
+    if (parsed.bucketMs != null && Math.ceil(span / parsed.bucketMs) > MAX_BUCKETS) {
+        throw invalid(`bucket_ms leaves more than ${MAX_BUCKETS} buckets; widen the buckets or the range`);
+    }
+}
 
 function parseInteger(value, name) {
     if (value == null || value === '') return null;
@@ -47,12 +62,15 @@ function parseQuery(query = {}) {
     return { ok: true, kinds: rawKinds, fromMs, toMs, bucketMs: bucket };
 }
 
-function createSignalsService({ timeline, transcript = null } = {}) {
+function createSignalsService({ timeline, transcript = null, resolveId = resolveObjectId } = {}) {
     async function read(objectId, actor, query = {}, options = {}) {
         const parsed = parseQuery(query);
-        if (!parsed.ok) throw Object.assign(new Error(parsed.detail), { status: 400, code: 'timeline.invalid_query' });
+        if (!parsed.ok) throw invalid(parsed.detail);
+        checkKnownWindow(parsed);
         if (!timeline || typeof timeline.snapshot !== 'function') throw Object.assign(new Error('Timeline unavailable'), { status: 503 });
         let snapshot = await timeline.snapshot(objectId, actor);
+        const initialObjectId = snapshot && snapshot.object_id;
+        const requestedId = options.requestedId != null ? options.requestedId : objectId;
         const wantsTranscript = parsed.kinds.some((k) => TRANSCRIPT_KINDS.has(k));
 
         let doc = null, transcriptState = transcript ? 'unavailable' : 'disabled';
@@ -66,9 +84,20 @@ function createSignalsService({ timeline, transcript = null } = {}) {
             } catch (err) {
                 transcriptState = err && err.status === 404 ? 'missing' : 'unavailable';
             }
-            // Recheck timeline access after the transcript await: a withdrawal or remap during the read must not
-            // return signals, and the returned revision/markers are the refreshed authorized snapshot.
-            snapshot = await timeline.snapshot(snapshot.object_id, actor);
+            // Revalidate the requested alias and object after the transcript await: a withdrawal or remap during
+            // the read must not return the previous object or a transcript from another source. Valid append and
+            // marker-only updates on the same object are accepted and the refreshed snapshot supplies the window.
+            const resolvedNow = await resolveId(requestedId);
+            if (!initialObjectId || resolvedNow !== initialObjectId) {
+                throw Object.assign(new Error('Timeline media changed during the read'), { status: 404 });
+            }
+            snapshot = await timeline.snapshot(resolvedNow, actor);
+            if (!snapshot || snapshot.object_id !== initialObjectId) {
+                throw Object.assign(new Error('Timeline media changed during the read'), { status: 404 });
+            }
+            if (doc && typeof doc.object_id === 'string' && doc.object_id !== initialObjectId) {
+                throw Object.assign(new Error('Transcript belongs to another object'), { status: 404 });
+            }
         } else if (!wantsTranscript) {
             transcriptState = 'not-requested';
         }
@@ -76,18 +105,26 @@ function createSignalsService({ timeline, transcript = null } = {}) {
         const ranges = Array.isArray(snapshot.ranges) ? snapshot.ranges : [];
         const markers = Array.isArray(snapshot.markers) ? snapshot.markers : [];
         const rangeEnd = Math.max(0, ...ranges.map((r) => Number(r.to_ms) || 0));
-        const markerEnd = Math.max(0, ...markers.map((m) => Number(m.at_ms) || 0));
-        const duration = Math.max(rangeEnd, markerEnd, Number(snapshot.live_edge_ms) || 0, Number(doc && doc.duration_ms) || 0);
-        const fromMs = parsed.fromMs ?? 0;
-        const toMs = parsed.toMs ?? duration;
-        if (toMs < fromMs || (toMs === fromMs && duration === 0)) {
-            throw Object.assign(new Error('No timeline range for this object'), { status: 400, code: 'timeline.invalid_query' });
+        const liveEdge = Number(snapshot.live_edge_ms);
+        // A marker never invents a timeline: real ranges (or a verified live edge when ranges are absent) set the
+        // default window. Marker-only timelines fall back just past their latest marker so boundary markers count.
+        const timelineEnd = rangeEnd > 0 ? rangeEnd : (Number.isFinite(liveEdge) && liveEdge > 0 ? liveEdge : 0);
+        let markerMax = null;
+        for (const m of markers) {
+            const at = Number(m && m.at_ms);
+            if (Number.isSafeInteger(at) && at >= 0 && (markerMax == null || at > markerMax)) markerMax = at;
         }
+        const fromMs = parsed.fromMs ?? 0;
+        const fallbackEnd = markerMax == null ? 0 : Math.min(Number.MAX_SAFE_INTEGER, markerMax + 1);
+        const duration = timelineEnd > 0 ? timelineEnd : fallbackEnd;
+        const toMs = parsed.toMs != null ? parsed.toMs : duration;
+        if (toMs < fromMs || (toMs === fromMs && duration === 0)) throw invalid('No timeline range for this object');
         const span = toMs - fromMs;
-        if (span > MAX_SPAN_MS) throw Object.assign(new Error('Signal window is longer than 30 days'), { status: 400, code: 'timeline.invalid_query' });
+        if (span > MAX_SPAN_MS) throw invalid('Signal window is longer than 30 days');
         const bucketMs = parsed.bucketMs ?? Math.max(1000, Math.ceil((span / DEFAULT_BUCKETS) / 1000) * 1000);
         const buckets = span > 0 ? Math.ceil(span / bucketMs) : 0;
-        if (buckets > MAX_BUCKETS) throw Object.assign(new Error(`bucket_ms leaves more than ${MAX_BUCKETS} buckets; widen the buckets or the range`), { status: 400, code: 'timeline.invalid_query' });
+        if (buckets > MAX_BUCKETS) throw invalid(`bucket_ms leaves more than ${MAX_BUCKETS} buckets; widen the buckets or the range`);
+        const clipToMs = timelineEnd > 0 && timelineEnd < toMs ? timelineEnd : toMs;
 
         const bounds = [];
         for (let i = 0; i < buckets; i++) {
@@ -104,8 +141,8 @@ function createSignalsService({ timeline, transcript = null } = {}) {
                 const spans = [];
                 for (const s of (doc.segments || [])) {
                     const a = Number(s.start_ms), b = Number(s.end_ms);
-                    if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a || b <= fromMs || a >= toMs) continue;
-                    spans.push([Math.max(fromMs, a), Math.min(toMs, b)]);
+                    if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a || b <= fromMs || a >= clipToMs) continue;
+                    spans.push([Math.max(fromMs, a), Math.min(clipToMs, b)]);
                 }
                 // Speech coverage is the union of the intervals, so overlapping words/segments are not counted twice.
                 spans.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
@@ -130,7 +167,8 @@ function createSignalsService({ timeline, transcript = null } = {}) {
                 const vals = new Array(buckets).fill(0);
                 for (const e of (doc.sound_events || doc.events || [])) {
                     const a = Number(e.start_ms ?? e.start), b = Number(e.end_ms ?? e.end);
-                    if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a || a < fromMs || a >= toMs) continue;
+                    if (e.clipped === true || e.started_before_window === true) continue;
+                    if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a || a < fromMs || a >= clipToMs) continue;
                     // A sound counts only when it starts inside the requested window, never when it started earlier.
                     const i = idx(a);
                     if (i >= 0 && i < buckets) vals[i] += 1;
@@ -142,7 +180,7 @@ function createSignalsService({ timeline, transcript = null } = {}) {
         if (parsed.kinds.includes('markers')) {
             const vals = new Array(buckets).fill(0);
             for (const m of markers) {
-                const at = Number(m.at_ms);
+                const at = Number(m && m.at_ms);
                 if (!Number.isFinite(at) || at < fromMs || at >= toMs) continue;
                 const i = idx(at);
                 if (i >= 0 && i < buckets) vals[i] += 1;
@@ -166,7 +204,8 @@ function createSignalsService({ timeline, transcript = null } = {}) {
         };
     }
     async function readRequest(objectId, actor, query = {}, options = {}) {
-        return read(await resolveObjectId(objectId), actor, query, options);
+        const resolved = await resolveId(objectId);
+        return read(resolved, actor, query, { ...options, requestedId: objectId });
     }
     return { read, readRequest };
 }
@@ -181,23 +220,34 @@ function createSignalsRoutes({ service, authenticate = access.authenticate, acce
             const actor = await authenticate(req);
             let transcriptPrincipal = actor;
             let viewer = null;
-            if (accessPrincipal && req.get('Authorization')) {
-                try {
-                    const principal = await accessPrincipal(req);
-                    // Keep the service owner (X-OV-User-Id) that the timeline route already verified, while keeping
-                    // the transcript route's namespace/capability and viewer-delegation scopes.
-                    transcriptPrincipal = actor && actor.type === 'service' && principal && principal.type === 'service'
-                        && principal.forwarded == null && actor.forwarded != null
-                        ? { ...principal, forwarded: actor.forwarded } : principal;
-                    if (principal && principal.viewer && principal.viewer.type === 'user' && principal.viewer.subject) {
-                        viewer = principal.viewer.subject;
-                    }
-                } catch { transcriptPrincipal = actor; }
+            // An explicit viewer header is either a valid person subject or the request fails closed; never treat an
+            // invalid value as anonymous. Valid viewers reach the transcript read only as service delegation.
+            const rawViewerHeader = req.get('X-OV-Viewer-Subject');
+            let explicitViewer = null;
+            if (rawViewerHeader != null && String(rawViewerHeader).trim() !== '') {
+                const id = String(rawViewerHeader).trim().replace(/^user:/, '');
+                if (!SUBJECT.test(id)) {
+                    throw Object.assign(new Error('X-OV-Viewer-Subject must be a person subject'), { status: 400, code: 'input.invalid' });
+                }
+                explicitViewer = id;
             }
-            if (actor && actor.type === 'service' && !viewer) {
-                const raw = String(req.get('X-OV-Viewer-Subject') || '').trim();
-                const id = raw.replace(/^user:/, '');
-                if (id && /^(usr|gst)_[0-9A-HJKMNP-TV-Z]{26}$/.test(id)) viewer = id;
+            if (accessPrincipal && req.get('Authorization')) {
+                const principal = await accessPrincipal(req);
+                // Keep the service owner (X-OV-User-Id) that the timeline route already verified, while keeping
+                // the transcript route's namespace/capability and viewer-delegation scopes.
+                transcriptPrincipal = actor && actor.type === 'service' && principal && principal.type === 'service'
+                    && principal.forwarded == null && actor.forwarded != null
+                    ? { ...principal, forwarded: actor.forwarded } : principal;
+                if (principal && principal.viewer && principal.viewer.type === 'user') {
+                    const id = String(principal.viewer.subject || '').replace(/^user:/, '');
+                    if (!SUBJECT.test(id)) {
+                        throw Object.assign(new Error('X-OV-Viewer-Subject must be a person subject'), { status: 400, code: 'input.invalid' });
+                    }
+                    viewer = id;
+                }
+            }
+            if (explicitViewer && (actor && actor.type === 'service' || transcriptPrincipal && transcriptPrincipal.type === 'service') && !viewer) {
+                viewer = explicitViewer;
             }
             const body = await service.readRequest(req.params.objectId, actor, req.query || {}, {
                 authorization: req.get('Authorization') || null,
@@ -208,7 +258,7 @@ function createSignalsRoutes({ service, authenticate = access.authenticate, acce
             return res.json(body);
         }).catch((err) => {
             if (res.headersSent) return next(err);
-            if (err && err.status === 400) return http.sendProblem(res, 400, err.code || 'timeline.invalid_query', { detail: err.message || 'Invalid signal query' });
+            if (err && err.status === 400) return http.sendProblem(res, 400, err.code || 'input.invalid', { detail: err.message || 'Invalid signal query' });
             if (err && err.status === 401) return http.sendProblem(res, 401, 'token.invalid', { detail: 'A verified caller is required' });
             if (err && (err.status === 403 || err.status === 404)) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Timeline not found' });
             return http.sendProblem(res, 503, 'timeline.unavailable', { detail: 'Verified timeline media is temporarily unavailable' });
