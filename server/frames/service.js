@@ -528,9 +528,20 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return await limited(() => frameNow(obj, atMs, source, generation, format, { timeoutMs, deadline }), { timeoutMs, deadline });
     }
 
+    // resolveSource returns null only when the source is confirmed absent; a rejection (database, placement or
+    // storage-provider failure) is unknown state, not absence, and must stay a retryable 503 rather than activating
+    // the retained-frame fallback and serving stale bytes.
+    async function resolveSourceForFrame(obj) {
+        try {
+            return await deriveJobs.resolveSource(obj);
+        } catch {
+            throw frameError(503, 'frames.unavailable', 'The frame source could not be verified');
+        }
+    }
+
     async function recheckAfterBuild(objectId, principal, generation) {
         const obj = await authorize(objectId, principal);
-        const source = await deriveJobs.resolveSource(obj).catch(() => null);
+        const source = await resolveSourceForFrame(obj);
         if (!source) throw vodGone();
         const currentGeneration = await sourceGeneration(obj, source);
         if (currentGeneration !== generation) throw notAvailable('The source changed while the frame was being built');
@@ -548,7 +559,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         let authorized = await authorize(objectId, principal);
         if (isStillImage(authorized) && atMs !== 0) throw notAvailable('A still image has one frame at elapsed 0');
         if (await isActiveRecordingId(objectId)) return { active: true };
-        let source = await deriveJobs.resolveSource(authorized).catch(() => null);
+        let source = await resolveSourceForFrame(authorized);
         if (!source) {
             const retained = await retainedFrame(authorized, atMs, fmt);
             if (!retained) throw vodGone();
@@ -556,7 +567,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             if (await isActiveRecordingId(current.id)) return { active: true };
             // A source restored while the retained index/asset was read must win: rebuild instead of returning stale
             // retained metadata under the old address.
-            source = await deriveJobs.resolveSource(current).catch(() => null);
+            source = await resolveSourceForFrame(current);
             if (!source) return frameResult(current, atMs, retained.width, retained.height, retained.leaf);
             authorized = current;
         }
@@ -574,7 +585,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         let authorized = await authorize(objectId, principal);
         if (isStillImage(authorized) && atMs !== 0) throw notAvailable('A still image has one frame at elapsed 0');
         if (await isActiveRecordingId(objectId)) return { active: true };   // live image handler serves this route
-        let source = await deriveJobs.resolveSource(authorized).catch(() => null);
+        let source = await resolveSourceForFrame(authorized);
         if (!source) {
             const retained = await retainedFrame(authorized, atMs, fmt);
             if (!retained) throw vodGone();
@@ -584,7 +595,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             const current = await authorize(objectId, principal);
             if (await isActiveRecordingId(current.id)) return { active: true };
             // The source may have come back while the retained bytes were read; a present source wins and rebuilds.
-            source = await deriveJobs.resolveSource(current).catch(() => null);
+            source = await resolveSourceForFrame(current);
             if (!source) return { bytes, mime: mimeOfLeaf(retained.leaf) };
             authorized = current;
         }
@@ -599,7 +610,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         if (!LEAF.test(String(leaf || ''))) throw notFound();
         const obj = await authorize(objectId, principal);
         if (await isActiveRecordingId(objectId)) return { active: true };   // live asset handler serves this route
-        const source = await deriveJobs.resolveSource(obj).catch(() => null);
+        const source = await resolveSourceForFrame(obj);
         if (source) {
             const generation = await sourceGeneration(obj, source);
             if (!leaf.startsWith(`f${generation.slice(0, 12)}-`)) throw notFound();
@@ -614,7 +625,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         }
         // A slow retained read still rechecks current access and the source generation before returning bytes.
         const current = await authorize(objectId, principal);
-        const sourceNow = await deriveJobs.resolveSource(current).catch(() => null);
+        const sourceNow = await resolveSourceForFrame(current);
         if (sourceNow) {
             const generationNow = await sourceGeneration(current, sourceNow);
             if (!leaf.startsWith(`f${generationNow.slice(0, 12)}-`)) throw notFound();
@@ -667,7 +678,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         const still = isStillImage(authorized);
         if (still && fromMs > 0) throw notAvailable('The strip window has no frame inside the playable duration');
         if (await timedWait(isActiveRecordingId(objectId), left(), 'Frame strip could not verify recording state within the work budget')) return { active: true };
-        const source = await timedWait(deriveJobs.resolveSource(authorized).catch(() => null), left(), 'Frame strip could not resolve its source within the work budget');
+        const source = await timedWait(resolveSourceForFrame(authorized), left(), 'Frame strip could not resolve its source within the work budget');
         if (!source) throw vodGone();
         const generation = await timedWait(sourceGeneration(authorized, source), left(), 'Frame strip could not verify its source within the work budget');
         const step = Math.max(STRIP_BASELINE_MS, Math.ceil((toMs - fromMs) / limit));
@@ -917,7 +928,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             }
         }
         candidates.sort((a, b) => b.similarity - a.similarity || a.at_ms - b.at_ms || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-        const source = await timedWait(deriveJobs.resolveSource(authorized).catch(() => null), left(), budgetError().message);
+        const source = await timedWait(resolveSourceForFrame(authorized), left(), budgetError().message);
         if (!source) throw vodGone();
         const generation = await timedWait(sourceGeneration(authorized, source), left(), budgetError().message);
         const batch = makePinBatch();

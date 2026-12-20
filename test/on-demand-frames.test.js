@@ -302,6 +302,46 @@ const jwt = require('jsonwebtoken');
             assert.ok(imgRes.ffmpegCalls >= 1, 'image fell through to a rebuild');
         }
 
+        // A resolver failure is an operational error, not confirmed source absence: retained frames must not be
+        // served stale on the metadata, image or asset routes, and a failed post-read recheck stays retryable.
+        {
+            const runFailing = async (path, resolveImpl) => {
+                let resolveCalls = 0;
+                const wrapped = {
+                    ...realDerive,
+                    resolveSource: async (obj) => { resolveCalls++; return await resolveImpl(resolveCalls, obj); },
+                };
+                const service = createFrameService({ deriveJobs: wrapped });
+                const appFail = require('express')();
+                appFail.use(createRoutes({ service }));
+                const serverFail = http.createServer(appFail).listen(0);
+                if (!serverFail.listening) await new Promise((ok) => serverFail.once('listening', ok));
+                try {
+                    const res = await fetch(`http://127.0.0.1:${serverFail.address().port}${path}`, { headers: { Authorization: 'Bearer ' + ownerToken } });
+                    const text = await res.text();
+                    let body = null; try { body = JSON.parse(text); } catch { /* bytes */ }
+                    return { status: res.status, body, resolveCalls };
+                } finally {
+                    await new Promise((ok) => serverFail.close(ok));
+                }
+            };
+            for (const path of [`/v1/frames/${priv.objId}?at_ms=2000`, `/v1/frames/${priv.objId}/image?at_ms=2000`, retainedUrl]) {
+                const failed = await runFailing(path, async () => { throw new Error('database unavailable'); });
+                assert.strictEqual(failed.status, 503, `${path} fails retryably on a resolver error: ${failed.status}`);
+                assert.strictEqual(failed.body && failed.body.code, 'frames.unavailable');
+                assert.strictEqual(failed.resolveCalls, 1, `${path} did not fall back to retained bytes on a resolver error`);
+                const recheckFailed = await runFailing(path, async (call) => {
+                    if (call === 1) return null; // confirmed absent: the retained read begins
+                    throw new Error('storage provider unavailable');
+                });
+                assert.strictEqual(recheckFailed.status, 503, `${path} fails retryably when the post-read source recheck errors`);
+                assert.strictEqual(recheckFailed.body && recheckFailed.body.code, 'frames.unavailable');
+                assert.strictEqual(recheckFailed.resolveCalls, 2, `${path} rechecked source availability after the retained read`);
+                const confirmedGone = await runFailing(path, async () => null);
+                assert.strictEqual(confirmedGone.status, 200, `${path} still serves the retained frame when the source is confirmed absent`);
+            }
+        }
+
         // A revoked viewer loses the cached asset on the next fetch.
         await db.run('UPDATE media_objects SET visibility = ?, owner_subject = NULL WHERE id = ?', ['public', priv.objId]);
         assert.strictEqual((await request(retainedUrl)).status, 200);
