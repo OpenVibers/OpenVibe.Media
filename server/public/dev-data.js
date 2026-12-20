@@ -124,7 +124,7 @@ async function _appTranscripts(appId, vodIds) {
         const res = await fetch(`${String(base).replace(/\/+$/, '')}/api/chat-ai/vod-transcripts?ids=${ids.join(',')}`, { signal: AbortSignal.timeout(5000) });
         if (!res.ok) throw new UpstreamUnavailable();
         const data = await res.json();
-        if (!data || typeof data !== 'object' || !data.transcripts || typeof data.transcripts !== 'object') throw new UpstreamUnavailable();
+        if (!data || typeof data !== 'object' || !data.transcripts || typeof data.transcripts !== 'object' || Array.isArray(data.transcripts)) throw new UpstreamUnavailable();
         return data.transcripts;
     } catch (err) {
         console.warn('[DevData] transcript fetch failed:', appId, err.message);

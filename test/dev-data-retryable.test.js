@@ -27,11 +27,13 @@ const assert = require('assert');
     };
     let fetchCount = 0;
     let fail = true;
+    let malformedArray = false;
     const realFetch = global.fetch;
     global.fetch = async (url) => {
         if (String(url).includes('/api/chat-ai/vod-transcripts')) {
             fetchCount++;
             if (fail) return { ok: false, status: 503, json: async () => ({ error: 'Transcripts are unavailable' }) };
+            if (malformedArray) return { ok: true, status: 200, json: async () => ({ transcripts: [{ transcript: 'Bad array' }] }) };
             return { ok: true, status: 200, json: async () => ({ transcripts: { 5: { transcript: 'Fresh text', segments: [{ start: 0, end: 1, text: 'Fresh text' }], events: [] } } }) };
         }
         return { ok: true, status: 200, json: async () => ({}) };
@@ -47,6 +49,12 @@ const assert = require('assert');
         assert.strictEqual(streamer.status, 503, 'streamer transcript timeline propagates retryable failure');
         assert.strictEqual(fetchCount, 3, 'a 503 is not cached; each alias asks the source again');
         fail = false;
+        malformedArray = true;
+        const badArray = await dev.getVodTranscript(5);
+        assert.strictEqual(badArray.status, 503, 'an array transcripts response is malformed, not a transcript map');
+        assert.ok(!JSON.stringify(badArray.body).includes('STALE') && !JSON.stringify(badArray.body).includes('Bad array'), 'no stale or malformed transcript is used');
+        assert.strictEqual(fetchCount, 4, 'the malformed array response is retryable and not cached');
+        malformedArray = false;
         const fresh = await dev.getTranscriptTimeline('live', '1', 10);
         assert.strictEqual(fresh.status, 200);
         assert.strictEqual(fresh.body.sessions[0].transcript, 'Fresh text', 'a recovered source returns fresh transcript');
