@@ -29,8 +29,13 @@ function createUtcClipRouter({ service, authenticate }) {
         return res.status(204).end();
     });
 
+    const CLIP_OBJECT_ID = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
     function run(capability, fn) {
         return (req, res, next) => {
+            // Actual GET and OPTIONS agree on canonical IDs (review #762 (2)): a non-canonical segment
+            // is not this route at all — fall through to the tenant routing behind us, with no wildcard.
+            // (Tenant paths like /api/v1/clips/files keep their existing handlers.)
+            if (capability === READ && !CLIP_OBJECT_ID.test(String(req.params.clipObjectId || ''))) return next();
             // Browser SDK calls use bearer auth with credentials omitted; matched routes reflect CORS
             // without cookies (mirrors timelines' withCors — fallthrough answers get no wildcard).
             if (req.get('Origin') && !req.get('Cookie')) res.set('Access-Control-Allow-Origin', '*');
@@ -71,7 +76,12 @@ function createUtcClipRouter({ service, authenticate }) {
         res.json(await service.read({ clipObjectId: req.params.clipObjectId, principal }));
     }));
 
-    router.use((error, _req, res, next) => {
+    router.use((error, req, res, next) => {
+        // Parse failures never reached run()'s CORS: answer them with the same scoped headers (#762 (1)).
+        if (error?.type === 'entity.parse.failed' || error?.type === 'entity.too.large') {
+            if (req.get('Origin') && !req.get('Cookie')) res.set('Access-Control-Allow-Origin', '*');
+            res.set('Cache-Control', 'private, no-store');
+        }
         if (error?.type === 'entity.parse.failed') return http.sendProblem(res, 400, 'timeline.invalid_window', { detail: 'A JSON clip window is required' });
         if (error?.type === 'entity.too.large') return http.sendProblem(res, 413, 'request.too_large', { detail: 'The clip request is too large' });
         next(error);
