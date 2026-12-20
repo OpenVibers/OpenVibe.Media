@@ -237,8 +237,28 @@ const jwt = require('jsonwebtoken');
         fs.renameSync(privateFile, goneFile);
         const retained = await request(retainedUrl, { Authorization: 'Bearer ' + ownerToken });
         assert.strictEqual(retained.status, 200, 'a retained cached frame remains served to its authorized viewer');
+        // The durable per-object index keeps the exact previously built frame addressable by elapsed time after
+        // the source disappears, including from a fresh service instance sharing the disk cache.
+        const retainedMeta = await request(`/v1/frames/${priv.objId}?at_ms=2000`, { Authorization: 'Bearer ' + ownerToken });
+        assert.strictEqual(retainedMeta.status, 200, retainedMeta.text.slice(0, 300));
+        assert.strictEqual(retainedMeta.body.frame.url, retainedUrl, 'exact cached frame metadata serves after source removal');
+        const retainedImage = await request(`/v1/frames/${priv.objId}/image?at_ms=2000`, { Authorization: 'Bearer ' + ownerToken });
+        assert.strictEqual(retainedImage.status, 200);
+        assert.match(retainedImage.headers.get('content-type') || '', /^image\/webp/);
+        assert.strictEqual((await request(`/v1/frames/${priv.objId}?at_ms=2000`)).status, 404, 'retained metadata still requires current access');
+        const restarted = require('express')();
+        restarted.use(createRoutes({ service: createFrameService() }));
+        const restartedServer = http.createServer(restarted).listen(0, '127.0.0.1');
+        if (!restartedServer.listening) await new Promise((ok) => restartedServer.once('listening', ok));
+        try {
+            const res = await fetch(`http://127.0.0.1:${restartedServer.address().port}/v1/frames/${priv.objId}?at_ms=2000`, { headers: { Authorization: 'Bearer ' + ownerToken } });
+            assert.strictEqual(res.status, 200, 'the retained index survives a service restart');
+            assert.strictEqual((await res.json()).frame.url, retainedUrl);
+        } finally {
+            await new Promise((ok) => restartedServer.close(ok));
+        }
         const gone = await request(`/v1/frames/${priv.objId}?at_ms=3000`, { Authorization: 'Bearer ' + ownerToken });
-        assert.strictEqual(gone.status, 410, `new rebuild after source disappearance: ${gone.status}`);
+        assert.strictEqual(gone.status, 410, `an uncached frame after source disappearance: ${gone.status}`);
         assert.strictEqual(gone.body.code, 'frames.vod_gone');
         fs.renameSync(goneFile, privateFile);
 
