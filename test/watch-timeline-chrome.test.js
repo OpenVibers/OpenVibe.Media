@@ -22,10 +22,17 @@ const h = require('openvibe-shared/browser-harness');
 const OID = 'med_' + '0123456789ABCDEFGHJKMNPQRS';
 assert.ok(/^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(OID), 'the test object id matches the med_ shape');
 
+const START = Date.parse('2026-12-17T10:00:00.000Z');
+const isoAt = (ms) => new Date(START + ms).toISOString();
 const framesIx = {
     // D17 snapshot fields (M27): ranges split by a restart gap at 1.5-2.5 s, the gap with its
-    // reason, and the restart marker where watching resumes.
-    ranges: [{ from_ms: 0, to_ms: 1500 }, { from_ms: 2500, to_ms: 6000 }],
+    // reason, and the restart marker where watching resumes. The verified UTC anchors and
+    // started_at carry plan-dvr §1 wall-clock links and Share.
+    started_at: new Date(START).toISOString(),
+    ranges: [
+        { from: isoAt(0), to: isoAt(1500), from_ms: 0, to_ms: 1500 },
+        { from: isoAt(2500), to: isoAt(6000), from_ms: 2500, to_ms: 6000 },
+    ],
     gaps: [{ from_ms: 1500, to_ms: 2500, reason: 'restart' }],
     markers: [{ id: 'restart_e1', at_ms: 2500, kind: 'restart' }],
     frames: {
@@ -179,6 +186,30 @@ const dataServer = http.createServer((req, res) => {
         await h.eventually(async () => { const ct = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`); if (!(ct > 3.5 && ct < 5.5)) throw new Error(`currentTime ${ct}`); }, { timeout: 10000 });
         const landed = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`);
         assert.ok(landed > 3.5 && landed < 5.5, `the ?t=4 landing seeks to about 4 s (${landed.toFixed(2)}s)`);
+
+        // Plan-dvr §1: a wall-clock ?t=<ISO> link lands on the same elapsed moment through the snapshot's
+        // verified UTC range anchors (07:40 form, second range starts at 10:00:02.5 for elapsed 2.5 s).
+        await page.goto(`${base}/v/42?t=2026-12-17T10:00:04Z`);
+        await h.eventually(async () => { const ct = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`); if (!(ct > 3.5 && ct < 4.5)) throw new Error(`currentTime ${ct}`); }, { timeout: 10000 });
+        const wallLanded = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`);
+        assert.ok(wallLanded > 3.5 && wallLanded < 4.5, `the wall-clock ?t= landing seeks to about 4 s (${wallLanded.toFixed(2)}s)`);
+
+        // A relative ?t=-2s counts back from the end of the completed timeline (6 s - 2 s = 4 s).
+        await page.goto(`${base}/v/42?t=-2s`);
+        await h.eventually(async () => { const ct = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`); if (!(ct > 3.5 && ct < 4.5)) throw new Error(`currentTime ${ct}`); }, { timeout: 10000 });
+        const relLanded = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`);
+        assert.ok(relLanded > 3.5 && relLanded < 4.5, `the relative ?t=-2s landing seeks to about 4 s (${relLanded.toFixed(2)}s)`);
+
+        // Share at this moment writes the wall-clock ?t=<ISO> link, not elapsed seconds, once UTC is verified.
+        await page.goto(`${base}/v/42?t=2026-12-17T10:00:04Z`);
+        await h.eventually(async () => { const ct = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`); if (!(ct > 3.5 && ct < 4.5)) throw new Error(`currentTime ${ct}`); }, { timeout: 10000 });
+        await page.evaluate(`Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (u) => { window.__ovSharedMoment = u; } } })`);
+        await page.evaluate(`(() => { const v = document.querySelector('video[data-ov-player]'); v.currentTime = 4; v.dispatchEvent(new Event('timeupdate')); })()`);
+        await wait(250);
+        await page.evaluate(`(() => { const b = Array.from(document.querySelectorAll('.ovtl-btn')).find((x) => /Share/.test(x.textContent)); if (!b) throw new Error('no share button'); b.click(); })()`);
+        await h.eventually(async () => page.evaluate(`!!window.__ovSharedMoment`), { timeout: 5000 });
+        const shared = await page.evaluate(`window.__ovSharedMoment`);
+        assert.ok(shared.includes('t=2026-12-17T10:00:04Z'), `Share writes the wall-clock ISO link (${shared})`);
 
         // Explicit ranges: [] stays empty (04:20/04:25): a six-second gap must not paint
         // as six seekable seconds. Absent ranges still fall back to the full paint.
