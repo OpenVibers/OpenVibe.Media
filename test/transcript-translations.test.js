@@ -121,7 +121,7 @@ const express = require('express');
     const db = require('../server/db/database');
     const model = require('../server/objects/model');
     const recordings = require('../server/vod/recordings');
-    const { createTranscriptService, defaultFetchTranslation, unavailable } = require('../server/transcripts/service');
+    const { createTranscriptService, defaultFetchTranslation, cleanLanguage, unavailable } = require('../server/transcripts/service');
     const { createRoutes } = require('../server/transcripts/routes');
     await db.upsertApp({ app_id: 'live', api_key: 'fixture-key' });
     const mk = async (o) => Number((await db.createVod({ app_id: 'live', title: o.title, duration_seconds: o.duration, visibility: o.visibility, user_id: 7 })).lastInsertRowid);
@@ -381,6 +381,102 @@ const express = require('express');
         });
         await assert.rejects(() => revoke.translation(sharedObj, 'es', { type: 'user', subject: FRIEND, key: FRIEND }), (e) => e.status === 404,
             'a revoked invitee receives no returned track');
+    }
+
+    // Owner-only reads (the MCP tool's advertised scope): ordinary reader access to a public object is not ownership,
+    // ownership is rechecked after the read, and the source ACLs still apply even to the owner.
+    {
+        const ownVod = await mk({ title: 'Owned public VOD', duration: 20, visibility: 'public' });
+        transcripts.set(ownVod, defaultSegments);
+        const ownObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${ownVod}`)).id;
+        await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, ownObj]);
+        const ownerTranslate = async (objectId, lang) => ({ object_id: objectId, lang, kind: 'captions', found: true, source_lang: 'en', segments: [
+            { from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' },
+            { from: 2, to: 3, text: 'Second line', translation: 'Segunda línea' },
+        ] });
+        const ownerService = createTranscriptService({ fetchTranscripts: fetchTranscriptsStub, fetchTranslation: ownerTranslate });
+        const ownerPrincipal = { type: 'user', subject: OWNER, key: OWNER };
+        const friendPrincipal = { type: 'user', subject: FRIEND, key: FRIEND };
+        const ownedDoc = await ownerService.translation(ownObj, 'es', ownerPrincipal, { ownerOnly: true });
+        assert.strictEqual(ownedDoc.text, 'Hola mundo Segunda línea', 'the owner reads their own public object with ownerOnly');
+        assert.strictEqual((await ownerService.translation(ownObj, 'es', friendPrincipal)).text, 'Hola mundo Segunda línea', 'without ownerOnly the REST sender keeps ordinary public reader access');
+        await assert.rejects(() => ownerService.translation(ownObj, 'es', friendPrincipal, { ownerOnly: true }), (e) => e.status === 404, 'an ordinary reader of a public object is not its owner');
+        await assert.rejects(() => ownerService.translation(ownObj, 'es', { type: 'anonymous' }, { ownerOnly: true }), (e) => e.status === 404, 'anonymous public reads are not ownership');
+        // Ownership transferred while the AI read answered: post-read recheck denies the stale track.
+        const ownerRace = createTranscriptService({
+            fetchTranscripts: fetchTranscriptsStub,
+            fetchTranslation: async (objectId, lang) => {
+                await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [FRIEND, ownObj]);
+                return ownerTranslate(objectId, lang);
+            },
+        });
+        await assert.rejects(() => ownerRace.translation(ownObj, 'es', ownerPrincipal, { ownerOnly: true }), (e) => e.status === 404, 'ownership changed during the read is refused');
+        await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, ownObj]);
+        // Source ACLs still apply to the owner: a clip whose exact source is privately shared elsewhere stays denied.
+        const sourceVod = await mk({ title: 'Owned clip source', duration: 20, visibility: 'public' });
+        transcripts.set(sourceVod, defaultSegments);
+        const sourceObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${sourceVod}`)).id;
+        const ownedClipId = Number((await db.createClip({ app_id: 'live', vod_id: sourceVod, title: 'Owned clip', file_path: clipFile('clip-owned.mp4'), start_time: 0, end_time: 3, duration_seconds: 3, visibility: 'public', status: 'ready' })).lastInsertRowid);
+        const ownedClipObj = (await model.getObjectByLegacyRef(`legacy:live:clip:${ownedClipId}`)).id;
+        await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, ownedClipObj]);
+        await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [STRANGER, sourceObj]);
+        await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'private')`, [String(sourceVod), JSON.stringify({ type: 'user', id: STRANGER })]);
+        await assert.rejects(() => ownerService.translation(ownedClipObj, 'es', ownerPrincipal, { ownerOnly: true }), (e) => e.status === 404, 'source ACL still applies to the clip owner');
+        // Arrays are refused at the service boundary too (no String coercion).
+        await assert.rejects(() => ownerService.translation(ownObj, ['es'], ownerPrincipal, { ownerOnly: true }), (e) => e.status === 400, 'array language is refused');
+        await assert.rejects(() => ownerService.translation([ownObj], 'es', ownerPrincipal, { ownerOnly: true }), (e) => e.status === 404, 'array object id is refused');
+        assert.strictEqual(cleanLanguage('pt-BR'), 'pt-BR');
+        assert.strictEqual(cleanLanguage(['es']), null, 'cleanLanguage refuses arrays');
+        assert.strictEqual(cleanLanguage('de-CH-1901-biske-1994'), null, 'longer BCP47 tags AI cleanLang refuses are refused by Media too');
+    }
+
+    // A source read that fails during withdrawal rechecks visibility before answering: withdrawn source → 404,
+    // transient failure with access and plan intact → 503.
+    {
+        const goodTranslation = async (objectId, lang) => ({ object_id: objectId, lang, kind: 'captions', found: true, source_lang: 'en', segments: [
+            { from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' },
+            { from: 2, to: 3, text: 'Second line', translation: 'Segunda línea' },
+        ] });
+        const failVod = await mk({ title: 'Failure recheck withdrawn source', duration: 20, visibility: 'public' });
+        transcripts.set(failVod, defaultSegments);
+        const failObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${failVod}`)).id;
+        const withdrawnSource = createTranscriptService({
+            fetchTranslation: goodTranslation,
+            fetchTranscripts: async () => {
+                await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'private')`, [String(failVod), ownerJson]);
+                throw unavailable();
+            },
+        });
+        await assert.rejects(() => withdrawnSource.translation(failObj, 'es', { type: 'anonymous' }), (e) => e.status === 404, 'a source withdrawn during a failed source read is 404, not 503');
+        const transientVod = await mk({ title: 'Failure recheck transient source', duration: 20, visibility: 'public' });
+        transcripts.set(transientVod, defaultSegments);
+        const transientObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${transientVod}`)).id;
+        const transientSource = createTranscriptService({
+            fetchTranslation: goodTranslation,
+            fetchTranscripts: async () => { throw unavailable(); },
+        });
+        await assert.rejects(() => transientSource.translation(transientObj, 'es', { type: 'anonymous' }), (e) => e.status === 503 && e.code === 'transcript.unavailable', 'a transient source failure with access intact stays 503');
+        const aiVod = await mk({ title: 'Failure recheck withdrawn AI', duration: 20, visibility: 'public' });
+        transcripts.set(aiVod, defaultSegments);
+        const aiObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${aiVod}`)).id;
+        const withdrawnAi = createTranscriptService({
+            fetchTranscripts: fetchTranscriptsStub,
+            fetchTranslation: async () => {
+                await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'private')`, [String(aiVod), ownerJson]);
+                throw unavailable();
+            },
+        });
+        await assert.rejects(() => withdrawnAi.translation(aiObj, 'es', { type: 'anonymous' }), (e) => e.status === 404, 'an object withdrawn during a failed AI read is 404, not 503');
+        const getVod = await mk({ title: 'Failure recheck withdrawn GET', duration: 20, visibility: 'public' });
+        transcripts.set(getVod, defaultSegments);
+        const getObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${getVod}`)).id;
+        const withdrawnGet = createTranscriptService({
+            fetchTranscripts: async () => {
+                await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'private')`, [String(getVod), ownerJson]);
+                throw unavailable();
+            },
+        });
+        await assert.rejects(() => withdrawnGet.get(getObj, { type: 'anonymous' }), (e) => e.status === 404, 'GET transcript rechecks a withdrawn source on read failure');
     }
 
     // Injected unavailable source maps to 503 on the route.

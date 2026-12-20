@@ -25,16 +25,20 @@ const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 const LEGACY = /^legacy:([^:]+):(vod|clip):(\d+)$/;
 const SUBJECT = /^(usr|gst)_[0-9A-HJKMNP-TV-Z]{26}$/;
 const unavailable = (detail = 'The transcript source is unavailable') => Object.assign(new Error(detail), { status: 503, code: 'transcript.unavailable' });
-const LANGUAGE_RE = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
+// AI's cleanLang (server/api/audio-lines.js) lowercases and validates with this pattern, and rejects tags over 20
+// characters; Media must accept and reject the same language tags so a valid-looking long tag never reaches AI only
+// to fail there as an unavailable translation source.
+const LANGUAGE_RE = /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/;
+const MAX_LANGUAGE_LENGTH = 20;
 let _translationTokens = null;
 
-/** Canonical language tag (same Intl rule as public/captions.js), or null for an invalid explicit tag. */
+/** Canonical language tag accepted by AI's cleanLang (same Intl rule as public/captions.js), or null for an invalid tag. */
 function cleanLanguage(value) {
-    const raw = String(value || '').trim();
-    if (!raw || raw.length > 35) return null;
+    if (typeof value !== 'string' || !value || value.length > MAX_LANGUAGE_LENGTH) return null;
     try {
-        const [canonical] = Intl.getCanonicalLocales(raw);
-        return canonical && LANGUAGE_RE.test(canonical) ? canonical : null;
+        const [canonical] = Intl.getCanonicalLocales(value);
+        if (!canonical || canonical.length > MAX_LANGUAGE_LENGTH) return null;
+        return LANGUAGE_RE.test(canonical.toLowerCase()) ? canonical : null;
     } catch { return null; }
 }
 
@@ -470,10 +474,19 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
         return { segments, events, durationMs };
     }
 
+    /** The caller's own person subject (a delegated service uses its verified viewer), for owner-only tool reads. */
+    function ownerSubject(principal) {
+        const who = viewerOf(principal);
+        return who && who.type === 'user' && typeof who.subject === 'string' ? who.subject : null;
+    }
+    const ownsRequested = (obj, principal) => !!obj && obj.owner_subject === ownerSubject(principal);
+    const ownerAllowed = (obj, principal, options) => !(options && options.ownerOnly) || ownsRequested(obj, principal);
+
     /** Recheck the requested object, its current sources, ordered parts and every source row before returning bytes. */
-    async function recheckSourcePlan(objectId, obj, src, principal) {
+    async function recheckSourcePlan(objectId, obj, src, principal, options = {}) {
         const objNow = await authorizeRequested(objectId, principal);
         if (!objNow || objNow.id !== obj.id) throw notFound();
+        if (!ownerAllowed(objNow, principal, options)) throw notFound();
         const srcNow = await resolve(objNow, principal);
         if (!samePlan(src, srcNow)) throw notFound();
         for (let i = 0; i < src.parts.length; i++) {
@@ -490,15 +503,35 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
         return objNow;
     }
 
+    /**
+     * A source read failed. Recheck current visibility and the source plan before choosing the answer: a source or
+     * object withdrawn while the read ran is 404 (never leaked as an unavailable source), while the same failure with
+     * the access and plan still valid is the original transient 503.
+     */
+    async function throwAfterReadFailure(err, objectId, obj, src, principal, options = {}) {
+        try {
+            await recheckSourcePlan(objectId, obj, src, principal, options);
+        } catch (recheckErr) {
+            if (recheckErr && recheckErr.status === 404) throw recheckErr;
+        }
+        throw err;
+    }
+
     async function get(objectId, principal, options = {}) {
-        if (!OBJECT.test(String(objectId))) throw notFound();
+        if (typeof objectId !== 'string' || !OBJECT.test(objectId)) throw notFound();
         const obj = await authorizeRequested(objectId, principal);
+        if (!ownerAllowed(obj, principal, options)) throw notFound();
         const src = await resolve(obj, principal);
-        const doc = await loadTranscriptDocument(src, principal, options);
+        let doc;
+        try {
+            doc = await loadTranscriptDocument(src, principal, options);
+        } catch (err) {
+            await throwAfterReadFailure(err, objectId, obj, src, principal, options);
+        }
         // Recheck the requested object, its current sources and every source read from before returning bytes; the
         // exact source/window/ordered-part plan must still be the one that was fetched (an edit during the read cannot
         // return the previous cut's captions).
-        const objNow = await recheckSourcePlan(objectId, obj, src, principal);
+        const objNow = await recheckSourcePlan(objectId, obj, src, principal, options);
         return {
             object_id: objNow.id,
             app_id: src.appId,
@@ -521,19 +554,27 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
     async function translation(objectId, lang, principal, options = {}) {
         const clean = cleanLanguage(lang);
         if (!clean) throw Object.assign(new Error('lang must be a language tag like "es" or "pt-BR"'), { status: 400, code: 'input.invalid' });
-        if (!OBJECT.test(String(objectId))) throw notFound();
+        if (typeof objectId !== 'string' || !OBJECT.test(objectId)) throw notFound();
         const obj = await authorizeRequested(objectId, principal);
+        if (!ownerAllowed(obj, principal, options)) throw notFound();
         const src = await resolve(obj, principal);
         const viewer = (principal && principal.type === 'user' && SUBJECT.test(principal.subject)) ? principal.subject
             : (delegatedService(principal) && principal.viewer && SUBJECT.test(principal.viewer.subject)) ? principal.viewer.subject
                 : (typeof options.viewer === 'string' && SUBJECT.test(options.viewer) ? options.viewer : null);
-        const [data, transcript] = await Promise.all([
-            fetchTranslation(obj.id, clean, { authorization: options.authorization || null, actor: principal, viewer }),
-            loadTranscriptDocument(src, principal, options),
-        ]);
+        let data, transcript;
+        try {
+            [data, transcript] = await Promise.all([
+                fetchTranslation(obj.id, clean, { authorization: options.authorization || null, actor: principal, viewer }),
+                loadTranscriptDocument(src, principal, options),
+            ]);
+        } catch (err) {
+            // A failed source read must not return before visibility is rechecked: withdrawal during the read is 404,
+            // a transient source failure with the access and plan intact keeps its original 503.
+            await throwAfterReadFailure(err, objectId, obj, src, principal, options);
+        }
         // Recheck the requested object and its source plan after the AI read: a withdrawal during the await answers 404,
         // and the re-read part rows must be the exact rows of the authorised plan.
-        const objNow = await recheckSourcePlan(objectId, obj, src, principal);
+        const objNow = await recheckSourcePlan(objectId, obj, src, principal, options);
         if (!data || data.found !== true || !Array.isArray(data.segments)) throw notFound();
         if (data.object_id !== obj.id) throw unavailable('The translation source returned another object');
         if (data.kind !== 'captions') throw unavailable('The translation source returned another caption kind');

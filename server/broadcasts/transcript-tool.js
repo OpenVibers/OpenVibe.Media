@@ -1,10 +1,13 @@
 'use strict';
 
+const { cleanLanguage } = require('../transcripts/service');
+
 const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
+const MAX_LANGUAGE_LENGTH = 20;
 const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const inputSchema = { type: 'object', additionalProperties: false, required: ['object_id', 'language'], properties: {
     object_id: { type: 'string', pattern: OBJECT.source },
-    language: { type: 'string', minLength: 1, maxLength: 35, description: 'A language tag such as es or pt-BR' },
+    language: { type: 'string', minLength: 1, maxLength: MAX_LANGUAGE_LENGTH, description: 'A language tag such as es or pt-BR' },
 } };
 
 function invalid(message) {
@@ -12,6 +15,13 @@ function invalid(message) {
     err.status = 400;
     err.mcpMessage = 'Invalid tool arguments';
     return err;
+}
+
+function notFoundError() {
+    const out = new Error('Media object not found');
+    out.status = 404;
+    out.mcpMessage = out.message;
+    return out;
 }
 
 function translationToolError(err) {
@@ -24,15 +34,26 @@ function translationToolError(err) {
     return out;
 }
 
-function createTranscriptTranslateTool({ transcript } = {}) {
+// The tool is advertised as owner-only: an ordinary reader of a public object (or share) is not its owner. The
+// requested object's current owner is checked before and after the read; the transcript service still enforces the
+// requested object's own access and every clip/recording source ACL, plus its post-read source-plan recheck.
+async function requireObjectOwner(objects, context, objectId) {
+    if (!objects || typeof objects.getObject !== 'function') return;
+    let obj;
+    try { obj = await objects.getObject(objectId); } catch { throw notFoundError(); }
+    if (!obj || obj.owner_subject !== context.actor
+        || (obj.lifecycle_status && obj.lifecycle_status !== 'ready')
+        || ['pending', 'hidden', 'quarantined', 'rejected'].includes(obj.review_status)
+        || ['minor_sexual', 'sex_acts'].includes(obj.review_category)) throw notFoundError();
+}
+
+function createTranscriptTranslateTool({ transcript, objects } = {}) {
     async function run(args, context = {}) {
         if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalid('Expected tool arguments');
         if (Object.keys(args).some((key) => key !== 'object_id' && key !== 'language')) throw invalid('Invalid tool arguments');
-        const objectId = String(args.object_id || '');
-        if (!OBJECT.test(objectId)) throw invalid('Expected a canonical media object ID');
-        if (typeof args.language !== 'string' || !args.language.trim() || args.language.length > 35) {
-            throw invalid('Expected a language tag like es or pt-BR');
-        }
+        if (typeof args.object_id !== 'string' || !OBJECT.test(args.object_id)) throw invalid('Expected a canonical media object ID');
+        const language = cleanLanguage(args.language);
+        if (!language) throw invalid('Expected a language tag like es or pt-BR');
         if (!transcript || typeof transcript.translation !== 'function') {
             const err = new Error('Translated captions are unavailable');
             err.status = 503;
@@ -41,13 +62,16 @@ function createTranscriptTranslateTool({ transcript } = {}) {
         }
         const principal = { type: 'user', subject: context.actor, key: context.actor, staff: false };
         try {
-            return await transcript.translation(objectId, args.language, principal, {
-                authorization: context.authorization || null, viewer: null,
+            await requireObjectOwner(objects, context, args.object_id);
+            const out = await transcript.translation(args.object_id, language, principal, {
+                authorization: context.authorization || null, viewer: null, ownerOnly: true,
             });
+            await requireObjectOwner(objects, context, args.object_id);
+            return out;
         } catch (err) { throw translationToolError(err); }
     }
     return { name: 'media.transcript.translate',
-        description: 'Read the stored translated caption track of one of your media objects in a target language tag (such as es or pt-BR), with the current access and source-plan checks of the transcripts API.',
+        description: 'Read the stored translated caption track of one of your media objects in a target language tag (such as es or pt-BR), with current ownership and source-plan checks before and after the read.',
         inputSchema, annotations, run };
 }
 

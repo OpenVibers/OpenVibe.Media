@@ -392,7 +392,7 @@ const ready = (async () => {
             reads: broadcastService,
         }));
         if (transcriptEnabled) {
-            extraTools.push(require('./broadcasts/transcript-tool').createTranscriptTranslateTool({ transcript: transcriptService }));
+            extraTools.push(require('./broadcasts/transcript-tool').createTranscriptTranslateTool({ transcript: transcriptService, objects: require('./objects/model') }));
         }
         extraTools.push(...require('./broadcasts/frame-tool').createFrameTools({ frames: frameService, reads: broadcastService, objects: require('./objects/model') }));
         app.use(broadcastReads.createRoutes({ verify: userAuthClient.verify, delegatedVerify: userAuthClient.verifyDelegated,

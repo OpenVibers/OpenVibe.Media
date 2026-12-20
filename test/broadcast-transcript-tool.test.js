@@ -10,6 +10,7 @@ const { createRoutes } = require('../server/broadcasts/read-routes');
 
 const OBJECT_ID = 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV';
 const OWNER = 'usr_01ARZ3NDEKTSV4RRFFQ69G5FAV';
+const OTHER = 'usr_01ARZ3NDEKTSV4RRFFQ69G5FAW';
 const translated = () => ({
     object_id: OBJECT_ID, app_id: 'live', kind: 'vod', duration_ms: 4000, language: 'es', source_language: 'en',
     segments: [{ start_ms: 0, end_ms: 2000, text: 'Hola', source_text: 'Hello', speaker: null }], text: 'Hola',
@@ -17,31 +18,45 @@ const translated = () => ({
 
 (async () => {
     const calls = [];
+    let objectReads = 0;
     const transcript = {
         translation: async (objectId, language, principal, options) => {
             calls.push({ objectId, language, principal, options });
             return translated();
         },
     };
-    const tool = createTranscriptTranslateTool({ transcript });
+    const objects = {
+        getObject: async (id) => {
+            objectReads++;
+            assert.strictEqual(id, OBJECT_ID);
+            return { id: OBJECT_ID, owner_subject: OWNER, lifecycle_status: 'ready' };
+        },
+    };
+    const tool = createTranscriptTranslateTool({ transcript, objects });
     assert.strictEqual(tool.name, 'media.transcript.translate');
     assert.strictEqual(tool.annotations.readOnlyHint, true);
     assert.strictEqual(tool.annotations.destructiveHint, false);
     assert.strictEqual(tool.annotations.idempotentHint, true);
     assert.strictEqual(tool.annotations.openWorldHint, false);
     assert.deepStrictEqual(tool.inputSchema.required, ['object_id', 'language']);
+    assert.strictEqual(tool.inputSchema.properties.language.maxLength, 20);
     const out = await tool.run({ object_id: OBJECT_ID, language: 'es' }, { actor: OWNER, authorization: 'Bearer owner-token' });
     assert.deepStrictEqual(out, translated());
+    assert.strictEqual(objectReads, 2, 'object ownership is checked before and after the read');
     assert.deepStrictEqual(calls[0], {
         objectId: OBJECT_ID, language: 'es',
         principal: { type: 'user', subject: OWNER, key: OWNER, staff: false },
-        options: { authorization: 'Bearer owner-token', viewer: null },
+        options: { authorization: 'Bearer owner-token', viewer: null, ownerOnly: true },
     });
 
     for (const bad of [
         null, [], 'nope', {}, { object_id: 'bad', language: 'es' },
+        { object_id: [OBJECT_ID], language: 'es' }, { object_id: { toString: () => OBJECT_ID }, language: 'es' },
         { object_id: OBJECT_ID }, { object_id: OBJECT_ID, language: '' }, { object_id: OBJECT_ID, language: '   ' },
-        { object_id: OBJECT_ID, language: 42 }, { object_id: OBJECT_ID, language: 'x'.repeat(36) },
+        { object_id: OBJECT_ID, language: 42 }, { object_id: OBJECT_ID, language: ['es'] },
+        { object_id: OBJECT_ID, language: 'x'.repeat(36) },
+        // Longer BCP47 tags Media used to accept are rejected by AI's cleanLang (max 20) and must fail here as 400.
+        { object_id: OBJECT_ID, language: 'de-CH-1901-biske-1994' },
         { object_id: OBJECT_ID, language: 'es', extra: 1 },
     ]) {
         await assert.rejects(() => tool.run(bad, { actor: OWNER }),
@@ -49,7 +64,28 @@ const translated = () => ({
     }
     assert.strictEqual(calls.length, 1, 'invalid arguments never reach the transcript service');
 
-    const unavailable = createTranscriptTranslateTool({ transcript: null });
+    // Ordinary reader access (a public object the caller may read) is not ownership: the tool refuses it before any read.
+    let nonOwnerCalls = 0;
+    const nonOwner = createTranscriptTranslateTool({
+        transcript: { translation: async () => { nonOwnerCalls++; return translated(); } },
+        objects: { getObject: async () => ({ id: OBJECT_ID, owner_subject: OWNER, lifecycle_status: 'ready', visibility: 'public' }) },
+    });
+    await assert.rejects(() => nonOwner.run({ object_id: OBJECT_ID, language: 'es' }, { actor: OTHER }),
+        (err) => err.status === 404 && err.mcpMessage === 'Media object not found');
+    assert.strictEqual(nonOwnerCalls, 0, 'a non-owner reader never reaches the transcript service');
+
+    // Ownership changed while the read answered: the post-read owner check refuses the stale answer.
+    let revoked = false;
+    const revokedTool = createTranscriptTranslateTool({
+        transcript: { translation: async () => { revoked = true; return translated(); } },
+        objects: { getObject: async () => ({
+            id: OBJECT_ID, owner_subject: revoked ? OTHER : OWNER, lifecycle_status: 'ready',
+        }) },
+    });
+    await assert.rejects(() => revokedTool.run({ object_id: OBJECT_ID, language: 'es' }, { actor: OWNER }),
+        (err) => err.status === 404 && err.mcpMessage === 'Media object not found');
+
+    const unavailable = createTranscriptTranslateTool({ transcript: null, objects });
     await assert.rejects(() => unavailable.run({ object_id: OBJECT_ID, language: 'es' }, { actor: OWNER }),
         (err) => err.status === 503 && err.mcpMessage === 'Translated captions are unavailable');
 
@@ -59,7 +95,7 @@ const translated = () => ({
     ]) {
         const failing = createTranscriptTranslateTool({ transcript: { translation: async () => {
             throw Object.assign(new Error('upstream'), { status });
-        } } });
+        } }, objects });
         await assert.rejects(() => failing.run({ object_id: OBJECT_ID, language: 'es' }, { actor: OWNER }),
             (err) => err.status === expectedStatus && err.mcpMessage === message);
     }
@@ -70,7 +106,10 @@ const translated = () => ({
         verify: async (token) => token === 'owner-token'
             ? { sub: OWNER, subject_id: OWNER, aud: ['openvibe.media'] } : null,
         delegatedVerify: async (token) => token === 'read-token'
-            ? { typ: 'delegated', sub: OWNER, subject_id: OWNER, aud: ['openvibe.media'], svc: ['media'], scope: 'read', act: { sub: OWNER } } : null,
+            ? { typ: 'delegated', sub: OWNER, subject_id: OWNER, aud: ['openvibe.media'], svc: ['media'], scope: 'read', act: { sub: OWNER } }
+            : token === 'reader-token'
+                ? { typ: 'delegated', sub: OTHER, subject_id: OTHER, aud: ['openvibe.media'], svc: ['media'], scope: 'read', act: { sub: OTHER } }
+                : null,
         origin: 'https://media.example', enabled: true, service: {
             list: async () => ({ broadcasts: [] }), get: async () => ({}), parts: async () => ({}),
             health: async () => ({}), events: async () => ({}),
@@ -87,12 +126,18 @@ const translated = () => ({
         const listed = await (await rpc({ method: 'tools/list', params: {} })).json();
         assert.ok(listed.result.tools.some((t) => t.name === 'media.transcript.translate'
             && t.annotations.readOnlyHint === true && t.annotations.destructiveHint === false));
+        const readsBefore = objectReads;
         for (const token of ['owner-token', 'read-token']) {
             const called = await (await rpc({ method: 'tools/call', params: { name: 'media.transcript.translate',
                 arguments: { object_id: OBJECT_ID, language: 'es' } } }, token)).json();
             assert.strictEqual(called.result.isError, undefined, token + ' can call the read-only translation tool');
             assert.deepStrictEqual(called.result.structuredContent, translated());
         }
+        assert.strictEqual(objectReads - readsBefore, 4, 'direct and delegated reads both check ownership before and after');
+        const reader = await (await rpc({ method: 'tools/call', params: { name: 'media.transcript.translate',
+            arguments: { object_id: OBJECT_ID, language: 'es' } } }, 'reader-token')).json();
+        assert.strictEqual(reader.result.isError, true, 'a delegated reader who does not own the public object is refused');
+        assert.strictEqual(reader.result.content[0].text, 'Media object not found');
         const missing = await rpc({ method: 'tools/call', params: { name: 'media.transcript.translate',
             arguments: { object_id: OBJECT_ID } } }, 'owner-token');
         assert.strictEqual(missing.status, 400);
@@ -103,7 +148,7 @@ const translated = () => ({
     } finally { await new Promise((resolve) => server.close(resolve)); }
 
     const index = fs.readFileSync(path.join(__dirname, '../server/index.js'), 'utf8');
-    assert.match(index, /if \(transcriptEnabled\) \{\s*extraTools\.push\(require\('\.\/broadcasts\/transcript-tool'\)\.createTranscriptTranslateTool\(\{ transcript: transcriptService \}\)\);\s*\}/,
-        'the tool is advertised only when the transcript API is enabled and uses its service');
-    console.log('broadcast transcript tool: stored translation, validation, errors, MCP read delegation and mount gating pass');
+    assert.match(index, /if \(transcriptEnabled\) \{\s*extraTools\.push\(require\('\.\/broadcasts\/transcript-tool'\)\.createTranscriptTranslateTool\(\{ transcript: transcriptService, objects: require\('\.\/objects\/model'\) \}\)\);\s*\}/,
+        'the tool is advertised only when the transcript API is enabled and uses its service and object ownership model');
+    console.log('broadcast transcript tool: stored translation, validation, owner checks, errors, MCP read delegation and mount gating pass');
 })().catch((err) => { console.error(err.stack || err); process.exit(1); });
