@@ -559,9 +559,33 @@ const express = require('express');
         fetchTranscripts: async (_appId, ids) => { calls.push({ appId: 'failing', ids }); return Object.fromEntries(ids.map((id) => [id, source(id)])); },
     });
     const callsBeforeFail = calls.length;
-    await assert.rejects(() => failClosed.get(sharedVodObj, { type: 'anonymous' }), (e) => e.status === 404, 'a sharing lookup error denies the transcript');
+    await assert.rejects(() => failClosed.get(sharedVodObj, { type: 'anonymous' }), (e) => e.status === 503 && e.code === 'transcript.unavailable', 'a sharing lookup error is a retryable unavailable error, not missing content');
     assert.ok(shareLookupCalls > 0);
     assert.strictEqual(calls.length, callsBeforeFail, 'a failed sharing lookup never queries the transcript source');
+
+    // Operational object-store failures are retryable too, never disguised as a confirmed missing object.
+    {
+        const downService = createTranscriptService({
+            database: db,
+            objectAccess: {
+                objectFor: async () => { throw new Error('object store unavailable'); },
+                allow: async () => true, owns: () => false, safe: () => true,
+            },
+            fetchTranscripts: async () => ({}),
+        });
+        await assert.rejects(() => downService.get(vodObj, { type: 'anonymous' }), (e) => e.status === 503 && e.code === 'transcript.unavailable',
+            'an access-helper database error is retryable');
+        const missingAccess = createTranscriptService({
+            database: { get: async () => { throw new Error('object row read unavailable'); }, all: async () => [] },
+            objectAccess: {
+                objectFor: async () => { throw Object.assign(new Error('missing'), { status: 404, code: 'resource.not_found' }); },
+                allow: async () => true, owns: () => false, safe: () => true,
+            },
+            fetchTranscripts: async () => ({}),
+        });
+        await assert.rejects(() => missingAccess.get(vodObj, { type: 'anonymous' }), (e) => e.status === 503 && e.code === 'transcript.unavailable',
+            'an object-row database error is retryable');
+    }
 
     // Joined parts keep their immutable object id and playable bounds: a part duration edit during the read invalidates
     // the stale captions instead of returning them.

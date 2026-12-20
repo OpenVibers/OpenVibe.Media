@@ -74,6 +74,14 @@ const translated = () => ({
         (err) => err.status === 404 && err.mcpMessage === 'Media object not found');
     assert.strictEqual(nonOwnerCalls, 0, 'a non-owner reader never reaches the transcript service');
 
+    // An operational owner lookup failure is retryable (503), never disguised as missing content (404).
+    const lookupDown = createTranscriptTranslateTool({
+        transcript: { translation: async () => translated() },
+        objects: { getObject: async () => { throw new Error('database unavailable'); } },
+    });
+    await assert.rejects(() => lookupDown.run({ object_id: OBJECT_ID, language: 'es' }, { actor: OWNER }),
+        (err) => err.status === 503 && err.mcpMessage === 'Translated captions are unavailable');
+
     // Ownership changed while the read answered: the post-read owner check refuses the stale answer.
     let revoked = false;
     const revokedTool = createTranscriptTranslateTool({

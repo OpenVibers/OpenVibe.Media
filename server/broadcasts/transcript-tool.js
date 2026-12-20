@@ -40,8 +40,13 @@ function translationToolError(err) {
 async function requireObjectOwner(objects, context, objectId) {
     if (!objects || typeof objects.getObject !== 'function') return;
     let obj;
-    try { obj = await objects.getObject(objectId); } catch { throw notFoundError(); }
-    if (!obj || obj.owner_subject !== context.actor
+    try { obj = await objects.getObject(objectId); } catch (err) {
+        // Only a confirmed missing/not-owned object is 404; an operational lookup failure is retryable (503 below).
+        if (err && err.status === 404) throw notFoundError();
+        throw err;
+    }
+    if (!obj) throw notFoundError();
+    if (obj.owner_subject !== context.actor
         || (obj.lifecycle_status && obj.lifecycle_status !== 'ready')
         || ['pending', 'hidden', 'quarantined', 'rejected'].includes(obj.review_status)
         || ['minor_sexual', 'sex_acts'].includes(obj.review_category)) throw notFoundError();

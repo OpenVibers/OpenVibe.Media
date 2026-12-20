@@ -279,7 +279,7 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
         let share;
         try {
             share = await database.get("SELECT audience, owner_subject FROM shares WHERE service = 'media' AND kind = ? AND resource_id = ?", [kind, String(rowId)]);
-        } catch { throw notFound(); }   // a broken sharing lookup fails closed, never falls back to the old visibility column
+        } catch { throw unavailable('The sharing store is unavailable'); }   // operational failure is retryable, never missing content or legacy fallback
         if (share && ['public', 'link', 'people', 'private'].includes(share.audience)) return { audience: share.audience, share };
         const vis = rowVisibility(row);
         return { audience: vis === 'public' ? 'public' : vis === 'unlisted' ? 'link' : 'private', share: null };
@@ -326,10 +326,14 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
     }
 
     async function authorizeRequested(objectId, principal) {
-        if (!OBJECT.test(String(objectId))) throw notFound();
+        if (typeof objectId !== 'string' || !OBJECT.test(objectId)) throw notFound();
         const who = viewerOf(principal);
         let obj = null;
-        try { obj = await objectAccess.objectFor(objectId, who); } catch { obj = null; }
+        try { obj = await objectAccess.objectFor(objectId, who); } catch (err) {
+            // The access helper's 404 is a confirmed missing/denied object; a database or service failure is retryable.
+            if (err && err.status === 404) obj = null;
+            else throw unavailable('The object store is unavailable');
+        }
         if (obj) {
             if (!await serviceScopeAllows(obj, principal)) throw notFound();
             const legacy = await legacyRow(obj);
@@ -342,8 +346,10 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
             return obj;
         }
         // A person on a `people` share reads an item whose fail-closed column/object is private.
-        let raw = null;
-        try { raw = await database.get('SELECT * FROM media_objects WHERE id = ?', [objectId]); } catch { raw = null; }
+        let raw;
+        try { raw = await database.get('SELECT * FROM media_objects WHERE id = ?', [objectId]); } catch {
+            throw unavailable('The object store is unavailable');
+        }
         if (!raw) throw notFound();
         const legacy = await legacyRow(raw);
         if (!legacy) throw notFound();
@@ -513,6 +519,10 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
             await recheckSourcePlan(objectId, obj, src, principal, options);
         } catch (recheckErr) {
             if (recheckErr && recheckErr.status === 404) throw recheckErr;
+            if (recheckErr && (recheckErr.status === 503 || recheckErr.status === undefined)) {
+                throw unavailable('The access check is unavailable');
+            }
+            throw recheckErr;
         }
         throw err;
     }
