@@ -45,7 +45,7 @@
 const express = require('express');
 const fs = require('fs');
 const { pipeFile } = require('./pipe-file');
-const { parseRangeHeader } = require('../range-cap');
+const { parseRangeHeader, matchesUpstreamRange } = require('../range-cap');
 const path = require('path');
 const crypto = require('crypto');
 const { ids, http } = require('openvibe-contracts');
@@ -1114,7 +1114,11 @@ async function sendSlice(req, res, { file, url, offset, length, headers }) {
     let body = null;
     try {
         const up = await fetch(url, { headers: { range: `bytes=${offset + start}-${offset + end}` }, signal: AbortSignal.any([ac.signal, AbortSignal.timeout(SLICE_FETCH_MS)]) });
-        body = up.status === 206 ? Buffer.from(await up.arrayBuffer()) : null;
+        // Verify the upstream answered the exact window before its bytes are relabeled as this
+        // segment's slice below: a shifted or whole-object answer of the right length is still
+        // the wrong bytes, and must fail over to the next copy instead.
+        body = up.status === 206 && matchesUpstreamRange(up.headers.get('content-range'), offset + start, offset + end, offset + length)
+            ? Buffer.from(await up.arrayBuffer()) : null;
     } catch {
         body = null;
     } finally {

@@ -8,7 +8,7 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
-const { MAX_RANGE_BYTES, clampRangeEnd, parseRangeHeader } = require('../server/range-cap');
+const { MAX_RANGE_BYTES, EOF_TOLERANCE_BYTES, clampRangeEnd, parseRangeHeader, matchesUpstreamRange } = require('../server/range-cap');
 
 const MB = 1024 * 1024;
 assert.strictEqual(MAX_RANGE_BYTES, 32 * MB, 'the per-request cap is 32 MiB');
@@ -35,7 +35,7 @@ assert.deepEqual(parseRangeHeader('Bytes=990-', 1000), { start: 990, end: 999 })
 assert.deepEqual(parseRangeHeader('bytes=-100', 1000), { start: 900, end: 999 }, 'suffix serves the tail, not the head');
 assert.deepEqual(parseRangeHeader('bytes=-2000', 1000), { start: 0, end: 999 }, 'a suffix longer than the body serves the body');
 assert.deepEqual(parseRangeHeader(`bytes=-${BIG}`, BIG), { start: BIG - MAX_RANGE_BYTES, end: BIG - 1 }, 'a capped suffix slides to EOF: last MAX bytes, EOF kept');
-assert.deepEqual(parseRangeHeader(`bytes=-${MAX_RANGE_BYTES + 1}`, BIG), { start: BIG - MAX_RANGE_BYTES, end: BIG - 1 });
+assert.deepEqual(parseRangeHeader(`bytes=-${MAX_RANGE_BYTES + 1}`, BIG), { start: BIG - MAX_RANGE_BYTES - 1, end: BIG - 1 }, 'a suffix one byte over the cap is inside the EOF tolerance and keeps its tail');
 assert.strictEqual(parseRangeHeader('bytes=-0', 1000), false, 'a zero suffix is unsatisfiable');
 assert.strictEqual(parseRangeHeader('bytes=1000-', 1000), false, 'start at EOF is unsatisfiable');
 assert.strictEqual(parseRangeHeader('bytes=50-40', 1000), false, 'end before start is unsatisfiable');
@@ -50,8 +50,33 @@ assert.strictEqual(parseRangeHeader(undefined, 1000), null);
 // Repeat/seek determinism: the same header parses the same window every time.
 assert.deepEqual(parseRangeHeader('bytes=200-', BIG), parseRangeHeader('bytes=200-', BIG));
 
+// Resume to EOF (12-20 review of #768): a remainder just over the cap must not end cleanly
+// 40 bytes short. Below/at the cap the window reaches EOF; just over, the EOF tolerance serves
+// the tail whole; far over, the chunk caps with honest bounds (EOF not claimed).
+{
+    const L = MAX_RANGE_BYTES + 5000;
+    assert.deepEqual(parseRangeHeader(`bytes=${L - MAX_RANGE_BYTES + 40}-`, L), { start: L - MAX_RANGE_BYTES + 40, end: L - 1 }, 'resume with cap+40 remaining reaches EOF');
+    assert.deepEqual(parseRangeHeader(`bytes=${L - MAX_RANGE_BYTES}-`, L), { start: L - MAX_RANGE_BYTES, end: L - 1 }, 'resume with exactly cap remaining reaches EOF');
+    assert.deepEqual(parseRangeHeader(`bytes=${L - 100}-`, L), { start: L - 100, end: L - 1 });
+    const L2 = MAX_RANGE_BYTES + 2 * 1024 * 1024 + 5000;
+    const farStart = L2 - MAX_RANGE_BYTES - 2 * 1024 * 1024;
+    assert.deepEqual(parseRangeHeader(`bytes=${farStart}-`, L2), { start: farStart, end: farStart + MAX_RANGE_BYTES - 1 }, 'far over the cap still caps with correct bounds');
+    assert.deepEqual(parseRangeHeader(`bytes=-${MAX_RANGE_BYTES + 40}`, L), { start: L - MAX_RANGE_BYTES - 40, end: L - 1 }, 'a suffix just over the cap keeps its tail whole');
+    assert.deepEqual(parseRangeHeader(`bytes=-${MAX_RANGE_BYTES + 2 * 1024 * 1024}`, L2), { start: L2 - MAX_RANGE_BYTES, end: L2 - 1 }, 'a suffix far over the cap slides to the last MAX bytes');
+    assert.equal(clampRangeEnd(L - MAX_RANGE_BYTES - 40, L - 1, L), L - 1);
+    assert.equal(clampRangeEnd(0, L - 1, L), MAX_RANGE_BYTES + EOF_TOLERANCE_BYTES - 1 > L - 1 ? L - 1 : MAX_RANGE_BYTES - 1);
+}
+
+// Upstream verification before relabeling proxied HLS bytes.
+assert.ok(matchesUpstreamRange('bytes 100-199/1000', 100, 199, 1000));
+assert.ok(!matchesUpstreamRange('bytes 0-999/1000', 100, 199, 1000), 'a shifted window is not relabeled');
+assert.ok(!matchesUpstreamRange('bytes 100-199/999', 100, 199, 1000), 'a wrong total is not relabeled');
+assert.ok(!matchesUpstreamRange(null, 100, 199, 1000));
+assert.ok(!matchesUpstreamRange('bytes */1000', 100, 199, 1000));
+
 const objectsRoutes = fs.readFileSync(path.join(__dirname, '..', 'server', 'objects', 'routes.js'), 'utf8');
 assert.ok(objectsRoutes.includes('parseRangeHeader(header, length)'), 'HLS slices parse through the shared parser in sliceRange');
+assert.ok(objectsRoutes.includes('matchesUpstreamRange(up.headers.get(\'content-range\')'), 'proxied HLS bytes are verified against the upstream Content-Range before relabeling');
 const publicRoutes = fs.readFileSync(path.join(__dirname, '..', 'server', 'public', 'routes.js'), 'utf8');
 assert.strictEqual(publicRoutes.split('parseRangeHeader(range, stat.size)').length - 1, 2, 'whole-file streaming and /f/:key both parse through the shared parser (no uncapped 206 path left)');
 
