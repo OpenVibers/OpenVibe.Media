@@ -32,6 +32,7 @@ const http = require('http');
     const app = express();
     app.use(express.json());
     app.use('/api/v1/views', require('../server/views/api'));
+    app.use('/internal/views/chat-ownership', require('../server/views/chat-ownership'));
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${server.address().port}/api/v1/views`;
@@ -46,11 +47,14 @@ const http = require('http');
     // Tokens: the real numbers go to the creator, an admin or a service (server/views/api.js callerOf).
     const auth = require('../server/auth');
     const SERVICE = 'svc_token_for_tests_0001', CREATOR = 'creator_token_for_tests_01', ADMIN = 'admin_token_for_tests_0001', OTHER = 'other_token_for_tests_0001';
+    const CHAT = 'chat_service_token_tests_01', RIVAL = 'rival_creator_token_tests_01';
     const RECORDER = 'recorder_token_for_tests_01', LIVERECORDER = 'live_recorder_token_tests', APPRECORDER = 'app_recorder_token_tests';
     const APPSCOPED = 'app_scoped_token_tests_01', SANDBOX = 'app_sandbox_token_tests_01', MOD = 'mod_token_for_tests_01', WILDSERVICE = 'wildcard_token_for_tests_01';
+    const CREATOR_SUB = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', RIVAL_SUB = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
     const appPrincipal = { actor_type: 'app', sub: 'app:app_01JAB2C3D4E5F6G7H8J9K0MNPQ', project_id: 'prj_01JAB2C3D4E5F6G7H8J9K0MNPQ', cap: ['media.views.record'] };
     const principals = {
         [SERVICE]: { actor_type: 'service', sub: 'svc:live' },
+        [CHAT]: { actor_type: 'service', sub: 'svc:chat' },
         [RECORDER]: { actor_type: 'service', sub: 'svc:community', cap: ['media.views.record'], ns: ['community'] },
         [LIVERECORDER]: { actor_type: 'service', sub: 'svc:live', cap: ['media.views.record'], ns: ['live'] },
         [APPRECORDER]: appPrincipal,
@@ -63,9 +67,13 @@ const http = require('http');
         if (t === SANDBOX) return { ok: false, code: 'token.sandbox_refused' };
         return principals[t] ? { ok: true, claims: principals[t] } : { ok: false, code: 'token.invalid_claims' };
     };
-    auth.viewerOf = async (t) => ({ [CREATOR]: { subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', admin: false }, [ADMIN]: { subject: 'usr_admin', admin: true },
-        [OTHER]: { subject: 'usr_someone_else', admin: false } })[t] || null;
-    auth.viewerSubject = async (t) => ({ [CREATOR]: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', [ADMIN]: 'usr_admin', [OTHER]: 'usr_someone_else' })[t] || null;   // the actor a person's own post counts as (unified.js actorFor)
+    auth.viewerOf = async (t) => ({ [CREATOR]: { subject: CREATOR_SUB, admin: false }, [ADMIN]: { subject: 'usr_admin', admin: true },
+        [OTHER]: { subject: 'usr_someone_else', admin: false }, [RIVAL]: { subject: RIVAL_SUB, admin: false } })[t] || null;
+    auth.viewerSubject = async (t) => ({ [CREATOR]: CREATOR_SUB, [ADMIN]: 'usr_admin', [OTHER]: 'usr_someone_else', [RIVAL]: RIVAL_SUB })[t] || null;   // the actor a person's own post counts as (unified.js actorFor)
+    const postOwnership = async (body, token) => {
+        const res = await fetch(`http://127.0.0.1:${server.address().port}/internal/views/chat-ownership`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
+        return { status: res.status, json: await res.json().catch(() => null) };
+    };
     const getAuthed = async (q, token) => {
         const res = await fetch(`${base}${q}`, { headers: { authorization: `Bearer ${token}` } });
         return { status: res.status, headers: res.headers, json: await res.json().catch(() => null) };
@@ -544,6 +552,64 @@ const http = require('http');
         await post({ events: [{ ref: { service: 'chat', kind: 'room', id: 'forged_room', site: 'chat', creator: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ' }, how: 'open', seconds: 6, session: 'forge_session', start: true }] });
         const forged = (await getAuthed('/counts?service=chat&kind=room&id=forged_room&real=1', CREATOR)).json.counts;
         assert.strictEqual(forged.real, undefined, 'client-supplied chat creator does not grant real reads');
+    });
+
+    await check('legacy browser-supplied Chat ownership never governs reads, retention or Report; trusted Chat ownership does', async () => {
+        const raw = db.getDb();
+        const day = new Date().toISOString().slice(0, 10);
+        // Simulate a pre-cutover row whose creator was supplied by a browser: that forged attribution must not grant
+        // real reads, retention or a Report creator row.
+        await raw.prepare(`INSERT INTO content_view_counts (service, kind, item_id, site, creator_subject, views, opens, watched, people)
+            VALUES ('chat', 'room', 'legacy_chat', 'chat', ?, 9, 9, 1, 1)`).run(RIVAL_SUB);
+        await raw.prepare(`INSERT INTO content_view_days (service, kind, item_id, day, site, creator_subject, views, opens, watched, people)
+            VALUES ('chat', 'room', 'legacy_chat', ?, 'chat', ?, 9, 9, 1, 1)`).run(day, RIVAL_SUB);
+        await raw.prepare(`INSERT INTO content_view_site_days (service, kind, item_id, site, day, creator_subject, views, opens, watched, people)
+            VALUES ('chat', 'room', 'legacy_chat', 'chat', ?, ?, 9, 9, 1, 1)`).run(day, RIVAL_SUB);
+        const legacyRead = await getAuthed('/counts?service=chat&kind=room&id=legacy_chat&real=1', RIVAL);
+        assert.strictEqual(legacyRead.json.counts.real, undefined, 'legacy browser-supplied creator does not grant real counts');
+        assert.strictEqual((await getAuthed('/retention?service=chat&kind=room&id=legacy_chat', RIVAL)).status, 403, 'nor retention');
+        const rivalAgg = (await getAuthed(`/aggregate?scope=item&creator=${RIVAL_SUB}&days=7&real=1`, SERVICE)).json;
+        assert.ok(!rivalAgg.rows.some((r) => r.id === 'chat:room:legacy_chat'), 'nor a legacy Report creator item');
+        // Only Chat's service principal may bind trusted ownership; another service and bad subjects are refused.
+        assert.strictEqual((await postOwnership({ refs: [{ kind: 'room', id: 'trusted_room', owner: CREATOR_SUB }] }, SERVICE)).status, 403, 'only svc:chat binds ownership');
+        assert.strictEqual((await postOwnership({ refs: [{ kind: 'room', id: 'trusted_room', owner: 'not-a-subject' }] }, CHAT)).status, 400, 'invalid owner refused');
+        const bound = await postOwnership({ refs: [{ kind: 'room', id: 'trusted_room', owner: CREATOR_SUB }] }, CHAT);
+        assert.strictEqual(bound.status, 200);
+        assert.strictEqual(bound.json.updated, 1);
+        // A new room write with a forged browser creator gets the trusted Chat owner, readable by that owner only.
+        await post({ events: [{ ref: { service: 'chat', kind: 'room', id: 'trusted_room', site: 'chat', creator: RIVAL_SUB }, how: 'open', seconds: 6, session: 'trusted_session_1', start: true }] });
+        const row = await raw.prepare("SELECT creator_subject FROM content_view_counts WHERE service = 'chat' AND kind = 'room' AND item_id = 'trusted_room'").get();
+        assert.strictEqual(row && row.creator_subject, CREATOR_SUB, 'new room write stores the trusted Chat owner, not the forged client creator');
+        assert.ok((await getAuthed('/counts?service=chat&kind=room&id=trusted_room&real=1', CREATOR)).json.counts.real, 'trusted owner reads real counts');
+        assert.strictEqual((await getAuthed('/counts?service=chat&kind=room&id=trusted_room&real=1', RIVAL)).json.counts.real, undefined, 'a different person does not');
+        assert.strictEqual((await getAuthed('/retention?service=chat&kind=room&id=trusted_room', CREATOR)).status, 200, 'trusted owner reads retention');
+        assert.strictEqual((await getAuthed('/retention?service=chat&kind=room&id=trusted_room', RIVAL)).status, 403, 'a different person does not read retention');
+        const ownAgg = (await getAuthed(`/aggregate?scope=item&creator=${CREATOR_SUB}&days=7&real=1`, SERVICE)).json;
+        assert.ok(ownAgg.rows.some((r) => r.id === 'chat:room:trusted_room'), 'the trusted owner sees the new room in Report');
+        const rivalAfter = (await getAuthed(`/aggregate?scope=item&creator=${RIVAL_SUB}&days=7&real=1`, SERVICE)).json;
+        assert.ok(!rivalAfter.rows.some((r) => r.id === 'chat:room:trusted_room'), 'the forged creator still does not');
+        assert.ok(!rivalAfter.rows.some((r) => r.id === 'chat:room:legacy_chat'), 'legacy browser-supplied creator still has no Report items');
+    });
+
+    await check('two concurrent opens by one viewer count once in server and channel audience totals', async () => {
+        for (const [kind, id] of [['server', 'srv_conc'], ['channel', 'chan_conc']]) {
+            const evt = { events: [ev('chat', kind, id, 'open', 6, `conc_${kind}_session`, { start: true })] };
+            const out = await Promise.all([post(evt), post(evt)]);
+            assert.ok(out.every((r) => r.status === 200));
+            const counts = (await getAuthed(`/counts?service=chat&kind=${kind}&id=${id}&real=1`, SERVICE)).json.counts;
+            assert.strictEqual(counts.views, 1, `${kind}: one public open`);
+            assert.strictEqual(counts.real.opens, 1, `${kind}: one real open`);
+            assert.strictEqual(counts.real.people, 1, `${kind}: one person`);
+        }
+    });
+
+    await check('prune clears expired audience actors and legacy login pruning stays intact', async () => {
+        const raw = db.getDb();
+        await post({ events: [ev('chat', 'server', 'srv_prune', 'open', 6, 'prune_session_1', { start: true })] });
+        assert.ok(await raw.prepare("SELECT 1 FROM content_view_audience_actors WHERE service = 'chat' AND kind = 'server' AND item_id = 'srv_prune'").get(), 'audience actor is stored');
+        await raw.prepare("UPDATE content_view_audience_actors SET first_ms = ? WHERE service = 'chat' AND kind = 'server' AND item_id = 'srv_prune'").run(Date.now() - 40 * 86_400_000);
+        await views.prune(30);
+        assert.strictEqual(await raw.prepare("SELECT 1 FROM content_view_audience_actors WHERE service = 'chat' AND kind = 'server' AND item_id = 'srv_prune'").get(), undefined, 'old audience actor history is pruned');
     });
 
     await check('watching now: live heartbeats inside 90 seconds, distinct people, busiest item named', async () => {
