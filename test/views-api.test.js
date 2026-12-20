@@ -541,8 +541,8 @@ const http = require('http');
 
     await check('chat server audience is a separate rollup and chat ignores client creator ownership', async () => {
         const raw = db.getDb();
-        assert.strictEqual(await raw.prepare("SELECT 1 FROM content_view_counts WHERE service = 'chat' AND kind = 'server' AND item_id = 'srv_1'").get(), undefined, 'server audience never enters the site view totals');
         assert.ok(await raw.prepare("SELECT 1 FROM content_view_audience_counts WHERE service = 'chat' AND kind = 'server' AND item_id = 'srv_1'").get(), 'it is recorded in the separate audience rollup');
+        assert.ok(await raw.prepare("SELECT 1 FROM content_view_counts WHERE service = 'chat' AND kind = 'server' AND item_id = 'srv_1'").get(), 'new writes dual-write the old table for older Media instances/rollback');
         const before = (await get('/aggregate?scope=site&days=7')).json;
         await post({ events: [ev('chat', 'server', 'srv_audience_only', 'open', 6, 'anon_audience_only', { start: true })] });
         const after = (await get('/aggregate?scope=site&days=7')).json;
@@ -589,6 +589,71 @@ const http = require('http');
         const rivalAfter = (await getAuthed(`/aggregate?scope=item&creator=${RIVAL_SUB}&days=7&real=1`, SERVICE)).json;
         assert.ok(!rivalAfter.rows.some((r) => r.id === 'chat:room:trusted_room'), 'the forged creator still does not');
         assert.ok(!rivalAfter.rows.some((r) => r.id === 'chat:room:legacy_chat'), 'legacy browser-supplied creator still has no Report items');
+        // Trusted ownership transfer and revocation work end to end for rooms and server/channel counts.
+        await postOwnership({ refs: [{ kind: 'room', id: 'trusted_room', owner: RIVAL_SUB }] }, CHAT);
+        assert.ok((await getAuthed('/counts?service=chat&kind=room&id=trusted_room&real=1', RIVAL)).json.counts.real, 'new trusted owner reads real counts');
+        assert.strictEqual((await getAuthed('/counts?service=chat&kind=room&id=trusted_room&real=1', CREATOR)).json.counts.real, undefined, 'previous owner loses real counts after transfer');
+        assert.strictEqual((await getAuthed('/retention?service=chat&kind=room&id=trusted_room', RIVAL)).status, 200, 'new trusted owner reads retention');
+        assert.strictEqual((await getAuthed('/retention?service=chat&kind=room&id=trusted_room', CREATOR)).status, 403, 'previous owner loses retention after transfer');
+        const movedAgg = (await getAuthed(`/aggregate?scope=item&creator=${RIVAL_SUB}&days=7&real=1`, SERVICE)).json;
+        assert.ok(movedAgg.rows.some((r) => r.id === 'chat:room:trusted_room'), 'Report moves the room to the new owner');
+        const oldOwnerAgg = (await getAuthed(`/aggregate?scope=item&creator=${CREATOR_SUB}&days=7&real=1`, SERVICE)).json;
+        assert.ok(!oldOwnerAgg.rows.some((r) => r.id === 'chat:room:trusted_room'), 'previous owner no longer has the Report item');
+        await postOwnership({ refs: [{ kind: 'room', id: 'trusted_room', owner: null }] }, CHAT);
+        assert.strictEqual((await getAuthed('/counts?service=chat&kind=room&id=trusted_room&real=1', RIVAL)).json.counts.real, undefined, 'clearing ownership revokes real counts');
+        assert.strictEqual((await getAuthed('/retention?service=chat&kind=room&id=trusted_room', RIVAL)).status, 403, 'clearing ownership revokes retention');
+        const clearedAgg = (await getAuthed(`/aggregate?scope=item&creator=${RIVAL_SUB}&days=7&real=1`, SERVICE)).json;
+        assert.ok(!clearedAgg.rows.some((r) => r.id === 'chat:room:trusted_room'), 'clearing ownership leaves no creator attribution');
+        await postOwnership({ refs: [{ kind: 'server', id: 'owned_srv', owner: CREATOR_SUB }, { kind: 'channel', id: 'owned_chan', owner: CREATOR_SUB }] }, CHAT);
+        await post({ events: [ev('chat', 'server', 'owned_srv', 'open', 6, 'owned_srv_s1', { start: true }), ev('chat', 'channel', 'owned_chan', 'open', 6, 'owned_chan_s1', { start: true })] });
+        assert.ok((await getAuthed('/counts?service=chat&kind=server&id=owned_srv&real=1', CREATOR)).json.counts.real, 'trusted owner reads server audience counts');
+        assert.ok((await getAuthed('/counts?service=chat&kind=channel&id=owned_chan&real=1', CREATOR)).json.counts.real, 'trusted owner reads channel audience counts');
+        assert.strictEqual((await getAuthed('/counts?service=chat&kind=server&id=owned_srv&real=1', RIVAL)).json.counts.real, undefined, 'another person cannot read the server audience');
+        await postOwnership({ refs: [{ kind: 'server', id: 'owned_srv', owner: null }] }, CHAT);
+        assert.strictEqual((await getAuthed('/counts?service=chat&kind=server&id=owned_srv&real=1', CREATOR)).json.counts.real, undefined, 'revoking server ownership removes real audience access');
+        assert.ok((await getAuthed('/counts?service=chat&kind=channel&id=owned_chan&real=1', CREATOR)).json.counts.real, 'channel ownership remains independent');
+    });
+
+    await check('expand coexistence: old writes mirror into the rollup, new writes dual-write, site totals and rooms stay isolated', async () => {
+        const raw = db.getDb();
+        const day = new Date().toISOString().slice(0, 10);
+        const before = (await get('/aggregate?scope=site&days=7')).json;
+        // An older Media instance writes content_view_counts/days/site_days directly after the migration.
+        await raw.prepare(`INSERT INTO content_view_counts (service, kind, item_id, site, creator_subject, views, opens, watched, people)
+            VALUES ('chat', 'server', 'old_srv', 'chat', ?, 2, 2, 1, 1)`).run(RIVAL_SUB);
+        await raw.prepare(`INSERT INTO content_view_days (service, kind, item_id, day, site, creator_subject, views, opens, watched, people)
+            VALUES ('chat', 'server', 'old_srv', ?, 'chat', ?, 2, 2, 1, 1)`).run(day, RIVAL_SUB);
+        await raw.prepare(`INSERT INTO content_view_site_days (service, kind, item_id, site, day, creator_subject, views, opens, watched, people)
+            VALUES ('chat', 'server', 'old_srv', 'chat', ?, ?, 2, 2, 1, 1)`).run(day, RIVAL_SUB);
+        await raw.prepare(`UPDATE content_view_counts SET views = views + 3, opens = opens + 3 WHERE service = 'chat' AND kind = 'server' AND item_id = 'old_srv'`).run();
+        await raw.prepare(`INSERT INTO content_view_counts (service, kind, item_id, site, creator_subject, views, opens)
+            VALUES ('chat', 'channel', 'old_chan', 'chat', NULL, 4, 4)`).run();
+        // New readers see the old writes in the corresponding server/channel totals.
+        const oldSrv = (await getAuthed('/counts?service=chat&kind=server&id=old_srv&real=1', SERVICE)).json.counts;
+        assert.deepStrictEqual([oldSrv.views, oldSrv.real.opens], [5, 5], 'old-version server insert+update reaches the new rollup totals');
+        const oldChan = (await getAuthed('/counts?service=chat&kind=channel&id=old_chan&real=1', SERVICE)).json.counts;
+        assert.deepStrictEqual([oldChan.views, oldChan.real.opens], [4, 4], 'old-version channel writes reach the new rollup totals');
+        assert.ok(await raw.prepare("SELECT 1 FROM content_view_counts WHERE service = 'chat' AND kind = 'server' AND item_id = 'old_srv'").get(), 'the old row remains for rollback');
+        assert.ok(await raw.prepare("SELECT 1 FROM content_view_days WHERE service = 'chat' AND kind = 'server' AND item_id = 'old_srv'").get(), 'legacy day rows remain for rollback');
+        const afterOld = (await get('/aggregate?scope=site&days=7')).json;
+        assert.deepStrictEqual(afterOld.totals, before.totals, 'old-version server/channel rows do not inflate the new site totals');
+        const serverAgg = (await getAuthed('/aggregate?scope=item&service=chat&kind=server&id=old_srv&days=7&real=1', SERVICE)).json;
+        assert.strictEqual(serverAgg.rows.length, 0, 'server/channel stay out of the ordinary day/creator rollups');
+        // A new-version audience write advances both the rollup and the old tables (rollback compatibility), not site totals.
+        await post({ events: [ev('chat', 'server', 'new_dual', 'open', 6, 'dual_session_1', { start: true })] });
+        const aud = await raw.prepare("SELECT views FROM content_view_audience_counts WHERE service = 'chat' AND kind = 'server' AND item_id = 'new_dual'").get();
+        const old = await raw.prepare("SELECT views FROM content_view_counts WHERE service = 'chat' AND kind = 'server' AND item_id = 'new_dual'").get();
+        assert.strictEqual(aud && aud.views, 1, 'the new rollup gets one view');
+        assert.strictEqual(old && old.views, 1, 'the old count row is dual-written once (no trigger double)');
+        assert.ok(await raw.prepare("SELECT 1 FROM content_view_actors WHERE service = 'chat' AND kind = 'server' AND item_id = 'new_dual'").get(), 'old actor rows are dual-written for rollback');
+        const afterNew = (await get('/aggregate?scope=site&days=7')).json;
+        assert.deepStrictEqual(afterNew.totals, afterOld.totals, 'a new server beacon changes no site totals either');
+        // A chat:room row stays an ordinary item in the old rollups and site totals when written by the old path.
+        await raw.prepare(`INSERT INTO content_view_site_days (service, kind, item_id, site, day, creator_subject, views, opens)
+            VALUES ('chat', 'room', 'room_isolated', 'chat', ?, NULL, 7, 7)`).run(day);
+        const afterRoom = (await get('/aggregate?scope=site&days=7')).json;
+        assert.strictEqual(afterRoom.totals.views, afterNew.totals.views + 7, 'room rows still count in site totals (isolation from audience kinds)');
+        assert.ok(!(await raw.prepare("SELECT 1 FROM content_view_audience_counts WHERE service = 'chat' AND item_id = 'room_isolated'").get()), 'rooms never enter the audience rollup');
     });
 
     await check('two concurrent opens by one viewer count once in server and channel audience totals', async () => {
