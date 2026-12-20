@@ -9,32 +9,44 @@ const os = require('os');
 const net = require('net');
 const path = require('path');
 const { spawn } = require('child_process');
+const { pathToFileURL } = require('url');
+const migrateFixture = pathToFileURL(path.join(__dirname, 'helpers', 'pg-preload.mjs')).href;
 
 const freePort = () => new Promise((resolve) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); }); });
 
 /** Boot server/index.js with INDEXNOW_KEY set to `key`, wait for /healthz, and return it plus stderr. */
 async function boot(dir, key) {
     const port = await freePort();
-    const child = spawn(process.execPath, [path.join(__dirname, '..', 'server', 'index.js')], {
+    // Both cases still run the real application entry and its configuration in separate processes.
+    // Reuse the SDK's migrated embedded template, not the live database or the other case's writes.
+    const child = spawn(process.execPath, ['--import', migrateFixture, path.join(__dirname, '..', 'server', 'index.js')], {
         cwd: path.join(__dirname, '..'),
         env: {
             ...process.env, PORT: String(port), HOST: '127.0.0.1', NODE_ENV: 'test', INDEXNOW_KEY: key,
-            MEDIA_PGLITE_DIR: path.join(dir, 'pglite'), DATABASE_URL: '', DATABASE_DIRECT_URL: '', VALKEY_URL: '',
+            MEDIA_PGLITE_DIR: path.join(dir, 'pglite'), MEDIA_TEST_STORE: 'pglite', DATABASE_URL: '', DATABASE_DIRECT_URL: '', VALKEY_URL: '',
             VOD_PATH: path.join(dir, 'vods'), CLIPS_PATH: path.join(dir, 'clips'), FILES_PATH: path.join(dir, 'files'),
             THUMBNAILS_PATH: path.join(dir, 'thumbnails'), PASTES_PATH: path.join(dir, 'pastes'), OBJECTS_PATH: path.join(dir, 'objects'),
             MEDIA_JOBS_ENABLED: 'off',
         },
         stdio: ['ignore', 'ignore', 'pipe'],
     });
+    const exited = new Promise((resolve) => child.once('close', resolve));
     let stderr = '';
     child.stderr.on('data', (d) => { stderr = (stderr + d).slice(-4000); });
     const base = `http://127.0.0.1:${port}`;
     let up = false;
-    for (let i = 0; i < 600 && !up; i++) {
+    for (let i = 0; i < 600 && !up && child.exitCode == null && child.signalCode == null; i++) {
         up = await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false);
         if (!up) await new Promise((r) => setTimeout(r, 100));
     }
-    return { child, base, get stderr() { return stderr; }, up };
+    return {
+        base, up, get stderr() { return stderr; },
+        async close() {
+            const kill = () => { if (child.exitCode == null && child.signalCode == null) child.kill('SIGKILL'); };
+            const timer = setTimeout(kill, 5000);
+            try { child.kill(); await exited; } finally { clearTimeout(timer); }
+        },
+    };
 }
 
 (async () => {
@@ -53,7 +65,7 @@ async function boot(dir, key) {
         assert.strictEqual(other.status, 404, 'only the key file is mounted; it serves itself and passes everything else on');
         console.log('indexnow: the key file is served when INDEXNOW_KEY is set');
     } finally {
-        if (first) first.child.kill();
+        if (first) await first.close();
     }
     try {
         // ── A malformed key: Media boots anyway, IndexNow is disabled and no key file is mounted ──
@@ -64,7 +76,7 @@ async function boot(dir, key) {
             assert.ok(/\[IndexNow\] disabled:/.test(second.stderr), 'the refusal is logged as a warning');
             assert.strictEqual((await fetch(`${second.base}/not-a-valid-key.txt`)).status, 404, 'no key file is mounted');
             console.log('indexnow: a malformed key disables IndexNow instead of crashing the boot');
-        } finally { second.child.kill(); fs.rmSync(badDir, { recursive: true, force: true }); }
+        } finally { await second.close(); fs.rmSync(badDir, { recursive: true, force: true }); }
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }
