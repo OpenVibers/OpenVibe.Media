@@ -642,7 +642,9 @@ const express = require('express');
                         ? { object_id: oid, segments: [{ start: 1, end: 3, text: 'Owner private words.' }], events: [] }
                         : mode === 'wrong'
                             ? { object_id: vodObj, segments: [{ start: 1, end: 3, text: 'Wrong object words.' }], events: [] }
-                            : { object_id: oid, segments: [{ start: 25, end: 30, text: 'Out of bounds words.' }], events: [] };
+                            : mode === 'malformed'
+                                ? { object_id: oid, segments: 'not-an-array', events: [] }
+                                : { object_id: oid, segments: [{ start: 25, end: 30, text: 'Out of bounds words.' }], events: [] };
                 }
             }
             res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'private, no-store' });
@@ -661,6 +663,8 @@ const express = require('express');
             await assert.rejects(() => realUpstream.get(privObj, { type: 'user', subject: OWNER }, { authorization: 'Bearer owner-token' }), (e) => e.status === 503, 'a response for another object id is refused');
             mode = 'bounds';
             await assert.rejects(() => realUpstream.get(privObj, { type: 'user', subject: OWNER }, { authorization: 'Bearer owner-token' }), (e) => e.status === 503, 'segments outside the physical part bounds are refused');
+            mode = 'malformed';
+            await assert.rejects(() => realUpstream.get(privObj, { type: 'user', subject: OWNER }, { authorization: 'Bearer owner-token' }), (e) => e.status === 503, 'a malformed upstream transcript success is refused as unavailable, not read as missing content');
             // 200-part recordings are fetched in batches of at most 50 ids (Live's batch cap) and merged; every part's
             // immutable object id and bounds are verified.
             const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';

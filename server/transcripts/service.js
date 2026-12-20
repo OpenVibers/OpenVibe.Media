@@ -123,11 +123,15 @@ function defaultFetchTranscripts(appId, vodIds, options = {}) {
         for (const id of ids) {
             const t = tx[id], part = expected.get(Number(id));
             if (!t || !part) continue;
+            if (typeof t !== 'object' || Array.isArray(t)) throw unavailable('The transcript source returned malformed transcripts');
             if (!part.objectId || t.object_id !== part.objectId) throw unavailable('The transcript source returned another object');
+            if (!Array.isArray(t.segments) || (t.events != null && !Array.isArray(t.events))) {
+                throw unavailable('The transcript source returned malformed transcripts');
+            }
             const durationMs = Number(part.durationMs);
             if (Number.isFinite(durationMs) && durationMs > 0) {
                 const maxSec = durationMs / 1000 + 1;
-                const list = [...(Array.isArray(t.segments) ? t.segments : []), ...(Array.isArray(t.events) ? t.events : [])];
+                const list = [...t.segments, ...(Array.isArray(t.events) ? t.events : [])];
                 for (const s of list) {
                     const start = num(s && s.start), end = num(s && s.end);
                     if (start == null || end == null || start < 0 || end < start || end > maxSec) {
@@ -378,7 +382,11 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
     }
 
     async function resolveRecording(recObj, principal, forObject) {
-        const r = await recordingService.get(recObj.app_id, recObj.id);
+        let r;
+        try {
+            // A transcript read is side-effect-free: ask for the recording plan only, without HLS discovery/queues.
+            r = await recordingService.get(recObj.app_id, recObj.id, { derive: false, hls: false });
+        } catch { throw unavailable('The recording store is unavailable'); }
         if (!r || !Array.isArray(r.parts) || !r.parts.length || r.parts.length > 200) throw notFound();
         const parts = [];
         for (const p of r.parts) {
@@ -585,7 +593,12 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
         // Recheck the requested object and its source plan after the AI read: a withdrawal during the await answers 404,
         // and the re-read part rows must be the exact rows of the authorised plan.
         const objNow = await recheckSourcePlan(objectId, obj, src, principal, options);
-        if (!data || data.found !== true || !Array.isArray(data.segments)) throw notFound();
+        // Only AI's explicit found:false is a confirmed missing track; an absent or malformed upstream success is
+        // an unavailable translation source (503), never a 404.
+        if (data && data.found === false) throw notFound();
+        if (!data || typeof data !== 'object' || Array.isArray(data) || data.found !== true || !Array.isArray(data.segments)) {
+            throw unavailable('The translation source returned an invalid answer');
+        }
         if (data.object_id !== obj.id) throw unavailable('The translation source returned another object');
         if (data.kind !== 'captions') throw unavailable('The translation source returned another caption kind');
         if (typeof data.lang !== 'string' || cleanLanguage(data.lang) !== clean) {

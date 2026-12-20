@@ -96,6 +96,8 @@ const express = require('express');
                 if (call.authorizedObject !== body.object_id) return json(403, { error: 'object must match the Media-authorised object' });
                 if (aiMode === 'down') return json(503, { error: 'down' });
                 if (aiMode === 'missing') return json(200, { object_id: body.object_id, lang: body.lang, kind: 'captions', found: false, segments: [], langs: [] });
+                if (aiMode === 'malformed') return json(200, { object_id: body.object_id, lang: body.lang, kind: 'captions', found: true });
+                if (aiMode === 'malformed-no-found') return json(200, { object_id: body.object_id, lang: body.lang, kind: 'captions', segments: [] });
                 if (aiMode === 'wrong-object') return json(200, { object_id: 'med_01K9WC28KB3AXPVD0C9W3E7Y6F', lang: body.lang, kind: 'captions', found: true, source_lang: 'en', segments: [] });
                 if (aiMode === 'wrong-kind') return json(200, { object_id: body.object_id, lang: body.lang, kind: 'descriptions', found: true, source_lang: 'en', segments: [] });
                 if (aiMode === 'no-lang') return json(200, { object_id: body.object_id, kind: 'captions', found: true, source_lang: 'en', segments: [] });
@@ -238,6 +240,13 @@ const express = require('express');
     aiMode = 'missing';
     r = await get(`/v1/transcripts/${vodObj}/translations/fr`);
     assert.strictEqual(r.status, 404, r.text);
+    // A malformed upstream success is an unavailable translation source (503), never a missing track (404).
+    for (const mode of ['malformed', 'malformed-no-found']) {
+        aiMode = mode;
+        r = await get(`/v1/transcripts/${vodObj}/translations/es`);
+        assert.strictEqual(r.status, 503, `${mode}: ${r.status} ${r.text}`);
+        assert.strictEqual(JSON.parse(r.text).code, 'transcript.unavailable');
+    }
     aiMode = 'wrong-lang';
     r = await get(`/v1/transcripts/${vodObj}/translations/xx`);
     assert.strictEqual(r.status, 503, r.text);
@@ -298,9 +307,21 @@ const express = require('express');
     r = await get(`/v1/transcripts/${clipObj}/translations/es`);
     assert.strictEqual(r.status, 404, 'a pre-trim translation cannot return words from the old window');
 
-    // Joined recording: a part change suppresses a translation captured from the old parts plan.
-    r = await get(`/v1/transcripts/${recObj}/translations/es`);
-    assert.strictEqual(r.status, 200, r.text);
+    // Joined recording: a part change suppresses a translation captured from the old parts plan. Reading a joined
+    // caption/transcript must be side-effect-free: no HLS discovery/CMAF queue work is attempted by the plan read.
+    {
+        const hlsModule = require('../server/objects/hls');
+        const originalDiscoveryForObject = hlsModule.discoveryForObject;
+        let discoveryCalls = 0;
+        hlsModule.discoveryForObject = async (...args) => { discoveryCalls++; return originalDiscoveryForObject(...args); };
+        try {
+            r = await get(`/v1/transcripts/${recObj}`);
+            assert.strictEqual(r.status, 200, r.text);
+            r = await get(`/v1/transcripts/${recObj}/translations/es`);
+            assert.strictEqual(r.status, 200, r.text);
+            assert.strictEqual(discoveryCalls, 0, 'joined-caption reads do not run HLS discovery or queue CMAF work');
+        } finally { hlsModule.discoveryForObject = originalDiscoveryForObject; }
+    }
     const beforeJoin = aiCalls.length;
     const v3 = await mk({ title: 'Replacement part', duration: 6, visibility: 'public' });
     transcripts.set(v3, { segments: [{ start: 0.5, end: 1.5, text: 'Replacement words' }], events: [] });
