@@ -23,8 +23,10 @@ const path = require('path');
     const gapMinutes = arg('gap-minutes') === null ? 30 : Number(arg('gap-minutes'));
     if (!Number.isInteger(days) || days < 1 || days > 90) usage('--days must be an integer 1-90');
     if (!Number.isInteger(gapMinutes) || gapMinutes < 1 || gapMinutes > 120) usage('--gap-minutes must be an integer 1-120');
-    const now = arg('now') === null ? Date.now() : Date.parse(arg('now'));
-    if (!Number.isFinite(now)) usage('--now must be an RFC 3339 instant');
+    const nowArg = arg('now');
+    const RFC3339_TZ = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
+    const now = nowArg === null ? Date.now() : (RFC3339_TZ.test(nowArg) ? Date.parse(nowArg) : NaN);
+    if (!Number.isFinite(now)) usage('--now must be a timezone-qualified RFC 3339 instant');
 
     const database = require('../server/db/database');
     const { planMergeDryRun, writeReport } = require('../server/broadcasts/merge-dry-run');
