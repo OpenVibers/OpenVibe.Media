@@ -107,14 +107,14 @@ function sendFileStream(res, filePath, opts) {
     return stream;
 }
 
-function streamFileWithRange(req, res, filePath, extraHeaders = {}) {
+function streamFileWithRange(req, res, filePath, extraHeaders = {}, { completeOpenEnded = true } = {}) {
     if (drill.refuseBytes(res)) return;
     const stat = fs.statSync(filePath);
     const range = req.headers.range;
     const ext = path.extname(filePath).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
 
-    const parsed = range ? parseRangeHeader(range, stat.size) : null;
+    const parsed = parseRangeHeader(range, stat.size, { completeOpenEnded });
     if (parsed === false) {
         res.writeHead(416, { 'Content-Range': `bytes */${stat.size}`, ...extraHeaders });
         return res.end();
@@ -727,7 +727,7 @@ router.get('/f/:key', async (req, res) => {
             // A public file is for any site (2026-11-16: a font in another site's @font-face); a sandbox one never.
             ...(sandbox ? {} : { 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin' }),
         };
-        const parsed = range ? parseRangeHeader(range, stat.size) : null;
+        const parsed = parseRangeHeader(range, stat.size, { completeOpenEnded: true });
         if (parsed === false) {
             res.writeHead(416, { 'Content-Range': `bytes */${stat.size}`, ...headers });
             return res.end();

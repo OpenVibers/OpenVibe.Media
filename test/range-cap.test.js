@@ -1,83 +1,246 @@
 'use strict';
-/** Range caps on Media's byte serving (plan-agent-web item 15, first slice): one Range request can
- * carry at most MAX_RANGE_BYTES — players re-request the next chunk, a flood cannot pull a whole
- * recording in a single 206. Both serving paths (HLS slices in objects/routes, files in
- * public/routes) clamp through the same helper.
- *   node test/range-cap.test.js
- */
-const assert = require('assert');
-const fs = require('fs');
-const path = require('path');
-const { MAX_RANGE_BYTES, EOF_TOLERANCE_BYTES, clampRangeEnd, parseRangeHeader, matchesUpstreamRange } = require('../server/range-cap');
+// Real Media HTTP routes, temp files, and a loopback fake object store. No credentials or external reads.
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const express = require('express');
+const { MAX_RANGE_BYTES: CAP, parseRangeHeader, matchesUpstreamRange } = require('../server/range-cap');
 
-const MB = 1024 * 1024;
-assert.strictEqual(MAX_RANGE_BYTES, 32 * MB, 'the per-request cap is 32 MiB');
-
-// A whole-file range over a 4 GiB recording clamps to one capped chunk.
-assert.strictEqual(clampRangeEnd(0, 4 * 1024 * MB - 1, 4 * 1024 * MB), MAX_RANGE_BYTES - 1);
-// A mid-file scrub range clamps its end, keeping its start.
-assert.strictEqual(clampRangeEnd(100 * MB, 4 * 1024 * MB - 1, 4 * 1024 * MB), 100 * MB + MAX_RANGE_BYTES - 1);
-// A range inside the cap is untouched.
-assert.strictEqual(clampRangeEnd(1000, 1999, 5000), 1999);
-// A small file is untouched even when asked whole.
-assert.strictEqual(clampRangeEnd(0, 499, 500), 499);
-// The end never passes the body, cap or not.
-assert.strictEqual(clampRangeEnd(4000, 999_999, 5000), 4999);
-
-// One parser for every byte-serving path: whole-file streaming, /f/:key, and HLS slices
-// (local file and proxied URL both go through sendSlice → sliceRange).
-const BIG = 4 * 1024 * MB;
-assert.deepEqual(parseRangeHeader('bytes=0-', BIG), { start: 0, end: MAX_RANGE_BYTES - 1 }, 'open range clamps to one capped chunk');
-assert.deepEqual(parseRangeHeader(`bytes=${100 * MB}-`, BIG), { start: 100 * MB, end: 100 * MB + MAX_RANGE_BYTES - 1 }, 'mid-file open range keeps its start');
-assert.deepEqual(parseRangeHeader('bytes=10-19', 1000), { start: 10, end: 19 });
-assert.deepEqual(parseRangeHeader('BYTES=10-19', 1000), { start: 10, end: 19 }, 'the unit is case-insensitive');
-assert.deepEqual(parseRangeHeader('Bytes=990-', 1000), { start: 990, end: 999 });
-assert.deepEqual(parseRangeHeader('bytes=-100', 1000), { start: 900, end: 999 }, 'suffix serves the tail, not the head');
-assert.deepEqual(parseRangeHeader('bytes=-2000', 1000), { start: 0, end: 999 }, 'a suffix longer than the body serves the body');
-assert.deepEqual(parseRangeHeader(`bytes=-${BIG}`, BIG), { start: BIG - MAX_RANGE_BYTES, end: BIG - 1 }, 'a capped suffix slides to EOF: last MAX bytes, EOF kept');
-assert.deepEqual(parseRangeHeader(`bytes=-${MAX_RANGE_BYTES + 1}`, BIG), { start: BIG - MAX_RANGE_BYTES - 1, end: BIG - 1 }, 'a suffix one byte over the cap is inside the EOF tolerance and keeps its tail');
-assert.strictEqual(parseRangeHeader('bytes=-0', 1000), false, 'a zero suffix is unsatisfiable');
-assert.strictEqual(parseRangeHeader('bytes=1000-', 1000), false, 'start at EOF is unsatisfiable');
-assert.strictEqual(parseRangeHeader('bytes=50-40', 1000), false, 'end before start is unsatisfiable');
-assert.strictEqual(parseRangeHeader('bytes=0-', 0), false, 'any range on an empty body is unsatisfiable');
-assert.strictEqual(parseRangeHeader('bytes=-5', 0), false);
-assert.strictEqual(parseRangeHeader('bytes=abc', 1000), null, 'malformed is ignored (whole body), not 206/416');
-assert.strictEqual(parseRangeHeader('items=0-9', 1000), null, 'an unknown unit is ignored');
-assert.strictEqual(parseRangeHeader('bytes=0-1,5-9', 1000), null, 'multi-range is ignored whole');
-assert.strictEqual(parseRangeHeader('bytes=-', 1000), null, 'a bare dash is malformed, ignored');
-assert.strictEqual(parseRangeHeader('', 1000), null);
-assert.strictEqual(parseRangeHeader(undefined, 1000), null);
-// Repeat/seek determinism: the same header parses the same window every time.
-assert.deepEqual(parseRangeHeader('bytes=200-', BIG), parseRangeHeader('bytes=200-', BIG));
-
-// Resume to EOF (12-20 review of #768): a remainder just over the cap must not end cleanly
-// 40 bytes short. Below/at the cap the window reaches EOF; just over, the EOF tolerance serves
-// the tail whole; far over, the chunk caps with honest bounds (EOF not claimed).
-{
-    const L = MAX_RANGE_BYTES + 5000;
-    assert.deepEqual(parseRangeHeader(`bytes=${L - MAX_RANGE_BYTES + 40}-`, L), { start: L - MAX_RANGE_BYTES + 40, end: L - 1 }, 'resume with cap+40 remaining reaches EOF');
-    assert.deepEqual(parseRangeHeader(`bytes=${L - MAX_RANGE_BYTES}-`, L), { start: L - MAX_RANGE_BYTES, end: L - 1 }, 'resume with exactly cap remaining reaches EOF');
-    assert.deepEqual(parseRangeHeader(`bytes=${L - 100}-`, L), { start: L - 100, end: L - 1 });
-    const L2 = MAX_RANGE_BYTES + 2 * 1024 * 1024 + 5000;
-    const farStart = L2 - MAX_RANGE_BYTES - 2 * 1024 * 1024;
-    assert.deepEqual(parseRangeHeader(`bytes=${farStart}-`, L2), { start: farStart, end: farStart + MAX_RANGE_BYTES - 1 }, 'far over the cap still caps with correct bounds');
-    assert.deepEqual(parseRangeHeader(`bytes=-${MAX_RANGE_BYTES + 40}`, L), { start: L - MAX_RANGE_BYTES - 40, end: L - 1 }, 'a suffix just over the cap keeps its tail whole');
-    assert.deepEqual(parseRangeHeader(`bytes=-${MAX_RANGE_BYTES + 2 * 1024 * 1024}`, L2), { start: L2 - MAX_RANGE_BYTES, end: L2 - 1 }, 'a suffix far over the cap slides to the last MAX bytes');
-    assert.equal(clampRangeEnd(L - MAX_RANGE_BYTES - 40, L - 1, L), L - 1);
-    assert.equal(clampRangeEnd(0, L - 1, L), MAX_RANGE_BYTES + EOF_TOLERANCE_BYTES - 1 > L - 1 ? L - 1 : MAX_RANGE_BYTES - 1);
+const MiB = 1024 * 1024;
+assert.equal(CAP, 32 * MiB);
+assert.equal(parseRangeHeader('bytes=0-', 0), false);
+assert.equal(parseRangeHeader('bytes=-5', 0), false);
+assert.equal(parseRangeHeader('bytes=50-40', 100), false);
+assert.equal(parseRangeHeader('bytes=-', 100), null);
+assert.equal(parseRangeHeader('bytes=0-1,5-9', 100), null);
+assert.equal(parseRangeHeader('bytes=9-9', 10).end, 9);
+assert.ok(matchesUpstreamRange('bytes 5-7/30', 5, 7, { minimumLength: 10 }));
+assert.ok(matchesUpstreamRange('bytes 5-7/10', 5, 7, { minimumLength: 10 }));
+assert.ok(!matchesUpstreamRange('bytes 5-7/9', 5, 7, { minimumLength: 10 }));
+assert.ok(!matchesUpstreamRange('bytes 5-7/30', 5, 7, { exactLength: 10 }));
+for (const h of ['bytes 6-8/30', 'bytes 5-8/30', 'bytes 5-7/7', 'bytes 5-7/*', 'bytes */30', null]) {
+    assert.ok(!matchesUpstreamRange(h, 5, 7), String(h));
 }
 
-// Upstream verification before relabeling proxied HLS bytes.
-assert.ok(matchesUpstreamRange('bytes 100-199/1000', 100, 199, 1000));
-assert.ok(!matchesUpstreamRange('bytes 0-999/1000', 100, 199, 1000), 'a shifted window is not relabeled');
-assert.ok(!matchesUpstreamRange('bytes 100-199/999', 100, 199, 1000), 'a wrong total is not relabeled');
-assert.ok(!matchesUpstreamRange(null, 100, 199, 1000));
-assert.ok(!matchesUpstreamRange('bytes */1000', 100, 199, 1000));
+function listen(app) {
+    const server = http.createServer(app);
+    return new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', () => {
+        resolve({ server, url: 'http://127.0.0.1:' + server.address().port });
+    }));
+}
 
-const objectsRoutes = fs.readFileSync(path.join(__dirname, '..', 'server', 'objects', 'routes.js'), 'utf8');
-assert.ok(objectsRoutes.includes('parseRangeHeader(header, length)'), 'HLS slices parse through the shared parser in sliceRange');
-assert.ok(objectsRoutes.includes('matchesUpstreamRange(up.headers.get(\'content-range\')'), 'proxied HLS bytes are verified against the upstream Content-Range before relabeling');
-const publicRoutes = fs.readFileSync(path.join(__dirname, '..', 'server', 'public', 'routes.js'), 'utf8');
-assert.strictEqual(publicRoutes.split('parseRangeHeader(range, stat.size)').length - 1, 2, 'whole-file streaming and /f/:key both parse through the shared parser (no uncapped 206 path left)');
+function get(url, range, { hash = false } = {}) {
+    return new Promise((resolve, reject) => {
+        const req = http.get(url, { headers: range ? { Range: range } : {}, agent: false }, (res) => {
+            const data = hash ? crypto.createHash('sha256') : [];
+            let size = 0;
+            res.on('data', bytes => { size += bytes.length; if (hash) data.update(bytes); else data.push(bytes); });
+            res.once('error', reject);
+            res.once('end', () => resolve({
+                status: res.statusCode, headers: res.headers, size,
+                body: hash ? data.digest('hex') : Buffer.concat(data).toString('ascii'),
+            }));
+        });
+        req.setTimeout(10000, () => req.destroy(Error('Media range fixture timed out')));
+        req.once('error', reject);
+    });
+}
 
-console.log('range-cap: per-request clamp + shared range parser (closed/open/suffix, invalid vs unsatisfiable) passed');
+const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+function checkBytes(actual, start, end, bytes, label) {
+    assert.equal(actual.status, 206, label);
+    assert.equal(actual.headers['accept-ranges'], 'bytes', label);
+    assert.equal(actual.headers['content-range'], `bytes ${start}-${end}/${bytes.length}`, label);
+    assert.equal(Number(actual.headers['content-length']), end - start + 1, label);
+    assert.equal(actual.size, end - start + 1, label);
+    assert.equal(actual.body, digest(bytes.subarray(start, end + 1)), label);
+}
+
+async function main() {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'media-range-wire-'));
+    const servers = [];
+    try {
+        process.env.MEDIA_HLS_ENABLED = '1';
+        const large = Buffer.alloc(35 * MiB + 73);
+        for (let offset = 0; offset < large.length; offset += 4096) large[offset] = (offset / 4096) % 251;
+        large.write('actual file EOF', large.length - 15);
+        const file = path.join(tmp, 'download.bin');
+        fs.writeFileSync(file, large);
+        const chunk = Buffer.from('INIT-Asegment-Bfinal');
+        const chunkFile = path.join(tmp, 'packed.m4s');
+        fs.writeFileSync(chunkFile, chunk);
+        const shortFile = path.join(tmp, 'short.m4s');
+        fs.writeFileSync(shortFile, chunk.subarray(0, 5));
+        const opening = Buffer.from('r2-opening');
+
+        const db = require('../server/db/database');
+        const files = require('../server/files/routes');
+        const objects = require('../server/objects/routes');
+        const timeline = require('../server/objects/timeline');
+        const storage = require('../server/vod/vod-storage');
+        const placement = require('../server/placement/router');
+        db.getFileByKey = async key => ({ key, mime: 'application/octet-stream', app_id: 'range-test' });
+        db.getAssetById = async () => ({ file_path: file, mime: 'application/octet-stream' });
+        db.getVodById = async id => ({ id, app_id: 'range-test', file_path: file, visibility: 'public' });
+        db.run = async () => {};
+        db.isSandboxTenant = async () => false;
+        files.filePathForKey = () => file;
+        require('../server/objects/model').getObject = async id => ({
+            id, app_id: 'range-test', visibility: 'public', lifecycle_status: 'ready', legacy_ref: id,
+        });
+        placement.sessionFor = () => null;
+        placement.route = async ({ locations = [{ provider: 'local', key: file }] }) => ({
+            candidates: locations, provider: locations[0]?.provider,
+        });
+        timeline.locationsOf = row => row.copies;
+        require('../server/objects/timeline-cache').served = () => {};
+        require('../server/jobs/startup-tier').playbackPreference = () => null;
+        const rows = {
+            'init.mp4': { seq: 0, byte_offset: 0, byte_length: 6 },
+            '000001.m4s': { seq: 1, byte_offset: 6, byte_length: 9 },
+            '000002.m4s': { seq: 2, byte_offset: 15, byte_length: chunk.length - 15 },
+        };
+        const local = { provider: 'local', key: chunkFile };
+        const b2 = { provider: 'b2', key: 'chunk' };
+        const remoteVariants = {
+            local: [local], b2: [b2], r2: [{ provider: 'r2', key: 'chunk' }],
+            repaired: [{ provider: 'b2', key: 'shifted' }, local],
+            'local-short': [{ provider: 'local', key: shortFile }, b2],
+            'local-missing': [{ provider: 'local', key: path.join(tmp, 'gone') }, b2],
+            'only-local-short': [{ provider: 'local', key: shortFile }],
+            'only-shifted': [{ provider: 'b2', key: 'shifted' }],
+            'only-short-body': [{ provider: 'b2', key: 'short-body' }],
+            'only-small-total': [{ provider: 'b2', key: 'small-total' }],
+            'only-unavailable': [{ provider: 'b2', key: 'unavailable' }],
+            'only-whole': [{ provider: 'b2', key: 'whole' }],
+        };
+        timeline.byName = async (id, _rendition, name) => {
+            if (id === 'r2-init' || id === 'r2-init-wrong' || id === 'b2-init') {
+                return { seq: 0, byte_length: opening.length, copies: [{
+                    provider: id === 'b2-init' ? 'b2' : 'r2', key: id === 'r2-init-wrong' ? 'opening-wrong' : 'opening',
+                }] };
+            }
+            if (id === 'local-large') return { seq: 1, copies: [{ provider: 'local', key: file }] };
+            return rows[name] && remoteVariants[id] && { ...rows[name], name, packed_object_id: 'fixture-chunk', copies: remoteVariants[id] };
+        };
+        const objectStore = express();
+        const requested = [];
+        objectStore.get('/:copy', (req, res) => {
+            const copy = req.params.copy;
+            const bytes = copy.startsWith('opening') ? opening : chunk;
+            const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range || '');
+            if (!m || copy === 'unavailable') return res.sendStatus(404);
+            let [, start, end] = m.map(Number);
+            requested.push([copy, start, end]);
+            if (copy === 'whole') return res.send(bytes);
+            if (copy === 'shifted') { start++; end++; }
+            const total = copy === 'small-total' ? end + 1 : copy === 'opening-wrong' ? bytes.length + 1 : bytes.length;
+            res.status(206).set('Content-Range', `bytes ${start}-${end}/${total}`)
+                .send(bytes.subarray(start, copy === 'short-body' ? end : end + 1));
+        });
+        const upstream = await listen(objectStore);
+        servers.push(upstream.server);
+        storage.presignGet = async (_provider, key) => upstream.url + '/' + key;
+        const app = express();
+        app.use(require('../server/public/routes'));
+        app.use('/o', objects.publicRouter);
+        const media = await listen(app);
+        servers.push(media.server);
+
+        for (const route of ['/f/large.bin', '/a/1']) {
+            const url = media.url + route;
+            const total = large.length;
+            // Exercise both the cap and the old allowance, and a true cap+40 resume.
+            for (const size of [CAP - 1, CAP, CAP + 1, CAP + 40, CAP + MiB - 1, CAP + MiB, CAP + MiB + 1]) {
+                const start = total - size;
+                const end = total - 1;
+                checkBytes(await get(url, `bytes=${start}-`, { hash: true }), start, end, large, route + ' resume ' + size);
+                checkBytes(await get(url, `bytes=${start}-${end}`, { hash: true }), start, Math.min(end, start + CAP - 1), large, route + ' closed seek ' + size);
+            }
+            checkBytes(await get(url, `bytes=-${CAP + MiB + 1}`, { hash: true }), total - CAP, total - 1, large, route + ' suffix');
+            const full = await get(url, null, { hash: true });
+            assert.equal(full.status, 200);
+            assert.equal(full.headers['content-range'], undefined);
+            assert.equal(Number(full.headers['content-length']), total);
+            assert.equal(full.body, digest(large));
+            assert.match(full.headers['content-disposition'], /^attachment/);
+            for (const range of ['bytes=-0', `bytes=${total}-`]) {
+                const invalid = await get(url, range);
+                assert.equal(invalid.status, 416);
+                assert.equal(invalid.headers['content-range'], `bytes */${total}`);
+                assert.equal(invalid.size, 0);
+            }
+        }
+
+        // The raw VOD URL is used by both the video element and its Download link.
+        // Object playback and signed downloads likewise share the same object bytes path.
+        const aboveOldAllowance = large.length - CAP - MiB - 1;
+        for (const route of ['/v/1?raw=1', '/v/1?download=1', '/o/raw-file']) {
+            const ranged = await get(media.url + route, `bytes=${aboveOldAllowance}-`, { hash: true });
+            checkBytes(ranged, aboveOldAllowance, large.length - 1, large, route + ' resume');
+            if (route.includes('?download')) assert.match(ranged.headers['content-disposition'], /^attachment/);
+        }
+
+        for (const copy of ['local', 'b2', 'r2']) for (const [name, row] of Object.entries(rows)) {
+            const url = media.url + '/o/' + copy + '/source/' + name;
+            const start = row.byte_offset;
+            const length = row.byte_length;
+            const bytes = chunk.subarray(start, start + length);
+            for (const [range, first, last] of [
+                [null, 0, length - 1], ['items=0-1', 0, length - 1],
+                ['BYTES=1-2', 1, 2], ['bytes=2-', 2, length - 1], ['bytes=-2', length - 2, length - 1],
+            ]) {
+                const before = requested.length;
+                const got = await get(url, range);
+                const partial = range && !range.startsWith('items');
+                assert.equal(got.status, partial ? 206 : 200, copy + ' ' + name + ' ' + range);
+                assert.equal(got.headers['content-range'], partial ? `bytes ${first}-${last}/${length}` : undefined);
+                assert.equal(got.headers['content-length'], String(last - first + 1));
+                assert.equal(got.headers['content-type'], row.seq === 0 ? 'video/mp4' : 'video/iso.segment');
+                assert.equal(got.headers['access-control-allow-origin'], '*');
+                assert.equal(got.headers['x-ov-media-provider'], copy);
+                assert.equal(got.body, bytes.subarray(first, last + 1).toString('ascii'));
+                if (copy !== 'local') assert.deepEqual(requested[before], ['chunk', start + first, start + last]);
+            }
+            const before = requested.length;
+            const unsatisfiable = await get(url, `bytes=${length}-`);
+            assert.equal(unsatisfiable.status, 416);
+            assert.equal(unsatisfiable.headers['content-range'], `bytes */${length}`);
+            assert.equal(unsatisfiable.size, 0);
+            assert.equal(requested.length, before);
+        }
+        for (const [id, provider] of [['repaired', 'local'], ['local-short', 'b2'], ['local-missing', 'b2']]) {
+            const got = await get(media.url + '/o/' + id + '/source/000001.m4s', 'bytes=1-2');
+            assert.equal(got.status, 206, id);
+            assert.equal(got.headers['x-ov-media-provider'], provider);
+            assert.equal(got.body, chunk.subarray(7, 9).toString('ascii'));
+        }
+        for (const id of ['only-local-short', 'only-shifted', 'only-small-total', 'only-short-body', 'only-unavailable', 'only-whole']) {
+            const got = await get(media.url + '/o/' + id + '/source/000001.m4s', 'bytes=1-2');
+            assert.equal(got.status, 404, id);
+            assert.equal(got.headers['content-range'], undefined, id);
+        }
+        const r2init = await get(media.url + '/o/r2-init/source/init.mp4', 'bytes=-3');
+        assert.equal(r2init.status, 206);
+        assert.equal(r2init.body, opening.subarray(-3).toString('ascii'));
+        assert.equal(r2init.headers['content-range'], `bytes ${opening.length - 3}-${opening.length - 1}/${opening.length}`);
+        assert.equal((await get(media.url + '/o/r2-init-wrong/source/init.mp4', 'bytes=2-')).status, 404);
+        const redirect = await get(media.url + '/o/b2-init/source/init.mp4', 'bytes=2-');
+        assert.equal(redirect.status, 302);
+        assert.equal(redirect.headers.location, upstream.url + '/opening');
+        const localLarge = await get(media.url + '/o/local-large/source/000001.m4s', 'bytes=1-', { hash: true });
+        checkBytes(localLarge, 1, CAP, large, 'unpacked HLS playback stays capped');
+        console.log('range cap: file resume/seek boundary matrix, local/B2/R2 packed slices, failover and unpacked redirect passed');
+    } finally {
+        for (const server of servers.reverse()) {
+            server.closeAllConnections();
+            await new Promise(resolve => server.close(resolve));
+        }
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+}
+
+main().catch(err => { console.error(err); process.exitCode = 1; });
