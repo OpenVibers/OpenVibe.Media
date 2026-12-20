@@ -109,6 +109,9 @@ const ready = (async () => {
     // A restore-drill instance answers reads only: 403 for every other method, on every path (before the
     // raw-body upload routes below).
     if (drill.enabled) app.use(drill.readOnly);
+    // Public streaming capability discovery (Streaming Core order step 8): anonymous metadata before the
+    // credentialed API and page routes; HLS/transcode follow Media's runtime flags.
+    require('./streaming-capabilities').mountPublicCapabilities(app, { config, contracts: require('openvibe-contracts') });
     // Object API v2 content uploads read the raw request body, so they sit ahead of the body parsers.
     app.put('/api/v2/:app/objects/:id/content', ...require('./objects/routes').contentHandlers);
     app.put('/api/v2/:app/objects/:id/multipart/:uploadId/parts/:n', ...require('./objects/routes').partHandlers);
