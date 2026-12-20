@@ -176,6 +176,12 @@ async function creatorOf(ref) {
     // Wiki's item ownership lives in Wiki, not in client-supplied event data: never store a browser-provided creator
     // attribution for wiki refs. Real Wiki numbers are read only through Media's trusted Wiki-service gate.
     if (ref.service === 'wiki') return null;
+    // Network profiles use the immutable Network subject as their stable item key; the creator is that key,
+    // verified server-side (never a client-supplied creator, and handle reuse cannot retain an old owner).
+    if (ref.service === 'network' && ref.kind === 'profile') {
+        const id = String(ref.id || '');
+        return /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(id) ? id : null;
+    }
     if (ref.creator) return ref.creator;
     if (ref.service !== 'media' || !MEDIA_KINDS.has(ref.kind)) return null;
     const table = ref.kind === 'clip' ? 'clips' : 'vods';

@@ -531,6 +531,18 @@ const http = require('http');
         assert.strictEqual((await get(refsQ({ service: 'chat', kind: 'room', id: 'room1' }))).json.counts['chat:room:room1'].real, undefined, 'chats is a real-only number: no real block publicly');
     });
 
+    await check('network profiles: creator is derived from the stable subject key, not client creator', async () => {
+        const raw = db.getDb();
+        const subject = 'usr_01JZ0000000000000000000AAA';
+        const other = 'usr_01JZ0000000000000000000BBB';
+        await post({ events: [{ ref: { service: 'network', kind: 'profile', id: subject, site: 'network', creator: other }, how: 'open', seconds: 6, session: 'profile_session_a', start: true }] });
+        const row = await raw.prepare("SELECT creator_subject FROM content_view_counts WHERE service = 'network' AND kind = 'profile' AND item_id = ?").get(subject);
+        assert.strictEqual(row.creator_subject, subject, 'creator is the stable subject key, not a client-supplied creator');
+        await post({ events: [{ ref: { service: 'network', kind: 'profile', id: 'not-a-subject', site: 'network', creator: other }, how: 'open', seconds: 6, session: 'profile_session_b', start: true }] });
+        const bogus = await raw.prepare("SELECT creator_subject FROM content_view_counts WHERE service = 'network' AND kind = 'profile' AND item_id = 'not-a-subject'").get();
+        assert.strictEqual(bogus.creator_subject, null, 'a non-subject profile key gets no creator');
+    });
+
     await check('watching now: live heartbeats inside 90 seconds, distinct people, busiest item named', async () => {
         const now = Date.now();
         await recordAt('test', 'stream', 'n1', 'live', 5, 'now_session_a1', { now, ip: '10.9.4.1', start: true });
