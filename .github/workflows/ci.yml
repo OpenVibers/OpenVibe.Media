@@ -36,6 +36,8 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap ffmpeg
+          # The ephemeral runner must let Bubblewrap configure loopback inside its isolated user/network namespaces.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           curl -fLsS -o /tmp/c2patool.tar.gz https://github.com/contentauth/c2patool/releases/download/v0.29.1/v0.29.1-x86_64-unknown-linux-gnu.tar.gz
           echo '04f801bf0213ea0bc687a75eecf25ee91ba82d8a1e1cd54b6cfedb8fbfcb5ed3  /tmp/c2patool.tar.gz' | sha256sum -c -
           tar -xzf /tmp/c2patool.tar.gz -C /tmp
