@@ -12,6 +12,7 @@
  * "orientation unknown" so a later run may look again.
  */
 const fs = require('fs');
+const aiActivity = require('../ai-activity');
 const model = require('../objects/model');
 const { rotateObject } = require('./rotate');
 
@@ -69,12 +70,33 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
         return { status: res.status, body };
     }
 
+    function inTx(fn) {
+        const raw = typeof db.getDb === 'function' ? db.getDb() : require('../db/database').getDb();
+        return raw.tx(fn);
+    }
+
+    // One verified public image action is announced after a usable model answer updated/turned the picture; an
+    // outbox or validation failure is logged and swallowed so orientation still answers and turns normally.
+    async function emitImageActivity(obj, at) {
+        try {
+            return await aiActivity.recordImageActivity({ object: obj, appId: obj && obj.app_id, at }, { log });
+        } catch (err) {
+            log.warn(`[Orientation] ${obj && obj.id}: ai.activity not recorded (${String((err && err.message) || err).slice(0, 160)})`);
+            return null;
+        }
+    }
+
     /**
      * Look at one object and, above the owner's confidence, turn it. `apply` false is a dry look (the try page and the
      * batch's first pass): it answers what the model said and changes nothing.
      * → { scanned: true, status, rotation, confidence, turned } | { scanned: false, reason }
      */
     async function detect(obj, { apply = true } = {}) {
+        // Work from the current row: a retried detect sees a settled orientation or a delete/visibility change.
+        if (obj && obj.id && typeof model.getObject === 'function') {
+            const stored = await model.getObject(obj.id).catch(() => null);
+            if (stored) obj = stored;
+        }
         if (!obj || obj.lifecycle_status !== 'ready' || !IMAGE_TYPES.includes(String(obj.mime_type || '').toLowerCase())) return { scanned: false, reason: 'not_image' };
         const md = model.parseJson(obj.metadata, {});
         if (md.orientation_status && md.orientation_status !== 'orientation unknown') return { scanned: false, reason: 'already_settled' };
@@ -114,7 +136,8 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
         const rotation = Number(answer.body.rotation);
         const confidence = Number(answer.body.confidence);
         const threshold = Number(answer.body.setting && answer.body.setting.confidence);
-        const ranAt = new Date(clock.now()).toISOString();
+        const answerAt = clock.now();
+        const ranAt = new Date(answerAt).toISOString();
         const attempted = {
             orientation_checked_at: ranAt,
             orientation_model_rotation: rotation,
@@ -128,9 +151,13 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
             return { scanned: true, status: 'unreadable', rotation: null, confidence: null, turned: false };
         }
         if (rotation !== 0 && Number.isFinite(threshold) && confidence >= threshold) {
-            const turned = await rotateObject(obj, rotation, {
-                by: 'svc:media:orientation',
-                extraMetadata: { ...attempted, orientation_source: 'model' },
+            let turned;
+            await inTx(async () => {
+                turned = await rotateObject(obj, rotation, {
+                    by: 'svc:media:orientation',
+                    extraMetadata: { ...attempted, orientation_source: 'model' },
+                });
+                await emitImageActivity(obj, answerAt);
             });
             try {
                 const app = await db.getApp(obj.app_id);
@@ -138,12 +165,15 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
             } catch { /* the hourly reconcile catches it */ }
             return { scanned: true, status: 'turned', rotation, confidence, turned: true, object: turned };
         }
-        await model.updateObject(obj.id, {
-            metadata: {
-                ...md, ...attempted,
-                orientation_status: rotation === 0 ? 'orientation checked' : 'orientation unknown',
-                orientation_source: rotation === 0 ? 'model' : 'below_confidence',
-            },
+        await inTx(async () => {
+            await model.updateObject(obj.id, {
+                metadata: {
+                    ...md, ...attempted,
+                    orientation_status: rotation === 0 ? 'orientation checked' : 'orientation unknown',
+                    orientation_source: rotation === 0 ? 'model' : 'below_confidence',
+                },
+            });
+            await emitImageActivity(obj, answerAt);
         });
         return { scanned: true, status: rotation === 0 ? 'upright' : 'below_confidence', rotation, confidence, turned: false };
     }

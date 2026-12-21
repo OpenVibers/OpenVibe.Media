@@ -15,13 +15,16 @@
  *   an object deleted / its visibility changed → media.object.deleted | media.object.visibility_changed
  *                                             (subject object <id>; payload object id, tenant,
  *                                             kind, legacy_ref and the times/visibilities, nothing else)
+ *   ai.activity (verified public image AI work) → ai.activity (subject object <id>; public-safe
+ *                                             Contracts ai.activity@1 payload, actor null; server/ai-activity.js)
  *
  * The outbox row is written INSIDE the PostgreSQL transaction that makes the state change it describes
  * (record(), called from announce()): the event exists if and only if the change committed,
  * so a crash can neither lose an outcome nor announce one that rolled back. Delivery from the outbox
- * is at least once. Every event is `internal` visibility: a VOD's own visibility decides who may
- * see it, and consumers (Live, Search) apply it. Lifecycle outcomes are `important` (roadmap §6.3);
- * only storage.recovered is `low`.
+ * is at least once. Every tenant-scoped event is `internal` visibility: a VOD's own visibility decides
+ * who may see it, and consumers (Live, Search) apply it. The one public-safe exception is
+ * `ai.activity`, built only from verified public work with no tenant or content fields (server/ai-activity.js).
+ * Lifecycle outcomes are `important` (roadmap §6.3); only storage.recovered is `low`.
  *
  * Off unless EVENTS_URL and OV_OAUTH_CLIENT_SECRET are set (EVENTS_PUBLISH=off disables it).
  */
@@ -268,6 +271,28 @@ async function recordIndexDocument(eventType, subject, payload) {
 }
 
 /**
+ * Queue one verified public image AI activity event (ai.activity@1, server/ai-activity.js) inside the
+ * transaction that records the work. The caller already verified public eligibility, app, audience and
+ * absence of holds; this writes the bounded envelope as is (no tenant, metadata or content fields added).
+ * Returns the prepared envelope (with event_id), or null when the outbox is off. Throws outside a
+ * transaction or when the insert fails, so the caller's transaction can roll back its part.
+ */
+async function recordAiActivity(envelope) {
+    if (!outbox) return null;
+    if (!envelope || envelope.event_type !== 'ai.activity') throw new Error('recordAiActivity expects an ai.activity envelope');
+    const env = await outbox.enqueue(inTx(), {
+        event_type: envelope.event_type,
+        actor: envelope.actor,
+        subject: envelope.subject,
+        visibility: envelope.visibility,
+        priority: envelope.priority,
+        payload: envelope.payload,
+    });
+    stats.queued++;
+    return env;
+}
+
+/**
  * Queue a staff action on someone else's media (media.moderation.action, common.moderation-action@1) for
  * Network's moderation audit. Same rule as record(): inside the transaction that performs the action.
  * Sandbox tenants announce nothing.
@@ -393,4 +418,4 @@ function _reset() {
 }
 
 module.exports = {
-    recordView, init, initWriter, record, publish, recordPlacement, recordTimeline, recordIndexDocument, recordModeration, recordJob, recordUsage, checkUsage, recordObjectChanges, drainObjectChanges, discardObjectChanges, objectChangeEvent, kick, status, TYPES, PLACEMENT_TYPES, TIMELINE_TYPES, JOB_TRANSITIONS, _reset };
+    recordView, init, initWriter, record, publish, recordPlacement, recordTimeline, recordIndexDocument, recordAiActivity, recordModeration, recordJob, recordUsage, checkUsage, recordObjectChanges, drainObjectChanges, discardObjectChanges, objectChangeEvent, kick, status, TYPES, PLACEMENT_TYPES, TIMELINE_TYPES, JOB_TRANSITIONS, _reset };
