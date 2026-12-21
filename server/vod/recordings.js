@@ -311,7 +311,7 @@ router.get('/object/:id', tenantAuth({ verb: 'read' }), async (req, res) => {
         if (!await visibleRecording(req, row)) return res.status(404).json({ error: 'Recording not found', code: 'media.recording.not_found' });
         const rec = await present(row);
         rec.counts = rec.vod_id ? await require('../views/unified').countsFor({ service: 'media', kind: 'vod', id: String(rec.vod_id) }, { realFor: require('../views/real').tenantRealFor(req) }) : null;
-        return res.json(rec);
+        return res.json(require('../views/real').privateAnswer(res, rec));
     } catch (err) { return fail(res, err); }
 });
 
@@ -321,7 +321,7 @@ router.get('/:key', tenantAuth({ verb: 'read' }), async (req, res) => {
         if (!await visibleRecording(req, row)) return res.status(404).json({ error: 'Recording not found', code: 'media.recording.not_found' });
         const rec = await present(row);
         rec.counts = rec.vod_id ? await require('../views/unified').countsFor({ service: 'media', kind: 'vod', id: String(rec.vod_id) }, { realFor: require('../views/real').tenantRealFor(req) }) : null;
-        return res.json(rec);
+        return res.json(require('../views/real').privateAnswer(res, rec));
     } catch (err) { return fail(res, err); }
 });
 

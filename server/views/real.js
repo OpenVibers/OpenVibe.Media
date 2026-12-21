@@ -55,4 +55,45 @@ const tenantRealFor = (req) => {
     return (creator, ref) => asked && reader(creator, ref);
 };
 
-module.exports = { realReader, tenantCaller, tenantRealFor, isPrivileged, isWikiRef, isWikiService };
+/** Whether the request asked for the real numbers (?real=1). */
+const askedForReal = (req) => /^(1|true)$/i.test(String((req && req.query && req.query.real) || ''));
+
+/**
+ * The caller's standing on the tenant routes: a first-party service (svc:...) may read a creator's numbers, and only
+ * when it asked for them (?real=1); an app key, a person acting for an app user and an anonymous caller may not. The
+ * tenant routes cannot name a creator, so this standing is the whole answer there.
+ */
+const tenantMayReadReal = (req) => askedForReal(req) && isPrivileged(tenantCaller(req));
+
+/**
+ * The distinct-visitor count (how many different people looked) is the creator's number as much as the real counts
+ * are: it is published only to a caller that may read that item's real numbers. The public view count stays. Where
+ * the answer carries the item's counts, their own decision decides; where it does not (the write responses), the
+ * caller's standing decides.
+ */
+const gateDistinct = (item, mayRead = null) => {
+    if (!item || typeof item !== 'object') return item;
+    const allowed = mayRead == null ? !!(item.counts && item.counts.real) : !!mayRead;
+    if (!allowed) delete item.unique_views;
+    return item;
+};
+
+/** Whether an answer carries any of the creator's real numbers. */
+const carriesReal = (body, depth = 0) => {
+    if (!body || typeof body !== 'object' || depth > 5) return false;
+    if (Array.isArray(body)) return body.some((item) => carriesReal(item, depth + 1));
+    if (body.counts && typeof body.counts === 'object' && body.counts.real) return true;
+    if (body.unique_views != null) return true;
+    return Object.values(body).some((value) => carriesReal(value, depth + 1));
+};
+
+/**
+ * The cache header an answer that carries the creator's real numbers must carry: no shared cache may keep them, and a
+ * browser must not either. The answer decides, not the route: what it carries is what needs the header.
+ */
+const privateAnswer = (res, body) => {
+    if (carriesReal(body)) res.set('Cache-Control', 'private, no-store');
+    return body;
+};
+
+module.exports = { realReader, tenantCaller, tenantRealFor, isPrivileged, isWikiRef, isWikiService, askedForReal, tenantMayReadReal, gateDistinct, carriesReal, privateAnswer };

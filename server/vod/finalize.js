@@ -43,8 +43,13 @@ function isFinalizing(vodId) {
 // URL into the outbox), an object = the answer the list route already batched (objects/hls.discoveryMany).
 async function vodPublic(vod, { readiness = false, revision = false, hls, counts = false, realFor = null } = {}) {
     if (!vod) return null;
+    // The distinct-visitor count (how many different people looked) is the creator's number as much as the real
+    // counts are: it is published only to a caller that may read this item's real numbers. The tenant routes cannot
+    // name a creator, so the reader's answer there does not depend on one.
+    const reader = typeof realFor === 'function' ? realFor : (counts === 'real' ? () => true : null);
+    const mayReal = reader ? reader(null, { service: 'media', kind: 'vod', id: String(vod.id) }) : true;
     const out = {
-        unique_views: vod.unique_views || 0,
+        ...(mayReal ? { unique_views: vod.unique_views || 0 } : {}),
 
         id: vod.id,
         app_id: vod.app_id,

@@ -37,6 +37,11 @@ const http = require('http');
                        VALUES (1, 'live', 5, 'Public', ?, 1, 'public', 600) RETURNING id`).run(vodFile);
     await raw.prepare(`INSERT INTO clips (id, app_id, vod_id, user_id, title, file_path, is_public, visibility, status) OVERRIDING SYSTEM VALUE
                        VALUES (10, 'live', 1, 5, 'Public clip', ?, 1, 'public', 'ready') RETURNING id`).run(clipFile);
+    // A recording over the VOD: the two aliases read it, and its counts are the VOD's.
+    const model = require('../server/objects/model');
+    const objectId = await model.createObject({ kind: 'vod', app_id: 'live', owner_user_id: 5, visibility: 'public', lifecycle_status: 'ready', mime_type: 'video/webm', size_bytes: 64, metadata: {} });
+    await raw.prepare("INSERT INTO media_recordings (object_id, app_id, group_key, state) VALUES (?, 'live', 'rec-1', 'open')").run(objectId);
+    await raw.prepare("INSERT INTO media_recording_parts (recording_object_id, vod_id, seq) VALUES (?, 1, 1)").run(objectId);
 
     // The view store's numbers, with the item's creator: these are the creator's numbers.
     const views = require('../server/views/unified');
@@ -51,6 +56,8 @@ const http = require('http');
     app.use(express.json());
     app.use('/api/v1/:app/vods', require('../server/vod/routes'));
     app.use('/api/v1/:app/clips', require('../server/vod/clips-routes'));
+    app.use('/api/v1/:app/recordings', require('../server/vod/recordings').router);
+    app.use('/api/v1/:app/views', require('../server/views/routes'));
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${server.address().port}/api/v1/live`;
@@ -60,10 +67,28 @@ const http = require('http');
         const text = await res.text();
         let json = null;
         try { json = JSON.parse(text); } catch { /* not JSON */ }
-        return { status: res.status, text, json };
+        return { status: res.status, text, json, headers: res.headers };
+    };
+    const post = async (p, headers = {}, body = {}) => {
+        const res = await fetch(base + p, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+        const text = await res.text();
+        let json = null;
+        try { json = JSON.parse(text); } catch { /* not JSON */ }
+        return { status: res.status, text, json, headers: res.headers };
     };
     const appKey = { authorization: 'Bearer live-key' };
     const asUser = (id) => ({ ...appKey, 'x-ov-user-id': String(id) });
+    // A first-party service's token: the one tenant caller that may read a creator's real numbers.
+    const crypto = require('crypto');
+    const keys = crypto.generateKeyPairSync('rsa', { modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+    require('../server/auth')._setNetworkPublicKeyForTests(keys.publicKey);
+    const { serviceAuth } = require('openvibe-contracts');
+    const now = Math.floor(Date.now() / 1000);
+    const svcToken = () => serviceAuth.signServiceToken({
+        iss: 'https://openvibe.network', sub: 'svc:live', actor_type: 'service', aud: ['openvibe.media'],
+        cap: ['media.object.read', 'media.object.list', 'media.object.upload'], ns: ['live'],
+        iat: now, exp: now + 300, jti: 'tok_' + crypto.randomBytes(6).toString('hex'),
+    }, keys.privateKey);
 
     let failures = 0;
     const check = async (name, fn) => {
@@ -132,6 +157,63 @@ const http = require('http');
         assert.strictEqual(realReader({ admin: true })('usr_someone_else', ref), true, 'an admin reads them');
         assert.strictEqual(realReader({ subject: CREATOR })(CREATOR, { service: 'wiki', kind: 'page', id: 'w' }), false, 'a Wiki item is not the creator\'s');
         assert.strictEqual(realReader({ service: true, claims: { sub: 'svc:wiki' } })(CREATOR, { service: 'wiki', kind: 'page', id: 'w' }), true, 'the Wiki service reads a Wiki item');
+    });
+
+    await check('the distinct-visitor count is the creator\'s number: only a first-party service reads it', async () => {
+        const detail = await get('/vods/1?real=1', appKey);
+        assert.strictEqual(detail.status, 200, detail.text.slice(0, 200));
+        assert.strictEqual(detail.json.unique_views, undefined, 'the VOD read publishes no distinct-visitor count');
+        assert.strictEqual(detail.json.counts.views, 1, 'the public count is published');
+        assert.ok(!/no-store/.test(detail.headers.get('cache-control') || ''), 'and the answer may be cached');
+        const list = await get('/vods?real=1', appKey);
+        for (const v of list.json.vods) assert.strictEqual(v.unique_views, undefined, 'the VOD list publishes no distinct-visitor count');
+        const clip = await get('/clips/10?real=1', appKey);
+        assert.strictEqual(clip.json.unique_views, undefined, 'the clip read publishes no distinct-visitor count');
+        const clips = await get('/clips?real=1', appKey);
+        for (const c of clips.json.clips) assert.strictEqual(c.unique_views, undefined, 'the clip list publishes no distinct-visitor count');
+        const legacy = await get('/views?type=vod&ids=1', appKey);
+        assert.strictEqual(legacy.json.counts['1'].view_count, 0, 'the legacy read keeps the public count');
+        assert.strictEqual(legacy.json.counts['1'].unique_views, undefined, 'and drops the distinct-visitor count');
+        const written = await post('/views', appKey, { type: 'vod', id: 1 });
+        assert.strictEqual(written.status, 200, written.text.slice(0, 200));
+        assert.strictEqual(written.json.unique_views, undefined, 'the write response publishes no distinct-visitor count');
+    });
+
+    await check('a person acting for an app user reads no distinct-visitor count either', async () => {
+        const r = await get('/vods/1?real=1', asUser(5));
+        assert.strictEqual(r.status, 200, r.text.slice(0, 200));
+        assert.strictEqual(r.json.unique_views, undefined, 'the distinct-visitor count is not published');
+        assert.ok(Number(r.json.counts.views) >= 1, 'the public count is published');
+    });
+
+    await check('a first-party service reads the real numbers, and that answer is never cached', async () => {
+        const r = await get('/vods/1?real=1', { authorization: 'Bearer ' + svcToken() });
+        assert.strictEqual(r.status, 200, r.text.slice(0, 200));
+        assert.ok(r.json.counts.real, 'the real numbers are there');
+        assert.ok(r.json.unique_views !== undefined, 'the distinct-visitor count comes with them');
+        assert.match(r.headers.get('cache-control') || '', /private/, 'the answer is private');
+        assert.match(r.headers.get('cache-control') || '', /no-store/, 'and is not stored');
+    });
+
+    await check('the default query reads no real numbers, not even from a first-party service', async () => {
+        const r = await get('/vods/1', { authorization: 'Bearer ' + svcToken() });
+        assert.strictEqual(r.status, 200, r.text.slice(0, 200));
+        assert.strictEqual(r.json.counts.real, undefined, 'the real numbers are not published without ?real=1');
+        assert.strictEqual(r.json.unique_views, undefined, 'and neither is the distinct-visitor count');
+        assert.ok(!/no-store/.test(r.headers.get('cache-control') || ''), 'and the answer may be cached');
+    });
+
+    await check('both recording aliases answer, and neither hides a real number behind a cache', async () => {
+        const byKey = await get('/recordings/rec-1?real=1', appKey);
+        assert.strictEqual(byKey.status, 200, byKey.text.slice(0, 200));
+        assert.strictEqual(byKey.json.counts.real, undefined, 'no real numbers for an app key');
+        const byObject = await get('/recordings/object/' + objectId + '?real=1', appKey);
+        assert.strictEqual(byObject.status, 200, byObject.text.slice(0, 200));
+        assert.strictEqual(byObject.json.counts.real, undefined, 'no real numbers for an app key');
+        const service = await get('/recordings/rec-1?real=1', { authorization: 'Bearer ' + svcToken() });
+        assert.strictEqual(service.status, 200, service.text.slice(0, 200));
+        assert.ok(service.json.counts && service.json.counts.real, 'a first-party service reads them');
+        assert.match(service.headers.get('cache-control') || '', /no-store/, 'and that answer is never cached');
     });
 
     await new Promise((r) => server.close(r));

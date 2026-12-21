@@ -348,14 +348,14 @@ router.get('/', tenantAuth({ verb: 'list', allowUser: true }), async (req, res) 
         const recs = await require('./recordings').summaries(vods.map((v) => v.id));
         const sharing = sharingOf(req);
         const audiences = sharing ? await sharing.audiencesOf('vod', vods.map((v) => v.id)) : new Map();
-        const outVods = (await Promise.all(vods.map(async v => ({ ...await vodPublic({ ...v, audience: audiences.get(Number(v.id)) }, { readiness: true, hls: hls.get(String(v.object_id)) || null }),
+        const outVods = (await Promise.all(vods.map(async v => ({ ...await vodPublic({ ...v, audience: audiences.get(Number(v.id)) }, { readiness: true, hls: hls.get(String(v.object_id)) || null, realFor: require('../views/real').tenantRealFor(req) }),
             ...(recs.has(Number(v.id)) && { recording: recs.get(Number(v.id)) }) }))));
         // One batched read of the view store for the page the app renders (never one query a card).
         // The real numbers are the creator's, an admin's and a first-party service's (server/views/real.js): the
         // reader asks per item, so ?real=1 never publishes another creator's numbers to this caller.
         const viewCounts = await require('../views/unified').countsMany(outVods.map((v) => ({ service: 'media', kind: 'vod', id: String(v.id) })), { realFor: require('../views/real').tenantRealFor(req) });
         for (const v of outVods) v.counts = viewCounts[`media:vod:${v.id}`];
-        res.json({ vods: outVods, total, limit, offset, hasMore: offset + vods.length < total });
+        res.json(require('../views/real').privateAnswer(res, { vods: outVods, total, limit, offset, hasMore: offset + vods.length < total }));
     } catch (err) {
         console.error('[VOD] List error:', err.message);
         res.status(500).json({ error: 'Failed to list VODs' });
@@ -422,8 +422,8 @@ router.get('/:id', tenantAuth({ verb: 'read', allowUser: true }), async (req, re
             vod.audience = await sharing.audienceOf('vod', vod.id);
             if (vod.audience === 'people') vod.share_members = await membersOf('vod', vod.id);
         }
-        res.json({ ...await vodPublic(vod, { readiness: true, revision: true, counts: true, realFor: require('../views/real').tenantRealFor(req) }), ai_transcript: vod.ai_transcript || null,
-            ...(rec && { recording: { ...rec.recording, this_part: rec.part } }) });
+        res.json(require('../views/real').privateAnswer(res, { ...await vodPublic(vod, { readiness: true, revision: true, counts: true, realFor: require('../views/real').tenantRealFor(req) }), ai_transcript: vod.ai_transcript || null,
+            ...(rec && { recording: { ...rec.recording, this_part: rec.part } }) }));
     } catch (err) {
         console.error('[VOD] Get error:', err.message);
         res.status(500).json({ error: 'Failed to get VOD' });
