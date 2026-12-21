@@ -516,12 +516,17 @@ const http = require('http');
     const clearWindow = async () => {
         await raw.prepare('UPDATE clips SET start_time = 900, end_time = 930, duration_seconds = 30').run();
     };
-    // The answer of a clip that was made: the clip itself, and the creator's count for the one caller that asked.
+    // The answer of a clip that was made: the clip itself, the public fields of a ready clip, and the creator's
+    // count for the one caller that asked. A clip answer carries no counts object at all: the public view count is
+    // there (a clip that was just made has none), the creator's real numbers are not, and the distinct-visitor
+    // count is there for the one caller that may read it - as a number, not as a field that happens to exist.
     const assertClip = (r, mayRead, why) => {
         assert.ok(r.json.id, 'the clip is there');
-        assert.ok(r.json.status, 'the clip has a status');
+        assert.strictEqual(r.json.status, 'ready', 'the clip is ready for ' + why);
+        assert.strictEqual(r.json.view_count, 0, 'the public view count is preserved for ' + why);
+        assert.strictEqual(r.json.counts, undefined, 'the answer carries no counts object for ' + why);
         if (mayRead) {
-            assert.ok(r.json.unique_views !== undefined, 'the distinct-visitor count is there for ' + why);
+            assert.strictEqual(r.json.unique_views, 0, 'the distinct-visitor count is there for ' + why);
             assert.match(r.headers.get('cache-control') || '', /private/, 'the answer is private');
             assert.match(r.headers.get('cache-control') || '', /no-store/, 'and is not stored');
         } else {
