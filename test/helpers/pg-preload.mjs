@@ -14,6 +14,7 @@ const independent = new Set([
     'h15-repair.test.js',
     'indexnow.test.js',
     'n-1.test.js',
+    'range-cap.test.js',
     'watch-timeline-chrome.test.js',
 ]);
 const testFile = path.relative(path.join(root, 'test'), path.resolve(process.argv[1] || '.'));
