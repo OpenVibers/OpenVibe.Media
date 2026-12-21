@@ -31,6 +31,8 @@ const express = require('express');
             assert.match(CSP, /^default-src 'self'/);
             assert.match(CSP, /script-src [^;]*https:\/\/static\.cloudflareinsights\.com/);
             assert.match(CSP, /connect-src [^;]*https:\/\/cloudflareinsights\.com/);
+            // The shared mini-player's chat embeds OpenVibe.Chat (M8-PIPCHAT): this page's policy must let that frame in.
+            assert.match(CSP, /frame-src [^;]*https:\/\/openvibe\.chat/, 'frame-src lets the shared Chat embed in (mini-player chat, polish PIPCHAT)');
             assert.strictEqual((await send(base, '/known')).status, 200);
 
             const r = await send(base, '/__ovcheck-404');
