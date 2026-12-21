@@ -102,49 +102,57 @@ function isEligibleImageObject(obj) {
  * are public, and neither the object nor a clip's source VOD is under an unreleased hold. `raw` is Media's
  * database handle; inside a transaction its queries run on that transaction.
  */
+async function loadedEligibility(raw, obj) {
+    if (!raw || typeof raw.prepare !== 'function' || !isEligibleImageObject(obj)) return false;
+    if (typeof obj.app_id !== 'string' || !obj.app_id) return false;
+    const app = await raw.prepare('SELECT app_id, env FROM apps WHERE app_id = ?').get(obj.app_id);
+    if (!app || (app.env != null && app.env !== 'production')) return false;
+    if (obj.legacy_ref != null && String(obj.legacy_ref).trim() !== '') {
+        const legacy = LEGACY_RE.exec(String(obj.legacy_ref));
+        if (!legacy) return false;
+        const kind = legacy[1];
+        const rid = legacy[2];
+        const table = kind === 'vod' ? 'vods' : 'clips';
+        const row = await raw.prepare(`SELECT visibility, is_public FROM ${table} WHERE id = ? AND app_id = ?`)
+            .get(Number(rid), obj.app_id);
+        if (!row) return false;
+        const visibility = row.visibility || (row.is_public ? 'public' : 'private');
+        if (visibility !== 'public') return false;
+        if (row.is_public != null && Number(row.is_public) !== 1) return false;
+        const shares = await raw.prepare('SELECT audience FROM shares WHERE service = ? AND kind = ? AND resource_id = ?')
+            .all('media', kind, rid);
+        if (shares.some((share) => share.audience !== 'public')) return false;
+    }
+    const held = await raw.prepare(`SELECT 1 AS held FROM media_holds WHERE released_at IS NULL AND (object_id = ? OR object_id IN (
+        SELECT r.to_object_id FROM media_relationships r WHERE r.from_object_id = ? AND r.relation = 'clip_of'
+        UNION SELECT v.object_id FROM clips c JOIN vods v ON v.id = c.vod_id WHERE c.object_id = ?
+    )) LIMIT 1`).get(obj.id, obj.id, obj.id);
+    if (held) return false;
+    return true;
+}
+
+/** Fail-closed boolean eligibility for callers that cannot handle a storage error. */
 async function isEligibleActivity(raw, obj) {
     if (!raw || typeof raw.prepare !== 'function' || !isEligibleImageObject(obj)) return false;
-    try {
-        if (typeof obj.app_id !== 'string' || !obj.app_id) return false;
-        const app = await raw.prepare('SELECT app_id, env FROM apps WHERE app_id = ?').get(obj.app_id);
-        if (!app || (app.env != null && app.env !== 'production')) return false;
-        if (obj.legacy_ref != null && String(obj.legacy_ref).trim() !== '') {
-            const legacy = LEGACY_RE.exec(String(obj.legacy_ref));
-            if (!legacy) return false;
-            const kind = legacy[1];
-            const rid = legacy[2];
-            const table = kind === 'vod' ? 'vods' : 'clips';
-            const row = await raw.prepare(`SELECT visibility, is_public FROM ${table} WHERE id = ? AND app_id = ?`)
-                .get(Number(rid), obj.app_id);
-            if (!row) return false;
-            const visibility = row.visibility || (row.is_public ? 'public' : 'private');
-            if (visibility !== 'public') return false;
-            if (row.is_public != null && Number(row.is_public) !== 1) return false;
-            const shares = await raw.prepare('SELECT audience FROM shares WHERE service = ? AND kind = ? AND resource_id = ?')
-                .all('media', kind, rid);
-            if (shares.some((share) => share.audience !== 'public')) return false;
-        }
-        const held = await raw.prepare(`SELECT 1 AS held FROM media_holds WHERE released_at IS NULL AND (object_id = ? OR object_id IN (
-            SELECT r.to_object_id FROM media_relationships r WHERE r.from_object_id = ? AND r.relation = 'clip_of'
-            UNION SELECT v.object_id FROM clips c JOIN vods v ON v.id = c.vod_id WHERE c.object_id = ?
-        )) LIMIT 1`).get(obj.id, obj.id, obj.id);
-        if (held) return false;
-        return true;
-    } catch {
-        return false;
-    }
+    try { return await loadedEligibility(raw, obj); } catch { return false; }
+}
+
+/**
+ * Strict eligibility for the dispatch/delivery handoffs: a definitive ineligibility (withdrawn, missing,
+ * held, moderated, sandbox, non-ready, bad app, ...) answers false, while a transient database read
+ * failure throws so a delivery can retry instead of treating the event as withdrawn and dropping it.
+ */
+async function eligibilityState(raw, objectId) {
+    if (!raw || typeof raw.prepare !== 'function' || typeof objectId !== 'string' || !objectId) return false;
+    try { validObjectId(objectId); } catch { return false; }
+    const row = await raw.prepare('SELECT * FROM media_objects WHERE id = ?').get(objectId);
+    if (!row) return false;
+    return await loadedEligibility(raw, row);
 }
 
 /** Whether an object id still passes full eligibility right now (dispatch and delivery checks). */
 async function eligibleById(raw, objectId) {
-    if (!raw || typeof raw.prepare !== 'function' || typeof objectId !== 'string' || !objectId) return false;
-    try {
-        validObjectId(objectId);
-        const row = await raw.prepare('SELECT * FROM media_objects WHERE id = ?').get(objectId);
-        return Boolean(row && await isEligibleActivity(raw, row));
-    } catch {
-        return false;
-    }
+    try { return await eligibilityState(raw, objectId); } catch { return false; }
 }
 
 /**
@@ -185,5 +193,5 @@ const emitImageActivity = recordImageActivity;
 
 module.exports = {
     EVENT_TYPE, KIND, SITE, ACTOR_SERVICE, IMAGE_TYPES, MAX_OBJECT_ID,
-    minuteFloor, envelopeFor, isEligibleImageObject, isEligibleActivity, eligibleById, recordImageActivity, emitImageActivity,
+    minuteFloor, envelopeFor, isEligibleImageObject, isEligibleActivity, eligibilityState, eligibleById, recordImageActivity, emitImageActivity,
 };

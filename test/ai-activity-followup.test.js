@@ -340,18 +340,46 @@ const sharp = require('sharp');
         await outbox.flush();
         assert.strictEqual(await bindingCount(), 0, 'pending concurrency events delivered and their bindings cleared');
         // Failure to insert the internal binding rolls back the outbox row with it; orientation still commits.
+        // Simulate the app role's binding-write failure without DDL (hosted PostgreSQL roles may not ALTER tables).
         nextTime();
         const rollbackPic = await picture({ unknown: true });
         const beforeRollback = (await aiEnvelopes()).length;
-        await raw.prepare('ALTER TABLE media_ai_activity_bindings RENAME TO media_ai_activity_bindings_off').run();
+        let failBindingWrite = true;
+        const realGetDb = db.getDb;
+        db.getDb = () => {
+            const real = realGetDb();
+            return {
+                prepare: (...args) => real.prepare(...args),
+                query: async (sql, params) => {
+                    if (failBindingWrite && /INSERT INTO media_ai_activity_bindings/i.test(String(sql))) throw new Error('permission denied for table media_ai_activity_bindings');
+                    return await real.query(sql, params);
+                },
+                tx: async (fn) => await real.tx(() => fn()),
+                inTransaction: () => real.inTransaction(),
+            };
+        };
         try {
             const failedBinding = await makeDetector().detect(rollbackPic.obj);
             assert.deepStrictEqual([failedBinding.status, failedBinding.turned], ['turned', true], 'orientation still turns when the event/binding fails');
         } finally {
-            await raw.prepare('ALTER TABLE media_ai_activity_bindings_off RENAME TO media_ai_activity_bindings').run();
+            db.getDb = realGetDb;
         }
         assert.strictEqual((await aiEnvelopes()).length, beforeRollback, 'event row rolled back when its binding could not be written');
         assert.strictEqual(await bindingCount(), 0, 'no orphan binding remains');
+
+        // With Events off, the detector still turns the picture and writes neither outbox row nor binding.
+        events._reset();
+        process.env.EVENTS_PUBLISH = 'off';
+        assert.strictEqual(events.init({ eventsUrl: base, clientSecret: 's', networkUrl: base }), null);
+        nextTime();
+        const offRollbackPic = await picture({ unknown: true });
+        const beforeOffRollback = (await aiEnvelopes()).length;
+        const offTurned = await makeDetector().detect(offRollbackPic.obj);
+        assert.deepStrictEqual([offTurned.status, offTurned.turned], ['turned', true], 'orientation turns with Events off');
+        assert.strictEqual((await aiEnvelopes()).length, beforeOffRollback, 'Events off writes no activity row');
+        assert.strictEqual(await bindingCount(), 0, 'Events off writes no binding');
+        delete process.env.EVENTS_PUBLISH;
+        events._reset();
 
         // Upload path: complete triggers the detector; with Events on one event is queued, with Events off none.
         const keys = crypto.generateKeyPairSync('rsa', { modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });

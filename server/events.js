@@ -68,6 +68,52 @@ const stats = { queued: 0, lastError: null };
  * envelope). Withdrawn/held/moderated/deleted/sandbox/non-ready work is skipped rather than delivered, and
  * the internal binding is removed once its row is handled; other event types pass straight through.
  */
+async function activityBindingEligibility(raw, eventId) {
+    const aiActivity = require('./ai-activity');
+    const binding = await raw.prepare('SELECT object_id FROM media_ai_activity_bindings WHERE event_id = ?').get(eventId);
+    if (!binding || typeof binding.object_id !== 'string') return false;
+    // Strict state: a definitive withdrawal is false, while a transient read error throws so the
+    // relay retries the row without deleting its binding.
+    return await aiActivity.eligibilityState(raw, binding.object_id);
+}
+
+/**
+ * Guard the actual Events HTTP handoff: token resolution and queueing happen before this fetch, so a
+ * picture withdrawn or a binding read failure in the meantime is caught immediately before the POST.
+ * Withdrawn envelopes are dropped (settled), read failures throw (outbox retries, binding kept).
+ */
+function handoffActivityFetch(baseFetch) {
+    return async (url, opts = {}) => {
+        const requestUrl = String(url);
+        const method = String((opts && opts.method) || 'GET').toUpperCase();
+        if (method !== 'POST' || !/\/api\/v1\/events(?:\?|$)/.test(requestUrl) || typeof (opts && opts.body) !== 'string') {
+            return await baseFetch(url, opts);
+        }
+        let parsed;
+        try { parsed = JSON.parse(opts.body); } catch { return await baseFetch(url, opts); }
+        const many = parsed && Array.isArray(parsed.events);
+        const envs = many ? parsed.events : [parsed];
+        if (!envs.some((env) => env && env.event_type === 'ai.activity')) return await baseFetch(url, opts);
+        const raw = db.getDb();
+        const kept = [];
+        let dropped = false;
+        for (const env of envs) {
+            if (!env || env.event_type !== 'ai.activity') { kept.push(env); continue; }
+            const eligible = await activityBindingEligibility(raw, env.event_id);
+            if (eligible) kept.push(env); else dropped = true;
+        }
+        if (!kept.length) {
+            const result = many ? { results: [] } : { event_id: envs[0] && envs[0].event_id, duplicate: true, cursor: null };
+            return new Response(JSON.stringify(result), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (dropped) {
+            const next = many ? { ...parsed, events: kept } : kept[0];
+            return await baseFetch(url, { ...opts, body: JSON.stringify(next) });
+        }
+        return await baseFetch(url, opts);
+    };
+}
+
 function wrapActivityEvents(eventsClient) {
     return {
         prepare: (...args) => eventsClient.prepare(...args),
@@ -76,27 +122,33 @@ function wrapActivityEvents(eventsClient) {
             const list = many ? input : [input];
             if (!list.some((env) => env && env.event_type === 'ai.activity')) return eventsClient.publish(input, opts);
             const raw = db.getDb();
-            const aiActivity = require('./ai-activity');
             const kept = [];
             const handled = [];
+            let deferredError = null;
             for (const env of list) {
                 if (!env || env.event_type !== 'ai.activity') { kept.push(env); continue; }
                 let eligible = false;
                 try {
-                    const binding = await raw.prepare('SELECT object_id FROM media_ai_activity_bindings WHERE event_id = ?').get(env.event_id);
-                    if (binding && typeof binding.object_id === 'string') {
-                        const row = await raw.prepare('SELECT * FROM media_objects WHERE id = ?').get(binding.object_id);
-                        eligible = Boolean(row && await aiActivity.isEligibleActivity(raw, row));
-                    }
-                } catch { eligible = false; }
+                    eligible = await activityBindingEligibility(raw, env.event_id);
+                } catch (err) {
+                    // A read failure is not a withdrawal: keep the binding and retry after the other
+                    // rows of this batch have had their chance to deliver.
+                    if (!deferredError) deferredError = err;
+                    continue;
+                }
                 if (eligible) kept.push(env);
                 handled.push(env.event_id);
             }
-            const result = kept.length === 0 ? (many ? { results: [] } : { event_id: list[0] && list[0].event_id, duplicate: false })
+            let result;
+            if (kept.length === 0 && deferredError) {
+                throw deferredError;
+            }
+            result = kept.length === 0 ? (many ? { results: [] } : { event_id: list[0] && list[0].event_id, duplicate: false })
                 : await eventsClient.publish(many ? kept : kept[0], opts);
             for (const eventId of handled) {
                 try { await raw.prepare('DELETE FROM media_ai_activity_bindings WHERE event_id = ?').run(eventId); } catch { /* next publish retries the check */ }
             }
+            if (deferredError) throw deferredError;
             return result;
         },
     };
@@ -120,8 +172,12 @@ function init({
         }
         return null;
     }
-    const tokens = createServiceTokenClient({ tokenUrl: `${networkUrl}/oauth/token`, clientId, clientSecret, fetch: fetchImpl });
-    const client = createClient({ baseUrls: { events: eventsUrl }, tokenProvider: tokens, fetch: fetchImpl, retries: 0 });
+    const handoffFetch = handoffActivityFetch(async (url, opts) => {
+        const doFetch = typeof fetchImpl === 'function' ? fetchImpl : globalThis.fetch;
+        return await doFetch(url, opts);
+    });
+    const tokens = createServiceTokenClient({ tokenUrl: `${networkUrl}/oauth/token`, clientId, clientSecret, fetch: handoffFetch });
+    const client = createClient({ baseUrls: { events: eventsUrl }, tokenProvider: tokens, fetch: handoffFetch, retries: 0 });
     // The PostgreSQL outbox (its table is in migrations/0001_initial.sql); enqueue() joins the caller's transaction.
     outbox = createPgOutbox(db.getDb(), {
         events: wrapActivityEvents(createEventsClient(client, { source: 'media' })),

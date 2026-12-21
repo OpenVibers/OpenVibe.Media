@@ -18,6 +18,7 @@
  * rechecks it before delivery.
  */
 const fs = require('fs');
+const crypto = require('crypto');
 const aiActivity = require('../ai-activity');
 const model = require('../objects/model');
 const { rotateObject } = require('./rotate');
@@ -37,9 +38,9 @@ async function localFile(obj) {
 }
 
 /** A 256 px JPEG copy for the model: the pixels as stored, no EXIF turn (the detector's question is the pixels). */
-async function thumbnail(file, { sharp = null } = {}) {
+async function thumbnail(input, { sharp = null } = {}) {
     const lib = sharp || require('sharp');
-    const bytes = await lib(file, { limitInputPixels: 40_000_000, failOn: 'error', animated: false })
+    const bytes = await lib(input, { limitInputPixels: 40_000_000, failOn: 'error', animated: false })
         .resize({ width: THUMB, height: THUMB, fit: 'inside', withoutEnlargement: true })
         .jpeg({ quality: 80 })
         .toBuffer();
@@ -81,9 +82,11 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
         return tokenClient;
     }
 
-    async function ask(dataUrl) {
+    async function ask(dataUrl, onDispatch = null) {
         const tokens = tokensFor();
         const token = await tokens.getToken();
+        // Final public-work eligibility snapshot at the actual model dispatch handoff (after auth/token awaits).
+        if (typeof onDispatch === 'function') await onDispatch();
         const res = await fetchImpl(`${ai.internalUrl}/api/v1/vision/orientation`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: `Bearer ${token}` },
@@ -180,13 +183,26 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
         // A detector that just answered "off" is not asked again for a minute: one uploader's picture does not need
         // an AI request while the owner has the feature off.
         if (clock.now() - lastOffAt < OFF_TTL_MS) return { scanned: false, reason: 'off' };
-        // Public-work eligibility at dispatch: a picture private/held/unlisted/moderation/etc before the model call
-        // cannot become counted work by being published mid-flight.
-        const dispatchEligible = await aiActivity.eligibleById(rawDb(), source.id).catch(() => false);
+        // Bind the bytes actually analyzed to this revision: a manual turn or file rewrite while the model
+        // answers changes both the row revision and the bytes, so the stale answer cannot be published.
+        let inputBytes;
+        let analyzedHash;
+        try {
+            inputBytes = fs.readFileSync(file);
+            analyzedHash = crypto.createHash('sha256').update(inputBytes).digest('hex');
+        } catch (err) {
+            log.warn(`[Orientation] ${source.id}: local copy unreadable (${String((err && err.message) || err).slice(0, 160)})`);
+            return { scanned: false, reason: 'no_local_copy' };
+        }
+        let dispatchEligible = false;
+        const snapshotDispatchEligibility = async () => {
+            try { dispatchEligible = await aiActivity.eligibilityState(rawDb(), source.id) === true; }
+            catch { dispatchEligible = false; }
+        };
         let answer;
         try {
-            const thumb = await thumbnail(file, { sharp });
-            answer = await ask(thumb.dataUrl);
+            const thumb = await thumbnail(inputBytes, { sharp });
+            answer = await ask(thumb.dataUrl, snapshotDispatchEligibility);
         } catch (err) {
             log.warn(`[Orientation] ${source.id}: OpenVibe.AI did not answer (${String((err && err.message) || err).slice(0, 160)})`);
             return { scanned: true, status: 'unavailable', turned: false };
@@ -212,6 +228,8 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
             await inTx(async () => {
                 const current = await lockedCurrent(source.id);
                 if (!current || objectRevision(current) !== sourceRevision) { stale = true; return; }
+                const liveFile = await localFile(current);
+                if (!liveFile || crypto.createHash('sha256').update(fs.readFileSync(liveFile)).digest('hex') !== analyzedHash) { stale = true; return; }
                 const curMd = model.parseJson(current.metadata, {});
                 await model.updateObject(current.id, {
                     metadata: { ...curMd, ...attempted, orientation_status: 'orientation unknown', orientation_reason: 'model answer unusable' },
@@ -226,6 +244,8 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
             const raw = rawDb();
             const current = await lockedCurrent(source.id);
             if (!current || objectRevision(current) !== sourceRevision) { outcome = { stale: true }; return; }
+            const liveFile = await localFile(current);
+            if (!liveFile || crypto.createHash('sha256').update(fs.readFileSync(liveFile)).digest('hex') !== analyzedHash) { outcome = { stale: true }; return; }
             const curMd = model.parseJson(current.metadata, {});
             const commitEligible = dispatchEligible && await aiActivity.isEligibleActivity(raw, current).catch(() => false);
             if (rotation !== 0 && Number.isFinite(threshold) && confidence >= threshold) {
