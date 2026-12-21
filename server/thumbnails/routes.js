@@ -61,6 +61,7 @@ router.post('/:kind/:id', tenantAuth({ verb: 'write', allowUser: true }), upload
         }
 
         const numId = parseInt(id, 10);
+        const thumbnailVersion = imageData ? thumbService.reserveThumbnailVersion() : undefined;
         const row = kind === 'vod' ? await db.getVodById(numId, req.appId) : await db.getClipById(numId, req.appId);
         if (!row) return res.status(404).json({ error: `${kind} not found` });
         // Acting for one of the app's users (X-OV-User-Id): only that user's own VOD or clip. Someone
@@ -76,7 +77,7 @@ router.post('/:kind/:id', tenantAuth({ verb: 'write', allowUser: true }), upload
                 ? imageData
                 : Buffer.from(String(imageData).replace(/^data:image\/\w+;base64,/, ''), 'base64');
             if (buffer.length < 4) return res.status(400).json({ error: 'Invalid image data' });
-            const url = await thumbService.saveItemThumbnail(kind, numId, buffer);
+            const url = await thumbService.saveItemThumbnail(kind, numId, buffer, thumbnailVersion);
             if (!url) return res.status(404).json({ error: `${kind} not found` });
             return res.json({ url });
         }

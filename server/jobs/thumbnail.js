@@ -170,9 +170,10 @@ async function run(job) {
 
 async function runInner(job) {
     const { kind, id } = targetOf(null, job.params);
+    const thumbService = require('../thumbnails/thumbnail-service');
+    const thumbnailVersion = thumbService.reserveThumbnailVersion();
     const row = await rowOf(job.app_id, kind, id);
     if (!row) throw new JobError('not_found', `${kind} ${id} not found`, { permanent: true });
-    const thumbService = require('../thumbnails/thumbnail-service');
     let failedSourceId = row && row.id != null ? Number(row.id) : null;
     let failedSourceSig = await fingerprint(null, row);
     const unavailable = (message) => {
@@ -245,14 +246,14 @@ async function runInner(job) {
     // to be a permanent `no_video` failure, which every page then asked about again (Live backed off to once a day).
     if (await thumbService.hasVideoStream(source.value) === false) {
         const url = kind === 'vod'
-            ? await thumbService.generateVodThumbnail(id, source.value, { audioOnly: true })
-            : await thumbService.generateClipThumbnail(id, source.value, { audioOnly: true, ...(virtual ? { seekSeconds: (Number(row.start_time) || 0) + 0.5 } : {}) });
+            ? await thumbService.generateVodThumbnail(id, source.value, { audioOnly: true, thumbnailVersion })
+            : await thumbService.generateClipThumbnail(id, source.value, { audioOnly: true, thumbnailVersion, ...(virtual ? { seekSeconds: (Number(row.start_time) || 0) + 0.5 } : {}) });
         if (!url) throw generationFailed('Failed to make the audio-only picture');
         return { url, kind, id, audio_only: true };
     }
     const url = kind === 'vod'
-        ? await thumbService.generateVodThumbnail(id, source.value)
-        : await thumbService.generateClipThumbnail(id, source.value, virtual ? { seekSeconds: (Number(row.start_time) || 0) + 0.5 } : {});
+        ? await thumbService.generateVodThumbnail(id, source.value, { thumbnailVersion })
+        : await thumbService.generateClipThumbnail(id, source.value, { thumbnailVersion, ...(virtual ? { seekSeconds: (Number(row.start_time) || 0) + 0.5 } : {}) });
     // A recording the health scan flagged for review that gives no frame is damaged where the frame was taken (VOD 6013,
     // 2026-10-27: no duration, VP9 data ffmpeg cannot decode): that is not going to change by asking again.
     if (!url && recording && recording.health_status === 'needs_review') {

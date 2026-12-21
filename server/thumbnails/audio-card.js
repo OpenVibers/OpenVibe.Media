@@ -13,10 +13,8 @@
  * gradient says the same thing.
  */
 const fs = require('fs');
-const path = require('path');
 const sharp = require('sharp');
 const db = require('../db/database');
-const { signJpegFile } = require('../c2pa/sign');
 
 const WIDTH = 1280;
 const HEIGHT = 720;
@@ -122,17 +120,9 @@ async function renderAudioCard({ title, avatar = null } = {}) {
     return await sharp(base).composite(layers).jpeg({ quality: 84, mozjpeg: true }).toBuffer();
 }
 
-/** Write the card as a timestamped thumbnail and return its public path, or null when it could not be made. */
-async function writeAudioCard({ kind, id, title, userId = null, objectId = null }) {
+async function renderItemAudioCard({ title, userId = null, objectId = null }) {
     const avatar = await avatarFile({ userId, objectId });
-    const buf = await renderAudioCard({ title, avatar });
-    const filename = `${kind}-${id}-${Date.now()}.jpg`;
-    const out = path.join(require('./thumbnail-service').THUMB_DIR, filename);
-    fs.mkdirSync(path.dirname(out), { recursive: true });
-    fs.writeFileSync(out, buf);
-    // C2PA: sign the stored card before its URL is handed out (unconfigured or failed = unsigned).
-    await signJpegFile(out, { title: title || undefined }).catch(() => {});
-    return `/t/${filename}`;
+    return renderAudioCard({ title, avatar });
 }
 
-module.exports = { writeAudioCard, renderAudioCard, avatarFile, titleLines, WIDTH, HEIGHT };
+module.exports = { renderItemAudioCard, renderAudioCard, avatarFile, titleLines, WIDTH, HEIGHT };

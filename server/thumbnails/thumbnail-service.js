@@ -133,17 +133,22 @@ function colourFromName(name) {
     return m ? `#${m[1].toLowerCase()}` : null;
 }
 
+async function prepareVideoName(file, filename) {
+    const hex = await colourOf(file);
+    await signJpegFile(file, { action: 'c2pa.created' });
+    return hex ? filename.replace(/\.jpg$/, `-${hex}.jpg`) : filename;
+}
+
 /** Sign a staged frame, then publish the complete file under its final name. */
-async function nameWithColour(outPath, outFilename) {
-    const hex = await colourOf(outPath);
-    const name = hex ? outFilename.replace(/\.jpg$/, `-${hex}.jpg`) : outFilename;
-    await signJpegFile(outPath, { action: 'c2pa.created' });
-    fs.renameSync(outPath, path.join(THUMB_DIR, name));
+async function nameWithColour(file, filename) {
+    const name = await prepareVideoName(file, filename);
+    fs.renameSync(file, path.join(THUMB_DIR, name));
     return name;
 }
 
 let lastThumbnailStamp = 0;
-function thumbnailStamp() {
+// Take a shared version at the start of the operation, not after an input lookup, render or sign.
+function reserveThumbnailVersion() {
     lastThumbnailStamp = Math.max(lastThumbnailStamp + 1, Date.now());
     return lastThumbnailStamp;
 }
@@ -244,8 +249,15 @@ function generateFromVideo(videoPath, prefix, entityId, opts = {}) {
             return resolve(null);
         }
 
-        const stamp = thumbnailStamp();
-        const outFilename = `${prefix}-${entityId}-${stamp}.jpg`;
+        const version = opts.thumbnailVersion ?? reserveThumbnailVersion();
+        const outFilename = `${prefix}-${entityId}-${version}.jpg`;
+        const finish = async (file) => {
+            if (!opts.publish) return resolve(`/t/${await nameWithColour(file, outFilename)}`);
+            const name = await prepareVideoName(file, outFilename);
+            // Adopt the publication promise so a DB/write failure still rejects the caller,
+            // while the close handler below can turn failed frame extraction into null.
+            return resolve(opts.publish(file, name));
+        };
 
         // First, probe the duration
         const probe = spawn('ffprobe', [
@@ -280,17 +292,19 @@ function generateFromVideo(videoPath, prefix, entityId, opts = {}) {
                 if (!made) continue;
                 if (!fallback) fallback = tryPath;
                 if (!await frameIsBlack(tryPath)) {
-                    return resolve(`/t/${await nameWithColour(tryPath, outFilename)}`);
+                    return finish(tryPath);
                 }
             }
             // A night stream or a black screen still gets the first frame that decoded.
-            if (fallback) return resolve(`/t/${await nameWithColour(fallback, outFilename)}`);
+            if (fallback) return finish(fallback);
             return resolve(null);
         };
         // A throw inside the handler (e.g. spawn failing) must resolve the request, not hang it.
-        probe.on('close', (probeCode) => { onProbeClose(probeCode).catch(() => resolve(null)); });
-
-        probe.on('error', () => resolve(null));
+        let probeFailed = false;
+        probe.once('error', () => { probeFailed = true; resolve(null); });
+        probe.once('close', (probeCode) => {
+            if (!probeFailed) onProbeClose(probeCode).catch(() => resolve(null));
+        });
     }).finally(() => {
         _activeThumbJobs.delete(jobKey);
         if (workDir) fs.rmSync(workDir, { recursive: true, force: true });
@@ -304,40 +318,43 @@ function generateFromVideo(videoPath, prefix, entityId, opts = {}) {
 // produced the identical 1-second frame and the card looked frozen for the whole
 // broadcast. An in-progress recording therefore grabs the live edge instead.
 async function generateVodThumbnail(vodId, filePath, opts = {}) {
+    const thumbnailVersion = opts.thumbnailVersion ?? reserveThumbnailVersion();
     const row = await db.get('SELECT is_recording, audio_only, thumbnail_url, title, user_id, object_id FROM vods WHERE id = ?', [vodId]);
-    if (opts.audioOnly || (row && row.audio_only)) return await generateAudioThumbnail('vod', vodId, row);
-    const isRecording = opts.liveEdge != null ? !!opts.liveEdge : !!(row && row.is_recording);
-    const thumbUrl = await generateFromVideo(filePath, 'vod', vodId,
-        isRecording ? { liveEdge: true } : { seekPercent: 10 });
-    return thumbUrl ? publishItemThumbnail('vod', vodId, thumbUrl) : null;
+    if (!row) return null;
+    if (opts.audioOnly || row.audio_only) return generateAudioThumbnail('vod', vodId, row, thumbnailVersion);
+    const isRecording = opts.liveEdge != null ? !!opts.liveEdge : !!row.is_recording;
+    return generateFromVideo(filePath, 'vod', vodId, {
+        ...(isRecording ? { liveEdge: true } : { seekPercent: 10 }), thumbnailVersion,
+        publish: (file, name) => publishItemThumbnail('vod', vodId, file, name),
+    });
 }
 
-// An audio-only recording has no frame to take (Media#240): its picture is the streamer's avatar card, made once and
-// stored like any thumbnail. The row is marked audio_only, so no page asks again and the player knows there is no video.
-async function generateAudioThumbnail(kind, id, row = null) {
+// An audio-only recording has no frame. The avatar card and custom image use the same private
+// staging and row publication as video, including when they complete in the opposite order.
+async function generateAudioThumbnail(kind, id, row = null, version = reserveThumbnailVersion()) {
     const table = kind === 'vod' ? 'vods' : 'clips';
-    const r = row || await db.get(`SELECT thumbnail_url, title, user_id, channel_user_id, object_id, audio_only FROM ${table} WHERE id = ?`, [id]);
+    const r = row || await db.get(`SELECT title, user_id, object_id${kind === 'clip' ? ', channel_user_id' : ''} FROM ${table} WHERE id = ?`, [id]);
     if (!r) return null;
-    const thumbUrl = await require('./audio-card').writeAudioCard({
-        kind, id, title: r.title,
+    const buffer = await require('./audio-card').renderItemAudioCard({
+        title: r.title,
         userId: kind === 'clip' ? (r.channel_user_id != null ? r.channel_user_id : r.user_id) : r.user_id,
         objectId: r.object_id || null,
     });
-    if (!thumbUrl) return null;
-    const old = r.thumbnail_url;
-    await db.withObject(kind, id, async () => await db.run(`UPDATE ${table} SET thumbnail_url = ?, audio_only = true WHERE id = ?`, [thumbUrl, id]));
-    _removeOldThumb(old, thumbUrl);
-    return thumbUrl;
+    return stageItemThumbnail(kind, id, buffer, version, { title: r.title || undefined, audioOnly: true });
 }
 
 // ── Generate Clip Thumbnail (first frames) ───────────────────
 // opts.seekSeconds: where the clip starts in filePath (a virtual clip's picture comes from its VOD).
 // opts.audioOnly: the clip has no picture (an audio-only recording's clip); the avatar card is its picture.
 async function generateClipThumbnail(clipId, filePath, opts = {}) {
+    const thumbnailVersion = opts.thumbnailVersion ?? reserveThumbnailVersion();
     const row = await db.get('SELECT audio_only, thumbnail_url, title, user_id, channel_user_id, object_id FROM clips WHERE id = ?', [clipId]);
-    if (opts.audioOnly || (row && row.audio_only)) return await generateAudioThumbnail('clip', clipId, row);
-    const thumbUrl = await generateFromVideo(filePath, 'clip', clipId, { seekSeconds: opts.seekSeconds || 0.5 });
-    return thumbUrl ? publishItemThumbnail('clip', clipId, thumbUrl) : null;
+    if (!row) return null;
+    if (opts.audioOnly || row.audio_only) return generateAudioThumbnail('clip', clipId, row, thumbnailVersion);
+    return generateFromVideo(filePath, 'clip', clipId, {
+        seekSeconds: opts.seekSeconds || 0.5, thumbnailVersion,
+        publish: (file, name) => publishItemThumbnail('clip', clipId, file, name),
+    });
 }
 
 function storedThumbStamp(url, kind, id) {
@@ -347,34 +364,41 @@ function storedThumbStamp(url, kind, id) {
     return Number(/^\d+/.exec(name.slice(prefix.length))?.[0] || 0);
 }
 
-async function publishItemThumbnail(kind, id, url) {
+async function publishItemThumbnail(kind, id, file, name, { audioOnly = false } = {}) {
     const table = kind === 'vod' ? 'vods' : 'clips';
+    const url = `/t/${name}`;
     const stamp = storedThumbStamp(url, kind, id);
     const result = await db.withObject(kind, id, async () => {
         const row = await db.get(`SELECT thumbnail_url FROM ${table} WHERE id = ? FOR UPDATE`, [id]);
         if (!row) return { current: null };
         const old = row.thumbnail_url;
-        if (storedThumbStamp(old, kind, id) > stamp) return { current: old };
-        await db.run(`UPDATE ${table} SET thumbnail_url = ? WHERE id = ?`, [url, id]);
+        if (storedThumbStamp(old, kind, id) >= stamp) return { current: old };
+        await db.run(`UPDATE ${table} SET thumbnail_url = ?${audioOnly ? ', audio_only = TRUE' : ''} WHERE id = ?`, [url, id]);
+        // The update is still private to this transaction. Link the complete signed (or intentionally
+        // unsigned) file before commit, without replacing bytes at any previously issued URL.
+        fs.linkSync(file, path.join(THUMB_DIR, name));
         return { current: url, old };
     });
     if (result.current === url) _removeOldThumb(result.old, url);
-    else _removeOldThumb(url, result.current);
+    // If commit acknowledgement was lost, leave the complete file intact: the DB may already name it.
     return result.current;
 }
 
-async function saveItemThumbnail(kind, id, buffer) {
-    const name = `${kind}-${id}-${thumbnailStamp()}.jpg`;
+async function stageItemThumbnail(kind, id, buffer, version, { title, audioOnly = false } = {}) {
+    const name = `${kind}-${id}-${version}.jpg`;
     const dir = thumbnailWorkDir();
     try {
         const input = path.join(dir, name);
         fs.writeFileSync(input, buffer);
-        await signJpegFile(input);
-        fs.renameSync(input, path.join(THUMB_DIR, name));
-        return await publishItemThumbnail(kind, id, `/t/${name}`);
+        await signJpegFile(input, title ? { title } : undefined);
+        return await publishItemThumbnail(kind, id, input, name, { audioOnly });
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }
+}
+
+function saveItemThumbnail(kind, id, buffer, version = reserveThumbnailVersion()) {
+    return stageItemThumbnail(kind, id, buffer, version);
 }
 
 function _removeOldThumb(oldUrl, newUrl) {
@@ -628,6 +652,7 @@ module.exports = {
     colourFromName,
     nameWithColour,
     isPublishedThumbnailName,
+    reserveThumbnailVersion,
     saveItemThumbnail,
     hasVideoStream,
     generateVodThumbnail,

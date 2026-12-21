@@ -42,7 +42,9 @@ jobs:
           echo '04f801bf0213ea0bc687a75eecf25ee91ba82d8a1e1cd54b6cfedb8fbfcb5ed3  /tmp/c2patool.tar.gz' | sha256sum -c -
           tar -xzf /tmp/c2patool.tar.gz -C /tmp
           npm ci
-      - run: node --import ./test/helpers/pg-preload.mjs test/c2pa-sign.test.js
+      - run: |
+          node --import ./test/helpers/pg-preload.mjs test/c2pa-sign.test.js
+          node --import ./test/helpers/pg-preload.mjs test/thumbnail-publication.test.js
         env:
           C2PA_TEST_REQUIRED: '1'
           C2PA_TEST_TOOL: /tmp/c2patool/c2patool
