@@ -21,7 +21,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const aiActivity = require('../ai-activity');
 const model = require('../objects/model');
-const { rotateObject, rotationTransaction } = require('./rotate');
+const { rotateObject, rotationTransaction, reconcileLocalCopy } = require('./rotate');
 
 const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
 const THUMB = 256;
@@ -45,6 +45,61 @@ async function thumbnail(input, { sharp = null } = {}) {
         .jpeg({ quality: 80 })
         .toBuffer();
     return { dataUrl: `data:image/jpeg;base64,${bytes.toString('base64')}`, bytes };
+}
+
+const CONFIDENCE_LABELS = { high: 0.9, medium: 0.6, low: 0.3 };
+
+/** A finite JSON number or numeric string; null/empty/booleans/arrays are malformed, not zero. */
+function finiteNumber(value) {
+    if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+    if (typeof value !== 'string') return null;
+    const text = value.trim();
+    if (!text) return null;
+    const n = Number(text);
+    return Number.isFinite(n) ? n : null;
+}
+
+/** A clockwise quarter-turn answer: 0/90/180/270, or its degrees/quarter_turns/unit aliases. */
+function parseRotation(value) {
+    let n = null;
+    if (typeof value === 'number') n = Number.isFinite(value) ? value : null;
+    else if (typeof value === 'string') {
+        const match = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(?:°|deg(?:rees?)?)?$/i.exec(value.trim());
+        if (match) n = Number(match[1]);
+    }
+    if (n == null || !Number.isFinite(n)) return null;
+    const quarters = n / 90;
+    if (Math.abs(quarters - Math.round(quarters)) > 1e-9) return null;
+    return ((Math.round(quarters) % 4) + 4) % 4 * 90;
+}
+
+function parseQuarterTurns(value) {
+    if (typeof value !== 'number' && typeof value !== 'string') return null;
+    const n = finiteNumber(value);
+    if (n == null || !Number.isInteger(n)) return null;
+    return ((n % 4) + 4) % 4 * 90;
+}
+
+/** Confidence in [0,1], preserving genuine zero and the high/medium/low aliases. */
+function parseConfidence(value) {
+    if (typeof value === 'string') {
+        const label = value.trim().toLowerCase();
+        if (Object.prototype.hasOwnProperty.call(CONFIDENCE_LABELS, label)) return CONFIDENCE_LABELS[label];
+    }
+    const n = finiteNumber(value);
+    if (n == null || n < 0 || n > 1) return null;
+    return n;
+}
+
+function parseOrientationAnswer(body) {
+    const b = body && typeof body === 'object' ? body : {};
+    let rotation = null;
+    if (b.rotation != null) rotation = parseRotation(b.rotation);
+    else if (b.degrees != null) rotation = parseRotation(b.degrees);
+    else if (b.quarter_turns != null) rotation = parseQuarterTurns(b.quarter_turns);
+    const confidence = parseConfidence(b.confidence);
+    const threshold = parseConfidence(b.setting && typeof b.setting === 'object' ? b.setting.confidence : null);
+    return { rotation, confidence, threshold };
 }
 
 /** The material source state a model answer is committed against (visibility is checked separately). */
@@ -111,6 +166,28 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
 
     async function lockedCurrent(id) {
         return await rawDb().prepare('SELECT * FROM media_objects WHERE id = ? FOR UPDATE').get(id);
+    }
+
+    /**
+     * Restore a committed generation left under an uncommitted sibling before this look reads
+     * its bytes. If the row moved while waiting for the lock, the look is stale.
+     */
+    async function ensureCommittedFile(source, file) {
+        const expected = source && source.content_hash ? String(source.content_hash) : null;
+        if (!expected || !file) return true;
+        let actual;
+        try { actual = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'); } catch { return true; }
+        if (actual === expected) return true;
+        let moved = false;
+        let restored = false;
+        await rawDb().tx(async () => {
+            const current = await lockedCurrent(source.id);
+            if (!current || objectRevision(current) !== objectRevision(source)) { moved = true; return; }
+            const liveFile = await localFile(current);
+            if (!liveFile) { moved = true; return; }
+            restored = await reconcileLocalCopy(liveFile, expected);
+        });
+        return !moved && restored;
     }
 
     /** Apply a metadata change only when the locked row still matches `source`; null means it moved. */
@@ -185,6 +262,7 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
         if (clock.now() - lastOffAt < OFF_TTL_MS) return { scanned: false, reason: 'off' };
         // Bind the bytes actually analyzed to this revision: a manual turn or file rewrite while the model
         // answers changes both the row revision and the bytes, so the stale answer cannot be published.
+        if (!await ensureCommittedFile(source, file)) return { scanned: false, reason: 'stale' };
         let inputBytes;
         let analyzedHash;
         try {
@@ -210,26 +288,27 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
         if (answer.status === 429) return { scanned: false, reason: 'budget' };
         if (!answer.body || answer.body.method === 'off') { lastOffAt = clock.now(); return { scanned: false, reason: 'off' }; }
         if (!answer.body.answered) return { scanned: true, status: 'unavailable', turned: false };
-        const rotation = Number(answer.body.rotation);
-        const confidence = Number(answer.body.confidence);
-        const threshold = Number(answer.body.setting && answer.body.setting.confidence);
+        const { rotation, confidence, threshold } = parseOrientationAnswer(answer.body);
         const answerAt = clock.now();
         const ranAt = new Date(answerAt).toISOString();
+        const cost = finiteNumber(answer.body.cost_usd);
         const attempted = {
             orientation_checked_at: ranAt,
             orientation_model_rotation: rotation,
             orientation_model_confidence: confidence,
             orientation_model: answer.body.model || null,
             orientation_receipt: answer.body.receipt_id || null,
-            orientation_cost_usd: answer.body.cost_usd == null ? null : Number(answer.body.cost_usd),
+            orientation_cost_usd: cost == null ? null : cost,
         };
-        if (![0, 90, 180, 270].includes(rotation) || !Number.isFinite(confidence)) {
+        if (rotation == null || confidence == null) {
             let stale = false;
             await inTx(async () => {
                 const current = await lockedCurrent(source.id);
                 if (!current || objectRevision(current) !== sourceRevision) { stale = true; return; }
                 const liveFile = await localFile(current);
-                if (!liveFile || crypto.createHash('sha256').update(fs.readFileSync(liveFile)).digest('hex') !== analyzedHash) { stale = true; return; }
+                if (!liveFile) { stale = true; return; }
+                if (current.content_hash && !await reconcileLocalCopy(liveFile, String(current.content_hash))) { stale = true; return; }
+                if (crypto.createHash('sha256').update(fs.readFileSync(liveFile)).digest('hex') !== analyzedHash) { stale = true; return; }
                 const curMd = model.parseJson(current.metadata, {});
                 await model.updateObject(current.id, {
                     metadata: { ...curMd, ...attempted, orientation_status: 'orientation unknown', orientation_reason: 'model answer unusable' },
@@ -245,7 +324,9 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
             const current = await lockedCurrent(source.id);
             if (!current || objectRevision(current) !== sourceRevision) { outcome = { stale: true }; return; }
             const liveFile = await localFile(current);
-            if (!liveFile || crypto.createHash('sha256').update(fs.readFileSync(liveFile)).digest('hex') !== analyzedHash) { outcome = { stale: true }; return; }
+            if (!liveFile) { outcome = { stale: true }; return; }
+            if (current.content_hash && !await reconcileLocalCopy(liveFile, String(current.content_hash))) { outcome = { stale: true }; return; }
+            if (crypto.createHash('sha256').update(fs.readFileSync(liveFile)).digest('hex') !== analyzedHash) { outcome = { stale: true }; return; }
             const curMd = model.parseJson(current.metadata, {});
             const commitEligible = dispatchEligible && await aiActivity.isEligibleActivity(raw, current).catch(() => false);
             if (rotation !== 0 && Number.isFinite(threshold) && confidence >= threshold) {
@@ -280,4 +361,4 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
     return { enabled, detect };
 }
 
-module.exports = { createDetector, thumbnail, objectRevision };
+module.exports = { createDetector, thumbnail, objectRevision, parseOrientationAnswer };

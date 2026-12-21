@@ -68,7 +68,72 @@ const sharp = require('sharp');
         assert.strictEqual(lowMd.orientation_model_confidence, 0.4);
         const untouched = await sharp(b.key).metadata();
         assert.deepStrictEqual([untouched.width, untouched.height], [30, 20]);
-        console.log('image orientation detector: 256 px ask, confidence gate, receipt kept');
+
+        // Malformed answers are rejected before coercion: null/empty/missing rotation and null confidence
+        // must not become a genuine upright zero or a zero-confidence observation.
+        for (const [label, bad] of [
+            ['missing rotation', { confidence: 0.9 }],
+            ['null rotation', { rotation: null, confidence: 0.9 }],
+            ['empty rotation', { rotation: '', confidence: 0.9 }],
+            ['non-numeric rotation', { rotation: 'not a turn', confidence: 0.9 }],
+            ['45 degree rotation', { rotation: 45, confidence: 0.9 }],
+            ['missing confidence', { rotation: 90 }],
+            ['null confidence', { rotation: 90, confidence: null }],
+            ['empty confidence', { rotation: 90, confidence: '' }],
+            ['non-numeric confidence', { rotation: 90, confidence: 'very' }],
+            ['out-of-range confidence', { rotation: 90, confidence: 1.5 }],
+        ]) {
+            answer = bad;
+            const pic = await picture();
+            const before = sha(fs.readFileSync(pic.key));
+            const out = await detector.detect(pic.obj);
+            assert.deepStrictEqual([out.status, out.turned, out.rotation, out.confidence], ['unreadable', false, null, null], label);
+            assert.strictEqual(sha(fs.readFileSync(pic.key)), before, `${label}: pixels untouched`);
+            const md = model.parseJson((await model.getObject(pic.id)).metadata, {});
+            assert.strictEqual(md.orientation_reason, 'model answer unusable', label);
+            assert.strictEqual(md.orientation_status, 'orientation unknown', label);
+            if (bad.rotation == null || bad.rotation === '' || typeof bad.rotation !== 'number') {
+                assert.strictEqual(md.orientation_model_rotation, null, `${label}: malformed rotation is not zero`);
+            }
+            if (bad.confidence == null || bad.confidence === '' || typeof bad.confidence !== 'number') {
+                assert.strictEqual(md.orientation_model_confidence, null, `${label}: malformed confidence is not zero`);
+            }
+        }
+
+        // Genuine zero rotation, genuine zero/low confidence and supported aliases remain usable.
+        answer = { rotation: 0, confidence: 0.9 };
+        const upright = await picture();
+        const uprightOut = await detector.detect(upright.obj);
+        assert.deepStrictEqual([uprightOut.status, uprightOut.turned, uprightOut.rotation], ['upright', false, 0]);
+        const uprightMd = model.parseJson((await model.getObject(upright.id)).metadata, {});
+        assert.deepStrictEqual([uprightMd.orientation_status, uprightMd.orientation_model_rotation, uprightMd.orientation_model_confidence],
+            ['orientation checked', 0, 0.9]);
+        assert.deepStrictEqual(await sharp(upright.key).metadata().then((m) => [m.width, m.height]), [30, 20]);
+
+        answer = { rotation: 180, confidence: 0 };
+        const zeroConf = await picture();
+        const zeroConfOut = await detector.detect(zeroConf.obj);
+        assert.deepStrictEqual([zeroConfOut.status, zeroConfOut.turned, zeroConfOut.confidence], ['below_confidence', false, 0]);
+        const zeroConfMd = model.parseJson((await model.getObject(zeroConf.id)).metadata, {});
+        assert.strictEqual(zeroConfMd.orientation_model_confidence, 0);
+        assert.strictEqual(zeroConfMd.orientation_status, 'orientation unknown');
+
+        for (const [label, alias, expectedRotation, expectedConfidence] of [
+            ['degrees + high label', { degrees: 90, confidence: 'high' }, 90, 0.9],
+            ['quarter_turns alias', { quarter_turns: 1, confidence: 0.9 }, 90, 0.9],
+            ['unit string + numeric string', { rotation: '90 degrees', confidence: '0.9' }, 90, 0.9],
+            ['null rotation falls back to degrees', { rotation: null, degrees: 90, confidence: 0.9 }, 90, 0.9],
+        ]) {
+            answer = alias;
+            const pic = await picture();
+            const out = await detector.detect(pic.obj);
+            assert.deepStrictEqual([out.status, out.turned, out.rotation, out.confidence], ['turned', true, expectedRotation, expectedConfidence], label);
+            const md = model.parseJson((await model.getObject(pic.id)).metadata, {});
+            assert.deepStrictEqual([md.orientation_model_rotation, md.orientation_model_confidence], [expectedRotation, expectedConfidence], label);
+            const turned = await sharp(pic.key).metadata();
+            assert.deepStrictEqual([turned.width, turned.height], [20, 30], label);
+        }
+        console.log('image orientation detector: 256 px ask, confidence gate, receipt kept; malformed rejected; zero/low/aliases preserved');
     } finally {
         await db.close().catch(() => {});
         fs.rmSync(tmp, { recursive: true, force: true });

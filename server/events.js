@@ -63,33 +63,76 @@ let pruneTimer = null;
 let drainTimer = null;
 const stats = { queued: 0, lastError: null };
 
+const RETRYABLE_EVENT_STATUSES = new Set([401, 408, 409, 425, 429]);
+
+/** Mirrors openvibe-sdk/events outbox isPermanent: only Events refusing the envelope is terminal. */
+function isPermanentEventRejection(err) {
+    const status = err && err.status;
+    if (err && typeof err.url === 'string' && /\/oauth\/token(\?|$)/.test(err.url)) return false;
+    if (status === 409 && err.code === 'events.loop_detected') return true;
+    return Number.isInteger(status) && status >= 400 && status < 500 && !RETRYABLE_EVENT_STATUSES.has(status);
+}
+
 /**
- * The activity lane sends exactly one envelope per claim. Check its full bound state at
- * the HTTP handoff, after token resolution, with no subsequent lookups before fetch.
- * Definitive withdrawal settles that row without publishing; a read error retries only it.
+ * The activity lane sends one envelope per claim; check its full bound state at the HTTP
+ * handoff, after token resolution, with no subsequent lookups before fetch. Definitive
+ * withdrawal settles that row without publishing; a read error retries only it. Anything
+ * that is not an activity Events POST is unrelated traffic and passes straight through.
  */
 function handoffActivityFetch(raw, baseFetch) {
     return async (url, opts = {}) => {
-        if (opts.method !== 'POST' || !/\/api\/v1\/events$/.test(String(url))) {
-            throw new Error('Unexpected activity relay request');
+        const requestUrl = String(url);
+        const method = String((opts && opts.method) || 'GET').toUpperCase();
+        if (method !== 'POST' || !/\/api\/v1\/events(?:\?|$)/.test(requestUrl) || typeof (opts && opts.body) !== 'string') {
+            return await baseFetch(url, opts);
         }
-        const env = JSON.parse(opts.body);
-        if (env?.event_type !== 'ai.activity') throw new Error('Expected one activity envelope');
-        const binding = await raw.prepare('SELECT object_id FROM media_ai_activity_bindings WHERE event_id = ?').get(env.event_id);
-        if (!binding || !await require('./ai-activity').eligibilityState(raw, binding.object_id)) {
-            return Response.json({ event_id: env.event_id, duplicate: true, cursor: null });
+        let parsed;
+        try { parsed = JSON.parse(opts.body); } catch { return await baseFetch(url, opts); }
+        const many = parsed && Array.isArray(parsed.events);
+        const envs = many ? parsed.events : [parsed];
+        if (!envs.some((env) => env && env.event_type === 'ai.activity')) return await baseFetch(url, opts);
+        const kept = [];
+        let dropped = false;
+        for (const env of envs) {
+            if (!env || env.event_type !== 'ai.activity') { kept.push(env); continue; }
+            const binding = await raw.prepare('SELECT object_id FROM media_ai_activity_bindings WHERE event_id = ?').get(env.event_id);
+            if (binding && await require('./ai-activity').eligibilityState(raw, binding.object_id)) kept.push(env);
+            else dropped = true;
         }
-        return baseFetch(url, opts);
+        if (!kept.length) {
+            const result = many ? { results: [] } : { event_id: envs[0] && envs[0].event_id, duplicate: true, cursor: null };
+            return Response.json(result);
+        }
+        if (dropped) {
+            return await baseFetch(url, { ...opts, body: JSON.stringify(many ? { ...parsed, events: kept } : kept[0]) });
+        }
+        return await baseFetch(url, opts);
     };
 }
 
 function activityEvents(raw, client) {
+    const clearBindings = async (eventIds) => {
+        for (const eventId of eventIds) {
+            await raw.prepare('DELETE FROM media_ai_activity_bindings WHERE event_id = ?').run(eventId);
+        }
+    };
     return {
         prepare: (...args) => client.prepare(...args),
         async publish(env, opts) {
-            const result = await client.publish(env, opts);
-            // Leave the binding on transient publish failures; Events deduplicates any retry.
-            await raw.prepare('DELETE FROM media_ai_activity_bindings WHERE event_id = ?').run(env.event_id);
+            const list = Array.isArray(env) ? env : [env];
+            const activityIds = list.filter((e) => e && e.event_type === 'ai.activity' && typeof e.event_id === 'string' && e.event_id)
+                .map((e) => e.event_id);
+            if (!activityIds.length) return await client.publish(env, opts);
+            let result;
+            try {
+                result = await client.publish(env, opts);
+            } catch (err) {
+                // A permanent Events refusal is terminal for the row (the outbox marks it rejected), so
+                // clear its picture binding now. Retryable failures keep the binding for the next attempt.
+                if (isPermanentEventRejection(err)) await clearBindings(activityIds);
+                throw err;
+            }
+            await clearBindings(activityIds);
             return result;
         },
     };
