@@ -78,18 +78,27 @@ const freePort = () => new Promise((resolve) => {
     } finally { await new Promise((resolve) => badServer.close(resolve)); }
 
     // Real boot with HLS + transcode flags on: the endpoint is mounted before the API and answers publicly.
+    // Loopback-only fixture: give the child an explicit minimal environment and the empty temp dir as cwd, so
+    // dotenv never loads the checkout's .env and no parent integration credentials reach startup jobs (Events,
+    // R2/B2, Network).
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-caps-'));
     const port = await freePort();
     const child = spawn(process.execPath, [path.join(__dirname, '..', 'server', 'index.js')], {
-        cwd: path.join(__dirname, '..'),
+        cwd: dir,
         env: {
-            ...process.env,
+            PATH: process.env.PATH || '/usr/bin:/bin',
             PORT: String(port), HOST: '127.0.0.1', NODE_ENV: 'test', VALKEY_URL: '',
             MEDIA_PGLITE_DIR: path.join(dir, 'pglite'), DATABASE_URL: '', DATABASE_DIRECT_URL: '',
+            MEDIA_DATA_DIR: path.join(dir, 'data'),
             VOD_PATH: path.join(dir, 'vods'), CLIPS_PATH: path.join(dir, 'clips'), FILES_PATH: path.join(dir, 'files'),
             THUMBNAILS_PATH: path.join(dir, 'thumbnails'), PASTES_PATH: path.join(dir, 'pastes'), OBJECTS_PATH: path.join(dir, 'objects'),
-            MEDIA_JOBS_ENABLED: 'off', MEDIA_HLS_ENABLED: '1', MEDIA_CMAF_TRANSCODE: '1', MEDIA_RENDITIONS: '0',
+            ASSETS_PATH: path.join(dir, 'assets'), ATTACHMENTS_PATH: path.join(dir, 'attachments'),
+            MEDIA_JOBS_ENABLED: 'off', MEDIA_VERIFY_ENABLED: 'off', MEDIA_OWNER_SUBJECT_SYNC: 'off',
+            MEDIA_HLS_ENABLED: '1', MEDIA_CMAF_TRANSCODE: '1', MEDIA_RENDITIONS: '0',
             MEDIA_S3_HOSTS: 's3.openvibe.media', MEDIA_S3_KEY_SECRET: '',
+            EVENTS_URL: '', EVENTS_PUBLISH: 'off', OV_OAUTH_CLIENT_SECRET: '', MEDIA_INBOUND_EVENTS_SECRET: '',
+            MEDIA_B2_ENDPOINT: '', MEDIA_B2_BUCKET: '', MEDIA_R2_ENDPOINT: '', MEDIA_R2_BUCKET: '',
+            MEDIA_R2_ACCESS_KEY_ID: '', MEDIA_R2_SECRET_ACCESS_KEY: '',
         },
         stdio: ['ignore', 'ignore', 'pipe'],
     });
