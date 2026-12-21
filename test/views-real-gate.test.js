@@ -361,6 +361,82 @@ const http = require('http');
         }
     }
 
+    // ── The write side, mounted (the review's follow-up) ──
+    // Two kinds of write answer, and the rule is one. The answers that are id-only - a VOD is created, a recording is
+    // finalized, a clip's create answers the clip it reused - carry no number at all: there is nothing to gate and
+    // nothing to keep out of a shared cache. Not even the one caller that may read the creator's numbers gets one
+    // from them, because there is none to give.
+    // The fixture rows carry explicit ids, so the sequences are behind them: a created row would collide with one.
+    await raw.prepare("SELECT setval(pg_get_serial_sequence('vods', 'id'), (SELECT MAX(id) FROM vods))").run();
+    await raw.prepare("SELECT setval(pg_get_serial_sequence('clips', 'id'), (SELECT MAX(id) FROM clips))").run();
+
+    await check('a VOD is created with its id and nothing else', async () => {
+        const r = await post('/vods', appKey, { title: 'A new recording' });
+        assert.strictEqual(r.status, 201, r.text.slice(0, 200));
+        assert.deepStrictEqual(Object.keys(r.json), ['id'], 'the answer is the id and nothing else');
+        assert.strictEqual(r.json.unique_views, undefined, 'no distinct-visitor count');
+        assert.strictEqual(r.json.counts, undefined, 'no counts');
+        assert.ok(!/no-store/.test(r.headers.get('cache-control') || ''), 'nothing to hide, so the answer may be cached');
+    });
+
+    await check('the create answers no count to the caller who may read the creator\'s numbers either', async () => {
+        const r = await post('/vods?real=1', { authorization: 'Bearer ' + svcToken() }, { title: 'A recording by a service' });
+        assert.strictEqual(r.status, 201, r.text.slice(0, 200));
+        assert.deepStrictEqual(Object.keys(r.json), ['id'], 'the answer is the id and nothing else');
+        assert.strictEqual(r.json.unique_views, undefined, 'no distinct-visitor count');
+        assert.strictEqual(r.json.counts, undefined, 'no counts');
+    });
+
+    await check('the finalize of a recording still running answers an id and a status', async () => {
+        // The recorder's own map says the VOD is being recorded, so the finalize stops the recorder and answers
+        // instead of running the whole remux-and-probe pipeline. The answer is id-only: no count, nothing to gate.
+        const recorder = require('../server/vod/recorder');
+        for (const alias of ['complete', 'finalize']) {
+            const made = await post('/vods', appKey, { title: 'A recording to finalize' });
+            assert.strictEqual(made.status, 201, made.text.slice(0, 200));
+            const id = made.json.id;
+            recorder.activeRecordings.set(id, { filePath: '' });
+            const r = await post('/vods/' + id + '/' + alias, appKey);
+            recorder.activeRecordings.delete(id);
+            assert.strictEqual(r.status, 202, r.text.slice(0, 200));
+            assert.deepStrictEqual(Object.keys(r.json).sort(), ['id', 'status'], 'the answer is the id and the status');
+            assert.strictEqual(r.json.unique_views, undefined, 'no distinct-visitor count');
+            assert.strictEqual(r.json.counts, undefined, 'no counts');
+            assert.ok(!/no-store/.test(r.headers.get('cache-control') || ''), 'nothing to hide, so the answer may be cached');
+        }
+    });
+
+    await check('the clip create that reuses a clip answers an id and a status', async () => {
+        // The window is the one the fixture's clip already covers, so the create answers the clip it reused.
+        const body = { vod_id: 1, start_s: 0, end_s: 1 };
+        for (const [callerName, headers] of [['the app key', () => appKey], ['a first-party service', () => ({ authorization: 'Bearer ' + svcToken() })]]) {
+            const r = await post('/clips?real=1', headers(), body);
+            assert.strictEqual(r.status, 200, r.text.slice(0, 200));
+            assert.deepStrictEqual(Object.keys(r.json).sort(), ['deduplicated', 'id', 'status'], 'the answer is the id and the status');
+            assert.strictEqual(r.json.unique_views, undefined, 'no distinct-visitor count for ' + callerName);
+            assert.strictEqual(r.json.counts, undefined, 'no counts for ' + callerName);
+            assert.ok(!/no-store/.test(r.headers.get('cache-control') || ''), 'nothing to hide, so the answer may be cached');
+        }
+    });
+
+    await check('the clip create that makes a clip gives the count to the one caller that may read it', async () => {
+        // The fixture's virtual clip is moved out of the way, so this create makes a clip instead of reusing one.
+        await raw.prepare('UPDATE clips SET start_time = 100, end_time = 130, duration_seconds = 30 WHERE id = 11').run();
+        const r = await post('/clips?real=1', { authorization: 'Bearer ' + svcToken() }, { vod_id: 1, start_s: 2, end_s: 3 });
+        assert.strictEqual(r.status, 201, r.text.slice(0, 200));
+        assert.ok(r.json.id, 'the clip is there');
+        assert.ok(r.json.unique_views !== undefined, 'the distinct-visitor count is there for the one caller that may read it');
+        assert.match(r.headers.get('cache-control') || '', /private/, 'the answer is private');
+        assert.match(r.headers.get('cache-control') || '', /no-store/, 'and is not stored');
+    });
+
+    await check('the write routes refuse a caller with no key', async () => {
+        for (const p of ['/vods', '/clips']) {
+            const r = await post(p, {}, { vod_id: 1, start_s: 0, end_s: 1 });
+            assert.ok(r.status === 401 || r.status === 403, p + ' is refused without a key (' + r.status + ')');
+        }
+    });
+
     await new Promise((r) => server.close(r));
     if (failures) { console.error('\n' + failures + ' check(s) failed'); process.exit(1); }
     console.log('media views real gate: ok');
