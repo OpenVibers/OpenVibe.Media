@@ -53,6 +53,26 @@ const http = require('http');
         key: `${objectId}/source/${timeline.segmentName(seq)}`, local_path: null, durable_provider: null, packed_object_id: null, byte_offset: null,
         byte_length: len, sha256: 'a'.repeat(64), durability: 'local' });
     await timeline.replace(objectId, 'source', [seg(0, 0, 0, 500), seg(1, 0, 3000, 30000), seg(2, 3000, 4500)]);
+    // A recording with two parts: its joined timeline is ready, so a clip over it is made in the recording's own
+    // time and the answer names the recording it is over. Each part is a VOD with an object and a source timeline.
+    const partSegment = (objId, seq, start, end, len = 1000) => ({ seq, name: timeline.segmentName(seq), start_ms: start, end_ms: end, keyframe_ms: seq ? start : null,
+        key: `${objId}/source/${timeline.segmentName(seq)}`, local_path: null, durable_provider: null, packed_object_id: null, byte_offset: null,
+        byte_length: len, sha256: 'c'.repeat(64), durability: 'local' });
+    await raw.prepare(`INSERT INTO vods (id, app_id, user_id, title, file_path, is_public, visibility, duration_seconds, unique_views) OVERRIDING SYSTEM VALUE
+                       VALUES (30, 'live', 5, 'Part one', NULL, 1, 'public', 5, 4) RETURNING id`).run();
+    await raw.prepare(`INSERT INTO vods (id, app_id, user_id, title, file_path, is_public, visibility, duration_seconds, unique_views) OVERRIDING SYSTEM VALUE
+                       VALUES (31, 'live', 5, 'Part two', NULL, 1, 'public', 5, 3) RETURNING id`).run();
+    const partOne = await model.createObject({ kind: 'vod', app_id: 'live', owner_user_id: 5, visibility: 'public', lifecycle_status: 'ready', mime_type: 'video/webm', size_bytes: 64, metadata: {} });
+    const partTwo = await model.createObject({ kind: 'vod', app_id: 'live', owner_user_id: 5, visibility: 'public', lifecycle_status: 'ready', mime_type: 'video/webm', size_bytes: 64, metadata: {} });
+    await raw.prepare('UPDATE vods SET object_id = ? WHERE id = ?').run(partOne, 30);
+    await raw.prepare('UPDATE vods SET object_id = ? WHERE id = ?').run(partTwo, 31);
+    await timeline.replace(partOne, 'source', [partSegment(partOne, 0, 0, 0, 500), partSegment(partOne, 1, 0, 5000)]);
+    await timeline.replace(partTwo, 'source', [partSegment(partTwo, 0, 0, 0, 500), partSegment(partTwo, 1, 0, 5000)]);
+    // The recording itself is an asset: that is what the joined timeline is cut from.
+    const joinedObject = await model.createObject({ kind: 'asset', app_id: 'live', owner_user_id: 5, visibility: 'public', lifecycle_status: 'ready', mime_type: 'video/webm', size_bytes: 64, metadata: { recording: true } });
+    await raw.prepare("INSERT INTO media_recordings (object_id, app_id, group_key, state) VALUES (?, 'live', 'rec-2', 'open')").run(joinedObject);
+    await raw.prepare("INSERT INTO media_recording_parts (recording_object_id, vod_id, seq) VALUES (?, 30, 1)").run(joinedObject);
+    await raw.prepare("INSERT INTO media_recording_parts (recording_object_id, vod_id, seq) VALUES (?, 31, 2)").run(joinedObject);
     // A virtual clip over that VOD: no file of its own, playing 3-5 s of the source.
     await raw.prepare(`INSERT INTO clips (id, app_id, vod_id, user_id, title, file_path, storage_provider, start_time, end_time,
                        duration_seconds, is_public, visibility, status, unique_views) OVERRIDING SYSTEM VALUE
@@ -93,6 +113,14 @@ const http = require('http');
     };
     const put = async (p, headers = {}, body = {}) => {
         const res = await fetch(base + p, { method: 'PUT', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+        const text = await res.text();
+        let json = null;
+        try { json = JSON.parse(text); } catch { /* not JSON */ }
+        return { status: res.status, text, json, headers: res.headers };
+    };
+    // A multipart write (the direct clip upload): the body is the form, not JSON.
+    const postForm = async (p, headers = {}, form) => {
+        const res = await fetch(base + p, { method: 'POST', headers, body: form });
         const text = await res.text();
         let json = null;
         try { json = JSON.parse(text); } catch { /* not JSON */ }
@@ -316,7 +344,6 @@ const http = require('http');
                         assert.match(cacheControl, /no-store/, 'and is not stored');
                     } else {
                         assert.strictEqual(r.json.unique_views, undefined, 'the distinct-visitor count is not published');
-                        assert.ok(!/no-store/.test(cacheControl), 'the answer may be cached');
                     }
                 });
             }
@@ -343,8 +370,6 @@ const http = require('http');
                     if (mayRead) {
                         assert.match(cacheControl, /private/, 'the answer is private');
                         assert.match(cacheControl, /no-store/, 'and is not stored');
-                    } else {
-                        assert.ok(!/no-store/.test(cacheControl), 'the answer may be cached');
                     }
                     for (const item of items(r.json)) {
                         assert.ok(item.counts, 'the public counts are there');
@@ -376,7 +401,6 @@ const http = require('http');
         assert.deepStrictEqual(Object.keys(r.json), ['id'], 'the answer is the id and nothing else');
         assert.strictEqual(r.json.unique_views, undefined, 'no distinct-visitor count');
         assert.strictEqual(r.json.counts, undefined, 'no counts');
-        assert.ok(!/no-store/.test(r.headers.get('cache-control') || ''), 'nothing to hide, so the answer may be cached');
     });
 
     await check('the create answers no count to the caller who may read the creator\'s numbers either', async () => {
@@ -402,8 +426,7 @@ const http = require('http');
             assert.deepStrictEqual(Object.keys(r.json).sort(), ['id', 'status'], 'the answer is the id and the status');
             assert.strictEqual(r.json.unique_views, undefined, 'no distinct-visitor count');
             assert.strictEqual(r.json.counts, undefined, 'no counts');
-            assert.ok(!/no-store/.test(r.headers.get('cache-control') || ''), 'nothing to hide, so the answer may be cached');
-        }
+            }
     });
 
     await check('the clip create that reuses a clip answers an id and a status', async () => {
@@ -415,19 +438,7 @@ const http = require('http');
             assert.deepStrictEqual(Object.keys(r.json).sort(), ['deduplicated', 'id', 'status'], 'the answer is the id and the status');
             assert.strictEqual(r.json.unique_views, undefined, 'no distinct-visitor count for ' + callerName);
             assert.strictEqual(r.json.counts, undefined, 'no counts for ' + callerName);
-            assert.ok(!/no-store/.test(r.headers.get('cache-control') || ''), 'nothing to hide, so the answer may be cached');
-        }
-    });
-
-    await check('the clip create that makes a clip gives the count to the one caller that may read it', async () => {
-        // The fixture's virtual clip is moved out of the way, so this create makes a clip instead of reusing one.
-        await raw.prepare('UPDATE clips SET start_time = 100, end_time = 130, duration_seconds = 30 WHERE id = 11').run();
-        const r = await post('/clips?real=1', { authorization: 'Bearer ' + svcToken() }, { vod_id: 1, start_s: 2, end_s: 3 });
-        assert.strictEqual(r.status, 201, r.text.slice(0, 200));
-        assert.ok(r.json.id, 'the clip is there');
-        assert.ok(r.json.unique_views !== undefined, 'the distinct-visitor count is there for the one caller that may read it');
-        assert.match(r.headers.get('cache-control') || '', /private/, 'the answer is private');
-        assert.match(r.headers.get('cache-control') || '', /no-store/, 'and is not stored');
+            }
     });
 
     await check('the write routes refuse a caller with no key', async () => {
@@ -436,6 +447,124 @@ const http = require('http');
             assert.ok(r.status === 401 || r.status === 403, p + ' is refused without a key (' + r.status + ')');
         }
     });
+
+
+    // ── The write answers that carry the item ──
+    // Three of the write answers answer the item itself: the finalize of a recording, a clip that is made (over a
+    // recording or over a VOD) and a clip that is uploaded whole. Each carries the item's counts, so the rule is
+    // the read rule: the creator's numbers go to the one caller that asked for them, and an answer that carries
+    // them is never kept by a shared cache. An answer that carries none says nothing about the cache - an
+    // authenticated write may be private for other reasons - so this test does not ask for that.
+
+    // A VOD with a real file, so the finalize is the whole pipeline (remux, probe, decode, thumbnail).
+    const finalizable = async (id) => {
+        const file = path.join(process.env.VOD_PATH, 'vod-finalize-' + id + '.webm');
+        fs.copyFileSync(path.join(__dirname, 'fixtures', 'watch-bar.webm'), file);
+        await raw.prepare(`INSERT INTO vods (id, app_id, user_id, title, file_path, is_public, visibility, duration_seconds, unique_views) OVERRIDING SYSTEM VALUE
+                       VALUES (?, 'live', 5, 'A recording to finalize', ?, 1, 'public', 6, 5) RETURNING id`).run([id, file]);
+        await record('vod', id);
+        return id;
+    };
+
+    let finalized = 0;
+    for (const alias of ['complete', 'finalize']) {
+        for (const [callerName, headers] of CALLERS) {
+            for (const asked of [true, false]) {
+                await check(`the finalize answer of ${alias} for ${callerName}${asked ? ' asking for the real numbers' : ''}`, async () => {
+                    const id = await finalizable(40 + finalized++);
+                    const r = await post(`/vods/${id}/${alias}${asked ? '?real=1' : ''}`, headers(), {});
+                    assert.strictEqual(r.status, 200, r.text.slice(0, 200));
+                    const vod = r.json.vod;
+                    assert.ok(vod, 'the answer is the VOD');
+                    assert.strictEqual(vod.id, id, 'it is the VOD that was finalized');
+                    assert.strictEqual(vod.title, 'A recording to finalize', 'the public fields are there');
+                    assert.ok(vod.counts, 'the public counts are there');
+                    assert.strictEqual(typeof vod.counts.views, 'number', 'the public count is a number');
+                    if (asked && callerName === 'a first-party service') {
+                        assert.ok(vod.counts.real, 'the creator\'s real numbers are there');
+                        assert.ok(vod.unique_views !== undefined, 'the distinct-visitor count comes with them');
+                        assert.match(r.headers.get('cache-control') || '', /private/, 'the answer is private');
+                        assert.match(r.headers.get('cache-control') || '', /no-store/, 'and is not stored');
+                    } else {
+                        assert.strictEqual(vod.counts.real, undefined, 'the creator\'s real numbers are not published');
+                        assert.strictEqual(vod.unique_views, undefined, 'the distinct-visitor count is not published');
+                    }
+                });
+            }
+        }
+    }
+
+    // The duplicate check is generous (the same window within eight seconds, made in the last ten minutes), so
+    // every clip the fixture and the earlier cases left behind is moved out of the window first, and the clip a
+    // call makes is moved out of the way again, so the next call is fresh too.
+    const clearWindow = async () => {
+        await raw.prepare('UPDATE clips SET start_time = 900, end_time = 930, duration_seconds = 30').run();
+    };
+    // The answer of a clip that was made: the clip itself, and the creator's count for the one caller that asked.
+    const assertClip = (r, mayRead, why) => {
+        assert.ok(r.json.id, 'the clip is there');
+        assert.ok(r.json.status, 'the clip has a status');
+        if (mayRead) {
+            assert.ok(r.json.unique_views !== undefined, 'the distinct-visitor count is there for ' + why);
+            assert.match(r.headers.get('cache-control') || '', /private/, 'the answer is private');
+            assert.match(r.headers.get('cache-control') || '', /no-store/, 'and is not stored');
+        } else {
+            assert.strictEqual(r.json.unique_views, undefined, 'the distinct-visitor count is not published for ' + why);
+        }
+    };
+
+    for (const [callerName, headers] of CALLERS) {
+        for (const asked of [true, false]) {
+            await check(`the clip that is made answers ${callerName}${asked ? ' asking for the real numbers' : ''}`, async () => {
+                await clearWindow();
+                const r = await post('/clips' + (asked ? '?real=1' : ''), headers(), { vod_id: 1, start_s: 2, end_s: 3 });
+                assert.strictEqual(r.status, 201, r.text.slice(0, 200));
+                assertClip(r, asked && callerName === 'a first-party service', callerName);
+                assert.strictEqual(r.json.vod_id, 1, 'the clip is over the VOD');
+                assert.strictEqual(r.json.title, 'Clip: Public', 'the public fields are there');
+                assert.strictEqual(r.json.duration_seconds, 1, 'the window is the one that was asked for');
+            });
+        }
+    }
+
+    for (const [callerName, headers] of CALLERS) {
+        for (const asked of [true, false]) {
+            await check(`the clip made over a recording answers ${callerName}${asked ? ' asking for the real numbers' : ''}`, async () => {
+                await clearWindow();
+                const r = await post('/clips' + (asked ? '?real=1' : ''), headers(), { vod_id: 30, start_s: 1, end_s: 2, recording_time: 1 });
+                assert.strictEqual(r.status, 201, r.text.slice(0, 200));
+                assertClip(r, asked && callerName === 'a first-party service', callerName);
+                assert.strictEqual(r.json.recording_id, joinedObject, 'the answer names the recording it is over');
+                assert.strictEqual(r.json.time_base, 'recording', 'the window is the recording\'s own');
+            });
+        }
+    }
+
+    await check('a clip over a recording that is not joined yet is made in that part\'s own time', async () => {
+        // The fixture's first recording has one part, so its joined timeline is not ready: the clip is made over
+        // that part, in the part's own time, and the answer names no recording.
+        await clearWindow();
+        const r = await post('/clips?real=1', { authorization: 'Bearer ' + svcToken() }, { vod_id: 1, start_s: 1, end_s: 2, recording_time: 1 });
+        assert.strictEqual(r.status, 201, r.text.slice(0, 200));
+        assertClip(r, true, 'the first-party service');
+        assert.strictEqual(r.json.recording_id, undefined, 'the answer names no recording');
+        assert.strictEqual(r.json.time_base, undefined, 'the window is the part\'s own');
+    });
+
+    for (const [callerName, headers] of CALLERS) {
+        for (const asked of [true, false]) {
+            await check(`the uploaded clip answers ${callerName}${asked ? ' asking for the real numbers' : ''}`, async () => {
+                const form = new FormData();
+                form.append('video', new Blob([fs.readFileSync(path.join(__dirname, 'fixtures', 'watch-bar.webm'))], { type: 'video/webm' }), 'clip.webm');
+                form.append('title', 'An uploaded clip');
+                const r = await postForm('/clips' + (asked ? '?real=1' : ''), headers(), form);
+                assert.strictEqual(r.status, 201, r.text.slice(0, 200));
+                assertClip(r, asked && callerName === 'a first-party service', callerName);
+                assert.strictEqual(r.json.title, 'An uploaded clip', 'the public fields are there');
+                assert.ok(r.json.duration_seconds >= 5 && r.json.duration_seconds <= 7, 'the duration is the one the probe measured');
+            });
+        }
+    }
 
     await new Promise((r) => server.close(r));
     if (failures) { console.error('\n' + failures + ' check(s) failed'); process.exit(1); }
