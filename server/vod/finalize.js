@@ -41,7 +41,7 @@ function isFinalizing(vodId) {
 // `hls` selects the playlist fields: undefined = discover
 // them for this row (a single-item read), false = omit them (an event payload must never carry a signed
 // URL into the outbox), an object = the answer the list route already batched (objects/hls.discoveryMany).
-async function vodPublic(vod, { readiness = false, revision = false, hls, counts = false } = {}) {
+async function vodPublic(vod, { readiness = false, revision = false, hls, counts = false, realFor = null } = {}) {
     if (!vod) return null;
     const out = {
         unique_views: vod.unique_views || 0,
@@ -153,8 +153,11 @@ async function vodPublic(vod, { readiness = false, revision = false, hls, counts
     }
     // The one view store's numbers (server/views/unified.js): views, engaged viewers, preview share and live peak.
     // Off by default: an event payload (vod.ready) must not carry a number that is not its state change.
-    // counts: 'real' (the app asked with ?real=1, after checking its viewer is the creator or staff) adds counts.real.
-    if (counts) out.counts = await require('../views/unified').countsFor({ service: 'media', kind: 'vod', id: String(vod.id) }, { realFor: () => counts === 'real' });
+    // counts adds the public counts; counts.real is added only when the caller's reader says this item's real
+    // numbers are theirs (server/views/real.js: the creator, an admin or a first-party service). A route passes
+    // that reader; counts: 'real' is for an internal read whose caller has already been checked.
+    if (counts) out.counts = await require('../views/unified').countsFor({ service: 'media', kind: 'vod', id: String(vod.id) },
+        { realFor: typeof realFor === 'function' ? realFor : (counts === 'real' ? () => true : () => false) });
     return out;
 }
 
