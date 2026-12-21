@@ -32,18 +32,35 @@ const freePort = () => new Promise((resolve) => {
 });
 
 (async () => {
-    // Pure shape: always MP4; HLS/transcode only when their runtime flags are on; no URL or secret.
+    // Pure shape: MP4 and DVR always; HLS only when its runtime flag is on; transcode from either CMAF
+    // source transcoding or on-demand renditions (both need HLS); no URL or secret.
     assert.deepStrictEqual(capabilities({ hls: { enabled: false, transcode: false } }), {
         service: 'media', ingest: [],
-        egress: [{ tech: 'mp4', latency_class: 'standard', enabled: true }],
+        egress: [
+            { tech: 'mp4', latency_class: 'standard', enabled: true },
+            { tech: 'dvr', latency_class: 'standard', enabled: true },
+        ],
         transcode: { allowed: false, targets: [] },
-    });
-    assert.deepStrictEqual(capabilities({ hls: { enabled: true, transcode: false } }), {
+    }, 'object HLS off still advertises DVR playlists');
+    assert.deepStrictEqual(capabilities({ hls: { enabled: true, transcode: false, renditions: false } }), {
         service: 'media', ingest: [],
-        egress: [{ tech: 'mp4', latency_class: 'standard', enabled: true }, { tech: 'hls', latency_class: 'standard', enabled: true }],
+        egress: [
+            { tech: 'mp4', latency_class: 'standard', enabled: true },
+            { tech: 'hls', latency_class: 'standard', enabled: true },
+            { tech: 'dvr', latency_class: 'standard', enabled: true },
+        ],
         transcode: { allowed: false, targets: [] },
     });
-    const both = capabilities({ hls: { enabled: true, transcode: true } });
+    const renditionOnly = capabilities({ hls: { enabled: true, transcode: false, renditions: true } });
+    assert.strictEqual(valid(renditionOnly), true, 'the descriptor validates as streaming.capabilities@1');
+    assert.deepStrictEqual(renditionOnly.transcode, { allowed: true, targets: ['h264', 'aac'] },
+        'HLS + on-demand renditions can produce H.264/AAC even with CMAF source transcode off');
+    assert.deepStrictEqual(capabilities({ hls: { enabled: false, transcode: true, renditions: true } }).transcode,
+        { allowed: false, targets: [] }, 'transcode and renditions both require HLS');
+    const sourceTranscode = capabilities({ hls: { enabled: true, transcode: true, renditions: false } });
+    assert.deepStrictEqual(sourceTranscode.transcode, { allowed: true, targets: ['h264', 'aac'] },
+        'HLS + CMAF source transcoding advertises transcode without renditions');
+    const both = capabilities({ hls: { enabled: true, transcode: true, renditions: true } });
     assert.strictEqual(valid(both), true, 'the descriptor validates as streaming.capabilities@1');
     assert.deepStrictEqual(both.transcode, { allowed: true, targets: ['h264', 'aac'] });
     assert.ok(!JSON.stringify(both).includes('https://'), 'no endpoint, key or per-object URL in the descriptor');
@@ -71,7 +88,8 @@ const freePort = () => new Promise((resolve) => {
             MEDIA_PGLITE_DIR: path.join(dir, 'pglite'), DATABASE_URL: '', DATABASE_DIRECT_URL: '',
             VOD_PATH: path.join(dir, 'vods'), CLIPS_PATH: path.join(dir, 'clips'), FILES_PATH: path.join(dir, 'files'),
             THUMBNAILS_PATH: path.join(dir, 'thumbnails'), PASTES_PATH: path.join(dir, 'pastes'), OBJECTS_PATH: path.join(dir, 'objects'),
-            MEDIA_JOBS_ENABLED: 'off', MEDIA_HLS_ENABLED: '1', MEDIA_CMAF_TRANSCODE: '1',
+            MEDIA_JOBS_ENABLED: 'off', MEDIA_HLS_ENABLED: '1', MEDIA_CMAF_TRANSCODE: '1', MEDIA_RENDITIONS: '0',
+            MEDIA_S3_HOSTS: 's3.openvibe.media', MEDIA_S3_KEY_SECRET: '',
         },
         stdio: ['ignore', 'ignore', 'pipe'],
     });
@@ -98,6 +116,7 @@ const freePort = () => new Promise((resolve) => {
             egress: [
                 { tech: 'mp4', latency_class: 'standard', enabled: true },
                 { tech: 'hls', latency_class: 'standard', enabled: true },
+                { tech: 'dvr', latency_class: 'standard', enabled: true },
             ],
             transcode: { allowed: true, targets: ['h264', 'aac'] },
         });
@@ -122,14 +141,23 @@ const freePort = () => new Promise((resolve) => {
         const s3Req = (method) => new Promise((resolve, reject) => {
             const r = http.request({ hostname: '127.0.0.1', port, path: PATH, method, headers: { Host: 's3.openvibe.media' } }, (res) => {
                 const chunks = []; res.on('data', (c) => chunks.push(c));
-                res.on('end', () => resolve({ status: res.statusCode, type: res.headers['content-type'] || '', text: Buffer.concat(chunks).toString('utf8') }));
+                res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, type: res.headers['content-type'] || '', text: Buffer.concat(chunks).toString('utf8') }));
             });
             r.on('error', reject); r.end();
         });
         for (const method of ['GET', 'HEAD']) {
             const s3r = await s3Req(method);
-            assert.notStrictEqual(s3r.status, 200, `${method} on the S3 host reaches the S3 handler, not the capabilities route`);
+            assert.strictEqual(s3r.status, 503, `${method} on the pinned S3 host is answered by the S3 surface (ServiceUnavailable)`);
+            assert.match(s3r.headers['x-amz-request-id'] || '', /^[0-9A-F]{16}$/, `${method} S3 response carries its request id`);
+            assert.strictEqual(s3r.headers['cache-control'], 'private, no-store', `${method} S3 response is never cached`);
+            assert.match(s3r.headers['content-security-policy'] || '', /^sandbox/, `${method} S3 response carries the sandbox CSP`);
             assert.ok(!/\"service\":\"media\"/.test(s3r.text), `${method} on the S3 host does not return capabilities JSON`);
+            if (method === 'GET') {
+                assert.match(s3r.type, /^application\/xml/, 'GET S3 answer is XML');
+                assert.match(s3r.text, /<Code>ServiceUnavailable<\/Code>/, 'GET S3 answer is the S3 error document, not a generic 404');
+            } else {
+                assert.strictEqual(s3r.text, '', 'HEAD S3 answer has no body');
+            }
         }
         const other = await req(base, '/api/v1/streaming/not-a-route');
         assert.strictEqual(other.status, 404, 'control: an unknown path is a plain 404');

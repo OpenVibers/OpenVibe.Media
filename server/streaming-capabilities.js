@@ -3,9 +3,10 @@
 /**
  * Public streaming capability discovery for OpenVibe.Media (Streaming Core order step 8): what this server
  * serves, in the streaming.capabilities@1 shape. It is anonymous metadata only: no stream key, per-object
- * offer or access grant. Media serves direct MP4/file playback always, and HLS playlists when
- * MEDIA_HLS_ENABLED is on; when HLS is on, incompatible sources may be transcoded to H.264/AAC
- * (MEDIA_CMAF_TRANSCODE). Its RTMP pull and uploads are recording inputs, not public streaming ingest.
+ * offer or access grant. Media serves direct MP4/file playback and DVR playlists of public/unlisted in-progress
+ * recordings always, and HLS playlists when MEDIA_HLS_ENABLED is on. With HLS on, incompatible sources may be
+ * transcoded to H.264/AAC when CMAF source transcoding (MEDIA_CMAF_TRANSCODE) or on-demand renditions
+ * (MEDIA_RENDITIONS) are enabled. Its RTMP pull and uploads are recording inputs, not public streaming ingest.
  */
 const PATH = '/api/v1/streaming/capabilities';
 const REF = 'streaming.capabilities@1';
@@ -15,9 +16,12 @@ const OPTIONS_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 /** Media's viewer surface capabilities from its runtime config, not claims about any single object's codecs. */
 function capabilities(config) {
     const hlsOn = Boolean(config && config.hls && config.hls.enabled === true);
-    const transcodeOn = hlsOn && Boolean(config.hls.transcode === true);
+    const renditionsOn = hlsOn && Boolean(config && config.hls && config.hls.renditions === true);
+    const transcodeOn = hlsOn && (Boolean(config && config.hls && config.hls.transcode === true) || renditionsOn);
     const egress = [{ tech: 'mp4', latency_class: 'standard', enabled: true }];
     if (hlsOn) egress.push({ tech: 'hls', latency_class: 'standard', enabled: true });
+    // DVR playlists of public/unlisted recordings in progress do not need object HLS; they are always served.
+    egress.push({ tech: 'dvr', latency_class: 'standard', enabled: true });
     return {
         service: 'media',
         ingest: [],
