@@ -48,6 +48,14 @@ async function main() {
     const second = await make(owner);
     // The second broadcast ended deliberately: the list must say so (and why), not just its state word.
     await db.run(`UPDATE media_broadcasts SET state='ended', ended_at=?, end_reason='creator_end', changed_at=? WHERE object_id = ?`, [when, when, second]);
+    // An interrupted broadcast (rejoin window still open) and one that ended by grace expiry:
+    // the two lifecycle cases the list must distinguish without a get per row.
+    const interrupted = await make(owner);
+    const rejoinWhen = '2026-12-17T10:30:00.000Z'; // the table pins rejoin_until_at = interrupted_at + 30 minutes
+    await db.run(`UPDATE media_broadcasts SET state='interrupted', interrupted_at=?, rejoin_until_at=?, interruption_reason='network', changed_at=? WHERE object_id = ?`,
+        [when, rejoinWhen, when, interrupted]);
+    const graceEnded = await make(owner);
+    await db.run(`UPDATE media_broadcasts SET state='ended', ended_at=?, end_reason='grace_expired', changed_at=? WHERE object_id = ?`, [when, when, graceEnded]);
     const theirs = await make(other);
     const entries = [[1, 0, 4000, 'unknown'], [2, 7000, 9000, 'network']];
     const events = ['evt_' + contracts.ids.ulid(), 'evt_' + contracts.ids.ulid(), 'evt_' + contracts.ids.ulid()];
@@ -135,11 +143,23 @@ async function main() {
         assert.equal(page.broadcasts.length, 1);
         const last = await (await get('/v1/broadcasts?limit=1&before=' + page.next_before, 'owner')).json();
         assert.equal(last.broadcasts.length, 1);
-        assert.deepEqual([page, last].flatMap((p) => p.broadcasts.map((b) => b.object_id)).sort(), [first, second].sort());
-        assert.deepEqual([page, last].flatMap((p) => p.broadcasts).find((b) => b.object_id === second).lifecycle,
+        assert.deepEqual([page, last].flatMap((p) => p.broadcasts.map((b) => b.object_id)).sort(), [graceEnded, interrupted].sort());
+        const all = [];
+        for (let cursor = null, guard = 0; guard < 10; guard++) {
+            const p = await (await get('/v1/broadcasts?limit=2' + (cursor ? '&before=' + cursor : ''), 'owner')).json();
+            all.push(...p.broadcasts);
+            if (!p.next_before) break;
+            cursor = p.next_before;
+        }
+        assert.deepEqual(all.map((b) => b.object_id).sort(), [first, second, interrupted, graceEnded].sort(), 'the walk sees every owned broadcast exactly once');
+        assert.deepEqual(all.find((b) => b.object_id === second).lifecycle,
             { state: 'ended', ended_at: when, reason: 'creator_end' }, 'list items carry the same lifecycle as get (why it ended matters for joins)');
-        assert.deepEqual([page, last].flatMap((p) => p.broadcasts).find((b) => b.object_id === first).lifecycle, { state: 'live' });
-        assert.ok(!JSON.stringify([page, last]).includes(theirs));
+        assert.deepEqual(all.find((b) => b.object_id === graceEnded).lifecycle,
+            { state: 'ended', ended_at: when, reason: 'grace_expired' }, 'list items distinguish grace_expired from creator_end');
+        assert.deepEqual(all.find((b) => b.object_id === interrupted).lifecycle,
+            { state: 'interrupted', interrupted_at: when, rejoin_until_at: rejoinWhen, reason: 'network' }, 'list items carry the interrupted lifecycle with its rejoin window');
+        assert.deepEqual(all.find((b) => b.object_id === first).lifecycle, { state: 'live' });
+        assert.ok(!JSON.stringify(all).includes(theirs));
         assert.equal((await get('/v1/broadcasts?limit=51', 'owner')).status, 400);
         // Without the stable cursor secret the verified events stay dark (and are not advertised as an MCP tool).
         assert.equal((await get('/nosecret/v1/broadcasts/' + first + '/events', 'owner')).status, 503);
@@ -207,7 +227,7 @@ async function main() {
             const via = await rpc(named('list', {}), good);
             assert.equal(via.status, 200, good);
             const body = await via.json();
-            assert.deepEqual(body.result.structuredContent.broadcasts.map((b) => b.object_id).sort(), [first, second].sort());
+            assert.deepEqual(body.result.structuredContent.broadcasts.map((b) => b.object_id).sort(), [first, second, interrupted, graceEnded].sort());
         }
         const modern = modernRequest({ id: 1, ...named('parts', { object_id: first }) });
         const parts = await (await rpc(modern.body, 'owner', modern.headers)).json();
@@ -229,9 +249,9 @@ async function main() {
         assert.equal((await get(path + '/events', 'owner')).status, 404, 'hidden objects have no event history either');
         assert.equal((await get(path + '/events?cursor=' + encodeURIComponent(firstEvents.next_cursor), 'owner')).status, 404, 'a cursor cannot replay a hidden object');
         const revised = await (await rpc(named('list', {}))).json();
-        assert.deepEqual(revised.result.structuredContent.broadcasts.map((it) => it.object_id), [second]);
+        assert.deepEqual(revised.result.structuredContent.broadcasts.map((it) => it.object_id).sort(), [second, interrupted, graceEnded].sort());
         await db.run('UPDATE media_broadcasts SET dedicated_revoked_at=? WHERE object_id=?', [when, second]);
-        assert.deepEqual((await (await rpc(named('list', {}))).json()).result.structuredContent.broadcasts, []);
+        assert.deepEqual((await (await rpc(named('list', {}))).json()).result.structuredContent.broadcasts.map((it) => it.object_id).sort(), [interrupted, graceEnded].sort());
         console.log('broadcast reads: owner-only GET and MCP, verified event pages with cursor and secret, revocation, paging, sealed parts, flags and no write tools passed');
     } finally {
         server.close();
