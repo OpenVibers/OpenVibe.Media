@@ -19,6 +19,7 @@
 
 const path = require('path');
 const fs = require('fs');
+const { pipeline } = require('node:stream/promises');
 const { spawn } = require('child_process');
 const config = require('../config');
 const db = require('../db/database');
@@ -321,7 +322,7 @@ async function generateVodThumbnail(vodId, filePath, opts = {}) {
     const thumbnailVersion = opts.thumbnailVersion ?? reserveThumbnailVersion();
     const row = await db.get('SELECT is_recording, audio_only, thumbnail_url, title, user_id, object_id FROM vods WHERE id = ?', [vodId]);
     if (!row) return null;
-    if (opts.audioOnly || row.audio_only) return generateAudioThumbnail('vod', vodId, row, thumbnailVersion);
+    if (opts.audioOnly || row.audio_only) return generateAudioThumbnail('vod', vodId, row, thumbnailVersion, opts.verifyAudioSource);
     const isRecording = opts.liveEdge != null ? !!opts.liveEdge : !!row.is_recording;
     return generateFromVideo(filePath, 'vod', vodId, {
         ...(isRecording ? { liveEdge: true } : { seekPercent: 10 }), thumbnailVersion,
@@ -331,7 +332,7 @@ async function generateVodThumbnail(vodId, filePath, opts = {}) {
 
 // An audio-only recording has no frame. The avatar card and custom image use the same private
 // staging and row publication as video, including when they complete in the opposite order.
-async function generateAudioThumbnail(kind, id, row = null, version = reserveThumbnailVersion()) {
+async function generateAudioThumbnail(kind, id, row = null, version = reserveThumbnailVersion(), verifyAudioSource) {
     const table = kind === 'vod' ? 'vods' : 'clips';
     const r = row || await db.get(`SELECT title, user_id, object_id${kind === 'clip' ? ', channel_user_id' : ''} FROM ${table} WHERE id = ?`, [id]);
     if (!r) return null;
@@ -340,7 +341,7 @@ async function generateAudioThumbnail(kind, id, row = null, version = reserveThu
         userId: kind === 'clip' ? (r.channel_user_id != null ? r.channel_user_id : r.user_id) : r.user_id,
         objectId: r.object_id || null,
     });
-    return stageItemThumbnail(kind, id, buffer, version, { title: r.title || undefined, audioOnly: true });
+    return stageItemThumbnail(kind, id, buffer, version, { title: r.title || undefined, audioOnly: true, verifyAudioSource });
 }
 
 // ── Generate Clip Thumbnail (first frames) ───────────────────
@@ -350,7 +351,7 @@ async function generateClipThumbnail(clipId, filePath, opts = {}) {
     const thumbnailVersion = opts.thumbnailVersion ?? reserveThumbnailVersion();
     const row = await db.get('SELECT audio_only, thumbnail_url, title, user_id, channel_user_id, object_id FROM clips WHERE id = ?', [clipId]);
     if (!row) return null;
-    if (opts.audioOnly || row.audio_only) return generateAudioThumbnail('clip', clipId, row, thumbnailVersion);
+    if (opts.audioOnly || row.audio_only) return generateAudioThumbnail('clip', clipId, row, thumbnailVersion, opts.verifyAudioSource);
     return generateFromVideo(filePath, 'clip', clipId, {
         seekSeconds: opts.seekSeconds || 0.5, thumbnailVersion,
         publish: (file, name) => publishItemThumbnail('clip', clipId, file, name),
@@ -364,15 +365,20 @@ function storedThumbStamp(url, kind, id) {
     return Number(/^\d+/.exec(name.slice(prefix.length))?.[0] || 0);
 }
 
-async function publishItemThumbnail(kind, id, file, name, { audioOnly = false } = {}) {
+async function publishItemThumbnail(kind, id, file, name, { audioOnly = false, verifyAudioSource } = {}) {
     const table = kind === 'vod' ? 'vods' : 'clips';
     const url = `/t/${name}`;
     const stamp = storedThumbStamp(url, kind, id);
     const result = await db.withObject(kind, id, async () => {
-        const row = await db.get(`SELECT thumbnail_url FROM ${table} WHERE id = ? FOR UPDATE`, [id]);
+        const row = await db.get(`SELECT * FROM ${table} WHERE id = ? FOR UPDATE`, [id]);
         if (!row) return { current: null };
+        if (verifyAudioSource) await verifyAudioSource(row);
         const old = row.thumbnail_url;
-        if (storedThumbStamp(old, kind, id) >= stamp) return { current: old };
+        if (storedThumbStamp(old, kind, id) >= stamp) {
+            // A newer cover wins the picture, not the fact FFprobe established about this same source.
+            if (verifyAudioSource && !row.audio_only) await db.run(`UPDATE ${table} SET audio_only = TRUE WHERE id = ?`, [id]);
+            return { current: old };
+        }
         await db.run(`UPDATE ${table} SET thumbnail_url = ?${audioOnly ? ', audio_only = TRUE' : ''} WHERE id = ?`, [url, id]);
         // The update is still private to this transaction. Link the complete signed (or intentionally
         // unsigned) file before commit, without replacing bytes at any previously issued URL.
@@ -384,14 +390,14 @@ async function publishItemThumbnail(kind, id, file, name, { audioOnly = false } 
     return result.current;
 }
 
-async function stageItemThumbnail(kind, id, buffer, version, { title, audioOnly = false } = {}) {
+async function stageItemThumbnail(kind, id, buffer, version, { title, audioOnly = false, verifyAudioSource } = {}) {
     const name = `${kind}-${id}-${version}.jpg`;
     const dir = thumbnailWorkDir();
     try {
         const input = path.join(dir, name);
         fs.writeFileSync(input, buffer);
         await signJpegFile(input, title ? { title } : undefined);
-        return await publishItemThumbnail(kind, id, input, name, { audioOnly });
+        return await publishItemThumbnail(kind, id, input, name, { audioOnly, verifyAudioSource });
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -470,14 +476,32 @@ const variants = () => _variants || (_variants = require('./variants').createVar
     dir: config.thumbnails.variants.path, maxBytes: config.thumbnails.variants.maxBytes, concurrency: config.thumbnails.variants.concurrency,
 }));
 
-/** Stream one file with the thumbnail headers. */
-function sendFile(res, filePath, size, contentType, cacheControl) {
-    res.writeHead(200, { 'Content-Type': contentType, 'Content-Length': size, 'Cache-Control': cacheControl, 'X-Robots-Tag': 'noindex' });
-    const stream = fs.createReadStream(filePath);
-    const done = () => { try { stream.destroy(); } catch { /* */ } };
-    res.on('close', done); res.on('finish', done); res.on('error', done);
-    stream.on('error', () => { try { res.destroy(); } catch { /* */ } });
-    stream.pipe(res);
+/** Open before collecting metadata: live publication replaces the pathname, never the open file. */
+async function openThumbnail(filePath) {
+    let file;
+    try {
+        file = await fs.promises.open(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+        const stat = await file.stat({ bigint: true });
+        if (stat.isFile()) {
+            const opened = { file, stat };
+            file = null;
+            return opened;
+        }
+    } catch (err) {
+        if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err;
+    } finally {
+        if (file) await file.close();
+    }
+    return null;
+}
+
+/** Both headers and the payload come from the same open file, including after an atomic rename. */
+async function sendFile(req, res, { file, stat }, contentType, cacheControl) {
+    if (res.destroyed) return;
+    res.writeHead(200, { 'Content-Type': contentType, 'Content-Length': String(stat.size), 'Cache-Control': cacheControl, 'X-Robots-Tag': 'noindex' });
+    if (req.method === 'HEAD') return res.end();
+    // Start from byte zero even if a failed variant already read this handle.
+    await pipeline(file.createReadStream({ start: 0 }), res);
 }
 
 // A recording's or clip's thumbnail is named for it (vod-<id>-<time>.jpg, clip-<id>-<time>.jpg). Once the item is deleted
@@ -532,6 +556,8 @@ async function currentThumbFor(filename) {
 
 async function serveThumbnail(req, res, { noStore = false } = {}) {
     if (require('../drill').refuseBytes(res)) return;   // a restore drill serves no stored file
+    let original;
+    let derivative;
     try {
         const filename = path.basename(req.params.id || req.params.filename || ''); // prevent traversal
         const publishable = isPublishedThumbnailName(filename);
@@ -541,8 +567,8 @@ async function serveThumbnail(req, res, { noStore = false } = {}) {
         const spec = require('./variants').parse(req.query);
         if (spec && spec.error) return res.status(400).json({ error: spec.error });
 
-        const onDisk = publishable && fs.statSync(filePath, { throwIfNoEntry: false })?.isFile();
-        if (publishable && !onDisk && !noStore) {
+        if (publishable) original = await openThumbnail(filePath);
+        if (publishable && !original && !noStore) {
             const current = await currentThumbFor(filename);
             if (current) {
                 const qs = String(req.originalUrl || req.url || '').split('?')[1];
@@ -555,7 +581,7 @@ async function serveThumbnail(req, res, { noStore = false } = {}) {
                 return res.end();
             }
         }
-        if (!onDisk || await thumbnailItemGone(filename)) {
+        if (!original || await thumbnailItemGone(filename)) {
             // Return a 1x1 transparent pixel JPEG as fallback
             const pixel = Buffer.from(
                 '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AKwA=',
@@ -570,7 +596,6 @@ async function serveThumbnail(req, res, { noStore = false } = {}) {
             return res.end(pixel);
         }
 
-        const stat = fs.statSync(filePath);
         const ext = path.extname(filename).toLowerCase();
         const contentType = ext === '.png' ? 'image/png' : 'image/jpeg';
 
@@ -584,14 +609,20 @@ async function serveThumbnail(req, res, { noStore = false } = {}) {
 
         if (spec) {
             let v = null;
-            try { v = await variants().get(filePath, spec); } catch { v = null; }
-            if (v) return sendFile(res, v.file, v.size, v.type, cacheControl);
+            try {
+                v = await variants().getThumbnail(filename, original.stat, spec, () => original.file.readFile());
+                if (v) derivative = await openThumbnail(v.file);
+            } catch { /* busy, retired or unmakeable variant */ }
+            if (derivative) return await sendFile(req, res, derivative, v.type, cacheControl);
             // Busy or unmakeable: the original, cached briefly so the variant is made on a later request.
-            return sendFile(res, filePath, stat.size, contentType, noStore ? 'private, no-store' : 'public, max-age=60');
+            return await sendFile(req, res, original, contentType, noStore ? 'private, no-store' : 'public, max-age=60');
         }
-        sendFile(res, filePath, stat.size, contentType, cacheControl);
+        await sendFile(req, res, original, contentType, cacheControl);
     } catch (err) {
-        if (!res.headersSent) res.status(500).json({ error: 'Failed to serve thumbnail' });
+        if (!res.headersSent && !res.destroyed) res.status(500).json({ error: 'Failed to serve thumbnail' });
+    } finally {
+        if (derivative) await derivative.file.close();
+        if (original) await original.file.close();
     }
 }
 

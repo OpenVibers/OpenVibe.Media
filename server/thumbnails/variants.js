@@ -82,7 +82,7 @@ function createVariants({ dir, maxBytes = 512 * 1024 * 1024, concurrency = 2, qu
             try { fs.unlinkSync(path.join(dir, x.f)); total -= x.size; } catch { /* gone */ }
         }
     }
-    async function make(srcPath, key, spec, readSvg = null) {
+    async function make(srcPath, key, spec, readImage = null) {
         const file = path.join(dir, key);
         const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
         // An SVG is drawn from its bytes, never its path: from a path, librsvg resolves the drawing's relative references
@@ -90,13 +90,13 @@ function createVariants({ dir, maxBytes = 512 * 1024 * 1024, concurrency = 2, qu
         // ladder, then sized down; a drawing over SVG_MAX_BYTES is not drawn (the original answers).
         let img;
         if (spec.svg) {
-            if (!readSvg && fs.statSync(srcPath).size > SVG_MAX_BYTES) throw new Error(`an SVG over ${SVG_MAX_BYTES} bytes is not drawn`);
-            const bytes = readSvg ? await readSvg() : fs.readFileSync(srcPath);
+            if (!readImage && fs.statSync(srcPath).size > SVG_MAX_BYTES) throw new Error(`an SVG over ${SVG_MAX_BYTES} bytes is not drawn`);
+            const bytes = readImage ? await readImage() : fs.readFileSync(srcPath);
             if (!bytes) return null;
             if (!Buffer.isBuffer(bytes) || bytes.length > SVG_MAX_BYTES) throw new Error('Invalid SVG input');
             img = lib()(svgForDrawing(bytes), { density: 384, limitInputPixels: 40_000_000, failOn: 'error' }).resize({ width: spec.w, withoutEnlargement: true });
         } else {
-            img = applyExifOrientation(lib()(srcPath, { limitInputPixels: 40_000_000, failOn: 'error' })).resize({ width: spec.w, withoutEnlargement: true });
+            img = applyExifOrientation(lib()(readImage ? await readImage() : srcPath, { limitInputPixels: 40_000_000, failOn: 'error' })).resize({ width: spec.w, withoutEnlargement: true });
         }
         img = spec.fmt === 'avif' ? img.avif({ quality: 50, effort: 2 }) : spec.fmt === 'jpeg' ? img.jpeg({ quality: 80, mozjpeg: true }) : img.webp({ quality: 75 });
         await img.toFile(tmp);
@@ -133,6 +133,12 @@ function createVariants({ dir, maxBytes = 512 * 1024 * 1024, concurrency = 2, qu
             const st = fs.statSync(srcPath);
             const key = `${path.basename(srcPath)}.${Math.floor(st.mtimeMs)}.${spec.w}.${spec.fmt}${spec.svg ? '.svg' : ''}`;
             return getOrMake(key, spec, () => make(srcPath, key, spec));
+        },
+        async getThumbnail(name, st, spec, readImage) {
+            // Same-time replacements must not reuse the old variant or put newer bytes under its key.
+            const revision = `${st.dev}-${st.ino}-${st.mtimeNs}-${st.ctimeNs}-${st.size}`;
+            const key = `${name}.${revision}.${spec.w}.${spec.fmt}`;
+            return getOrMake(key, spec, () => make(null, key, spec, readImage));
         },
         async getRemoteSvg(objectId, contentHash, spec, readSvg) {
             // Object IDs are immutable, and the verified hash versions the bytes, not a URL or token.

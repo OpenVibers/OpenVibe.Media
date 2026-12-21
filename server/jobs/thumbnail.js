@@ -86,6 +86,13 @@ async function fingerprint(resolved, row) {
     }
     return `${id}:${src.kind || ''}:${provider}:${key}:${version}`;
 }
+// The old row may have acquired an object ID through normal projection (e.g. a custom cover).
+// Other changes to which media this row names invalidate a pending probe; cover and title changes do not.
+function sameMediaSource(before, after) {
+    return after && ['id', 'app_id', 'file_path', 'storage_provider', 'storage_key', 'vod_id', 'recording_object_id']
+        .every(key => before[key] === after[key]) && (!before.object_id || before.object_id === after.object_id);
+}
+
 /** The usable source for a thumbnail: the row's own file/remote copy, or a surviving part of the same recording. */
 async function resolveSource(kind, row, target, virtual) {
     if (kind === 'clip' && !virtual && row.file_path && healthOk(row) && fileUsable(row.file_path)) return { source: { kind: 'file', value: row.file_path }, row };
@@ -105,8 +112,7 @@ async function resolveSource(kind, row, target, virtual) {
     let remotePart = null;
     if (kind !== 'clip') {
         // A missing or zero-byte original (local or R2) may still have a healthy sibling part; keep looking before giving up.
-        const rows = await db.all(`SELECT v.id, v.object_id, v.app_id, v.file_path, v.file_size, v.health_status, v.storage_provider, v.storage_key, v.is_recording
-            FROM media_recording_parts p JOIN vods v ON v.id = p.vod_id
+        const rows = await db.all(`SELECT v.* FROM media_recording_parts p JOIN vods v ON v.id = p.vod_id
             WHERE p.recording_object_id = (SELECT recording_object_id FROM media_recording_parts WHERE vod_id = ?)
               AND v.app_id = ?`, [Number(target.id), target.app_id]);
         for (const v of rows) {
@@ -245,9 +251,22 @@ async function runInner(job) {
     // streamer's avatar card, made once here and stored like any thumbnail, and the row is marked audio_only. This used
     // to be a permanent `no_video` failure, which every page then asked about again (Live backed off to once a day).
     if (await thumbService.hasVideoStream(source.value) === false) {
+        const verifyAudioSource = async (current) => {
+            const changed = () => new JobError('storage_unavailable', 'The thumbnail source changed; retry with the current media', { status: 503 });
+            if (!sameMediaSource(row, current)) throw changed();
+            if (virtual || Number(sourceRow.id) !== id) {
+                const part = await db.get('SELECT * FROM vods WHERE id = ? AND app_id = ? FOR SHARE', [sourceRow.id, job.app_id]);
+                if (!sameMediaSource(sourceRow, part)) throw changed();
+                if (!virtual && !await db.get(`SELECT 1 FROM media_recording_parts a
+                    JOIN media_recording_parts b ON a.recording_object_id = b.recording_object_id
+                    WHERE a.vod_id = ? AND b.vod_id = ?`, [id, part.id])) throw changed();
+            }
+            if (source.kind === 'file' && `${Number(sourceRow.id)}:file:${fileFingerprint(source.value)}` !== failedSourceSig) throw changed();
+        };
+        const options = { audioOnly: true, thumbnailVersion, verifyAudioSource };
         const url = kind === 'vod'
-            ? await thumbService.generateVodThumbnail(id, source.value, { audioOnly: true, thumbnailVersion })
-            : await thumbService.generateClipThumbnail(id, source.value, { audioOnly: true, thumbnailVersion, ...(virtual ? { seekSeconds: (Number(row.start_time) || 0) + 0.5 } : {}) });
+            ? await thumbService.generateVodThumbnail(id, source.value, options)
+            : await thumbService.generateClipThumbnail(id, source.value, options);
         if (!url) throw generationFailed('Failed to make the audio-only picture');
         return { url, kind, id, audio_only: true };
     }
