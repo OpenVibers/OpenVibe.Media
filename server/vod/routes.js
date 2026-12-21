@@ -307,7 +307,7 @@ async function _finalizeHandler(req, res) {
             segmentPath: chunkRec && chunkRec.currentSegmentPath !== chunkRec.filePath ? chunkRec.currentSegmentPath : null,
         });
         if (!result) return res.status(409).json({ error: 'Nothing to finalize (finalization already in progress or VOD discarded)' });
-        res.json({ vod: await vodPublic(result, { readiness: true, counts: true, realFor: require('../views/real').tenantRealFor(req) }) });
+        res.json(require('../views/real').privateAnswer(res, { vod: await vodPublic(result, { readiness: true, counts: true, realFor: require('../views/real').tenantRealFor(req) }) }));
     } catch (err) {
         console.error('[VOD] Finalize error:', err.message);
         res.status(500).json({ error: 'Failed to finalize VOD' });
@@ -473,7 +473,7 @@ router.put('/:id', tenantAuth({ verb: 'write' }), async (req, res) => {
         if (visibility !== undefined || title !== undefined) await require('./recordings').syncPart(vod.id, { visibility, title });
         // Made public (or already public): its watch page and the sitemap are indexable now.
         if (visibility !== undefined) await require('../indexnow-notify').pingWatch('vod', await db.getVodById(vod.id));
-        res.json({ vod: await vodPublic(await db.getVodById(vod.id, req.appId), { readiness: true, counts: true, realFor: require('../views/real').tenantRealFor(req) }) });
+        res.json(require('../views/real').privateAnswer(res, { vod: await vodPublic(await db.getVodById(vod.id, req.appId), { readiness: true, counts: true, realFor: require('../views/real').tenantRealFor(req) }) }));
     } catch (err) {
         console.error('[VOD] Update error:', err.message);
         res.status(500).json({ error: 'Failed to update VOD' });

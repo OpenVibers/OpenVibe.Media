@@ -21,6 +21,9 @@ const http = require('http');
     process.env.OBJECTS_PATH = dir('objects');
     process.env.THUMBNAILS_PATH = dir('thumbnails');
     process.env.MEDIA_PUBLIC_URL = 'https://media.test';
+    // The in-place virtual trim (a clip with no file of its own, narrowed over the window its source plays) is only
+    // reachable with the timeline on, so the HLS tier is on for this run.
+    process.env.MEDIA_HLS_ENABLED = '1';
     // The embedded database is this run's own: the rows below are the run's, not a leftover.
     process.env.MEDIA_PGLITE_DIR = path.join(tmp, 'pglite');
     delete process.env.EVENTS_URL;
@@ -33,15 +36,27 @@ const http = require('http');
     fs.writeFileSync(vodFile, Buffer.alloc(64, 1));
     const clipFile = path.join(process.env.CLIPS_PATH, 'clip-10.webm');
     fs.writeFileSync(clipFile, Buffer.alloc(32, 2));
-    await raw.prepare(`INSERT INTO vods (id, app_id, user_id, title, file_path, is_public, visibility, duration_seconds) OVERRIDING SYSTEM VALUE
-                       VALUES (1, 'live', 5, 'Public', ?, 1, 'public', 600) RETURNING id`).run(vodFile);
-    await raw.prepare(`INSERT INTO clips (id, app_id, vod_id, user_id, title, file_path, is_public, visibility, status) OVERRIDING SYSTEM VALUE
-                       VALUES (10, 'live', 1, 5, 'Public clip', ?, 1, 'public', 'ready') RETURNING id`).run(clipFile);
+    await raw.prepare(`INSERT INTO vods (id, app_id, user_id, title, file_path, is_public, visibility, duration_seconds, unique_views) OVERRIDING SYSTEM VALUE
+                       VALUES (1, 'live', 5, 'Public', ?, 1, 'public', 600, 5) RETURNING id`).run(vodFile);
+    await raw.prepare(`INSERT INTO clips (id, app_id, vod_id, user_id, title, file_path, is_public, visibility, status, start_time, end_time, duration_seconds, unique_views) OVERRIDING SYSTEM VALUE
+                       VALUES (10, 'live', 1, 5, 'Public clip', ?, 1, 'public', 'ready', 0, 30, 30, 7) RETURNING id`).run(clipFile);
     // A recording over the VOD: the two aliases read it, and its counts are the VOD's.
     const model = require('../server/objects/model');
     const objectId = await model.createObject({ kind: 'vod', app_id: 'live', owner_user_id: 5, visibility: 'public', lifecycle_status: 'ready', mime_type: 'video/webm', size_bytes: 64, metadata: {} });
     await raw.prepare("INSERT INTO media_recordings (object_id, app_id, group_key, state) VALUES (?, 'live', 'rec-1', 'open')").run(objectId);
     await raw.prepare("INSERT INTO media_recording_parts (recording_object_id, vod_id, seq) VALUES (?, 1, 1)").run(objectId);
+    // The source's own timeline: a virtual clip (no file of its own) is trimmed in place over the window its source
+    // plays, and the segments under that window are the source's rows.
+    await raw.prepare('UPDATE vods SET object_id = ? WHERE id = 1').run(objectId);
+    const timeline = require('../server/objects/timeline');
+    const seg = (seq, start, end, len = 1000) => ({ seq, name: timeline.segmentName(seq), start_ms: start, end_ms: end, keyframe_ms: seq ? start : null,
+        key: `${objectId}/source/${timeline.segmentName(seq)}`, local_path: null, durable_provider: null, packed_object_id: null, byte_offset: null,
+        byte_length: len, sha256: 'a'.repeat(64), durability: 'local' });
+    await timeline.replace(objectId, 'source', [seg(0, 0, 0, 500), seg(1, 0, 3000, 30000), seg(2, 3000, 4500)]);
+    // A virtual clip over that VOD: no file of its own, playing 3-5 s of the source.
+    await raw.prepare(`INSERT INTO clips (id, app_id, vod_id, user_id, title, file_path, storage_provider, start_time, end_time,
+                       duration_seconds, is_public, visibility, status, unique_views) OVERRIDING SYSTEM VALUE
+                       VALUES (11, 'live', 1, 5, 'A virtual clip', NULL, 'timeline', 3, 5, 2, 1, 'public', 'ready', 9) RETURNING id`).run();
 
     // The view store's numbers, with the item's creator: these are the creator's numbers.
     const views = require('../server/views/unified');
@@ -71,6 +86,13 @@ const http = require('http');
     };
     const post = async (p, headers = {}, body = {}) => {
         const res = await fetch(base + p, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+        const text = await res.text();
+        let json = null;
+        try { json = JSON.parse(text); } catch { /* not JSON */ }
+        return { status: res.status, text, json, headers: res.headers };
+    };
+    const put = async (p, headers = {}, body = {}) => {
+        const res = await fetch(base + p, { method: 'PUT', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
         const text = await res.text();
         let json = null;
         try { json = JSON.parse(text); } catch { /* not JSON */ }
@@ -215,6 +237,129 @@ const http = require('http');
         assert.ok(service.json.counts && service.json.counts.real, 'a first-party service reads them');
         assert.match(service.headers.get('cache-control') || '', /no-store/, 'and that answer is never cached');
     });
+
+    // ── Every read path, both methods, every caller ──
+    // The rule is one: the creator's numbers (the real counts and the distinct-visitor count) go to a first-party
+    // service that asked for them, and to nobody else. A HEAD answer carries the headers a GET does, and a shared
+    // cache reads those headers, so an answer that carries a creator's number has to say so on HEAD as well.
+    const READ_PATHS = [
+        ['the VOD read', '/vods/1', true],
+        ['the VOD list', '/vods', true],
+        ['the clip read', '/clips/10', true],
+        ['the clip list', '/clips', true],
+        ['the recording by key', '/recordings/rec-1', false],
+        ['the recording by object', '/recordings/object/' + objectId, false],
+    ];
+    const CALLERS = [
+        ['a first-party service', () => ({ authorization: 'Bearer ' + svcToken() })],
+        ['a person acting for an app user', () => asUser(5)],
+        ['the app key', () => appKey],
+    ];
+    const itemsOf = (json, path) => (path === '/vods' ? json.vods || [] : path === '/clips' ? json.clips || [] : [json]);
+    for (const [pathName, path, carriesDistinct] of READ_PATHS) {
+        for (const [callerName, headers] of CALLERS) {
+            for (const asked of [true, false]) {
+                const url = asked ? path + '?real=1' : path;
+                const mayRead = asked && callerName === 'a first-party service';
+                for (const method of ['GET', 'HEAD']) {
+                    await check(`${method} ${pathName} for ${callerName}${asked ? ' asking for the real numbers' : ''}`, async () => {
+                        const res = await fetch(base + url, { method, headers: headers() });
+                        const text = await res.text();
+                        assert.strictEqual(res.status, 200, text.slice(0, 200));
+                        const cacheControl = res.headers.get('cache-control') || '';
+                        if (mayRead) {
+                            assert.match(cacheControl, /private/, 'the answer is private');
+                            assert.match(cacheControl, /no-store/, 'and is not stored');
+                        } else {
+                            assert.ok(!/no-store/.test(cacheControl), 'the answer may be cached');
+                        }
+                        if (method === 'HEAD') return;
+                        for (const item of itemsOf(JSON.parse(text), path)) {
+                            assert.ok(item.counts, 'the public counts are there');
+                            assert.strictEqual(typeof item.counts.views, 'number', 'the public count is a number');
+                            if (mayRead) {
+                                assert.ok(item.counts.real, 'the creator\'s real numbers are there');
+                                if (carriesDistinct) assert.ok(item.unique_views !== undefined, 'the distinct-visitor count comes with them');
+                            } else {
+                                assert.strictEqual(item.counts.real, undefined, 'the creator\'s real numbers are not published');
+                                if (carriesDistinct) assert.strictEqual(item.unique_views, undefined, 'the distinct-visitor count is not published');
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    // ── The two trim answers ──
+    // The whole clip (nothing changes) and the in-place virtual trim (the window it plays over the source). Both
+    // answer the clip, so both carry the distinct-visitor count, and both are answers that must not be cached.
+    const TRIMS = [
+        ['the whole clip (no change)', '/clips/10/trim', { start_s: 0, end_s: 30 }, null],
+        ['the in-place virtual trim', '/clips/11/trim', { start_s: 0, end_s: 1 }, "UPDATE clips SET start_time = 3, end_time = 5, duration_seconds = 2 WHERE id = 11"],
+        ['the re-cut answer', '/clips/11/recut', {}, "UPDATE clips SET start_time = 3, end_time = 5, duration_seconds = 2 WHERE id = 11"],
+    ];
+    for (const [trimName, trimPath, body, reset] of TRIMS) {
+        for (const [callerName, headers] of CALLERS) {
+            for (const asked of [true, false]) {
+                const url = asked ? trimPath + '?real=1' : trimPath;
+                const mayRead = asked && callerName === 'a first-party service';
+                await check(`the trim answer for ${trimName} for ${callerName}${asked ? ' asking for the real numbers' : ''}`, async () => {
+                    // The virtual trim narrows the clip's own window, so every case starts from the same fixture.
+                    if (reset) await raw.prepare(reset).run();
+                    const r = await post(url, headers(), body);
+                    assert.strictEqual(r.status, 200, r.text.slice(0, 200));
+                    const cacheControl = r.headers.get('cache-control') || '';
+                    if (mayRead) {
+                        assert.ok(r.json.unique_views !== undefined, 'the distinct-visitor count is there');
+                        assert.match(cacheControl, /private/, 'the answer is private');
+                        assert.match(cacheControl, /no-store/, 'and is not stored');
+                    } else {
+                        assert.strictEqual(r.json.unique_views, undefined, 'the distinct-visitor count is not published');
+                        assert.ok(!/no-store/.test(cacheControl), 'the answer may be cached');
+                    }
+                });
+            }
+        }
+    }
+
+
+    // ── The update answers that carry a creator's number ──
+    // An update answers the item, and the item carries the creator's numbers to a caller that may read them: such an
+    // answer is marked private and never stored, so no shared cache keeps a part of it.
+    const WRITES = [
+        ['the VOD update', '/vods/1', { title: 'Public' }, (json) => [json.vod]],
+        ['the clip update', '/clips/10', { title: 'Public clip' }, (json) => [json.clip]],
+    ];
+    for (const [writeName, writePath, body, items] of WRITES) {
+        for (const [callerName, headers] of CALLERS) {
+            for (const asked of [true, false]) {
+                const url = asked ? writePath + '?real=1' : writePath;
+                const mayRead = asked && callerName === 'a first-party service';
+                await check(`the answer of ${writeName} for ${callerName}${asked ? ' asking for the real numbers' : ''}`, async () => {
+                    const r = await put(url, headers(), body);
+                    assert.strictEqual(r.status, 200, r.text.slice(0, 200));
+                    const cacheControl = r.headers.get('cache-control') || '';
+                    if (mayRead) {
+                        assert.match(cacheControl, /private/, 'the answer is private');
+                        assert.match(cacheControl, /no-store/, 'and is not stored');
+                    } else {
+                        assert.ok(!/no-store/.test(cacheControl), 'the answer may be cached');
+                    }
+                    for (const item of items(r.json)) {
+                        assert.ok(item.counts, 'the public counts are there');
+                        if (mayRead) {
+                            assert.ok(item.counts.real, 'the creator\'s real numbers are there');
+                            assert.ok(item.unique_views !== undefined, 'the distinct-visitor count comes with them');
+                        } else {
+                            assert.strictEqual(item.counts.real, undefined, 'the creator\'s real numbers are not published');
+                            assert.strictEqual(item.unique_views, undefined, 'the distinct-visitor count is not published');
+                        }
+                    }
+                });
+            }
+        }
+    }
 
     await new Promise((r) => server.close(r));
     if (failures) { console.error('\n' + failures + ' check(s) failed'); process.exit(1); }
