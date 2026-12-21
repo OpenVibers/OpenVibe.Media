@@ -35,7 +35,6 @@ const ACTOR_SERVICE = 'media';
 const MAX_OBJECT_ID = 128;
 const OBJECT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
-const LEGACY_RE = /^legacy:[^:]+:(vod|clip):(\d+)$/;
 
 function validObjectId(objectId) {
     if (typeof objectId !== 'string') throw new TypeError('ai.activity: objectId must be a non-empty string');
@@ -96,58 +95,51 @@ function isEligibleImageObject(obj) {
     return true;
 }
 
-/**
- * Full database-backed eligibility for one already-loaded media_objects row: the row checks above, the
- * owning app exists in production (never sandbox), projected legacy VOD/clip visibility and share audience
- * are public, and neither the object nor a clip's source VOD is under an unreleased hold. `raw` is Media's
- * database handle; inside a transaction its queries run on that transaction.
- */
-async function loadedEligibility(raw, obj) {
-    if (!raw || typeof raw.prepare !== 'function' || !isEligibleImageObject(obj)) return false;
-    if (typeof obj.app_id !== 'string' || !obj.app_id) return false;
-    const app = await raw.prepare('SELECT app_id, env FROM apps WHERE app_id = ?').get(obj.app_id);
-    if (!app || (app.env != null && app.env !== 'production')) return false;
-    if (obj.legacy_ref != null && String(obj.legacy_ref).trim() !== '') {
-        const legacy = LEGACY_RE.exec(String(obj.legacy_ref));
-        if (!legacy) return false;
-        const kind = legacy[1];
-        const rid = legacy[2];
-        const table = kind === 'vod' ? 'vods' : 'clips';
-        const row = await raw.prepare(`SELECT visibility, is_public FROM ${table} WHERE id = ? AND app_id = ?`)
-            .get(Number(rid), obj.app_id);
-        if (!row) return false;
-        const visibility = row.visibility || (row.is_public ? 'public' : 'private');
-        if (visibility !== 'public') return false;
-        if (row.is_public != null && Number(row.is_public) !== 1) return false;
-        const shares = await raw.prepare('SELECT audience FROM shares WHERE service = ? AND kind = ? AND resource_id = ?')
-            .all('media', kind, rid);
-        if (shares.some((share) => share.audience !== 'public')) return false;
-    }
-    const held = await raw.prepare(`SELECT 1 AS held FROM media_holds WHERE released_at IS NULL AND (object_id = ? OR object_id IN (
-        SELECT r.to_object_id FROM media_relationships r WHERE r.from_object_id = ? AND r.relation = 'clip_of'
-        UNION SELECT v.object_id FROM clips c JOIN vods v ON v.id = c.vod_id WHERE c.object_id = ?
-    )) LIMIT 1`).get(obj.id, obj.id, obj.id);
-    if (held) return false;
-    return true;
-}
-
-/** Fail-closed boolean eligibility for callers that cannot handle a storage error. */
+/** Fail-closed eligibility for callers that cannot handle a storage error. */
 async function isEligibleActivity(raw, obj) {
-    if (!raw || typeof raw.prepare !== 'function' || !isEligibleImageObject(obj)) return false;
-    try { return await loadedEligibility(raw, obj); } catch { return false; }
+    if (!isEligibleImageObject(obj)) return false;
+    try { return await eligibilityState(raw, obj.id); } catch { return false; }
 }
 
 /**
- * Strict eligibility for the dispatch/delivery handoffs: a definitive ineligibility (withdrawn, missing,
- * held, moderated, sandbox, non-ready, bad app, ...) answers false, while a transient database read
- * failure throws so a delivery can retry instead of treating the event as withdrawn and dropping it.
+ * All authorities must agree in one database snapshot. A definitive withdrawal
+ * is false; a read failure throws so the relay keeps this row's binding and retries.
  */
 async function eligibilityState(raw, objectId) {
-    if (!raw || typeof raw.prepare !== 'function' || typeof objectId !== 'string' || !objectId) return false;
+    if (!raw || typeof raw.prepare !== 'function') return false;
     try { validObjectId(objectId); } catch { return false; }
-    const row = await raw.prepare('SELECT * FROM media_objects WHERE id = ?').get(objectId);
-    if (!row) return false;
-    return await loadedEligibility(raw, row);
+    const row = await raw.prepare(`WITH parsed AS (
+        SELECT o.*, regexp_match(o.legacy_ref, '^legacy:[^:]+:(vod|clip):([0-9]{1,19})$') AS legacy
+        FROM media_objects o WHERE o.id = ?
+    ), candidate AS (
+        SELECT p.*, CASE WHEN p.legacy[2]::numeric <= 9223372036854775807 THEN p.legacy[2]::bigint END AS legacy_id
+        FROM parsed p
+    )
+    SELECT 1 AS eligible FROM candidate o JOIN apps a ON a.app_id = o.app_id
+    WHERE o.visibility = 'public' AND o.lifecycle_status = 'ready' AND COALESCE(o.deleted_at, '') = ''
+      AND (o.review_status IS NULL OR o.review_status = 'clear')
+      AND (o.review_category IS NULL OR o.review_category = 'fine')
+      AND lower(o.mime_type) IN ('image/jpeg', 'image/png', 'image/webp')
+      AND COALESCE(a.env, 'production') = 'production'
+      AND (NULLIF(btrim(o.legacy_ref), '') IS NULL OR (
+          EXISTS (
+              SELECT 1 FROM vods v WHERE o.legacy[1] = 'vod' AND v.id = o.legacy_id
+                  AND v.app_id = o.app_id
+                  AND COALESCE(NULLIF(v.visibility, ''), CASE WHEN v.is_public = 1 THEN 'public' ELSE 'private' END) = 'public'
+                  AND (v.is_public IS NULL OR v.is_public = 1)
+              UNION ALL
+              SELECT 1 FROM clips c WHERE o.legacy[1] = 'clip' AND c.id = o.legacy_id
+                  AND c.app_id = o.app_id
+                  AND COALESCE(NULLIF(c.visibility, ''), CASE WHEN c.is_public = 1 THEN 'public' ELSE 'private' END) = 'public'
+                  AND (c.is_public IS NULL OR c.is_public = 1)
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM shares s WHERE s.service = 'media' AND s.kind = o.legacy[1]
+                  AND s.resource_id = o.legacy[2] AND s.audience <> 'public'
+          )
+      ))
+      AND NOT ${require('./db/database').heldSql('o.id')}`).get(objectId);
+    return Boolean(row);
 }
 
 /** Whether an object id still passes full eligibility right now (dispatch and delivery checks). */

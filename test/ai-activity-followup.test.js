@@ -146,9 +146,9 @@ const sharp = require('sharp');
         const sandbox = (await db.ensureProjectTenant('prj_01TESTAIFOLLOWUP00000001', 'sandbox', 1024)).app_id;
 
         // Fresh writer/relay per scenario, stopped so flush() is explicit.
-        const startOutbox = async () => {
+        const startOutbox = async (opts = {}) => {
             events._reset();
-            outbox = events.init({ eventsUrl: base, clientSecret: 's', networkUrl: base, intervalMs: 3600000 });
+            outbox = events.init({ eventsUrl: base, clientSecret: 's', networkUrl: base, intervalMs: 3600000, ...opts });
             assert.ok(outbox);
             await outbox.stop();
             return outbox;
@@ -220,6 +220,57 @@ const sharp = require('sharp');
         assert.strictEqual(accepted.length, acceptedBeforeLegacy, 'legacy share withdrawn before delivery is not delivered');
         console.log('✅ delivery rechecks all eligibility states and skips withdrawn work');
 
+        // One queued activity is withdrawn during token authorization. In the same flush another
+        // activity gets a transient storage failure, and an ordinary event must still settle.
+        const handoff = await picture();
+        const transient = await picture();
+        let startAuth, releaseAuth;
+        const authStarted = new Promise((resolve) => { startAuth = resolve; });
+        const authGate = new Promise((resolve) => { releaseAuth = resolve; });
+        await startOutbox({
+            fetchImpl: async (url, opts) => {
+                if (String(url) === base + '/oauth/token') { startAuth(); await authGate; }
+                return nativeFetch(url, opts);
+            },
+        });
+        const keepRows = await raw.tx(async () => ({
+            withdrawn: await aiActivity.recordImageActivity({ object: handoff.obj, at: nextTime() }),
+            transient: await aiActivity.recordImageActivity({ object: transient.obj, at: nextTime() }),
+            normal: await events.record('storage.recovered', null, { kind: 'local' }),
+        }));
+        assert.ok(keepRows.withdrawn && keepRows.transient && keepRows.normal);
+        const realPrepare = raw.prepare;
+        raw.prepare = (sql) => {
+            const stmt = realPrepare(sql);
+            if (!sql.includes('FROM media_ai_activity_bindings WHERE event_id')) return stmt;
+            return { ...stmt, async get(eventId) {
+                if (eventId === keepRows.transient.event_id) throw new Error('synthetic temporary activity lookup failure');
+                return stmt.get(eventId);
+            } };
+        };
+        const flushHandoff = outbox.flush();
+        try {
+            await authStarted;
+            await raw.prepare("UPDATE media_objects SET visibility = 'private' WHERE id = ?").run(handoff.id);
+            releaseAuth();
+            await flushHandoff;
+            assert.strictEqual(eventIds.has(keepRows.withdrawn.event_id), false, 'last-moment withdrawal is never offered');
+            assert.strictEqual(eventIds.has(keepRows.transient.event_id), false);
+            assert.strictEqual(eventIds.has(keepRows.normal.event_id), true, 'ordinary Events continue during a transient activity lookup failure');
+            const state = await raw.prepare('SELECT sent_at, last_error FROM event_outbox WHERE event_id = ?').get(keepRows.transient.event_id);
+            assert.strictEqual(state.sent_at, null);
+            assert.match(state.last_error, /synthetic temporary activity lookup failure/);
+            assert.strictEqual(await bindingCount(), 1, 'only retryable activity keeps a binding');
+        } finally {
+            releaseAuth();
+            raw.prepare = realPrepare;
+        }
+        await raw.prepare('UPDATE event_outbox SET next_attempt_at = 0 WHERE event_id = ?').run(keepRows.transient.event_id);
+        await outbox.flush();
+        assert.strictEqual(accepted.filter((env) => env.event_id === keepRows.transient.event_id).length, 1);
+        assert.strictEqual(await bindingCount(), 0);
+        console.log('✅ token handoff rechecks withdrawal; an activity read failure retains only that binding and does not delay ordinary Events');
+
         // ── 3b. Mid-flight publication and withdrawal ──
         nextTime();
         let hook = null;
@@ -262,8 +313,15 @@ const sharp = require('sharp');
             const p2 = detector.detect(await model.getObject(pic.id));
             while (gates.length < 2) await new Promise((r) => setImmediate(r));
             const answerFor = [answerA, answerB];
-            for (const index of order) gates[index](aiResponse(answerFor[index]));
+            gates[order[0]](aiResponse(answerFor[order[0]]));
+            // A promise released first need not acquire the PostgreSQL row lock first.
+            // Observe its commit while the competing request is still awaiting an answer.
+            let winner;
+            try { winner = await Promise.race([p1, p2]); }
+            finally { gates[order[1]](aiResponse(answerFor[order[1]])); }
             const results = await Promise.all([p1, p2]);
+            assert.strictEqual(winner.status, 'turned');
+            assert.deepStrictEqual(results.map((r) => r.reason || r.status).sort(), ['stale', 'turned']);
             const md = model.parseJson((await model.getObject(pic.id)).metadata, {});
             return { pic, results, md, events: (await aiEnvelopes()).length - before, pixels: await currentPixels(pic.key) };
         }
@@ -277,6 +335,68 @@ const sharp = require('sharp');
         assert.deepStrictEqual([orderA.md.rotation, orderA.events, orderA.pixels], [90, 1, [20, 30]], 'first-resolved 90° wins exactly once');
         const orderB = await overlapping({ rotation: 90, confidence: 0.9 }, { rotation: 180, confidence: 0.9 }, [1, 0]);
         assert.deepStrictEqual([orderB.md.rotation, orderB.events, orderB.pixels], [180, 1, [30, 20]], 'later-resolved 180° wins exactly once in the other order');
+
+        // A failed location write must not turn pixels underneath rolled-back metadata.
+        // Drive both writers, check persisted location and outbox, then retry against the same file.
+        for (const [writer, failure] of ['manual', 'model'].flatMap((writer) =>
+            ['location write', 'outer rollback'].map((failure) => [writer, failure]))) {
+            nextTime();
+            const pic = await picture({ unknown: true });
+            const label = `${writer}, ${failure}`;
+            const eventCount = (await aiEnvelopes()).length;
+            const getLocation = () => raw.prepare("SELECT key, checksum, size_bytes FROM media_locations WHERE object_id = ? AND provider = 'local'").get(pic.id);
+            const locationBefore = await getLocation();
+            const turn = () => writer === 'manual'
+                ? rotateObject(pic.obj, 90, { by: `user:${SUBJECT}` })
+                : makeDetector().detect(pic.obj);
+            const upsert = model.upsertLocation;
+            const tx = raw.tx;
+            let failed = false;
+            if (failure === 'location write') {
+                model.upsertLocation = async (id, data) => {
+                    if (id === pic.id) {
+                        failed = true;
+                        throw new Error('synthetic turn failure');
+                    }
+                    return upsert(id, data);
+                };
+            } else {
+                // Force an actual rollback after the last callback step has swapped the file.
+                raw.tx = (callback, opts) => {
+                    const outer = !raw.inTransaction();
+                    return tx(async (t) => {
+                        const result = await callback(t);
+                        if (outer && sha(fs.readFileSync(pic.key)) !== sha(imageBytes)) {
+                            failed = true;
+                            throw new Error('synthetic turn failure');
+                        }
+                        return result;
+                    }, opts);
+                };
+            }
+            try {
+                await assert.rejects(turn(), /synthetic turn failure/);
+            } finally {
+                model.upsertLocation = upsert;
+                raw.tx = tx;
+            }
+            assert.ok(failed, label);
+            assert.strictEqual(sha(fs.readFileSync(pic.key)), sha(imageBytes), label + ': original bytes');
+            assert.deepStrictEqual(await getLocation(), locationBefore, label + ': location data');
+            const rolledBack = await model.getObject(pic.id);
+            assert.strictEqual(rolledBack.content_hash, pic.obj.content_hash);
+            assert.deepStrictEqual(rolledBack.metadata, pic.obj.metadata);
+            assert.strictEqual((await aiEnvelopes()).length, eventCount);
+            await turn();
+            const turnedAgain = await model.getObject(pic.id);
+            assert.deepStrictEqual(await currentPixels(pic.key), [20, 30], label + ': only one physical turn after retry');
+            const md = model.parseJson(turnedAgain.metadata, {});
+            assert.strictEqual(md.rotation, 90);
+            assert.strictEqual(md.rotation_audit.length, 1);
+            assert.strictEqual((await getLocation()).checksum, sha(fs.readFileSync(pic.key)));
+            assert.strictEqual((await aiEnvelopes()).length, eventCount + (writer === 'model' ? 1 : 0));
+        }
+        console.log('✅ manual and model rollback before and after swapping pixels preserve file and row; retry turns only once');
 
         // Manual pixel rotation while AI answers: stale answer cannot overwrite or double-turn; retry is settled.
         nextTime();

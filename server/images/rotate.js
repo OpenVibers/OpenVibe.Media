@@ -5,7 +5,7 @@
  * A quarter turn is applied to the stored pixels, so every size of the picture follows: the variants are made from
  * the same file, and their cache key carries its name and modification time, so the next request makes new ones.
  * The file the uploader gave us is never destroyed: before the first turn it is copied beside the stored copy as
- * `<file>.original`, and every later turn rotates the stored copy from there. Each turn is recorded with who made it
+ * `<file>.original`, and later turns operate on the last committed copy. Each turn is recorded with who made it
  * and when in the object's metadata, which is what the audit reads.
  */
 const fs = require('fs');
@@ -57,60 +57,110 @@ async function localCopy(obj) {
 }
 
 /**
- * Turn one stored picture `degrees` clockwise. `by` is the audited actor (`user:usr_…` or `svc:media`), and
- * `extraMetadata` is merged into the same update (the detector's confidence, model and receipt).
- * Returns the updated object row.
+ * The outer transaction owns the pixel swap: nested savepoints may finish while model work
+ * and the activity binding are still being written. No automatic transaction retry may
+ * replay a filesystem mutation. Staging keeps the old file readable through all SQL writes.
  */
-async function rotateObject(obj, degrees, { by = 'unknown', extraMetadata = null, sharp = null } = {}) {
-    if (!obj || !obj.id) throw new RotateError('media.object.not_found', 404, 'No such object');
-    // One writer at a time per object, across model answers and manual turns: the row lock serializes the
-    // pixels and metadata update, and a caller's object snapshot is refreshed under it before turning.
-    const raw = database.getDb();
-    return await raw.tx(async () => {
-        const current = await raw.prepare('SELECT * FROM media_objects WHERE id = ? FOR UPDATE').get(obj.id);
-        if (!current) throw new RotateError('media.object.not_found', 404, 'No such object');
-        if (!IMAGE_TYPES.includes(String(current.mime_type || '').toLowerCase())) throw new RotateError('media.rotate.not_image', 415, 'Only a JPEG, PNG or WebP picture can be turned');
-        if (current.lifecycle_status !== 'ready') throw new RotateError('media.rotate.not_ready', 409, 'The picture is not ready');
-        if (current.legacy_ref) throw new RotateError('media.rotate.legacy', 409, 'A legacy picture is turned through its own product');
-        const local = await localCopy(current);
-        const lib = sharp || require('sharp');
-        const tmp = path.join(path.dirname(local.key), `.${path.basename(local.key)}.${process.pid}.${Date.now()}.rotate`);
-        // The first turn keeps the uploader's file beside the stored copy; no later turn touches it again.
-        const original = `${local.key}.original`;
-        try { fs.copyFileSync(local.key, original, fs.constants.COPYFILE_EXCL); } catch { /* already kept */ }
-        try {
-            const image = lib(local.key, { limitInputPixels: 40_000_000, failOn: 'error', animated: false });
-            const meta = await image.metadata();
-            const format = meta.format === 'jpg' ? 'jpeg' : meta.format;
-            if (!['jpeg', 'png', 'webp'].includes(format) || !meta.width || !meta.height) throw new RotateError('media.rotate.not_image', 415, 'The stored file is not a decodable picture');
-            const turned = lib(local.key, { limitInputPixels: 40_000_000, failOn: 'error', animated: false }).rotate(degrees);
-            const out = format === 'jpeg' ? turned.jpeg({ quality: 92, mozjpeg: true }) : format === 'png' ? turned.png() : turned.webp({ quality: 92 });
-            await out.toFile(tmp);
-            const size = fs.statSync(tmp).size;
-            const hash = await sha256File(tmp);
-            fs.renameSync(tmp, local.key);
-            const md = model.parseJson(current.metadata, {});
-            const previous = Number(md.rotation) || 0;
-            const rotation = (previous + degrees) % 360;
-            const audit = Array.isArray(md.rotation_audit) ? md.rotation_audit.slice(-19) : [];
-            audit.push({ by: String(by).slice(0, 200), degrees, at: new Date().toISOString() });
-            const metadata = {
-                ...md,
-                ...(extraMetadata || {}),
-                rotation,
-                orientation_status: extraMetadata && extraMetadata.orientation_source === 'model' ? 'orientation applied by model' : 'rotated by hand',
-                rotation_audit: audit,
-                rotation_original_kept: true,
-            };
-            await model.updateObject(current.id, { size_bytes: size, content_hash: hash, metadata });
-            await model.upsertLocation(current.id, { provider: 'local', key: local.key, state: 'present', size_bytes: size, checksum: hash, verified: true });
-            return await model.getObject(current.id);
-        } catch (err) {
-            try { fs.unlinkSync(tmp); } catch { /* nothing written */ }
-            if (err instanceof RotateError) throw err;
-            throw new RotateError('media.rotate.failed', 422, `The picture could not be turned: ${String(err.message || err).slice(0, 200)}`);
+async function rotationTransaction(raw, work) {
+    if (raw.inTransaction()) throw new Error('The outer rotation transaction must stage the turn');
+    let change = null;
+    try {
+        const result = await raw.tx(async () => {
+            const value = await work((staged) => { change = staged; });
+            if (change) change.publish();
+            return value;
+        }, { retries: 0 });
+        if (change) change.discard();
+        return result;
+    } catch (err) {
+        if (change) {
+            try { change.rollback(); } catch (restore) {
+                // Leave the prior inode on disk if storage cannot restore it; never silently
+                // delete the only rollback copy after a second I/O failure.
+                console.error('[Media] Could not restore the pre-turn file:', restore.message);
+                throw restore;
+            }
         }
-    });
+        if (err instanceof RotateError || !change) throw err;
+        throw new RotateError('media.rotate.failed', 422, `The picture could not be turned: ${String(err.message || err).slice(0, 200)}`);
+    }
 }
 
-module.exports = { rotateObject, degreesOf, RotateError, IMAGE_TYPES };
+function stageTurn(file, tmp) {
+    const prior = `${tmp}.previous`;
+    let published = false;
+    const remove = (p) => { try { fs.unlinkSync(p); } catch (err) {
+        if (err.code !== 'ENOENT') console.warn('[Media] Could not remove turn staging:', err.message);
+    } };
+    const discard = () => { remove(tmp); remove(prior); };
+    return {
+        publish() {
+            fs.linkSync(file, prior);
+            fs.renameSync(tmp, file);
+            published = true;
+        },
+        discard,
+        rollback() {
+            if (published) fs.renameSync(prior, file);
+            discard();
+        },
+    };
+}
+
+/**
+ * Turn one stored picture clockwise. The locked current row and its local copy stay
+ * authoritative; audit metadata and the new checksum are committed together with the turn.
+ */
+async function rotateObject(obj, degrees, options = {}) {
+    if (!obj || !obj.id) throw new RotateError('media.object.not_found', 404, 'No such object');
+    const raw = database.getDb();
+    const { by = 'unknown', extraMetadata = null, sharp = null, stage = null } = options;
+    if (!stage) {
+        // Standalone/manual calls own the transaction; a model commit passes its outer stage.
+        return await rotationTransaction(raw, (register) => rotateObject(obj, degrees, { ...options, stage: register }));
+    }
+    const current = await raw.prepare('SELECT * FROM media_objects WHERE id = ? FOR UPDATE').get(obj.id);
+    if (!current) throw new RotateError('media.object.not_found', 404, 'No such object');
+    if (!IMAGE_TYPES.includes(String(current.mime_type || '').toLowerCase())) throw new RotateError('media.rotate.not_image', 415, 'Only a JPEG, PNG or WebP picture can be turned');
+    if (current.lifecycle_status !== 'ready') throw new RotateError('media.rotate.not_ready', 409, 'The picture is not ready');
+    if (current.legacy_ref) throw new RotateError('media.rotate.legacy', 409, 'A legacy picture is turned through its own product');
+    const local = await localCopy(current);
+    const lib = sharp || require('sharp');
+    const tmp = path.join(path.dirname(local.key), `.${path.basename(local.key)}.${crypto.randomUUID()}.rotate`);
+    stage(stageTurn(local.key, tmp));
+    try {
+        // Keep the uploader's first copy; unrelated I/O failures are not "already kept".
+        try { fs.copyFileSync(local.key, `${local.key}.original`, fs.constants.COPYFILE_EXCL); }
+        catch (err) { if (err.code !== 'EEXIST') throw err; }
+        const image = lib(local.key, { limitInputPixels: 40_000_000, failOn: 'error', animated: false });
+        const meta = await image.metadata();
+        const format = meta.format === 'jpg' ? 'jpeg' : meta.format;
+        if (!['jpeg', 'png', 'webp'].includes(format) || !meta.width || !meta.height) throw new RotateError('media.rotate.not_image', 415, 'The stored file is not a decodable picture');
+        const turned = lib(local.key, { limitInputPixels: 40_000_000, failOn: 'error', animated: false }).rotate(degrees);
+        const out = format === 'jpeg' ? turned.jpeg({ quality: 92, mozjpeg: true }) : format === 'png' ? turned.png() : turned.webp({ quality: 92 });
+        await out.toFile(tmp);
+        const size = fs.statSync(tmp).size;
+        const hash = await sha256File(tmp);
+        const md = model.parseJson(current.metadata, {});
+        const previous = Number(md.rotation) || 0;
+        const rotation = (previous + degrees) % 360;
+        const audit = Array.isArray(md.rotation_audit) ? md.rotation_audit.slice(-19) : [];
+        audit.push({ by: String(by).slice(0, 200), degrees, at: new Date().toISOString() });
+        const metadata = {
+            ...md,
+            ...(extraMetadata || {}),
+            rotation,
+            orientation_status: extraMetadata && extraMetadata.orientation_source === 'model' ? 'orientation applied by model' : 'rotated by hand',
+            rotation_audit: audit,
+            rotation_original_kept: true,
+        };
+        await model.updateObject(current.id, { size_bytes: size, content_hash: hash, metadata });
+        await model.upsertLocation(current.id, { provider: 'local', key: local.key, state: 'present', size_bytes: size, checksum: hash, verified: true });
+        return await model.getObject(current.id);
+    } catch (err) {
+        if (err instanceof RotateError) throw err;
+        throw new RotateError('media.rotate.failed', 422, `The picture could not be turned: ${String(err.message || err).slice(0, 200)}`);
+    }
+}
+
+module.exports = { rotateObject, rotationTransaction, degreesOf, RotateError, IMAGE_TYPES };

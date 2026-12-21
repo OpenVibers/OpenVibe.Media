@@ -59,98 +59,58 @@ const JOB_TRANSITIONS = {
 };
 
 let outbox = null;
+let pruneTimer = null;
 let drainTimer = null;
 const stats = { queued: 0, lastError: null };
 
 /**
- * Events client wrapper for Media's outbox relay: before publishing `ai.activity` envelopes it rechecks
- * full public eligibility for the object bound inside Media's database (the object id is never in the
- * envelope). Withdrawn/held/moderated/deleted/sandbox/non-ready work is skipped rather than delivered, and
- * the internal binding is removed once its row is handled; other event types pass straight through.
+ * The activity lane sends exactly one envelope per claim. Check its full bound state at
+ * the HTTP handoff, after token resolution, with no subsequent lookups before fetch.
+ * Definitive withdrawal settles that row without publishing; a read error retries only it.
  */
-async function activityBindingEligibility(raw, eventId) {
-    const aiActivity = require('./ai-activity');
-    const binding = await raw.prepare('SELECT object_id FROM media_ai_activity_bindings WHERE event_id = ?').get(eventId);
-    if (!binding || typeof binding.object_id !== 'string') return false;
-    // Strict state: a definitive withdrawal is false, while a transient read error throws so the
-    // relay retries the row without deleting its binding.
-    return await aiActivity.eligibilityState(raw, binding.object_id);
-}
-
-/**
- * Guard the actual Events HTTP handoff: token resolution and queueing happen before this fetch, so a
- * picture withdrawn or a binding read failure in the meantime is caught immediately before the POST.
- * Withdrawn envelopes are dropped (settled), read failures throw (outbox retries, binding kept).
- */
-function handoffActivityFetch(baseFetch) {
+function handoffActivityFetch(raw, baseFetch) {
     return async (url, opts = {}) => {
-        const requestUrl = String(url);
-        const method = String((opts && opts.method) || 'GET').toUpperCase();
-        if (method !== 'POST' || !/\/api\/v1\/events(?:\?|$)/.test(requestUrl) || typeof (opts && opts.body) !== 'string') {
-            return await baseFetch(url, opts);
+        if (opts.method !== 'POST' || !/\/api\/v1\/events$/.test(String(url))) {
+            throw new Error('Unexpected activity relay request');
         }
-        let parsed;
-        try { parsed = JSON.parse(opts.body); } catch { return await baseFetch(url, opts); }
-        const many = parsed && Array.isArray(parsed.events);
-        const envs = many ? parsed.events : [parsed];
-        if (!envs.some((env) => env && env.event_type === 'ai.activity')) return await baseFetch(url, opts);
-        const raw = db.getDb();
-        const kept = [];
-        let dropped = false;
-        for (const env of envs) {
-            if (!env || env.event_type !== 'ai.activity') { kept.push(env); continue; }
-            const eligible = await activityBindingEligibility(raw, env.event_id);
-            if (eligible) kept.push(env); else dropped = true;
+        const env = JSON.parse(opts.body);
+        if (env?.event_type !== 'ai.activity') throw new Error('Expected one activity envelope');
+        const binding = await raw.prepare('SELECT object_id FROM media_ai_activity_bindings WHERE event_id = ?').get(env.event_id);
+        if (!binding || !await require('./ai-activity').eligibilityState(raw, binding.object_id)) {
+            return Response.json({ event_id: env.event_id, duplicate: true, cursor: null });
         }
-        if (!kept.length) {
-            const result = many ? { results: [] } : { event_id: envs[0] && envs[0].event_id, duplicate: true, cursor: null };
-            return new Response(JSON.stringify(result), { status: 200, headers: { 'content-type': 'application/json' } });
-        }
-        if (dropped) {
-            const next = many ? { ...parsed, events: kept } : kept[0];
-            return await baseFetch(url, { ...opts, body: JSON.stringify(next) });
-        }
-        return await baseFetch(url, opts);
+        return baseFetch(url, opts);
     };
 }
 
-function wrapActivityEvents(eventsClient) {
+function activityEvents(raw, client) {
     return {
-        prepare: (...args) => eventsClient.prepare(...args),
-        async publish(input, opts) {
-            const many = Array.isArray(input);
-            const list = many ? input : [input];
-            if (!list.some((env) => env && env.event_type === 'ai.activity')) return eventsClient.publish(input, opts);
-            const raw = db.getDb();
-            const kept = [];
-            const handled = [];
-            let deferredError = null;
-            for (const env of list) {
-                if (!env || env.event_type !== 'ai.activity') { kept.push(env); continue; }
-                let eligible = false;
-                try {
-                    eligible = await activityBindingEligibility(raw, env.event_id);
-                } catch (err) {
-                    // A read failure is not a withdrawal: keep the binding and retry after the other
-                    // rows of this batch have had their chance to deliver.
-                    if (!deferredError) deferredError = err;
-                    continue;
-                }
-                if (eligible) kept.push(env);
-                handled.push(env.event_id);
-            }
-            let result;
-            if (kept.length === 0 && deferredError) {
-                throw deferredError;
-            }
-            result = kept.length === 0 ? (many ? { results: [] } : { event_id: list[0] && list[0].event_id, duplicate: false })
-                : await eventsClient.publish(many ? kept : kept[0], opts);
-            for (const eventId of handled) {
-                try { await raw.prepare('DELETE FROM media_ai_activity_bindings WHERE event_id = ?').run(eventId); } catch { /* next publish retries the check */ }
-            }
-            if (deferredError) throw deferredError;
+        prepare: (...args) => client.prepare(...args),
+        async publish(env, opts) {
+            const result = await client.publish(env, opts);
+            // Leave the binding on transient publish failures; Events deduplicates any retry.
+            await raw.prepare('DELETE FROM media_ai_activity_bindings WHERE event_id = ?').run(env.event_id);
             return result;
         },
+    };
+}
+
+function combineRelays(normal, activity) {
+    async function both(method, ...args) {
+        return Promise.all([normal[method](...args), activity[method](...args)]);
+    }
+    return {
+        enqueue(t, env) { return (env.event_type === 'ai.activity' ? activity : normal).enqueue(t, env); },
+        start() { normal.start(); activity.start(); },
+        kick() { normal.kick(); activity.kick(); },
+        stop: () => both('stop'),
+        async flush() {
+            const [a, b] = await both('flush');
+            return { sent: a.sent + b.sent, failed: a.failed + b.failed, rejected: a.rejected + b.rejected };
+        },
+        async pending() { const [a, b] = await both('pending'); return Number(a) + Number(b); },
+        async rejected() { const [a, b] = await both('rejected'); return Number(a) + Number(b); },
+        prune: (...args) => both('prune', ...args),
     };
 }
 
@@ -172,25 +132,27 @@ function init({
         }
         return null;
     }
-    const handoffFetch = handoffActivityFetch(async (url, opts) => {
-        const doFetch = typeof fetchImpl === 'function' ? fetchImpl : globalThis.fetch;
-        return await doFetch(url, opts);
+    const fetch = (url, opts) => (fetchImpl || globalThis.fetch)(url, opts);
+    const tokens = createServiceTokenClient({ tokenUrl: `${networkUrl}/oauth/token`, clientId, clientSecret, fetch });
+    const raw = db.getDb();
+    const clientOptions = { baseUrls: { events: eventsUrl }, tokenProvider: tokens, retries: 0 };
+    const eventsClient = (fetch) => createEventsClient(createClient({ ...clientOptions, fetch }), { source: 'media' });
+    const onError = (err) => {
+        const msg = err && err.message;
+        if (msg !== stats.lastError) console.warn('[Events] publish failed (will retry):', msg);
+        stats.lastError = msg;
+    };
+    const normal = createPgOutbox(raw, {
+        events: eventsClient(fetch), intervalMs, onError, table: 'media_normal_event_outbox',
     });
-    const tokens = createServiceTokenClient({ tokenUrl: `${networkUrl}/oauth/token`, clientId, clientSecret, fetch: handoffFetch });
-    const client = createClient({ baseUrls: { events: eventsUrl }, tokenProvider: tokens, fetch: handoffFetch, retries: 0 });
-    // The PostgreSQL outbox (its table is in migrations/0001_initial.sql); enqueue() joins the caller's transaction.
-    outbox = createPgOutbox(db.getDb(), {
-        events: wrapActivityEvents(createEventsClient(client, { source: 'media' })),
-        intervalMs,
-        onError: (err) => {
-            const msg = err && err.message;
-            if (msg !== stats.lastError) console.warn('[Events] publish failed (will retry):', msg);
-            stats.lastError = msg;
-        },
+    const activity = createPgOutbox(raw, {
+        events: activityEvents(raw, eventsClient(handoffActivityFetch(raw, fetch))),
+        intervalMs, onError, table: 'media_activity_event_outbox', batchSize: 1,
     });
+    outbox = combineRelays(normal, activity);
     outbox.start();
-    const prune = setInterval(() => { outbox.prune().catch(() => { /* next time */ }); }, 6 * 60 * 60 * 1000);
-    if (prune.unref) prune.unref();
+    pruneTimer = setInterval(() => { outbox.prune().catch(() => { /* next time */ }); }, 6 * 60 * 60 * 1000);
+    if (pruneTimer.unref) pruneTimer.unref();
     // Object changes that no Media transaction recorded (a row deleted outside one, operator SQL).
     if (drainTimer) clearInterval(drainTimer);
     drainTimer = setInterval(() => { drainObjectChanges().catch((err) => console.warn('[Events] object changes:', err.message)); }, intervalMs);
@@ -429,7 +391,7 @@ async function initWriter() {
     const raw = db.getDb();
     if (!await raw.prepare("SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'event_outbox'").get()) return null;
     const client = createClient({ baseUrls: { events: 'http://127.0.0.1:9' }, retries: 0 });
-    outbox = createPgOutbox(raw, { events: wrapActivityEvents(createEventsClient(client, { source: 'media' })) });
+    outbox = createPgOutbox(raw, { events: createEventsClient(client, { source: 'media' }) });
     return outbox;
 }
 
@@ -522,6 +484,7 @@ async function status() {
 function _reset() {
     if (outbox) outbox.stop();
     outbox = null;
+    if (pruneTimer) { clearInterval(pruneTimer); pruneTimer = null; }
     if (drainTimer) { clearInterval(drainTimer); drainTimer = null; }
     stats.queued = 0; stats.lastError = null;
 }

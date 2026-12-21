@@ -21,7 +21,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const aiActivity = require('../ai-activity');
 const model = require('../objects/model');
-const { rotateObject } = require('./rotate');
+const { rotateObject, rotationTransaction } = require('./rotate');
 
 const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
 const THUMB = 256;
@@ -240,8 +240,8 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
         }
 
         let outcome = null;
-        await inTx(async () => {
-            const raw = rawDb();
+        const raw = rawDb();
+        await rotationTransaction(raw, async (stage) => {
             const current = await lockedCurrent(source.id);
             if (!current || objectRevision(current) !== sourceRevision) { outcome = { stale: true }; return; }
             const liveFile = await localFile(current);
@@ -250,7 +250,7 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
             const commitEligible = dispatchEligible && await aiActivity.isEligibleActivity(raw, current).catch(() => false);
             if (rotation !== 0 && Number.isFinite(threshold) && confidence >= threshold) {
                 const turned = await rotateObject(current, rotation, {
-                    by: 'svc:media:orientation',
+                    by: 'svc:media:orientation', stage,
                     extraMetadata: { ...attempted, orientation_source: 'model' },
                 });
                 if (commitEligible) await emitImageActivity(current, answerAt);
