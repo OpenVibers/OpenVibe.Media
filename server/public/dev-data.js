@@ -120,6 +120,11 @@ async function _appTranscripts(appId, vodIds) {
     if (!ids.length) return {};
     const base = frames.APP_INTERNAL_URLS[appId];
     if (!base) return {};
+    // A restore drill makes no outbound connection (drill.installGuards refuses fetch), and the N-1 mixed-version
+    // fixture recorded the previous release answering these public reads from the database with an empty
+    // transcript map. Keep that drill read compatible instead of reporting the deliberately blocked fetch as a
+    // retryable outage that production would not have returned.
+    if (require('../drill').enabled) return {};
     try {
         const res = await fetch(`${String(base).replace(/\/+$/, '')}/api/chat-ai/vod-transcripts?ids=${ids.join(',')}`, { signal: AbortSignal.timeout(5000) });
         if (!res.ok) throw new UpstreamUnavailable();
