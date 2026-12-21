@@ -13,6 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const config = require('../config');
 const db = require('../db/database');
+const { isPublishedThumbnailName } = require('../thumbnails/thumbnail-service');
 
 const PAGE_SIZE = 48;
 const THUMB_DIR = path.resolve(config.thumbnails.path);
@@ -125,8 +126,9 @@ async function thumbList() {
             vod: new Set((await db.all(`SELECT id FROM vods WHERE ${THUMB_PUBLIC.vod}`)).map(r => r.id)),
             clip: new Set((await db.all(`SELECT id FROM clips WHERE ${THUMB_PUBLIC.clip}`)).map(r => r.id)),
         };
-        list = fs.readdirSync(THUMB_DIR)
-            .filter(f => /\.(jpe?g|png|webp)$/i.test(f) && thumbListable(f, publicIds))
+        list = fs.readdirSync(THUMB_DIR, { withFileTypes: true })
+            .filter(entry => entry.isFile() && isPublishedThumbnailName(entry.name) && thumbListable(entry.name, publicIds))
+            .map(entry => entry.name)
             .map(f => { try { return [f, fs.statSync(path.join(THUMB_DIR, f)).mtimeMs]; } catch { return null; } })
             .filter(Boolean)
             .sort((a, b) => b[1] - a[1]);
