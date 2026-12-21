@@ -186,6 +186,58 @@ const http = require('http');
         assert.strictEqual(r.json.results[0].public, true, 'a site server reports a crawler that fetched the page');
     });
 
+    await check('a later write failure rolls back the crawler count, releases the slot and retries once', async () => {
+        const bot = { ref: { service: 'media', kind: 'clip', id: '108' }, how: 'bot', agent: 'Claude-User', seconds: 0 };
+        const originalRun = db.run;
+        let failedOnce = false;
+        db.run = async function (sql, args) {
+            // Fail the second counting statement after content_view_counts has already run in the transaction.
+            if (!failedOnce && String(sql).includes('INSERT INTO content_view_days') && args && args[2] === '108') {
+                failedOnce = true;
+                throw new Error('simulated later store failure');
+            }
+            return await originalRun.call(this, sql, args);
+        };
+        try {
+            const first = await postAuthed({ events: [bot] }, SERVICE);
+            assert.deepStrictEqual([first.json.results[0].accepted, first.json.results[0].public, first.json.results[0].reason], [true, false, 'error'], 'the failed write reports no count');
+            assert.strictEqual((await countsOf('media', 'clip', '108')).views, 0, 'the item count rolled back with the later failed statement');
+            const retry = await postAuthed({ events: [bot] }, SERVICE);
+            assert.strictEqual(retry.json.results[0].public, true, 'the retry within the hour is not suppressed by the failed attempt');
+            const again = await postAuthed({ events: [bot] }, SERVICE);
+            assert.strictEqual(again.json.results[0].public, false, 'once stored, the hourly dedupe still holds');
+            assert.strictEqual((await countsOf('media', 'clip', '108')).views, 1, 'exactly one public bot view was stored after the retry');
+            assert.strictEqual(failedOnce, true, 'the simulated failure ran');
+        } finally { db.run = originalRun; }
+    });
+
+    await check('concurrent requests for the same crawler and item count once', async () => {
+        const bot = { ref: { service: 'media', kind: 'clip', id: '109' }, how: 'bot', agent: 'Claude-User', seconds: 0 };
+        const originalRun = db.run;
+        let release = null;
+        let started = null;
+        const gate = new Promise((resolve) => { release = resolve; });
+        const entered = new Promise((resolve) => { started = resolve; });
+        db.run = async function (sql, args) {
+            if (String(sql).includes('INSERT INTO content_view_counts') && args && args[2] === '109') {
+                started();
+                await gate;
+            }
+            return await originalRun.call(this, sql, args);
+        };
+        try {
+            const firstPromise = postAuthed({ events: [bot] }, SERVICE);
+            await entered;
+            const second = await postAuthed({ events: [bot] }, SERVICE);
+            assert.strictEqual(second.json.results[0].public, false, 'the concurrent duplicate sees the held slot');
+            assert.strictEqual(second.json.results[0].reason, 'bot');
+            release();
+            const first = await firstPromise;
+            assert.strictEqual(first.json.results[0].public, true, 'only the first request counts');
+            assert.strictEqual((await countsOf('media', 'clip', '109')).views, 1, 'one stored public view');
+        } finally { db.run = originalRun; }
+    });
+
     await check('which crawlers looked: by name in real answers only, never in public ones', async () => {
         const q = '/aggregate?scope=item&service=media&kind=clip&id=101&days=7&by_agent=1';
         const svc = (await getAuthed(`${q}&real=1`, SERVICE)).json;
