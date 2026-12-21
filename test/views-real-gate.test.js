@@ -278,17 +278,21 @@ const http = require('http');
         ['the recording by key', '/recordings/rec-1', false],
         ['the recording by object', '/recordings/object/' + objectId, false],
     ];
+    // Four callers, and only one of them is a first-party service: a service token on its own. A service token
+    // that also names the viewer it acts for is a delegated service - it acts for somebody, so it reads no
+    // creator's numbers, exactly like a person acting for an app user. The third field says who may read them.
     const CALLERS = [
-        ['a first-party service', () => ({ authorization: 'Bearer ' + svcToken() })],
-        ['a person acting for an app user', () => asUser(5)],
-        ['the app key', () => appKey],
+        ['a first-party service', () => ({ authorization: 'Bearer ' + svcToken() }), true],
+        ['a delegated service (acting for a viewer)', () => ({ authorization: 'Bearer ' + svcToken(), 'x-ov-user-id': '5' }), false],
+        ['a person acting for an app user', () => asUser(5), false],
+        ['the app key', () => appKey, false],
     ];
     const itemsOf = (json, path) => (path === '/vods' ? json.vods || [] : path === '/clips' ? json.clips || [] : [json]);
     for (const [pathName, path, carriesDistinct] of READ_PATHS) {
-        for (const [callerName, headers] of CALLERS) {
+        for (const [callerName, headers, privileged] of CALLERS) {
             for (const asked of [true, false]) {
                 const url = asked ? path + '?real=1' : path;
-                const mayRead = asked && callerName === 'a first-party service';
+                const mayRead = asked && privileged;
                 for (const method of ['GET', 'HEAD']) {
                     await check(`${method} ${pathName} for ${callerName}${asked ? ' asking for the real numbers' : ''}`, async () => {
                         const res = await fetch(base + url, { method, headers: headers() });
@@ -328,10 +332,10 @@ const http = require('http');
         ['the re-cut answer', '/clips/11/recut', {}, "UPDATE clips SET start_time = 3, end_time = 5, duration_seconds = 2 WHERE id = 11"],
     ];
     for (const [trimName, trimPath, body, reset] of TRIMS) {
-        for (const [callerName, headers] of CALLERS) {
+        for (const [callerName, headers, privileged] of CALLERS) {
             for (const asked of [true, false]) {
                 const url = asked ? trimPath + '?real=1' : trimPath;
-                const mayRead = asked && callerName === 'a first-party service';
+                const mayRead = asked && privileged;
                 await check(`the trim answer for ${trimName} for ${callerName}${asked ? ' asking for the real numbers' : ''}`, async () => {
                     // The virtual trim narrows the clip's own window, so every case starts from the same fixture.
                     if (reset) await raw.prepare(reset).run();
@@ -359,10 +363,10 @@ const http = require('http');
         ['the clip update', '/clips/10', { title: 'Public clip' }, (json) => [json.clip]],
     ];
     for (const [writeName, writePath, body, items] of WRITES) {
-        for (const [callerName, headers] of CALLERS) {
+        for (const [callerName, headers, privileged] of CALLERS) {
             for (const asked of [true, false]) {
                 const url = asked ? writePath + '?real=1' : writePath;
-                const mayRead = asked && callerName === 'a first-party service';
+                const mayRead = asked && privileged;
                 await check(`the answer of ${writeName} for ${callerName}${asked ? ' asking for the real numbers' : ''}`, async () => {
                     const r = await put(url, headers(), body);
                     assert.strictEqual(r.status, 200, r.text.slice(0, 200));
@@ -468,7 +472,7 @@ const http = require('http');
 
     let finalized = 0;
     for (const alias of ['complete', 'finalize']) {
-        for (const [callerName, headers] of CALLERS) {
+        for (const [callerName, headers, privileged] of CALLERS) {
             for (const asked of [true, false]) {
                 await check(`the finalize answer of ${alias} for ${callerName}${asked ? ' asking for the real numbers' : ''}`, async () => {
                     const id = await finalizable(40 + finalized++);
@@ -478,11 +482,23 @@ const http = require('http');
                     assert.ok(vod, 'the answer is the VOD');
                     assert.strictEqual(vod.id, id, 'it is the VOD that was finalized');
                     assert.strictEqual(vod.title, 'A recording to finalize', 'the public fields are there');
+                    // The finalize measured the media, so the answer is a ready VOD - not a quarantined one. A
+                    // quarantined 200 is a failure dressed as a success (health_status needs_review, the duration
+                    // unknown), and this answer may not accept one: the media was given, so it has to be measured.
+                    assert.strictEqual(vod.status, 'ready', 'the VOD is ready');
+                    assert.strictEqual(vod.health_status, 'ok', 'the media measured clean');
+                    assert.strictEqual(vod.duration_source, 'probe', 'the duration was measured, not guessed');
+                    assert.strictEqual(vod.duration_seconds, 6, 'the duration is the one the probe measured');
+                    assert.strictEqual(vod.is_public, true, 'it is public');
                     assert.ok(vod.counts, 'the public counts are there');
                     assert.strictEqual(typeof vod.counts.views, 'number', 'the public count is a number');
-                    if (asked && callerName === 'a first-party service') {
+                    assert.strictEqual(vod.counts.views, 1, 'the seeded view count is the one that was recorded');
+                    if (asked && privileged) {
                         assert.ok(vod.counts.real, 'the creator\'s real numbers are there');
-                        assert.ok(vod.unique_views !== undefined, 'the distinct-visitor count comes with them');
+                        assert.strictEqual(vod.counts.real.plays, 1, 'the seeded play count is there');
+                        assert.strictEqual(vod.counts.real.people, 1, 'the seeded people count is there');
+                        assert.strictEqual(vod.counts.real.watch_seconds, 30, 'the seeded watch time is there');
+                        assert.strictEqual(vod.unique_views, 5, 'the seeded distinct-visitor count is there');
                         assert.match(r.headers.get('cache-control') || '', /private/, 'the answer is private');
                         assert.match(r.headers.get('cache-control') || '', /no-store/, 'and is not stored');
                     } else {
@@ -513,13 +529,13 @@ const http = require('http');
         }
     };
 
-    for (const [callerName, headers] of CALLERS) {
+    for (const [callerName, headers, privileged] of CALLERS) {
         for (const asked of [true, false]) {
             await check(`the clip that is made answers ${callerName}${asked ? ' asking for the real numbers' : ''}`, async () => {
                 await clearWindow();
                 const r = await post('/clips' + (asked ? '?real=1' : ''), headers(), { vod_id: 1, start_s: 2, end_s: 3 });
                 assert.strictEqual(r.status, 201, r.text.slice(0, 200));
-                assertClip(r, asked && callerName === 'a first-party service', callerName);
+                assertClip(r, asked && privileged, callerName);
                 assert.strictEqual(r.json.vod_id, 1, 'the clip is over the VOD');
                 assert.strictEqual(r.json.title, 'Clip: Public', 'the public fields are there');
                 assert.strictEqual(r.json.duration_seconds, 1, 'the window is the one that was asked for');
@@ -527,31 +543,35 @@ const http = require('http');
         }
     }
 
-    for (const [callerName, headers] of CALLERS) {
+    for (const [callerName, headers, privileged] of CALLERS) {
         for (const asked of [true, false]) {
             await check(`the clip made over a recording answers ${callerName}${asked ? ' asking for the real numbers' : ''}`, async () => {
                 await clearWindow();
                 const r = await post('/clips' + (asked ? '?real=1' : ''), headers(), { vod_id: 30, start_s: 1, end_s: 2, recording_time: 1 });
                 assert.strictEqual(r.status, 201, r.text.slice(0, 200));
-                assertClip(r, asked && callerName === 'a first-party service', callerName);
+                assertClip(r, asked && privileged, callerName);
                 assert.strictEqual(r.json.recording_id, joinedObject, 'the answer names the recording it is over');
                 assert.strictEqual(r.json.time_base, 'recording', 'the window is the recording\'s own');
             });
         }
     }
 
-    await check('a clip over a recording that is not joined yet is made in that part\'s own time', async () => {
-        // The fixture's first recording has one part, so its joined timeline is not ready: the clip is made over
-        // that part, in the part's own time, and the answer names no recording.
-        await clearWindow();
-        const r = await post('/clips?real=1', { authorization: 'Bearer ' + svcToken() }, { vod_id: 1, start_s: 1, end_s: 2, recording_time: 1 });
-        assert.strictEqual(r.status, 201, r.text.slice(0, 200));
-        assertClip(r, true, 'the first-party service');
-        assert.strictEqual(r.json.recording_id, undefined, 'the answer names no recording');
-        assert.strictEqual(r.json.time_base, undefined, 'the window is the part\'s own');
-    });
+    for (const [callerName, headers, privileged] of CALLERS) {
+        for (const asked of [true, false]) {
+            await check(`the clip over a recording that is not joined yet answers ${callerName}${asked ? ' asking for the real numbers' : ''}`, async () => {
+                // The fixture's first recording has one part, so its joined timeline is not ready: the clip is
+                // made over that part, in the part's own time, and the answer names no recording.
+                await clearWindow();
+                const r = await post('/clips' + (asked ? '?real=1' : ''), headers(), { vod_id: 1, start_s: 1, end_s: 2, recording_time: 1 });
+                assert.strictEqual(r.status, 201, r.text.slice(0, 200));
+                assertClip(r, asked && privileged, callerName);
+                assert.strictEqual(r.json.recording_id, undefined, 'the answer names no recording');
+                assert.strictEqual(r.json.time_base, undefined, 'the window is the part\'s own');
+            });
+        }
+    }
 
-    for (const [callerName, headers] of CALLERS) {
+    for (const [callerName, headers, privileged] of CALLERS) {
         for (const asked of [true, false]) {
             await check(`the uploaded clip answers ${callerName}${asked ? ' asking for the real numbers' : ''}`, async () => {
                 const form = new FormData();
@@ -559,7 +579,7 @@ const http = require('http');
                 form.append('title', 'An uploaded clip');
                 const r = await postForm('/clips' + (asked ? '?real=1' : ''), headers(), form);
                 assert.strictEqual(r.status, 201, r.text.slice(0, 200));
-                assertClip(r, asked && callerName === 'a first-party service', callerName);
+                assertClip(r, asked && privileged, callerName);
                 assert.strictEqual(r.json.title, 'An uploaded clip', 'the public fields are there');
                 assert.ok(r.json.duration_seconds >= 5 && r.json.duration_seconds <= 7, 'the duration is the one the probe measured');
             });
