@@ -52,6 +52,10 @@ const sharp = require('sharp');
     const { runScript } = require('./helpers/run-script');
     await db.initDb();
     const raw = db.getDb();
+    const localKey = async (id) => {
+        const row = await raw.prepare("SELECT key FROM media_locations WHERE object_id = ? AND provider = 'local'").get(id);
+        return row && row.key;
+    };
     const SUBJECT = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ';
     const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
 
@@ -314,7 +318,42 @@ const sharp = require('sharp');
         await outbox.flush();
         assert.strictEqual(accepted.filter((env) => env.event_id === retryActivity.event_id).length, 1);
         assert.strictEqual(await bindingCount(), 0, 'delivery after retry clears the pending binding');
-        console.log('✅ permanent rejection clears bindings; retryable failures keep them; unrelated events pass');
+
+        // Local settlement failure after a terminal rejection: the outbox row and its picture binding commit
+        // atomically. The row stays unsettled (not falsely sent) and unrelated normal events still deliver.
+        const settlePic = await picture();
+        const settleRows = await raw.tx(async () => ({
+            activity: await aiActivity.recordImageActivity({ object: settlePic.obj, at: nextTime() }),
+            normal: await events.record('storage.recovered', null, { kind: 'local' }),
+        }));
+        assert.ok(settleRows.activity && settleRows.normal);
+        rejectActivity = { status: 403, code: 'events.invalid_activity' };
+        const realQuery = raw.query;
+        let failedSettle = false;
+        raw.query = async (sql, params) => {
+            if (!failedSettle && /SET\s+rejected_at/.test(String(sql)) && /DELETE FROM media_ai_activity_bindings/.test(String(sql))) {
+                failedSettle = true;
+                throw new Error('synthetic local settlement failure');
+            }
+            return await realQuery(sql, params);
+        };
+        try {
+            await assert.rejects(outbox.flush(), /synthetic local settlement failure/);
+            assert.ok(failedSettle, 'local rejection settlement failure was simulated');
+            assert.strictEqual(await bindingCount(), 1, 'binding survives a failed local rejection settlement');
+            const pendingState = await raw.prepare('SELECT sent_at, rejected_at FROM event_outbox WHERE event_id = ?').get(settleRows.activity.event_id);
+            assert.deepStrictEqual([pendingState.sent_at, pendingState.rejected_at], [null, null], 'failed settlement leaves the row unsettled, not sent');
+            for (let i = 0; i < 100 && !eventIds.has(settleRows.normal.event_id); i++) await new Promise((r) => setTimeout(r, 5));
+            assert.ok(eventIds.has(settleRows.normal.event_id), 'unrelated normal event still delivers during the activity settlement failure');
+        } finally { raw.query = realQuery; }
+        await raw.prepare('UPDATE event_outbox SET next_attempt_at = 0 WHERE event_id = ?').run(settleRows.activity.event_id);
+        await outbox.flush();
+        rejectActivity = null;
+        const settledState = await raw.prepare('SELECT sent_at, rejected_at FROM event_outbox WHERE event_id = ?').get(settleRows.activity.event_id);
+        assert.strictEqual(settledState.sent_at, null, 'a permanently rejected retry is never marked sent');
+        assert.ok(settledState.rejected_at, 'permanent rejection settles on retry');
+        assert.strictEqual(await bindingCount(), 0, 'binding clears atomically with the rejected settlement');
+        console.log('✅ permanent rejection clears bindings; retryable failures keep them; unrelated events pass; settlement is atomic');
 
         // ── 3b. Mid-flight publication and withdrawal ──
         nextTime();
@@ -368,7 +407,7 @@ const sharp = require('sharp');
             assert.strictEqual(winner.status, 'turned');
             assert.deepStrictEqual(results.map((r) => r.reason || r.status).sort(), ['stale', 'turned']);
             const md = model.parseJson((await model.getObject(pic.id)).metadata, {});
-            return { pic, results, md, events: (await aiEnvelopes()).length - before, pixels: await currentPixels(pic.key) };
+            return { pic, results, md, events: (await aiEnvelopes()).length - before, pixels: await currentPixels(await localKey(pic.id)) };
         }
         const both90 = await overlapping({ rotation: 90, confidence: 0.9 }, { rotation: 90, confidence: 0.9 }, [0, 1]);
         assert.deepStrictEqual(both90.pixels, [20, 30], 'two overlapping 90° answers rotate pixels once (90°, not 180°)');
@@ -406,14 +445,17 @@ const sharp = require('sharp');
                     return upsert(id, data);
                 };
             } else {
-                // Force an actual rollback after the last callback step has swapped the file.
+                // Force an actual rollback after the callback staged its committed row/location changes.
                 raw.tx = (callback, opts) => {
                     const outer = !raw.inTransaction();
                     return tx(async (t) => {
                         const result = await callback(t);
-                        if (outer && sha(fs.readFileSync(pic.key)) !== sha(imageBytes)) {
-                            failed = true;
-                            throw new Error('synthetic turn failure');
+                        if (outer && !failed) {
+                            const stagedRow = await model.getObject(pic.id);
+                            if (stagedRow && stagedRow.content_hash !== pic.obj.content_hash) {
+                                failed = true;
+                                throw new Error('synthetic turn failure');
+                            }
                         }
                         return result;
                     }, opts);
@@ -434,11 +476,12 @@ const sharp = require('sharp');
             assert.strictEqual((await aiEnvelopes()).length, eventCount);
             await turn();
             const turnedAgain = await model.getObject(pic.id);
-            assert.deepStrictEqual(await currentPixels(pic.key), [20, 30], label + ': only one physical turn after retry');
+            const currentKey = await localKey(pic.id);
+            assert.deepStrictEqual(await currentPixels(currentKey), [20, 30], label + ': only one physical turn after retry');
             const md = model.parseJson(turnedAgain.metadata, {});
             assert.strictEqual(md.rotation, 90);
             assert.strictEqual(md.rotation_audit.length, 1);
-            assert.strictEqual((await getLocation()).checksum, sha(fs.readFileSync(pic.key)));
+            assert.strictEqual((await getLocation()).checksum, sha(fs.readFileSync(currentKey)));
             assert.strictEqual((await aiEnvelopes()).length, eventCount + (writer === 'model' ? 1 : 0));
         }
         console.log('✅ manual and model rollback before and after swapping pixels preserve file and row; retry turns only once');
@@ -478,10 +521,11 @@ const sharp = require('sharp');
             }
             const row = await model.getObject(pic.id);
             const md = model.parseJson(row.metadata, {});
+            const committedKey = await localKey(pic.id);
             assert.strictEqual(md.rotation, 90, `${writer}: committed rotation kept`);
             assert.strictEqual(md.rotation_audit.length, 1, `${writer}: committed audit kept`);
-            assert.deepStrictEqual(await currentPixels(pic.key), [20, 30], `${writer}: committed pixels kept`);
-            assert.strictEqual(sha(fs.readFileSync(pic.key)), row.content_hash, `${writer}: pixels match committed checksum`);
+            assert.deepStrictEqual(await currentPixels(committedKey), [20, 30], `${writer}: committed pixels kept`);
+            assert.strictEqual(sha(fs.readFileSync(committedKey)), row.content_hash, `${writer}: pixels match committed checksum`);
             const loc = await raw.prepare("SELECT key, checksum, size_bytes FROM media_locations WHERE object_id = ? AND provider = 'local'").get(pic.id);
             assert.strictEqual(loc.checksum, row.content_hash, `${writer}: location checksum matches`);
             assert.strictEqual(Number(loc.size_bytes), Number(row.size_bytes), `${writer}: location size matches`);
@@ -493,6 +537,81 @@ const sharp = require('sharp');
             }
         }
         console.log('✅ lost commit acknowledgement keeps committed pixels, checksum, audit and event together');
+
+        // A committed turn with a lost acknowledgement reports success even when a newer turn commits before
+        // verification; its durable operation receipt also makes a retry idempotent across later edits and rollbacks.
+        {
+            nextTime();
+            const pic = await picture({ unknown: true });
+            const realTx = raw.tx;
+            let first = true;
+            let newer = null;
+            raw.tx = async (callback, opts) => {
+                const outer = !raw.inTransaction();
+                const result = await realTx(callback, opts);
+                if (outer && first) {
+                    first = false;
+                    newer = await rotateObject(await model.getObject(pic.id), 90, { by: `user:${SUBJECT}-newer` });
+                    throw new Error('synthetic lost commit acknowledgement with newer turn');
+                }
+                return result;
+            };
+            let lostResult;
+            try {
+                lostResult = await rotateObject(pic.obj, 90, { by: `user:${SUBJECT}`, operationId: 'lost-ack-newer-turn-op' });
+            } finally { raw.tx = realTx; }
+            assert.strictEqual(first, false);
+            assert.ok(newer);
+            assert.strictEqual(lostResult.id, pic.id, 'lost-ack operation with a newer committed turn reports success');
+            const rowAfter = await model.getObject(pic.id);
+            const mdAfter = model.parseJson(rowAfter.metadata, {});
+            assert.deepStrictEqual([mdAfter.rotation, mdAfter.rotation_audit.length], [180, 2]);
+            assert.deepStrictEqual(mdAfter.rotation_audit.map((e) => e.by), [`user:${SUBJECT}`, `user:${SUBJECT}-newer`]);
+            const keyAfter = await localKey(pic.id);
+            assert.deepStrictEqual(await currentPixels(keyAfter), [30, 20]);
+            assert.strictEqual(sha(fs.readFileSync(keyAfter)), rowAfter.content_hash);
+            // Retry with the same operation id after a later metadata edit: no extra rotation or audit.
+            await model.updateObject(pic.id, { metadata: { ...mdAfter, note: 'later edit' } });
+            const replay = await rotateObject(await model.getObject(pic.id), 90, { by: `user:${SUBJECT}`, operationId: 'lost-ack-newer-turn-op' });
+            assert.strictEqual(replay.id, pic.id);
+            const mdReplay = model.parseJson((await model.getObject(pic.id)).metadata, {});
+            assert.deepStrictEqual([mdReplay.rotation, mdReplay.rotation_audit.length, mdReplay.note], [180, 2, 'later edit']);
+            assert.strictEqual(await localKey(pic.id), keyAfter, 'idempotent replay keeps the committed generation');
+            assert.deepStrictEqual(await currentPixels(keyAfter), [30, 20]);
+            await assert.rejects(rotateObject(await model.getObject(pic.id), 180, { by: `user:${SUBJECT}`, operationId: 'lost-ack-newer-turn-op' }),
+                (err) => err.code === 'media.rotate.idempotency_conflict' && err.status === 409);
+            assert.deepStrictEqual(await currentPixels(keyAfter), [30, 20]);
+
+            // Model turn lost-ack with a newer manual turn committing before verification also reports success once.
+            nextTime();
+            const modelPic = await picture({ unknown: true });
+            const beforeModelEvents = (await aiEnvelopes()).length;
+            const realTx2 = raw.tx;
+            let modelFirst = true;
+            raw.tx = async (callback, opts) => {
+                const outer = !raw.inTransaction();
+                const result = await realTx2(callback, opts);
+                if (outer && modelFirst && opts && opts.retries === 0) {
+                    modelFirst = false;
+                    await rotateObject(await model.getObject(modelPic.id), 90, { by: `user:${SUBJECT}-newer` });
+                    throw new Error('synthetic lost model commit acknowledgement with newer turn');
+                }
+                return result;
+            };
+            let modelLost;
+            try {
+                modelLost = await makeDetector().detect(modelPic.obj);
+            } finally { raw.tx = realTx2; }
+            assert.deepStrictEqual([modelLost.status, modelLost.turned], ['turned', true]);
+            const modelMd = model.parseJson((await model.getObject(modelPic.id)).metadata, {});
+            assert.strictEqual(modelMd.rotation_audit.length, 2);
+            assert.deepStrictEqual(await currentPixels(await localKey(modelPic.id)), [30, 20]);
+            assert.strictEqual((await aiEnvelopes()).length, beforeModelEvents + 1, 'one model event with the committed turn');
+            const retriedModel = await makeDetector().detect(await model.getObject(modelPic.id));
+            assert.deepStrictEqual([retriedModel.scanned, retriedModel.reason], [false, 'already_settled']);
+            assert.strictEqual((await aiEnvelopes()).length, beforeModelEvents + 1);
+        }
+        console.log('✅ lost-ack commits with newer turns report success; operation receipts make retries idempotent');
 
         // A definite rollback after its row lock is released must not overwrite a newer turn that
         // committed while the failed turn was cleaning up, for manual/model writers and retries.
@@ -509,9 +628,12 @@ const sharp = require('sharp');
                 try {
                     return await realTx(async (t) => {
                         const result = await callback(t);
-                        if (outer && firstAttempt && sha(fs.readFileSync(pic.key)) !== sha(imageBytes)) {
-                            firstAttempt = false;
-                            throw new Error('synthetic first turn rollback');
+                        if (outer && firstAttempt) {
+                            const stagedRow = await model.getObject(pic.id);
+                            if (stagedRow && stagedRow.content_hash !== pic.obj.content_hash) {
+                                firstAttempt = false;
+                                throw new Error('synthetic first turn rollback');
+                            }
                         }
                         return result;
                     }, opts);
@@ -541,8 +663,9 @@ const sharp = require('sharp');
             assert.strictEqual(md.rotation, 90, `${firstWriter}->${secondWriter}: newer turn metadata kept`);
             assert.strictEqual(md.rotation_audit.length, 1, `${firstWriter}->${secondWriter}: one audit entry for newer turn`);
             assert.strictEqual(md.rotation_audit[0].by, secondWriter === 'manual' ? `user:${SUBJECT}-newer` : 'svc:media:orientation');
-            assert.deepStrictEqual(await currentPixels(pic.key), [20, 30], `${firstWriter}->${secondWriter}: newer turn pixels kept`);
-            assert.strictEqual(sha(fs.readFileSync(pic.key)), row.content_hash, `${firstWriter}->${secondWriter}: newer pixels match row`);
+            const newerKey = await localKey(pic.id);
+            assert.deepStrictEqual(await currentPixels(newerKey), [20, 30], `${firstWriter}->${secondWriter}: newer turn pixels kept`);
+            assert.strictEqual(sha(fs.readFileSync(newerKey)), row.content_hash, `${firstWriter}->${secondWriter}: newer pixels match row`);
             const loc = await raw.prepare("SELECT checksum FROM media_locations WHERE object_id = ? AND provider = 'local'").get(pic.id);
             assert.strictEqual(loc.checksum, row.content_hash, `${firstWriter}->${secondWriter}: newer location checksum matches`);
             assert.strictEqual((await aiEnvelopes()).length, eventCount + (secondWriter === 'model' ? 1 : 0), `${firstWriter}->${secondWriter}: only newer turn emits its event`);
@@ -571,7 +694,7 @@ const sharp = require('sharp');
         assert.deepStrictEqual([manualOut.scanned, manualOut.reason], [false, 'stale'], 'stale answer loses to manual turn');
         const manualMd = model.parseJson((await model.getObject(manualPic.id)).metadata, {});
         assert.deepStrictEqual([manualMd.rotation, manualMd.orientation_status], [90, 'rotated by hand']);
-        assert.deepStrictEqual(await currentPixels(manualPic.key), [20, 30], 'manual turn is the only 90° rotation');
+        assert.deepStrictEqual(await currentPixels(await localKey(manualPic.id)), [20, 30], 'manual turn is the only 90° rotation');
         assert.strictEqual((await aiEnvelopes()).length, beforeManual, 'stale answer emits no event');
         const retrySettled = await makeDetector().detect(await model.getObject(manualPic.id));
         assert.deepStrictEqual([retrySettled.scanned, retrySettled.reason], [false, 'already_settled'], 'retry after manual turn does not ask or count');

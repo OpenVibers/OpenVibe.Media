@@ -2,11 +2,18 @@
 /**
  * Turning a stored picture by hand (pictures, 2026-11-11 part 4).
  *
- * A quarter turn is applied to the stored pixels, so every size of the picture follows: the variants are made from
- * the same file, and their cache key carries its name and modification time, so the next request makes new ones.
- * The file the uploader gave us is never destroyed: before the first turn it is copied beside the stored copy as
- * `<file>.original`, and later turns operate on the last committed copy. Each turn is recorded with who made it
- * and when in the object's metadata, which is what the audit reads.
+ * A quarter turn produces a new immutable generation file in the object's directory and commits its metadata,
+ * content hash and local location key in one database transaction. The committed generation is therefore the
+ * one the database points at: before commit public reads use the prior generation, after commit they use the new
+ * one, a rollback leaves the prior generation, and an unknown commit outcome still serves only a complete
+ * committed generation (whichever transaction outcome the database holds). Files already committed are never
+ * overwritten in place.
+ *
+ * The file the uploader gave us is kept beside the stored copy as `<file>.original` (hard-linked to each
+ * committed generation's `.original`); every later turn rotates the last committed generation. Each committed
+ * turn also writes a durable receipt keyed by operation id in the same transaction, so a lost acknowledgement
+ * can be verified even after newer turns, later writes or true rollbacks, and a retry with the same operation
+ * id never turns the picture or adds an audit entry twice.
  */
 const fs = require('fs');
 const path = require('path');
@@ -15,6 +22,7 @@ const model = require('../objects/model');
 const database = require('../db/database');
 
 const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+const OPERATION_ID_RE = /^[\x21-\x7e]{1,200}$/;
 
 class RotateError extends Error {
     constructor(code, status, message) {
@@ -48,6 +56,13 @@ const sha256File = (file) => new Promise((resolve, reject) => {
     fs.createReadStream(file).on('data', (part) => hash.update(part)).on('error', reject).on('end', () => resolve(hash.digest('hex')));
 });
 
+const removeQuietly = (file) => {
+    if (!file) return;
+    try { fs.unlinkSync(file); } catch (err) {
+        if (err.code !== 'ENOENT') console.warn('[Media] Could not remove turn generation file:', err.message);
+    }
+};
+
 /** The local copy the bytes are stored in, or a refusal: a picture on a remote copy is not turned in place. */
 async function localCopy(obj) {
     const locations = await model.listLocations(obj.id);
@@ -57,8 +72,7 @@ async function localCopy(obj) {
 }
 
 /**
- * If a failed turn published its staged pixels just before rollback released the row lock,
- * its hard-linked prior is still beside the picture. Put that committed generation back
+ * If an older failed turn left a hard-linked prior beside the picture, put that committed generation back
  * before the next writer reads the bytes; never guess a generation that is not on disk.
  */
 async function reconcileLocalCopy(file, expectedHash) {
@@ -82,29 +96,33 @@ async function reconcileLocalCopy(file, expectedHash) {
     return false;
 }
 
-/** Does the committed row, location and audit already carry this staged turn generation? */
-async function turnGenerationCommitted(raw, change) {
+function operationIdOf(options = {}) {
+    const given = options.operationId;
+    if (given == null) return crypto.randomUUID();
+    const id = String(given);
+    if (!OPERATION_ID_RE.test(id)) throw new RotateError('media.rotate.invalid', 422, 'operation id must be 1-200 visible ASCII characters');
+    return id;
+}
+
+/** Does the durable turn receipt prove this operation committed? It survives later turns, edits and rollbacks. */
+async function turnOperationCommitted(raw, change) {
+    const operationId = change && change.operationId;
     const generation = change && change.generation;
-    if (!generation || !generation.objectId || !generation.contentHash) return false;
-    const current = await raw.prepare('SELECT content_hash, size_bytes, metadata FROM media_objects WHERE id = ?').get(generation.objectId);
-    if (!current || current.content_hash !== generation.contentHash) return false;
-    if (generation.sizeBytes != null && Number(current.size_bytes) !== Number(generation.sizeBytes)) return false;
-    const md = model.parseJson(current.metadata, {});
-    if (Number(md.rotation) !== Number(generation.rotation)) return false;
-    const audit = Array.isArray(md.rotation_audit) ? md.rotation_audit : [];
-    const last = audit[audit.length - 1];
-    if (!last || !generation.audit || last.by !== generation.audit.by
-        || Number(last.degrees) !== Number(generation.audit.degrees) || last.at !== generation.audit.at) return false;
-    const location = await raw.prepare("SELECT checksum, size_bytes FROM media_locations WHERE object_id = ? AND provider = 'local'").get(generation.objectId);
-    if (!location || location.checksum !== generation.contentHash) return false;
-    if (generation.sizeBytes != null && Number(location.size_bytes) !== Number(generation.sizeBytes)) return false;
-    return true;
+    if (!operationId || !generation || !generation.objectId || !generation.contentHash) return false;
+    const receipt = await raw.prepare(`SELECT operation_id, object_id, content_hash, size_bytes, rotation
+        FROM media_image_turn_receipts WHERE operation_id = ?`).get(operationId);
+    if (!receipt) return false;
+    return receipt.object_id === generation.objectId
+        && receipt.content_hash === generation.contentHash
+        && Number(receipt.size_bytes) === Number(generation.sizeBytes)
+        && Number(receipt.rotation) === Number(generation.rotation);
 }
 
 /**
- * The outer transaction owns the pixel swap: nested savepoints may finish while model work
- * and the activity binding are still being written. No automatic transaction retry may
- * replay a filesystem mutation. Staging keeps the old file readable through all SQL writes.
+ * The outer transaction owns the metadata/location switch: new pixels live in a fresh generation file that
+ * no reader can reach until this transaction commits its location pointer. No automatic transaction retry may
+ * replay a filesystem write. On failure, a committed receipt proves success even when a newer turn committed
+ * first; otherwise only the uncommitted generation file is removed (a committed file is never touched).
  */
 async function rotationTransaction(raw, work) {
     if (raw.inTransaction()) throw new Error('The outer rotation transaction must stage the turn');
@@ -114,42 +132,41 @@ async function rotationTransaction(raw, work) {
         const result = await raw.tx(async () => {
             const value = await work((staged) => { change = staged; });
             workResult = value;
-            if (change) change.publish();
             return value;
         }, { retries: 0 });
-        if (change) change.discard();
         return result;
     } catch (err) {
         if (change) {
             let committed = false;
             let uncertain = false;
             try {
-                committed = await turnGenerationCommitted(raw, change);
+                committed = await turnOperationCommitted(raw, change);
             } catch (verifyErr) {
                 uncertain = true;
                 console.error('[Media] Could not verify whether the turn committed:', verifyErr.message);
             }
             if (committed) {
-                // The database committed this generation even though its acknowledgement was lost:
-                // keep its pixels and remove only staging, never restore the prior inode underneath it.
-                // Report success with the committed generation so a manual retry does not turn it twice.
-                change.discard();
-                if (workResult !== undefined) return workResult;
+                // The database committed this operation even though its acknowledgement was lost (possibly
+                // followed by a newer turn): report success with the current committed generation and leave
+                // every committed file in place.
                 if (change.generation && change.generation.objectId && typeof model.getObject === 'function') {
-                    try { return await model.getObject(change.generation.objectId); } catch { /* fall through */ }
+                    try {
+                        const current = await model.getObject(change.generation.objectId);
+                        if (current) return current;
+                    } catch { /* fall through to the callback result */ }
                 }
+                if (workResult !== undefined) return workResult;
                 return null;
             } else if (!uncertain) {
-                try { await change.rollback(); } catch (restore) {
-                    // Leave the prior inode on disk if storage cannot restore it; never silently
-                    // delete the only rollback copy after a second I/O failure.
-                    console.error('[Media] Could not restore the pre-turn file:', restore.message);
-                    throw restore;
+                // The transaction definitely did not commit: remove only the fresh uncommitted generation and
+                // its original link; the committed generation the database still points at was never touched.
+                try { change.cleanup(); } catch (cleanupErr) {
+                    console.error('[Media] Could not remove uncommitted turn file:', cleanupErr.message);
                 }
             } else {
-                // An unknown outcome must not overwrite pixels that may belong to the committed turn.
-                // Leave the prior inode on disk as the only recovery copy.
-                console.warn('[Media] Turn commit state unknown; leaving staged prior file in place');
+                // Unknown outcome: leave both generation files in place. Public reads follow the database's
+                // committed location pointer, so they still serve only a complete committed generation.
+                console.warn('[Media] Turn commit state unknown; leaving the new generation file in place');
             }
         }
         if (err instanceof RotateError || !change) throw err;
@@ -157,57 +174,22 @@ async function rotationTransaction(raw, work) {
     }
 }
 
-function stageTurn(file, tmp) {
-    const prior = `${tmp}.previous`;
-    let published = false;
-    let publishedStat = null;
-    const remove = (p) => { try { fs.unlinkSync(p); } catch (err) {
-        if (err.code !== 'ENOENT') console.warn('[Media] Could not remove turn staging:', err.message);
-    } };
-    const discard = () => { remove(tmp); remove(prior); };
-    const change = {
+function createTurnStage() {
+    const created = [];
+    return {
+        operationId: null,
         generation: null,
-        publish() {
-            fs.linkSync(file, prior);
-            const stat = fs.statSync(tmp);
-            fs.renameSync(tmp, file);
-            publishedStat = stat;
-            published = true;
-        },
-        discard,
-        async rollback() {
-            if (published) {
-                let current = null;
-                try { current = fs.statSync(file); } catch (err) {
-                    if (err.code !== 'ENOENT') throw err;
-                }
-                let sameGeneration = false;
-                if (!current) sameGeneration = true;
-                else if (publishedStat && current.dev === publishedStat.dev && current.ino === publishedStat.ino) {
-                    const expected = change.generation && change.generation.contentHash;
-                    if (!expected) sameGeneration = true;
-                    else {
-                        try { sameGeneration = await sha256File(file) === expected; } catch { sameGeneration = false; }
-                    }
-                }
-                // A newer turn may own the path after this transaction rolled back and released
-                // its row lock; never overwrite newer pixels with this turn's prior inode.
-                if (sameGeneration) {
-                    try { fs.renameSync(prior, file); } catch (err) {
-                        if (err.code !== 'ENOENT') throw err;
-                    }
-                }
-                published = false;
-            }
-            discard();
+        created,
+        cleanup() {
+            while (created.length) removeQuietly(created.pop());
         },
     };
-    return change;
 }
 
 /**
- * Turn one stored picture clockwise. The locked current row and its local copy stay
- * authoritative; audit metadata and the new checksum are committed together with the turn.
+ * Turn one stored picture clockwise. The locked current row and its committed local generation stay
+ * authoritative; a fresh generation file, the new checksum/metadata, the committed location pointer and the
+ * operation receipt are written together. Returns the current committed object row.
  */
 async function rotateObject(obj, degrees, options = {}) {
     if (!obj || !obj.id) throw new RotateError('media.object.not_found', 404, 'No such object');
@@ -217,33 +199,57 @@ async function rotateObject(obj, degrees, options = {}) {
         // Standalone/manual calls own the transaction; a model commit passes its outer stage.
         return await rotationTransaction(raw, (register) => rotateObject(obj, degrees, { ...options, stage: register }));
     }
+    const operationId = operationIdOf(options);
+    const staged = createTurnStage();
+    staged.operationId = operationId;
+    stage(staged);
     const current = await raw.prepare('SELECT * FROM media_objects WHERE id = ? FOR UPDATE').get(obj.id);
     if (!current) throw new RotateError('media.object.not_found', 404, 'No such object');
     if (!IMAGE_TYPES.includes(String(current.mime_type || '').toLowerCase())) throw new RotateError('media.rotate.not_image', 415, 'Only a JPEG, PNG or WebP picture can be turned');
     if (current.lifecycle_status !== 'ready') throw new RotateError('media.rotate.not_ready', 409, 'The picture is not ready');
     if (current.legacy_ref) throw new RotateError('media.rotate.legacy', 409, 'A legacy picture is turned through its own product');
+    // Idempotent replay: an operation id with a durable receipt already committed, even if later turns/edits came after.
+    const prior = await raw.prepare(`SELECT operation_id, object_id, degrees, rotation, content_hash, new_key
+        FROM media_image_turn_receipts WHERE operation_id = ?`).get(operationId);
+    if (prior) {
+        if (prior.object_id !== current.id || Number(prior.degrees) !== Number(degrees)) {
+            throw new RotateError('media.rotate.idempotency_conflict', 409, 'This operation id was already used for a different turn');
+        }
+        return await model.getObject(current.id);
+    }
     const local = await localCopy(current);
     const expectedHash = current.content_hash || local.checksum || null;
     if (expectedHash && !await reconcileLocalCopy(local.key, String(expectedHash))) {
         throw new RotateError('media.rotate.conflict', 409, 'The stored picture does not match its committed checksum; try again');
     }
+    const oldKey = local.key;
+    // Keep the uploader's first copy; unrelated I/O failures are not "already kept".
+    const originalPath = `${oldKey}.original`;
+    try { fs.copyFileSync(oldKey, originalPath, fs.constants.COPYFILE_EXCL); }
+    catch (err) { if (err.code !== 'EEXIST') throw err; }
+    const ext = path.extname(oldKey);
+    const base = ext ? oldKey.slice(0, -ext.length) : oldKey;
+    const newKey = `${base}.turn-${crypto.randomUUID()}${ext}`;
+    const tmp = path.join(path.dirname(newKey), `.${path.basename(newKey)}.tmp`);
+    staged.generation = { objectId: current.id, operationId, oldKey, newKey, contentHash: null, sizeBytes: null, rotation: null };
     const lib = sharp || require('sharp');
-    const tmp = path.join(path.dirname(local.key), `.${path.basename(local.key)}.${crypto.randomUUID()}.rotate`);
-    const staged = stageTurn(local.key, tmp);
-    stage(staged);
     try {
-        // Keep the uploader's first copy; unrelated I/O failures are not "already kept".
-        try { fs.copyFileSync(local.key, `${local.key}.original`, fs.constants.COPYFILE_EXCL); }
-        catch (err) { if (err.code !== 'EEXIST') throw err; }
-        const image = lib(local.key, { limitInputPixels: 40_000_000, failOn: 'error', animated: false });
+        const image = lib(oldKey, { limitInputPixels: 40_000_000, failOn: 'error', animated: false });
         const meta = await image.metadata();
         const format = meta.format === 'jpg' ? 'jpeg' : meta.format;
         if (!['jpeg', 'png', 'webp'].includes(format) || !meta.width || !meta.height) throw new RotateError('media.rotate.not_image', 415, 'The stored file is not a decodable picture');
-        const turned = lib(local.key, { limitInputPixels: 40_000_000, failOn: 'error', animated: false }).rotate(degrees);
+        const turned = lib(oldKey, { limitInputPixels: 40_000_000, failOn: 'error', animated: false }).rotate(degrees);
         const out = format === 'jpeg' ? turned.jpeg({ quality: 92, mozjpeg: true }) : format === 'png' ? turned.png() : turned.webp({ quality: 92 });
-        await out.toFile(tmp);
-        const size = fs.statSync(tmp).size;
-        const hash = await sha256File(tmp);
+        try {
+            await out.toFile(tmp);
+            fs.renameSync(tmp, newKey);
+        } catch (err) {
+            removeQuietly(tmp);
+            throw err;
+        }
+        staged.created.push(newKey);
+        const size = fs.statSync(newKey).size;
+        const hash = await sha256File(newKey);
         const md = model.parseJson(current.metadata, {});
         const previous = Number(md.rotation) || 0;
         const rotation = (previous + degrees) % 360;
@@ -258,9 +264,28 @@ async function rotateObject(obj, degrees, options = {}) {
             rotation_audit: audit,
             rotation_original_kept: true,
         };
-        staged.generation = { objectId: current.id, contentHash: hash, sizeBytes: size, rotation, audit: entry };
-        await model.updateObject(current.id, { size_bytes: size, content_hash: hash, metadata });
-        await model.upsertLocation(current.id, { provider: 'local', key: local.key, state: 'present', size_bytes: size, checksum: hash, verified: true });
+        // Keep the uploader's original beside this committed generation too (hard link: no duplicate bytes).
+        const originalLink = `${newKey}.original`;
+        try { fs.linkSync(originalPath, originalLink); staged.created.push(originalLink); }
+        catch (err) {
+            if (err.code !== 'EEXIST') {
+                fs.copyFileSync(originalPath, originalLink, fs.constants.COPYFILE_EXCL);
+                staged.created.push(originalLink);
+            }
+        }
+        staged.generation = { objectId: current.id, operationId, oldKey, newKey, contentHash: hash, sizeBytes: size, rotation, audit: entry };
+        const fields = { size_bytes: size, content_hash: hash, metadata };
+        if (current.canonical_provider === 'local'
+            || (current.canonical_provider == null && (current.canonical_key == null || current.canonical_key === oldKey))) {
+            fields.canonical_provider = 'local';
+            fields.canonical_key = newKey;
+        }
+        await model.updateObject(current.id, fields);
+        await model.upsertLocation(current.id, { provider: 'local', key: newKey, state: 'present', size_bytes: size, checksum: hash, verified: true });
+        await raw.prepare(`INSERT INTO media_image_turn_receipts
+            (operation_id, object_id, actor, degrees, rotation, content_hash, size_bytes, old_key, new_key, audit_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+            .run(operationId, current.id, String(by).slice(0, 200), degrees, rotation, hash, size, oldKey, newKey, entry.at);
         return await model.getObject(current.id);
     } catch (err) {
         if (err instanceof RotateError) throw err;

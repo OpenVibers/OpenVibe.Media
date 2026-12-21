@@ -300,7 +300,7 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
             orientation_receipt: answer.body.receipt_id || null,
             orientation_cost_usd: cost == null ? null : cost,
         };
-        if (rotation == null || confidence == null) {
+        if (rotation == null || confidence == null || threshold == null) {
             let stale = false;
             await inTx(async () => {
                 const current = await lockedCurrent(source.id);
@@ -329,7 +329,8 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
             if (crypto.createHash('sha256').update(fs.readFileSync(liveFile)).digest('hex') !== analyzedHash) { outcome = { stale: true }; return; }
             const curMd = model.parseJson(current.metadata, {});
             const commitEligible = dispatchEligible && await aiActivity.isEligibleActivity(raw, current).catch(() => false);
-            if (rotation !== 0 && Number.isFinite(threshold) && confidence >= threshold) {
+            const confident = confidence >= threshold;
+            if (rotation !== 0 && confident) {
                 const turned = await rotateObject(current, rotation, {
                     by: 'svc:media:orientation', stage,
                     extraMetadata: { ...attempted, orientation_source: 'model' },
@@ -338,15 +339,18 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
                 outcome = { status: 'turned', rotation, confidence, turned: true, object: turned };
                 return;
             }
+            // Both a turn and an upright result must clear the threshold: zero confidence or a missing/malformed
+            // threshold never settles the picture as upright.
+            const upright = rotation === 0 && confident;
             await model.updateObject(current.id, {
                 metadata: {
                     ...curMd, ...attempted,
-                    orientation_status: rotation === 0 ? 'orientation checked' : 'orientation unknown',
-                    orientation_source: rotation === 0 ? 'model' : 'below_confidence',
+                    orientation_status: upright ? 'orientation checked' : 'orientation unknown',
+                    orientation_source: upright ? 'model' : 'below_confidence',
                 },
             });
             if (commitEligible) await emitImageActivity(current, answerAt);
-            outcome = { status: rotation === 0 ? 'upright' : 'below_confidence', rotation, confidence, turned: false };
+            outcome = { status: upright ? 'upright' : 'below_confidence', rotation, confidence, turned: false };
         });
         if (outcome.stale) return { scanned: false, reason: 'stale' };
         if (outcome.status === 'turned') {

@@ -870,7 +870,15 @@ router.post('/:id/rotate', upload, limits('media.object.rotate', { minute: 60, h
         const { rotateObject, degreesOf } = require('../images/rotate');
         const degrees = degreesOf(req.body);
         const by = subject ? `user:${subject}` : `user_id:${req.userId}`;
-        const updated = await rotateObject(obj, degrees, { by });
+        const headerKey = req.get('Idempotency-Key');
+        const bodyKey = req.body && (req.body.operation_id != null ? req.body.operation_id : req.body.operationId);
+        const rawKey = headerKey != null ? headerKey : bodyKey;
+        let operationId = null;
+        if (rawKey != null) {
+            operationId = String(rawKey);
+            if (!/^[\x21-\x7e]{1,200}$/.test(operationId)) return problem(res, 400, 'media.rotate.invalid', 'operation id must be 1-200 visible ASCII characters');
+        }
+        const updated = await rotateObject(obj, degrees, { by, ...(operationId ? { operationId } : {}) });
         await namespaces.reconcileChain(req.appRow, obj.namespace);
         const out = await model.objectPublic(updated);
         return res.json({ ...out, rotation: Number(model.parseJson(updated.metadata, {}).rotation) || 0 });

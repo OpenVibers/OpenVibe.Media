@@ -34,6 +34,7 @@ const sharp = require('sharp');
     app.put('/api/v2/:app/objects/:id/content', ...objectRoutes.contentHandlers);
     app.use(express.json());
     app.use('/api/v2/:app/objects', objectRoutes);
+    app.use('/o', objectRoutes.publicRouter);
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -81,15 +82,65 @@ const sharp = require('sharp');
         const original = await sharp(`${loc.key}.original`).metadata();
         assert.deepStrictEqual([original.width, original.height], [30, 20]);
 
-        // A second quarter turn accumulates, and the kept original is still the first one.
-        r = await call('POST', `/api/v2/media-hub/objects/${id}/rotate`, { headers: { 'X-OV-Subject': SUBJECT }, body: { degrees: 90 } });
+        // A second quarter turn accumulates on a new committed generation, and the kept original is still the first one.
+        r = await call('POST', `/api/v2/media-hub/objects/${id}/rotate`, { headers: { 'X-OV-Subject': SUBJECT, 'Idempotency-Key': 'rotate-op-1' }, body: { degrees: 90 } });
         assert.strictEqual(r.status, 200, r.text);
         assert.strictEqual(r.body.rotation, 180);
         assert.strictEqual(r.body.metadata.rotation_audit.length, 2);
-        const twice = await sharp(loc.key).metadata();
+        const loc2 = (await model.listLocations(id)).find((l) => l.provider === 'local');
+        assert.notStrictEqual(loc2.key, loc.key, 'a committed turn switches to a new immutable generation file');
+        const twice = await sharp(loc2.key).metadata();
         assert.deepStrictEqual([twice.width, twice.height], [30, 20]);
-        assert.strictEqual((await sharp(`${loc.key}.original`).metadata()).width, 30);
-        console.log('image rotate: owner term only, pixels turned, original kept, audit recorded');
+        assert.strictEqual((await sharp(`${loc2.key}.original`).metadata()).width, 30);
+        // Replaying with the same Idempotency-Key does not turn or audit the picture again.
+        r = await call('POST', `/api/v2/media-hub/objects/${id}/rotate`, { headers: { 'X-OV-Subject': SUBJECT, 'Idempotency-Key': 'rotate-op-1' }, body: { degrees: 90 } });
+        assert.strictEqual(r.status, 200, r.text);
+        assert.strictEqual(r.body.rotation, 180, 'idempotent replay changes nothing');
+        assert.strictEqual(r.body.metadata.rotation_audit.length, 2);
+        assert.strictEqual((await model.listLocations(id)).find((l) => l.provider === 'local').key, loc2.key);
+        await model.updateObject(id, { visibility: 'public' });
+        const publicPixels = async () => {
+            const res = await fetch(`${base}/o/${id}`);
+            assert.strictEqual(res.status, 200);
+            const meta = await sharp(Buffer.from(await res.arrayBuffer())).metadata();
+            return [meta.width, meta.height];
+        };
+        assert.deepStrictEqual(await publicPixels(), [30, 20], 'public read serves the committed generation');
+
+        // Rolled-back and unknown outcomes: an uncommitted generation file is never served to the public.
+        const failingUpsert = model.upsertLocation;
+        const realPrepare = db.getDb().prepare;
+        let verifyFails = false;
+        db.getDb().prepare = (sql) => {
+            if (verifyFails && /SELECT operation_id, object_id, content_hash, size_bytes, rotation\s+FROM media_image_turn_receipts/.test(String(sql))) {
+                throw new Error('synthetic receipt verification outage');
+            }
+            return realPrepare(sql);
+        };
+        model.upsertLocation = async (oid, data) => {
+            if (oid === id) throw new Error('synthetic location write failure');
+            return failingUpsert(oid, data);
+        };
+        try {
+            r = await call('POST', `/api/v2/media-hub/objects/${id}/rotate`, { headers: { 'X-OV-Subject': SUBJECT }, body: { degrees: 90 } });
+            assert.strictEqual(r.status, 422, 'failed turn is refused');
+            assert.deepStrictEqual(await publicPixels(), [30, 20], 'a rolled-back turn still serves the prior committed generation');
+            assert.strictEqual((await model.listLocations(id)).find((l) => l.provider === 'local').key, loc2.key);
+            let mdAfter = model.parseJson((await model.getObject(id)).metadata, {});
+            assert.deepStrictEqual([mdAfter.rotation, mdAfter.rotation_audit.length], [180, 2]);
+            // Commit confirmation unavailable: both files may remain, public reads still follow the committed location.
+            verifyFails = true;
+            r = await call('POST', `/api/v2/media-hub/objects/${id}/rotate`, { headers: { 'X-OV-Subject': SUBJECT }, body: { degrees: 90 } });
+            assert.strictEqual(r.status, 422, 'unknown commit outcome reports failure for a retry');
+            assert.deepStrictEqual(await publicPixels(), [30, 20], 'an unknown outcome serves only the committed generation');
+            mdAfter = model.parseJson((await model.getObject(id)).metadata, {});
+            assert.deepStrictEqual([mdAfter.rotation, mdAfter.rotation_audit.length], [180, 2]);
+            assert.strictEqual((await model.listLocations(id)).find((l) => l.provider === 'local').key, loc2.key);
+        } finally {
+            model.upsertLocation = failingUpsert;
+            db.getDb().prepare = realPrepare;
+        }
+        console.log('image rotate: owner term only, pixels turned, original kept, audit recorded, committed generations only');
     } finally {
         await new Promise((r) => server.close(r));
         await db.close().catch(() => {});

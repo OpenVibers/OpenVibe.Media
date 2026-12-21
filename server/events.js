@@ -96,7 +96,10 @@ function handoffActivityFetch(raw, baseFetch) {
         for (const env of envs) {
             if (!env || env.event_type !== 'ai.activity') { kept.push(env); continue; }
             const binding = await raw.prepare('SELECT object_id FROM media_ai_activity_bindings WHERE event_id = ?').get(env.event_id);
-            if (binding && await require('./ai-activity').eligibilityState(raw, binding.object_id)) kept.push(env);
+            // A pending activity event always has its binding until the outbox row is settled atomically. Do not
+            // synthesize a successful sent result for a missing binding: let the row retry instead.
+            if (!binding) throw new Error(`activity binding missing for pending event ${String(env.event_id)}`);
+            if (await require('./ai-activity').eligibilityState(raw, binding.object_id)) kept.push(env);
             else dropped = true;
         }
         if (!kept.length) {
@@ -110,31 +113,39 @@ function handoffActivityFetch(raw, baseFetch) {
     };
 }
 
-function activityEvents(raw, client) {
-    const clearBindings = async (eventIds) => {
-        for (const eventId of eventIds) {
-            await raw.prepare('DELETE FROM media_ai_activity_bindings WHERE event_id = ?').run(eventId);
+/**
+ * The activity outbox settles each claimed row (sent_at or rejected_at) locally after Events answers. Clean
+ * the picture binding in the same SQL statement as that settlement, so a failed local settlement can never
+ * combine with early binding cleanup to make a retry look sent: both commit together or neither does.
+ * Every other statement passes straight through to the handle.
+ */
+function activityOutboxDb(raw) {
+    const settle = async (sql, params = []) => {
+        const text = String(sql);
+        if (/^\s*UPDATE\s+media_activity_event_outbox\s+SET\s+sent_at\b/i.test(text)) {
+            return await raw.query(`WITH updated AS (${text} RETURNING event_id)
+                DELETE FROM media_ai_activity_bindings WHERE event_id IN (SELECT event_id FROM updated)`, params);
         }
+        if (/^\s*UPDATE\s+media_activity_event_outbox\s+SET\s+rejected_at\b/i.test(text)) {
+            return await raw.query(`WITH updated AS (${text} RETURNING event_id)
+                DELETE FROM media_ai_activity_bindings WHERE event_id IN (SELECT event_id FROM updated)`, params);
+        }
+        return await raw.query(sql, params);
     };
+    return new Proxy(raw, {
+        get(target, prop) {
+            if (prop === 'query') return settle;
+            const value = target[prop];
+            return typeof value === 'function' ? value.bind(target) : value;
+        },
+    });
+}
+
+function activityEvents(raw, client) {
     return {
         prepare: (...args) => client.prepare(...args),
-        async publish(env, opts) {
-            const list = Array.isArray(env) ? env : [env];
-            const activityIds = list.filter((e) => e && e.event_type === 'ai.activity' && typeof e.event_id === 'string' && e.event_id)
-                .map((e) => e.event_id);
-            if (!activityIds.length) return await client.publish(env, opts);
-            let result;
-            try {
-                result = await client.publish(env, opts);
-            } catch (err) {
-                // A permanent Events refusal is terminal for the row (the outbox marks it rejected), so
-                // clear its picture binding now. Retryable failures keep the binding for the next attempt.
-                if (isPermanentEventRejection(err)) await clearBindings(activityIds);
-                throw err;
-            }
-            await clearBindings(activityIds);
-            return result;
-        },
+        // Delivery only talks to Events; the binding is removed atomically with the outbox settlement above.
+        publish: (env, opts) => client.publish(env, opts),
     };
 }
 
@@ -188,7 +199,7 @@ function init({
     const normal = createPgOutbox(raw, {
         events: eventsClient(fetch), intervalMs, onError, table: 'media_normal_event_outbox',
     });
-    const activity = createPgOutbox(raw, {
+    const activity = createPgOutbox(activityOutboxDb(raw), {
         events: activityEvents(raw, eventsClient(handoffActivityFetch(raw, fetch))),
         intervalMs, onError, table: 'media_activity_event_outbox', batchSize: 1,
     });
