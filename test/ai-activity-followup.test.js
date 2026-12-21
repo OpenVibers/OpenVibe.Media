@@ -463,12 +463,19 @@ const sharp = require('sharp');
             const turn = () => writer === 'manual'
                 ? rotateObject(pic.obj, 90, { by: `user:${SUBJECT}` })
                 : makeDetector().detect(pic.obj);
+            let turnResult;
             try {
-                await assert.rejects(turn(), /synthetic lost commit acknowledgement/);
+                turnResult = await turn();
             } finally {
                 raw.tx = realTx;
             }
             assert.ok(lost, `${writer} lost acknowledgement was simulated`);
+            if (writer === 'manual') {
+                assert.strictEqual(turnResult.id, pic.id, 'a committed lost-ack manual turn reports success');
+                assert.strictEqual(model.parseJson(turnResult.metadata, {}).rotation, 90);
+            } else {
+                assert.deepStrictEqual([turnResult.status, turnResult.turned], ['turned', true], 'a committed lost-ack model turn reports success');
+            }
             const row = await model.getObject(pic.id);
             const md = model.parseJson(row.metadata, {});
             assert.strictEqual(md.rotation, 90, `${writer}: committed rotation kept`);

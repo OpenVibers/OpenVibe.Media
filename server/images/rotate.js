@@ -109,9 +109,11 @@ async function turnGenerationCommitted(raw, change) {
 async function rotationTransaction(raw, work) {
     if (raw.inTransaction()) throw new Error('The outer rotation transaction must stage the turn');
     let change = null;
+    let workResult;
     try {
         const result = await raw.tx(async () => {
             const value = await work((staged) => { change = staged; });
+            workResult = value;
             if (change) change.publish();
             return value;
         }, { retries: 0 });
@@ -130,7 +132,13 @@ async function rotationTransaction(raw, work) {
             if (committed) {
                 // The database committed this generation even though its acknowledgement was lost:
                 // keep its pixels and remove only staging, never restore the prior inode underneath it.
+                // Report success with the committed generation so a manual retry does not turn it twice.
                 change.discard();
+                if (workResult !== undefined) return workResult;
+                if (change.generation && change.generation.objectId && typeof model.getObject === 'function') {
+                    try { return await model.getObject(change.generation.objectId); } catch { /* fall through */ }
+                }
+                return null;
             } else if (!uncertain) {
                 try { await change.rollback(); } catch (restore) {
                     // Leave the prior inode on disk if storage cannot restore it; never silently
