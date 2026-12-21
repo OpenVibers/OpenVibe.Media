@@ -26,7 +26,7 @@ jobs:
   security:
     uses: OpenVibers/OpenVibe.Shared/.github/workflows/security.yml@0584043496d2b737dc667380b1bf2f700aaafcda
   c2pa:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
