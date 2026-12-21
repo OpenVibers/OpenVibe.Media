@@ -45,8 +45,13 @@ const { spawn, spawnSync } = require('child_process');
                 if (!b) { res.statusCode = 404; return res.end(); }
                 const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range || '');
                 if (!m) return res.end(b);
-                res.statusCode = 206;
-                return res.end(b.subarray(Number(m[1]), Number(m[2]) + 1));
+                const start = Number(m[1]), end = Math.min(Number(m[2]), b.length - 1);
+                if (start > end) {
+                    res.writeHead(416, { 'Content-Range': `bytes */${b.length}` });
+                    return res.end();
+                }
+                res.writeHead(206, { 'Content-Range': `bytes ${start}-${end}/${b.length}`, 'Content-Length': end - start + 1 });
+                return res.end(b.subarray(start, end + 1));
             }
             res.setHeader('Content-Type', 'application/json');
             if (req.url === '/oauth/token') return res.end(JSON.stringify({ access_token: 'tok', token_type: 'Bearer', expires_in: 300 }));
