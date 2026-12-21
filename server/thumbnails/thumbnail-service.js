@@ -22,6 +22,7 @@ const fs = require('fs');
 const { spawn } = require('child_process');
 const config = require('../config');
 const db = require('../db/database');
+const { signJpegFile } = require('../c2pa/sign');
 
 // ── Constants ────────────────────────────────────────────────
 const THUMB_DIR = path.resolve(config.thumbnails.path);
@@ -135,9 +136,15 @@ function colourFromName(name) {
 /** Rename a just-written thumbnail to carry its colour; the name it ends up with (the same one when that fails). */
 async function nameWithColour(outPath, outFilename) {
     const hex = await colourOf(outPath);
-    if (!hex) return outFilename;
-    const named = outFilename.replace(/\.jpg$/, `-${hex}.jpg`);
-    try { fs.renameSync(outPath, path.join(THUMB_DIR, named)); return named; } catch { return outFilename; }
+    let finalPath = outPath;
+    let name = outFilename;
+    if (hex) {
+        const named = outFilename.replace(/\.jpg$/, `-${hex}.jpg`);
+        try { fs.renameSync(outPath, path.join(THUMB_DIR, named)); finalPath = path.join(THUMB_DIR, named); name = named; } catch { /* keep the first name */ }
+    }
+    // C2PA: sign the stored JPEG at its final name before its URL is published (unconfigured or failed = unsigned).
+    await signJpegFile(finalPath).catch(() => {});
+    return name;
 }
 
 /**
@@ -389,6 +396,8 @@ function saveLiveThumbnail(appId, streamId, imageData) {
         }
 
         fs.writeFileSync(outPath, buffer);
+        // C2PA: sign in the background (this path is synchronous; the deduped sign replaces the file by rename).
+        signJpegFile(outPath).catch(() => {});
         return `/t/${filename}`;
     } catch (err) {
         console.error('[Thumbnails] Save live thumbnail error:', err.message);

@@ -25,6 +25,7 @@ const fs = require('fs');
 const multer = require('multer');
 const db = require('../db/database');
 const thumbService = require('./thumbnail-service');
+const { signJpegFile } = require('../c2pa/sign');
 const { tenantAuth, tenantCors } = require('../auth');
 
 const router = express.Router({ mergeParams: true });
@@ -80,6 +81,8 @@ router.post('/:kind/:id', tenantAuth({ verb: 'write', allowUser: true }), upload
             if (buffer.length < 4) return res.status(400).json({ error: 'Invalid image data' });
             const filename = `${kind}-${numId}-${Date.now()}.jpg`;
             fs.writeFileSync(path.join(thumbService.THUMB_DIR, filename), buffer);
+            // C2PA: sign the stored JPEG before its URL is handed out (unconfigured or failed = unsigned).
+            await signJpegFile(path.join(thumbService.THUMB_DIR, filename)).catch(() => {});
             const url = `/t/${filename}`;
             const table = kind === 'vod' ? 'vods' : 'clips';
             await db.withObject(kind, numId, async () => await db.run(`UPDATE ${table} SET thumbnail_url = ? WHERE id = ?`, [url, numId]));   // row + objects together

@@ -52,6 +52,16 @@ const config = {
     assets: {
         path: process.env.ASSETS_PATH || './data/assets',
     },
+    // C2PA credentials for published thumbnails (server/c2pa/sign.js): a configured c2patool signs the stored
+    // thumbnail JPEG with the deployment's cert chain + key. All unset (the default) = thumbnails served unsigned.
+    c2pa: {
+        tool: process.env.MEDIA_C2PA_TOOL || '',
+        cert: process.env.MEDIA_C2PA_CERT || '',
+        key: process.env.MEDIA_C2PA_KEY || '',
+        signer: process.env.MEDIA_C2PA_SIGNER || '',
+        generator: process.env.MEDIA_C2PA_GENERATOR || 'OpenVibe Media pipeline',
+        settings: process.env.MEDIA_C2PA_SETTINGS || '',
+    },
     thumbnails: {
         path: process.env.THUMBNAILS_PATH || './data/thumbnails',
         // Resized and re-encoded thumbnails (GET /t/:id?w=&fmt=, server/thumbnails/variants.js): a rebuildable cache,
