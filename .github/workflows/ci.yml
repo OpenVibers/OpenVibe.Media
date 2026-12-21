@@ -12,6 +12,7 @@ jobs:
   test:
     uses: OpenVibers/OpenVibe.Shared/.github/workflows/test.yml@423fe519b5fe9594cc81b670e5ba5cb9f21f6176
     with:
+      apt-packages: ffmpeg   # the finalize and the clip upload measure the media they are given
       contracts-service: media
       test: 'npm test'
   # The same files through PostgreSQL + PgBouncer + Valkey, on a runner of its own so the two passes run at once (plan
@@ -19,6 +20,7 @@ jobs:
   test-pg:
     uses: OpenVibers/OpenVibe.Shared/.github/workflows/test.yml@423fe519b5fe9594cc81b670e5ba5cb9f21f6176
     with:
+      apt-packages: ffmpeg   # the same media the other store measures
       syntax-dirs: ''
       pin-drift: false
       test: 'eval "$(node_modules/openvibe-sdk/scripts/test-services.sh up)" && npm run test:pg'

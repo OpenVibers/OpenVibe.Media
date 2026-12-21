@@ -180,7 +180,9 @@ const { spawn, spawnSync } = require('child_process');
         await timeline.replace(shorty, 'source', rows.slice(0, 2));   // init + one 3 s segment: the timeline ends at 3 s
         const st = await runJob(shorty, {}, 'object.sprite');
         assert.strictEqual(st.status, 'succeeded', JSON.stringify(st.error));
-        assert.deepStrictEqual(st.result.sprite, require('../server/jobs/previews').spriteLayout(7, { frames: 100, columns: 10, tile_width: 160 }), 'the object duration, not the 3 s timeline end, lays the sheet out');
+        // The tiles past the 3 s timeline have no footage, so the sheet fills them black and records which ones
+        // are black (the storyboard leaves those cues empty rather than showing a fake preview of the gap).
+        assert.deepStrictEqual(st.result.sprite, { ...require('../server/jobs/previews').spriteLayout(7, { frames: 100, columns: 10, tile_width: 160 }), black_tiles: [1, 2] }, 'the object duration, not the 3 s timeline end, lays the sheet out');
         assert.deepStrictEqual([st.result.sprite.count, st.result.sprite.interval_seconds], [3, 2.333], 'same interval/count as the seek path over the 7 s source');
         const sto = await model.getObject(st.result.object_id);
         assert.strictEqual(model.parseJson(sto.metadata, {}).source_duration_seconds, 7, 'the seek metadata carries the real duration');
