@@ -10,6 +10,12 @@
  * Above the owner's confidence the picture is turned with the same code as a hand turn, and the answer, the model, the
  * confidence and the run's receipt are kept in its metadata. Below it, nothing is turned; the picture stays marked
  * "orientation unknown" so a later run may look again.
+ *
+ * Every answer commit is bound to the source row revision loaded before the model call (content hash/size,
+ * metadata, canonical location, lifecycle): two overlapping looks can never rotate pixels twice or emit two
+ * events, and a manual rotation/edit made while the model is answering wins over the stale answer. Public-work
+ * eligibility is checked at dispatch, inside the commit transaction (after the row lock) and the outbox relay
+ * rechecks it before delivery.
  */
 const fs = require('fs');
 const aiActivity = require('../ai-activity');
@@ -40,9 +46,27 @@ async function thumbnail(file, { sharp = null } = {}) {
     return { dataUrl: `data:image/jpeg;base64,${bytes.toString('base64')}`, bytes };
 }
 
+/** The material source state a model answer is committed against (visibility is checked separately). */
+function objectRevision(obj) {
+    if (!obj) return null;
+    const metadata = typeof obj.metadata === 'string' ? obj.metadata : JSON.stringify(obj.metadata || {});
+    return JSON.stringify({
+        id: obj.id || null,
+        metadata,
+        content_hash: obj.content_hash || null,
+        size_bytes: Number(obj.size_bytes) || 0,
+        canonical_provider: obj.canonical_provider || null,
+        canonical_key: obj.canonical_key || null,
+        legacy_ref: obj.legacy_ref || null,
+        lifecycle_status: obj.lifecycle_status || null,
+        deleted_at: obj.deleted_at || null,
+    });
+}
+
 function createDetector({ config, db, log = console, fetchImpl = globalThis.fetch, sharp = null, clock = { now: () => Date.now() } }) {
     const ai = config.ai || {};
     const enabled = Boolean(ai.internalUrl && ai.clientSecret) && config.orientation.enabled !== false;
+    const rawDb = () => (typeof db.getDb === 'function' ? db.getDb() : db);
 
     function tokensFor() {
         if (!enabled) return null;
@@ -71,8 +95,34 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
     }
 
     function inTx(fn) {
-        const raw = typeof db.getDb === 'function' ? db.getDb() : require('../db/database').getDb();
-        return raw.tx(fn);
+        return rawDb().tx(fn);
+    }
+
+    async function refreshObject(obj) {
+        if (obj && obj.id && typeof model.getObject === 'function') {
+            const stored = await model.getObject(obj.id).catch(() => null);
+            if (stored) return stored;
+        }
+        return obj;
+    }
+
+    async function lockedCurrent(id) {
+        return await rawDb().prepare('SELECT * FROM media_objects WHERE id = ? FOR UPDATE').get(id);
+    }
+
+    /** Apply a metadata change only when the locked row still matches `source`; null means it moved. */
+    async function updateMetadataIfUnchanged(source, build) {
+        const raw = rawDb();
+        const expected = objectRevision(source);
+        let updated = null;
+        await inTx(async () => {
+            const current = await lockedCurrent(source.id);
+            if (!current || objectRevision(current) !== expected) return;
+            const md = model.parseJson(current.metadata, {});
+            await model.updateObject(current.id, { metadata: build(md, current) });
+            updated = await model.getObject(current.id);
+        });
+        return updated;
     }
 
     // One verified public image action is announced after a usable model answer updated/turned the picture; an
@@ -91,30 +141,38 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
      * batch's first pass): it answers what the model said and changes nothing.
      * → { scanned: true, status, rotation, confidence, turned } | { scanned: false, reason }
      */
-    async function detect(obj, { apply = true } = {}) {
-        // Work from the current row: a retried detect sees a settled orientation or a delete/visibility change.
-        if (obj && obj.id && typeof model.getObject === 'function') {
-            const stored = await model.getObject(obj.id).catch(() => null);
-            if (stored) obj = stored;
+    async function detect(input, { apply = true } = {}) {
+        let source = await refreshObject(input);
+        if (!source || source.lifecycle_status !== 'ready' || !IMAGE_TYPES.includes(String(source.mime_type || '').toLowerCase())) {
+            return { scanned: false, reason: 'not_image' };
         }
-        if (!obj || obj.lifecycle_status !== 'ready' || !IMAGE_TYPES.includes(String(obj.mime_type || '').toLowerCase())) return { scanned: false, reason: 'not_image' };
-        const md = model.parseJson(obj.metadata, {});
+        let md = model.parseJson(source.metadata, {});
         if (md.orientation_status && md.orientation_status !== 'orientation unknown') return { scanned: false, reason: 'already_settled' };
-        const file = await localFile(obj);
+        const file = await localFile(source);
         if (!file) return { scanned: false, reason: 'no_local_copy' };
         // EXIF did settle it: the pixels are the source of truth and the detector is not asked.
         const meta = await (sharp || require('sharp'))(file, { limitInputPixels: 40_000_000, failOn: 'error', animated: false }).metadata();
         if (meta.orientation && Number(meta.orientation) >= 1 && Number(meta.orientation) <= 8) {
             if (apply && md.orientation_status !== 'orientation applied') {
-                await model.updateObject(obj.id, { metadata: { ...md, orientation_status: 'orientation applied', orientation_source: 'exif' } });
+                await updateMetadataIfUnchanged(source, (curMd) => ({ ...curMd, orientation_status: 'orientation applied', orientation_source: 'exif' }));
             }
             return { scanned: false, reason: 'exif' };
         }
         // A no-EXIF picture is "orientation unknown" from the moment it is seen: a later batch can find it even when
         // the detector is off now or the answer is below the threshold.
         if (apply && md.orientation_status !== 'orientation unknown') {
-            await model.updateObject(obj.id, { metadata: { ...md, orientation_status: 'orientation unknown', orientation_source: 'none' } });
+            const marked = await updateMetadataIfUnchanged(source, (curMd) => ({ ...curMd, orientation_status: 'orientation unknown', orientation_source: 'none' }));
+            if (!marked) return { scanned: false, reason: 'stale' };
+            source = marked;
         }
+        // Re-read before dispatch so this look is bound to the current source revision and catches a settled row.
+        source = await refreshObject(source);
+        if (!source || source.lifecycle_status !== 'ready' || !IMAGE_TYPES.includes(String(source.mime_type || '').toLowerCase())) {
+            return { scanned: false, reason: 'not_image' };
+        }
+        md = model.parseJson(source.metadata, {});
+        if (md.orientation_status && md.orientation_status !== 'orientation unknown') return { scanned: false, reason: 'already_settled' };
+        const sourceRevision = objectRevision(source);
         // Marked before the detector is even configured: a picture seen while the feature is off or unconfigured is
         // still found by the batch on the day the owner turns it on.
         if (!enabled) return { scanned: false, reason: 'disabled' };
@@ -122,12 +180,15 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
         // A detector that just answered "off" is not asked again for a minute: one uploader's picture does not need
         // an AI request while the owner has the feature off.
         if (clock.now() - lastOffAt < OFF_TTL_MS) return { scanned: false, reason: 'off' };
+        // Public-work eligibility at dispatch: a picture private/held/unlisted/moderation/etc before the model call
+        // cannot become counted work by being published mid-flight.
+        const dispatchEligible = await aiActivity.eligibleById(rawDb(), source.id).catch(() => false);
         let answer;
         try {
             const thumb = await thumbnail(file, { sharp });
             answer = await ask(thumb.dataUrl);
         } catch (err) {
-            log.warn(`[Orientation] ${obj.id}: OpenVibe.AI did not answer (${String((err && err.message) || err).slice(0, 160)})`);
+            log.warn(`[Orientation] ${source.id}: OpenVibe.AI did not answer (${String((err && err.message) || err).slice(0, 160)})`);
             return { scanned: true, status: 'unavailable', turned: false };
         }
         if (answer.status === 429) return { scanned: false, reason: 'budget' };
@@ -147,38 +208,56 @@ function createDetector({ config, db, log = console, fetchImpl = globalThis.fetc
             orientation_cost_usd: answer.body.cost_usd == null ? null : Number(answer.body.cost_usd),
         };
         if (![0, 90, 180, 270].includes(rotation) || !Number.isFinite(confidence)) {
-            await model.updateObject(obj.id, { metadata: { ...md, ...attempted, orientation_status: 'orientation unknown', orientation_reason: 'model answer unusable' } });
+            let stale = false;
+            await inTx(async () => {
+                const current = await lockedCurrent(source.id);
+                if (!current || objectRevision(current) !== sourceRevision) { stale = true; return; }
+                const curMd = model.parseJson(current.metadata, {});
+                await model.updateObject(current.id, {
+                    metadata: { ...curMd, ...attempted, orientation_status: 'orientation unknown', orientation_reason: 'model answer unusable' },
+                });
+            });
+            if (stale) return { scanned: false, reason: 'stale' };
             return { scanned: true, status: 'unreadable', rotation: null, confidence: null, turned: false };
         }
-        if (rotation !== 0 && Number.isFinite(threshold) && confidence >= threshold) {
-            let turned;
-            await inTx(async () => {
-                turned = await rotateObject(obj, rotation, {
+
+        let outcome = null;
+        await inTx(async () => {
+            const raw = rawDb();
+            const current = await lockedCurrent(source.id);
+            if (!current || objectRevision(current) !== sourceRevision) { outcome = { stale: true }; return; }
+            const curMd = model.parseJson(current.metadata, {});
+            const commitEligible = dispatchEligible && await aiActivity.isEligibleActivity(raw, current).catch(() => false);
+            if (rotation !== 0 && Number.isFinite(threshold) && confidence >= threshold) {
+                const turned = await rotateObject(current, rotation, {
                     by: 'svc:media:orientation',
                     extraMetadata: { ...attempted, orientation_source: 'model' },
                 });
-                await emitImageActivity(obj, answerAt);
-            });
-            try {
-                const app = await db.getApp(obj.app_id);
-                if (app) await require('../objects/namespaces').reconcileChain(app, obj.namespace);
-            } catch { /* the hourly reconcile catches it */ }
-            return { scanned: true, status: 'turned', rotation, confidence, turned: true, object: turned };
-        }
-        await inTx(async () => {
-            await model.updateObject(obj.id, {
+                if (commitEligible) await emitImageActivity(current, answerAt);
+                outcome = { status: 'turned', rotation, confidence, turned: true, object: turned };
+                return;
+            }
+            await model.updateObject(current.id, {
                 metadata: {
-                    ...md, ...attempted,
+                    ...curMd, ...attempted,
                     orientation_status: rotation === 0 ? 'orientation checked' : 'orientation unknown',
                     orientation_source: rotation === 0 ? 'model' : 'below_confidence',
                 },
             });
-            await emitImageActivity(obj, answerAt);
+            if (commitEligible) await emitImageActivity(current, answerAt);
+            outcome = { status: rotation === 0 ? 'upright' : 'below_confidence', rotation, confidence, turned: false };
         });
-        return { scanned: true, status: rotation === 0 ? 'upright' : 'below_confidence', rotation, confidence, turned: false };
+        if (outcome.stale) return { scanned: false, reason: 'stale' };
+        if (outcome.status === 'turned') {
+            try {
+                const app = await db.getApp(source.app_id);
+                if (app) await require('../objects/namespaces').reconcileChain(app, source.namespace);
+            } catch { /* the hourly reconcile catches it */ }
+        }
+        return { scanned: true, ...outcome };
     }
 
     return { enabled, detect };
 }
 
-module.exports = { createDetector, thumbnail };
+module.exports = { createDetector, thumbnail, objectRevision };

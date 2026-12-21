@@ -15,16 +15,18 @@
  *   an object deleted / its visibility changed → media.object.deleted | media.object.visibility_changed
  *                                             (subject object <id>; payload object id, tenant,
  *                                             kind, legacy_ref and the times/visibilities, nothing else)
- *   ai.activity (verified public image AI work) → ai.activity (subject object <id>; public-safe
- *                                             Contracts ai.activity@1 payload, actor null; server/ai-activity.js)
+ *   ai.activity (verified public image AI work) → ai.activity (anonymous internal envelope: service actor and
+ *                                             subject media, Contracts ai.activity@1 payload with actor null;
+ *                                             server/ai-activity.js; never picture-linked or public)
  *
  * The outbox row is written INSIDE the PostgreSQL transaction that makes the state change it describes
  * (record(), called from announce()): the event exists if and only if the change committed,
  * so a crash can neither lose an outcome nor announce one that rolled back. Delivery from the outbox
- * is at least once. Every tenant-scoped event is `internal` visibility: a VOD's own visibility decides
- * who may see it, and consumers (Live, Search) apply it. The one public-safe exception is
- * `ai.activity`, built only from verified public work with no tenant or content fields (server/ai-activity.js).
- * Lifecycle outcomes are `important` (roadmap §6.3); only storage.recovered is `low`.
+ * is at least once. Every event is `internal` visibility: a VOD's own visibility decides who may see it,
+ * consumers (Live, Search) apply it, and `ai.activity` is anonymous service-only so Network publishes only
+ * its rollups. Before delivering an `ai.activity` row the relay rechecks the internal object binding: a
+ * picture deleted, held, moderated or made non-public before delivery is skipped, not sent. Lifecycle
+ * outcomes are `important` (roadmap §6.3); only storage.recovered is `low`.
  *
  * Off unless EVENTS_URL and OV_OAUTH_CLIENT_SECRET are set (EVENTS_PUBLISH=off disables it).
  */
@@ -60,6 +62,46 @@ let outbox = null;
 let drainTimer = null;
 const stats = { queued: 0, lastError: null };
 
+/**
+ * Events client wrapper for Media's outbox relay: before publishing `ai.activity` envelopes it rechecks
+ * full public eligibility for the object bound inside Media's database (the object id is never in the
+ * envelope). Withdrawn/held/moderated/deleted/sandbox/non-ready work is skipped rather than delivered, and
+ * the internal binding is removed once its row is handled; other event types pass straight through.
+ */
+function wrapActivityEvents(eventsClient) {
+    return {
+        prepare: (...args) => eventsClient.prepare(...args),
+        async publish(input, opts) {
+            const many = Array.isArray(input);
+            const list = many ? input : [input];
+            if (!list.some((env) => env && env.event_type === 'ai.activity')) return eventsClient.publish(input, opts);
+            const raw = db.getDb();
+            const aiActivity = require('./ai-activity');
+            const kept = [];
+            const handled = [];
+            for (const env of list) {
+                if (!env || env.event_type !== 'ai.activity') { kept.push(env); continue; }
+                let eligible = false;
+                try {
+                    const binding = await raw.prepare('SELECT object_id FROM media_ai_activity_bindings WHERE event_id = ?').get(env.event_id);
+                    if (binding && typeof binding.object_id === 'string') {
+                        const row = await raw.prepare('SELECT * FROM media_objects WHERE id = ?').get(binding.object_id);
+                        eligible = Boolean(row && await aiActivity.isEligibleActivity(raw, row));
+                    }
+                } catch { eligible = false; }
+                if (eligible) kept.push(env);
+                handled.push(env.event_id);
+            }
+            const result = kept.length === 0 ? (many ? { results: [] } : { event_id: list[0] && list[0].event_id, duplicate: false })
+                : await eventsClient.publish(many ? kept : kept[0], opts);
+            for (const eventId of handled) {
+                try { await raw.prepare('DELETE FROM media_ai_activity_bindings WHERE event_id = ?').run(eventId); } catch { /* next publish retries the check */ }
+            }
+            return result;
+        },
+    };
+}
+
 function init({
     eventsUrl = (process.env.EVENTS_URL || '').replace(/\/+$/, ''),
     clientSecret = process.env.OV_OAUTH_CLIENT_SECRET || '',
@@ -82,7 +124,7 @@ function init({
     const client = createClient({ baseUrls: { events: eventsUrl }, tokenProvider: tokens, fetch: fetchImpl, retries: 0 });
     // The PostgreSQL outbox (its table is in migrations/0001_initial.sql); enqueue() joins the caller's transaction.
     outbox = createPgOutbox(db.getDb(), {
-        events: createEventsClient(client, { source: 'media' }),
+        events: wrapActivityEvents(createEventsClient(client, { source: 'media' })),
         intervalMs,
         onError: (err) => {
             const msg = err && err.message;
@@ -272,15 +314,23 @@ async function recordIndexDocument(eventType, subject, payload) {
 
 /**
  * Queue one verified public image AI activity event (ai.activity@1, server/ai-activity.js) inside the
- * transaction that records the work. The caller already verified public eligibility, app, audience and
- * absence of holds; this writes the bounded envelope as is (no tenant, metadata or content fields added).
- * Returns the prepared envelope (with event_id), or null when the outbox is off. Throws outside a
- * transaction or when the insert fails, so the caller's transaction can roll back its part.
+ * transaction that records the work. The envelope must be anonymous and internal (service actor and
+ * subject media, payload actor null); the object id stays only in Media's internal binding table so the
+ * relay can recheck eligibility before delivery. Returns the prepared envelope (with event_id), or null
+ * when the outbox is off. Throws outside a transaction or when the insert fails, so the caller's
+ * transaction can roll back its part.
  */
-async function recordAiActivity(envelope) {
+async function recordAiActivity(envelope, { objectId } = {}) {
     if (!outbox) return null;
     if (!envelope || envelope.event_type !== 'ai.activity') throw new Error('recordAiActivity expects an ai.activity envelope');
-    const env = await outbox.enqueue(inTx(), {
+    if (envelope.visibility !== 'internal'
+        || envelope.actor?.type !== 'service' || envelope.actor?.id !== 'media'
+        || envelope.subject?.type !== 'service' || envelope.subject?.id !== 'media') {
+        throw new Error('recordAiActivity expects an anonymous internal service ai.activity envelope');
+    }
+    if (typeof objectId !== 'string' || !objectId || objectId.length > 128) throw new Error('recordAiActivity expects a bounded internal object binding');
+    const t = inTx();
+    const env = await outbox.enqueue(t, {
         event_type: envelope.event_type,
         actor: envelope.actor,
         subject: envelope.subject,
@@ -288,6 +338,7 @@ async function recordAiActivity(envelope) {
         priority: envelope.priority,
         payload: envelope.payload,
     });
+    await t.query('INSERT INTO media_ai_activity_bindings (event_id, object_id) VALUES ($1, $2)', [env.event_id, objectId]);
     stats.queued++;
     return env;
 }
@@ -317,10 +368,12 @@ async function recordModeration(appId, payload) {
  */
 async function initWriter() {
     if (outbox) return outbox;
+    // Explicitly disabled publishing, or a restore drill: the running service relays nothing, so write no rows.
+    if (process.env.EVENTS_PUBLISH === 'off' || require('./drill').enabled) return null;
     const raw = db.getDb();
     if (!await raw.prepare("SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'event_outbox'").get()) return null;
     const client = createClient({ baseUrls: { events: 'http://127.0.0.1:9' }, retries: 0 });
-    outbox = createPgOutbox(raw, { events: createEventsClient(client, { source: 'media' }) });
+    outbox = createPgOutbox(raw, { events: wrapActivityEvents(createEventsClient(client, { source: 'media' })) });
     return outbox;
 }
 

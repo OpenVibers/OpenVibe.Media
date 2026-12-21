@@ -1,13 +1,17 @@
 'use strict';
 /**
- * Media's AI at work producer (plan-ai-activity-1217, step 3): one anonymous `ai.activity` event for each
- * successful OpenVibe.AI picture-orientation observation on a verified public, ready image.
+ * Media's AI at work producer (plan-ai-activity-1217, step 3): one anonymous internal `ai.activity`
+ * event for each successful OpenVibe.AI picture-orientation observation on a verified public, ready image.
  *
  * The Contracts `ai.activity@1` payload is deliberately tiny: kind, site, minute-rounded UTC time, counts and
  * `actor: null`. Media never verifies the person's "Show my AI activity" consent, so no subject is ever named.
- * The event never carries a title, description, metadata, EXIF, prompt, answer, model, receipt, confidence,
- * storage key or tenant. Private, unlisted/link, sandbox, moderated, held, deleted, non-ready or missing objects
- * produce no event at all - private work is never counted, even anonymously.
+ * The envelope is service-only and internal: actor and subject are Media itself (never the picture id), so a
+ * raw picture-linked event can never surface in public reads or replay; Network publishes only its anonymous
+ * rollups. The event never carries a title, description, metadata, EXIF, prompt, answer, model, receipt,
+ * confidence, storage key or tenant. Private, unlisted/link, unknown, sandbox, moderated, held, deleted,
+ * non-ready or missing objects produce no event at all - private work is never counted, even anonymously.
+ * Eligibility is checked at model dispatch, inside the state-commit transaction and again before outbox
+ * delivery (the binding table holds the object id only inside Media; it never enters the event).
  *
  * Semantics: one action is one successful, usable model answer (`rotation` 0/90/180/270 and a finite
  * confidence) that applies to the object's metadata or turns the pixels. Upright answers and
@@ -17,9 +21,10 @@
  * emits nothing; a below-confidence answer stays "orientation unknown" and a later re-look is a new
  * observation (another action) when the model answers again.
  *
- * The outbox row is written inside a transaction through `server/events.js` `recordAiActivity`:
- * callers already inside a transaction join it (through a savepoint); otherwise this helper opens one.
- * Any outbox/transaction failure is swallowed and logged so picture orientation never breaks.
+ * The outbox row and its internal object binding are written inside a transaction through `server/events.js`
+ * `recordAiActivity`: callers already inside a transaction join it (through a savepoint); otherwise this
+ * helper opens one. Any outbox/transaction failure is swallowed and logged so picture orientation never
+ * breaks.
  */
 const contracts = require('openvibe-contracts');
 
@@ -52,10 +57,9 @@ function minuteFloor(at) {
     return new Date(Math.floor(ms / 60000) * 60000).toISOString().slice(0, 16) + ':00.000Z';
 }
 
-/** Build the public-safe Contracts ai.activity@1 envelope for one Media image action. */
+/** Build the Contracts ai.activity@1 envelope for one Media image action: anonymous and internal only. */
 function envelopeFor(input = {}) {
-    const { objectId, at } = input || {};
-    const id = validObjectId(objectId);
+    const { at } = input || {};
     const payload = {
         kind: KIND,
         site: SITE,
@@ -68,8 +72,8 @@ function envelopeFor(input = {}) {
     return {
         event_type: EVENT_TYPE,
         actor: { type: 'service', id: ACTOR_SERVICE },
-        subject: { type: 'object', id },
-        visibility: 'public',
+        subject: { type: 'service', id: ACTOR_SERVICE },
+        visibility: 'internal',
         priority: 'low',
         payload,
     };
@@ -77,8 +81,7 @@ function envelopeFor(input = {}) {
 
 /**
  * Pure public-eligibility check for one media_objects row. Fails closed unless visibility is explicitly
- * public, the object is ready, not deleted, clear of moderation filters and, where present, public and an
- * image type. The database-backed helper also re-reads the row and checks app/share/hold state.
+ * public, the object is ready, not deleted, clear of moderation filters and a supported image type.
  */
 function isEligibleImageObject(obj) {
     if (!obj || typeof obj !== 'object') return false;
@@ -89,16 +92,67 @@ function isEligibleImageObject(obj) {
     if (obj.review_status != null && obj.review_status !== 'clear') return false;
     if (obj.review_category != null && obj.review_category !== 'fine') return false;
     if (obj.is_public != null && Number(obj.is_public) !== 1) return false;
-    if (obj.mime_type != null && !IMAGE_TYPES.includes(String(obj.mime_type).toLowerCase())) return false;
+    if (!IMAGE_TYPES.includes(String(obj.mime_type || '').toLowerCase())) return false;
     return true;
 }
 
 /**
+ * Full database-backed eligibility for one already-loaded media_objects row: the row checks above, the
+ * owning app exists in production (never sandbox), projected legacy VOD/clip visibility and share audience
+ * are public, and neither the object nor a clip's source VOD is under an unreleased hold. `raw` is Media's
+ * database handle; inside a transaction its queries run on that transaction.
+ */
+async function isEligibleActivity(raw, obj) {
+    if (!raw || typeof raw.prepare !== 'function' || !isEligibleImageObject(obj)) return false;
+    try {
+        if (typeof obj.app_id !== 'string' || !obj.app_id) return false;
+        const app = await raw.prepare('SELECT app_id, env FROM apps WHERE app_id = ?').get(obj.app_id);
+        if (!app || (app.env != null && app.env !== 'production')) return false;
+        if (obj.legacy_ref != null && String(obj.legacy_ref).trim() !== '') {
+            const legacy = LEGACY_RE.exec(String(obj.legacy_ref));
+            if (!legacy) return false;
+            const kind = legacy[1];
+            const rid = legacy[2];
+            const table = kind === 'vod' ? 'vods' : 'clips';
+            const row = await raw.prepare(`SELECT visibility, is_public FROM ${table} WHERE id = ? AND app_id = ?`)
+                .get(Number(rid), obj.app_id);
+            if (!row) return false;
+            const visibility = row.visibility || (row.is_public ? 'public' : 'private');
+            if (visibility !== 'public') return false;
+            if (row.is_public != null && Number(row.is_public) !== 1) return false;
+            const shares = await raw.prepare('SELECT audience FROM shares WHERE service = ? AND kind = ? AND resource_id = ?')
+                .all('media', kind, rid);
+            if (shares.some((share) => share.audience !== 'public')) return false;
+        }
+        const held = await raw.prepare(`SELECT 1 AS held FROM media_holds WHERE released_at IS NULL AND (object_id = ? OR object_id IN (
+            SELECT r.to_object_id FROM media_relationships r WHERE r.from_object_id = ? AND r.relation = 'clip_of'
+            UNION SELECT v.object_id FROM clips c JOIN vods v ON v.id = c.vod_id WHERE c.object_id = ?
+        )) LIMIT 1`).get(obj.id, obj.id, obj.id);
+        if (held) return false;
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/** Whether an object id still passes full eligibility right now (dispatch and delivery checks). */
+async function eligibleById(raw, objectId) {
+    if (!raw || typeof raw.prepare !== 'function' || typeof objectId !== 'string' || !objectId) return false;
+    try {
+        validObjectId(objectId);
+        const row = await raw.prepare('SELECT * FROM media_objects WHERE id = ?').get(objectId);
+        return Boolean(row && await isEligibleActivity(raw, row));
+    } catch {
+        return false;
+    }
+}
+
+/**
  * Record one image action for `object` (row or id) at `at` (default now). `appId`, when given, must be the
- * object's own tenant. Re-reads the object inside the transaction, verifies public eligibility, the app
- * exists and is not a sandbox, the legacy row/share audience is public when the object is a projected
- * VOD/clip, and no retention hold applies; then queues the envelope through Media's outbox. Returns the
- * queued envelope, or null when skipped/outbox off; never throws (outbox failures are logged and swallowed).
+ * object's own tenant. Re-reads the object inside the transaction with a row lock, verifies full public
+ * eligibility, app production state, legacy share audience and absence of holds; then queues the anonymous
+ * internal envelope and its internal object binding through Media's outbox. Returns the queued envelope,
+ * or null when skipped/outbox off; never throws (outbox failures are logged and swallowed).
  */
 async function recordImageActivity({ object, appId, at } = {}, deps = {}) {
     const log = deps.log || console;
@@ -106,39 +160,19 @@ async function recordImageActivity({ object, appId, at } = {}, deps = {}) {
     const database = deps.db && (typeof deps.db.getDb === 'function' || typeof deps.db.prepare === 'function')
         ? deps.db
         : require('./db/database');
+    const raw = typeof database.getDb === 'function' ? database.getDb() : database;
     const objectId = typeof object === 'string' ? object : (object && typeof object === 'object' ? object.id : null);
     if (typeof objectId !== 'string' || !objectId) return null;
     try {
-        const handle = typeof database.getDb === 'function' ? database.getDb() : database;
-        return await handle.tx(async () => {
-            const fresh = await handle.prepare('SELECT * FROM media_objects WHERE id = ? FOR UPDATE').get(objectId);
-            if (!fresh || !isEligibleImageObject(fresh)) return null;
+        validObjectId(objectId);
+        return await raw.tx(async () => {
+            const fresh = await raw.prepare('SELECT * FROM media_objects WHERE id = ? FOR UPDATE').get(objectId);
+            if (!fresh) return null;
             const resolvedAppId = appId == null ? fresh.app_id : String(appId);
             if (!fresh.app_id || resolvedAppId !== fresh.app_id) return null;
-            const app = await handle.prepare('SELECT app_id, env FROM apps WHERE app_id = ?').get(resolvedAppId);
-            if (!app || (app.env != null && app.env !== 'production')) return null;
-            if (fresh.legacy_ref) {
-                const legacy = LEGACY_RE.exec(String(fresh.legacy_ref));
-                if (legacy) {
-                    const kind = legacy[1];
-                    const rid = legacy[2];
-                    const table = kind === 'vod' ? 'vods' : 'clips';
-                    const row = await handle.prepare(`SELECT visibility, is_public FROM ${table} WHERE id = ? AND app_id = ?`)
-                        .get(Number(rid), fresh.app_id);
-                    if (!row) return null;
-                    const visibility = row.visibility || (row.is_public ? 'public' : 'private');
-                    if (visibility !== 'public') return null;
-                    if (row.is_public != null && Number(row.is_public) !== 1) return null;
-                    const share = await handle.prepare('SELECT audience FROM shares WHERE service = ? AND kind = ? AND resource_id = ?')
-                        .get('media', kind, rid);
-                    if (share && share.audience !== 'public') return null;
-                }
-            }
-            const held = await handle.prepare('SELECT 1 AS held FROM media_holds WHERE object_id = ? AND released_at IS NULL LIMIT 1')
-                .get(fresh.id);
-            if (held) return null;
-            const env = envelopeFor({ objectId: fresh.id, at: at == null ? Date.now() : at });
-            const queued = await events.recordAiActivity(env);
+            if (!await isEligibleActivity(raw, fresh)) return null;
+            const env = envelopeFor({ at: at == null ? Date.now() : at });
+            const queued = await events.recordAiActivity(env, { objectId: fresh.id });
             return queued == null ? null : queued;
         });
     } catch (err) {
@@ -150,6 +184,6 @@ async function recordImageActivity({ object, appId, at } = {}, deps = {}) {
 const emitImageActivity = recordImageActivity;
 
 module.exports = {
-    EVENT_TYPE, KIND, SITE, IMAGE_TYPES, MAX_OBJECT_ID,
-    minuteFloor, envelopeFor, isEligibleImageObject, recordImageActivity, emitImageActivity,
+    EVENT_TYPE, KIND, SITE, ACTOR_SERVICE, IMAGE_TYPES, MAX_OBJECT_ID,
+    minuteFloor, envelopeFor, isEligibleImageObject, isEligibleActivity, eligibleById, recordImageActivity, emitImageActivity,
 };

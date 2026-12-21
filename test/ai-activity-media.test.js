@@ -1,9 +1,10 @@
 'use strict';
-// Media's AI at work producer (plan-ai-activity-1217, step 3): one anonymous public ai.activity per
+// Media's AI at work producer (plan-ai-activity-1217, step 3): one anonymous internal ai.activity per
 // successful usable pics.orientation model answer on a verified public ready picture, queued through
 // Media's outbox in a transaction; private/unlisted/link/people/sandbox/moderated/deleted/non-ready
 // work and dry-run/disabled/off/budget/unavailable/unreadable/model failures emit nothing, and an
-// outbox failure never breaks orientation. The payload is only the Contracts ai.activity@1 fields.
+// outbox failure never breaks orientation. The payload is only the Contracts ai.activity@1 fields, the
+// envelope is service-only (no picture id) and internal.
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -55,12 +56,12 @@ const sharp = require('sharp');
         assert.throws(() => aiActivity.minuteFloor('not a date'));
         assert.throws(() => aiActivity.minuteFloor(NaN));
         assert.throws(() => aiActivity.minuteFloor());
-        const pure = aiActivity.envelopeFor({ objectId: 'med_01JAB2C3D4E5F6G7H8J9K0MNPQ', at: '2026-12-20T21:06:59.999Z' });
+        const pure = aiActivity.envelopeFor({ at: '2026-12-20T21:06:59.999Z' });
         assert.deepStrictEqual(pure, {
             event_type: 'ai.activity',
             actor: { type: 'service', id: 'media' },
-            subject: { type: 'object', id: 'med_01JAB2C3D4E5F6G7H8J9K0MNPQ' },
-            visibility: 'public',
+            subject: { type: 'service', id: 'media' },
+            visibility: 'internal',
             priority: 'low',
             payload: { kind: 'image', site: 'media', at: '2026-12-20T21:06:00.000Z', counts: { actions: 1 }, actor: null },
         });
@@ -68,16 +69,17 @@ const sharp = require('sharp');
         assert.ok(contracts.validate('ai.activity', pure.payload).valid);
         assert.deepStrictEqual(Object.keys(pure.payload).sort(), ['actor', 'at', 'counts', 'kind', 'site']);
         assert.deepStrictEqual(Object.keys(pure.payload.counts), ['actions']);
-        for (const bad of [undefined, null, '', '   ', 'has space', 'bad\nid', 'x'.repeat(aiActivity.MAX_OBJECT_ID + 1), 123, {}, ['med_01']]) {
-            assert.throws(() => aiActivity.envelopeFor({ objectId: bad, at: '2026-12-20T21:06:59.999Z' }), /objectId/);
-        }
-        assert.throws(() => aiActivity.envelopeFor({ objectId: 'med_01JAB2C3D4E5F6G7H8J9K0MNPQ', at: 'nope' }));
-        assert.throws(() => aiActivity.envelopeFor({ objectId: 'med_01JAB2C3D4E5F6G7H8J9K0MNPQ' }));
+        assert.ok(!JSON.stringify(pure).includes('med_'), 'envelope carries no picture-linked id');
+        assert.strictEqual(pure.visibility, 'internal', 'raw activity envelopes are internal, never public');
+        assert.throws(() => aiActivity.envelopeFor({ at: 'nope' }));
+        assert.throws(() => aiActivity.envelopeFor({}));
         const pureBase = {
             id: 'med_01JAB2C3D4E5F6G7H8J9K0MNPQ', visibility: 'public', lifecycle_status: 'ready',
             deleted_at: null, review_status: null, review_category: null, mime_type: 'image/jpeg', is_public: undefined,
         };
         assert.strictEqual(aiActivity.isEligibleImageObject(pureBase), true);
+        assert.strictEqual(aiActivity.isEligibleImageObject({ ...pureBase, id: 'has space' }), false);
+        assert.strictEqual(aiActivity.isEligibleImageObject({ ...pureBase, mime_type: null }), false, 'unknown media type is not an eligible image');
         for (const [key, value] of [
             ['visibility', 'unlisted'], ['visibility', 'private'], ['visibility', 'link'], ['visibility', 'people'],
             ['visibility', undefined], ['visibility', 'unknown'], ['lifecycle_status', 'uploading'], ['lifecycle_status', 'failed'],
@@ -159,16 +161,17 @@ const sharp = require('sharp');
         const e = afterPub[afterPub.length - 1];
         assert.strictEqual(e.event_type, 'ai.activity');
         assert.strictEqual(e.source, 'media');
-        assert.strictEqual(e.visibility, 'public');
+        assert.strictEqual(e.visibility, 'internal');
         assert.strictEqual(e.priority, 'low');
         assert.deepStrictEqual(e.actor, { type: 'service', id: 'media' });
-        assert.deepStrictEqual(e.subject, { type: 'object', id: pub.id });
+        assert.deepStrictEqual(e.subject, { type: 'service', id: 'media' });
         assert.ok(contracts.validate('ai.activity@1', e.payload).valid, JSON.stringify(contracts.validate('ai.activity@1', e.payload).errors));
         assert.deepStrictEqual(e.payload, {
             kind: 'image', site: 'media', at: aiActivity.minuteFloor(nowMs), counts: { actions: 1 }, actor: null,
         });
         assert.deepStrictEqual(Object.keys(e.payload).sort(), ['actor', 'at', 'counts', 'kind', 'site']);
         const eventJson = JSON.stringify(e);
+        assert.ok(!eventJson.includes(pub.id), 'raw envelope never carries the media object id');
         for (const secret of ['SECRET_TITLE', 'SECRET_DESCRIPTION', 'SECRET_PROMPT', 'SECRET_OUTPUT', 'SECRET_EXIF', 'SECRET_MODEL', 'SECRET_RECEIPT']) {
             assert.ok(!eventJson.includes(secret), `event must not leak ${secret}`);
         }

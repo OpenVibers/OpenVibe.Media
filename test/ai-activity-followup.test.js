@@ -1,0 +1,465 @@
+'use strict';
+// Codex 3 review follow-up for Media's ai.activity producer (PR #772):
+// - real Events acceptance (internal, anonymous service metadata, ai.activity@1) and Network rollup dedup;
+// - eligibility rechecked at dispatch, commit and delivery, including mid-flight publish/withdraw and
+//   withdrawn/held/moderated/deleted/non-ready/sandbox/legacy files before delivery;
+// - source-revision bound commits: overlapping 90/90 and 90/180 answers rotate once, one event; manual
+//   pixel/metadata edits and retries win over stale answers; legitimate re-look still counts once;
+// - upload and batch --apply with Events on/off and event/binding rollback on failure.
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+const crypto = require('crypto');
+const express = require('express');
+const sharp = require('sharp');
+
+(async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-ai-orientation-'));
+    const dir = (n) => { const d = path.join(tmp, n); fs.mkdirSync(d, { recursive: true }); return d; };
+    Object.assign(process.env, {
+        VOD_PATH: dir('vods'), CLIPS_PATH: dir('clips'), FILES_PATH: dir('files'),
+        THUMBNAILS_PATH: dir('thumbnails'), PASTES_PATH: dir('pastes'), OBJECTS_PATH: dir('objects'),
+        MEDIA_PUBLIC_URL: 'https://media.test', MEDIA_SIGNING_SECRET: 'test-signing-secret',
+        MEDIA_OBJECT_MAX_MB: '1', MEDIA_PGLITE_DIR: dir('pglite'),
+        OV_OAUTH_CLIENT_SECRET: 's', OV_AI_INTERNAL_URL: 'http://ai.test',
+        OV_NETWORK_INTERNAL_URL: 'http://network.test', OV_NETWORK_URL: 'https://openvibe.network',
+        MEDIA_ORIENTATION: 'on',
+    });
+
+    const nativeFetch = globalThis.fetch;
+    const aiToken = () => new Response(JSON.stringify({ access_token: 'test-token', token_type: 'Bearer', expires_in: 3600 }), { status: 200, headers: { 'content-type': 'application/json' } });
+    const aiResponse = (answer) => new Response(JSON.stringify({
+        method: 'vision', answered: true, ...answer, setting: { confidence: 0.8 },
+        model: 'SECRET_MODEL', receipt_id: 'SECRET_RECEIPT', cost_usd: 0.0001,
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+    globalThis.fetch = async (url, opts) => {
+        const s = String(url);
+        if (s.includes('http://network.test/oauth/token')) return aiToken();
+        if (s.includes('http://ai.test/api/v1/vision/orientation')) return aiResponse({ rotation: 90, confidence: 0.9 });
+        return nativeFetch(url, opts);
+    };
+
+    const contracts = require('openvibe-contracts');
+    const db = require('../server/db/database');
+    const config = require('../server/config');
+    const model = require('../server/objects/model');
+    const events = require('../server/events');
+    const aiActivity = require('../server/ai-activity');
+    const { createDetector } = require('../server/images/ai-orientation');
+    const { rotateObject } = require('../server/images/rotate');
+    const { runScript } = require('./helpers/run-script');
+    await db.initDb();
+    const raw = db.getDb();
+    const SUBJECT = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ';
+    const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
+
+    // Realistic Events stub: accepts only internal, anonymous service-metadata ai.activity@1 from media,
+    // deduplicates by event_id like Events#523, and feeds a Network rollup consumer that also dedupes by id.
+    const accepted = [];
+    const rejected = [];
+    const eventIds = new Map();
+    const networkSeen = new Set();
+    const networkRollup = { events: 0, actions: 0 };
+    const consumeNetwork = (env) => {
+        if (networkSeen.has(env.event_id)) return { duplicate: true };
+        networkSeen.add(env.event_id);
+        networkRollup.events += 1;
+        networkRollup.actions += Number(env.payload.counts.actions) || 0;
+        return { duplicate: false };
+    };
+    const stub = http.createServer((req, res) => {
+        let body = '';
+        req.on('data', (c) => { body += c; });
+        req.on('end', () => {
+            res.setHeader('Content-Type', 'application/json');
+            if (req.url === '/oauth/token') return res.end(JSON.stringify({ access_token: 'tok', token_type: 'Bearer', expires_in: 300 }));
+            if (req.method !== 'POST' || req.url !== '/api/v1/events') { res.statusCode = 404; return res.end('{}'); }
+            let parsed = {};
+            try { parsed = JSON.parse(body || '{}'); } catch { res.statusCode = 400; return res.end('{}'); }
+            const list = Array.isArray(parsed.events) ? parsed.events : [parsed];
+            const results = [];
+            for (const env of list) {
+                if (!env || env.event_type !== 'ai.activity') {
+                    // Other Media events (uploads, moderation actions) pass through; only ai.activity is under test here.
+                    const duplicate = eventIds.has(env && env.event_id);
+                    if (!duplicate) eventIds.set(env && env.event_id, env);
+                    results.push({ event_id: env && env.event_id, duplicate, cursor: 'cursor' });
+                    continue;
+                }
+                const bad = env.source !== 'media' || env.visibility !== 'internal' || env.version !== 1
+                    || env.actor?.type !== 'service' || env.actor?.id !== 'media'
+                    || env.subject?.type !== 'service' || env.subject?.id !== 'media'
+                    || env.payload?.actor !== null || env.payload?.site !== 'media'
+                    || !contracts.validate('ai.activity@1', env.payload).valid;
+                if (bad) {
+                    rejected.push(env);
+                    res.statusCode = 403;
+                    return res.end(JSON.stringify({ code: 'events.invalid_activity' }));
+                }
+                const duplicate = eventIds.has(env.event_id);
+                if (!duplicate) { eventIds.set(env.event_id, env); accepted.push(env); }
+                results.push({ event_id: env.event_id, duplicate, cursor: 'cursor' });
+            }
+            return res.end(JSON.stringify(Array.isArray(parsed.events) ? { results } : results[0]));
+        });
+    });
+    await new Promise((r) => stub.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${stub.address().port}`;
+
+    let outbox = null;
+    let nowMs = Date.parse('2026-12-20T00:00:00.000Z');
+    const nextTime = () => { nowMs += 3600000; return nowMs; };
+    const detectorConfig = {
+        ...config,
+        ai: { internalUrl: 'http://ai.test', clientSecret: 's', clientId: 'media', audience: 'openvibe.ai', timeoutMs: 5000 },
+        orientation: { enabled: true },
+    };
+    const makeDetector = (opts = {}) => createDetector({
+        config: detectorConfig, db, fetchImpl: globalThis.fetch, log: { warn: () => {} },
+        clock: { now: () => nowMs }, ...opts,
+    });
+
+    const imageBytes = await sharp({ create: { width: 30, height: 20, channels: 3, background: '#3c3' } }).jpeg().toBuffer();
+    async function picture({ app = 'media-hub', visibility = 'public', lifecycle = 'ready', metadata = {}, mime = 'image/jpeg', legacyRef = null, unknown = false } = {}) {
+        const id = await model.createObject({
+            app_id: app, namespace: app, kind: 'file', owner_subject: SUBJECT, visibility, lifecycle_status: lifecycle,
+            mime_type: mime, size_bytes: imageBytes.length, content_hash: sha(imageBytes), legacy_ref: legacyRef,
+            metadata: { title: 'SECRET_TITLE', description: 'SECRET_DESCRIPTION', ...(unknown ? { orientation_status: 'orientation unknown' } : {}), ...metadata },
+        });
+        fs.mkdirSync(config.objects.path, { recursive: true });
+        const key = path.join(config.objects.path, `${id}.jpg`);
+        fs.writeFileSync(key, imageBytes);
+        await model.updateObject(id, { canonical_provider: 'local', canonical_key: key });
+        await model.upsertLocation(id, { provider: 'local', key, state: 'present', size_bytes: imageBytes.length, checksum: sha(imageBytes), verified: true });
+        return { id, key, obj: await model.getObject(id) };
+    }
+    const envelopes = async () => (await raw.prepare('SELECT envelope FROM event_outbox ORDER BY id').all())
+        .map((r) => (typeof r.envelope === 'string' ? JSON.parse(r.envelope) : r.envelope));
+    const aiEnvelopes = async () => (await envelopes()).filter((e) => e.event_type === 'ai.activity');
+    const bindingCount = async () => Number((await raw.prepare('SELECT COUNT(*) AS n FROM media_ai_activity_bindings').get()).n);
+
+    try {
+        await db.upsertApp({ app_id: 'media-hub', api_key: 'mh-key-ai-followup' });
+        await db.upsertApp({ app_id: 'live', api_key: 'live-key-ai-followup' });
+        const sandbox = (await db.ensureProjectTenant('prj_01TESTAIFOLLOWUP00000001', 'sandbox', 1024)).app_id;
+
+        // Fresh writer/relay per scenario, stopped so flush() is explicit.
+        const startOutbox = async () => {
+            events._reset();
+            outbox = events.init({ eventsUrl: base, clientSecret: 's', networkUrl: base, intervalMs: 3600000 });
+            assert.ok(outbox);
+            await outbox.stop();
+            return outbox;
+        };
+        await startOutbox();
+
+        // ── 1/2. Accepted internal delivery, anonymous envelope, Network dedup on redelivery ──
+        nextTime();
+        const deliveredPic = await picture({ unknown: true });
+        const turned = await makeDetector().detect(deliveredPic.obj);
+        assert.deepStrictEqual([turned.status, turned.turned], ['turned', true]);
+        const beforeFlush = await aiEnvelopes();
+        const queued = beforeFlush.at(-1);
+        assert.strictEqual(queued.visibility, 'internal');
+        assert.deepStrictEqual(queued.subject, { type: 'service', id: 'media' });
+        assert.ok(!JSON.stringify(queued).includes(deliveredPic.id), 'queued envelope is not picture-linked');
+        assert.strictEqual(await bindingCount(), 1, 'internal object binding is stored alongside the outbox row');
+        await outbox.flush();
+        assert.strictEqual(accepted.length, 1, 'Events accepted the internal anonymous event');
+        assert.strictEqual(rejected.length, 0, 'no public/picture-linked or malformed envelope was offered');
+        assert.strictEqual(await bindingCount(), 0, 'binding is removed after delivery');
+        assert.strictEqual((await outbox.pending()), 0);
+        assert.deepStrictEqual(consumeNetwork(accepted[0]), { duplicate: false });
+        assert.deepStrictEqual([networkRollup.events, networkRollup.actions], [1, 1]);
+        // Events/Network redelivery of the same event id is deduplicated, not counted twice.
+        const retry = await nativeFetch(`${base}/api/v1/events`, {
+            method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer tok' }, body: JSON.stringify(accepted[0]),
+        });
+        const retryBody = await retry.json();
+        assert.strictEqual(retryBody.duplicate, true, 'Events answers a repeated event_id as duplicate');
+        assert.deepStrictEqual(consumeNetwork(accepted[0]), { duplicate: true });
+        assert.deepStrictEqual([networkRollup.events, networkRollup.actions], [1, 1], 'Network rollup counts the event once');
+        assert.ok(!JSON.stringify(accepted[0]).includes(deliveredPic.id));
+        console.log('✅ internal anonymous event accepted; Events/Network deduplicate redelivery once');
+
+        // ── 3a. Eligibility at delivery: withdrawn/held/moderated/deleted/non-ready/sandbox/legacy rows are skipped ──
+        nextTime();
+        const deliveryCases = [
+            ['private', async (pic) => { await raw.prepare('UPDATE media_objects SET visibility = ? WHERE id = ?').run('private', pic.id); }],
+            ['unlisted', async (pic) => { await raw.prepare('UPDATE media_objects SET visibility = ? WHERE id = ?').run('unlisted', pic.id); }],
+            ['held', async (pic) => { await model.placeHold({ object_id: pic.id, kind: 'moderation', reason: 'withdraw before delivery', placed_by: SUBJECT }); }],
+            ['moderated', async (pic) => { await raw.prepare("UPDATE media_objects SET review_status = 'quarantined', review_category = 'minor_sexual' WHERE id = ?").run(pic.id); }],
+            ['deleted', async (pic) => { await raw.prepare("UPDATE media_objects SET lifecycle_status = 'deleted', deleted_at = ov_now() WHERE id = ?").run(pic.id); }],
+            ['non-ready', async (pic) => { await raw.prepare("UPDATE media_objects SET lifecycle_status = 'uploading' WHERE id = ?").run(pic.id); }],
+            ['sandbox', async (pic) => { await raw.prepare('UPDATE media_objects SET app_id = ? WHERE id = ?').run(sandbox, pic.id); }],
+        ];
+        for (const [label, withdraw] of deliveryCases) {
+            const pic = await picture({ unknown: false });
+            const queuedRow = await raw.tx(async () => await aiActivity.recordImageActivity({ object: pic.obj, appId: 'media-hub', at: nextTime() }));
+            assert.ok(queuedRow && queuedRow.event_id, `${label}: event queued while public`);
+            await withdraw(pic);
+            const beforeAccepted = accepted.length;
+            await outbox.flush();
+            assert.strictEqual(accepted.length, beforeAccepted, `${label}: withdrawn event is not delivered`);
+            assert.strictEqual(await bindingCount(), 0, `${label}: binding is cleared after skip`);
+            assert.strictEqual(await outbox.pending(), 0, `${label}: skipped row is settled, not retried forever`);
+        }
+        // Legacy projected VOD whose share audience becomes non-public before delivery is skipped too.
+        const vodRow = await raw.prepare(`INSERT INTO vods (app_id, title, file_path, visibility, is_public, duration_seconds)
+            VALUES ('live', 'SECRET_VOD', ?, 'public', 1, 0) RETURNING id`).get(path.join(tmp, 'secret.webm'));
+        const legacy = await picture({ app: 'live', legacyRef: `legacy:live:vod:${Number(vodRow.id)}` });
+        await raw.prepare("INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media', 'vod', ?, '{}'::jsonb, 'public')")
+            .run(String(vodRow.id));
+        const legacyQueued = await raw.tx(async () => await aiActivity.recordImageActivity({ object: legacy.obj, appId: 'live', at: nextTime() }));
+        assert.ok(legacyQueued && legacyQueued.event_id);
+        await raw.prepare("UPDATE shares SET audience = 'people' WHERE service = 'media' AND kind = 'vod' AND resource_id = ?").run(String(vodRow.id));
+        const acceptedBeforeLegacy = accepted.length;
+        await outbox.flush();
+        assert.strictEqual(accepted.length, acceptedBeforeLegacy, 'legacy share withdrawn before delivery is not delivered');
+        console.log('✅ delivery rechecks all eligibility states and skips withdrawn work');
+
+        // ── 3b. Mid-flight publication and withdrawal ──
+        nextTime();
+        let hook = null;
+        const hookFetch = async (url, opts) => {
+            const s = String(url);
+            if (s.includes('http://network.test/oauth/token')) return aiToken();
+            if (hook) { await hook(); hook = null; }
+            return aiResponse({ rotation: 90, confidence: 0.9 });
+        };
+        // Private at dispatch, published while AI is answering: never counted.
+        const latePub = await picture({ visibility: 'private', unknown: true });
+        const beforeLatePub = (await aiEnvelopes()).length;
+        hook = async () => { await raw.prepare("UPDATE media_objects SET visibility = 'public' WHERE id = ?").run(latePub.id); };
+        const latePubOut = await makeDetector({ fetchImpl: hookFetch }).detect(latePub.obj);
+        assert.deepStrictEqual([latePubOut.status, latePubOut.turned], ['turned', true], 'private picture still turns for its owner');
+        assert.strictEqual((await aiEnvelopes()).length, beforeLatePub, 'private at dispatch, public mid-flight: no activity');
+        // Public at dispatch, withdrawn while AI is answering: never counted.
+        const lateWithdraw = await picture({ visibility: 'public', unknown: true });
+        const beforeWithdraw = (await aiEnvelopes()).length;
+        hook = async () => { await raw.prepare("UPDATE media_objects SET visibility = 'private' WHERE id = ?").run(lateWithdraw.id); };
+        const withdrawOut = await makeDetector({ fetchImpl: hookFetch }).detect(lateWithdraw.obj);
+        assert.deepStrictEqual([withdrawOut.status, withdrawOut.turned], ['turned', true], 'picture still turns for its owner');
+        assert.strictEqual((await aiEnvelopes()).length, beforeWithdraw, 'public at dispatch, withdrawn mid-flight: no activity');
+        console.log('✅ eligibility at dispatch and commit ignores mid-flight publication/withdrawal');
+
+        // ── 4. Overlapping answers bind commits to the source revision ──
+        const currentPixels = async (file) => { const m = await sharp(file).metadata(); return [m.width, m.height]; };
+        async function overlapping(answerA, answerB, order) {
+            nextTime();
+            const pic = await picture({ unknown: true });
+            const before = (await aiEnvelopes()).length;
+            const gates = [];
+            const gatedFetch = async (url) => {
+                const s = String(url);
+                if (s.includes('http://network.test/oauth/token')) return aiToken();
+                return await new Promise((resolve) => { gates.push(resolve); });
+            };
+            const detector = makeDetector({ fetchImpl: gatedFetch });
+            const p1 = detector.detect(await model.getObject(pic.id));
+            const p2 = detector.detect(await model.getObject(pic.id));
+            while (gates.length < 2) await new Promise((r) => setImmediate(r));
+            const answerFor = [answerA, answerB];
+            for (const index of order) gates[index](aiResponse(answerFor[index]));
+            const results = await Promise.all([p1, p2]);
+            const md = model.parseJson((await model.getObject(pic.id)).metadata, {});
+            return { pic, results, md, events: (await aiEnvelopes()).length - before, pixels: await currentPixels(pic.key) };
+        }
+        const both90 = await overlapping({ rotation: 90, confidence: 0.9 }, { rotation: 90, confidence: 0.9 }, [0, 1]);
+        assert.deepStrictEqual(both90.pixels, [20, 30], 'two overlapping 90° answers rotate pixels once (90°, not 180°)');
+        assert.strictEqual(both90.md.rotation, 90, 'metadata records one 90° turn');
+        assert.strictEqual(both90.md.orientation_status, 'orientation applied by model');
+        assert.strictEqual(both90.events, 1, 'two overlapping answers emit one event');
+        assert.deepStrictEqual(both90.results.map((r) => r.reason || r.status).sort(), ['stale', 'turned'], 'one commit wins, the other is stale');
+        const orderA = await overlapping({ rotation: 90, confidence: 0.9 }, { rotation: 180, confidence: 0.9 }, [0, 1]);
+        assert.deepStrictEqual([orderA.md.rotation, orderA.events, orderA.pixels], [90, 1, [20, 30]], 'first-resolved 90° wins exactly once');
+        const orderB = await overlapping({ rotation: 90, confidence: 0.9 }, { rotation: 180, confidence: 0.9 }, [1, 0]);
+        assert.deepStrictEqual([orderB.md.rotation, orderB.events, orderB.pixels], [180, 1, [30, 20]], 'later-resolved 180° wins exactly once in the other order');
+
+        // Manual pixel rotation while AI answers: stale answer cannot overwrite or double-turn; retry is settled.
+        nextTime();
+        const manualPic = await picture({ unknown: true });
+        const beforeManual = (await aiEnvelopes()).length;
+        let releaseManual;
+        let manualStarted;
+        const manualGate = new Promise((resolve) => { releaseManual = resolve; });
+        const manualReachedAi = new Promise((resolve) => { manualStarted = resolve; });
+        const manualFetch = async (url) => {
+            if (String(url).includes('http://network.test/oauth/token')) return aiToken();
+            manualStarted();
+            await manualGate;
+            return aiResponse({ rotation: 180, confidence: 0.9 });
+        };
+        const manualDetect = makeDetector({ fetchImpl: manualFetch }).detect(manualPic.obj);
+        await manualReachedAi;
+        await rotateObject(await model.getObject(manualPic.id), 90, { by: `user:${SUBJECT}` });
+        releaseManual();
+        const manualOut = await manualDetect;
+        assert.deepStrictEqual([manualOut.scanned, manualOut.reason], [false, 'stale'], 'stale answer loses to manual turn');
+        const manualMd = model.parseJson((await model.getObject(manualPic.id)).metadata, {});
+        assert.deepStrictEqual([manualMd.rotation, manualMd.orientation_status], [90, 'rotated by hand']);
+        assert.deepStrictEqual(await currentPixels(manualPic.key), [20, 30], 'manual turn is the only 90° rotation');
+        assert.strictEqual((await aiEnvelopes()).length, beforeManual, 'stale answer emits no event');
+        const retrySettled = await makeDetector().detect(await model.getObject(manualPic.id));
+        assert.deepStrictEqual([retrySettled.scanned, retrySettled.reason], [false, 'already_settled'], 'retry after manual turn does not ask or count');
+        assert.strictEqual((await aiEnvelopes()).length, beforeManual);
+
+        // Manual metadata edit while AI answers: preserved; a later legitimate look binds to the new revision.
+        nextTime();
+        const editPic = await picture({ unknown: true });
+        const beforeEdit = (await aiEnvelopes()).length;
+        let releaseEdit;
+        let editStarted;
+        const editGate = new Promise((resolve) => { releaseEdit = resolve; });
+        const editReachedAi = new Promise((resolve) => { editStarted = resolve; });
+        const editFetch = async (url) => {
+            if (String(url).includes('http://network.test/oauth/token')) return aiToken();
+            editStarted();
+            await editGate;
+            return aiResponse({ rotation: 90, confidence: 0.9 });
+        };
+        const editDetect = makeDetector({ fetchImpl: editFetch }).detect(editPic.obj);
+        await editReachedAi;
+        await model.updateObject(editPic.id, { metadata: { orientation_status: 'orientation unknown', note: 'manual metadata edit' } });
+        releaseEdit();
+        const editOut = await editDetect;
+        assert.deepStrictEqual([editOut.scanned, editOut.reason], [false, 'stale']);
+        const editMd = model.parseJson((await model.getObject(editPic.id)).metadata, {});
+        assert.strictEqual(editMd.note, 'manual metadata edit', 'manual metadata edit is preserved');
+        assert.strictEqual((await aiEnvelopes()).length, beforeEdit);
+        const relook = await makeDetector().detect(await model.getObject(editPic.id));
+        assert.deepStrictEqual([relook.status, relook.turned], ['turned', true], 'a new look after the edit succeeds against the new revision');
+        assert.strictEqual((await aiEnvelopes()).length, beforeEdit + 1, 'legitimate new look counts once');
+        assert.strictEqual(model.parseJson((await model.getObject(editPic.id)).metadata, {}).note, 'manual metadata edit', 'metadata note survives the answer merge');
+        console.log('✅ overlapping answers, manual edits, retries and legitimate re-look bind to source revision');
+
+        // ── 5a. Events on/off and event rollback on failure ──
+        // Settle events left pending by the concurrency checks above; all are still public and deliver once.
+        await outbox.flush();
+        assert.strictEqual(await bindingCount(), 0, 'pending concurrency events delivered and their bindings cleared');
+        // Failure to insert the internal binding rolls back the outbox row with it; orientation still commits.
+        nextTime();
+        const rollbackPic = await picture({ unknown: true });
+        const beforeRollback = (await aiEnvelopes()).length;
+        await raw.prepare('ALTER TABLE media_ai_activity_bindings RENAME TO media_ai_activity_bindings_off').run();
+        try {
+            const failedBinding = await makeDetector().detect(rollbackPic.obj);
+            assert.deepStrictEqual([failedBinding.status, failedBinding.turned], ['turned', true], 'orientation still turns when the event/binding fails');
+        } finally {
+            await raw.prepare('ALTER TABLE media_ai_activity_bindings_off RENAME TO media_ai_activity_bindings').run();
+        }
+        assert.strictEqual((await aiEnvelopes()).length, beforeRollback, 'event row rolled back when its binding could not be written');
+        assert.strictEqual(await bindingCount(), 0, 'no orphan binding remains');
+
+        // Upload path: complete triggers the detector; with Events on one event is queued, with Events off none.
+        const keys = crypto.generateKeyPairSync('rsa', { modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+        const auth = require('../server/auth');
+        auth._setNetworkPublicKeyForTests(keys.publicKey);
+        const objectRoutes = require('../server/objects/routes');
+        const app = express();
+        app.put('/api/v2/:app/objects/:id/content', ...objectRoutes.contentHandlers);
+        app.use(express.json());
+        app.use('/api/v2/:app/objects', objectRoutes);
+        const uploadServer = http.createServer(app);
+        await new Promise((r) => uploadServer.listen(0, '127.0.0.1', r));
+        const uploadBase = `http://127.0.0.1:${uploadServer.address().port}`;
+        const uploadTarget = (p) => {
+            const s = String(p);
+            if (s.startsWith('https://media.test')) return uploadBase + s.slice('https://media.test'.length);
+            return s.startsWith('http') ? s : uploadBase + s;
+        };
+        const uploadCall = async (method, p, { body, headers = {}, rawBody } = {}) => {
+            const h = { authorization: 'Bearer mh-key-ai-followup', ...headers };
+            let payload;
+            if (rawBody !== undefined) payload = rawBody;
+            else if (body !== undefined) { h['content-type'] = 'application/json'; payload = JSON.stringify(body); }
+            const res = await nativeFetch(uploadTarget(p), { method, headers: h, body: payload, redirect: 'manual' });
+            const text = await res.text();
+            let json = null; try { json = JSON.parse(text); } catch { /* not json */ }
+            return { status: res.status, body: json, text };
+        };
+        const uploadInit = async (visibility = 'public') => {
+            let r = await uploadCall('POST', '/api/v2/media-hub/objects', { body: { kind: 'file', mime_type: 'image/jpeg', size_bytes: imageBytes.length, filename: 'p.jpg', visibility, content_hash: sha(imageBytes) } });
+            assert.strictEqual(r.status, 201, r.text);
+            const id = r.body.id;
+            r = await uploadCall('PUT', r.body.upload.url, { headers: { 'Content-Type': 'application/octet-stream' }, rawBody: imageBytes });
+            assert.strictEqual(r.status, 200, r.text);
+            return id;
+        };
+        const waitApplied = async (id) => {
+            const until = Date.now() + 15000;
+            while (Date.now() < until) {
+                const md = model.parseJson((await model.getObject(id)).metadata, {});
+                if (md.orientation_status === 'orientation applied by model') return md;
+                await new Promise((r) => setTimeout(r, 20));
+            }
+            throw new Error(`orientation did not apply for ${id}`);
+        };
+        await startOutbox();
+        const uploadOnId = await uploadInit('public');
+        const uploadOnStart = (await aiEnvelopes()).length;
+        const completeOn = await uploadCall('POST', `/api/v2/media-hub/objects/${uploadOnId}/complete`, { body: {} });
+        assert.strictEqual(completeOn.status, 200, completeOn.text);
+        await waitApplied(uploadOnId);
+        assert.strictEqual((await aiEnvelopes()).length, uploadOnStart + 1, 'upload with Events on queues one activity event');
+        // Events off (EVENTS_PUBLISH=off): complete still turns, no event row.
+        events._reset();
+        process.env.EVENTS_PUBLISH = 'off';
+        assert.strictEqual(events.init({ eventsUrl: base, clientSecret: 's', networkUrl: base }), null);
+        const uploadOffId = await uploadInit('public');
+        const uploadOffStart = (await aiEnvelopes()).length;
+        const completeOff = await uploadCall('POST', `/api/v2/media-hub/objects/${uploadOffId}/complete`, { body: {} });
+        assert.strictEqual(completeOff.status, 200, completeOff.text);
+        await waitApplied(uploadOffId);
+        assert.strictEqual((await aiEnvelopes()).length, uploadOffStart, 'upload with Events off turns the picture but queues no event');
+        delete process.env.EVENTS_PUBLISH;
+        if (typeof uploadServer.closeAllConnections === 'function') uploadServer.closeAllConnections();
+        await new Promise((r) => uploadServer.close(r));
+        console.log('✅ upload path: Events on queues one event, Events off queues none, binding failure rolls back event');
+
+        // ── 5b. Batch script --apply initializes the outbox writer with Events on and stays silent with Events off ──
+        const batchOn = await picture({ unknown: true });
+        events._reset();
+        const beforeBatchOn = (await aiEnvelopes()).length;
+        const runOn = await runScript('scripts/orientation-detect.js', ['--apply', '--batch', '500'], { env: { MEDIA_ORIENTATION: 'on', EVENTS_PUBLISH: 'on' } });
+        assert.strictEqual(runOn.code, 0, runOn.err);
+        await db.initDb();
+        const rawAgain = db.getDb();
+        const batchOnMd = model.parseJson((await model.getObject(batchOn.id)).metadata, {});
+        assert.strictEqual(batchOnMd.orientation_status, 'orientation applied by model', 'batch --apply turns the picture');
+        const outboxAfterOn = (await rawAgain.prepare('SELECT envelope FROM event_outbox ORDER BY id').all())
+            .map((r) => (typeof r.envelope === 'string' ? JSON.parse(r.envelope) : r.envelope)).filter((e) => e.event_type === 'ai.activity');
+        assert.strictEqual(outboxAfterOn.length, beforeBatchOn + 1, 'batch --apply with Events on initializes the writer and queues one event');
+        assert.ok(outboxAfterOn.at(-1).visibility === 'internal' && !JSON.stringify(outboxAfterOn.at(-1)).includes(batchOn.id));
+        events._reset();
+        const batchOff = await picture({ unknown: true });
+        const beforeBatchOff = outboxAfterOn.length;
+        const runOff = await runScript('scripts/orientation-detect.js', ['--apply', '--batch', '500'], { env: { MEDIA_ORIENTATION: 'on', EVENTS_PUBLISH: 'off' } });
+        assert.strictEqual(runOff.code, 0, runOff.err);
+        await db.initDb();
+        const rawOff = db.getDb();
+        const batchOffMd = model.parseJson((await model.getObject(batchOff.id)).metadata, {});
+        assert.strictEqual(batchOffMd.orientation_status, 'orientation applied by model', 'batch --apply still turns with Events off');
+        const outboxAfterOff = (await rawOff.prepare('SELECT envelope FROM event_outbox ORDER BY id').all())
+            .map((r) => (typeof r.envelope === 'string' ? JSON.parse(r.envelope) : r.envelope)).filter((e) => e.event_type === 'ai.activity');
+        assert.strictEqual(outboxAfterOff.length, beforeBatchOff, 'batch --apply with Events off writes no event');
+        events._reset();
+        console.log('✅ batch --apply initializes the writer with Events on and writes nothing with Events off');
+
+        console.log('\n✅ All media ai.activity follow-up checks passed');
+        if (typeof stub.closeAllConnections === 'function') stub.closeAllConnections();
+        await new Promise((resolve) => stub.close(resolve));
+        await db.close();
+        fs.rmSync(tmp, { recursive: true, force: true });
+        process.exit(0);
+    } catch (err) {
+        events._reset();
+        try { if (typeof stub.closeAllConnections === 'function') stub.closeAllConnections(); await new Promise((resolve) => stub.close(resolve)); } catch { /* already closed */ }
+        try { await db.close(); } catch { /* closed */ }
+        try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* absent */ }
+        console.error(err);
+        process.exit(1);
+    }
+})().catch((err) => { console.error(err); process.exit(1); });
