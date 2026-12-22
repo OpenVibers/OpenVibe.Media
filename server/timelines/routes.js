@@ -6,7 +6,7 @@ const { authenticate } = require('./access');
 const { createUtcClipRouter } = require('../clip/utc-routes');
 const { resolveObjectId } = require('./alias');
 const { timelineEndpointMethods, isTimelinePreflight } = require('./preflight');
-const { buildRecap } = require('./recap');
+const { buildRecap, parseQuery } = require('./recap');
 
 const EPOCH = /^e[a-f0-9]{32}$/;
 const ASSET = /^(?:init(?:-[0-9]{1,6})?\.mp4|(?:part|seg)-[0-9]{1,16}\.m4s)$/;
@@ -100,6 +100,8 @@ function createRoutes({ service, clip = null }) {
         return res.json(payload);
     }));
     router.get('/:objectId/recap', read(async (req, res, actor) => {
+        const parsed = parseQuery(req.query || {});
+        if (!parsed.ok) return http.sendProblem(res, 400, 'timeline.invalid_query', { detail: parsed.detail });
         const snapshot = await service.snapshot(req.params.objectId, actor);
         const recap = buildRecap(snapshot, req.query || {});
         cors(res, actor);
@@ -111,7 +113,6 @@ function createRoutes({ service, clip = null }) {
         const payload = await service.at(req.params.objectId, wallMs, actor);
         cors(res, actor);
         return res.json(payload);
-
     }));
     router.get('/:objectId/hls.m3u8', read(async (req, res, actor) => {
         const v = await service.view(req.params.objectId, actor, { withMarkers: false });

@@ -50,22 +50,32 @@ function buildRecap(snapshot, query = {}) {
     const ranges = Array.isArray(snapshot.ranges) ? snapshot.ranges : [];
     const markers = Array.isArray(snapshot.markers) ? snapshot.markers : [];
     let duration = Number.isSafeInteger(snapshot.live_edge_ms) && snapshot.live_edge_ms > 0 ? snapshot.live_edge_ms : 0;
+    const intervals = [];
     for (const r of ranges) {
-        const end = r && Number(r.to_ms);
-        if (Number.isSafeInteger(end) && end > duration) duration = end;
+        const from = r && Number(r.from_ms), to = r && Number(r.to_ms);
+        if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || to <= from) continue;
+        intervals.push({ from, to });
+        if (to > duration) duration = to;
     }
+    const rangeEndAt = (at) => {
+        let end = -1;
+        for (const r of intervals) if (r.from <= at && at < r.to && r.to > end) end = r.to;
+        return end;
+    };
 
     const candidates = [];
     const seen = new Set();
     for (const m of markers) {
         if (!m || typeof m !== 'object') continue;
         const at = Number(m.at_ms);
-        if (!Number.isSafeInteger(at) || at < 0 || at >= duration || duration - at < MIN_PICK_MS) continue;
+        if (!Number.isSafeInteger(at) || at < 0 || at >= duration) continue;
+        const end = rangeEndAt(at);
+        if (end < 0 || end - at < MIN_PICK_MS) continue;
         if (!Object.prototype.hasOwnProperty.call(KIND_ORDER, m.kind)) continue;
         if (typeof m.id !== 'string' || !m.id || m.id.length > 128) continue;
         if (seen.has(m.id)) continue;
         seen.add(m.id);
-        candidates.push({ id: m.id, kind: m.kind, at_ms: at });
+        candidates.push({ id: m.id, kind: m.kind, at_ms: at, end_ms: end });
     }
     candidates.sort((a, b) => (KIND_ORDER[a.kind] - KIND_ORDER[b.kind]) || (a.at_ms - b.at_ms) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
@@ -73,7 +83,7 @@ function buildRecap(snapshot, query = {}) {
     const picks = [];
     for (const c of candidates) {
         if (picks.length >= parsed.limit || remaining < MIN_PICK_MS) break;
-        const span = Math.min(parsed.spanMs, remaining, duration - c.at_ms);
+        const span = Math.min(parsed.spanMs, remaining, c.end_ms - c.at_ms);
         if (span < MIN_PICK_MS) continue;
         picks.push({ marker_id: c.id, kind: c.kind, from_ms: c.at_ms, to_ms: c.at_ms + span, duration_ms: span });
         remaining -= span;
@@ -91,7 +101,7 @@ function buildRecap(snapshot, query = {}) {
         markers: candidates.length,
         truncated: picks.length < candidates.length,
     };
-    if (!picks.length) out.reason = candidates.length ? 'too_short_or_no_room' : 'no_markers';
+    if (!picks.length) out.reason = 'no_markers';
     return out;
 }
 
