@@ -3,9 +3,10 @@
 /**
  * POST /internal/views/chat-ownership   (OpenVibe.Chat only)
  *
- * Binds (or clears) a chat ref's trusted owner in content_view_chat_owners. Browser beacons never carry trusted
- * ownership: Media only accepts it from Chat's own service principal, on loopback, with a valid Network service
- * token for audience openvibe.media. Body: { refs: [{ kind: 'server'|'channel'|'room', id, owner|null }] } (max 200).
+ * Binds (or clears) a chat ref's trusted owner in content_view_chat_owners, and lets Chat #942 activate the staged
+ * reader switch after its complete backfill. Browser beacons never carry trusted ownership: Media only accepts it
+ * from Chat's own service principal, on loopback, with a valid Network service token for audience openvibe.media.
+ * Body: { refs: [{ kind: 'server'|'channel'|'room', id, owner|null }], activate?: true } (max 200 refs).
  */
 const express = require('express');
 const { http } = require('openvibe-contracts');
@@ -32,7 +33,8 @@ router.post('/', async (req, res, next) => {
         if (claims.actor_type !== 'service' || String(claims.sub || '') !== PRINCIPAL) {
             return problem(res, 403, 'capability.denied', `${PRINCIPAL} only`);
         }
-        const refs = req.body && Array.isArray(req.body.refs) ? req.body.refs : null;
+        const activate = !!(req.body && req.body.activate === true);
+        const refs = req.body && Array.isArray(req.body.refs) ? req.body.refs : (activate ? [] : null);
         if (!refs || refs.length > 200) return problem(res, 400, 'chat_ownership.invalid', 'refs must be an array of at most 200 refs');
         const valid = [];
         for (const raw of refs) {
@@ -44,7 +46,8 @@ router.post('/', async (req, res, next) => {
             valid.push({ kind, id, owner });
         }
         for (const r of valid) await views.setChatOwner(r.kind, r.id, r.owner);
-        return res.json({ ok: true, updated: valid.length });
+        if (activate) await views.activateChatOwnerReads();
+        return res.json({ ok: true, updated: valid.length, ...(activate ? { reads_active: await views.chatOwnerReadsActive() } : {}) });
     } catch (err) { next(err); }
 });
 

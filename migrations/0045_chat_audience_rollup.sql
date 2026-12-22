@@ -58,23 +58,21 @@ CREATE TABLE IF NOT EXISTS content_view_chat_owners (
     PRIMARY KEY (service, kind, item_id)
 );
 
--- Backfill the audience rollup from existing legacy rows, without removing or changing the legacy rows.
-INSERT INTO content_view_audience_counts
-    (service, kind, item_id, site, creator_subject, views, impressions, previews, opens, plays, bot_views,
-     watched, people, engaged, completed, watch_seconds, chats, live_peak, updated_at)
-SELECT service, kind, item_id, site, NULL, views, impressions, previews, opens, plays, bot_views,
-       watched, people, engaged, completed, watch_seconds, chats, live_peak, updated_at
-FROM content_view_counts WHERE service = 'chat' AND kind IN ('server', 'channel')
-ON CONFLICT (service, kind, item_id) DO NOTHING;
+-- Staged reader switch (12-21 review): legacy creator attribution stays in charge until Chat #942 has completed
+-- a full trusted-ownership backfill and explicitly activates this switch. Until then historical owners keep
+-- their reads (and rollback keeps working because every binding write mirrors the legacy creator columns);
+-- after activation only content_view_chat_owners grants Chat ownership.
+CREATE TABLE IF NOT EXISTS content_view_chat_owner_stage (
+    id integer PRIMARY KEY CHECK (id = 1),
+    reads_active boolean NOT NULL DEFAULT false,
+    activated_at text COLLATE "C",
+    updated_at text COLLATE "C" DEFAULT ov_now()
+);
+INSERT INTO content_view_chat_owner_stage (id, reads_active) VALUES (1, false)
+ON CONFLICT (id) DO NOTHING;
 
-INSERT INTO content_view_audience_actors
-    (service, kind, item_id, actor, first_ms, last_view_ms, last_public_ms, people_ms, completed_ms,
-     last_seen_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms)
-SELECT service, kind, item_id, actor, first_ms, last_view_ms, last_public_ms, people_ms, completed_ms,
-       last_seen_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms
-FROM content_view_actors WHERE service = 'chat' AND kind IN ('server', 'channel')
-ON CONFLICT (service, kind, item_id, actor) DO NOTHING;
-
+-- Create the old-write mirror triggers before reading legacy rows: their DDL lock prevents a concurrent
+-- old-version write from committing between the backfill snapshot and trigger activation.
 -- Mirror ordinary old-version writes on content_view_counts into the audience rollup. New-version writes set
 -- ov.views_audience_skip locally and update the rollup directly (they dual-write this old table too).
 CREATE OR REPLACE FUNCTION sync_audience_counts() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -89,7 +87,7 @@ BEGIN
         INSERT INTO content_view_audience_counts
             (service, kind, item_id, site, creator_subject, views, impressions, previews, opens, plays, bot_views,
              watched, people, engaged, completed, watch_seconds, chats, live_peak, updated_at)
-        VALUES (NEW.service, NEW.kind, NEW.item_id, NEW.site, NULL, NEW.views, NEW.impressions, NEW.previews,
+        VALUES (NEW.service, NEW.kind, NEW.item_id, NEW.site, NEW.creator_subject, NEW.views, NEW.impressions, NEW.previews,
                 NEW.opens, NEW.plays, NEW.bot_views, NEW.watched, NEW.people, NEW.engaged, NEW.completed,
                 NEW.watch_seconds, NEW.chats, NEW.live_peak, COALESCE(NEW.updated_at, ov_now()))
         ON CONFLICT (service, kind, item_id) DO UPDATE SET
@@ -106,6 +104,7 @@ BEGIN
             watch_seconds = content_view_audience_counts.watch_seconds + EXCLUDED.watch_seconds,
             chats = content_view_audience_counts.chats + EXCLUDED.chats,
             site = COALESCE(content_view_audience_counts.site, EXCLUDED.site),
+            creator_subject = COALESCE(content_view_audience_counts.creator_subject, EXCLUDED.creator_subject),
             live_peak = CASE WHEN EXCLUDED.live_peak IS NULL THEN content_view_audience_counts.live_peak
                              ELSE GREATEST(COALESCE(content_view_audience_counts.live_peak, 0), EXCLUDED.live_peak) END,
             updated_at = EXCLUDED.updated_at;
@@ -113,7 +112,7 @@ BEGIN
         INSERT INTO content_view_audience_counts
             (service, kind, item_id, site, creator_subject, views, impressions, previews, opens, plays, bot_views,
              watched, people, engaged, completed, watch_seconds, chats, live_peak, updated_at)
-        VALUES (NEW.service, NEW.kind, NEW.item_id, NEW.site, NULL, NEW.views, NEW.impressions, NEW.previews,
+        VALUES (NEW.service, NEW.kind, NEW.item_id, NEW.site, NEW.creator_subject, NEW.views, NEW.impressions, NEW.previews,
                 NEW.opens, NEW.plays, NEW.bot_views, NEW.watched, NEW.people, NEW.engaged, NEW.completed,
                 NEW.watch_seconds, NEW.chats, NEW.live_peak, COALESCE(NEW.updated_at, ov_now()))
         ON CONFLICT (service, kind, item_id) DO UPDATE SET
@@ -129,6 +128,7 @@ BEGIN
             completed = content_view_audience_counts.completed + (NEW.completed - OLD.completed),
             watch_seconds = content_view_audience_counts.watch_seconds + (NEW.watch_seconds - OLD.watch_seconds),
             chats = content_view_audience_counts.chats + (NEW.chats - OLD.chats),
+            creator_subject = COALESCE(content_view_audience_counts.creator_subject, NEW.creator_subject),
             live_peak = CASE WHEN content_view_audience_counts.live_peak IS NULL THEN NEW.live_peak
                              WHEN NEW.live_peak IS NULL THEN content_view_audience_counts.live_peak
                              ELSE GREATEST(content_view_audience_counts.live_peak, NEW.live_peak) END,
@@ -167,11 +167,16 @@ BEGIN
     IF NOT (COALESCE(NEW.service, OLD.service) = 'chat' AND COALESCE(NEW.kind, OLD.kind) IN ('server', 'channel')) THEN
         RETURN COALESCE(NEW, OLD);
     END IF;
+    -- Share the new writer's per-item+actor pre-count lock, taken in the same order as the new writer (old actor
+    -- row first, then this lock, then the audience actor row) so mixed old/new writers never deadlock or race the
+    -- same actor's pre-count window.
     IF TG_OP = 'DELETE' THEN
+        PERFORM pg_advisory_xact_lock(hashtext('media.views:' || OLD.service || ':' || OLD.kind || ':' || OLD.item_id || ':' || OLD.actor));
         DELETE FROM content_view_audience_actors
          WHERE service = OLD.service AND kind = OLD.kind AND item_id = OLD.item_id AND actor = OLD.actor;
         RETURN OLD;
     END IF;
+    PERFORM pg_advisory_xact_lock(hashtext('media.views:' || NEW.service || ':' || NEW.kind || ':' || NEW.item_id || ':' || NEW.actor));
     INSERT INTO content_view_audience_actors
         (service, kind, item_id, actor, first_ms, last_view_ms, last_public_ms, people_ms, completed_ms,
          last_seen_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms)
@@ -199,3 +204,22 @@ DROP TRIGGER IF EXISTS trg_content_view_audience_actors ON content_view_actors;
 CREATE TRIGGER trg_content_view_audience_actors
     AFTER INSERT OR UPDATE OR DELETE ON content_view_actors
     FOR EACH ROW EXECUTE FUNCTION sync_audience_actors();
+
+-- Backfill the audience rollup from existing legacy rows, without removing or changing the legacy rows.
+INSERT INTO content_view_audience_counts
+    (service, kind, item_id, site, creator_subject, views, impressions, previews, opens, plays, bot_views,
+     watched, people, engaged, completed, watch_seconds, chats, live_peak, updated_at)
+SELECT service, kind, item_id, site, creator_subject, views, impressions, previews, opens, plays, bot_views,
+       watched, people, engaged, completed, watch_seconds, chats, live_peak, updated_at
+FROM content_view_counts WHERE service = 'chat' AND kind IN ('server', 'channel')
+ON CONFLICT (service, kind, item_id) DO NOTHING;
+
+INSERT INTO content_view_audience_actors
+    (service, kind, item_id, actor, first_ms, last_view_ms, last_public_ms, people_ms, completed_ms,
+     last_seen_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms)
+SELECT service, kind, item_id, actor, first_ms, last_view_ms, last_public_ms, people_ms, completed_ms,
+       last_seen_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms
+FROM content_view_actors WHERE service = 'chat' AND kind IN ('server', 'channel')
+ON CONFLICT (service, kind, item_id, actor) DO NOTHING;
+
+

@@ -539,7 +539,7 @@ const http = require('http');
         assert.strictEqual((await get(refsQ({ service: 'chat', kind: 'room', id: 'room1' }))).json.counts['chat:room:room1'].real, undefined, 'chats is a real-only number: no real block publicly');
     });
 
-    await check('chat server audience is a separate rollup and chat ignores client creator ownership', async () => {
+    await check('chat server audience is a separate rollup and chat rooms stay isolated from site totals', async () => {
         const raw = db.getDb();
         assert.ok(await raw.prepare("SELECT 1 FROM content_view_audience_counts WHERE service = 'chat' AND kind = 'server' AND item_id = 'srv_1'").get(), 'it is recorded in the separate audience rollup');
         assert.ok(await raw.prepare("SELECT 1 FROM content_view_counts WHERE service = 'chat' AND kind = 'server' AND item_id = 'srv_1'").get(), 'new writes dual-write the old table for older Media instances/rollback');
@@ -548,34 +548,67 @@ const http = require('http');
         const after = (await get('/aggregate?scope=site&days=7')).json;
         assert.deepStrictEqual(after.totals, before.totals, 'a chat server beacon changes no site totals');
         assert.strictEqual(await raw.prepare("SELECT 1 FROM content_view_milestones WHERE service = 'chat' AND kind = 'server'").get(), undefined, 'nor creates a milestone');
-        // A forged chat creator is ignored; a person token alone cannot read the real numbers.
-        await post({ events: [{ ref: { service: 'chat', kind: 'room', id: 'forged_room', site: 'chat', creator: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ' }, how: 'open', seconds: 6, session: 'forge_session', start: true }] });
-        const forged = (await getAuthed('/counts?service=chat&kind=room&id=forged_room&real=1', CREATOR)).json.counts;
-        assert.strictEqual(forged.real, undefined, 'client-supplied chat creator does not grant real reads');
     });
 
-    await check('legacy browser-supplied Chat ownership never governs reads, retention or Report; trusted Chat ownership does', async () => {
+    await check('staged Chat ownership: historical reads survive before binding, activation switches readers and mirrors rollback columns', async () => {
         const raw = db.getDb();
         const day = new Date().toISOString().slice(0, 10);
-        // Simulate a pre-cutover row whose creator was supplied by a browser: that forged attribution must not grant
-        // real reads, retention or a Report creator row.
+        const readCreator = async (table, kind, id) => {
+            const row = await raw.prepare(`SELECT creator_subject FROM ${table} WHERE service = 'chat' AND kind = ? AND item_id = ?${table === 'content_view_days' || table === 'content_view_site_days' ? ' LIMIT 1' : ''}`).get(kind, id);
+            return row ? row.creator_subject : undefined;
+        };
+        // The reader switch starts staged off: existing legacy rows and new pre-#942 room writes keep their
+        // legitimate lone server-rendered owner attribution, so deploying Media before Chat loses no reads.
+        const stage = await raw.prepare('SELECT reads_active FROM content_view_chat_owner_stage WHERE id = 1').get();
+        assert.strictEqual(stage && stage.reads_active, false, 'the Chat reader switch starts inactive');
+        assert.ok((await getAuthed('/counts?service=chat&kind=room&id=room1&real=1', CREATOR)).json.counts.real, 'legacy owner still reads historical room counts before binding');
+        assert.strictEqual((await getAuthed('/retention?service=chat&kind=room&id=room1', CREATOR)).status, 200, 'legacy owner still reads historical retention before binding');
+        await post({ events: [{ ref: { service: 'chat', kind: 'room', id: 'forged_room', site: 'chat', creator: RIVAL_SUB }, how: 'open', seconds: 6, session: 'forge_session', start: true }] });
+        assert.ok((await getAuthed('/counts?service=chat&kind=room&id=forged_room&real=1', RIVAL)).json.counts.real, 'pre-activation legacy attribution remains readable (Chat #942 has not switched readers yet)');
+        // Pre-cutover row whose creator was supplied by a browser, plus a historical server row from the old path.
         await raw.prepare(`INSERT INTO content_view_counts (service, kind, item_id, site, creator_subject, views, opens, watched, people)
             VALUES ('chat', 'room', 'legacy_chat', 'chat', ?, 9, 9, 1, 1)`).run(RIVAL_SUB);
         await raw.prepare(`INSERT INTO content_view_days (service, kind, item_id, day, site, creator_subject, views, opens, watched, people)
             VALUES ('chat', 'room', 'legacy_chat', ?, 'chat', ?, 9, 9, 1, 1)`).run(day, RIVAL_SUB);
         await raw.prepare(`INSERT INTO content_view_site_days (service, kind, item_id, site, day, creator_subject, views, opens, watched, people)
             VALUES ('chat', 'room', 'legacy_chat', 'chat', ?, ?, 9, 9, 1, 1)`).run(day, RIVAL_SUB);
-        const legacyRead = await getAuthed('/counts?service=chat&kind=room&id=legacy_chat&real=1', RIVAL);
-        assert.strictEqual(legacyRead.json.counts.real, undefined, 'legacy browser-supplied creator does not grant real counts');
-        assert.strictEqual((await getAuthed('/retention?service=chat&kind=room&id=legacy_chat', RIVAL)).status, 403, 'nor retention');
-        const rivalAgg = (await getAuthed(`/aggregate?scope=item&creator=${RIVAL_SUB}&days=7&real=1`, SERVICE)).json;
-        assert.ok(!rivalAgg.rows.some((r) => r.id === 'chat:room:legacy_chat'), 'nor a legacy Report creator item');
+        await raw.prepare(`INSERT INTO content_view_counts (service, kind, item_id, site, creator_subject, views, opens, watched, people)
+            VALUES ('chat', 'server', 'old_srv_pre', 'chat', ?, 3, 3, 1, 1)`).run(RIVAL_SUB);
+        await raw.prepare(`INSERT INTO content_view_counts (service, kind, item_id, site, creator_subject, views, opens, watched, people)
+            VALUES ('chat', 'server', 'hist_server', 'chat', ?, 2, 2, 1, 1)`).run(RIVAL_SUB);
+        assert.ok((await getAuthed('/counts?service=chat&kind=server&id=old_srv_pre&real=1', RIVAL)).json.counts.real, 'historical server audience read keeps legacy owner before activation');
         // Only Chat's service principal may bind trusted ownership; another service and bad subjects are refused.
         assert.strictEqual((await postOwnership({ refs: [{ kind: 'room', id: 'trusted_room', owner: CREATOR_SUB }] }, SERVICE)).status, 403, 'only svc:chat binds ownership');
+        assert.strictEqual((await postOwnership({ activate: true }, SERVICE)).status, 403, 'only svc:chat activates the reader switch');
         assert.strictEqual((await postOwnership({ refs: [{ kind: 'room', id: 'trusted_room', owner: 'not-a-subject' }] }, CHAT)).status, 400, 'invalid owner refused');
-        const bound = await postOwnership({ refs: [{ kind: 'room', id: 'trusted_room', owner: CREATOR_SUB }] }, CHAT);
+        // Chat #942 backfill binds legitimate owners; each binding is mirrored into legacy columns for rollback.
+        const bound = await postOwnership({ refs: [
+            { kind: 'room', id: 'room1', owner: CREATOR_SUB },
+            { kind: 'room', id: 'trusted_room', owner: CREATOR_SUB },
+            { kind: 'server', id: 'hist_server', owner: CREATOR_SUB },
+        ] }, CHAT);
         assert.strictEqual(bound.status, 200);
-        assert.strictEqual(bound.json.updated, 1);
+        assert.strictEqual(bound.json.updated, 3);
+        assert.strictEqual(await readCreator('content_view_counts', 'server', 'hist_server'), CREATOR_SUB, 'binding mirrors the trusted owner into legacy counts for rollback');
+        // Activate after the complete backfill: trusted table is now the reader; unbound legacy/forged rows lose attribution
+        // in both live readers and legacy rollback columns.
+        const activated = await postOwnership({ refs: [], activate: true }, CHAT);
+        assert.strictEqual(activated.status, 200);
+        assert.strictEqual(activated.json.reads_active, true, 'Chat activates the reader switch');
+        assert.ok((await getAuthed('/counts?service=chat&kind=room&id=room1&real=1', CREATOR)).json.counts.real, 'bound historical room stays attributed to its legitimate owner');
+        assert.ok((await getAuthed('/counts?service=chat&kind=server&id=hist_server&real=1', CREATOR)).json.counts.real, 'bound server row stays attributed after activation');
+        assert.strictEqual((await getAuthed('/counts?service=chat&kind=room&id=forged_room&real=1', RIVAL)).json.counts.real, undefined, 'unbound browser-supplied room ownership is dropped at activation');
+        assert.strictEqual((await getAuthed('/counts?service=chat&kind=room&id=legacy_chat&real=1', RIVAL)).json.counts.real, undefined, 'legacy browser-supplied creator does not grant real counts after activation');
+        assert.strictEqual((await getAuthed('/retention?service=chat&kind=room&id=legacy_chat', RIVAL)).status, 403, 'nor retention');
+        assert.strictEqual((await getAuthed('/counts?service=chat&kind=server&id=old_srv_pre&real=1', RIVAL)).json.counts.real, undefined, 'unbound old server audience row loses attribution at activation');
+        const rivalAgg = (await getAuthed(`/aggregate?scope=item&creator=${RIVAL_SUB}&days=7&real=1`, SERVICE)).json;
+        assert.ok(!rivalAgg.rows.some((r) => r.id === 'chat:room:legacy_chat' || r.id === 'chat:room:forged_room'), 'nor a legacy/forged Report creator item');
+        for (const [table, kind, id] of [['content_view_counts', 'room', 'legacy_chat'], ['content_view_audience_counts', 'server', 'old_srv_pre'], ['content_view_counts', 'room', 'forged_room']]) {
+            assert.strictEqual(await readCreator(table, kind, id), null, `${table}: unbound legacy attribution is cleared at activation for rollback`);
+        }
+        for (const [table, kind, id] of [['content_view_counts', 'room', 'room1'], ['content_view_counts', 'server', 'hist_server'], ['content_view_audience_counts', 'server', 'hist_server']]) {
+            assert.strictEqual(await readCreator(table, kind, id), CREATOR_SUB, `${table}: legitimate bound attribution survives activation for rollback`);
+        }
         // A new room write with a forged browser creator gets the trusted Chat owner, readable by that owner only.
         await post({ events: [{ ref: { service: 'chat', kind: 'room', id: 'trusted_room', site: 'chat', creator: RIVAL_SUB }, how: 'open', seconds: 6, session: 'trusted_session_1', start: true }] });
         const row = await raw.prepare("SELECT creator_subject FROM content_view_counts WHERE service = 'chat' AND kind = 'room' AND item_id = 'trusted_room'").get();
@@ -589,8 +622,12 @@ const http = require('http');
         const rivalAfter = (await getAuthed(`/aggregate?scope=item&creator=${RIVAL_SUB}&days=7&real=1`, SERVICE)).json;
         assert.ok(!rivalAfter.rows.some((r) => r.id === 'chat:room:trusted_room'), 'the forged creator still does not');
         assert.ok(!rivalAfter.rows.some((r) => r.id === 'chat:room:legacy_chat'), 'legacy browser-supplied creator still has no Report items');
-        // Trusted ownership transfer and revocation work end to end for rooms and server/channel counts.
+        // A post-activation write with an unbound client creator is ignored (no attribution).
+        await post({ events: [{ ref: { service: 'chat', kind: 'room', id: 'unbound_room', site: 'chat', creator: RIVAL_SUB }, how: 'open', seconds: 6, session: 'unbound_session', start: true }] });
+        assert.strictEqual(await readCreator('content_view_counts', 'room', 'unbound_room'), null, 'post-activation new chat writes ignore client creator ownership');
+        // Trusted ownership transfer and revocation work end to end and mirror into legacy columns for rollback.
         await postOwnership({ refs: [{ kind: 'room', id: 'trusted_room', owner: RIVAL_SUB }] }, CHAT);
+        assert.strictEqual(await readCreator('content_view_counts', 'room', 'trusted_room'), RIVAL_SUB, 'transfer mirrors the new owner into legacy counts for rollback');
         assert.ok((await getAuthed('/counts?service=chat&kind=room&id=trusted_room&real=1', RIVAL)).json.counts.real, 'new trusted owner reads real counts');
         assert.strictEqual((await getAuthed('/counts?service=chat&kind=room&id=trusted_room&real=1', CREATOR)).json.counts.real, undefined, 'previous owner loses real counts after transfer');
         assert.strictEqual((await getAuthed('/retention?service=chat&kind=room&id=trusted_room', RIVAL)).status, 200, 'new trusted owner reads retention');
@@ -600,6 +637,7 @@ const http = require('http');
         const oldOwnerAgg = (await getAuthed(`/aggregate?scope=item&creator=${CREATOR_SUB}&days=7&real=1`, SERVICE)).json;
         assert.ok(!oldOwnerAgg.rows.some((r) => r.id === 'chat:room:trusted_room'), 'previous owner no longer has the Report item');
         await postOwnership({ refs: [{ kind: 'room', id: 'trusted_room', owner: null }] }, CHAT);
+        assert.strictEqual(await readCreator('content_view_counts', 'room', 'trusted_room'), null, 'revocation clears legacy counts for rollback');
         assert.strictEqual((await getAuthed('/counts?service=chat&kind=room&id=trusted_room&real=1', RIVAL)).json.counts.real, undefined, 'clearing ownership revokes real counts');
         assert.strictEqual((await getAuthed('/retention?service=chat&kind=room&id=trusted_room', RIVAL)).status, 403, 'clearing ownership revokes retention');
         const clearedAgg = (await getAuthed(`/aggregate?scope=item&creator=${RIVAL_SUB}&days=7&real=1`, SERVICE)).json;
@@ -654,6 +692,71 @@ const http = require('http');
         const afterRoom = (await get('/aggregate?scope=site&days=7')).json;
         assert.strictEqual(afterRoom.totals.views, afterNew.totals.views + 7, 'room rows still count in site totals (isolation from audience kinds)');
         assert.ok(!(await raw.prepare("SELECT 1 FROM content_view_audience_counts WHERE service = 'chat' AND item_id = 'room_isolated'").get()), 'rooms never enter the audience rollup');
+    });
+
+    await check('mixed old/new writers: migration order, both completion orders, shared pre-count dedup and room isolation', async () => {
+        const raw = db.getDb();
+        const migration = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0045_chat_audience_rollup.sql'), 'utf8');
+        const countTrigger = migration.indexOf('CREATE TRIGGER trg_content_view_audience_counts');
+        const actorTrigger = migration.indexOf('CREATE TRIGGER trg_content_view_audience_actors');
+        const backfill = migration.indexOf('-- Backfill the audience rollup');
+        assert.ok(countTrigger >= 0 && actorTrigger >= 0 && backfill >= 0 && countTrigger < backfill && actorTrigger < backfill,
+            'old-write mirror triggers are created before the legacy backfill commits, so no old write falls in between');
+        assert.ok(/pg_advisory_xact_lock\(hashtext\('media\.views:'/.test(migration), 'old-write actor trigger takes the shared pre-count advisory lock');
+        // Simulate one old-version Media writer (before the rollout) directly on the old tables: its triggers mirror
+        // into the audience rollup exactly as an old instance's writes do during coexistence / rollback.
+        const oldWriter = async (kind, id, actor, countUpdate) => raw.tx(async () => {
+            await raw.prepare(`INSERT INTO content_view_actors (service, kind, item_id, actor, first_ms, last_view_ms, last_public_ms, people_ms, last_seen_ms, watched_seconds)
+                    VALUES ('chat', ?, ?, ?, ?, ?, ?, ?, ?, 6)
+                    ON CONFLICT(service, kind, item_id, actor) DO UPDATE SET
+                        last_view_ms = excluded.last_view_ms, last_public_ms = excluded.last_public_ms,
+                        last_seen_ms = excluded.last_seen_ms, watched_seconds = GREATEST(content_view_actors.watched_seconds, excluded.watched_seconds)`)
+                .run(kind, id, actor, Date.now(), Date.now(), Date.now(), Date.now(), Date.now());
+            if (countUpdate) {
+                await raw.prepare(`INSERT INTO content_view_counts (service, kind, item_id, site, creator_subject, views, opens, watched, people)
+                        VALUES ('chat', ?, ?, 'chat', ?, 1, 1, 1, 1)
+                        ON CONFLICT(service, kind, item_id) DO UPDATE SET
+                            views = content_view_counts.views + 1, opens = content_view_counts.opens + 1,
+                            watched = content_view_counts.watched + 1, people = content_view_counts.people + 1`)
+                    .run(kind, id, RIVAL_SUB);
+            } else {
+                await raw.prepare(`INSERT INTO content_view_counts (service, kind, item_id, site, creator_subject, views, opens, watched, people)
+                        VALUES ('chat', ?, ?, 'chat', ?, 1, 1, 1, 1)`).run(kind, id, RIVAL_SUB);
+            }
+        });
+        const bothCounts = async (kind, id) => {
+            const aud = await raw.prepare("SELECT views, opens FROM content_view_audience_counts WHERE service = 'chat' AND kind = ? AND item_id = ?").get(kind, id);
+            const old = await raw.prepare("SELECT views, opens FROM content_view_counts WHERE service = 'chat' AND kind = ? AND item_id = ?").get(kind, id);
+            return { aud: aud && { views: Number(aud.views), opens: Number(aud.opens) }, old: old && { views: Number(old.views), opens: Number(old.opens) } };
+        };
+        // Completion order 1: old writer commits first, then the new writer.
+        const kind1 = 'server', id1 = 'mixed_old_first';
+        await oldWriter(kind1, id1, await views._internals.actorHash('session', 'mixed_old_first_session'), false);
+        await post({ events: [ev('chat', kind1, id1, 'open', 6, 'mixed_old_first_new', { start: true })] });
+        assert.deepStrictEqual(await bothCounts(kind1, id1), { aud: { views: 2, opens: 2 }, old: { views: 2, opens: 2 } }, 'old-then-new writes reach both rollups once each');
+        // Completion order 2: new writer commits first, then the old writer.
+        const kind2 = 'channel', id2 = 'mixed_new_first';
+        await post({ events: [ev('chat', kind2, id2, 'open', 6, 'mixed_new_first_new', { start: true })] });
+        await oldWriter(kind2, id2, await views._internals.actorHash('session', 'mixed_new_first_session'), true);
+        assert.deepStrictEqual(await bothCounts(kind2, id2), { aud: { views: 2, opens: 2 }, old: { views: 2, opens: 2 } }, 'new-then-old writes reach both rollups once each');
+        // Shared pre-count window: an old writer opens the actor, then the new writer sees that committed window and
+        // does not count the same open again in either rollup.
+        const kind3 = 'server', id3 = 'mixed_dedup';
+        const dedupActor = await views._internals.actorHash('session', 'mixed_dedup_session');
+        await oldWriter(kind3, id3, dedupActor, false);
+        const dedup = await post({ events: [ev('chat', kind3, id3, 'open', 6, 'mixed_dedup_session', { start: true })] });
+        assert.strictEqual(dedup.status, 200);
+        assert.deepStrictEqual(await bothCounts(kind3, id3), { aud: { views: 1, opens: 1 }, old: { views: 1, opens: 1 } }, 'mixed writers share the actor pre-count window: one open');
+        // A room written by the old path stays an ordinary item outside the audience rollup and site totals.
+        const beforeRoom = (await get('/aggregate?scope=site&days=7')).json;
+        const roomDay = new Date().toISOString().slice(0, 10);
+        await raw.prepare(`INSERT INTO content_view_counts (service, kind, item_id, site, creator_subject, views, opens)
+                VALUES ('chat', 'room', 'mixed_room', 'chat', NULL, 5, 5)`).run();
+        await raw.prepare(`INSERT INTO content_view_site_days (service, kind, item_id, site, day, creator_subject, views, opens)
+                VALUES ('chat', 'room', 'mixed_room', 'chat', ?, NULL, 5, 5)`).run(roomDay);
+        const afterRoom = (await get('/aggregate?scope=site&days=7')).json;
+        assert.strictEqual(afterRoom.totals.views, beforeRoom.totals.views + 5, 'a room write still reaches site totals (rooms are not audience rollups)');
+        assert.strictEqual(await raw.prepare("SELECT 1 FROM content_view_audience_counts WHERE service = 'chat' AND kind = 'room' AND item_id = 'mixed_room'").get(), undefined, 'a room never enters the audience rollup');
     });
 
     await check('two concurrent opens by one viewer count once in server and channel audience totals', async () => {
