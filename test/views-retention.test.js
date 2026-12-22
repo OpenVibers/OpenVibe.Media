@@ -25,7 +25,8 @@ const http = require('http');
     const auth = require('../server/auth');
     const SERVICE = 'svc_token_for_tests_0001', CREATOR = 'creator_token_for_tests_01', ADMIN = 'admin_token_for_tests_0001', OTHER = 'other_token_for_tests_0001';
     const CREATOR_SUBJECT = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ';
-    auth.verifyServiceToken = async (t) => (t === SERVICE ? { sub: 'service:live' } : null);
+    auth.verifyServiceTokenResult = async (t) => (t === SERVICE
+        ? { ok: true, claims: { actor_type: 'service', sub: 'svc:live' } } : { ok: false });
     auth.viewerOf = async (t) => ({
         [CREATOR]: { subject: CREATOR_SUBJECT, admin: false },
         [ADMIN]: { subject: 'usr_admin', admin: true },

@@ -61,7 +61,7 @@ const assert = require('assert');
     assert.match(r4.reason, /hashes to the object's content_hash/);
     assert.strictEqual(plan(reverted, { b2: good }, { b2: { size: 63803675, sha256: 'c'.repeat(64) } }).action, 'lost', 'other bytes than the hash: real corruption, never resized');
     assert.strictEqual(plan(reverted, { b2: good }).action, 'lost', 'no download, no resize');
-    h.exec('CREATE TABLE vods (id INTEGER PRIMARY KEY, file_size INTEGER)');
+    await h.exec('CREATE TABLE vods (id INTEGER PRIMARY KEY, file_size INTEGER)');
     await h.prepare("INSERT INTO vods VALUES (939, 63708377), (1277, 13631488) RETURNING id").run();
     await h.prepare("INSERT INTO media_objects VALUES ('med_4', 63708377, ?, 'ready', NULL)").run(HASH);
     await h.prepare("INSERT INTO media_locations (object_id, provider, key, state, size_bytes) VALUES ('med_4', 'b2', 'vods/c.webm', 'corrupt', 63803675) RETURNING id").run();
@@ -78,5 +78,6 @@ const assert = require('assert');
     assert.deepStrictEqual(await h.prepare('SELECT id, file_size FROM vods ORDER BY id').all(), [{ id: 939, file_size: 63708377 }, { id: 1277, file_size: 13631488 }], 'rollback restores the legacy rows');
     assert.deepStrictEqual(await h.prepare("SELECT size_bytes, content_hash FROM media_objects WHERE id = 'med_4'").get(), { size_bytes: 63708377, content_hash: HASH });
 
+    await h.close();
     console.log('h15 repair: all checks passed');
 })().catch((err) => { console.error(err); process.exit(1); });
