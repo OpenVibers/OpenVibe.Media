@@ -237,10 +237,110 @@ const jwt = require('jsonwebtoken');
         fs.renameSync(privateFile, goneFile);
         const retained = await request(retainedUrl, { Authorization: 'Bearer ' + ownerToken });
         assert.strictEqual(retained.status, 200, 'a retained cached frame remains served to its authorized viewer');
+        // The durable per-object index keeps the exact previously built frame addressable by elapsed time after
+        // the source disappears, including from a fresh service instance sharing the disk cache.
+        const retainedMeta = await request(`/v1/frames/${priv.objId}?at_ms=2000`, { Authorization: 'Bearer ' + ownerToken });
+        assert.strictEqual(retainedMeta.status, 200, retainedMeta.text.slice(0, 300));
+        assert.strictEqual(retainedMeta.body.frame.url, retainedUrl, 'exact cached frame metadata serves after source removal');
+        const retainedImage = await request(`/v1/frames/${priv.objId}/image?at_ms=2000`, { Authorization: 'Bearer ' + ownerToken });
+        assert.strictEqual(retainedImage.status, 200);
+        assert.match(retainedImage.headers.get('content-type') || '', /^image\/webp/);
+        assert.strictEqual((await request(`/v1/frames/${priv.objId}?at_ms=2000`)).status, 404, 'retained metadata still requires current access');
+        const restarted = require('express')();
+        restarted.use(createRoutes({ service: createFrameService() }));
+        const restartedServer = http.createServer(restarted).listen(0, '127.0.0.1');
+        if (!restartedServer.listening) await new Promise((ok) => restartedServer.once('listening', ok));
+        try {
+            const res = await fetch(`http://127.0.0.1:${restartedServer.address().port}/v1/frames/${priv.objId}?at_ms=2000`, { headers: { Authorization: 'Bearer ' + ownerToken } });
+            assert.strictEqual(res.status, 200, 'the retained index survives a service restart');
+            assert.strictEqual((await res.json()).frame.url, retainedUrl);
+        } finally {
+            await new Promise((ok) => restartedServer.close(ok));
+        }
         const gone = await request(`/v1/frames/${priv.objId}?at_ms=3000`, { Authorization: 'Bearer ' + ownerToken });
-        assert.strictEqual(gone.status, 410, `new rebuild after source disappearance: ${gone.status}`);
+        assert.strictEqual(gone.status, 410, `an uncached frame after source disappearance: ${gone.status}`);
         assert.strictEqual(gone.body.code, 'frames.vod_gone');
         fs.renameSync(goneFile, privateFile);
+
+        // A source restored between the initial miss and the final authorization wins over the retained frame:
+        // both metadata and image routes rebuild instead of returning the stale retained entry. Each route gets a
+        // fresh service so the memory cache does not hide whether the rebuild actually ran.
+        {
+            let resolveCalls = 0, ffmpegCalls = 0;
+            const wrapped = {
+                ...realDerive,
+                resolveSource: async (obj) => {
+                    resolveCalls++;
+                    if (resolveCalls === 1) return null;
+                    return await realDerive.resolveSource(obj);
+                },
+                ffmpeg: async (...args) => { ffmpegCalls++; return await realDerive.ffmpeg(...args); },
+            };
+            const runFresh = async (path) => {
+                const service = createFrameService({ deriveJobs: wrapped });
+                const appRestore = require('express')();
+                appRestore.use(createRoutes({ service }));
+                const serverRestore = http.createServer(appRestore).listen(0);
+                if (!serverRestore.listening) await new Promise((ok) => serverRestore.once('listening', ok));
+                try {
+                    resolveCalls = 0; ffmpegCalls = 0;
+                    const res = await fetch(`http://127.0.0.1:${serverRestore.address().port}${path}`, { headers: { Authorization: 'Bearer ' + ownerToken } });
+                    const buf = Buffer.from(await res.arrayBuffer());
+                    return { status: res.status, contentType: res.headers.get('content-type') || '', resolveCalls, ffmpegCalls, buf };
+                } finally {
+                    await new Promise((ok) => serverRestore.close(ok));
+                }
+            };
+            const metaRes = await runFresh(`/v1/frames/${priv.objId}?at_ms=2000`);
+            assert.strictEqual(metaRes.status, 200, 'metadata route rebuilds when the source is restored');
+            assert.ok(metaRes.resolveCalls >= 2, 'metadata rechecked source availability after the retained read');
+            assert.ok(metaRes.ffmpegCalls >= 1, 'metadata fell through to a rebuild');
+            const imgRes = await runFresh(`/v1/frames/${priv.objId}/image?at_ms=2000`);
+            assert.strictEqual(imgRes.status, 200, 'image route rebuilds when the source is restored');
+            assert.match(imgRes.contentType, /^image\/webp/);
+            assert.ok(imgRes.resolveCalls >= 2, 'image rechecked source availability after the retained read');
+            assert.ok(imgRes.ffmpegCalls >= 1, 'image fell through to a rebuild');
+        }
+
+        // A resolver failure is an operational error, not confirmed source absence: retained frames must not be
+        // served stale on the metadata, image or asset routes, and a failed post-read recheck stays retryable.
+        {
+            const runFailing = async (path, resolveImpl) => {
+                let resolveCalls = 0;
+                const wrapped = {
+                    ...realDerive,
+                    resolveSource: async (obj) => { resolveCalls++; return await resolveImpl(resolveCalls, obj); },
+                };
+                const service = createFrameService({ deriveJobs: wrapped });
+                const appFail = require('express')();
+                appFail.use(createRoutes({ service }));
+                const serverFail = http.createServer(appFail).listen(0);
+                if (!serverFail.listening) await new Promise((ok) => serverFail.once('listening', ok));
+                try {
+                    const res = await fetch(`http://127.0.0.1:${serverFail.address().port}${path}`, { headers: { Authorization: 'Bearer ' + ownerToken } });
+                    const text = await res.text();
+                    let body = null; try { body = JSON.parse(text); } catch { /* bytes */ }
+                    return { status: res.status, body, resolveCalls };
+                } finally {
+                    await new Promise((ok) => serverFail.close(ok));
+                }
+            };
+            for (const path of [`/v1/frames/${priv.objId}?at_ms=2000`, `/v1/frames/${priv.objId}/image?at_ms=2000`, retainedUrl]) {
+                const failed = await runFailing(path, async () => { throw new Error('database unavailable'); });
+                assert.strictEqual(failed.status, 503, `${path} fails retryably on a resolver error: ${failed.status}`);
+                assert.strictEqual(failed.body && failed.body.code, 'frames.unavailable');
+                assert.strictEqual(failed.resolveCalls, 1, `${path} did not fall back to retained bytes on a resolver error`);
+                const recheckFailed = await runFailing(path, async (call) => {
+                    if (call === 1) return null; // confirmed absent: the retained read begins
+                    throw new Error('storage provider unavailable');
+                });
+                assert.strictEqual(recheckFailed.status, 503, `${path} fails retryably when the post-read source recheck errors`);
+                assert.strictEqual(recheckFailed.body && recheckFailed.body.code, 'frames.unavailable');
+                assert.strictEqual(recheckFailed.resolveCalls, 2, `${path} rechecked source availability after the retained read`);
+                const confirmedGone = await runFailing(path, async () => null);
+                assert.strictEqual(confirmedGone.status, 200, `${path} still serves the retained frame when the source is confirmed absent`);
+            }
+        }
 
         // A revoked viewer loses the cached asset on the next fetch.
         await db.run('UPDATE media_objects SET visibility = ?, owner_subject = NULL WHERE id = ?', ['public', priv.objId]);

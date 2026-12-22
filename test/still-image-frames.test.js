@@ -133,16 +133,26 @@ const jwt = require('jsonwebtoken');
         assert.strictEqual((await request(`/v1/frames/${svg.id}?at_ms=0`)).status, 404);
         assert.strictEqual((await request(`/v1/frames/${audio.id}?at_ms=0`)).status, 404);
 
-        // Retained cached frames survive their source; a new rebuild is 410 frames.vod_gone.
+        // Retained cached frames survive their source: the exact cached still stays addressable by at_ms and bytes
+        // through the durable index, while a still whose source disappears before any frame was built is 410.
+        const goneFresh = await mkImage('gone-fresh');
         const beforeGone = await request(`/v1/frames/${gone.id}?at_ms=0`);
         assert.strictEqual(beforeGone.status, 200);
         fs.renameSync(gone.file, gone.file + '.moved');
+        fs.renameSync(goneFresh.file, goneFresh.file + '.moved');
         const retained = await request(beforeGone.body.frame.url);
         assert.strictEqual(retained.status, 200, 'the retained cached still remains served after its source disappears');
-        const rebuild = await request(`/v1/frames/${gone.id}?at_ms=0`);
+        const retainedMeta = await request(`/v1/frames/${gone.id}?at_ms=0`);
+        assert.strictEqual(retainedMeta.status, 200, retainedMeta.text.slice(0, 300));
+        assert.strictEqual(retainedMeta.body.frame.url, beforeGone.body.frame.url, 'the cached still metadata stays addressable after source removal');
+        const retainedImage = await request(`/v1/frames/${gone.id}/image?at_ms=0`);
+        assert.strictEqual(retainedImage.status, 200);
+        assert.match(retainedImage.headers.get('content-type') || '', /^image\/webp/);
+        const rebuild = await request(`/v1/frames/${goneFresh.id}?at_ms=0`);
         assert.strictEqual(rebuild.status, 410);
         assert.strictEqual(rebuild.body.code, 'frames.vod_gone');
         fs.renameSync(gone.file + '.moved', gone.file);
+        fs.renameSync(goneFresh.file + '.moved', goneFresh.file);
 
         // Empty still requests reject before resolving/queueing even when the worker queue is full, while a
         // cached frame-0 strip is served from the warm path without entering it.
