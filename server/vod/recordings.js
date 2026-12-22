@@ -57,7 +57,7 @@ async function partLengths(parts) {
 }
 
 /** A recording's public answer: its object id, state, length and parts with their place (recording time, ms). */
-async function present(rec) {
+async function present(rec, { derive: deriveOpt } = {}) {
     if (!rec) return null;
     const parts = await partsOf(rec.object_id);
     const lengths = await partLengths(parts);
@@ -69,7 +69,11 @@ async function present(rec) {
         return part;
     });
     const obj = await model.getObject(rec.object_id);
-    const derive = model.parseJson(obj?.metadata, {}).timeline_v1 !== true;
+    const derive = deriveOpt === true || (deriveOpt === undefined && model.parseJson(obj?.metadata, {}).timeline_v1 !== true);
+    // derive === false is a plain lookup (caption/source-plan reads): discovery still answers the playlist
+    // for an already-cut recording, but with derive off it queues nothing (joinedRows/discoveryForObject
+    // only derive — object.cmaf/rendition jobs per uncut part — when derive is on). Playback reads by key
+    // or id keep their exact prior discovery behaviour.
     const hls = await require('../objects/hls').discoveryForObject(obj, { derive }).catch(() => null);
     return {
         id: rec.object_id, key: rec.group_key, state: rec.state, duration_ms: at, duration_seconds: Math.round(at / 1000),
@@ -83,9 +87,9 @@ async function byKey(appId, key) {
     return rec ? await present(rec) : null;
 }
 
-async function get(appId, objectId) {
+async function get(appId, objectId, options = {}) {
     const rec = await db.get('SELECT * FROM media_recordings WHERE app_id = ? AND object_id = ?', [appId, String(objectId)]);
-    return rec ? await present(rec) : null;
+    return rec ? await present(rec, options) : null;
 }
 
 async function forVod(appId, vodId) {
@@ -310,8 +314,8 @@ router.get('/object/:id', tenantAuth({ verb: 'read' }), async (req, res) => {
         const row = await db.get('SELECT * FROM media_recordings WHERE app_id = ? AND object_id = ?', [req.appId, req.params.id]);
         if (!await visibleRecording(req, row)) return res.status(404).json({ error: 'Recording not found', code: 'media.recording.not_found' });
         const rec = await present(row);
-        rec.counts = rec.vod_id ? await require('../views/unified').countsFor({ service: 'media', kind: 'vod', id: String(rec.vod_id) }, { realFor: () => req.query.real === '1' }) : null;
-        return res.json(rec);
+        rec.counts = rec.vod_id ? await require('../views/unified').countsFor({ service: 'media', kind: 'vod', id: String(rec.vod_id) }, { realFor: require('../views/real').tenantRealFor(req) }) : null;
+        return res.json(require('../views/real').privateAnswer(res, rec));
     } catch (err) { return fail(res, err); }
 });
 
@@ -320,8 +324,8 @@ router.get('/:key', tenantAuth({ verb: 'read' }), async (req, res) => {
         const row = await db.get('SELECT * FROM media_recordings WHERE app_id = ? AND group_key = ?', [req.appId, req.params.key]);
         if (!await visibleRecording(req, row)) return res.status(404).json({ error: 'Recording not found', code: 'media.recording.not_found' });
         const rec = await present(row);
-        rec.counts = rec.vod_id ? await require('../views/unified').countsFor({ service: 'media', kind: 'vod', id: String(rec.vod_id) }, { realFor: () => req.query.real === '1' }) : null;
-        return res.json(rec);
+        rec.counts = rec.vod_id ? await require('../views/unified').countsFor({ service: 'media', kind: 'vod', id: String(rec.vod_id) }, { realFor: require('../views/real').tenantRealFor(req) }) : null;
+        return res.json(require('../views/real').privateAnswer(res, rec));
     } catch (err) { return fail(res, err); }
 });
 
