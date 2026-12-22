@@ -580,6 +580,19 @@ const http = require('http');
         }
         const after = await raw.prepare(`SELECT creator_subject FROM content_view_counts WHERE service = 'network' AND kind = 'profile' AND item_id = ?`).get(B);
         assert.strictEqual(after.creator_subject, B);
+        // Anonymous bare site totals are aggregate-only: they never disclose the stable subject owner (for example a
+        // profile that is no longer public) while authorized site rows and every total stay unchanged.
+        const anonSite = (await get('/aggregate?scope=site&id=network&days=7&real=1')).json;
+        assert.strictEqual(anonSite.real, true);
+        const anonNet = anonSite.rows.find((r) => r.id === 'network');
+        assert.ok(anonNet && anonNet.watched >= 1, 'open stats still carry the real totals');
+        assert.ok(anonSite.rows.every((r) => r.creator === null), 'anonymous site rows omit creator attribution');
+        assert.ok(!/usr_/.test(JSON.stringify(anonSite)), 'anonymous site answer exposes no stable subject');
+        const svcSite = (await getAuthed('/aggregate?scope=site&id=network&days=7&real=1', SERVICE)).json;
+        const svcNet = svcSite.rows.find((r) => r.id === 'network');
+        assert.ok(svcNet && /^usr_/.test(svcNet.creator || ''), 'authorized service site rows keep owner attribution');
+        assert.deepStrictEqual(anonNet, { ...svcNet, creator: null }, 'anonymous site row matches the authorized row minus creator');
+        assert.deepStrictEqual(anonSite.totals, svcSite.totals, 'anonymous site totals are unchanged');
         const report = (await getAuthed(`/aggregate?scope=item&service=network&kind=profile&id=${B}&days=7&real=1`, SERVICE)).json.rows[0];
         assert.strictEqual(report.creator, B, 'Report shows the corrected stable subject owner');
         // Legacy handle-keyed rows stay untouched: a new write never reassigns them to today's owner.
