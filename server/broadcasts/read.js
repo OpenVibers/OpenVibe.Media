@@ -1,6 +1,7 @@
 'use strict';
 
 const { projectBroadcast, projectLifecycle } = require('./projection');
+const { planMergeDryRun } = require('./merge-dry-run');
 const { createEventReader } = require('./verified-events');
 const SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -159,7 +160,16 @@ function createReadService({ db = require('../db/database'), eventSecret = null,
         return !!(await db.get('SELECT 1 AS found FROM media_broadcasts WHERE object_id = ? LIMIT 1', [objectId]));
     }
 
-    return { list, get, parts, events, health, position, isBroadcast };
+    /** Read-only continuity dry run for the caller's own broadcasts: no merge, no writes. */
+    async function mergeDryRun(actor, { days, gap_minutes: gapMinutes } = {}) {
+        needSubject(actor);
+        return await planMergeDryRun({
+            database: db, owner: actor, now: typeof now === 'function' ? now() : Date.now(),
+            ...(days === undefined ? {} : { days }), ...(gapMinutes === undefined ? {} : { gap_minutes: gapMinutes }),
+        });
+    }
+
+    return { list, get, parts, events, health, position, isBroadcast, mergeDryRun };
 }
 
 module.exports = { createReadService, summarizeHealth, locate, SUBJECT, OBJECT };
