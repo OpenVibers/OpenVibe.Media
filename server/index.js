@@ -362,6 +362,13 @@ const ready = (async () => {
     const transcriptService = require('./transcripts/service').createTranscriptService();
     app.locals.transcriptService = transcriptService;
     app.use(transcriptRoutes.createRoutes({ enabled: transcriptEnabled, service: transcriptService }));
+    const searchModule = require('./timelines/search');
+    app.use(searchModule.createRoutes({
+        service: searchModule.createSearchService({ timeline: timeline.service, transcript: transcriptEnabled ? transcriptService : null }),
+        authenticate: require('./timelines/access').authenticate,
+        accessPrincipal: transcriptRoutes.defaultAccessPrincipal,
+        enabled: !drill.enabled,
+    }));
     timeline.publisher.start();
     if (!drill.enabled && process.env.MEDIA_TIMELINE_ENABLED === '1' && process.env.MEDIA_BROADCAST_READ_ENABLED === '1') {
         const broadcastReads = require('./broadcasts/read-routes');
@@ -386,7 +393,12 @@ const ready = (async () => {
             transcript: transcriptEnabled ? transcriptService : null,
             reads: broadcastService,
         }));
-        extraTools.push(...require('./broadcasts/frame-tool').createFrameTools({ frames: frameService, reads: broadcastService }));
+        extraTools.push(...require('./broadcasts/timeline-tool').createTimelineMarkerTools({ timeline: timeline.service }));
+        extraTools.push(require('./broadcasts/timeline-tool').createTimelineSnapshotTool({
+            timeline: timeline.service,
+            reads: broadcastService,
+        }));
+        extraTools.push(...require('./broadcasts/frame-tool').createFrameTools({ frames: frameService, reads: broadcastService, objects: require('./objects/model') }));
         app.use(broadcastReads.createRoutes({ verify: userAuthClient.verify, delegatedVerify: userAuthClient.verifyDelegated,
             origin: new URL(config.publicUrl).origin, enabled: broadcastReads.enabledBy(process.env),
             service: broadcastService, eventSecret, extraTools }));

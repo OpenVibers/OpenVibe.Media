@@ -39,6 +39,8 @@ Authorization: Bearer <a person's Network token>      (optional: without it, sen
   - `creator` is the owner's Network canonical subject, which lets the owner's own token read the real numbers.
 - **`how`** is one of `impression`, `preview`, `open`, `watch` or `live`.
   - `bot` (with `agent`, the crawler's name) is accepted only with a first-party service token. A site server sends it when a crawler fetched the item's page.
+- **Developer-app tokens** (including sandbox tokens) are public-read only here; they cannot record views.
+  Anonymous browser sessions and signed-in people still use the normal beacon.
 - **`seconds`** is cumulative for the session and item, so a heartbeat resends the growing number. Send `start: true` on each play or replay.
 - **Limits:** up to 20 events a call; a person 180 events a minute; an address 600.
 - **The answer:** `{ results: [{ accepted, public, counted, engaged, reason? }] }`, where `counted` is a real view. It never says whether an item exists.
