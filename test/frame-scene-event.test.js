@@ -30,6 +30,7 @@ const path = require('path');
     assert.deepStrictEqual(preview.parseSceneOutput('frame:0    pts:32768   pts_time:2\nlavfi.scene_score=0.420000\n'), { at: 2, score: 0.42 });
     assert.strictEqual(preview.parseSceneOutput('frame:0 pts:1 pts_time:0.5\n'), null);
     assert.strictEqual(preview.parseSceneOutput('pts_time:1\nlavfi.scene_score=1.5\n'), null);
+    assert.deepStrictEqual(preview.parseSceneOutput('frame:0 pts:1 pts_time:0.5\nframe:1 pts:2 pts_time:2\nlavfi.scene_score=0.5\n'), { at: 2, score: 0.5 }, 'a frame without a score does not borrow the next frame\'s');
 
     const db = require('../server/db/database');
     const model = require('../server/objects/model');

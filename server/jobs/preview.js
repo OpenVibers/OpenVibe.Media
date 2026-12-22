@@ -83,12 +83,17 @@ async function firstSceneChange(input, remote, from, scanSeconds, ctx) {
 
 /** Parse ffmpeg metadata=print output for one selected frame: the elapsed time and the actual scene score. */
 function parseSceneOutput(text) {
-    const m = /pts_time:([0-9.]+)[\s\S]*?lavfi\.scene_score=([0-9.]+)/.exec(String(text || ''));
-    if (!m) return null;
-    const at = Number(m[1]);
-    const score = Number(m[2]);
-    if (!Number.isFinite(at) || at < 0 || !Number.isFinite(score) || score < 0 || score > 1) return null;
-    return { at, score };
+    const blocks = String(text || '').split(/(?=frame:)/);
+    for (const block of blocks) {
+        const t = /pts_time:([0-9.]+)/.exec(block);
+        const s = /lavfi\.scene_score=([0-9.]+)/.exec(block);
+        if (!t || !s) continue;
+        const at = Number(t[1]);
+        const score = Number(s[1]);
+        if (!Number.isFinite(at) || at < 0 || !Number.isFinite(score) || score < 0 || score > 1) return null;
+        return { at, score };
+    }
+    return null;
 }
 
 /** Where the preview starts (seconds inside the item's own window) and how long it is. */
