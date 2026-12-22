@@ -503,8 +503,13 @@ const ready = (async () => {
         });
         every(60 * 60 * 1000, () => thumbService.cleanupOldThumbnails());  // stale live thumbs
         // On-demand frames of deleted or missing objects: their cached files, variants and retained index are erased.
+        // One sweep at a time; an object whose removal failed keeps its folder and is retried by the next sweep.
         every(10 * 60 * 1000, async () => {
-            try { const r = await frameService.sweepRemoved(); if (r.removed) console.log(`[Frames] Removed the cached frames of ${r.removed} deleted object(s)`); } catch (err) { console.warn('[Frames] removal sweep:', err.message); }
+            try {
+                const r = await frameService.sweepRemoved();
+                if (r.removed) console.log(`[Frames] Removed the cached frames of ${r.removed} deleted object(s)`);
+                if (r.failed) console.warn(`[Frames] removal sweep: ${r.failed} object(s) kept for the next sweep`);
+            } catch (err) { console.warn('[Frames] removal sweep:', err.message); }
         });
         // Object model: purge native objects whose soft-delete retention has passed (held ones are kept).
         every(60 * 60 * 1000, async () => {

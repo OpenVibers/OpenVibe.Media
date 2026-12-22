@@ -108,8 +108,19 @@ function isFrameObject(obj) {
     return isVideoObject(obj) || isStillImage(obj);
 }
 
-function createFrameService({ database = db, objectAccess = access, deriveJobs = derive, config: cfg = config, maxDiskBytes = MAX_DISK_BYTES, maxDiskEntries = MAX_DISK_ENTRIES, stripBudgetMs = STRIP_BUDGET_MS, searchBudgetMs = SEARCH_BUDGET_MS, searchMaxMarkers = SEARCH_MAX_MARKERS } = {}) {
+const removeTreeDefault = (dir) => fs.rm(dir, { recursive: true, force: true });
+
+function createFrameService({ database = db, objectAccess = access, deriveJobs = derive, config: cfg = config, maxDiskBytes = MAX_DISK_BYTES, maxDiskEntries = MAX_DISK_ENTRIES, stripBudgetMs = STRIP_BUDGET_MS, searchBudgetMs = SEARCH_BUDGET_MS, searchMaxMarkers = SEARCH_MAX_MARKERS, removeTree = removeTreeDefault } = {}) {
     const root = () => path.join(path.resolve(cfg.objects.path), '.frames');
+    // Removal fence (sweepRemoved): an object's epoch is raised, under the disk lock, when its frames are erased
+    // because it is deleted or has no row. Every authorized object carries the epoch read before its row was read; a
+    // cache write (asset, retained index, memory) whose epoch is no longer current is a retired result and is refused,
+    // so work that was pending at removal can never recreate the cache of a removed object.
+    const fences = new Map();        // object id -> removal epoch
+    const fencedAt = new WeakMap();  // authorized object row -> the epoch read before that row was read
+    const pendingWriters = new Map();   // object id -> { app, n }: frame work in flight (swept even with no folder yet)
+    const epochOf = (obj) => (fencedAt.has(obj) ? fencedAt.get(obj) : (fences.get(String(obj.id)) || 0));
+    const retired = (obj, epoch) => (fences.get(String(obj.id)) || 0) !== epoch;
     const pinnedDisk = new Map();   // batch-emitted strip frames kept from later prune writes before the response
     const memory = new Map();   // object|at|generation -> { bytes, width, height, leaf }
     let memoryBytes = 0;
@@ -212,18 +223,16 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         }
         diskState = { bytes, entries };
     }
-    async function noteDiskFile(file, size) {
-        await withDiskLock(async () => {
-            if (!diskState) {
-                const current = await scanDisk();
-                await pruneDiskLocked(file);
-                if (!diskState) diskState = { bytes: current.bytes, entries: current.files.length };
-                return;
-            }
-            diskState.bytes += size;
-            diskState.entries += 1;
-            if (diskState.bytes > maxDiskBytes || diskState.entries > maxDiskEntries) await pruneDiskLocked(file);
-        });
+    async function noteDiskFileLocked(file, size) {
+        if (!diskState) {
+            const current = await scanDisk();
+            await pruneDiskLocked(file);
+            if (!diskState) diskState = { bytes: current.bytes, entries: current.files.length };
+            return;
+        }
+        diskState.bytes += size;
+        diskState.entries += 1;
+        if (diskState.bytes > maxDiskBytes || diskState.entries > maxDiskEntries) await pruneDiskLocked(file);
     }
     function pinDisk(files) {
         for (const file of files) pinnedDisk.set(file, (pinnedDisk.get(file) || 0) + 1);
@@ -289,12 +298,13 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             await fs.unlink(tmp).catch(() => {});
         }
     }
-    async function recordRetained(obj, atMs, format, got) {
+    async function recordRetained(obj, atMs, format, got, epoch = epochOf(obj)) {
         const file = indexPath(obj);
         if (!file) return;
         try {
-            await fs.mkdir(path.dirname(file), { recursive: true });
             await withDiskLock(async () => {
+                if (retired(obj, epoch)) return;   // removed meanwhile: a retired result recreates nothing
+                await fs.mkdir(path.dirname(file), { recursive: true });
                 const frames = await readIndex(obj);
                 frames[`${atMs}|${format}`] = { leaf: got.leaf, width: got.width, height: got.height };
                 const keys = Object.keys(frames);
@@ -342,10 +352,13 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
 
     async function authorize(objectId, principal) {
         if (!OBJECT.test(String(objectId || ''))) throw notFound();
+        const epoch = fences.get(String(objectId)) || 0;   // read before the row: a later removal retires this result
         let obj;
         try { obj = await objectAccess.objectFor(objectId, principal); } catch { throw notFound(); }
         if (!obj || !isFrameObject(obj) || await database.isSandboxTenant?.(obj.app_id)) throw notFound();
         await sourcePolicy(obj, principal);
+        // A row instance shared by two requests keeps the older (stricter) epoch.
+        if (obj && typeof obj === 'object') fencedAt.set(obj, fencedAt.has(obj) ? Math.min(fencedAt.get(obj), epoch) : epoch);
         return obj;
     }
 
@@ -437,7 +450,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return await work;   // own probe work: the worker slot stays held until it really stops
     }
 
-    async function extract(obj, atMs, source, generation, format = 'webp', timeoutMs = 30000) {
+    async function extract(obj, atMs, source, generation, format = 'webp', timeoutMs = 30000, epoch = epochOf(obj)) {
         const dir = path.join(root(), '.work');
         await fs.mkdir(dir, { recursive: true });
         const tmp = path.join(dir, `frame-${crypto.randomUUID()}.png`);
@@ -467,14 +480,20 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             const leaf = `f${generation.slice(0, 12)}-${sha256(bytes).slice(0, 32)}.${EXT_OF[format] || 'webp'}`;
             const dest = framePath(obj.app_id, obj.id, leaf);
             if (!within(root(), dest)) throw frameError(503, 'frames.unavailable', 'Frame cache path is invalid');
-            await fs.mkdir(path.dirname(dest), { recursive: true });
             if (!fsSync.existsSync(dest)) {
-                const tmpDest = dest + '.' + crypto.randomUUID() + '.tmp';
+                // Staged in .work, then linked into the object's folder under the disk lock, only while this result's
+                // removal epoch is current: a removal sweep and this write are ordered, never interleaved.
+                const tmpDest = path.join(dir, `asset-${crypto.randomUUID()}.tmp`);
                 try {
                     await fs.writeFile(tmpDest, bytes, { mode: 0o640, flag: 'wx' });
-                    try { await fs.rename(tmpDest, dest); }
-                    catch { if (!fsSync.existsSync(dest)) throw frameError(503, 'frames.unavailable', 'Frame cache write failed'); }
-                    await noteDiskFile(dest, bytes.length);
+                    await withDiskLock(async () => {
+                        if (retired(obj, epoch)) throw notFound();
+                        await fs.mkdir(path.dirname(dest), { recursive: true });
+                        if (fsSync.existsSync(dest)) return;
+                        try { await fs.rename(tmpDest, dest); }
+                        catch { if (!fsSync.existsSync(dest)) throw frameError(503, 'frames.unavailable', 'Frame cache write failed'); }
+                        await noteDiskFileLocked(dest, bytes.length);
+                    });
                 } finally { await fs.unlink(tmpDest).catch(() => {}); }
             }
             return { bytes, width: Number(meta.width), height: Number(meta.height), leaf };
@@ -498,7 +517,10 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         const key = `${obj.id}|${atMs}|${generation}|${format}`;
         const hit = memoryLookup(obj, atMs, generation, format);
         if (hit) return hit;
-        if (inflight.has(key)) return await timedWait(inflight.get(key), timeoutMs, 'Frame rebuild did not finish within the work deadline');
+        const epoch = epochOf(obj);
+        if (retired(obj, epoch)) throw notFound();
+        const flight = `${key}|${epoch}`;   // work from before a removal is never shared with work after it
+        if (inflight.has(flight)) return await timedWait(inflight.get(flight), timeoutMs, 'Frame rebuild did not finish within the work deadline');
         const deadline = Number.isFinite(hardDeadline) && hardDeadline > 0 ? hardDeadline : Date.now() + (Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30000);
         const left = () => Math.max(1, deadline - Date.now());
         const work = (async () => {
@@ -509,13 +531,22 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                 const { maxMs } = await probeOnce(obj, source, generation, left());
                 if (atMs >= maxMs) throw notAvailable('at_ms is outside the playable duration');
             }
-            const got = await extract(obj, atMs, source, generation, format, left());
+            const got = await extract(obj, atMs, source, generation, format, left(), epoch);
+            if (retired(obj, epoch)) throw notFound();
             remember(key, got);
-            await recordRetained(obj, atMs, format, got);
+            await recordRetained(obj, atMs, format, got, epoch);
+            if (retired(obj, epoch)) throw notFound();
             return got;
         })();
-        inflight.set(key, work);
-        work.finally(() => { if (inflight.get(key) === work) inflight.delete(key); }).catch(() => {});
+        const id = String(obj.id);
+        const writer = pendingWriters.get(id) || { app: String(obj.app_id), n: 0 };
+        writer.n++;
+        pendingWriters.set(id, writer);
+        inflight.set(flight, work);
+        work.finally(() => {
+            if (inflight.get(flight) === work) inflight.delete(flight);
+            if (--writer.n <= 0 && pendingWriters.get(id) === writer) pendingWriters.delete(id);
+        }).catch(() => {});
         return await work;
     }
 
@@ -523,8 +554,8 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         // A warm frame is served before taking a worker slot; only a miss waits in the bounded rebuild queue.
         const hit = memoryLookup(obj, atMs, generation, format);
         if (hit) return hit;
-        const key = `${obj.id}|${atMs}|${generation}|${format}`;
-        if (inflight.has(key)) return await timedWait(inflight.get(key), timeoutMs, 'Frame rebuild did not finish within the work deadline');
+        const flight = `${obj.id}|${atMs}|${generation}|${format}|${epochOf(obj)}`;
+        if (inflight.has(flight)) return await timedWait(inflight.get(flight), timeoutMs, 'Frame rebuild did not finish within the work deadline');
         return await limited(() => frameNow(obj, atMs, source, generation, format, { timeoutMs, deadline }), { timeoutMs, deadline });
     }
 
@@ -974,50 +1005,93 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         }
     }
 
+    /** The object's current row, read inside a transaction that holds its row lock while fn runs (a restore or
+     *  re-delete waits for it), or a plain read when the database offers no transactions. */
+    async function withCurrentRow(id, fn) {
+        const sql = 'SELECT id, app_id, lifecycle_status FROM media_objects WHERE id = ?';
+        const handle = typeof database.getDb === 'function' ? database.getDb() : null;
+        if (handle && typeof handle.tx === 'function') {
+            return await handle.tx(async (t) => fn(await t.prepare(`${sql} FOR UPDATE`).get(id)));
+        }
+        return await fn(await database.get(sql, [id]));
+    }
+    const removable = (row, app) => !row || row.lifecycle_status === 'deleted' || String(row.app_id) !== app;
+
     /**
      * Erase the cached frames of removed objects. Reads already stop at authorization once an object is deleted, but
      * its rebuilt frames, format variants and retained index stayed on disk until the size bound pruned them. This
-     * walks OBJECTS_PATH/.frames/<app>/<object>/ and removes each folder whose object row is gone, deleted, or names
-     * another tenant, then drops that object's memory and probe entries. A ready object keeps its frames, including
-     * frames retained after its source went away. A failed lookup removes nothing.
+     * walks OBJECTS_PATH/.frames/<app>/<object>/ (and every object with frame work in flight) and removes each folder
+     * whose object row is gone, deleted, or names another tenant, then drops that object's memory and probe entries.
+     *
+     * - A ready object keeps its frames, including frames retained after its source went away. The decision is taken
+     *   again on the current row, under its row lock, right before erasing: a restore that wins against a pending sweep
+     *   keeps the object's last usable frames.
+     * - A removal raises the object's fence under the disk lock, so a writer that was pending at removal cannot
+     *   recreate the cache afterwards (it is refused as missing); work started after a restore is not affected.
+     * - A failed lookup removes nothing. One object whose recheck or removal fails is counted in `failed` and does not
+     *   stop the others; its folder stays on disk, so the next sweep (or the next boot's) retries it.
      */
-    async function sweepRemoved() {
-        const dirs = [];
-        let apps;
-        try { apps = await fs.readdir(root(), { withFileTypes: true }); } catch { return { checked: 0, removed: 0 }; }
+    let sweeping = null;
+    function sweepRemoved() {
+        if (!sweeping) sweeping = sweepOnce().finally(() => { sweeping = null; });
+        return sweeping;
+    }
+    async function sweepOnce() {
+        const seen = new Set();
+        const candidates = [];
+        const add = (app, id) => {
+            const k = `${app}/${id}`;
+            if (!seen.has(k)) { seen.add(k); candidates.push({ app, id }); }
+        };
+        let apps = [];
+        try { apps = await fs.readdir(root(), { withFileTypes: true }); } catch { /* no cache yet */ }
         for (const app of apps) {
             if (!app.isDirectory() || app.name.startsWith('.')) continue;
             let objects;
             try { objects = await fs.readdir(path.join(root(), app.name), { withFileTypes: true }); } catch { continue; }
-            for (const obj of objects) {
-                if (obj.isDirectory() && OBJECT.test(obj.name)) dirs.push({ app: app.name, id: obj.name });
-            }
+            for (const obj of objects) if (obj.isDirectory() && OBJECT.test(obj.name)) add(app.name, obj.name);
         }
-        const removedIds = new Set();
-        let removed = 0;
-        for (let i = 0; i < dirs.length; i += 200) {
-            const chunk = dirs.slice(i, i + 200);
-            const rows = await database.all(`SELECT id, app_id, lifecycle_status FROM media_objects WHERE id IN (${chunk.map(() => '?').join(', ')})`,
-                chunk.map((d) => d.id));
-            const byId = new Map(rows.map((r) => [r.id, r]));
-            for (const d of chunk) {
-                const row = byId.get(d.id);
-                if (row && row.lifecycle_status !== 'deleted' && String(row.app_id) === d.app) continue;
-                const dir = path.join(root(), d.app, d.id);
-                if (!within(root(), dir)) continue;
-                await withDiskLock(async () => {
-                    await fs.rm(dir, { recursive: true, force: true });
-                    diskState = null;   // the next write rescans the real total
+        for (const [id, w] of pendingWriters) if (OBJECT.test(id)) add(w.app, id);
+        candidates.sort((x, y) => (x.app < y.app ? -1 : x.app > y.app ? 1 : x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+
+        // Every lookup first: a failed lookup removes nothing at all.
+        const rowsById = new Map();
+        const ids = [...new Set(candidates.map((d) => d.id))];
+        for (let i = 0; i < ids.length; i += 200) {
+            const chunk = ids.slice(i, i + 200);
+            const rows = await database.all(`SELECT id, app_id, lifecycle_status FROM media_objects WHERE id IN (${chunk.map(() => '?').join(', ')})`, chunk);
+            for (const r of rows) rowsById.set(String(r.id), r);
+        }
+
+        let removed = 0, failed = 0;
+        for (const d of candidates) {
+            if (!removable(rowsById.get(d.id), d.app)) continue;
+            const dir = path.join(root(), d.app, d.id);
+            if (!within(root(), dir)) continue;
+            try {
+                const erased = await withCurrentRow(d.id, async (row) => {
+                    if (!removable(row, d.app)) return false;   // restored (or recreated) since the lookup: keep
+                    // Only a removed object is fenced; a stray folder under another tenant is not where its writers write.
+                    const gone = !row || row.lifecycle_status === 'deleted';
+                    await withDiskLock(async () => {
+                        if (gone) {
+                            fences.set(d.id, (fences.get(d.id) || 0) + 1);
+                            for (const key of [...memory.keys()]) if (key.split('|')[0] === d.id) dropMemory(key);
+                            for (const key of [...probes.keys()]) if (key.split('|')[0] === d.id) probes.delete(key);
+                        }
+                        diskState = null;   // the next write rescans the real total
+                        await removeTree(dir);
+                    });
+                    return true;
                 });
-                removedIds.add(d.id);
-                removed++;
+                if (erased && fsSync.existsSync(dir)) throw new Error('the frame folder is still present');
+                if (erased) removed++;
+            } catch (err) {
+                failed++;
+                console.warn(`[Frames] removal sweep: ${d.app}/${d.id} kept for the next sweep: ${err && err.message}`);
             }
         }
-        if (removedIds.size) {
-            for (const key of [...memory.keys()]) if (removedIds.has(key.split('|')[0])) dropMemory(key);
-            for (const key of [...probes.keys()]) if (removedIds.has(key.split('|')[0])) probes.delete(key);
-        }
-        return { checked: dirs.length, removed };
+        return { checked: candidates.length, removed, failed };
     }
 
     return { authorize, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset, frameStrip, frameSearch, sweepRemoved };

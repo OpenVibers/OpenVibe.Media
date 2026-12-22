@@ -57,7 +57,10 @@ bounded memory entries/bytes and bounded disk entries/bytes (oldest frames prune
 asset reads recheck current access and the current source generation before returning. There is no durable
 pre-sampling job. A removed object keeps no frames: every ten minutes `sweepRemoved()` deletes
 `OBJECTS_PATH/.frames/<app>/<object>/` when the object is deleted, has no row, or belongs to another tenant (a
-failed lookup deletes nothing), and a restored object rebuilds its frames from its source on demand.
+failed lookup deletes nothing), and a restored object rebuilds its frames from its source on demand. Each erase rechecks
+the object's current row under its row lock, so a restore that lands first keeps its last usable frames; the erase
+fences frame work still pending for that object, so a retired result never recreates the cache; and one object whose
+erase fails is counted and retried by the next sweep without holding up the others.
 
 The deployed SDK surface is `sdk.frames(objectId).at()`, `.strip()` and `.search()`; search calls the mounted
 `POST /v1/frames/:objectId/search` route documented in `docs/frame-search.md`. The Media MCP server exposes read-only
