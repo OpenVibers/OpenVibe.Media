@@ -57,6 +57,31 @@ assert.strictEqual(overflowBackfill.succeeded, 1, 'the row that overflows the ag
 assert.strictEqual(overflowBackfill.skipped, 1);
 assert.ok(Number.isFinite(overflowBackfill.media_hours_per_wall_hour));
 
+// A wall total past MAX_SAFE is rejected before the row is committed: distinct objects and
+// unkeyed rows sum, while a repeat of one object replaces its wall instead of adding it.
+const overflowWall = bm.backfillBenchmark([
+    { object_id: 'a', media_ms: 3600000, wall_ms: Number.MAX_SAFE_INTEGER },
+    { object_id: 'b', media_ms: 3600000, wall_ms: 1 },
+]);
+assert.strictEqual(overflowWall.succeeded, 1, 'the second distinct object would overflow the wall total');
+assert.strictEqual(overflowWall.skipped, 1);
+assert.strictEqual(overflowWall.media_hours, 1, 'the skipped row did not add its media either');
+assert.ok(Number.isFinite(overflowWall.wall_ms_per_media_hour));
+const overflowUnkeyedWall = bm.backfillBenchmark([
+    { media_ms: 3600000, wall_ms: Number.MAX_SAFE_INTEGER },
+    { media_ms: 3600000, wall_ms: 1 },
+]);
+assert.strictEqual(overflowUnkeyedWall.succeeded, 1);
+assert.strictEqual(overflowUnkeyedWall.skipped, 1);
+assert.strictEqual(overflowUnkeyedWall.media_hours, 1);
+const sameObjectWall = bm.backfillBenchmark([
+    { object_id: 'a', media_ms: 3600000, wall_ms: Number.MAX_SAFE_INTEGER },
+    { object_id: 'a', media_ms: 3600000, wall_ms: 1 },
+]);
+assert.strictEqual(sameObjectWall.succeeded, 2, 'repeating one object keeps its largest wall, not the sum');
+assert.strictEqual(sameObjectWall.skipped, 0);
+assert.strictEqual(sameObjectWall.wall_p95_ms, Number.MAX_SAFE_INTEGER);
+
 // Compute: per media hour overall and per stage; missing measures stay null.
 const compute = bm.computeBenchmark([
     { stage: 'transcribe', media_ms: 3600000, cpu_ms: 7200000, gpu_ms: 1800000, wall_ms: 900000 },

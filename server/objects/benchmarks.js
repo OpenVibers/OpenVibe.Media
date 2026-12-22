@@ -111,6 +111,7 @@ function backfillBenchmark(rows) {
     const wallMap = new Map();
     let succeeded = 0, failed = 0, skipped = 0;
     let mediaMsTotal = 0;
+    let wallMsTotal = 0;
     for (const row of list) {
         if (!row || typeof row !== 'object' || Array.isArray(row)) { skipped++; continue; }
         if (row.ok !== undefined && row.ok !== null && typeof row.ok !== 'boolean') { skipped++; continue; }
@@ -121,26 +122,31 @@ function backfillBenchmark(rows) {
         const key = identityOf(row);
         if (key === '') {
             // Rows without an id are distinct media series: sum them (no dedup).
-            if (!Number.isFinite(mediaMsTotal + m) || mediaMsTotal + m > MAX_SAFE) { skipped++; continue; }
-            mediaMsTotal += m;
+            const nextMedia = mediaMsTotal + m;
+            const nextWall = wallMsTotal + w;
+            if (!Number.isFinite(nextMedia) || nextMedia > MAX_SAFE || !Number.isFinite(nextWall) || nextWall > MAX_SAFE) { skipped++; continue; }
+            mediaMsTotal = nextMedia;
+            wallMsTotal = nextWall;
             wallMap.set(`__row_${succeeded}`, w);
             succeeded++;
             continue;
         }
         const plan = planMedia(mediaMap, mediaMsTotal, key, m);
         if (!plan) { skipped++; continue; }
-        if (plan.total > MAX_SAFE) { skipped++; continue; }
         const prevWall = wallMap.get(key) || 0;
-        if (w > prevWall) wallMap.set(key, w);
+        const nextWallForObject = Math.max(prevWall, w);
+        const nextWallTotal = wallMsTotal + (nextWallForObject - prevWall);
+        if (!Number.isFinite(nextWallTotal) || nextWallTotal > MAX_SAFE) { skipped++; continue; }
+        if (nextWallForObject > prevWall) wallMap.set(key, nextWallForObject);
         mediaMap.set(key, Math.max(mediaMap.get(key) || 0, m));
         mediaMsTotal = plan.total;
+        wallMsTotal = nextWallTotal;
         succeeded++;
     }
     const mediaMs = mediaMsTotal;
-    const wallMs = [...wallMap.values()].reduce((a, b) => a + b, 0);
+    const wallMs = wallMsTotal;
     const wallPerObject = [...wallMap.values()];
     const attempts = succeeded + failed;
-    if (mediaMs > MAX_SAFE || wallMs > MAX_SAFE) { /* bounded */ }
     return {
         attempts, succeeded, failed, skipped,
         availability: attempts ? round(succeeded / attempts, 4) : null,
