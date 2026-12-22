@@ -63,6 +63,13 @@ assert.strictEqual(cpuMix.origins[2].cpu_ms_per_stream_hour, 0); // measured zer
 assert.strictEqual(cpuMix.origins[3].cpu_ms_per_stream_hour, null); // nothing measured is null
 
 // Fractional duration and CPU are valid measures; counts, arrays and unsafe integers are not.
+const subMs = bm.frameCoverageBenchmark([
+    { origin: 'tiny', media_ms: 0.75, expected_frames: 1, kept_frames: 1, bytes: 1, cpu_ms: 0.5 },
+    { origin: 'tiny', media_ms: '0.75', expected_frames: 1, kept_frames: 1, bytes: 1 },
+]);
+assert.strictEqual(subMs.streams, 2, 'positive sub-ms duration counts');
+assert.strictEqual(subMs.skipped, 0, 'positive sub-ms duration is not skipped');
+
 const frac = bm.frameCoverageBenchmark([{ origin: 'f', media_ms: 1800000.5, expected_frames: 10, kept_frames: 5, bytes: 10, cpu_ms: 12.5 }]);
 assert.strictEqual(frac.streams, 1);
 assert.strictEqual(frac.skipped, 0);

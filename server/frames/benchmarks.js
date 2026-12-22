@@ -110,7 +110,7 @@ function frameCoverageBenchmark(rows) {
     let skipped = 0;
     for (const row of rows) {
         if (!row || typeof row !== 'object' || Array.isArray(row)) { skipped++; continue; }
-        const media = num(row.media_ms, { min: 1 });
+        const media = num(row.media_ms, { min: 0 });
         const expected = intNum(row.expected_frames, { min: 1 });
         const kept = intNum(row.kept_frames, { min: 0 });
         const bytes = intNum(row.bytes, { min: 0 });
@@ -118,7 +118,7 @@ function frameCoverageBenchmark(rows) {
         const deduped = row.deduped_frames == null ? null : intNum(row.deduped_frames, { min: 0 });
         const rawOrigin = row.origin;
         const badOrigin = rawOrigin != null && typeof rawOrigin !== 'string';
-        if (badOrigin || media == null || expected == null || kept == null || bytes == null
+        if (badOrigin || media == null || !(media > 0) || expected == null || kept == null || bytes == null
             || (row.cpu_ms != null && cpu == null) || (row.deduped_frames != null && deduped == null)
             || kept > expected) { skipped++; continue; }
         const origin = String(rawOrigin || 'unknown').trim().slice(0, 40) || 'unknown';
