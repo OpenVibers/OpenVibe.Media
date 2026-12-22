@@ -7,6 +7,17 @@
 -- exclude chat:server/channel rows from the old rollups, so neither legacy data nor old-version writes inflate site
 -- totals or Report. Chat ownership is never trusted from browsers: only Chat's service principal may bind/clear a
 -- ref's owner in content_view_chat_owners; reads derive Chat creator attribution through that table.
+
+-- Take every lock this migration needs first, in an old instance's write order (actors, then counts, days, site
+-- days, hours), so a write already in flight on an old instance waits or finishes instead of deadlocking against
+-- the trigger DDL below. SHARE ROW EXCLUSIVE is what CREATE TRIGGER needs, so no lock is upgraded later.
+LOCK TABLE content_view_actors IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE content_view_counts IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE content_view_days IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE content_view_site_days IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE content_view_hours IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE content_view_bot_days IN SHARE ROW EXCLUSIVE MODE;
+
 CREATE TABLE IF NOT EXISTS content_view_audience_counts (
     service text COLLATE "C" NOT NULL,
     kind text COLLATE "C" NOT NULL,
@@ -153,7 +164,6 @@ BEGIN
     RETURN COALESCE(NEW, OLD);
 END $$;
 
-DROP TRIGGER IF EXISTS trg_content_view_audience_counts ON content_view_counts;
 CREATE TRIGGER trg_content_view_audience_counts
     AFTER INSERT OR UPDATE OR DELETE ON content_view_counts
     FOR EACH ROW EXECUTE FUNCTION sync_audience_counts();
@@ -167,16 +177,13 @@ BEGIN
     IF NOT (COALESCE(NEW.service, OLD.service) = 'chat' AND COALESCE(NEW.kind, OLD.kind) IN ('server', 'channel')) THEN
         RETURN COALESCE(NEW, OLD);
     END IF;
-    -- Share the new writer's per-item+actor pre-count lock, taken in the same order as the new writer (old actor
-    -- row first, then this lock, then the audience actor row) so mixed old/new writers never deadlock or race the
-    -- same actor's pre-count window.
+    -- The per-item+actor advisory key was taken by trg_content_view_audience_actor_window before this row's lock
+    -- (the new writer's order too); a delete (pruning) takes no advisory key after its row lock.
     IF TG_OP = 'DELETE' THEN
-        PERFORM pg_advisory_xact_lock(hashtext('media.views:' || OLD.service || ':' || OLD.kind || ':' || OLD.item_id || ':' || OLD.actor));
         DELETE FROM content_view_audience_actors
          WHERE service = OLD.service AND kind = OLD.kind AND item_id = OLD.item_id AND actor = OLD.actor;
         RETURN OLD;
     END IF;
-    PERFORM pg_advisory_xact_lock(hashtext('media.views:' || NEW.service || ':' || NEW.kind || ':' || NEW.item_id || ':' || NEW.actor));
     INSERT INTO content_view_audience_actors
         (service, kind, item_id, actor, first_ms, last_view_ms, last_public_ms, people_ms, completed_ms,
          last_seen_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms)
@@ -200,10 +207,148 @@ BEGIN
     RETURN NEW;
 END $$;
 
-DROP TRIGGER IF EXISTS trg_content_view_audience_actors ON content_view_actors;
 CREATE TRIGGER trg_content_view_audience_actors
     AFTER INSERT OR UPDATE OR DELETE ON content_view_actors
     FOR EACH ROW EXECUTE FUNCTION sync_audience_actors();
+
+-- An old instance decides an audience view from an actor window it read without any lock, then upserts the actor.
+-- Before that upsert takes its row lock, this trigger takes the shared per-item+actor key (the same key, in the same
+-- order, as the new writer), reads the window as committed now and notes which of the old writer's counts that window
+-- no longer allows. The counter triggers below then drop exactly those from the same transaction's rollup deltas, so
+-- an open counted by a new (or another old) writer in between is counted once in every rollup, in either order.
+CREATE OR REPLACE FUNCTION check_audience_actor_window() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE f record;
+BEGIN
+    IF current_setting('ov.views_audience_skip', true) = '1' THEN
+        RETURN NEW;
+    END IF;
+    IF NOT (NEW.service = 'chat' AND NEW.kind IN ('server', 'channel')) THEN
+        RETURN NEW;
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtext('media.views:' || NEW.service || ':' || NEW.kind || ':' || NEW.item_id || ':' || NEW.actor));
+    SELECT last_view_ms, last_public_ms, people_ms, completed_ms, watched_seconds, engaged_ms, chat_ms INTO f
+      FROM content_view_actors
+     WHERE service = NEW.service AND kind = NEW.kind AND item_id = NEW.item_id AND actor = NEW.actor;
+    IF NOT FOUND THEN
+        PERFORM set_config('ov.views_audience_window', '', true);
+        RETURN NEW;
+    END IF;
+    -- NEW.last_seen_ms is the old writer's clock; 1800000 ms is its real-view window (WINDOW_MS).
+    PERFORM set_config('ov.views_audience_window', json_build_object(
+        'service', NEW.service, 'kind', NEW.kind, 'item_id', NEW.item_id,
+        'now', NEW.last_seen_ms, 'public_ms', f.last_public_ms, 'live', COALESCE(NEW.live, false),
+        'no_real', f.last_view_ms IS NOT NULL AND NEW.last_seen_ms - f.last_view_ms < 1800000,
+        'no_person', f.people_ms IS NOT NULL OR (f.last_view_ms IS NOT NULL AND NEW.last_seen_ms - f.last_view_ms < 1800000),
+        'no_engaged', f.engaged_ms IS NOT NULL,
+        'no_completed', f.completed_ms IS NOT NULL,
+        'no_chat', f.chat_ms IS NOT NULL AND floor(f.chat_ms / 86400000.0) = floor(NEW.last_seen_ms / 86400000.0),
+        'max_seconds', GREATEST(0, COALESCE(NEW.watched_seconds, 0) - COALESCE(f.watched_seconds, 0)))::text, true);
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER trg_content_view_audience_actor_window
+    BEFORE INSERT ON content_view_actors
+    FOR EACH ROW EXECUTE FUNCTION check_audience_actor_window();
+
+-- The old writer's counter deltas (INSERT ... ON CONFLICT values) for the ref whose window was checked above.
+CREATE OR REPLACE FUNCTION dedup_audience_counters() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE w jsonb; raw text; gap bigint;
+BEGIN
+    IF current_setting('ov.views_audience_skip', true) = '1' THEN
+        RETURN NEW;
+    END IF;
+    IF NOT (NEW.service = 'chat' AND NEW.kind IN ('server', 'channel')) THEN
+        RETURN NEW;
+    END IF;
+    raw := current_setting('ov.views_audience_window', true);
+    IF raw IS NULL OR raw = '' THEN
+        RETURN NEW;
+    END IF;
+    w := raw::jsonb;
+    IF w->>'service' IS DISTINCT FROM NEW.service OR w->>'kind' IS DISTINCT FROM NEW.kind OR w->>'item_id' IS DISTINCT FROM NEW.item_id THEN
+        RETURN NEW;
+    END IF;
+    IF TG_TABLE_NAME = 'content_view_hours' THEN
+        IF (w->>'no_real')::boolean THEN NEW.views := 0; END IF;
+        IF (w->>'no_engaged')::boolean THEN NEW.engaged := 0; END IF;
+        RETURN NEW;
+    END IF;
+    -- The public gap of the old writer's kind of view (PUBLIC_GAP_MS), read from which counter it added.
+    IF NEW.views > 0 AND w->>'public_ms' IS NOT NULL THEN
+        gap := CASE WHEN NEW.impressions > 0 THEN 300000
+                    WHEN NEW.plays > 0 AND NOT (w->>'live')::boolean THEN 10000
+                    ELSE 60000 END;
+        IF (w->>'now')::bigint - (w->>'public_ms')::bigint < gap THEN
+            NEW.views := 0; NEW.impressions := 0; NEW.previews := 0; NEW.opens := 0; NEW.plays := 0;
+        END IF;
+    END IF;
+    IF (w->>'no_real')::boolean THEN NEW.watched := 0; END IF;
+    IF (w->>'no_person')::boolean THEN NEW.people := 0; END IF;
+    IF (w->>'no_engaged')::boolean THEN NEW.engaged := 0; END IF;
+    IF (w->>'no_completed')::boolean THEN NEW.completed := 0; END IF;
+    IF (w->>'no_chat')::boolean THEN NEW.chats := 0; END IF;
+    NEW.watch_seconds := LEAST(NEW.watch_seconds, (w->>'max_seconds')::double precision);
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER trg_content_view_counts_audience_dedup
+    BEFORE INSERT ON content_view_counts
+    FOR EACH ROW EXECUTE FUNCTION dedup_audience_counters();
+CREATE TRIGGER trg_content_view_days_audience_dedup
+    BEFORE INSERT ON content_view_days
+    FOR EACH ROW EXECUTE FUNCTION dedup_audience_counters();
+CREATE TRIGGER trg_content_view_site_days_audience_dedup
+    BEFORE INSERT ON content_view_site_days
+    FOR EACH ROW EXECUTE FUNCTION dedup_audience_counters();
+CREATE TRIGGER trg_content_view_hours_audience_dedup
+    BEFORE INSERT ON content_view_hours
+    FOR EACH ROW EXECUTE FUNCTION dedup_audience_counters();
+
+-- Chat creator attribution a write stores is never its event data: a binding (or its clearing) wins; unbound, before
+-- Chat activates the trusted reader, the item's own stored attribution; after activation none. The new writer
+-- resolves this itself under the ownership lock (and marks its transaction); this covers an old instance, during
+-- the rollout or after a rollback, so a cleared or transferred owner never comes back through a browser's creator.
+CREATE OR REPLACE FUNCTION guard_chat_view_creator() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE b record; active boolean;
+BEGIN
+    IF NOT (NEW.service = 'chat' AND NEW.kind IN ('server', 'channel', 'room')) THEN
+        RETURN NEW;
+    END IF;
+    IF current_setting('ov.views_chat_owner', true) = '1' THEN
+        RETURN NEW;
+    END IF;
+    PERFORM pg_advisory_xact_lock_shared(hashtext('media.views.chat-owner'));
+    SELECT owner_subject INTO b FROM content_view_chat_owners
+     WHERE service = 'chat' AND kind = NEW.kind AND item_id = NEW.item_id;
+    IF FOUND THEN
+        NEW.creator_subject := b.owner_subject;
+        RETURN NEW;
+    END IF;
+    SELECT reads_active INTO active FROM content_view_chat_owner_stage WHERE id = 1;
+    IF COALESCE(active, false) THEN
+        NEW.creator_subject := NULL;
+    ELSE
+        NEW.creator_subject := (SELECT creator_subject FROM content_view_counts
+                                 WHERE service = 'chat' AND kind = NEW.kind AND item_id = NEW.item_id);
+    END IF;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER trg_content_view_counts_chat_creator
+    BEFORE INSERT ON content_view_counts
+    FOR EACH ROW EXECUTE FUNCTION guard_chat_view_creator();
+CREATE TRIGGER trg_content_view_days_chat_creator
+    BEFORE INSERT ON content_view_days
+    FOR EACH ROW EXECUTE FUNCTION guard_chat_view_creator();
+CREATE TRIGGER trg_content_view_site_days_chat_creator
+    BEFORE INSERT ON content_view_site_days
+    FOR EACH ROW EXECUTE FUNCTION guard_chat_view_creator();
+CREATE TRIGGER trg_content_view_hours_chat_creator
+    BEFORE INSERT ON content_view_hours
+    FOR EACH ROW EXECUTE FUNCTION guard_chat_view_creator();
+CREATE TRIGGER trg_content_view_bot_days_chat_creator
+    BEFORE INSERT ON content_view_bot_days
+    FOR EACH ROW EXECUTE FUNCTION guard_chat_view_creator();
 
 -- Backfill the audience rollup from existing legacy rows, without removing or changing the legacy rows.
 INSERT INTO content_view_audience_counts

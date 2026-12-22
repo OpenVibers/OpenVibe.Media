@@ -84,7 +84,7 @@ const CHAT_JOIN = (alias = 't') => `LEFT JOIN content_view_chat_owners co ON ${a
 const CHAT_READS_ACTIVE_SQL = "COALESCE((SELECT reads_active FROM content_view_chat_owner_stage WHERE id = 1), false)";
 /** The trusted creator of a stored row: a Network profile keyed by its immutable subject is that subject; Chat reads
  * the trusted owner table once staged active; everything else the stored attribution. */
-const effectiveCreator = (alias = 't') => `CASE WHEN ${alias}.service = 'network' AND ${alias}.kind = 'profile' AND ${alias}.item_id ~ '^usr_[0-9A-HJKMNP-TV-Z]{26}$' THEN ${alias}.item_id WHEN ${alias}.service = 'chat' AND ${CHAT_READS_ACTIVE_SQL} THEN co.owner_subject ELSE ${alias}.creator_subject END`;
+const effectiveCreator = (alias = 't') => `CASE WHEN ${alias}.service = 'network' AND ${alias}.kind = 'profile' AND ${alias}.item_id ~ '^usr_[0-9A-HJKMNP-TV-Z]{26}$' THEN ${alias}.item_id WHEN ${alias}.service = 'chat' AND (co.item_id IS NOT NULL OR ${CHAT_READS_ACTIVE_SQL}) THEN co.owner_subject ELSE ${alias}.creator_subject END`;
 const NON_AUDIENCE_SQL = (alias = 't') => `NOT (${alias}.service = 'chat' AND ${alias}.kind IN ('server', 'channel'))`;
 const NON_AUDIENCE_PLAIN = "NOT (service = 'chat' AND kind IN ('server', 'channel'))";
 
@@ -96,20 +96,57 @@ async function chatOwnerReadsActive() {
     } catch { return false; }
 }
 
-/** The owner Chat's trusted service bound for a chat ref, or null. */
-async function trustedChatOwner(kind, id) {
+/** Chat's binding row for a ref: { owner } (owner null once cleared, a tombstone) or null when never bound. */
+async function chatBinding(kind, id) {
     const k = String(kind || ''), v = String(id || '');
     if (!CHAT_OWNER_KINDS.has(k) || !v) return null;
+    const row = await db.get('SELECT owner_subject FROM content_view_chat_owners WHERE service = ? AND kind = ? AND item_id = ?', ['chat', k, v]);
+    return row ? { owner: row.owner_subject ? String(row.owner_subject) : null } : null;
+}
+
+/** The owner Chat's trusted service bound for a chat ref, or null. */
+async function trustedChatOwner(kind, id) {
     try {
-        const row = await db.get('SELECT owner_subject FROM content_view_chat_owners WHERE service = ? AND kind = ? AND item_id = ?', ['chat', k, v]);
-        return row && row.owner_subject ? String(row.owner_subject) : null;
+        const bound = await chatBinding(kind, id);
+        return bound ? bound.owner : null;
     } catch { return null; }
 }
 
-/** The Chat owner for a read: trusted table once staged active, legacy attribution before activation. */
+/** The Chat owner for a read: a binding (or its clearing) always wins; unbound refs keep their legacy attribution
+ * only until Chat activates the trusted reader. */
 async function chatCreatorForRead(kind, id, legacyCreator) {
-    if (await chatOwnerReadsActive()) return await trustedChatOwner(kind, id);
+    try {
+        const bound = await chatBinding(kind, id);
+        if (bound) return bound.owner;
+    } catch { return null; }
+    if (await chatOwnerReadsActive()) return null;
     return legacyCreator ? String(legacyCreator) : null;
+}
+
+// Chat ownership changes (bind, transfer, clear, activation, erasure) hold this advisory key exclusively; every Chat
+// view write holds it shared from its first statement to its commit and reads the owner inside that transaction. A
+// view therefore never stores an owner read before a clearing that commits ahead of it (which would restore cleared
+// attribution in the legacy columns a rollback reads). Taken before any row lock (a writer may hold only its
+// per-item+actor advisory key first); the exclusive holders take no per-actor key, so the order never inverts.
+const CHAT_OWNER_LOCK = 'media.views.chat-owner';
+async function lockChatOwners({ exclusive = false } = {}) {
+    await db.get(`SELECT ${exclusive ? 'pg_advisory_xact_lock' : 'pg_advisory_xact_lock_shared'}(hashtext(?)) AS locked`, [CHAT_OWNER_LOCK]);
+}
+
+/**
+ * In a Chat view write transaction: the creator to store. Never event data. A binding (or its clearing) wins; before
+ * Chat activates the trusted reader, an unbound ref keeps the attribution its own stored history already carries (so
+ * deploying Media ahead of Chat loses no reads); after activation an unbound ref has none.
+ */
+async function chatCreatorForWrite(ref) {
+    await lockChatOwners();
+    // This transaction resolved its owner here: the migration's guard trigger (for old instances) need not again.
+    await db.run("SELECT set_config('ov.views_chat_owner', '1', true)");
+    const bound = await chatBinding(ref.kind, ref.id);
+    if (bound) return bound.owner;
+    if (!CHAT_OWNER_KINDS.has(ref.kind) || await chatOwnerReadsActive()) return null;
+    const row = await db.get('SELECT creator_subject FROM content_view_counts WHERE service = ? AND kind = ? AND item_id = ?', [ref.service, ref.kind, ref.id]);
+    return row && row.creator_subject ? String(row.creator_subject) : null;
 }
 
 /** Mirror one Chat ref's trusted owner into the legacy creator columns so a rollback keeps attribution or revocation. */
@@ -123,28 +160,65 @@ async function mirrorChatOwnerLegacy(kind, id, owner) {
 
 /** Bind (or clear, with owner null) a chat ref's owner. Only Media's Chat-service route calls this. */
 async function setChatOwner(kind, id, owner) {
-    const k = String(kind || ''), v = String(id || '');
-    if (!CHAT_OWNER_KINDS.has(k) || !v || v.length > 200) return false;
-    const value = owner == null || owner === '' ? null : String(owner);
+    return (await setChatOwners([{ kind, id, owner }])) === 1;
+}
+
+/**
+ * Bind or clear many refs ({ kind, id, owner|null }) in one transaction under the exclusive ownership lock. A clear
+ * keeps a tombstone (owner null), so neither stored history nor a later event can bring the attribution back.
+ * → the number of refs applied.
+ */
+async function setChatOwners(refs) {
+    const list = [];
+    for (const r of refs || []) {
+        const k = String((r && r.kind) || ''), v = String((r && r.id) || '');
+        if (!CHAT_OWNER_KINDS.has(k) || !v || v.length > 200) continue;
+        list.push({ k, v, value: r.owner == null || r.owner === '' ? null : String(r.owner) });
+    }
+    if (!list.length) return 0;
     await db.getDb().tx(async () => {
-        if (value == null) {
-            await db.run('DELETE FROM content_view_chat_owners WHERE service = ? AND kind = ? AND item_id = ?', ['chat', k, v]);
-        } else {
+        await lockChatOwners({ exclusive: true });
+        // Skip the old-table mirror triggers while updating legacy attribution; this is not a views change.
+        await db.run("SELECT set_config('ov.views_audience_skip', '1', true)");
+        for (const { k, v, value } of list) {
             await db.run(`INSERT INTO content_view_chat_owners (service, kind, item_id, owner_subject, updated_at)
                     VALUES ('chat', ?, ?, ?, ov_now())
                     ON CONFLICT(service, kind, item_id) DO UPDATE SET owner_subject = excluded.owner_subject, updated_at = ov_now()`,
             [k, v, value]);
+            await mirrorChatOwnerLegacy(k, v, value);
         }
-        // Skip the old-table mirror triggers while updating legacy attribution; this is not a views change.
-        await db.run("SELECT set_config('ov.views_audience_skip', '1', true)");
-        await mirrorChatOwnerLegacy(k, v, value);
     });
-    return true;
+    return list.length;
+}
+
+/**
+ * Account erasure: every Chat binding to these subjects becomes a tombstone and their legacy Chat creator attribution
+ * is cleared, in one transaction under the exclusive ownership lock (an in-flight view cannot write them back).
+ * → the number of bindings cleared.
+ */
+async function eraseChatOwners(subjects) {
+    const list = [...new Set((subjects || []).map(String).filter(Boolean))];
+    if (!list.length) return 0;
+    let cleared = 0;
+    await db.getDb().tx(async () => {
+        await lockChatOwners({ exclusive: true });
+        await db.run("SELECT set_config('ov.views_audience_skip', '1', true)");
+        for (const subject of list) {
+            const res = await db.run(`UPDATE content_view_chat_owners SET owner_subject = NULL, updated_at = ov_now()
+                WHERE service = 'chat' AND owner_subject = ?`, [subject]);
+            cleared += Number((res && res.changes) || 0);
+            for (const table of CHAT_LEGACY_TABLES) {
+                await db.run(`UPDATE ${table} SET creator_subject = NULL WHERE service = 'chat' AND creator_subject = ?`, [subject]);
+            }
+        }
+    });
+    return cleared;
 }
 
 /** Switch readers to the trusted owner table after Chat's complete backfill, aligning legacy columns for rollback. */
 async function activateChatOwnerReads() {
     await db.getDb().tx(async () => {
+        await lockChatOwners({ exclusive: true });
         await db.run(`UPDATE content_view_chat_owner_stage SET reads_active = true,
                 activated_at = COALESCE(activated_at, ov_now()), updated_at = ov_now() WHERE id = 1`);
         await db.run("SELECT set_config('ov.views_audience_skip', '1', true)");
@@ -262,13 +336,11 @@ function overBudget(map, key, limit, now) {
 
 async function creatorOf(ref) {
     // Wiki's item ownership lives in Wiki, not in client-supplied event data: never store a browser-provided creator
-    // attribution for wiki refs. Chat ownership comes from Chat's trusted owner table once the staged reader switch
-    // is active; before Chat has backfilled, keep the legacy (server-rendered) attribution so existing reads work.
+    // attribution for wiki refs. Chat ownership never comes from event data either: only Chat's own bindings, read in
+    // the write transaction (chatCreatorForWrite).
     if (ref.service === 'wiki') return null;
-    if (ref.service === 'chat') {
-        if (await chatOwnerReadsActive()) return await trustedChatOwner(ref.kind, ref.id);
-        return ref.creator ? String(ref.creator) : null;
-    }
+    // Chat's owner is resolved inside the write transaction, under the ownership lock (chatCreatorForWrite).
+    if (ref.service === 'chat') return null;
     // Network profiles use the immutable Network subject as their stable item key; the creator is that key,
     // verified server-side (never a client-supplied creator, and handle reuse cannot retain an old owner).
     if (isNetworkProfile(ref)) return stableProfileSubject(ref.id);
@@ -380,37 +452,30 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
     const ref = event.ref;
     const how = event.how;
     const seconds = event.seconds;
-    const creator = await creatorOf(ref);
+    const isChat = ref.service === 'chat';
+    const knownCreator = isChat ? null : await creatorOf(ref);
     const audience = isAudienceRef(ref);
     const actorTable = actorTableFor(ref);
     const day = dayOf(now);
-    const itemKey = (audience ? 'aud:' : '') + keyOf(ref);
+    // One address cap per item for every writer version: an old instance keys a Chat server by keyOf(ref) too.
+    const itemKey = keyOf(ref);
     return await db.getDb().tx(async () => {
-        let prior;
-        if (audience) {
-            // New-version audience writes dual-write the old tables for coexistence/rollback and skip the old-table
-            // mirror triggers because the audience rollup is written directly below. Lock order matches the old-write
-            // triggers (old actor row -> shared pre-count advisory lock -> audience actor row) so mixed old/new
-            // writers never deadlock and share the same pre-count window.
-            await db.run("SELECT set_config('ov.views_audience_skip', '1', true)");
-            // Claim/lock the old actor row before the advisory lock: concurrent writers serialize on this row first,
-            // then on the shared advisory lock, then read the committed prior state (no stale pre-count).
-            await db.run(`INSERT INTO content_view_actors (service, kind, item_id, actor, first_ms, last_seen_ms, watched_seconds)
-                    VALUES (?, ?, ?, ?, ?, ?, 0) ON CONFLICT(service, kind, item_id, actor) DO NOTHING`,
-            [ref.service, ref.kind, ref.id, actor, now, now]);
-            prior = await db.get(
-                `SELECT last_view_ms, last_public_ms, people_ms, completed_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms
-                 FROM content_view_actors WHERE service = ? AND kind = ? AND item_id = ? AND actor = ? FOR UPDATE`,
-                [ref.service, ref.kind, ref.id, actor]);
-            await db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`media.views:${keyOf(ref)}:${actor}`]);
-        } else {
-            // Serialise one item+actor's events: two concurrent opens otherwise both read no prior row and both count.
-            await db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`media.views:${keyOf(ref)}:${actor}`]);
-            prior = await db.get(
-                `SELECT last_view_ms, last_public_ms, people_ms, completed_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms
-                 FROM ${actorTable} WHERE service = ? AND kind = ? AND item_id = ? AND actor = ?`,
-                [ref.service, ref.kind, ref.id, actor]);
-        }
+        // New-version audience writes dual-write the old tables for coexistence/rollback and skip the old-table
+        // mirror triggers because the audience rollup is written directly below.
+        if (audience) await db.run("SELECT set_config('ov.views_audience_skip', '1', true)");
+        // Serialise one item+actor's events: two concurrent opens otherwise both read no prior row and both count.
+        // Lock order, every writer version: this advisory key, then (Chat) the shared ownership lock, then rows (old
+        // actor row before the audience actor row). An old instance takes the same key in the migration's BEFORE
+        // INSERT actor trigger, ahead of its row lock, and the ownership lock in its creator guard after it, so a
+        // mixed old/new pair never deadlocks; the window it read is checked in that trigger too.
+        await db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`media.views:${keyOf(ref)}:${actor}`]);
+        // Chat: the owner as committed now, under the ownership lock (never one read before a clearing).
+        const creator = isChat ? await chatCreatorForWrite(ref) : knownCreator;
+        // Audience refs read the old actor table: every writer version writes it, so it holds the latest window.
+        const prior = await db.get(
+            `SELECT last_view_ms, last_public_ms, people_ms, completed_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms
+             FROM content_view_actors WHERE service = ? AND kind = ? AND item_id = ? AND actor = ?`,
+            [ref.service, ref.kind, ref.id, actor]);
         const since = (v) => (v == null ? Infinity : now - Number(v));
         const plays = how === 'watch' || how === 'live';
 
@@ -579,12 +644,14 @@ async function recordBot(ref, agent, now = Date.now()) {
     // Hold the slot before awaiting anything: a concurrent request for the same crawler and item must not count.
     _bots.set(k, now);
     if (_bots.size > 20000) for (const [key, t] of _bots) if (now - t >= BOT_GAP_MS) _bots.delete(key);
-    const creator = await creatorOf(ref);
+    const isChat = ref.service === 'chat';
+    const knownCreator = isChat ? null : await creatorOf(ref);
     const audience = isAudienceRef(ref);
     try {
         // All count rows commit together: a later statement failure rolls the earlier item count back, and the slot
         // is released so a retry stores exactly one view instead of counting the committed prefix twice.
         await db.getDb().tx(async () => {
+            const creator = isChat ? await chatCreatorForWrite(ref) : knownCreator;
             if (audience) await db.run("SELECT set_config('ov.views_audience_skip', '1', true)");
             if (audience) {
                 await bumpAll(ref, { views: 1, bot_views: 1 }, { creator }, now);
@@ -598,12 +665,15 @@ async function recordBot(ref, agent, now = Date.now()) {
     // The same count under the crawler's name, for "which crawlers looked" (0036; real answers only).
     const name = String(agent || 'bot').trim().slice(0, 40) || 'bot';
     try {
-        await db.run(`INSERT INTO content_view_bot_days (service, kind, item_id, day, agent, creator_subject, views) VALUES (?, ?, ?, ?, ?, ?, 1)
-                ON CONFLICT (service, kind, item_id, day, agent) DO UPDATE SET views = content_view_bot_days.views + 1,
-                    creator_subject = CASE WHEN excluded.service = 'network' AND excluded.kind = 'profile'
-                        THEN COALESCE(excluded.creator_subject, content_view_bot_days.creator_subject)
-                        ELSE COALESCE(content_view_bot_days.creator_subject, excluded.creator_subject) END`,
-        [ref.service, ref.kind, ref.id, dayOf(now), name, creator]);
+        await db.getDb().tx(async () => {
+            const creator = isChat ? await chatCreatorForWrite(ref) : knownCreator;
+            await db.run(`INSERT INTO content_view_bot_days (service, kind, item_id, day, agent, creator_subject, views) VALUES (?, ?, ?, ?, ?, ?, 1)
+                    ON CONFLICT (service, kind, item_id, day, agent) DO UPDATE SET views = content_view_bot_days.views + 1,
+                        creator_subject = CASE WHEN excluded.service = 'network' AND excluded.kind = 'profile'
+                            THEN COALESCE(excluded.creator_subject, content_view_bot_days.creator_subject)
+                            ELSE COALESCE(content_view_bot_days.creator_subject, excluded.creator_subject) END`,
+            [ref.service, ref.kind, ref.id, dayOf(now), name, creator]);
+        });
     } catch { /* the total above is the count; the name is a detail */ }
     return { counted: false, engaged: false, public: true, reason: 'bot' };
 }
@@ -765,7 +835,7 @@ async function countsMany(refs, { realFor = () => false } = {}) {
                 [service, kind, ...chunk]);
             const found = new Map(rows.map((r) => [String(r.item_id), r]));
             const owners = new Map();
-            if (service === 'chat' && chatActive) {
+            if (service === 'chat') {
                 const ownerRows = await db.all(
                     `SELECT item_id, owner_subject FROM content_view_chat_owners
                      WHERE service = 'chat' AND kind = ? AND item_id IN (${chunk.map(() => '?').join(',')})`, [kind, ...chunk]);
@@ -778,7 +848,8 @@ async function countsMany(refs, { realFor = () => false } = {}) {
                     const stable = stableProfileSubject(id);
                     if (stable) return stable;
                 }
-                if (service === 'chat') return chatActive ? (owners.get(String(id)) || null) : (legacy || null);
+                // A binding (or its clearing) wins; an unbound ref keeps legacy attribution only until activation.
+                if (service === 'chat') return owners.has(String(id)) ? owners.get(String(id)) : (chatActive ? null : (legacy || null));
                 return legacy;
             };
             for (const id of chunk) {
@@ -1114,7 +1185,7 @@ async function prune(days = 30) {
 
 module.exports = {
     record, normalizeEvent, normalizeRef, countsFor, countsMany, countsOfRow, realOfRow, creatorOfStored, aggregate, retention, addLegacyView, prune,
-    setChatOwner, trustedChatOwner, chatOwnerReadsActive, activateChatOwnerReads,
+    setChatOwner, setChatOwners, eraseChatOwners, trustedChatOwner, chatOwnerReadsActive, activateChatOwnerReads,
     thresholdFor, keyOf, botName, MAX_BATCH, WINDOW_MS, LIVE_WINDOW_MS, PUBLIC_GAP_MS, REAL_SECONDS, ADDR_PEOPLE,
     _internals: { actorHash, overBudget, _hits },
 };
