@@ -45,9 +45,13 @@ function summarizeHealth(broadcast) {
  * Where an elapsed broadcast moment (a shared moment link, a chat line's time) lands among the sealed parts of one
  * snapshot, so a player or chat replay can seek, skip a gap or wait without guessing. Elapsed time only: parts cover
  * [from_ms, to_ms), gaps keep their recorded reason and get no playback coordinate, and past the last sealed part is
- * `after` only once the broadcast ended (until then more media may still be sealed, so it stays `unsealed`).
+ * `after` only once the broadcast ended AND every part is settled (sealed or abandoned). Creator End and grace expiry
+ * fence a writing part rather than settle it, and reconciliation may still seal that recorded tail later, so while
+ * any part is writing or fenced the moment stays `unsealed`. The caller must say so: `settled` defaults to false.
+ * A new part only attaches once every earlier part is settled, past all sealed media, so an unsettled part is always
+ * the tail and never changes a `part`, `gap` or `before` answer.
  */
-function locate(broadcast, atMs) {
+function locate(broadcast, atMs, { settled = false } = {}) {
     const parts = Array.isArray(broadcast.parts) ? broadcast.parts : [];
     const sealedTo = parts.length ? Math.max(...parts.map((p) => p.to_ms)) : null;
     const out = { object_id: broadcast.object_id, revision: broadcast.revision, snapshot_at: broadcast.snapshot_at,
@@ -65,7 +69,7 @@ function locate(broadcast, atMs) {
         const reason = GAP_CAUSES.has(known?.reason) ? known.reason : 'unknown';
         return { ...out, position: 'gap', gap: { from_ms: from, to_ms: next.from_ms, reason }, resume };
     }
-    return parts.length && broadcast.lifecycle?.state === 'ended' ? { ...out, position: 'after' } : out;
+    return parts.length && settled === true && broadcast.lifecycle?.state === 'ended' ? { ...out, position: 'after' } : out;
 }
 
 function createReadService({ db = require('../db/database'), eventSecret = null, now = Date.now } = {}) {
@@ -81,7 +85,9 @@ function createReadService({ db = require('../db/database'), eventSecret = null,
         return eventReader;
     };
 
-    async function get(actor, objectId) {
+    // The released snapshot plus, from the same statement, whether any part is still writing or fenced (a tail that
+    // reconciliation may yet seal). That fact is internal: the media.broadcast@1 projection does not carry it.
+    async function snapshotOf(actor, objectId) {
         needSubject(actor);
         if (!has(OBJECT, objectId)) throw notFound();
         const row = await db.get(`SELECT b.object_id,b.revision,b.state,b.interrupted_at,b.rejoin_until_at,
@@ -89,10 +95,16 @@ function createReadService({ db = require('../db/database'), eventSecret = null,
             COALESCE((SELECT jsonb_agg(jsonb_build_object(
                 'part_id', q.part_id, 'from_ms', q.from_ms, 'to_ms', q.to_ms, 'gap_reason', q.gap_reason
             ) ORDER BY q.generation) FROM media_broadcast_parts q
-                WHERE q.object_id=b.object_id AND q.state='sealed'), '[]'::jsonb) AS sealed
+                WHERE q.object_id=b.object_id AND q.state='sealed'), '[]'::jsonb) AS sealed,
+            NOT EXISTS (SELECT 1 FROM media_broadcast_parts u
+                WHERE u.object_id=b.object_id AND u.state NOT IN ('sealed','abandoned')) AS settled
             ${OWNED} AND b.object_id=?`, [actor, objectId]);
         if (!row) throw notFound();
-        return projectBroadcast(row, row.sealed);
+        return { broadcast: projectBroadcast(row, row.sealed), settled: row.settled === true };
+    }
+
+    async function get(actor, objectId) {
+        return (await snapshotOf(actor, objectId)).broadcast;
     }
 
     async function list(actor, { limit = 20, before } = {}) {
@@ -135,7 +147,8 @@ function createReadService({ db = require('../db/database'), eventSecret = null,
     async function position(actor, id, atMs) {
         needSubject(actor);
         if (!Number.isSafeInteger(atMs) || atMs < 0) throw fault(400, 'Invalid position');
-        return locate(await get(actor, id), atMs);
+        const { broadcast, settled } = await snapshotOf(actor, id);
+        return locate(broadcast, atMs, { settled });
     }
 
     // Whether any broadcast row exists for this canonical object, regardless of who owns it, whether it was revoked or
