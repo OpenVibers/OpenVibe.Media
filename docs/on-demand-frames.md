@@ -20,7 +20,8 @@ encoded with sharp; out-of-range times, audio-only sources and frames that canno
 `frames.not_available`. A still image's one sample is metadata-valid with source `sampled` and reason `base`; its
 metadata, image bytes and strip reuse the same access, format, generation and retention rules as video frames. An
 authorized object whose backing source is gone answers 410 `frames.vod_gone` unless the retained cached asset still
-exists.
+exists; a durable per-object index of built frames keeps an exact previously cached elapsed time and format addressable
+on the metadata and image routes after the source disappears or the service restarts, while an uncached time is 410.
 
 Strips validate `from_ms` and `to_ms` as increasing safe integers inside a window of at most four hours, with the
 optional `limit` between 1 and 60 (default 30); malformed or out-of-range windows are 400 `frames.invalid_request`,
@@ -48,7 +49,9 @@ Responses are `private, no-store`.
 
 Each request format is encoded and cached as its own variant (WebP by default; JPEG and AVIF where a reader needs
 them) with the same access, source-generation and revocation rechecks. Frames are cached on disk under
-`OBJECTS_PATH/.frames/<app>/<object>/` and coalesced before probing, with a bounded
+`OBJECTS_PATH/.frames/<app>/<object>/` with a bounded `.frames-index.json` mapping built elapsed times and formats to
+their retained leaves/dimensions (a source that is present always wins and rebuilds under its current generation), and
+coalesced before probing, with a bounded
 in-memory probe cache, bounded concurrent rebuild workers/queue (429 `frames.busy` with Retry-After when full),
 bounded memory entries/bytes and bounded disk entries/bytes (oldest frames pruned first). Slow rebuilds and retained
 asset reads recheck current access and the current source generation before returning. There is no durable
