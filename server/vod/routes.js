@@ -12,6 +12,7 @@
  * GET    /:id                    VOD meta
  * GET    /                       list (?limit&offset&user_id&stream_id)
  * PUT    /:id                    update title/description/visibility
+ * GET    /:id/deletion-preview   what a delete would remove, block or leave (reads only; ./deletion-preview.js)
  * DELETE /:id                    delete everywhere (local + B2 + R2)
  */
 'use strict';
@@ -481,6 +482,20 @@ router.put('/:id', tenantAuth({ verb: 'write' }), async (req, res) => {
 });
 
 // ── Delete ───────────────────────────────────────────────────
+// Before the delete: what it would remove with the VOD, what blocks or stops it, and every clip cut from it with what
+// happens to that clip, so the creator chooses what else to delete. The delete's own rights; it changes nothing.
+router.get('/:id/deletion-preview', tenantAuth({ verb: 'delete' }), async (req, res) => {
+    try {
+        const vod = await _getVodForWrite(req, res);
+        if (!vod) return;
+        res.set('Cache-Control', cache.htmlHeaders({ private: true }));
+        res.json(await require('./deletion-preview').previewOf(vod));
+    } catch (err) {
+        console.error('[VOD] Deletion preview error:', err.message);
+        res.status(500).json({ error: 'Failed to preview the delete' });
+    }
+});
+
 router.delete('/:id', tenantAuth({ verb: 'delete' }), async (req, res) => {
     try {
         const vod = await _getVodForWrite(req, res);
