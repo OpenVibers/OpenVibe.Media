@@ -409,21 +409,33 @@ async function _dropUncommittedThumb(table, id, url, name) {
 }
 
 /**
- * A recording's bytes were replaced where they lie (an in-place remux, a same-key upload over its stored copy): the
- * audio-only fact proved for the old revision no longer holds. Call it after the replacement, with what FFprobe says
- * about the new bytes (hasVideoStream); unless they have no video stream, the VOD and the virtual clips that read it
- * stop being audio-only. The picture is left as it is, so a newer cover keeps winning. A thumbnail job that read the
- * old bytes is refused by its own revision check under the row lock; this covers one that committed before the
- * replacement (the UPDATE waits for its lock). → true when the fact was cleared.
+ * A recording's bytes are about to be replaced where they lie (an in-place remux put back over the same key): the
+ * audio-only fact proved for the old revision will no longer hold. One transaction clears it on the VOD and on the
+ * virtual clips that read it, and marks the replacement (bytes_replacing_since); it throws, with nothing written, when
+ * it cannot be made, and the bytes must then stay as they are. Call it before the replacement, unless FFprobe says the
+ * new bytes have no video stream either. While the mark stands the thumbnail job's audio proof of this recording is
+ * refused under the row lock (jobs/thumbnail.js), so neither a proof of the old revision committed in between nor a
+ * write after the replacement can be lost. The picture is left as it is, so a newer cover keeps winning.
  */
-async function reproveAudioOnly(vodId, hasVideo) {
-    if (hasVideo === false) return false;
-    await db.withObject('vod', vodId, async () => await db.run('UPDATE vods SET audio_only = FALSE WHERE id = ? AND audio_only', [vodId]));
-    const clips = await db.all('SELECT id FROM clips WHERE vod_id = ? AND file_path IS NULL AND audio_only', [vodId]);
-    for (const c of clips) {
-        await db.withObject('clip', c.id, async () => await db.run('UPDATE clips SET audio_only = FALSE WHERE id = ? AND file_path IS NULL AND audio_only', [c.id]));
-    }
-    return true;
+async function beginByteReplacement(vodId) {
+    const since = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    await db.withObject('vod', vodId, async () => {
+        // The VOD row first: its lock holds back a clip proof (which reads it FOR SHARE) until this commits.
+        await db.run('UPDATE vods SET audio_only = FALSE, bytes_replacing_since = ? WHERE id = ?', [since, vodId]);
+        const clips = await db.all('SELECT id FROM clips WHERE vod_id = ? AND file_path IS NULL AND audio_only', [vodId]);
+        if (clips.length) {
+            await db.withObject('clip', clips.map((c) => c.id), async () => await db.run(
+                'UPDATE clips SET audio_only = FALSE WHERE vod_id = ? AND file_path IS NULL AND audio_only', [vodId]));
+        }
+    });
+}
+
+/** The replacement is over (done, or given up): proofs of the bytes the recording now holds may commit again. Only the
+ *  mark is cleared: a fact proved since is the current revision's and stays. → true when a mark was cleared. */
+async function endByteReplacement(vodId) {
+    const r = await db.withObject('vod', vodId, async () => await db.run(
+        'UPDATE vods SET bytes_replacing_since = NULL WHERE id = ? AND bytes_replacing_since IS NOT NULL', [vodId]));
+    return Number(r && r.changes) > 0;
 }
 
 async function stageItemThumbnail(kind, id, buffer, version, { title, audioOnly = false, verifyAudioSource } = {}) {
@@ -753,7 +765,8 @@ module.exports = {
     isPublishedThumbnailName,
     reserveThumbnailVersion,
     saveItemThumbnail,
-    reproveAudioOnly,
+    beginByteReplacement,
+    endByteReplacement,
     hasVideoStream,
     generateVodThumbnail,
     generateClipThumbnail,

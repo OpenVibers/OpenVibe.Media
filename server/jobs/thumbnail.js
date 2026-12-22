@@ -254,9 +254,13 @@ async function runInner(job) {
         const verifyAudioSource = async (current) => {
             const changed = () => new JobError('storage_unavailable', 'The thumbnail source changed; retry with the current media', { status: 503 });
             if (!sameMediaSource(row, current)) throw changed();
+            // The source recording's bytes are being replaced (health-job _replaceBytes): what FFprobe read is no proof
+            // of what it holds next. The repair cleared the fact; a later job proves the bytes it then holds.
+            if (!(virtual || Number(sourceRow.id) !== id) && current.bytes_replacing_since != null) throw changed();
             if (virtual || Number(sourceRow.id) !== id) {
                 const part = await db.get('SELECT * FROM vods WHERE id = ? AND app_id = ? FOR SHARE', [sourceRow.id, job.app_id]);
                 if (!sameMediaSource(sourceRow, part)) throw changed();
+                if (part.bytes_replacing_since != null) throw changed();
                 if (!virtual && !await db.get(`SELECT 1 FROM media_recording_parts a
                     JOIN media_recording_parts b ON a.recording_object_id = b.recording_object_id
                     WHERE a.vod_id = ? AND b.vod_id = ?`, [id, part.id])) throw changed();

@@ -4,6 +4,9 @@
 //     audio-only, and the newer custom cover stays the picture in both orders.
 // (2) A cover POST whose transaction fails after the file was linked leaves no file behind, the row's committed picture
 //     stays, a commit whose acknowledgement was lost keeps its winner, and the gallery lists only committed revisions.
+// (3) replacement-success-status-unavailable-or-partial: the repaired bytes land but the database is unavailable, or
+//     partly so, for the fact's update after them: no row keeps an audio-only proof of the replaced bytes, the mark
+//     is retried durably, a proof of the new revision wins, and no bytes move while the fact cannot be set aside.
 // Real FFprobe/FFmpeg, PGlite, routes and health repair; the stored copy is a local HTTP server with an ETag per revision.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -187,6 +190,78 @@ async function main() {
             assert.equal(await health._publishRepaired(vodId, { offload: false }), 'published');
             assert.equal(await reported('vod', vodId), true, 'still-audio bytes stay audio-only');
             console.log('PASS vod/repair-still-audio');
+        }
+
+        // ── replacement-success-status-unavailable-or-partial ──
+        // The bytes are replaced, then the database is unavailable (every write) or partly so (the clip writes) for the
+        // fact's update. Neither the VOD nor its clip may go on saying audio-only about video bytes; the mark that
+        // stays is retried by the next pass; the newer cover stays the picture; a proof of the new revision then wins.
+        const dbWithObject = db.withObject;
+        const realUpload = storage.uploadFile;
+        for (const mode of ['unavailable', 'partial']) {
+            const label = `replacement-success-status-${mode}`;
+            try {
+                const vodId = await insertRemoteVod();
+                const clipId = await insertVirtualClip(vodId);
+                assert.equal((await job.spec.run({ app_id: 'live', params: { kind: 'vod', id: vodId } })).audio_only, true);
+                assert.equal((await job.spec.run({ app_id: 'live', params: { kind: 'clip', id: clipId } })).audio_only, true);
+                const url = await custom('vod', vodId);   // the winner: a newer cover
+                const vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
+                fs.copyFileSync(video, storage.localPathForVod(vod));
+                const before = stored.get(vod.storage_key).etag;
+                storage.uploadFile = async (...args) => {
+                    await realUpload(...args);   // the replacement bytes land; the status update after them fails
+                    db.withObject = async (kind, ...rest) => {
+                        if (mode === 'unavailable' || kind === 'clip') throw new Error(`fixture: database ${mode}`);
+                        return dbWithObject(kind, ...rest);
+                    };
+                };
+                try {
+                    assert.equal(await health._publishRepaired(vodId, { offload: false }), 'published');
+                } finally { db.withObject = dbWithObject; storage.uploadFile = realUpload; }
+                assert.notEqual(stored.get(vod.storage_key).etag, before, `${label}: the replacement bytes landed`);
+                assert.equal(await reported('vod', vodId), false, `${label}: the VOD is not audio-only once its bytes are video`);
+                assert.equal(await reported('clip', clipId), false, `${label}: the clip is not audio-only once its bytes are video`);
+                const mark = () => db.get('SELECT bytes_replacing_since AS m FROM vods WHERE id = ?', [vodId]).then((r) => r.m);
+                if (mode === 'unavailable') {
+                    assert.ok(await mark(), `${label}: the replacement mark stays for a durable retry`);
+                    // While it stands, no audio proof commits (here of the replaced bytes, put back as audio).
+                    put(vod.storage_key, fs.readFileSync(audio));
+                    const refused = await job.spec.run({ app_id: 'live', params: { kind: 'clip', id: clipId } }).then(() => null, (e) => e);
+                    assert.equal(refused?.code, 'storage_unavailable', `${label}: a proof is refused while the bytes are being replaced`);
+                    assert.equal(await reported('clip', clipId), false);
+                    assert.ok(await health._settleByteReplacements() >= 1, `${label}: the next pass clears the mark`);
+                } else {
+                    put(vod.storage_key, fs.readFileSync(audio));
+                }
+                assert.equal(await mark(), null, `${label}: no mark is left`);
+                assert.equal(await reported('vod', vodId), false, `${label}: the fact stays unknown until proved again`);
+                // A proof of the revision the key now holds wins, and the retry pass does not undo it.
+                assert.equal((await job.spec.run({ app_id: 'live', params: { kind: 'clip', id: clipId } })).audio_only, true, `${label}: the current revision is proved`);
+                await health._settleByteReplacements();
+                assert.equal(await reported('clip', clipId), true, `${label}: the winner's proof stays`);
+                assert.equal((await db.get('SELECT thumbnail_url FROM vods WHERE id = ?', [vodId])).thumbnail_url, url, `${label}: the newer cover stays the picture`);
+                console.log('PASS', label);
+            } catch (err) {
+                errors.push(label);
+                console.error('FAIL', label, err);
+            } finally { db.withObject = dbWithObject; storage.uploadFile = realUpload; }
+        }
+
+        // The fact cannot be set aside before the replacement: the bytes are not replaced and the proof stays true.
+        {
+            const vodId = await insertRemoteVod();
+            assert.equal((await job.spec.run({ app_id: 'live', params: { kind: 'vod', id: vodId } })).audio_only, true);
+            const vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
+            fs.copyFileSync(video, storage.localPathForVod(vod));
+            const before = stored.get(vod.storage_key).etag;
+            db.withObject = async () => { throw new Error('fixture: database unavailable'); };
+            try {
+                assert.equal(await health._publishRepaired(vodId, { offload: false }), 'failed');
+            } finally { db.withObject = dbWithObject; }
+            assert.equal(stored.get(vod.storage_key).etag, before, 'the stored bytes are left as they were');
+            assert.equal(await reported('vod', vodId), true, 'their proof still holds');
+            console.log('PASS replacement-refused-when-status-unavailable');
         }
 
         // ── (2) a cover POST whose transaction fails after the link ──
