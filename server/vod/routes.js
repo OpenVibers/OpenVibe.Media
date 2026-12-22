@@ -489,7 +489,9 @@ router.get('/:id/deletion-preview', tenantAuth({ verb: 'delete' }), async (req, 
         const vod = await _getVodForWrite(req, res);
         if (!vod) return;
         res.set('Cache-Control', cache.htmlHeaders({ private: true }));
-        res.json(await require('./deletion-preview').previewOf(vod));
+        // The clips it lists are the ones this caller may see (the app key: all; acting for a user: theirs and public).
+        const viewer = req.authType === 'app' ? { app: true } : { userId: req.authType === 'user' ? req.userId : null };
+        res.json(await require('./deletion-preview').previewOf(vod, { viewer, clipsLimit: req.query.clips_limit, clipsAfter: req.query.clips_after }));
     } catch (err) {
         console.error('[VOD] Deletion preview error:', err.message);
         res.status(500).json({ error: 'Failed to preview the delete' });
