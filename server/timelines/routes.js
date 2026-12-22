@@ -5,6 +5,7 @@ const { http } = require('openvibe-contracts');
 const { authenticate } = require('./access');
 const { createUtcClipRouter } = require('../clip/utc-routes');
 const { resolveObjectId } = require('./alias');
+const { timelineEndpointMethods, isTimelinePreflight } = require('./preflight');
 
 const EPOCH = /^e[a-f0-9]{32}$/;
 const ASSET = /^(?:init(?:-[0-9]{1,6})?\.mp4|(?:part|seg)-[0-9]{1,16}\.m4s)$/;
@@ -29,11 +30,54 @@ function sendBytes(req, res, bytes, type, { cacheable = false } = {}) {
     return req.method === 'HEAD' ? res.end() : res.end(bytes.subarray(a, b + 1));
 }
 
+const RFC3339 = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|[+-]\d{2}:\d{2})$/;
+const MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+// Epoch milliseconds (digits) or a strict RFC 3339 instant; calendar overflow (2026-02-30) is
+// refused here instead of rolling over the way Date.parse would.
+function parseAtParam(value) {
+    const raw = String(value ?? '');
+    if (/^\d+$/.test(raw)) {
+        const n = Number(raw);
+        return Number.isSafeInteger(n) && n <= 9007199254740991 ? n : null;
+    }
+    const m = RFC3339.exec(raw);
+    if (!m) return null;
+    const [, y, mo, d, h, mi, sec] = m.map((v, i) => (i > 0 && i < 7 ? Number(v) : v));
+    const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+    const off = /([+-])(\d{2}):(\d{2})/.exec(m[8]);
+    if (mo < 1 || mo > 12 || d < 1 || d > MONTH_DAYS[mo - 1] + (mo === 2 && leap ? 1 : 0)
+        || h > 23 || mi > 59 || sec > 59 || (off && (Number(off[2]) > 23 || Number(off[3]) > 59))) return null;
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? ms : null;
+}
+
 function createRoutes({ service, clip = null }) {
     const root = express.Router();
     const router = express.Router();
-    router.use((_req, res, next) => { res.set('Cache-Control', 'private, no-store'); next(); });
-    const read = (fn) => (req, res, next) => {
+    // Preflight only for real timeline endpoint/method pairs (shared with server/index.js so the tenant
+    // /api/v1/:app preflight keeps handling every other path or method).
+    router.options('*', (req, res, next) => {
+        const path = `${req.baseUrl || ''}${req.path || ''}`;
+        if (!isTimelinePreflight(path, req.get('Access-Control-Request-Method'))) return next();
+        const methods = timelineEndpointMethods(path);
+        res.set('Cache-Control', 'private, no-store');
+        res.set({
+            Allow: [...methods, 'OPTIONS'].join(', '),
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': [...methods, 'OPTIONS'].join(', '),
+            'Access-Control-Allow-Headers': 'Accept, Authorization, Content-Type, X-OpenVibe-Request-Id, traceparent',
+            'Access-Control-Max-Age': '600',
+        });
+        return res.status(204).end();
+    });
+    // Browser SDK calls use bearer auth with credentials omitted; matched routes reflect CORS without cookies.
+    // Keeping this on the route handlers (not a router-level middleware) means a fallthrough answer gets no wildcard CORS.
+    const withCors = (handler) => (req, res, next) => {
+        res.set('Cache-Control', 'private, no-store');
+        if (req.get('Origin') && !req.get('Cookie')) res.set('Access-Control-Allow-Origin', '*');
+        return handler(req, res, next);
+    };
+    const read = (fn) => withCors((req, res, next) => {
         Promise.resolve().then(async () => {
             const actor = await authenticate(req);
             req.params.objectId = await resolveObjectId(req.params.objectId);
@@ -44,12 +88,19 @@ function createRoutes({ service, clip = null }) {
             if (err?.status === 404 || err?.status === 403) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Timeline not found' });
             return http.sendProblem(res, 503, 'timeline.unavailable', { detail: 'Verified timeline media is temporarily unavailable' });
         });
-    };
+    });
     const cors = (res, actor) => {
         if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
     };
     router.get('/:objectId', read(async (req, res, actor) => {
         const payload = await service.snapshot(req.params.objectId, actor);
+        cors(res, actor);
+        return res.json(payload);
+    }));
+    router.get('/:objectId/at', read(async (req, res, actor) => {
+        const wallMs = parseAtParam(req.query.at);
+        if (wallMs == null) return http.sendProblem(res, 400, 'timeline.invalid_at', { detail: 'Query at must be epoch milliseconds or an RFC 3339 instant' });
+        const payload = await service.at(req.params.objectId, wallMs, actor);
         cors(res, actor);
         return res.json(payload);
     }));
@@ -87,7 +138,7 @@ function createRoutes({ service, clip = null }) {
         return http.sendProblem(res, 503, 'timeline.unavailable', { detail: 'Verified timeline media is temporarily unavailable' });
     };
     const MARKER_KINDS = new Set(['highlight', 'chapter', 'restart']);
-    router.put('/:objectId/markers/:markerId', (req, res, next) => {
+    router.put('/:objectId/markers/:markerId', withCors((req, res, next) => {
         Promise.resolve().then(async () => {
             req.params.objectId = await resolveObjectId(req.params.objectId);
             const actor = await service.markerAuthenticate(req);
@@ -100,15 +151,15 @@ function createRoutes({ service, clip = null }) {
             const out = await service.setMarker(req.params.objectId, req.params.markerId, { at_ms: body.at_ms, kind: body.kind }, actor);
             return res.status(out.created ? 201 : 200).json(out);
         }).catch((err) => markerFailure(res, next, err));
-    });
-    router.delete('/:objectId/markers/:markerId', (req, res, next) => {
+    }));
+    router.delete('/:objectId/markers/:markerId', withCors((req, res, next) => {
         Promise.resolve().then(async () => {
             req.params.objectId = await resolveObjectId(req.params.objectId);
             const actor = await service.markerAuthenticate(req);
             const out = await service.removeMarker(req.params.objectId, req.params.markerId, actor);
             return res.json(out);
         }).catch((err) => markerFailure(res, next, err));
-    });
+    }));
     root.use('/v1/timelines', router);
     root.use('/api/v1/timelines', router);
     if (clip) {

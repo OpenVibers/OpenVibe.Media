@@ -33,11 +33,13 @@ const http = require('http');
     const WIKI = 'wiki_service_token_0001', OTHER_SERVICE = 'other_service_token_0001', APP = 'app_service_token_00001';
     const CREATOR = 'creator_person_token_0001', OTHER = 'other_person_token_00001', ADMIN = 'admin_person_token_00001';
     const CREATOR_SUB = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ';
-    auth.verifyServiceToken = async (t) => (
-        t === WIKI ? { sub: 'svc:wiki' }
-            : t === OTHER_SERVICE ? { sub: 'service:live' }
-                : t === APP ? { sub: 'app:prj_01JAB2C3D4E5F6G7H8J9K0MNPQ', actor_type: 'app' }
-                    : null);
+    const principals = {
+        [WIKI]: { actor_type: 'service', sub: 'svc:wiki' },
+        [OTHER_SERVICE]: { actor_type: 'service', sub: 'svc:live' },
+        [APP]: { actor_type: 'app', sub: 'app:app_01JAB2C3D4E5F6G7H8J9K0MNPQ' },
+    };
+    auth.verifyServiceTokenResult = async (t) => principals[t]
+        ? { ok: true, claims: principals[t] } : { ok: false };
     auth.viewerOf = async (t) => ({
         [CREATOR]: { subject: CREATOR_SUB, admin: false },
         [OTHER]: { subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR', admin: false },

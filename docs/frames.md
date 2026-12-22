@@ -14,7 +14,7 @@ same current access, source policy, generation and revocation rules as playback.
 
 `at_ms` is a required nonnegative safe integer; `format` is `webp`, `jpeg`/`jpg` or `avif`. Invalid arguments
 answer `400 frames.invalid_request`; an out-of-range or undecodable moment answers `404 frames.not_available`; a
-missing source answers `410 frames.vod_gone` unless the retained cached frame still exists; a full rebuild queue
+missing source answers `410 frames.vod_gone` unless the exact retained cached frame still exists (the durable index keeps built elapsed times addressable after source removal/restart); a full rebuild queue
 answers `429 frames.busy` with `Retry-After`. Responses are `private, no-store`.
 
 Every metadata, image, strip and asset read rechecks current object access and the current source generation. Assets
@@ -27,7 +27,7 @@ pre-sampling job.
 
 The SDK's deployed frame surface is `sdk.frames(objectId).at()`, `.strip()` and `.search()` (the routes above),
 documented in `docs/on-demand-frames.md` and `docs/frame-search.md`. The Media MCP server also exposes read-only
-`media.frame.at`, `media.frame.strip` and `media.frame.search` tools for completed broadcasts, with the same access
-and active-recording rules as these cold routes. Describe-this-frame, activity scores, CLIP visual search and scene
+`media.frame.at`, `media.frame.strip` and `media.frame.search` tools for completed broadcasts and other completed
+Media video/still objects owned by the caller, with the same access and active-recording rules as these cold routes. Describe-this-frame, activity scores, CLIP visual search and scene
 webhooks are not deployed, so clients should not build against them. The wire details, failure outcomes and cache limits for the
 current on-demand route live in those pages; this page is the cross-media overview for agents and API users.

@@ -94,7 +94,10 @@ const crypto = require('crypto');
         const addObject = async ({ app = 'live', size = 4096, mime = 'application/octet-stream', verified = true, hash = true, canonical = 'local', meta = {} } = {}) => {
             const bytes = crypto.randomBytes(size);
             const sum = sha256(bytes);
-            const id = await model.createObject({ app_id: app, kind: 'file', visibility: 'public', lifecycle_status: 'ready', mime_type: mime, size_bytes: size,
+            // These two fixture apps are ordinary tenants with their own names as roots.
+            // Leave namespace resolution to the model for the separate sandbox fixture.
+            const namespace = app === 'live' || app === 'games' ? app : undefined;
+            const id = await model.createObject({ app_id: app, namespace, kind: 'file', visibility: 'public', lifecycle_status: 'ready', mime_type: mime, size_bytes: size,
                 content_hash: hash ? sum : null, canonical_provider: canonical, metadata: { filename: 'x.bin', ...meta } });
             let file = null;
             if (canonical === 'local') {
@@ -112,11 +115,20 @@ const crypto = require('crypto');
             return { id, bytes, sum, file, app };
         };
         const setViews = async (id, entries) => {
-            await db.run('DELETE FROM media_object_views_daily WHERE object_id = ?', [id]);
-            for (const [offset, n] of entries) {
-                await db.run('INSERT INTO media_object_views_daily (object_id, day, unique_viewers, last_viewed_at) VALUES (?, ?, ?, ?)',
-                    [id, popularity.addDays(today, offset), n, `${popularity.addDays(today, offset)}T12:00:00.000Z`]);
-            }
+            const days = entries.map(([offset]) => popularity.addDays(today, offset));
+            // Replace the same complete fixture history in one statement. Delete only dates that
+            // disappear, so the data-modifying CTE and the upsert never touch the same row.
+            await db.run(`WITH incoming AS (
+                              SELECT * FROM unnest(?::text[], ?::bigint[], ?::text[]) AS i(day, viewers, viewed)
+                          ), removed AS (
+                              DELETE FROM media_object_views_daily WHERE object_id = ?
+                                AND day NOT IN (SELECT day FROM incoming)
+                          )
+                          INSERT INTO media_object_views_daily (object_id, day, unique_viewers, last_viewed_at)
+                          SELECT ?, day, viewers, viewed FROM incoming
+                          ON CONFLICT (object_id, day) DO UPDATE SET unique_viewers = EXCLUDED.unique_viewers,
+                              last_viewed_at = EXCLUDED.last_viewed_at`,
+            [days, entries.map(([, viewers]) => viewers), days.map((day) => day + 'T12:00:00.000Z'), id, id]);
         };
         const r2Row = async (id) => await db.get("SELECT * FROM media_locations WHERE object_id = ? AND provider = 'r2'", [id]);
         const ageR2 = async (id, days) => await db.run("UPDATE media_locations SET created_at = datetime('now', ?) WHERE object_id = ? AND provider = 'r2'", [`-${days} days`, id]);
@@ -497,12 +509,15 @@ const crypto = require('crypto');
 
         // ── 9c. Every eligible object is scored, not only the 1,000 most viewed ──
         // 1,001 larger, more viewed videos would fill a most-viewed prefix; the small one is worth more per dollar.
-        const crowd = [];
-        for (let i = 0; i < 1001; i++) {
-            const id = await model.createObject({ app_id: 'live', kind: 'file', visibility: 'public', lifecycle_status: 'ready', mime_type: 'video/mp4', size_bytes: 1000000 });
-            await setViews(id, [[0, 900]]);
-            crowd.push(id);
-        }
+        // The crowd is setup data, not 1,001 tests of model.createObject (addObject still
+        // exercises it). Batch the same fully migrated rows so the query, not the seed, is under test.
+        const { ids: contractIds } = require('openvibe-contracts');
+        const crowd = Array.from({ length: 1001 }, () => contractIds.newId('media'));
+        await db.run(`INSERT INTO media_objects (id, app_id, namespace, kind, visibility, lifecycle_status, mime_type, size_bytes, created_at)
+                      SELECT id, 'live', 'live', 'file', 'public', 'ready', 'video/mp4', 1000000, ov_now()
+                      FROM unnest(?::text[]) AS crowd(id)`, [crowd]);
+        await db.run(`INSERT INTO media_object_views_daily (object_id, day, unique_viewers, last_viewed_at)
+                      SELECT id, ?, 900, ? FROM unnest(?::text[]) AS crowd(id)`, [today, today + 'T12:00:00.000Z', crowd]);
         const small = await addObject({ mime: 'video/mp4' });
         await setViews(small.id, [[0, 500]]);
         const all = await tiering.promotionCandidates(policy.settings(), { limit: Infinity });
@@ -548,11 +563,15 @@ const crypto = require('crypto');
         const vkReads = new Map();
         const mgets = [];
         let vkMode = 'up';
+        let onHungRead = () => {};
         demand.useValkey({ key: (...p) => 'ov:media:' + p.join(':'), client: {
             async mget(...keys) {
                 mgets.push(keys.length);
                 if (vkMode === 'down') throw new Error('ECONNREFUSED');
-                if (vkMode === 'hung') return await new Promise(() => {});
+                if (vkMode === 'hung') {
+                    onHungRead();
+                    return await new Promise(() => {});
+                }
                 return keys.map((k) => (vkReads.has(k) ? String(vkReads.get(k)) : null));
             },
             async zrange() { return []; },
@@ -627,10 +646,27 @@ const crypto = require('crypto');
 
         // Valkey hangs: the read times out and the sweep still finishes on the daily counts.
         vkMode = 'hung';
+        const { mock } = require('node:test');
+        // Arm the fake clock only around the actual MGET timeout. It starts here, before demand's
+        // synchronous timer registration, and advances next microtask before real DB or HTTP I/O.
+        onHungRead = () => {
+            mock.timers.enable({ apis: ['setTimeout'] });
+            queueMicrotask(() => {
+                try { mock.timers.tick(2000); } finally { mock.timers.reset(); }
+            });
+        };
         console.warn = () => {};
         const t0 = Date.now();
-        s = await tiering.runSweep();
-        console.warn = warn0;
+        let sweepDeadline;
+        try {
+            s = await Promise.race([
+                new Promise((_, reject) => { sweepDeadline = setTimeout(() => reject(new Error('a stuck Valkey stalled the sweep')), 10000); }),
+                tiering.runSweep(),
+            ]);
+        } finally {
+            clearTimeout(sweepDeadline);
+            console.warn = warn0;
+        }
         assert.deepStrictEqual([s.demand_source, s.demand_fallback], ['pg', 'Valkey read failed: valkey read timeout'], JSON.stringify(s));
         assert.ok(Date.now() - t0 < 10000, 'a stuck Valkey never stalls the sweep');
         demand.useValkey(null);
@@ -639,6 +675,10 @@ const crypto = require('crypto');
         await db.run('DELETE FROM media_object_views_daily');
         for (const v of candViews) await db.run('INSERT INTO media_object_views_daily (object_id, day, unique_viewers, last_viewed_at) VALUES (?, ?, ?, ?)', [v.object_id, v.day, v.unique_viewers, v.last_viewed_at]);
         console.log('✅ demand from Valkey: hot promotes, cold demotes, the band holds; one MGET per page; a failed or stuck Valkey falls back to the daily counts for the whole sweep');
+
+        // The ranking and Valkey pagination cases have both exercised the 1,001-row crowd.
+        // Don't make the remaining independent policy cases scan those same setup rows.
+        await db.run('UPDATE media_objects SET size_bytes = 0 WHERE id = ANY(?::text[])', [crowd]);
 
         // ── 9f. Constraints (F2.6): the provider class gate and each class's monthly R2 storage ceiling ──
         const providersMod = require('../server/placement/providers');
@@ -695,7 +735,7 @@ const crypto = require('crypto');
         // The ceiling: room for one more 4 KB video copy; the first in line takes it, the next is refused and closes the class.
         const spend0 = (await tiering.hotSpend()).video;
         const one = tiering.hotUsdPerMonth(4096);
-        assert.ok(one > 0 && Math.abs(one - 4096 / 1073741824 * 0.015) < 1e-15, `R2 Standard list price of 4 KB a month: ${one}`);
+        assert.ok(one > 0 && Math.abs(one - 4096 / 1000000000 * 0.015) < 1e-15, `R2 Standard list price of 4 KB a month: ${one}`);
         const ceiling = spend0 + one * 1.5;
         await sp.set({ classes: { video: { maxPromotionsPerSweep: 3, maxHotUsdPerMonth: ceiling } } }, { reason: 'test: a video storage ceiling' });
         const gD = [await addObject({ mime: 'video/mp4' }), await addObject({ mime: 'video/mp4' }), await addObject({ mime: 'video/mp4' })];
