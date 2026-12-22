@@ -304,6 +304,41 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         return await snapshotResponse(id, principal, state, summary, h, false, withPreview);
     }
 
+    // Wall-clock locator (plan-dvr-1217 section 3, sdk.timeline(stream).at(time) server side): the
+    // elapsed position of one UTC instant over the same verified groups the snapshot ranges are built
+    // from. Read-only: view() authorizes and loads; nothing is fingerprinted, journaled or bumped.
+    // A group boundary belongs to the later group (start inclusive, end exclusive), so contiguous
+    // parts read as one continuous elapsed axis. An instant before the first anchored group or at or
+    // after the last group's end answers elapsed_ms null with in_gap false; an instant inside the
+    // anchored span but in no group is a gap. Rows without clock anchors (static uploads) have no
+    // wall axis at all: with no anchored group the honest answer is unavailable, never a guess.
+    async function at(id, wallMs, principal) {
+        if (!config.enabled) throw missing();
+        const state = await view(id, principal);
+        let first = null, last = null, found = null;
+        for (const g of state.groups) {
+            const tail = g.parts.at(-1);
+            if (!tail) continue;
+            const a = clockFor(g.part, Number(g.part.start_tick));
+            const b = clockFor(tail, Number(tail.end_tick));
+            if (a == null || b == null || b <= a) continue;
+            if (first == null) first = a;
+            last = b;
+            if (wallMs >= a && wallMs < b) {
+                const elapsed_ms = Number(g.part.from_ms) + (wallMs - a);
+                if (!found || elapsed_ms < found.elapsed_ms) {
+                    found = { elapsed_ms,
+                        range: { from_ms: Number(g.part.from_ms), to_ms: Number(tail.to_ms), from: UTC(a), to: UTC(b) } };
+                }
+            }
+        }
+        if (first == null) throw unavailable();
+        return { object_id: id, at: UTC(wallMs), elapsed_ms: found ? found.elapsed_ms : null,
+            in_gap: !found && wallMs > first && wallMs < last,
+            range: found ? found.range : null,
+            revision: state.observedRevision != null ? Number(state.observedRevision) : null };
+    }
+
     async function assetResult(id, epoch, leaf, principal) {
         if (!config.enabled) throw missing();
         // One indexed part is one exact byte object. Don't enumerate four
@@ -510,7 +545,7 @@ function createTimelineService({ store, publisher, config, previews = null }) {
         return refs;
     }
 
-    return { view, snapshot, snapshotReadOnly, manifest, assetWithMeta: assetResult, storyboard, sprite, markerAuthenticate, setMarker, removeMarker, clipAuthenticate, authorize, resolveWindow: window, projectWindow,
+    return { view, snapshot, snapshotReadOnly, at, manifest, assetWithMeta: assetResult, storyboard, sprite, markerAuthenticate, setMarker, removeMarker, clipAuthenticate, authorize, resolveWindow: window, projectWindow,
         previewTimeline: view };
 }
 

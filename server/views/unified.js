@@ -82,7 +82,9 @@ const CHAT_OWNER_KINDS = new Set(['server', 'channel', 'room']);
 const CHAT_LEGACY_TABLES = ['content_view_counts', 'content_view_days', 'content_view_site_days', 'content_view_hours', 'content_view_bot_days', 'content_view_audience_counts'];
 const CHAT_JOIN = (alias = 't') => `LEFT JOIN content_view_chat_owners co ON ${alias}.service = 'chat' AND co.service = ${alias}.service AND co.kind = ${alias}.kind AND co.item_id = ${alias}.item_id`;
 const CHAT_READS_ACTIVE_SQL = "COALESCE((SELECT reads_active FROM content_view_chat_owner_stage WHERE id = 1), false)";
-const effectiveCreator = (alias = 't') => `CASE WHEN ${alias}.service = 'chat' AND ${CHAT_READS_ACTIVE_SQL} THEN co.owner_subject ELSE ${alias}.creator_subject END`;
+/** The trusted creator of a stored row: a Network profile keyed by its immutable subject is that subject; Chat reads
+ * the trusted owner table once staged active; everything else the stored attribution. */
+const effectiveCreator = (alias = 't') => `CASE WHEN ${alias}.service = 'network' AND ${alias}.kind = 'profile' AND ${alias}.item_id ~ '^usr_[0-9A-HJKMNP-TV-Z]{26}$' THEN ${alias}.item_id WHEN ${alias}.service = 'chat' AND ${CHAT_READS_ACTIVE_SQL} THEN co.owner_subject ELSE ${alias}.creator_subject END`;
 const NON_AUDIENCE_SQL = (alias = 't') => `NOT (${alias}.service = 'chat' AND ${alias}.kind IN ('server', 'channel'))`;
 const NON_AUDIENCE_PLAIN = "NOT (service = 'chat' AND kind IN ('server', 'channel'))";
 
@@ -157,6 +159,9 @@ async function activateChatOwnerReads() {
     });
     return true;
 }
+const PROFILE_SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
+const isNetworkProfile = (ref) => !!ref && ref.service === 'network' && ref.kind === 'profile';
+const stableProfileSubject = (id) => PROFILE_SUBJECT_RE.test(String(id || '')) ? String(id) : null;
 
 /** Validate a ref. Returns { ok, ref, error }. */
 function normalizeRef(input) {
@@ -264,6 +269,9 @@ async function creatorOf(ref) {
         if (await chatOwnerReadsActive()) return await trustedChatOwner(ref.kind, ref.id);
         return ref.creator ? String(ref.creator) : null;
     }
+    // Network profiles use the immutable Network subject as their stable item key; the creator is that key,
+    // verified server-side (never a client-supplied creator, and handle reuse cannot retain an old owner).
+    if (isNetworkProfile(ref)) return stableProfileSubject(ref.id);
     if (ref.creator) return ref.creator;
     if (ref.service !== 'media' || !MEDIA_KINDS.has(ref.kind)) return null;
     const table = ref.kind === 'clip' ? 'clips' : 'vods';
@@ -273,10 +281,21 @@ async function creatorOf(ref) {
     } catch { return null; }
 }
 
+/** Correct any historical rows of a stable-subject network profile to the trusted owner on the next write. */
+async function correctProfileOwner(ref, creator) {
+    if (!isNetworkProfile(ref) || !creator || stableProfileSubject(ref.id) !== creator) return;
+    for (const table of ['content_view_counts', 'content_view_days', 'content_view_site_days', 'content_view_hours', 'content_view_bot_days']) {
+        await db.run(`UPDATE ${table} SET creator_subject = ?
+            WHERE service = ? AND kind = 'profile' AND item_id = ? AND creator_subject IS DISTINCT FROM ?`,
+        [creator, ref.service, ref.id, creator]);
+    }
+}
+
 /** Add `d` (a counter → amount map) to the item's total, its UTC day and its site's day. */
 async function bumpAll(ref, d, { creator = null, livePeak = null } = {}, ms = Date.now()) {
     const vals = COUNTERS.map((c) => Number(d[c]) || 0);
     if (!vals.some(Boolean) && livePeak == null) return;
+    if (isNetworkProfile(ref) && creator) await correctProfileOwner(ref, creator);
     const site = ref.site || ref.service;
     const day = dayOf(ms);
     const cols = COUNTERS.join(', ');
@@ -288,21 +307,27 @@ async function bumpAll(ref, d, { creator = null, livePeak = null } = {}, ms = Da
             VALUES (?, ?, ?, ?, ?, ${qs}, ?)
             ON CONFLICT(service, kind, item_id) DO UPDATE SET ${add('content_view_counts')},
                 site = COALESCE(content_view_counts.site, excluded.site),
-                creator_subject = COALESCE(content_view_counts.creator_subject, excluded.creator_subject),
+                creator_subject = CASE WHEN excluded.service = 'network' AND excluded.kind = 'profile'
+                    THEN COALESCE(excluded.creator_subject, content_view_counts.creator_subject)
+                    ELSE COALESCE(content_view_counts.creator_subject, excluded.creator_subject) END,
                 ${peak('content_view_counts')}, updated_at = ov_now()`,
     [ref.service, ref.kind, ref.id, site, creator, ...vals, livePeak]);
     await db.run(`INSERT INTO content_view_days (service, kind, item_id, day, site, creator_subject, ${cols}, live_peak)
             VALUES (?, ?, ?, ?, ?, ?, ${qs}, ?)
             ON CONFLICT(service, kind, item_id, day) DO UPDATE SET ${add('content_view_days')},
                 site = COALESCE(content_view_days.site, excluded.site),
-                creator_subject = COALESCE(content_view_days.creator_subject, excluded.creator_subject),
+                creator_subject = CASE WHEN excluded.service = 'network' AND excluded.kind = 'profile'
+                    THEN COALESCE(excluded.creator_subject, content_view_days.creator_subject)
+                    ELSE COALESCE(content_view_days.creator_subject, excluded.creator_subject) END,
                 ${peak('content_view_days')}`,
     [ref.service, ref.kind, ref.id, day, site, creator, ...vals, livePeak]);
     if (!vals.some(Boolean)) return;
     await db.run(`INSERT INTO content_view_site_days (service, kind, item_id, site, day, creator_subject, ${cols})
             VALUES (?, ?, ?, ?, ?, ?, ${qs})
             ON CONFLICT(service, kind, item_id, site, day) DO UPDATE SET ${add('content_view_site_days')},
-                creator_subject = COALESCE(content_view_site_days.creator_subject, excluded.creator_subject)`,
+                creator_subject = CASE WHEN excluded.service = 'network' AND excluded.kind = 'profile'
+                    THEN COALESCE(excluded.creator_subject, content_view_site_days.creator_subject)
+                    ELSE COALESCE(content_view_site_days.creator_subject, excluded.creator_subject) END`,
     [ref.service, ref.kind, ref.id, site, day, creator, ...vals]);
     // Views by hour (Task D; 0037): real views and engagements only, never bots or public-only sightings.
     const realViews = Number(d.watched) || 0;
@@ -313,7 +338,9 @@ async function bumpAll(ref, d, { creator = null, livePeak = null } = {}, ms = Da
                 ON CONFLICT(service, kind, item_id, hour) DO UPDATE SET
                     views = content_view_hours.views + excluded.views,
                     engaged = content_view_hours.engaged + excluded.engaged,
-                    creator_subject = COALESCE(content_view_hours.creator_subject, excluded.creator_subject)`,
+                    creator_subject = CASE WHEN excluded.service = 'network' AND excluded.kind = 'profile'
+                        THEN COALESCE(excluded.creator_subject, content_view_hours.creator_subject)
+                        ELSE COALESCE(content_view_hours.creator_subject, excluded.creator_subject) END`,
         [ref.service, ref.kind, ref.id, hourOf(ms), creator, realViews, engagedViews]);
     }
 }
@@ -573,7 +600,9 @@ async function recordBot(ref, agent, now = Date.now()) {
     try {
         await db.run(`INSERT INTO content_view_bot_days (service, kind, item_id, day, agent, creator_subject, views) VALUES (?, ?, ?, ?, ?, ?, 1)
                 ON CONFLICT (service, kind, item_id, day, agent) DO UPDATE SET views = content_view_bot_days.views + 1,
-                    creator_subject = COALESCE(content_view_bot_days.creator_subject, excluded.creator_subject)`,
+                    creator_subject = CASE WHEN excluded.service = 'network' AND excluded.kind = 'profile'
+                        THEN COALESCE(excluded.creator_subject, content_view_bot_days.creator_subject)
+                        ELSE COALESCE(content_view_bot_days.creator_subject, excluded.creator_subject) END`,
         [ref.service, ref.kind, ref.id, dayOf(now), name, creator]);
     } catch { /* the total above is the count; the name is a detail */ }
     return { counted: false, engaged: false, public: true, reason: 'bot' };
@@ -681,6 +710,10 @@ const ROW_COLS = `creator_subject, live_peak, ${COUNTERS.join(', ')}`;
 
 /** The creator a stored item names (a canonical subject when the caller sent one), or null. */
 async function creatorOfStored(ref) {
+    if (isNetworkProfile(ref)) {
+        const stable = stableProfileSubject(ref.id);
+        if (stable) return stable;
+    }
     const table = countTableFor(ref.service, ref.kind);
     const row = await db.get(`SELECT creator_subject FROM ${table} WHERE service = ? AND kind = ? AND item_id = ?`, [ref.service, ref.kind, ref.id]);
     if (ref.service === 'chat') return await chatCreatorForRead(ref.kind, ref.id, row && row.creator_subject);
@@ -692,7 +725,7 @@ async function countsFor(ref, { realFor = () => false } = {}) {
     const row = await db.get(`SELECT ${ROW_COLS} FROM ${table} WHERE service = ? AND kind = ? AND item_id = ?`, [ref.service, ref.kind, ref.id]);
     const creator = ref.service === 'chat'
         ? await chatCreatorForRead(ref.kind, ref.id, row && row.creator_subject)
-        : (row && row.creator_subject);
+        : (isNetworkProfile(ref) && stableProfileSubject(ref.id) ? stableProfileSubject(ref.id) : (row ? row.creator_subject : null));
     const real = !!realFor(creator, ref);
     const out = countsOfRow(row, { real });
     if (real && !isAudienceRef(ref)) {
@@ -741,6 +774,10 @@ async function countsMany(refs, { realFor = () => false } = {}) {
             const creatorFor = (id) => {
                 const r = found.get(String(id));
                 const legacy = r ? r.creator_subject : null;
+                if (service === 'network' && kind === 'profile') {
+                    const stable = stableProfileSubject(id);
+                    if (stable) return stable;
+                }
                 if (service === 'chat') return chatActive ? (owners.get(String(id)) || null) : (legacy || null);
                 return legacy;
             };
@@ -784,7 +821,7 @@ async function countsMany(refs, { realFor = () => false } = {}) {
  * creator (the route allows it to a service or an admin only). `offset_days=N` moves the window N days back (the period
  * before); `by_day: true` adds `daily: [{ day, views, peak_concurrent, …real }]` for the same window and filters.
  */
-async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false, by_agent = false, by_hour = false, by_kind = false, by_kind_real = null, people = false, live_now = false, wiki_allowed = false } = {}) {
+async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false, by_agent = false, by_hour = false, by_kind = false, by_kind_real = null, people = false, live_now = false, wiki_allowed = false, creator_visible = true } = {}) {
     if (!['item', 'creator', 'site'].includes(scope)) return { error: 'views.scope' };
     const d = Math.max(1, Math.min(365, parseInt(days, 10) || 30));
     const shift = Math.max(0, Math.min(3650, parseInt(offset_days, 10) || 0));
@@ -848,7 +885,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         const base = {
             id: scope === 'item' ? `${r.service}:${r.kind}:${r.item_id}` : scope === 'creator' ? (r.creator_subject || null) : r.site,
             site: r.site || null,
-            creator: real ? (r.creator || null) : null,
+            creator: real && creator_visible ? (r.creator || null) : null,
             views: n(r.views),
             peak_concurrent: r.live_peak == null ? null : n(r.live_peak),
         };
@@ -1038,9 +1075,13 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         const where = aw.join(' AND ');
         const totalRow = await db.get(`SELECT COUNT(DISTINCT a.actor) AS n FROM content_view_actors a ${join} WHERE ${where}`, ap);
         answer.totals.live_now = n(totalRow && totalRow.n);
+        // Anonymous bare-site summaries stay aggregate-only for profile activity: never name a Network profile
+        // (stable subject, legacy handle or withdrawn profile) as the busiest item; its viewers still count in
+        // totals.live_now, and ordinary stream/game/etc summaries and authorized attribution are unchanged.
+        const namedWhere = creator_visible ? where : `${where} AND NOT (a.service = 'network' AND a.kind = 'profile')`;
         const best = await db.get(
             `SELECT a.service, a.kind, a.item_id, COUNT(DISTINCT a.actor) AS n FROM content_view_actors a ${join}
-             WHERE ${where} GROUP BY a.service, a.kind, a.item_id ORDER BY n DESC, a.service ASC, a.kind ASC, a.item_id ASC LIMIT 1`, ap);
+             WHERE ${namedWhere} GROUP BY a.service, a.kind, a.item_id ORDER BY n DESC, a.service ASC, a.kind ASC, a.item_id ASC LIMIT 1`, ap);
         answer.live_busiest = best && n(best.n) > 0
             ? { service: String(best.service), kind: String(best.kind), item_id: String(best.item_id), live_now: n(best.n) } : null;
     }
