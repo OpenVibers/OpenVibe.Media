@@ -700,7 +700,7 @@ async function sweepCandidates(settings, now) {
 /**
  * One pass over native objects. → { gate, demand_source, demand_fallback?, constraints: { promote_gate, refused: { provider, budget },
  * hot_usd_per_month: { <class>: { spend, projected, ceiling } } }, promoted, demoted, would_promote, would_demote, already, refused, failed,
- * repeats, skipped_backoff, candidates: { promote, demote }, rotated, errors }
+ * repeats, skipped_backoff, candidates: { promote, demote }, rotated, errors, headroom? (MEDIA_HEADROOM_CMD on), deferred_promotions? }
  */
 async function runSweep({ trigger = 'sweep', now = Date.now() } = {}) {
     if (drill.enabled) return { skipped: true, reason: 'restore drill (MEDIA_DRILL)' };
@@ -762,8 +762,13 @@ async function runSweep({ trigger = 'sweep', now = Date.now() } = {}) {
         }
 
         // Every eligible candidate is ranked (not a most-viewed prefix); the best SWEEP_KEEP are kept, so no class is crowded out of its budget.
-        const promote_ = picked.promote;
-        out.candidates.promote = promote_.length;
+        // Promotions are batch work (hash, upload, read back): they wait while the host says defer (jobs/headroom.js,
+        // off unless MEDIA_HEADROOM_CMD). Demotions above still run: they only end R2 copies the policy no longer wants.
+        const headroom = await require('../jobs/headroom').ask();
+        if (headroom.gate === 'on') out.headroom = { batch: headroom.batch, storage: headroom.storage, reasons: headroom.reasons };
+        const promote_ = headroom.batch === 'defer' ? [] : picked.promote;
+        out.candidates.promote = picked.promote.length;
+        if (headroom.batch === 'defer') out.deferred_promotions = picked.promote.length;
         for (const c of promote_) {
             const cls = c.class;
             if (!room('promote', cls) || closed.has(cls)) continue;
@@ -869,7 +874,8 @@ async function report({ appId = null, limit = 20 } = {}) {
         sweep: {
             last_run_at: sweepState.lastRunAt ? new Date(sweepState.lastRunAt).toISOString() : null,
             last_result: last ? { gate: last.gate, promoted: last.promoted, demoted: last.demoted, would_promote: last.would_promote, would_demote: last.would_demote,
-                refused: last.refused, failed: last.failed, error: last.error || null } : null,
+                refused: last.refused, failed: last.failed, deferred_promotions: last.deferred_promotions || 0, headroom: last.headroom || null,
+                error: last.error || null } : null,
         },
     };
 }
