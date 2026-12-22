@@ -32,7 +32,8 @@ const CLASS_SCHEMA = {
         promoteReadsPerHour: { type: 'integer', minimum: 1, maximum: 1e9 },
         demoteReadsPerHour: { type: 'integer', minimum: 0, maximum: 1e9 },
         // F2.6: the class's R2 Standard storage spend ceiling, in dollars a month at media.cost_tiers' list price
-        // (every present R2 copy of the class counts). Absent = no ceiling; 0 = the class never promotes, even at a $0 price.
+        // per decimal GB (1e9 bytes; every present R2 copy of the class counts). Absent = no ceiling; 0 = the
+        // class never promotes, even at a $0 price.
         maxHotUsdPerMonth: { type: 'number', minimum: 0, maximum: 1e9 },
     },
 };

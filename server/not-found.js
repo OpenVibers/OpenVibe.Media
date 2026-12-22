@@ -20,7 +20,8 @@ const CSP = [
     "img-src 'self' data: https:",
     // The navbar's Messages count asks Chat (openvibe-shared 4.130.0).
     "connect-src 'self' https://openvibe.chat https://openvibe.network https://cloudflareinsights.com",
-    "frame-src 'self' https://openvibe.network",
+    // The shared mini-player's chat (overlay.js) embeds OpenVibe.Chat on every site it follows people to (M8-PIPCHAT).
+    "frame-src 'self' https://openvibe.network https://openvibe.chat",
     "frame-ancestors 'none'",
     "object-src 'none'",
     "base-uri 'self'",

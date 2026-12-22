@@ -28,9 +28,11 @@ const cache = require('openvibe-shared/cache-policy');
 const path = require('path');
 const fs = require('fs');
 const config = require('../config');
+const { parseRangeHeader } = require('../range-cap');
 const db = require('../db/database');
 const tools = require('../vod/media-tools');
 const { optionalIdentity } = require('../auth');
+const { pipeFile } = require('../objects/pipe-file');
 const pages = require('./pages');
 const sharingLib = require('../sharing');
 const sourceVod = require('./source-vod');
@@ -90,47 +92,35 @@ function canAccessPrivate(record, req, kind = null) {
     return false;
 }
 
-/**
- * Pipe a file (or a byte range of it) to the response WITHOUT leaking the descriptor.
- * `createReadStream(...).pipe(res)` alone never closes the file when the client goes away
- * mid-transfer — and video players do that thousands of times per session (every seek
- * aborts a range request). Deleted-but-open VOD files once held 80 GB of disk that way.
- */
+/** Pipe a file (or a byte range of it) to the response; objects/pipe-file.js closes it however the response ends. */
 function sendFileStream(res, filePath, opts) {
     if (drill.enabled) { try { res.destroy(); } catch { /* */ } return null; }   // unreachable: every caller refuses first
-    const stream = fs.createReadStream(filePath, opts);
-    const done = () => { try { stream.destroy(); } catch { /* */ } };
-    res.on('close', done); res.on('error', done); res.on('finish', done);
-    stream.on('error', () => { try { res.destroy(); } catch { /* */ } });
-    stream.pipe(res);
-    return stream;
+    return pipeFile(res, filePath, opts);
 }
 
-function streamFileWithRange(req, res, filePath, extraHeaders = {}) {
+function streamFileWithRange(req, res, filePath, extraHeaders = {}, { completeOpenEnded = true } = {}) {
     if (drill.refuseBytes(res)) return;
     const stat = fs.statSync(filePath);
     const range = req.headers.range;
     const ext = path.extname(filePath).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
 
-    if (range) {
-        const parts = range.replace(/bytes=/, '').split('-');
-        const start = parseInt(parts[0], 10) || 0;
-        const end = parts[1] ? parseInt(parts[1], 10) : stat.size - 1;
-        if (start >= stat.size || end < start) {
-            res.writeHead(416, { 'Content-Range': `bytes */${stat.size}`, ...extraHeaders });
-            return res.end();
-        }
-        const chunkSize = Math.min(end, stat.size - 1) - start + 1;
+    const parsed = parseRangeHeader(range, stat.size, { completeOpenEnded });
+    if (parsed === false) {
+        res.writeHead(416, { 'Content-Range': `bytes */${stat.size}`, ...extraHeaders });
+        return res.end();
+    }
+    if (parsed) {
+        const { start, end } = parsed;
         res.writeHead(206, {
-            'Content-Range': `bytes ${start}-${Math.min(end, stat.size - 1)}/${stat.size}`,
+            'Content-Range': `bytes ${start}-${end}/${stat.size}`,
             'Accept-Ranges': 'bytes',
-            'Content-Length': chunkSize,
+            'Content-Length': end - start + 1,
             'Content-Type': contentType,
             'X-Content-Type-Options': 'nosniff',
             ...extraHeaders,
         });
-        sendFileStream(res, filePath, { start, end: Math.min(end, stat.size - 1) });
+        sendFileStream(res, filePath, { start, end });
     } else {
         res.writeHead(200, {
             'Content-Length': stat.size,
@@ -728,14 +718,13 @@ router.get('/f/:key', async (req, res) => {
             // A public file is for any site (2026-11-16: a font in another site's @font-face); a sandbox one never.
             ...(sandbox ? {} : { 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin' }),
         };
-        if (range) {
-            const parts = range.replace(/bytes=/, '').split('-');
-            const start = parseInt(parts[0], 10) || 0;
-            const end = parts[1] ? Math.min(parseInt(parts[1], 10), stat.size - 1) : stat.size - 1;
-            if (start >= stat.size || end < start) {
-                res.writeHead(416, { 'Content-Range': `bytes */${stat.size}`, ...headers });
-                return res.end();
-            }
+        const parsed = parseRangeHeader(range, stat.size, { completeOpenEnded: true });
+        if (parsed === false) {
+            res.writeHead(416, { 'Content-Range': `bytes */${stat.size}`, ...headers });
+            return res.end();
+        }
+        if (parsed) {
+            const { start, end } = parsed;
             res.writeHead(206, {
                 'Content-Range': `bytes ${start}-${end}/${stat.size}`,
                 'Accept-Ranges': 'bytes',
