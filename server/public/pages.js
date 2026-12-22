@@ -92,7 +92,7 @@ const TIMELINE_BAR_SCRIPT = `<script>
         try { linkRaw = new URLSearchParams(location.search).get('t'); } catch (e) { /* no t */ }
         var ISO_SEEK = /^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2}):(\\d{2})(?:\\.(\\d{1,3}))?(Z|([+-])(\\d{2}):(\\d{2}))$/;
         var REL_SEEK = /^-(\\d+(?:\\.\\d+)?)([smh])$/i;
-        var SECONDS_SEEK = /^\\d+(?:\\.\\d+)?$/;
+        var SECONDS_SEEK = /^(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:e[+-]?\\d+)?s?$/i;
         var GAP_WORDS = { restart: 'Stream restarted', network: 'Network lost', away: 'Unreachable', unavailable: 'No recording there' };
         function parseIsoMs(raw) {
             var v = typeof raw === 'string' ? raw.trim() : '';
@@ -143,7 +143,7 @@ const TIMELINE_BAR_SCRIPT = `<script>
             return serverStartedAt != null && !serverWallRanges.length ? serverStartedAt + atMs : null;
         }
         function momentIso(ms) {
-            return new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(/\\.\\d{3}Z$/, 'Z');
+            return new Date(ms).toISOString().replace(/\\.000Z$/, 'Z');
         }
         function shareUrl(atMs) {
             var u = new URL(location.href);
@@ -158,10 +158,10 @@ const TIMELINE_BAR_SCRIPT = `<script>
             return u.toString();
         }
         function applyLinkMs(ms) {
-            linkApplied = true;
             if (!tl) return;
             var seg = typeof tl.segments === 'function' ? tl.segments() : null;
             if (seg && Array.isArray(seg.ranges) && !seg.ranges.length) return;
+            linkApplied = true;
             var landed = tl.seek(ms, 'link');
             var sec = landed / 1000;
             if (video.readyState >= 1) {
@@ -169,6 +169,13 @@ const TIMELINE_BAR_SCRIPT = `<script>
             } else {
                 video.addEventListener('loadedmetadata', function () { try { video.currentTime = sec; } catch (e) { /* still settling */ } }, { once: true });
             }
+        }
+        function applyPendingLink() {
+            if (linkApplied || linkRaw == null) return;
+            var durationMs = durationMsNow();
+            if (!durationMs) return;
+            var targetMs = parseWall(linkRaw, durationMs);
+            if (targetMs != null) applyLinkMs(targetMs);
         }
         function ensureOverlay() {
             if (overlay) return;
@@ -240,6 +247,7 @@ const TIMELINE_BAR_SCRIPT = `<script>
             } else {
                 tl.setTimeline(timelineObj(durationMs));
             }
+            applyPendingLink();
         }
         function loadFrames(retryPending) {
             if (!framesUrl) return;
@@ -287,11 +295,6 @@ const TIMELINE_BAR_SCRIPT = `<script>
                     if (body.broadcast && typeof body.broadcast === 'object') serverBroadcast = body.broadcast;
                     if (body.frames) framesCache = absolutize(body.frames, framesUrl);
                     ensureTl();
-                    if (!linkApplied && linkRaw != null) {
-                        var durationMs = durationMsNow();
-                        var targetMs = durationMs ? parseWall(linkRaw, durationMs) : null;
-                        if (targetMs != null) applyLinkMs(targetMs);
-                    }
                     if (retryPending && framesCache && framesCache.status === 'pending') setTimeout(function () { loadFrames(false); }, 30000);
                 })
                 .catch(function () { /* no index yet: the bar stays, previews show the time */ });
