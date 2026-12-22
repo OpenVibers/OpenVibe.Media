@@ -47,6 +47,8 @@
 const express = require('express');
 const views = require('./unified');
 const auth = require('../auth');
+// One rule for the real numbers (the creator's own counts): the creator, an admin, a first-party service.
+const { realReader, isPrivileged, isWikiRef, isWikiService } = require('./real');
 
 /** A missing or invalid credential is public. Verified non-service principals are not people or recorders. */
 async function callerOf(req) {
@@ -67,18 +69,7 @@ async function callerOf(req) {
     try { const who = await auth.viewerOf(m[1]); if (who) return { ...anon, subject: who.subject, admin: who.admin }; } catch { /* */ }
     return anon;
 }
-/** Admins and first-party services may read real numbers, subject to the separate Wiki gate. */
-const isPrivileged = (caller) => !!(caller && (caller.admin || caller.service));
 const wantsReal = (req) => req.query.real === '1' || req.query.real === 'true';
-/** A Wiki-owned ref: real numbers are gated to Media's trusted svc:wiki service (or an admin), never client creator data. */
-const isWikiRef = (ref) => !!ref && ref.service === 'wiki';
-const isWikiService = (caller) => !!(caller?.service && caller.claims && String(caller.claims.sub || '') === 'svc:wiki');
-/** Whether this caller reads an item's real numbers, given the item's stored creator and ref. */
-const realReader = (caller) => (creator, ref) => {
-    if (isWikiRef(ref)) return isWikiService(caller) || !!(caller && caller.admin);
-    if (isPrivileged(caller)) return true;
-    return !!(caller && caller.subject && creator && caller.subject === creator);
-};
 
 const router = express.Router();
 
