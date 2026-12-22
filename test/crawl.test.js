@@ -161,14 +161,68 @@ const express = require('express');
         console.log('✅ /sitemap.xml: public playable items Media is canonical for; private, unlisted, sandbox, Live-owned, AI, recording, failed and unverified never');
 
         // ── video sitemap entries (M5-1): a listed watch page with a thumbnail carries a
-        // <video:video> (title, description, thumbnail, player page); one without a thumbnail
-        // carries none, and nothing private/unlisted gains one. ──
+        // <video:video> (title, description, thumbnail, and the video itself); one without a thumbnail
+        // carries none, and nothing private/unlisted gains one. Google's rule: neither content_loc nor
+        // player_loc may be the page's own <loc>, so the entry names the public bytes (?raw=1, the page's
+        // VideoObject contentUrl) and no player_loc. ──
+        const urlBlock = (xml, loc) => { const m = [...xml.matchAll(/<url>([\s\S]*?)<\/url>/g)].find((x) => x[1].includes(`<loc>${loc}</loc>`)); return m ? m[1] : null; };
+        const assertVideoEntries = (xml) => {
+            for (const [, body] of xml.matchAll(/<url>([\s\S]*?)<\/url>/g)) {
+                const loc = /<loc>([^<]+)<\/loc>/.exec(body)[1];
+                for (const [, v] of body.matchAll(/<video:video>([\s\S]*?)<\/video:video>/g)) {
+                    const content = /<video:content_loc>([^<]+)<\/video:content_loc>/.exec(v);
+                    const player = /<video:player_loc>([^<]+)<\/video:player_loc>/.exec(v);
+                    assert.ok(content || player, `${loc}: a video entry names the video`);
+                    for (const m of [content, player]) if (m) assert.notStrictEqual(m[1], loc, `${loc}: the video URL is not the page itself`);
+                }
+            }
+        };
         assert.ok(r.body.includes('<video:video>'), 'sitemap carries video entries');
-        assert.ok(r.body.includes('<video:title>Games public</video:title>'), 'video entry titles the VOD');
-        assert.ok(r.body.includes('<video:thumbnail_loc>https://media.test/t/g1.jpg</video:thumbnail_loc>'), 'video entry names the thumbnail');
-        assert.ok(r.body.includes('<video:player_loc>https://media.test/v/1</video:player_loc>'), 'video entry names the watch page');
+        assertVideoEntries(r.body);
+        const v1 = urlBlock(r.body, 'https://media.test/v/1');
+        assert.ok(v1.includes('<video:title>Games public</video:title>'), 'video entry titles the VOD');
+        assert.ok(v1.includes('<video:thumbnail_loc>https://media.test/t/g1.jpg</video:thumbnail_loc>'), 'video entry names the thumbnail');
+        assert.ok(v1.includes('<video:content_loc>https://media.test/v/1?raw=1</video:content_loc>'), 'video entry names the VOD\'s bytes');
+        assert.ok(!r.body.includes('<video:player_loc>'), 'no player_loc: Media has no player URL apart from the page');
+        assert.ok(!urlBlock(r.body, 'https://media.test/c/11').includes('<video:'), 'a clip without a thumbnail carries no video entry');
         assert.ok(!r.body.includes('Games private') && !r.body.includes('Games unlisted'), 'no video entry for private or unlisted items');
-        console.log('✅ /sitemap.xml video entries: thumbnail-bearing public items only');
+        // The named bytes are real and public: the URL answers the video, not the page.
+        let bytes = await get('/v/1?raw=1', { 'user-agent': 'Googlebot-Video/1.0' });
+        assert.strictEqual(bytes.status, 200, 'the VOD content_loc answers');
+        assert.ok(/^video\//.test(bytes.headers['content-type']) && bytes.body === 'video bytes', 'the VOD content_loc is the video bytes');
+        // A clip with a thumbnail gets its own entry, naming the clip's bytes.
+        await raw.prepare("UPDATE clips SET thumbnail_url = '/t/c11.jpg', description = 'A clip of the public game' WHERE id = 11").run();
+        try {
+            const withClip = (await get('/sitemap.xml')).body;
+            assertVideoEntries(withClip);
+            const c11 = urlBlock(withClip, 'https://media.test/c/11');
+            assert.ok(c11.includes('<video:title>Games clip</video:title>') && c11.includes('<video:description>A clip of the public game</video:description>'), 'video entry titles and describes the clip');
+            assert.ok(c11.includes('<video:thumbnail_loc>https://media.test/t/c11.jpg</video:thumbnail_loc>'), 'the clip entry names its thumbnail');
+            assert.ok(c11.includes('<video:content_loc>https://media.test/c/11?raw=1</video:content_loc>'), 'the clip entry names the clip\'s bytes');
+            bytes = await get('/c/11?raw=1', { 'user-agent': 'Googlebot-Video/1.0' });
+            assert.strictEqual(bytes.status, 200, 'the clip content_loc answers');
+            assert.ok(/^video\//.test(bytes.headers['content-type']) && bytes.body === 'clip bytes', 'the clip content_loc is the clip bytes');
+        } finally {
+            await raw.prepare('UPDATE clips SET thumbnail_url = NULL, description = NULL WHERE id = 11').run();
+        }
+        // Size: a sitemap may be at most 50 MiB uncompressed; past a cap the oldest entries are cut, never the head.
+        {
+            const crawl = require('../server/public/crawl');
+            assert.ok(crawl.SITEMAP_MAX_BYTES < 50 * 1024 * 1024, 'the cap is under 50 MiB');
+            const head = [{ loc: 'https://media.test/' }];
+            const many = Array.from({ length: 200 }, (_, i) => ({ loc: `https://media.test/v/${1000 - i}`, videos: [{ thumbnail_loc: 'https://media.test/t/x.jpg', title: `V${i}`, description: 'd'.repeat(2048), content_loc: `https://media.test/v/${1000 - i}?raw=1` }] }));
+            const seo = require('openvibe-shared/seo');
+            const whole = seo.sitemapXml([...head, ...many]);
+            const cap = Math.floor(Buffer.byteLength(whole) / 3);
+            const capped = crawl.cappedSitemapXml([...head, ...many], cap);
+            assert.ok(Buffer.byteLength(capped) <= cap, 'the capped sitemap fits its cap');
+            const keptLocs = [...capped.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
+            assert.ok(keptLocs.length > 2 && keptLocs.length < 201, 'entries were cut, not all');
+            assert.deepStrictEqual(keptLocs, [head[0].loc, ...many.slice(0, keptLocs.length - 1).map((u) => u.loc)], 'the head and the newest entries are kept');
+            assert.ok(capped.endsWith('</urlset>\n') && capped.includes('xmlns:video='), 'still a whole sitemap');
+            assert.strictEqual(crawl.cappedSitemapXml([...head, ...many], Buffer.byteLength(whole)), whole, 'under the cap nothing is cut');
+        }
+        console.log('✅ /sitemap.xml video entries: thumbnail-bearing public VODs and clips, naming their public bytes; capped under 50 MiB');
 
         // ── media index head (M5-1): the search terms people type, in title and description ──
         r = await get('/');
@@ -198,6 +252,17 @@ const express = require('express');
         assert.ok(r.body.includes('curl -fsS "https://media.test/api/v1/views/counts?service=games&kind=vod&id=1" | jq "{views: .counts.views}"'), 'counts recipe');
         assert.ok(r.body.includes('Accept: text/markdown') && r.body.includes('https://media.test/browse'), 'Markdown twin recipe');
         for (const link of ['https://media.test/.well-known/agent.json', 'https://media.test/.well-known/mcp.json', 'https://media.test/openapi.json', 'https://openvibe.network/agents']) assert.ok(r.body.includes(link), `${link} linked`);
+        // The network links (M5-1), pinned: their titles and addresses, in the section that carries them.
+        {
+            const net = r.body.split('## Watch and stream on the network\n')[1];
+            assert.ok(net, 'the network section is there');
+            const links = [...net.split('\n## ')[0].matchAll(/^- \[([^\]]+)\]\(([^)]+)\)/gm)].map((m) => [m[1], m[2]]);
+            assert.deepStrictEqual(links, [
+                ['Watch recordings and upload videos online on OpenVibe.Video', 'https://openvibe.video/'],
+                ['Go live from your browser on OpenVibe.Live', 'https://openvibe.live/'],
+                ['Group chat and chat rooms on OpenVibe.Chat', 'https://openvibe.chat/'],
+            ], 'the network links');
+        }
         console.log('✅ /llms.txt maps the site + agent command line');
 
         // Run the three published Command line commands against this loopback fixture, exactly as printed

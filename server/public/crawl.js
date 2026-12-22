@@ -21,6 +21,7 @@ const sourceVod = require('./source-vod');
 const readiness = require('../objects/readiness');
 
 const MAX_URLS = 45000;          // under the 50,000-URL sitemap limit
+const SITEMAP_MAX_BYTES = 50 * 1024 * 1024 - 1024 * 1024;   // under the 50 MiB (uncompressed) sitemap limit, with room to spare
 const LLMS_FULL_MAX_BYTES = 512 * 1024;   // cap an /llms-full.txt over every watch page
 const MAX_FULL_PAGES = 2000;     // rows considered for the full-text file (rendering every page at once is unbounded)
 const LLMS_FULL_TTL_MS = 10 * 60 * 1000;   // a cold /llms-full.txt renders up to 2000 pages; serve one build for 10 minutes
@@ -58,7 +59,12 @@ async function sandboxApps() {
     return new Set((await db.all("SELECT app_id FROM apps WHERE env = 'sandbox'")).map(r => r.app_id));
 }
 
-/** A video-sitemap entry (openvibe-shared seo.sitemapXml videos) for one listed watch page, or null without a thumbnail. */
+/**
+ * A video-sitemap entry (openvibe-shared seo.sitemapXml videos) for one listed watch page, or null without a thumbnail.
+ * Google's video sitemap needs the video itself, and neither content_loc nor player_loc may be the page's own <loc>:
+ * the entry names the public bytes, `<loc>?raw=1` (the watch page's VideoObject contentUrl, served to anyone who may
+ * see the page: pages.wantsHtmlPage), and no player_loc, since Media has no player URL apart from the page.
+ */
 function sitemapVideo(kind, row, loc) {
     const thumb = row.thumbnail_url ? abs(row.thumbnail_url) : null;
     if (!thumb || !/^https?:\/\//i.test(thumb)) return null;
@@ -67,11 +73,32 @@ function sitemapVideo(kind, row, loc) {
     if (!title || !description) return null;
     return {
         thumbnail_loc: thumb, title, description,
-        player_loc: loc,
+        content_loc: `${loc}?raw=1`,
         ...(Number(row.duration_seconds) > 0 ? { duration: Math.round(Number(row.duration_seconds)) } : {}),
         ...(iso(row.created_at) ? { publication_date: iso(row.created_at) } : {}),
         ...(Number(row.view_count) > 0 ? { view_count: Math.round(Number(row.view_count)) } : {}),
     };
+}
+
+/**
+ * The sitemap XML for `urls` (most important first), cut to the entries that fit in `maxBytes`: a sitemap may be at
+ * most 50 MiB uncompressed, and with video entries (descriptions up to 2048 characters) 45,000 URLs can pass that.
+ * Each entry is charged what it adds on its own (an overestimate when it declares the video namespace), so the
+ * result never passes the cap; the entries cut are the last ones (the oldest watch pages).
+ */
+function cappedSitemapXml(urls, maxBytes = SITEMAP_MAX_BYTES) {
+    const full = seo.sitemapXml(urls);
+    if (Buffer.byteLength(full) <= maxBytes) return full;
+    const empty = Buffer.byteLength(seo.sitemapXml([]));
+    let used = empty;
+    const kept = [];
+    for (const u of urls) {
+        const cost = Buffer.byteLength(seo.sitemapXml([u])) - empty;
+        if (used + cost > maxBytes) break;
+        used += cost;
+        kept.push(u);
+    }
+    return seo.sitemapXml(kept);
 }
 
 /** The indexable watch pages, newest first: [{ loc, lastmod, images, videos? }]. */
@@ -298,7 +325,7 @@ router.get('/llms-full.txt', async (req, res) => {
 router.get('/sitemap.xml', async (req, res) => {
     try {
         // 12-15 (the owner: "anything not offered to search engines is offered"): the update log is indexed and was in no sitemap.
-        send(res, 'application/xml', seo.sitemapXml([{ loc: `${config.publicUrl}/`, lastmod: releaseLastmod, changefreq: 'hourly' }, { loc: `${config.publicUrl}/updates`, lastmod: releaseLastmod, changefreq: 'daily' }, ...await sitemapEntries()]));
+        send(res, 'application/xml', cappedSitemapXml([{ loc: `${config.publicUrl}/`, lastmod: releaseLastmod, changefreq: 'hourly' }, { loc: `${config.publicUrl}/updates`, lastmod: releaseLastmod, changefreq: 'daily' }, ...await sitemapEntries()]));
     } catch (err) {
         console.error('[Public] sitemap error:', err.message);
         res.status(500).type('text/plain').send('sitemap unavailable');
@@ -307,6 +334,8 @@ router.get('/sitemap.xml', async (req, res) => {
 
 module.exports = router;
 module.exports.sitemapEntries = sitemapEntries;
+module.exports.cappedSitemapXml = cappedSitemapXml;
+module.exports.SITEMAP_MAX_BYTES = SITEMAP_MAX_BYTES;
 module.exports.WATCH_WHERE = WATCH_WHERE;
 module.exports.sandboxApps = sandboxApps;
 module.exports.robotsTxt = robotsTxt;
