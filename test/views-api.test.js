@@ -622,6 +622,38 @@ const http = require('http');
         assert.ok(!JSON.stringify(site.live_busiest).includes('now_session'), 'never actor ids, only counts');
     });
 
+    await check('anonymous site live summary never names profile activity (stable, legacy or withdrawn)', async () => {
+        const now = Date.now();
+        let ip = 0;
+        const liveProfile = (id, count) => Promise.all(Array.from({ length: count }, (_, i) =>
+            recordAt('network', 'profile', id, 'live', 5, `live_profile_${id}_${i}`, { now, ip: `10.9.8.${++ip}`, start: true })));
+        const stable = 'usr_01JZ0000000000000000000DDD';
+        const legacy = 'legacy_live_profile';
+        const withdrawn = 'usr_01JZ0000000000000000000EEE';
+        const site = async () => (await get('/aggregate?scope=site&days=7&real=1&now=1')).json;
+        const authorized = async () => (await getAuthed('/aggregate?scope=site&days=7&real=1&now=1', SERVICE)).json;
+        const baseline = await site();
+        const checkHidden = async (id, count, prior = null) => {
+            if (prior) await db.run('DELETE FROM content_view_actors WHERE service = ? AND kind = ? AND item_id = ?', ['network', 'profile', prior]);
+            await liveProfile(id, count);
+            const anon = await site();
+            const svc = await authorized();
+            assert.deepStrictEqual(anon.totals, svc.totals, 'totals include profile viewers and match the authorized summary');
+            assert.deepStrictEqual(svc.live_busiest, { service: 'network', kind: 'profile', item_id: id, live_now: count }, 'authorized attribution keeps the profile item');
+            assert.ok(anon.live_busiest && anon.live_busiest.service !== 'network' && anon.live_busiest.kind !== 'profile', 'anonymous summary hides profile activity');
+            assert.ok(!JSON.stringify(anon).includes(id), 'the anonymous response never contains the profile identifier');
+            assert.ok(!JSON.stringify(anon.live_busiest).includes('usr_'), 'anonymous live summary exposes no stable subject');
+        };
+        await checkHidden(stable, 4);
+        await checkHidden(legacy, 5, stable);
+        await checkHidden(withdrawn, 6, legacy);
+        const anon = await site();
+        assert.deepStrictEqual(anon.live_busiest, baseline.live_busiest, 'ordinary stream summary is unchanged');
+        assert.ok(anon.totals.live_now >= baseline.totals.live_now + 6, 'profile viewers still count in the anonymous total');
+        const svc = await authorized();
+        assert.deepStrictEqual(svc.live_busiest, { service: 'network', kind: 'profile', item_id: withdrawn, live_now: 6 });
+    });
+
     await check('a service with media.views.record records for the person it acted for; without the cap the subject is ignored', async () => {
         const sub = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPZ';
         // The real Community reply payload (media-views.js recordChat): one chat event under the thread ref.

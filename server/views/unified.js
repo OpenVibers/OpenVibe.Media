@@ -913,9 +913,13 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         const where = aw.join(' AND ');
         const totalRow = await db.get(`SELECT COUNT(DISTINCT a.actor) AS n FROM content_view_actors a ${join} WHERE ${where}`, ap);
         answer.totals.live_now = n(totalRow && totalRow.n);
+        // Anonymous bare-site summaries stay aggregate-only for profile activity: never name a Network profile
+        // (stable subject, legacy handle or withdrawn profile) as the busiest item; its viewers still count in
+        // totals.live_now, and ordinary stream/game/etc summaries and authorized attribution are unchanged.
+        const namedWhere = creator_visible ? where : `${where} AND NOT (a.service = 'network' AND a.kind = 'profile')`;
         const best = await db.get(
             `SELECT a.service, a.kind, a.item_id, COUNT(DISTINCT a.actor) AS n FROM content_view_actors a ${join}
-             WHERE ${where} GROUP BY a.service, a.kind, a.item_id ORDER BY n DESC, a.service ASC, a.kind ASC, a.item_id ASC LIMIT 1`, ap);
+             WHERE ${namedWhere} GROUP BY a.service, a.kind, a.item_id ORDER BY n DESC, a.service ASC, a.kind ASC, a.item_id ASC LIMIT 1`, ap);
         answer.live_busiest = best && n(best.n) > 0
             ? { service: String(best.service), kind: String(best.kind), item_id: String(best.item_id), live_now: n(best.n) } : null;
     }
