@@ -190,20 +190,20 @@ BEGIN
     VALUES (NEW.service, NEW.kind, NEW.item_id, NEW.actor, NEW.first_ms, NEW.last_view_ms, NEW.last_public_ms,
             NEW.people_ms, NEW.completed_ms, NEW.last_seen_ms, NEW.watched_seconds, NEW.engaged_ms, NEW.live,
             NEW.furthest_bucket, NEW.chat_ms)
+    -- An exact copy of the old row as stored: trg_content_view_audience_actor_keep has already kept the accepted
+    -- timestamps over an older or suppressed old-instance measurement, so the audience window never diverges from it.
     ON CONFLICT (service, kind, item_id, actor) DO UPDATE SET
         first_ms = LEAST(content_view_audience_actors.first_ms, EXCLUDED.first_ms),
-        last_view_ms = COALESCE(EXCLUDED.last_view_ms, content_view_audience_actors.last_view_ms),
-        last_public_ms = COALESCE(EXCLUDED.last_public_ms, content_view_audience_actors.last_public_ms),
-        people_ms = COALESCE(content_view_audience_actors.people_ms, EXCLUDED.people_ms),
-        completed_ms = COALESCE(content_view_audience_actors.completed_ms, EXCLUDED.completed_ms),
+        last_view_ms = EXCLUDED.last_view_ms,
+        last_public_ms = EXCLUDED.last_public_ms,
+        people_ms = EXCLUDED.people_ms,
+        completed_ms = EXCLUDED.completed_ms,
         last_seen_ms = EXCLUDED.last_seen_ms,
-        watched_seconds = GREATEST(content_view_audience_actors.watched_seconds, EXCLUDED.watched_seconds),
-        engaged_ms = COALESCE(content_view_audience_actors.engaged_ms, EXCLUDED.engaged_ms),
-        live = content_view_audience_actors.live OR EXCLUDED.live,
-        furthest_bucket = CASE WHEN EXCLUDED.furthest_bucket IS NULL THEN content_view_audience_actors.furthest_bucket
-                               WHEN content_view_audience_actors.furthest_bucket IS NULL OR EXCLUDED.furthest_bucket > content_view_audience_actors.furthest_bucket
-                               THEN EXCLUDED.furthest_bucket ELSE content_view_audience_actors.furthest_bucket END,
-        chat_ms = COALESCE(EXCLUDED.chat_ms, content_view_audience_actors.chat_ms);
+        watched_seconds = EXCLUDED.watched_seconds,
+        engaged_ms = EXCLUDED.engaged_ms,
+        live = EXCLUDED.live,
+        furthest_bucket = EXCLUDED.furthest_bucket,
+        chat_ms = EXCLUDED.chat_ms;
     RETURN NEW;
 END $$;
 
@@ -235,7 +235,7 @@ BEGIN
     END IF;
     -- NEW.last_seen_ms is the old writer's clock; 1800000 ms is its real-view window (WINDOW_MS).
     PERFORM set_config('ov.views_audience_window', json_build_object(
-        'service', NEW.service, 'kind', NEW.kind, 'item_id', NEW.item_id,
+        'service', NEW.service, 'kind', NEW.kind, 'item_id', NEW.item_id, 'actor', NEW.actor,
         'now', NEW.last_seen_ms, 'public_ms', f.last_public_ms, 'live', COALESCE(NEW.live, false),
         'no_real', f.last_view_ms IS NOT NULL AND NEW.last_seen_ms - f.last_view_ms < 1800000,
         'no_person', f.people_ms IS NOT NULL OR (f.last_view_ms IS NOT NULL AND NEW.last_seen_ms - f.last_view_ms < 1800000),
@@ -249,6 +249,45 @@ END $$;
 CREATE TRIGGER trg_content_view_audience_actor_window
     BEFORE INSERT ON content_view_actors
     FOR EACH ROW EXECUTE FUNCTION check_audience_actor_window();
+
+-- The old writer's upsert then merges its measurement into the committed row (its ON CONFLICT ... DO UPDATE fires this
+-- BEFORE UPDATE trigger). A measurement the window above did not allow, or one older than the accepted row, must not
+-- move the window: the accepted timestamps stay authoritative, so the next interval is measured from them and counted
+-- once (an explicit start after its public gap, a continuation only after WINDOW_MS). The real-view, person, last-seen
+-- and chat timestamps are kept here; the public timestamp depends on the kind of view, which only the counter delta
+-- names, so dedup_audience_counters keeps it when it drops the public count.
+CREATE OR REPLACE FUNCTION keep_audience_actor_window() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE w jsonb; raw text;
+BEGIN
+    IF current_setting('ov.views_audience_skip', true) = '1' THEN
+        RETURN NEW;
+    END IF;
+    IF NOT (NEW.service = 'chat' AND NEW.kind IN ('server', 'channel')) THEN
+        RETURN NEW;
+    END IF;
+    -- Never move a timestamp back, whatever the old writer measured or read.
+    IF NEW.last_view_ms < OLD.last_view_ms THEN NEW.last_view_ms := OLD.last_view_ms; END IF;
+    IF NEW.last_public_ms < OLD.last_public_ms THEN NEW.last_public_ms := OLD.last_public_ms; END IF;
+    NEW.last_seen_ms := GREATEST(OLD.last_seen_ms, NEW.last_seen_ms);
+    NEW.chat_ms := GREATEST(OLD.chat_ms, NEW.chat_ms);
+    raw := current_setting('ov.views_audience_window', true);
+    IF raw IS NULL OR raw = '' THEN
+        RETURN NEW;
+    END IF;
+    w := raw::jsonb;
+    IF w->>'service' IS DISTINCT FROM NEW.service OR w->>'kind' IS DISTINCT FROM NEW.kind
+       OR w->>'item_id' IS DISTINCT FROM NEW.item_id OR w->>'actor' IS DISTINCT FROM NEW.actor THEN
+        RETURN NEW;
+    END IF;
+    -- A real view the window did not allow is not counted, so it does not restart the window either.
+    IF (w->>'no_real')::boolean THEN NEW.last_view_ms := OLD.last_view_ms; END IF;
+    IF (w->>'no_person')::boolean THEN NEW.people_ms := OLD.people_ms; END IF;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER trg_content_view_audience_actor_keep
+    BEFORE UPDATE ON content_view_actors
+    FOR EACH ROW EXECUTE FUNCTION keep_audience_actor_window();
 
 -- The old writer's counter deltas (INSERT ... ON CONFLICT values) for the ref whose window was checked above.
 CREATE OR REPLACE FUNCTION dedup_audience_counters() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -273,13 +312,26 @@ BEGIN
         IF (w->>'no_engaged')::boolean THEN NEW.engaged := 0; END IF;
         RETURN NEW;
     END IF;
-    -- The public gap of the old writer's kind of view (PUBLIC_GAP_MS), read from which counter it added.
+    -- The public gap of the old writer's kind of view (PUBLIC_GAP_MS), read from which counter it added. A play is
+    -- held to the explicit-start gap, the shortest one the old writer could have counted it under (its delta does
+    -- not say whether the event was a start); a continuation's WINDOW_MS then applies to the next event, which
+    -- every writer measures from the accepted last_public_ms kept below and in keep_audience_actor_window.
     IF NEW.views > 0 AND w->>'public_ms' IS NOT NULL THEN
         gap := CASE WHEN NEW.impressions > 0 THEN 300000
                     WHEN NEW.plays > 0 AND NOT (w->>'live')::boolean THEN 10000
                     ELSE 60000 END;
         IF (w->>'now')::bigint - (w->>'public_ms')::bigint < gap THEN
             NEW.views := 0; NEW.impressions := 0; NEW.previews := 0; NEW.opens := 0; NEW.plays := 0;
+            -- The dropped public view does not restart the public gap: the accepted timestamp stays in both actor
+            -- tables (this transaction already holds both rows; the skip flag keeps the mirror and keep triggers out).
+            IF TG_TABLE_NAME = 'content_view_counts' THEN
+                PERFORM set_config('ov.views_audience_skip', '1', true);
+                UPDATE content_view_actors SET last_public_ms = (w->>'public_ms')::bigint
+                 WHERE service = NEW.service AND kind = NEW.kind AND item_id = NEW.item_id AND actor = w->>'actor';
+                UPDATE content_view_audience_actors SET last_public_ms = (w->>'public_ms')::bigint
+                 WHERE service = NEW.service AND kind = NEW.kind AND item_id = NEW.item_id AND actor = w->>'actor';
+                PERFORM set_config('ov.views_audience_skip', '', true);
+            END IF;
         END IF;
     END IF;
     IF (w->>'no_real')::boolean THEN NEW.watched := 0; END IF;

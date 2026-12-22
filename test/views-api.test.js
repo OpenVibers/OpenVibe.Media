@@ -550,12 +550,12 @@ const http = require('http');
         assert.strictEqual(await raw.prepare("SELECT 1 FROM content_view_milestones WHERE service = 'chat' AND kind = 'server'").get(), undefined, 'nor creates a milestone');
     });
 
-    // Rows that predate migration 0046 (its creator guard did not exist yet): seeded with the guard's bypass.
+    // Rows that predate migration 0049 (its creator guard did not exist yet): seeded with the guard's bypass.
     const history = (fn) => db.getDb().tx(async () => {
         await db.getDb().prepare("SELECT set_config('ov.views_chat_owner', '1', true)").get();
         await fn(db.getDb());
     });
-    // An old Media instance (origin/main before 0046), statement for statement: it decides from an actor window read
+    // An old Media instance (origin/main before 0049), statement for statement: it decides from an actor window read
     // without a lock (`decision`), upserts the actor row, then bumps counts, days, site days and hours with the
     // browser's creator. Only the SQL an old instance runs; no new-version code.
     const legacyWriter = async (ref, actor, now, decision, { creator = null, seconds = 6 } = {}) => db.getDb().tx(async () => {
@@ -860,7 +860,7 @@ const http = require('http');
 
     await check('mixed old/new writers: migration order, both completion orders, shared pre-count dedup and room isolation', async () => {
         const raw = db.getDb();
-        const migration = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0046_chat_audience_rollup.sql'), 'utf8');
+        const migration = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0049_chat_audience_rollup.sql'), 'utf8');
         const countTrigger = migration.indexOf('CREATE TRIGGER trg_content_view_audience_counts');
         const actorTrigger = migration.indexOf('CREATE TRIGGER trg_content_view_audience_actors');
         const backfill = migration.indexOf('-- Backfill the audience rollup');
@@ -925,7 +925,7 @@ const http = require('http');
 
     await check('mixed writers: the migration locks in the old writer order and a stale old-instance decision counts once', async () => {
         const raw = db.getDb();
-        const migration = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0046_chat_audience_rollup.sql'), 'utf8');
+        const migration = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0049_chat_audience_rollup.sql'), 'utf8');
         const firstDdl = migration.search(/^CREATE /m);
         const lockAt = (t) => migration.indexOf(`LOCK TABLE ${t} IN SHARE ROW EXCLUSIVE MODE;`);
         const order = ['content_view_actors', 'content_view_counts', 'content_view_days', 'content_view_site_days', 'content_view_hours', 'content_view_bot_days'].map(lockAt);
@@ -957,6 +957,76 @@ const http = require('http');
             await legacyWriter({ service: 'chat', kind, id }, actor, now + 31 * 60_000, { pub: true, real: true, newPerson: false, spent: 0 });
             const later = await both(kind, id);
             assert.deepStrictEqual([later.audience, later.legacy], [[2, 2, 2, 1, 6], [2, 2, 2, 1, 6]], `${kind}: a later old-instance open still counts once more`);
+        }
+    });
+
+    await check('mixed-writer-order-and-gap: a suppressed old-instance measurement never moves the accepted window', async () => {
+        const raw = db.getDb();
+        const MIN = 60_000;
+        const day = new Date().toISOString().slice(0, 10);
+        const T2 = Date.parse(`${day}T06:00:00.000Z`);   // the newer, accepted measurement (mid-day: no day boundary)
+        const totals = async (kind, id) => {
+            const read = async (table) => {
+                const r = await raw.prepare(`SELECT views, opens, plays, watched, people FROM ${table} WHERE service = 'chat' AND kind = ? AND item_id = ?`).get(kind, id);
+                return r && [Number(r.views), Number(r.opens), Number(r.plays), Number(r.watched), Number(r.people)];
+            };
+            return { audience: await read('content_view_audience_counts'), legacy: await read('content_view_counts') };
+        };
+        const windowOf = async (kind, id, actor) => {
+            const read = async (table) => {
+                const r = await raw.prepare(`SELECT last_view_ms, last_public_ms, people_ms, last_seen_ms FROM ${table} WHERE service = 'chat' AND kind = ? AND item_id = ? AND actor = ?`).get(kind, id, actor);
+                return r && { view: Number(r.last_view_ms), public: Number(r.last_public_ms), person: Number(r.people_ms), seen: Number(r.last_seen_ms) };
+            };
+            return { audience: await read('content_view_audience_actors'), legacy: await read('content_view_actors') };
+        };
+        const same = (w) => ({ audience: w, legacy: w });
+        const at = (kind, id, how, session, ms, ip, start = false) => recordAt('chat', kind, id, how, 6, session, { now: ms, ip, start })
+            .then((r) => { const o = r.results[0]; return [o.public, o.counted]; });
+        for (const kind of ['server', 'channel']) {
+            // 1. An older measurement arrives after a newer accepted one (an old instance read the window before the
+            //    new writer committed): its counts are dropped and the accepted timestamps stay. The next interval is
+            //    measured from them: a continuation within WINDOW_MS of the accepted view counts nothing (it would
+            //    count from the older one), an explicit start counts publicly after its gap, the real view once.
+            const idA = `gap_${kind}_older`, sA = `gap_${kind}_older_s`, ipA = `10.77.${kind === 'server' ? 1 : 2}.1`;
+            const actorA = await views._internals.actorHash('session', sA);
+            assert.deepStrictEqual(await at(kind, idA, 'open', sA, T2, ipA, true), [true, true], `${kind}: the newer open is accepted`);
+            await legacyWriter({ service: 'chat', kind, id: idA }, actorA, T2 - 10 * MIN, { pub: true, real: true, newPerson: true, spent: 6 });
+            assert.deepStrictEqual(await totals(kind, idA), same([1, 1, 0, 1, 1]), `${kind}: the older stale open adds nothing`);
+            assert.deepStrictEqual(await windowOf(kind, idA, actorA), same({ view: T2, public: T2, person: T2, seen: T2 }),
+                `${kind}: the accepted timestamps stay authoritative in both actor tables`);
+            assert.deepStrictEqual(await at(kind, idA, 'watch', sA, T2 + 21 * MIN, ipA), [false, false],
+                `${kind}: a continuation 21 min after the accepted view (31 min after the older one) counts nothing`);
+            assert.deepStrictEqual(await at(kind, idA, 'watch', sA, T2 + 22 * MIN, ipA, true), [true, false],
+                `${kind}: an explicit start after its gap is a public play, not a second real view`);
+            assert.deepStrictEqual(await at(kind, idA, 'watch', sA, T2 + 31 * MIN, ipA), [false, true],
+                `${kind}: the continuation past WINDOW_MS of the accepted view is the next real view`);
+            assert.deepStrictEqual(await at(kind, idA, 'watch', sA, T2 + 32 * MIN, ipA), [false, false], `${kind}: and it is counted once`);
+            assert.deepStrictEqual(await totals(kind, idA), same([2, 1, 1, 2, 1]), `${kind}: two public views, two real views, one person`);
+
+            // 2. A newer old-instance measurement whose real view the window drops but whose public open it allows:
+            //    the public timestamp moves, the real view timestamp stays at the accepted one.
+            const idB = `gap_${kind}_newer`, sB = `gap_${kind}_newer_s`, ipB = `10.77.${kind === 'server' ? 1 : 2}.2`;
+            const actorB = await views._internals.actorHash('session', sB);
+            assert.deepStrictEqual(await at(kind, idB, 'open', sB, T2, ipB, true), [true, true]);
+            await legacyWriter({ service: 'chat', kind, id: idB }, actorB, T2 + 5 * MIN, { pub: true, real: true, newPerson: true, spent: 0 });
+            assert.deepStrictEqual(await totals(kind, idB), same([2, 2, 0, 1, 1]), `${kind}: its public open counts, its real view does not`);
+            assert.deepStrictEqual(await windowOf(kind, idB, actorB), same({ view: T2, public: T2 + 5 * MIN, person: T2, seen: T2 + 5 * MIN }),
+                `${kind}: the dropped real view does not restart the real window`);
+            assert.deepStrictEqual(await at(kind, idB, 'open', sB, T2 + 31 * MIN, ipB, true), [true, true],
+                `${kind}: 31 min after the accepted view is a real view again (26 min after the dropped one)`);
+            assert.deepStrictEqual(await totals(kind, idB), same([3, 3, 0, 2, 1]));
+
+            // 3. A newer old-instance public open inside the accepted open's gap: dropped, and it does not restart the gap.
+            const idC = `gap_${kind}_public`, sC = `gap_${kind}_public_s`, ipC = `10.77.${kind === 'server' ? 1 : 2}.3`;
+            const actorC = await views._internals.actorHash('session', sC);
+            assert.deepStrictEqual(await at(kind, idC, 'open', sC, T2, ipC, true), [true, true]);
+            await legacyWriter({ service: 'chat', kind, id: idC }, actorC, T2 + 30_000, { pub: true });
+            assert.deepStrictEqual(await totals(kind, idC), same([1, 1, 0, 1, 1]), `${kind}: an open 30 s after the accepted one adds nothing`);
+            assert.deepStrictEqual(await windowOf(kind, idC, actorC), same({ view: T2, public: T2, person: T2, seen: T2 + 30_000 }),
+                `${kind}: the dropped public open leaves the accepted public timestamp`);
+            assert.deepStrictEqual(await at(kind, idC, 'open', sC, T2 + 70_000, ipC, true), [true, false],
+                `${kind}: 70 s after the accepted open is the next public open (40 s after the dropped one)`);
+            assert.deepStrictEqual(await totals(kind, idC), same([2, 2, 0, 1, 1]));
         }
     });
 
