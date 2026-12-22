@@ -512,6 +512,10 @@ function createTimelineSnapshotTool({ timeline, reads } = {}) {
 
 
 const FIND_KINDS = ['speech', 'sound', 'markers'];
+// Bound the scan and the retained matches so a huge transcript or marker list cannot make find
+// unbounded work or memory: scan at most this many entries per signal and keep only the earliest
+// `limit` matches (stable by signal), reporting `truncated: true` when either bound dropped data.
+const FIND_SCAN_MAX = 2000;
 const findInputSchema = { type: 'object', additionalProperties: false, required: ['object_id', 'q'], properties: {
     object_id: { type: 'string', pattern: OBJECT.source },
     q: { type: 'string', minLength: 1, maxLength: 120 },
@@ -601,13 +605,36 @@ function createTimelineFindTool({ timeline, transcript, reads } = {}) {
             const h = String(text || '').toLowerCase();
             return terms.every((t) => h.includes(t));
         };
+        const compareHits = (a, b) => ((a.start_ms ?? a.at_ms) - (b.start_ms ?? b.at_ms))
+            || String(a.signal).localeCompare(String(b.signal));
         const hits = [];
+        let matched = 0;
+        let scanTruncated = false;
+        // Keep only the earliest `limit` hits in a bounded sorted array; memory never exceeds limit.
+        const addHit = (hit) => {
+            matched++;
+            if (hits.length < limit) {
+                hits.push(hit);
+                hits.sort(compareHits);
+            } else if (compareHits(hit, hits[hits.length - 1]) < 0) {
+                hits[hits.length - 1] = hit;
+                hits.sort(compareHits);
+            }
+        };
+        const boundedList = (value) => {
+            const list = Array.isArray(value) ? value : [];
+            if (list.length > FIND_SCAN_MAX) {
+                scanTruncated = true;
+                return list.slice(0, FIND_SCAN_MAX);
+            }
+            return list;
+        };
         const inRange = (at) => at >= fromMs && at < toMs;
         if (kinds.includes('markers')) {
-            for (const raw of Array.isArray(snap.markers) ? snap.markers : []) {
+            for (const raw of boundedList(snap.markers)) {
                 const at = Number(raw && raw.at_ms);
                 if (!Number.isSafeInteger(at) || !inRange(at)) continue;
-                if (matchesAll(raw.kind)) hits.push({ signal: 'markers', at_ms: at, kind: String(raw.kind || '') });
+                if (matchesAll(raw.kind)) addHit({ signal: 'markers', at_ms: at, kind: String(raw.kind || '') });
             }
         }
         let signals;
@@ -618,19 +645,19 @@ function createTimelineFindTool({ timeline, transcript, reads } = {}) {
                 try {
                     const doc = await transcript.get(objectId, principal, { authorization: context.authorization || null, viewer: null });
                     if (kinds.includes('speech')) {
-                        for (const seg of Array.isArray(doc?.segments) ? doc.segments : []) {
+                        for (const seg of boundedList(doc?.segments)) {
                             const start = Number(seg?.start_ms), end = Number(seg?.end_ms);
                             if (!Number.isFinite(start) || !Number.isFinite(end) || !inRange(start)) continue;
                             const text = String(seg?.text ?? '');
-                            if (matchesAll(text)) hits.push({ signal: 'speech', start_ms: start, end_ms: end, text: findSnippet(text) });
+                            if (matchesAll(text)) addHit({ signal: 'speech', start_ms: start, end_ms: end, text: findSnippet(text) });
                         }
                     }
                     if (kinds.includes('sound')) {
-                        for (const ev of Array.isArray(doc?.events) ? doc.events : []) {
+                        for (const ev of boundedList(doc?.events)) {
                             const start = Number(ev?.start_ms), end = Number(ev?.end_ms);
                             if (!Number.isFinite(start) || !Number.isFinite(end) || !inRange(start)) continue;
                             const label = String(ev?.label ?? '');
-                            if (matchesAll(label)) hits.push({ signal: 'sound', start_ms: start, end_ms: end, label: findSnippet(label) });
+                            if (matchesAll(label)) addHit({ signal: 'sound', start_ms: start, end_ms: end, label: findSnippet(label) });
                         }
                     }
                     signals = { speech: kinds.includes('speech') ? 'ok' : 'disabled', sound: kinds.includes('sound') ? 'ok' : 'disabled' };
@@ -643,12 +670,11 @@ function createTimelineFindTool({ timeline, transcript, reads } = {}) {
             signals = { speech: 'disabled', sound: 'disabled' };
         }
         await requireOwner(context, objectId);
-        hits.sort((a, b) => ((a.start_ms ?? a.at_ms) - (b.start_ms ?? b.at_ms))
-            || String(a.signal).localeCompare(String(b.signal)));
         return {
             object_id: snap.object_id || objectId,
             query: q,
-            hits: hits.slice(0, limit),
+            hits,
+            truncated: scanTruncated || matched > hits.length,
             signals: { speech: signals.speech, sound: signals.sound, markers: 'ok' },
         };
     }

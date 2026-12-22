@@ -36,6 +36,7 @@ const transcriptOk = { get: async () => ({
     const out = await tool.run({ object_id: OBJECT_ID, q: 'robot' }, { actor: OWNER, authorization: 'Bearer x' });
     assert.strictEqual(out.object_id, OBJECT_ID);
     assert.deepStrictEqual(out.signals, { speech: 'ok', sound: 'ok', markers: 'ok' });
+    assert.strictEqual(out.truncated, false, 'complete small result is not truncated');
     // Speech hits at 170000/200000, sound hit at 182000 — one sorted list across signal types.
     assert.deepStrictEqual(out.hits.map((h) => [h.signal, h.start_ms ?? h.at_ms]),
         [['speech', 170000], ['sound', 182000], ['speech', 200000]]);
@@ -67,6 +68,42 @@ const transcriptOk = { get: async () => ({
     const out3 = await missingTx.run({ object_id: OBJECT_ID, q: 'robot' }, { actor: OWNER });
     assert.deepStrictEqual(out3.signals, { speech: 'missing', sound: 'missing', markers: 'ok' });
     assert.deepStrictEqual(out3.hits, []);
+    assert.strictEqual(out3.truncated, false);
+
+    // Unavailable transcript (non-404) is named unavailable, distinct from 404 missing.
+    const unavailableTx = createTimelineFindTool({ reads: allowReads, timeline, transcript: { get: async () => { const e = new Error('down'); e.status = 503; throw e; } } });
+    const un = await unavailableTx.run({ object_id: OBJECT_ID, q: 'robot' }, { actor: OWNER });
+    assert.deepStrictEqual(un.signals, { speech: 'unavailable', sound: 'unavailable', markers: 'ok' });
+    assert.deepStrictEqual(un.hits, []);
+    assert.strictEqual(un.truncated, false);
+
+    // Limit caps the retained earliest hits and reports truncation when more matches exist.
+    const limited = await tool.run({ object_id: OBJECT_ID, q: 'robot', limit: 2 }, { actor: OWNER });
+    assert.deepStrictEqual(limited.hits.map((h) => [h.signal, h.start_ms ?? h.at_ms]), [['speech', 170000], ['sound', 182000]]);
+    assert.strictEqual(limited.truncated, true, 'dropping later matches is reported');
+    const noCut = await tool.run({ object_id: OBJECT_ID, q: 'robot', kinds: ['sound'], limit: 2 }, { actor: OWNER });
+    assert.strictEqual(noCut.truncated, false, 'limit larger than match count is not truncated');
+
+    // Oversized transcript/marker sets are scanned with a hard cap and bounded result memory.
+    const hugeSegments = Array.from({ length: 2500 }, (_, i) => ({ start_ms: 120000 + i * 100, end_ms: 120050 + i * 100, text: `robot ${i}` }));
+    const hugeTx = createTimelineFindTool({
+        reads: allowReads,
+        timeline: { snapshotReadOnly: async () => ({ ...snapshot(), markers: [] }) },
+        transcript: { get: async () => ({ language: 'en', segments: hugeSegments, events: [] }) },
+    });
+    const bounded = await hugeTx.run({ object_id: OBJECT_ID, q: 'robot', kinds: ['speech'], limit: 5 }, { actor: OWNER });
+    assert.deepStrictEqual(bounded.hits.map((h) => h.start_ms), [120000, 120100, 120200, 120300, 120400], 'earliest 5 of the scanned prefix');
+    assert.strictEqual(bounded.hits.length, 5, 'response memory stays bounded by limit');
+    assert.strictEqual(bounded.truncated, true, 'oversized scan and dropped matches both report truncation');
+    const hugeMarkers = Array.from({ length: 2500 }, (_, i) => ({ id: `m${i}`, at_ms: 120000 + i, kind: i === 0 ? 'robot-first' : i === 2499 ? 'robot-last' : 'chapter' }));
+    const hugeMarkerTool = createTimelineFindTool({
+        reads: allowReads,
+        timeline: { snapshotReadOnly: async () => ({ ...snapshot(), markers: hugeMarkers }) },
+        transcript: null,
+    });
+    const boundedMarkers = await hugeMarkerTool.run({ object_id: OBJECT_ID, q: 'robot', kinds: ['markers'], limit: 5 }, { actor: OWNER });
+    assert.deepStrictEqual(boundedMarkers.hits, [{ signal: 'markers', at_ms: 120000, kind: 'robot-first' }]);
+    assert.strictEqual(boundedMarkers.truncated, true, 'marker scan cap reports it did not scan the tail');
 
     // Validation.
     await assert.rejects(() => tool.run({ object_id: OBJECT_ID, q: '' }, { actor: OWNER }), (e) => e.status === 400);
