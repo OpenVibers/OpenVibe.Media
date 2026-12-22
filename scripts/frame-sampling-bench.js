@@ -15,14 +15,32 @@ const POLICIES = Object.freeze([
     { name: 'adaptive-0.60', threshold: 0.60, dedupe: true },
 ]);
 
-function pixels({ background = [23, 35, 48], x = 20, accent = [145, 170, 194], marker = false } = {}) {
+const BACKGROUND = [23, 35, 48], RECOLOR = [139, 55, 28], ACCENT = [145, 170, 194], BADGE_COLOR = [240, 220, 50];
+const BADGE = Object.freeze({ x: 49, y: 0, width: 8, height: 5 });
+
+function pixels({ background = BACKGROUND, x = 20, accent = ACCENT, marker = false } = {}) {
     const out = Buffer.alloc(PIXELS * 3);
     for (let y = 0; y < HEIGHT; y++) for (let col = 0; col < WIDTH; col++) {
         const stripe = y >= 7 && y < 27 && col >= x && col < x + 16;
-        const badge = marker && y < 5 && col >= 49 && col < 57;
-        out.set(badge ? [240, 220, 50] : stripe ? accent : background, (y * WIDTH + col) * 3);
+        const badge = marker && y >= BADGE.y && y < BADGE.y + BADGE.height && col >= BADGE.x && col < BADGE.x + BADGE.width;
+        out.set(badge ? BADGE_COLOR : stripe ? accent : background, (y * WIDTH + col) * 3);
     }
     return out;
+}
+
+/**
+ * Whether a still shows what a labelled moment introduced: the given color on every pixel of every region
+ * (`every`), or on at least one pixel of one region. Judged on the pixels a pick would actually encode.
+ */
+function shows(image, { regions, color, every = true }) {
+    if (!Buffer.isBuffer(image) || image.length !== PIXELS * 3) return false;
+    const hits = (i) => image[i] === color[0] && image[i + 1] === color[1] && image[i + 2] === color[2];
+    for (const { x, y, width, height } of regions) for (let row = y; row < y + height; row++) for (let col = x; col < x + width; col++) {
+        const hit = hits((row * WIDTH + col) * 3);
+        if (every && !hit) return false;
+        if (!every && hit) return true;
+    }
+    return every;
 }
 
 function differenceHash(image) {
@@ -105,7 +123,9 @@ function plan(rows, policy) {
         if (!row.eligible || (lastPick && row.at - lastPick.at < intervalMs)) continue;
         const hash = differenceHash(row.image);
         const same = policy.dedupe && lastDistinct && visuallySame(lastDistinct.row.image, row.image, lastDistinct.hash, hash);
-        lastPick = { at: row.at, epoch: row.epoch, score, reasons, intervalMs, row, pixelsAt: same ? lastDistinct.at : row.at, hash };
+        // `image` is what this pick would encode: the earlier still's pixels when it reuses them.
+        lastPick = { at: row.at, epoch: row.epoch, score, reasons, intervalMs, row, pixelsAt: same ? lastDistinct.at : row.at,
+            image: same ? lastDistinct.image : row.image, hash };
         if (!same) lastDistinct = lastPick;
         picks.push(lastPick);
     }
@@ -113,28 +133,58 @@ function plan(rows, policy) {
 }
 
 // Know the moment labels independently of the policy; a four-second keyframe pattern remains explicitly unselectable in between.
+// Each visual moment says what a still must show to count; the small mark is the only change at its moment.
 function fixtures(gopSeconds) {
     if (!Number.isInteger(gopSeconds) || gopSeconds < 1) throw new Error('GOP must be a positive number of seconds');
     const still = pixels();
-    const recolored = pixels({ background: [139, 55, 28] });
-    const badge = pixels({ marker: true });
+    const recolored = pixels({ background: RECOLOR });
+    const marked = pixels({ background: RECOLOR, marker: true });
     const rows = (seconds, at) => Array.from({ length: seconds + 1 }, (_, i) => ({
         at: i * SECOND, epoch: 0, eligible: i % gopSeconds === 0, ...at(i),
     }));
+    const band = (x, width) => ({ x, y: 7, width, height: 20 });
+    const visual = [
+        // the stripe has left its resting columns 20–35
+        { at: 17, look: { regions: [band(0, 20), band(36, WIDTH - 36)], color: ACCENT, every: false } },
+        // the background below the stripe has turned
+        { at: 32, look: { regions: [{ x: 0, y: 27, width: WIDTH, height: HEIGHT - 27 }], color: RECOLOR } },
+        // the 8×5 mark is on screen
+        { at: 41, look: { regions: [BADGE], color: BADGE_COLOR } },
+    ];
     return [
         { name: 'static', moments: [], rows: rows(90, () => ({ image: still })) },
-        { name: 'visual', moments: [17, 32, 41].map((at) => ({ at: at * SECOND, kind: 'visual' })), rows: rows(55, (i) => ({
-            image: i >= 41 ? badge : i >= 32 ? recolored : i >= 17 ? pixels({ x: (i * 7) % 43 }) : still,
+        { name: 'visual', moments: visual.map(({ at, look }) => ({ at: at * SECOND, epoch: 0, kind: 'visual', look })), rows: rows(55, (i) => ({
+            image: i >= 41 ? marked : i >= 32 ? recolored : i >= 17 ? pixels({ x: (i * 7) % 43 }) : still,
         })) },
-        { name: 'activity', moments: [33, 47, 61].map((at) => ({ at: at * SECOND, kind: 'activity' })), rows: rows(75, (i) => ({
+        { name: 'activity', moments: [33, 47, 61].map((at) => ({ at: at * SECOND, epoch: 0, kind: 'activity' })), rows: rows(75, (i) => ({
             image: still, chat: i === 33 ? 1 : 0, audio: i === 47 ? 1 : 0, viewers: i === 61 ? 1 : 0,
         })) },
     ];
 }
 
+const REACH_MS = 4 * SECOND;
+
+/**
+ * A pick reaches a moment only from the moment's own source (epoch), at or after it and within REACH_MS.
+ * For a visual moment the pixels it would encode must also come from that window and show the change.
+ */
+function reaches(p, moment) {
+    if (p.epoch !== moment.epoch || !(p.at >= moment.at) || p.at - moment.at > REACH_MS) return false;
+    if (moment.kind !== 'visual') return true;
+    return p.pixelsAt >= moment.at && p.pixelsAt <= p.at && shows(p.image, moment.look);
+}
+
 function metrics(rows, picks, moments) {
-    const delays = moments.map(({ at, kind }) => (picks.find((p) => p.at >= at && (kind !== 'visual' || p.pixelsAt >= at))?.at ?? Infinity) - at);
-    const covered = delays.filter((d) => d <= 4 * SECOND);
+    for (const m of moments) {
+        if (!Number.isSafeInteger(m.at) || !Number.isSafeInteger(m.epoch) || (m.kind === 'visual' && !m.look?.regions?.length)) {
+            throw new Error('A moment needs a millisecond time, its source epoch and, if visual, what a still must show');
+        }
+    }
+    const delays = moments.map((m) => {
+        const hit = picks.find((p) => reaches(p, m));
+        return hit ? hit.at - m.at : Infinity;
+    });
+    const covered = delays.filter((d) => d <= REACH_MS);
     return {
         probes: rows.length, eligible: rows.filter((r) => r.eligible).length,
         selected: picks.length, uniqueStills: picks.filter((p) => p.at === p.pixelsAt).length,
@@ -199,4 +249,4 @@ async function main(argv) {
 }
 
 if (require.main === module) main(process.argv.slice(2)).catch((err) => { console.error(err.message); process.exitCode = 1; });
-module.exports = { POLICIES, pixels, differenceHash, visuallySame, plan, fixtures, metrics, spriteBatches, codecSizes };
+module.exports = { POLICIES, BADGE, pixels, shows, differenceHash, visuallySame, plan, fixtures, reaches, metrics, spriteBatches, codecSizes };

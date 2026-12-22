@@ -1,6 +1,6 @@
 'use strict';
 const assert = require('node:assert/strict');
-const { POLICIES, pixels, differenceHash, visuallySame, plan, fixtures, metrics, spriteBatches, codecSizes } = require('../scripts/frame-sampling-bench');
+const { POLICIES, BADGE, pixels, shows, differenceHash, visuallySame, plan, fixtures, metrics, spriteBatches, codecSizes } = require('../scripts/frame-sampling-bench');
 
 const fixed = POLICIES[0], tuned = POLICIES[1], strict = POLICIES[2];
 const t = (n) => n * 1000;
@@ -24,8 +24,36 @@ const t = (n) => n * 1000;
     assert.ok(visualPicks.some((p) => p.intervalMs === 1000 && p.reasons.includes('scene')));
     assert.ok(visualPicks.every((p, i) => !i || p.at - visualPicks[i - 1].at >= 1000), 'never more than one requested still a second');
     assert.equal(metrics(visual.rows, visualPicks, visual.moments).missedWithin4s, 0);
-    assert.equal(metrics(visual.rows, [{ at: t(20), pixelsAt: t(0) }], [{ at: t(17), kind: 'visual' }]).missedWithin4s, 1,
+    assert.equal(metrics(visual.rows, [{ at: t(20), epoch: 0, pixelsAt: t(0), image: visual.rows[20].image }], [visual.moments[0]]).missedWithin4s, 1,
         'a duplicate tied to older pixels cannot falsely count as seeing a new scene');
+
+    // The small mark is the only change at its moment: 8×5 pixels, nothing else in the frame.
+    const [before, after] = [visual.rows[40].image, visual.rows[41].image];
+    const changed = [];
+    for (let i = 0; i < before.length; i += 3) if (before.compare(after, i, i + 3, i, i + 3)) changed.push(i / 3);
+    assert.equal(changed.length, BADGE.width * BADGE.height, 'only the mark changes at 41s, not the background');
+    assert.ok(changed.every((n) => n % 64 >= BADGE.x && n % 64 < BADGE.x + BADGE.width && Math.floor(n / 64) < BADGE.y + BADGE.height));
+    const mark = visual.moments.find((m) => m.at === t(41));
+    assert.ok(shows(after, mark.look) && !shows(before, mark.look));
+    assert.ok(visual.moments.every((m) => shows(visual.rows[m.at / 1000].image, m.look) && !shows(visual.rows[m.at / 1000 - 1].image, m.look)),
+        'each visual label is true from its own moment and not just before it');
+
+    // Coverage counts only a still that shows the mark, from its source, inside the window.
+    const replay = (at, image, extra = {}) => ({ at: t(at), epoch: 0, pixelsAt: t(at), image, ...extra });
+    const reach = (picks) => metrics(visual.rows, picks, [mark]).coveredWithin4s;
+    assert.equal(reach([replay(41, before)]), 0, 'an exact-time replay that never captured the mark does not cover it');
+    assert.equal(reach([replay(41, after)]), 1, 'the same replay with the mark in its pixels does (control)');
+    assert.equal(reach([replay(41, after, { epoch: 1 })]), 0, 'the mark from another source does not count');
+    assert.equal(reach([replay(46, after)]), 0, 'a still later than the window does not count');
+    assert.equal(reach([replay(43, after, { pixelsAt: t(40) })]), 0, 'pixels from before the moment do not count');
+    assert.equal(reach([{ at: t(41), epoch: 0, pixelsAt: t(41) }]), 0, 'a pick without pixels does not count');
+    assert.throws(() => metrics(visual.rows, [], [{ at: t(41), kind: 'visual' }]), /source epoch/);
+
+    // What the policy reaches is judged on the pixels it would encode; the mark alone does not wake sampling.
+    const markPick = visualPicks.find((p) => p.at === t(41));
+    assert.ok(markPick && shows(markPick.image, mark.look) && !markPick.reasons.includes('scene'),
+        'the 0.40 candidate reaches the mark by cadence, not by its activity score');
+    assert.ok(quietPicks.every((p) => p.image === quietPicks.find((q) => q.at === p.pixelsAt).image), 'a reused pick carries the reused pixels');
     const activityPicks = plan(traffic.rows, tuned);
     for (const [at, reason] of [[33, 'chat'], [47, 'audio'], [61, 'viewers']]) {
         const hit = activityPicks.find((p) => p.at === t(at));
