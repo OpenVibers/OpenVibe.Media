@@ -32,6 +32,7 @@ const { parseRangeHeader } = require('../range-cap');
 const db = require('../db/database');
 const tools = require('../vod/media-tools');
 const { optionalIdentity } = require('../auth');
+const { pipeFile } = require('../objects/pipe-file');
 const pages = require('./pages');
 const sharingLib = require('../sharing');
 const sourceVod = require('./source-vod');
@@ -91,20 +92,10 @@ function canAccessPrivate(record, req, kind = null) {
     return false;
 }
 
-/**
- * Pipe a file (or a byte range of it) to the response WITHOUT leaking the descriptor.
- * `createReadStream(...).pipe(res)` alone never closes the file when the client goes away
- * mid-transfer — and video players do that thousands of times per session (every seek
- * aborts a range request). Deleted-but-open VOD files once held 80 GB of disk that way.
- */
+/** Pipe a file (or a byte range of it) to the response; objects/pipe-file.js closes it however the response ends. */
 function sendFileStream(res, filePath, opts) {
     if (drill.enabled) { try { res.destroy(); } catch { /* */ } return null; }   // unreachable: every caller refuses first
-    const stream = fs.createReadStream(filePath, opts);
-    const done = () => { try { stream.destroy(); } catch { /* */ } };
-    res.on('close', done); res.on('error', done); res.on('finish', done);
-    stream.on('error', () => { try { res.destroy(); } catch { /* */ } });
-    stream.pipe(res);
-    return stream;
+    return pipeFile(res, filePath, opts);
 }
 
 function streamFileWithRange(req, res, filePath, extraHeaders = {}, { completeOpenEnded = true } = {}) {
