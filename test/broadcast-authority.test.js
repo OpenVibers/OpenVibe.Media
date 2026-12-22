@@ -202,8 +202,13 @@ async function main() {
         assert.deepEqual(race.map((x) => x.status), ['rejected', 'fulfilled']);
         assert.equal(race[0].reason.status, 409);
         assert.deepEqual(race[1].value.broadcast.lifecycle, { state: 'ended', reason: 'grace_expired', ended_at: new Date(now).toISOString() });
+        // An explicit creator End after grace expiry preserves the intentional End without rewriting life ended_at.
+        const lateEnd = await auth.end({ ...b, expectedRevision: race[1].value.broadcast.revision, key: 'fixture-explicit-after-expiry' });
+        assert.deepEqual(lateEnd.broadcast.lifecycle, { state: 'ended', reason: 'creator_end', ended_at: new Date(now).toISOString() });
+        const afterLateEnd = await auth.expire({ ...b, expectedRevision: lateEnd.broadcast.revision, key: 'fixture-expire-after-explicit' });
+        assert.strictEqual(afterLateEnd.broadcast.lifecycle.reason, 'creator_end', 'a later grace expiry keeps the explicit End');
         await assert.rejects(auth.resolveLiveAlias({ actor: owner, liveStreamId: 9202 }), { status: 404 });
-        console.log('  exact 30m boundary: concurrent resume lost, one expiry won, empty epoch did not publish a part');
+        console.log('  exact 30m boundary: concurrent resume lost, one expiry won, explicit End preserved, empty epoch did not publish a part');
 
         // An orphan scan well after the actual durable lease elapsed must
         // not give the recorder an extra 30 minutes from detection time.

@@ -1,0 +1,121 @@
+'use strict';
+// Plan card 75 (OPS-02): batch work asks the host's headroom decision (`ovhost headroom --json`) first. Off by default
+// (nothing is run). On: while it says defer, the heavy lane claims nothing and the tiering sweep promotes nothing, but
+// the light lane (thumbnails) keeps running; a failed or unreadable answer defers too; one run is cached.
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+const crypto = require('crypto');
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-headroom-'));
+const dir = (n) => { const d = path.join(tmp, n); fs.mkdirSync(d, { recursive: true }); return d; };
+Object.assign(process.env, {
+    VOD_PATH: dir('vods'), CLIPS_PATH: dir('clips'), FILES_PATH: dir('files'),
+    THUMBNAILS_PATH: dir('thumbnails'), PASTES_PATH: dir('pastes'), OBJECTS_PATH: dir('objects'),
+    MEDIA_JOBS_POLL_MS: '50', MEDIA_INVARIANT_SCAN_HOURS: '0', MEDIA_THUMBNAIL_BACKFILL_MIN: '0', MEDIA_PREVIEW_BACKFILL_MIN: '0',
+    MEDIA_R2_ENDPOINT: 'http://127.0.0.1:9', MEDIA_R2_BUCKET: 'r2-bucket', MEDIA_R2_ACCESS_KEY_ID: 'k', MEDIA_R2_SECRET_ACCESS_KEY: 's',
+});
+delete process.env.MEDIA_HEADROOM_CMD;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const host = (batch, reasons = [], code = batch === 'run' ? 0 : 1) => ({ code, stdout: JSON.stringify({ ok: true,
+    decision: { batch: { action: batch, reasons }, interactive: { action: 'serve' }, storage: { action: 'keep', reason: 'disk free 40.0%' } } }) });
+
+(async () => {
+    const config = require('../server/config');
+    const headroom = require('../server/jobs/headroom');
+
+    // ── 1. The answer: run, defer with its reasons, and every unreadable answer defers ──
+    assert.deepStrictEqual(headroom.parse(host('run')), { gate: 'on', batch: 'run', storage: 'keep', reasons: [] });
+    const d = headroom.parse(host('defer', ['CPU 91.0% busy over 15 minutes, above 80.0%']));
+    assert.deepStrictEqual([d.batch, d.reasons], ['defer', ['CPU 91.0% busy over 15 minutes, above 80.0%']]);
+    for (const out of [{ code: 2, stdout: JSON.stringify({ ok: false, decision: { batch: { action: 'run' } } }) }, { code: 1, stdout: 'not json' },
+        { code: 0, stdout: '{}' }, { code: null, stdout: '', error: 'spawn ovhost ENOENT' }]) {
+        assert.strictEqual(headroom.parse(out).batch, 'defer', JSON.stringify(out));
+    }
+    console.log('✅ parse: run, defer with reasons; no Prometheus, no JSON, no decision or no command all defer');
+
+    // ── 2. Off by default: nothing is run and batch work goes on ──
+    let calls = 0;
+    let answer = host('defer', ['disk free 12.0% is below 15.0%']);
+    headroom._setRunner(async (argv) => { calls++; assert.deepStrictEqual(argv, ['ovhost', 'headroom', '--json']); return answer; });
+    assert.strictEqual(config.jobs.headroomCmd, '');
+    assert.deepStrictEqual((await headroom.ask()).batch, 'run');
+    assert.strictEqual(calls, 0, 'no command runs while MEDIA_HEADROOM_CMD is empty');
+    config.jobs.headroomCmd = 'ovhost headroom --json';
+    const [a1, a2] = await Promise.all([headroom.ask(), headroom.ask()]);
+    assert.ok(a1 === a2 && a1.batch === 'defer' && calls === 1, 'concurrent askers share one run');
+    await headroom.ask();
+    assert.strictEqual(calls, 1, 'the answer is cached');
+    console.log('✅ off by default (nothing run); on: one run, shared and cached');
+
+    // ── 3. The worker: defer holds the heavy lane, never the light lane ──
+    const stub = http.createServer((req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.url === '/oauth/token') return res.end(JSON.stringify({ access_token: 'tok', token_type: 'Bearer', expires_in: 300 }));
+        res.statusCode = 404; res.end('{}');
+    });
+    await new Promise((r) => stub.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${stub.address().port}`;
+    const db = require('../server/db/database');
+    await db.upsertApp({ app_id: 'live', api_key: 'live-key-headroom' });
+    require('../server/events').init({ eventsUrl: base, clientSecret: 's', networkUrl: base, intervalMs: 60000 });
+    const queue = require('../server/jobs/queue');
+    const worker = require('../server/jobs/worker');
+    queue.register('test.hr.heavy', { lane: 'heavy', run: async () => ({ ran: 'heavy' }) });
+    queue.register('test.hr.light', { lane: 'light', run: async () => ({ ran: 'light' }) });
+    headroom._setRunner(async () => { calls++; return answer; });
+    const heavy = (await queue.enqueue({ appId: 'live', type: 'test.hr.heavy', params: {} })).job.id;
+    const light = (await queue.enqueue({ appId: 'live', type: 'test.hr.light', params: {} })).job.id;
+    assert.ok(await worker.start());
+    assert.strictEqual((await queue.waitFor(light, 5000)).status, 'succeeded', 'a thumbnail-lane job runs while batch work waits');
+    await sleep(400);
+    assert.strictEqual((await queue.get(heavy)).status, 'queued', 'the heavy lane waits while the host says defer');
+    const st = await worker.status();
+    assert.deepStrictEqual([st.headroom.batch, st.headroom.reasons], ['defer', ['disk free 12.0% is below 15.0%']]);
+    answer = host('run');
+    headroom._setRunner(async () => answer);
+    assert.strictEqual((await queue.waitFor(heavy, 5000)).status, 'succeeded', 'it runs once the host says run');
+    worker.stop();
+    console.log('✅ worker: defer keeps the heavy job queued, the light job runs; run lets it go');
+
+    // ── 4. The tiering sweep: defer holds R2 promotions (gate off: dry runs only, no byte copied) ──
+    const storage = require('../server/vod/vod-storage');
+    await storage.tierConfig.init(storage.DEFAULTS);
+    const policy = require('../server/objects/tier-policy');
+    await policy.init();
+    await require('../server/placement/storage-policy').init();
+    await storage.setSettings({ hotDiskPressurePct: 100, criticalDiskPct: 100, minFreeGb: 0 }, { reason: 'test: no pressure drain' });
+    await policy.set({ promoteMinSizeMb: 0.001, promoteMaxSizeMb: 1 }, { actor: { type: 'service', id: 'live' }, reason: 'test: small objects' });
+    const model = require('../server/objects/model');
+    const popularity = require('../server/objects/popularity');
+    const tiering = require('../server/objects/tiering');
+    const bytes = crypto.randomBytes(4096);
+    const sum = crypto.createHash('sha256').update(bytes).digest('hex');
+    const id = await model.createObject({ app_id: 'live', namespace: 'live', kind: 'file', visibility: 'public', lifecycle_status: 'ready',
+        mime_type: 'application/octet-stream', size_bytes: bytes.length, content_hash: sum, canonical_provider: 'local', metadata: { filename: 'x.bin' } });
+    const file = path.join(process.env.OBJECTS_PATH, 'live', id);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, bytes);
+    await model.updateObject(id, { canonical_key: file });
+    await model.upsertLocation(id, { provider: 'local', key: file, state: 'present', size_bytes: bytes.length, checksum: sum, verified: true });
+    const day = popularity.dayOf(Date.now());
+    await db.run('INSERT INTO media_object_views_daily (object_id, day, unique_viewers, last_viewed_at) VALUES (?, ?, ?, ?)', [id, day, 900, `${day}T12:00:00.000Z`]);
+
+    answer = host('defer', ['nodejs event-loop p99 0.40 s, above 0.25 s']);
+    headroom._setRunner(async () => answer);
+    let s = await tiering.runSweep();
+    assert.deepStrictEqual([s.would_promote, s.deferred_promotions, s.candidates.promote, s.headroom.batch], [0, 1, 1, 'defer'], JSON.stringify(s));
+    assert.strictEqual((await db.all("SELECT 1 FROM media_object_tier_decisions WHERE action = 'promote'")).length, 0, 'no decision while deferred');
+    assert.strictEqual((await tiering.report()).sweep.last_result.deferred_promotions, 1);
+    answer = host('run');
+    headroom._setRunner(async () => answer);
+    s = await tiering.runSweep();
+    assert.deepStrictEqual([s.would_promote, s.deferred_promotions, s.headroom.batch], [1, undefined, 'run'], JSON.stringify(s));
+    console.log('✅ tiering: defer holds the promotion (no decision recorded); run lets the sweep propose it');
+
+    stub.close();
+    process.exit(0);
+})().catch((err) => { console.error(err); process.exit(1); });

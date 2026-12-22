@@ -22,10 +22,17 @@ const h = require('openvibe-shared/browser-harness');
 const OID = 'med_' + '0123456789ABCDEFGHJKMNPQRS';
 assert.ok(/^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(OID), 'the test object id matches the med_ shape');
 
+const START = Date.parse('2026-12-17T10:00:00.000Z');
+const isoAt = (ms) => new Date(START + ms).toISOString();
 const framesIx = {
     // D17 snapshot fields (M27): ranges split by a restart gap at 1.5-2.5 s, the gap with its
-    // reason, and the restart marker where watching resumes.
-    ranges: [{ from_ms: 0, to_ms: 1500 }, { from_ms: 2500, to_ms: 6000 }],
+    // reason, and the restart marker where watching resumes. The verified UTC anchors and
+    // started_at carry plan-dvr §1 wall-clock links and Share.
+    started_at: new Date(START).toISOString(),
+    ranges: [
+        { from: isoAt(0), to: isoAt(1500), from_ms: 0, to_ms: 1500 },
+        { from: isoAt(2500), to: isoAt(6000), from_ms: 2500, to_ms: 6000 },
+    ],
     gaps: [{ from_ms: 1500, to_ms: 2500, reason: 'restart' }],
     markers: [{ id: 'restart_e1', at_ms: 2500, kind: 'restart' }],
     frames: {
@@ -111,6 +118,7 @@ const dataServer = http.createServer((req, res) => {
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${server.address().port}`;
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
     const os = require('os');
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-timeline-'));
@@ -212,6 +220,76 @@ const dataServer = http.createServer((req, res) => {
         await h.eventually(async () => { const ct = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`); if (!(ct > 3.5 && ct < 5.5)) throw new Error(`currentTime ${ct}`); }, { timeout: 10000 });
         const landed = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`);
         assert.ok(landed > 3.5 && landed < 5.5, `the ?t=4 landing seeks to about 4 s (${landed.toFixed(2)}s)`);
+
+        // Plan-dvr §1: a wall-clock ?t=<ISO> link lands on the same elapsed moment through the snapshot's
+        // verified UTC range anchors (07:40 form, second range starts at 10:00:02.5 for elapsed 2.5 s).
+        await page.goto(`${base}/v/42?t=2026-12-17T10:00:04Z`);
+        await h.eventually(async () => { const ct = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`); if (!(ct > 3.5 && ct < 4.5)) throw new Error(`currentTime ${ct}`); }, { timeout: 10000 });
+        const wallLanded = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`);
+        assert.ok(wallLanded > 3.5 && wallLanded < 4.5, `the wall-clock ?t= landing seeks to about 4 s (${wallLanded.toFixed(2)}s)`);
+
+        // With verified ranges, an ISO ?t= in a capture gap or after the ranges is refused (no started_at extrapolation).
+        await page.goto(`${base}/v/42?t=2026-12-17T10:00:02Z`);
+        await h.eventually(async () => { assert.ok(await page.evaluate(`!!document.querySelector('.ovtl-track')`), 'gap page track'); }, { timeout: 15000 });
+        await wait(600);
+        const gapLanded = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`);
+        assert.ok(gapLanded < 0.5, `an ISO link inside a gap does not fabricate a seek (${gapLanded.toFixed(2)}s)`);
+        await page.goto(`${base}/v/42?t=2026-12-17T10:00:20Z`);
+        await h.eventually(async () => { assert.ok(await page.evaluate(`!!document.querySelector('.ovtl-track')`), 'post-gap page track'); }, { timeout: 15000 });
+        await wait(600);
+        const afterLanded = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`);
+        assert.ok(afterLanded < 0.5, `an ISO link after the verified ranges does not fabricate a seek (${afterLanded.toFixed(2)}s)`);
+
+        // A relative ?t=-2s counts back from the end of the completed timeline (6 s - 2 s = 4 s).
+        await page.goto(`${base}/v/42?t=-2s`);
+        await h.eventually(async () => { const ct = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`); if (!(ct > 3.5 && ct < 4.5)) throw new Error(`currentTime ${ct}`); }, { timeout: 10000 });
+        const relLanded = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`);
+        assert.ok(relLanded > 3.5 && relLanded < 4.5, `the relative ?t=-2s landing seeks to about 4 s (${relLanded.toFixed(2)}s)`);
+
+        // Manual elapsed-seconds links the old parseFloat accepted still land (a trailing s and exponent notation).
+        for (const [label, query] of [['trailing s', '?t=4s'], ['exponent', '?t=4e0']]) {
+            await page.goto(`${base}/v/42${query}`);
+            await h.eventually(async () => { const ct = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`); if (!(ct > 3.5 && ct < 4.5)) throw new Error(`currentTime ${ct}`); }, { timeout: 10000 });
+            const manualLanded = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`);
+            assert.ok(manualLanded > 3.5 && manualLanded < 4.5, `the manual ${label} ?t link seeks to about 4 s (${manualLanded.toFixed(2)}s)`);
+        }
+
+        // Share at this moment writes the wall-clock ?t=<ISO> link, not elapsed seconds, once UTC is verified.
+        await page.goto(`${base}/v/42?t=2026-12-17T10:00:04Z`);
+        await h.eventually(async () => { const ct = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`); if (!(ct > 3.5 && ct < 4.5)) throw new Error(`currentTime ${ct}`); }, { timeout: 10000 });
+        await page.evaluate(`Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (u) => { window.__ovSharedMoment = u; } } })`);
+        await page.evaluate(`(() => { const v = document.querySelector('video[data-ov-player]'); v.currentTime = 4; v.dispatchEvent(new Event('timeupdate')); })()`);
+        await wait(250);
+        await page.evaluate(`(() => { const b = Array.from(document.querySelectorAll('.ovtl-btn')).find((x) => /Share/.test(x.textContent)); if (!b) throw new Error('no share button'); b.click(); })()`);
+        await h.eventually(async () => page.evaluate(`!!window.__ovSharedMoment`), { timeout: 5000 });
+        const shared = await page.evaluate(`window.__ovSharedMoment`);
+        assert.ok(shared.includes('t=2026-12-17T10:00:04Z'), `Share writes the wall-clock ISO link (${shared})`);
+        // Share exactly at the restart range start (elapsed 2.5 s): keep the milliseconds and land back at 2.5 s.
+        await page.goto(`${base}/v/42`);
+        await h.eventually(async () => { assert.ok(await page.evaluate(`!!document.querySelector('.ovtl-track')`), 'range-start Share page track'); }, { timeout: 15000 });
+        await page.evaluate(`Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (u) => { window.__ovSharedMoment = u; } } })`);
+        await page.evaluate(`(() => { const v = document.querySelector('video[data-ov-player]'); v.currentTime = 2.5; v.dispatchEvent(new Event('timeupdate')); })()`);
+        await wait(250);
+        await page.evaluate(`(() => { const b = Array.from(document.querySelectorAll('.ovtl-btn')).find((x) => /Share/.test(x.textContent)); if (!b) throw new Error('no share button'); b.click(); })()`);
+        await h.eventually(async () => page.evaluate(`!!window.__ovSharedMoment`), { timeout: 5000 });
+        const rangeStartShared = await page.evaluate(`window.__ovSharedMoment`);
+        assert.strictEqual(new URL(rangeStartShared).searchParams.get('t'), '2026-12-17T10:00:02.500Z',
+            `Share at the range start keeps the milliseconds (${rangeStartShared})`);
+        await page.goto(rangeStartShared);
+        await h.eventually(async () => { const ct = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`); if (!(ct > 2.2 && ct < 2.8)) throw new Error(`currentTime ${ct}`); }, { timeout: 10000 });
+        const rangeStartLanded = await page.evaluate(`document.querySelector('video[data-ov-player]').currentTime`);
+        assert.ok(rangeStartLanded > 2.2 && rangeStartLanded < 2.8,
+            `the range-start shared link lands back at the 2.5 s moment (${rangeStartLanded.toFixed(2)}s)`);
+        // In a gap (elapsed 2 s, no matching verified range), Share falls back to elapsed seconds instead of
+        // fabricating a started_at ISO timestamp.
+        await gotoWatch();
+        await page.evaluate(`Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (u) => { window.__ovSharedMoment = u; } } })`);
+        await page.evaluate(`(() => { const v = document.querySelector('video[data-ov-player]'); v.currentTime = 2; v.dispatchEvent(new Event('timeupdate')); })()`);
+        await wait(250);
+        await page.evaluate(`(() => { const b = Array.from(document.querySelectorAll('.ovtl-btn')).find((x) => /Share/.test(x.textContent)); if (!b) throw new Error('no share button'); b.click(); })()`);
+        await h.eventually(async () => page.evaluate(`!!window.__ovSharedMoment && window.__ovSharedMoment.includes('t=2')`), { timeout: 5000 });
+        const gapShared = await page.evaluate(`window.__ovSharedMoment`);
+        assert.strictEqual(new URL(gapShared).searchParams.get('t'), '2', `Share in an uncalibrated gap uses elapsed seconds (${gapShared})`);
 
         // Explicit ranges: [] stays empty (04:20/04:25): a six-second gap must not paint
         // as six seekable seconds. Absent ranges still fall back to the full paint.
