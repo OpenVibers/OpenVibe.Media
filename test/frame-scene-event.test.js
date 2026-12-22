@@ -47,7 +47,7 @@ const path = require('path');
     assert.ok(events.init({ eventsUrl: base, clientSecret: 's', networkUrl: base, intervalMs: 3600000 }));
     assert.strictEqual(events.FRAME_TYPES.size, 1);
 
-    const payload = { object_id: objectId, id: 'preview_vod_12', at_ms: 2500, score: 0.42, at: '2026-12-19T10:00:00.000Z' };
+    const payload = { object_id: objectId, id: 'preview_vod_12', at_ms: 2500, score: 0.42 };
     let outboxEnv = null;
     await raw.tx(async () => { outboxEnv = await events.recordFrameScene(objectId, payload); });
     assert.ok(outboxEnv, 'event queued inside the transaction');
@@ -60,6 +60,9 @@ const path = require('path');
     assert.deepStrictEqual(rows[0].payload, payload);
     assert.ok(contracts.validate('media.frame.scene@1', rows[0].payload).valid, JSON.stringify(rows[0].payload));
 
+    // The same moment is written once even when the preview runs again; an unknown object produces no event.
+    await raw.tx(async () => { assert.strictEqual(await events.recordFrameScene(objectId, payload), null); });
+    assert.strictEqual(await frameEvents().then((r) => r.length), 1, 'a re-run does not duplicate the scene moment');
     // An unknown object produces no event; a stale/missing caller object cannot announce.
     await raw.tx(async () => { assert.strictEqual(await events.recordFrameScene('med_01ARZ3NDEKTSV4RRFFQ69G5FAV', payload), null); });
     assert.strictEqual((await frameEvents()).length, 1);

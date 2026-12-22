@@ -191,12 +191,16 @@ async function run(job, ctx) {
         id: `preview_${kind}_${id}`,
         at_ms: Math.max(0, Math.min(Math.round(duration * 1000), Math.round((scanStart + scene.at) * 1000))),
         score: Math.round(scene.score * 1e6) / 1e6,
-        at: new Date().toISOString(),
     } : null;
-    await db.getDb().tx(async () => {
-        await db.run(`UPDATE ${table} SET preview_url = ?, preview_webm_url = ? WHERE id = ? AND app_id = ?`, [previewUrl, webmUrl, id, job.app_id]);
-        if (sceneEvent) await events.recordFrameScene(objectId, sceneEvent);
-    });
+    try {
+        await db.getDb().tx(async () => {
+            await db.run(`UPDATE ${table} SET preview_url = ?, preview_webm_url = ? WHERE id = ? AND app_id = ?`, [previewUrl, webmUrl, id, job.app_id]);
+            if (sceneEvent) await events.recordFrameScene(objectId, sceneEvent);
+        });
+    } catch (err) {
+        try { for (const f of [mp4Path, webmPath]) fs.unlinkSync(f); } catch { /* gone */ }
+        throw err;
+    }
     previews.removePreviewFiles(old.preview_url, old.preview_webm_url);
     return { kind, id, preview_url: previewUrl, preview_webm_url: webmUrl, start_seconds: Math.round(startAbs * 1000) / 1000, seconds: len, bytes: mp4 || webm, webm_bytes: webm || 0 };
 }

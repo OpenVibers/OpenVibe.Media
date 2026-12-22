@@ -184,6 +184,8 @@ async function recordFrameScene(objectId, payload, { priority = 'low' } = {}) {
     const obj = await raw.prepare('SELECT app_id FROM media_objects WHERE id = ?').get(String(objectId));
     if (!obj) return null;
     if (await db.isSandboxTenant(obj.app_id)) return null;
+    const key = payload && typeof payload === 'object' ? [payload.object_id == null ? '' : String(payload.object_id), payload.id == null ? '' : String(payload.id), payload.at_ms == null ? '' : String(payload.at_ms)] : null;
+    if (key && key[1] && (await raw.prepare(`SELECT 1 FROM event_outbox WHERE envelope->>'event_type' = 'media.frame.scene' AND envelope->'subject'->>'id' = ? AND envelope->'payload'->>'id' = ? AND envelope->'payload'->>'at_ms' = ? LIMIT 1`).get(String(objectId), key[1], key[2]))) return null;
     const env = await outbox.enqueue(raw, {
         event_type: 'media.frame.scene',
         actor: { type: 'service', id: 'media' },
