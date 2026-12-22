@@ -22,7 +22,7 @@ const { isClipPreflight } = require('../server/clip/preflight');
         if (req.get('Origin') && !req.get('Cookie')) res.set('Access-Control-Allow-Origin', '*');
         next();
     });
-    app.use((req, res, next) => (isClipPreflight(req.path, req.method) ? next() : express.json({ limit: '4kb' })(req, res, next)));
+    app.use(express.json({ limit: '4kb', type: (req) => !isClipPreflight(req.path, req.method) && Boolean(req.is('application/json')) }));
     // Same route-scoped OPTIONS exclusion the server mounts before the tenant API preflight.
     app.options(['/api/v1/:app/*', '/api/v2/:app/*'], (req, res, next) => {
         if (isTimelinePreflight(req.path, req.get('Access-Control-Request-Method')) || isClipPreflight(req.path, req.get('Access-Control-Request-Method'))) return next();
@@ -218,8 +218,11 @@ const { isClipPreflight } = require('../server/clip/preflight');
         const createdRes = await fetch(`${base}/v1/clips`, { method: 'POST', headers: { Origin: 'https://openvibe.live', Authorization: AUTH, 'Content-Type': 'application/json', ['Idempotency-Key']: IDEM }, body: JSON.stringify({ object_id: OBJECT, from_ms: 0, to_ms: 1000 }) });
         assert.strictEqual(createdRes.status, 202);
         assert.strictEqual(createdRes.headers.get('access-control-allow-origin'), '*', 'clip create is readable cross-origin');
+        assert.strictEqual(createdRes.headers.get('access-control-expose-headers'), 'Retry-After', 'clip create exposes the 429 back-off header');
+        assert.strictEqual(createdRes.headers.get('access-control-allow-credentials'), null, 'clip CORS never allows credentials');
         const withCookie = await fetch(`${base}/v1/clips`, { method: 'POST', headers: { Origin: 'https://openvibe.live', Cookie: 'session=x', Authorization: AUTH, 'Content-Type': 'application/json', ['Idempotency-Key']: IDEM }, body: JSON.stringify({ object_id: OBJECT, from_ms: 0, to_ms: 1000 }) });
         assert.strictEqual(withCookie.headers.get('access-control-allow-origin'), null, 'credentialed clip calls get no wildcard CORS');
+        assert.strictEqual(withCookie.headers.get('access-control-expose-headers'), null, 'credentialed clip calls get no exposed headers');
         const readRes = await fetch(`${base}/api/v1/clips/${OBJECT}`, { headers: { Origin: 'https://openvibe.live' } });
         assert.strictEqual(readRes.status, 200);
         assert.strictEqual(readRes.headers.get('access-control-allow-origin'), '*', 'clip read is readable cross-origin');
@@ -255,6 +258,7 @@ const { isClipPreflight } = require('../server/clip/preflight');
         assert.ok(index.includes("isTimelinePreflight(req.path, req.get('Access-Control-Request-Method'))"), 'index excludes only real timeline endpoint/method pairs from the tenant OPTIONS handler');
         assert.ok(index.includes("isClipPreflight(req.path, req.get('Access-Control-Request-Method'))"), 'index excludes clip endpoint pairs too');
         assert.ok(index.includes('clipPair(req.path, req.method)'), 'index sets scoped clip headers before parsing and skips the global parser for clip pairs');
+        assert.ok(index.includes("app.use(express.json({ limit: '2mb', type: (req) => !clipPair(req.path, req.method) && Boolean(req.is('application/json')) }));"), 'the global parser stays one directly mounted express.json() whose type test skips clip pairs');
     } finally { await new Promise((r) => server.close(r)); }
     console.log('timeline cors: both mounts answer preflight for real timeline endpoint/method pairs, other paths stay tenant-owned, fallthrough has no wildcard CORS');
 })().catch((err) => { console.error(err.stack || err); process.exit(1); });

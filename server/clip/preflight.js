@@ -22,4 +22,16 @@ function isClipPreflight(pathname, method) {
     return methods.includes(String(method || '').toUpperCase());
 }
 
-module.exports = { clipEndpointMethods, isClipPreflight };
+// CORS on actual clip responses: browser SDK calls are bearer calls with credentials omitted, so the
+// wildcard goes only to an Origin without a Cookie, and never with Access-Control-Allow-Credentials.
+// Retry-After is not a CORS-safelisted response header: without exposing it a browser client cannot
+// read the back-off on a 429 (too many pending clip jobs).
+const EXPOSE = 'Retry-After';
+
+function setClipCors(req, res) {
+    if (!req.get('Origin') || req.get('Cookie')) return;
+    res.set('Access-Control-Allow-Origin', '*');
+    res.set('Access-Control-Expose-Headers', EXPOSE);
+}
+
+module.exports = { clipEndpointMethods, isClipPreflight, setClipCors };

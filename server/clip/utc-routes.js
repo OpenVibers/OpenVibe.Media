@@ -3,7 +3,7 @@
 const express = require('express');
 const { http } = require('openvibe-contracts');
 const { ClipProblem, createUtcClipService } = require('./utc-service');
-const { clipEndpointMethods, isClipPreflight } = require('./preflight');
+const { clipEndpointMethods, isClipPreflight, setClipCors } = require('./preflight');
 
 const CREATE = 'media.timeline.clip.create';
 const READ = 'media.timeline.read';
@@ -37,8 +37,9 @@ function createUtcClipRouter({ service, authenticate }) {
             // (Tenant paths like /api/v1/clips/files keep their existing handlers.)
             if (capability === READ && !CLIP_OBJECT_ID.test(String(req.params.clipObjectId || ''))) return next();
             // Browser SDK calls use bearer auth with credentials omitted; matched routes reflect CORS
-            // without cookies (mirrors timelines' withCors — fallthrough answers get no wildcard).
-            if (req.get('Origin') && !req.get('Cookie')) res.set('Access-Control-Allow-Origin', '*');
+            // without cookies (mirrors timelines' withCors — fallthrough answers get no wildcard) and
+            // expose Retry-After so a 429's back-off is readable.
+            setClipCors(req, res);
             Promise.resolve().then(async () => {
                 // The authenticated principal and canonical object grant bind the tenant, never an input app hint.
                 const principal = await authenticate(req, { capability });
@@ -79,7 +80,7 @@ function createUtcClipRouter({ service, authenticate }) {
     router.use((error, req, res, next) => {
         // Parse failures never reached run()'s CORS: answer them with the same scoped headers (#762 (1)).
         if (error?.type === 'entity.parse.failed' || error?.type === 'entity.too.large') {
-            if (req.get('Origin') && !req.get('Cookie')) res.set('Access-Control-Allow-Origin', '*');
+            setClipCors(req, res);
             res.set('Cache-Control', 'private, no-store');
         }
         if (error?.type === 'entity.parse.failed') return http.sendProblem(res, 400, 'timeline.invalid_window', { detail: 'A JSON clip window is required' });

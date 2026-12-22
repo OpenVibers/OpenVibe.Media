@@ -126,16 +126,17 @@ const ready = (async () => {
     // Scoped clip CORS/no-store is set before the JSON parser (review #762 (1)): a malformed or
     // oversized body on a matched clip pair is rejected by the clip router's own parser, and that
     // answer must still carry the scoped headers — so they are set here, ahead of parsing.
-    const { isClipPreflight: clipPair } = require('./clip/preflight');
+    const { isClipPreflight: clipPair, setClipCors } = require('./clip/preflight');
     app.use((req, res, next) => {
         if (!clipPair(req.path, req.method)) return next();
         res.set('Cache-Control', 'private, no-store');
-        if (req.get('Origin') && !req.get('Cookie')) res.set('Access-Control-Allow-Origin', '*');
+        setClipCors(req, res);
         next();
     });
-    // Matched clip pairs skip the global 2mb parser so the clip router's strict 4kb parser governs
-    // their bodies (its error middleware answers parse failures as problems, not opaque 400s).
-    app.use((req, res, next) => (clipPair(req.path, req.method) ? next() : express.json({ limit: '2mb' })(req, res, next)));
+    // The one global 2mb parser, created once and still mounted directly (after /internal/events, whose
+    // signature is over the raw body: test/revocations.test.js). Matched clip pairs fail its type test, so
+    // their bodies stay unread for the clip router's strict 4kb parser and its problem answers.
+    app.use(express.json({ limit: '2mb', type: (req) => !clipPair(req.path, req.method) && Boolean(req.is('application/json')) }));
 
     // IndexNow (openvibe-shared/indexnow): created once at boot from INDEXNOW_KEY. Unset → off, the
     // key file is not mounted and nothing is sent. When set, GET /<key>.txt is the key file engines
