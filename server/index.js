@@ -398,6 +398,9 @@ const ready = (async () => {
             timeline: timeline.service,
             reads: broadcastService,
         }));
+        if (transcriptEnabled) {
+            extraTools.push(require('./broadcasts/transcript-tool').createTranscriptTranslateTool({ transcript: transcriptService, objects: require('./objects/model') }));
+        }
         extraTools.push(...require('./broadcasts/frame-tool').createFrameTools({ frames: frameService, reads: broadcastService, objects: require('./objects/model') }));
         extraTools.push(require('./transcripts/mcp-tool').createTranscriptTranslationTool({
             transcript: transcriptEnabled ? transcriptService : null,
