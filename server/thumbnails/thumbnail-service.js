@@ -430,12 +430,34 @@ async function thumbnailItemGone(filename) {
     return !exists;
 }
 
+/**
+ * Whether a thumbnail file is on disk: 'present', 'absent' (the filesystem said so: ENOENT/ENOTDIR inside a readable
+ * thumbnail folder), or 'unknown' (the read failed for another reason: an I/O error, a permission flip, the folder
+ * itself gone for a moment). Only 'absent' is proof. fs.existsSync answered false for every error, so one failed read
+ * made a finished picture look missing: it was made again under a new name and the old file deleted, or the public
+ * route answered the 1x1 pixel that never fires a page's onerror.
+ */
+function fileState(name) {
+    const base = path.basename(String(name || ''));
+    if (!base || base === '.' || base === '..') return 'absent';
+    try { return fs.statSync(path.join(THUMB_DIR, base)).isFile() ? 'present' : 'absent'; } catch (err) {
+        if (!err || (err.code !== 'ENOENT' && err.code !== 'ENOTDIR')) return 'unknown';
+        // A file is only proven gone when the folder that holds it can be read.
+        try { return fs.statSync(THUMB_DIR).isDirectory() ? 'absent' : 'unknown'; } catch { return 'unknown'; }
+    }
+}
+
+/** fileState() of a stored thumbnail URL ("/t/<name>"); no URL, or one with no name, is 'absent'. */
+function pictureState(url) {
+    if (!url) return 'absent';
+    let name;
+    try { name = path.basename(new URL(String(url), 'http://media.invalid').pathname); } catch { return 'absent'; }
+    return fileState(name);
+}
+
 /** The stored thumbnail URL's file is on disk (a URL whose file is gone answers the empty pixel). */
 function hasPicture(url) {
-    if (!url) return false;
-    let name;
-    try { name = path.basename(new URL(String(url), 'http://media.invalid').pathname); } catch { return false; }
-    return !!name && fs.existsSync(path.join(THUMB_DIR, name));
+    return pictureState(url) === 'present';
 }
 
 // A stale name: the item's picture was made again (a new name; the old file is deleted), but a page, a feed or a cache
@@ -469,7 +491,14 @@ async function serveThumbnail(req, res, { noStore = false } = {}) {
         const spec = require('./variants').parse(req.query);
         if (spec && spec.error) return res.status(400).json({ error: spec.error });
 
-        const onDisk = !!filename && fs.existsSync(filePath);
+        const state = filename ? fileState(filename) : 'absent';
+        if (state === 'unknown') {
+            // The file could not be read just now: not a missing picture. A short 503 the page's onerror sees and no
+            // cache keeps, instead of a 200 blank pixel or a redirect away from a picture that is still there.
+            res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '30', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' });
+            return res.end('Thumbnail storage is unavailable right now');
+        }
+        const onDisk = state === 'present';
         if (filename && !onDisk && !noStore) {
             const current = await currentThumbFor(filename);
             if (current) {
@@ -586,6 +615,7 @@ module.exports = {
     saveLiveThumbnail,
     serveThumbnail,
     hasPicture,
+    pictureState,
     cleanupOldThumbnails,
     extractFrameToFile,
     frameSeekCandidates,
