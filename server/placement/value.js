@@ -5,8 +5,8 @@
  *
  * Units (one month is the horizon every figure is taken over):
  *   requests        expected requests served from the tier in a month (a count)
- *   bytes           the object's size in bytes (GB below is bytes / 1024³)
- *   storageCost     $ per GB-month the tier charges to keep it
+ *   bytes           the object's size in bytes (GB below is bytes / 10^9: decimal GB, the unit tariffs are sold in)
+ *   storageCost     $ per GB-month the tier charges to keep it (decimal GB, as media.cost_tiers quotes it)
  *   requestCost     $ per request (read operation) the tier charges
  *   retrievalCost   $ per GB read out of the tier (each request reads the whole object)
  *   residencyCost   $ per GB committed by a minimum residency beyond the month (a policy or provider minimum)
@@ -23,7 +23,8 @@
  * counts as 0; a free tier (dollars 0) is floored at MIN_DOLLARS so the score stays finite and ordered by demand.
  */
 
-const GB = 1024 * 1024 * 1024;
+// A tariff GB is decimal (10^9 bytes), like OpenVibe.Media's billing meter; binary MiB/GiB quotas stay in their own code.
+const GB = 1000000000;
 const MIN_DOLLARS = 1e-9;
 
 function num(v) {

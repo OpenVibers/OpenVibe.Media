@@ -56,8 +56,13 @@ async function partLengths(parts) {
     return parts.map((p) => (spans.has(p.object_id) ? spans.get(p.object_id) : Math.round(Number(p.duration_seconds || 0) * 1000)));
 }
 
-/** A recording's public answer: its object id, state, length and parts with their place (recording time, ms). */
-async function present(rec) {
+/**
+ * A recording's public answer: its object id, state, length and parts with their place (recording time, ms).
+ * `hls: false` or `derive: false` skips discovery entirely for a side-effect-free plan read (no CMAF/rendition
+ * work is queued and no timeline/HLS reads happen); other reads keep discovery, with derive on by default for a
+ * v1 timeline.
+ */
+async function present(rec, { derive: deriveOpt = null, hls = true } = {}) {
     if (!rec) return null;
     const parts = await partsOf(rec.object_id);
     const lengths = await partLengths(parts);
@@ -68,24 +73,27 @@ async function present(rec) {
         at += lengths[i];
         return part;
     });
-    const obj = await model.getObject(rec.object_id);
-    const derive = model.parseJson(obj?.metadata, {}).timeline_v1 !== true;
-    const hls = await require('../objects/hls').discoveryForObject(obj, { derive }).catch(() => null);
+    let info = null;
+    if (hls && deriveOpt !== false) {
+        const obj = await model.getObject(rec.object_id);
+        const derive = deriveOpt === true || (deriveOpt == null && model.parseJson(obj?.metadata, {}).timeline_v1 !== true);
+        info = await require('../objects/hls').discoveryForObject(obj, { derive }).catch(() => null);
+    }
     return {
         id: rec.object_id, key: rec.group_key, state: rec.state, duration_ms: at, duration_seconds: Math.round(at / 1000),
-        vod_id: out.length ? out[0].vod_id : null, parts: out, ...(hls || {}),
+        vod_id: out.length ? out[0].vod_id : null, parts: out, ...(info || {}),
         created_at: rec.created_at, updated_at: rec.updated_at,
     };
 }
 
-async function byKey(appId, key) {
+async function byKey(appId, key, options = {}) {
     const rec = await db.get('SELECT * FROM media_recordings WHERE app_id = ? AND group_key = ?', [appId, String(key)]);
-    return rec ? await present(rec) : null;
+    return rec ? await present(rec, options) : null;
 }
 
-async function get(appId, objectId) {
+async function get(appId, objectId, options = {}) {
     const rec = await db.get('SELECT * FROM media_recordings WHERE app_id = ? AND object_id = ?', [appId, String(objectId)]);
-    return rec ? await present(rec) : null;
+    return rec ? await present(rec, options) : null;
 }
 
 async function forVod(appId, vodId) {

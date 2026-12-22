@@ -141,16 +141,57 @@ function r2KeyFor(obj, canon) {
 /** The class a canonical copy serves: the Media host's disk is the regional cache, a remote provider the online canonical. */
 const canonicalClass = (provider) => (provider === 'local' ? 'regional-cache' : 'online-canonical');
 
-/** R2 Standard's list price of keeping `bytes` for a month (media.cost_tiers). */
+// R2 Standard's list price per decimal GB-month (media.cost_tiers) is a JSON number whose shortest decimal spelling is
+// exact (0.015 means 15/1000). Ceilings (media.storage_policy) are numbers too. Comparing bytes against a ceiling in
+// cross-multiplied decimal integers avoids binary floating-point sums landing a hair over the cap (9.97 GB + 30 MB
+// at $0.015/GB-month is exactly $0.15, not $0.15000000000000002).
+const GB_BYTES = 1000000000n;
+function bigBytes(value) {
+    if (typeof value === 'bigint') return value > 0n ? value : 0n;
+    if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? BigInt(Math.floor(value)) : 0n;
+    if (typeof value === 'string' && /^\s*\d+(\.0+)?\s*$/.test(value)) { try { return BigInt(value.trim().split('.')[0]); } catch { return 0n; } }
+    return 0n;
+}
+/** A non-negative number as an exact decimal rational { n, d }, e.g. 0.015 → 15/1000. */
+function decimalParts(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return { n: 0n, d: 1n };
+    const [mantissa, expText] = String(n).toLowerCase().split('e');
+    const exp = expText ? Number(expText) : 0;
+    const [whole, frac = ''] = mantissa.split('.');
+    const digits = (whole + frac).replace(/^0+/, '') || '0';
+    const scale = frac.length - exp;
+    if (scale <= 0) return { n: BigInt(digits) * (10n ** BigInt(-scale)), d: 1n };
+    return { n: BigInt(digits), d: 10n ** BigInt(scale) };
+}
+function hotPrice() {
+    return decimalParts(costTiers.settings().r2.standard.storagePerGbMonth);
+}
+/** Exact dollars for `bytes` at a rational per-GB-month `price`, as a number for display/reporting. */
+function usdForBytes(bytes, price = hotPrice()) {
+    const b = bigBytes(bytes);
+    if (!b || !price.n) return 0;
+    return Number(b * price.n) / Number(GB_BYTES * price.d);
+}
+/** Is bytes × price / GB greater than the ceiling (dollars), compared exactly in decimal integers? */
+function exceedsCeiling(bytes, ceiling, price = hotPrice()) {
+    const cap = decimalParts(ceiling);
+    if (!cap.n) return false;
+    const b = bigBytes(bytes);
+    if (!b || !price.n) return false;
+    return b * price.n * cap.d > cap.n * GB_BYTES * price.d;
+}
+
+/** R2 Standard's list price of keeping `bytes` for a month (media.cost_tiers; decimal GB = 1e9 bytes). */
 function hotUsdPerMonth(bytes) {
-    return (Number(bytes) || 0) / value.GB * (Number(costTiers.settings().r2.standard.storagePerGbMonth) || 0);
+    return usdForBytes(bytes);
 }
 
 const fmtUsd = (v) => `$${Number(Number(v).toPrecision(4))}`;
 
-/** What each class's present R2 copies cost a month at list price, gross of R2's account-wide free tier: { video: 0.12, image: 0, ... }. */
-async function hotSpend() {
-    const out = Object.fromEntries(storagePolicy.CLASSES.map((c) => [c, 0]));
+/** Exact present R2 bytes per placement class (BigInt), grouped in SQL by the metadata classOf() reads. */
+async function hotBytes() {
+    const out = Object.fromEntries(storagePolicy.CLASSES.map((c) => [c, 0n]));
     // Aggregate in SQL: one row per (declared class, kind, mime_type) group, not per copy — a copy carries up to
     // 16 KB of metadata, and R2 copies (the hot cache) run to many thousands; the groups are a few dozen. The three
     // metadata keys classOf() reads are extracted here with the SQLite-compatible json_extract() the migrations
@@ -168,10 +209,18 @@ async function hotSpend() {
                   WHERE l.provider = 'r2' AND l.state = 'present') grp
             GROUP BY grp.kind, grp.mime_type, grp.declared_class, grp.declared_media_class, grp.declared_placement_class`);
     for (const r of rows) {
-        out[storagePolicy.classOf({ kind: r.kind, mime_type: r.mime_type,
-            metadata: { class: r.declared_class, media_class: r.declared_media_class, placement_class: r.declared_placement_class } })] += hotUsdPerMonth(r.bytes);
+        const cls = storagePolicy.classOf({ kind: r.kind, mime_type: r.mime_type,
+            metadata: { class: r.declared_class, media_class: r.declared_media_class, placement_class: r.declared_placement_class } });
+        out[cls] += bigBytes(r.bytes);
     }
     return out;
+}
+
+/** What each class's present R2 copies cost a month at list price, gross of R2's account-wide free tier: { video: 0.12, image: 0, ... }. */
+async function hotSpend() {
+    const bytes = await hotBytes();
+    const price = hotPrice();
+    return Object.fromEntries(storagePolicy.CLASSES.map((c) => [c, usdForBytes(bytes[c], price)]));
 }
 
 // ── Decisions ────────────────────────────────────────────────
@@ -188,6 +237,7 @@ async function inputsOf(obj, { locs, pop, held, settings }) {
     const r2 = locs.find((l) => l.provider === 'r2');
     return {
         unique_viewers_7d: pop ? pop.unique_viewers : 0,
+        days_viewed_7d: pop ? Number(pop.days_viewed) || 0 : 0,
         last_viewed_day: pop ? pop.last_viewed_day : await popularity.lastViewedDay(obj.id),
         size_bytes: Number(obj.size_bytes) || 0,
         kind: obj.kind, class: storagePolicy.classOf(obj), visibility: obj.visibility, lifecycle_status: obj.lifecycle_status,
@@ -429,26 +479,28 @@ const SWEEP_KEEP = 500;              // top-ranked promotion candidates a sweep 
  * With `demand` (the sweep's Valkey reader), the hourly reads replace the daily counts: see hotPromotionCandidates.
  */
 async function promotionCandidates(settings, { now = Date.now(), appId = null, limit = 200, excludeSandbox = false, demand = null } = {}) {
-    if (demand) return await hotPromotionCandidates(settings, demand, { appId, limit, excludeSandbox });
+    if (demand) return await hotPromotionCandidates(settings, demand, { now, appId, limit, excludeSandbox });
     const today = popularity.dayOf(now);
-    const args = [popularity.windowStart(today, popularity.WINDOW_DAYS)];
+    // The exact, inclusive 7-day window ending today, as popularity.stats reads it: a row dated after today is not counted.
+    const args = [popularity.windowStart(today, popularity.WINDOW_DAYS), today];
     const rank = (a, b) => b.value_per_dollar - a.value_per_dollar || Number(b.unique_viewers_7d) - Number(a.unique_viewers_7d) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     let best = [];
     for (let after = ''; ;) {
-        const rows = await db.all(`SELECT o.*, p.viewers AS unique_viewers_7d, p.last_day AS last_viewed_day
-        FROM (SELECT object_id, SUM(unique_viewers)::bigint AS viewers, MAX(day) AS last_day FROM media_object_views_daily
-              WHERE day >= ? AND unique_viewers > 0 GROUP BY object_id) p
+        const rows = await db.all(`SELECT o.*, p.viewers AS unique_viewers_7d, p.last_day AS last_viewed_day, p.days AS days_viewed_7d
+        FROM (SELECT object_id, SUM(unique_viewers)::bigint AS viewers, MAX(day) AS last_day, COUNT(DISTINCT day) AS days FROM media_object_views_daily
+              WHERE day >= ? AND day <= ? AND unique_viewers > 0 GROUP BY object_id) p
         JOIN media_objects o ON o.id = p.object_id
         WHERE o.id > ? AND o.legacy_ref IS NULL AND o.lifecycle_status = 'ready'
-          AND p.viewers >= ? AND p.last_day >= ? AND o.size_bytes >= ? AND o.size_bytes <= ?
+          AND p.viewers >= ? AND p.last_day >= ? AND p.days >= ? AND o.size_bytes >= ? AND o.size_bytes <= ?
           AND NOT EXISTS (SELECT 1 FROM media_locations l WHERE l.object_id = o.id AND l.provider = 'r2' AND l.state = 'present')${appId ? ' AND o.app_id = ?' : ''}${excludeSandbox
         ? " AND NOT EXISTS (SELECT 1 FROM apps a WHERE a.app_id = o.app_id AND a.env = 'sandbox')" : ''}
         ORDER BY o.id LIMIT ?`,
-        [...args, after, settings.promoteMinUniqueViewers7d, popularity.windowStart(today, settings.promoteRecentAccessDays),
+        [...args, after, settings.promoteMinUniqueViewers7d, popularity.windowStart(today, settings.promoteRecentAccessDays), minDaysViewed(settings),
             Math.ceil(settings.promoteMinSizeMb * MB), Math.floor(settings.promoteMaxSizeMb * MB), ...(appId ? [appId] : []), SCAN_PAGE]);
         for (const r of rows) {
             r.class = storagePolicy.classOf(r);
             r.value_per_dollar = scoreOf(r, r.class, { committing: true });
+            r.days_viewed_7d = Number(r.days_viewed_7d) || 0;
             r.demand = { source: 'pg', metric: 'unique_viewers_7d', value: Number(r.unique_viewers_7d) || 0, threshold: settings.promoteMinUniqueViewers7d };
         }
         best = best.concat(rows).sort(rank).slice(0, limit);
@@ -462,12 +514,21 @@ function hotDemand(demand, reads, threshold) {
     return { source: 'valkey', metric: 'reads_1h', value: reads, threshold, region: demand.region, window_s: demand.window_s };
 }
 
+/** promoteMinDaysViewed as a whole number of days (1 when unset: no sustained-demand rule beyond the others). */
+function minDaysViewed(settings) {
+    return Math.max(1, parseInt(settings.promoteMinDaysViewed, 10) || 1);
+}
+
 /**
  * The Valkey form of promotionCandidates: ready native objects in the size bounds with no R2 copy, paged by id
  * (SCAN_PAGE rows, one hotness MGET per page), kept when their reads in the last hour reach their class's
  * promoteReadsPerHour; ranked by value per dollar at that rate, then reads. A failed read throws (the sweep falls back).
+ * With promoteMinDaysViewed above 1, an hour's reads are not enough alone: the object must also have viewers on that
+ * many distinct days of the 7-day window in the daily counts (one query per page, for the hot rows only). The
+ * counts read are kept on the row (`pop`), so the sweep's decision records the evidence it was chosen on.
  */
-async function hotPromotionCandidates(settings, demand, { appId = null, limit = 200, excludeSandbox = false } = {}) {
+async function hotPromotionCandidates(settings, demand, { now = Date.now(), appId = null, limit = 200, excludeSandbox = false } = {}) {
+    const minDays = minDaysViewed(settings);
     const rank = (a, b) => b.value_per_dollar - a.value_per_dollar || b.reads_1h - a.reads_1h || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     let best = [];
     for (let after = ''; ;) {
@@ -488,7 +549,16 @@ async function hotPromotionCandidates(settings, demand, { appId = null, limit = 
             r.demand = hotDemand(demand, r.reads_1h, promoteReadsPerHour);
             hot.push(r);
         }
-        best = best.concat(hot).sort(rank).slice(0, limit);
+        let sustained = hot;
+        if (minDays > 1 && hot.length) {
+            const days = await popularity.stats({ ids: hot.map((r) => r.id), days: popularity.WINDOW_DAYS, now });
+            for (const r of hot) {
+                r.pop = days.get(r.id) || null;
+                r.days_viewed_7d = r.pop ? r.pop.days_viewed : 0;
+            }
+            sustained = hot.filter((r) => r.days_viewed_7d >= minDays);
+        }
+        best = best.concat(sustained).sort(rank).slice(0, limit);
         if (rows.length < SCAN_PAGE) return best;
         after = rows[rows.length - 1].id;
     }
@@ -547,14 +617,21 @@ function rankNote(cls, score, slot, budgetKey) {
     return `class ${cls}, value per dollar ${fmtScore(score)}, ${slot} of budget ${storagePolicy.budgetFor(cls)[budgetKey]} (${budgetKey}, media.storage_policy)`;
 }
 
+/** The sustained-demand part of a promotion's reason, or '' while promoteMinDaysViewed is 1 (no such rule). */
+function daysNote(c, s) {
+    const min = minDaysViewed(s);
+    return min > 1 ? `viewed on ${c.days_viewed_7d} of the last 7 days >= promoteMinDaysViewed ${min}; ` : '';
+}
+
 function promoteReason(c, s, slot) {
     if (c.demand && c.demand.source === 'valkey') {
         return `${c.reads_1h} reads in the last hour (demand valkey, region ${c.demand.region}) >= promoteReadsPerHour ${c.demand.threshold} (class ${c.class}); `
+            + daysNote(c, s)
             + `${(Number(c.size_bytes) / MB).toFixed(1)} MB (promoteMinSizeMb ${s.promoteMinSizeMb} to promoteMaxSizeMb ${s.promoteMaxSizeMb}); `
             + rankNote(c.class, c.value_per_dollar, slot, 'maxPromotionsPerSweep');
     }
     return `${c.unique_viewers_7d} unique viewers in 7 days >= promoteMinUniqueViewers7d ${s.promoteMinUniqueViewers7d}; last viewed ${c.last_viewed_day} `
-        + `(within promoteRecentAccessDays ${s.promoteRecentAccessDays}); ${(Number(c.size_bytes) / MB).toFixed(1)} MB (promoteMinSizeMb ${s.promoteMinSizeMb} to promoteMaxSizeMb ${s.promoteMaxSizeMb}); `
+        + `(within promoteRecentAccessDays ${s.promoteRecentAccessDays}); ${daysNote(c, s)}${(Number(c.size_bytes) / MB).toFixed(1)} MB (promoteMinSizeMb ${s.promoteMinSizeMb} to promoteMaxSizeMb ${s.promoteMaxSizeMb}); `
         + rankNote(c.class, c.value_per_dollar, slot, 'maxPromotionsPerSweep');
 }
 
@@ -562,7 +639,7 @@ function promoteReason(c, s, slot) {
 async function candidates({ appId = null, limit = 20, now = Date.now(), settings = policy.settings() } = {}) {
     return (await Promise.all((await promotionCandidates(settings, { now, appId, limit: Math.min(Math.max(parseInt(limit, 10) || 20, 1), 200) })).map(async (c) => ({
         object_id: c.id, app_id: c.app_id, kind: c.kind, class: c.class, value_per_dollar: c.value_per_dollar,
-        size_bytes: c.size_bytes, unique_viewers_7d: c.unique_viewers_7d, last_viewed_day: c.last_viewed_day,
+        size_bytes: c.size_bytes, unique_viewers_7d: c.unique_viewers_7d, days_viewed_7d: c.days_viewed_7d, last_viewed_day: c.last_viewed_day,
         blocked_by: await promoteRefusal(c, { locs: await model().listLocations(c.id), held: await model().isHeld(c.id) }),
     }))));
 }
@@ -623,7 +700,7 @@ async function sweepCandidates(settings, now) {
 /**
  * One pass over native objects. → { gate, demand_source, demand_fallback?, constraints: { promote_gate, refused: { provider, budget },
  * hot_usd_per_month: { <class>: { spend, projected, ceiling } } }, promoted, demoted, would_promote, would_demote, already, refused, failed,
- * repeats, skipped_backoff, candidates: { promote, demote }, rotated, errors }
+ * repeats, skipped_backoff, candidates: { promote, demote }, rotated, errors, headroom? (MEDIA_HEADROOM_CMD on), deferred_promotions? }
  */
 async function runSweep({ trigger = 'sweep', now = Date.now() } = {}) {
     if (drill.enabled) return { skipped: true, reason: 'restore drill (MEDIA_DRILL)' };
@@ -656,13 +733,16 @@ async function runSweep({ trigger = 'sweep', now = Date.now() } = {}) {
         // refusal spends nothing and an object with a healthy canonical copy takes the slot.
         const spends = (r, action) => (action === 'promote' && r.blocked === 'provider') || ['done', 'failed', 'dry_run'].includes(r.outcome);
         const blocked = (r) => { if (r.blocked) out.constraints.refused[r.blocked]++; };
-        // The storage ceiling (F2.6): each class's R2 copies at list price. `spend` follows the moves made; `projected`
-        // also counts dry runs (the moves the sweep would make), and the ceiling is held against it.
-        const spend = await hotSpend();
-        const projected = { ...spend };
+        // The storage ceiling (F2.6): each class's R2 copies at list price, held in exact aggregate bytes × tariff
+        // (BigInt) rather than accumulated dollar floats. `spendBytes` follows the moves made; `projectedBytes`
+        // also counts dry runs (the moves the sweep would make), and the ceiling is compared against it exactly.
+        const price = hotPrice();
+        const spendBytes = await hotBytes();
+        const projectedBytes = { ...spendBytes };
         const closed = new Set();
         out.constraints = { promote_gate: providers.placementGate('r2', 'online-hot'), refused: { provider: 0, budget: 0 }, hot_usd_per_month: {} };
         const room = (action, cls) => (spent[action][cls] || 0) < storagePolicy.budgetFor(cls)[action === 'promote' ? 'maxPromotionsPerSweep' : 'maxDemotionsPerSweep'];
+        const subtractBytes = (have, freed) => (have > freed ? have - freed : 0n);
         for (const { row, reason, class: cls, value_per_dollar: score, demand } of demote_) {
             if (!room('demote', cls)) continue;
             if (await inBackoff(row.id, 'demote')) { out.skipped_backoff++; continue; }
@@ -673,43 +753,49 @@ async function runSweep({ trigger = 'sweep', now = Date.now() } = {}) {
             tally(out, { ...r, action: 'demote' });
             blocked(r);
             if (spends(r, 'demote')) spent.demote[cls] = (spent.demote[cls] || 0) + 1;
-            // hotSpend() counted only present copies: a corrupt or pending one leaves the class's spend as it was.
+            // hotBytes() counted only present copies: a corrupt or pending one leaves the class's spend as it was.
             if (['done', 'dry_run'].includes(r.outcome) && row.r2_state === 'present') {
-                const freed = hotUsdPerMonth(row.r2_size_bytes ?? row.size_bytes);
-                projected[cls] = Math.max(0, projected[cls] - freed);
-                if (r.outcome === 'done') spend[cls] = Math.max(0, spend[cls] - freed);
+                const freed = bigBytes(row.r2_size_bytes ?? row.size_bytes);
+                projectedBytes[cls] = subtractBytes(projectedBytes[cls], freed);
+                if (r.outcome === 'done') spendBytes[cls] = subtractBytes(spendBytes[cls], freed);
             }
         }
 
         // Every eligible candidate is ranked (not a most-viewed prefix); the best SWEEP_KEEP are kept, so no class is crowded out of its budget.
-        const promote_ = picked.promote;
-        out.candidates.promote = promote_.length;
+        // Promotions are batch work (hash, upload, read back): they wait while the host says defer (jobs/headroom.js,
+        // off unless MEDIA_HEADROOM_CMD). Demotions above still run: they only end R2 copies the policy no longer wants.
+        const headroom = await require('../jobs/headroom').ask();
+        if (headroom.gate === 'on') out.headroom = { batch: headroom.batch, storage: headroom.storage, reasons: headroom.reasons };
+        const promote_ = headroom.batch === 'defer' ? [] : picked.promote;
+        out.candidates.promote = picked.promote.length;
+        if (headroom.batch === 'defer') out.deferred_promotions = picked.promote.length;
         for (const c of promote_) {
             const cls = c.class;
             if (!room('promote', cls) || closed.has(cls)) continue;
             if (await inBackoff(c.id, 'promote')) { out.skipped_backoff++; continue; }
             const residency = await residencyRefusal(c, cls, 'promote', now);
-            const cost = hotUsdPerMonth(c.size_bytes);
+            const copyBytes = bigBytes(c.size_bytes);
+            const cost = usdForBytes(copyBytes, price);
             const ceiling = storagePolicy.hotCeilingFor(cls);
-            const usd = projected[cls];
+            const usd = usdForBytes(projectedBytes[cls], price);
             const budget = { class: cls, usd_per_month: usd, copy_usd_per_month: cost, ceiling };
             // A zero ceiling closes the class even when R2's configured price is zero (every copy would then cost $0).
             const overBudget = ceiling === 0
                 ? `class ${cls} has maxHotUsdPerMonth $0 (media.storage_policy): it never promotes; the class promotes nothing more this sweep`
-                : ceiling != null && usd + cost > ceiling
-                    ? `class ${cls} R2 storage would reach ${fmtUsd(usd + cost)}/month (${fmtUsd(usd)} now + ${fmtUsd(cost)} for this copy) > maxHotUsdPerMonth ${fmtUsd(ceiling)} (media.storage_policy); the class promotes nothing more this sweep`
+                : ceiling != null && exceedsCeiling(projectedBytes[cls] + copyBytes, ceiling, price)
+                    ? `class ${cls} R2 storage would reach ${fmtUsd(usdForBytes(projectedBytes[cls] + copyBytes, price))}/month (${fmtUsd(usd)} now + ${fmtUsd(cost)} for this copy) > maxHotUsdPerMonth ${fmtUsd(ceiling)} (media.storage_policy); the class promotes nothing more this sweep`
                     : null;
             const r = await promote(c.id, { trigger, reason: promoteReason(c, settings, (spent.promote[cls] || 0) + 1), settings, now, residency, valuePerDollar: c.value_per_dollar,
-                demand: c.demand, budget, overBudget, pop: picked.source === 'pg' ? { unique_viewers: c.unique_viewers_7d, last_viewed_day: c.last_viewed_day } : undefined });
+                demand: c.demand, budget, overBudget, pop: picked.source === 'pg' ? { unique_viewers: c.unique_viewers_7d, last_viewed_day: c.last_viewed_day, days_viewed: c.days_viewed_7d } : c.pop });
             tally(out, { ...r, action: 'promote' });
             blocked(r);
             if (r.blocked === 'budget') closed.add(cls);
             if (spends(r, 'promote')) spent.promote[cls] = (spent.promote[cls] || 0) + 1;
-            if (['done', 'dry_run'].includes(r.outcome)) projected[cls] += cost;
-            if (r.outcome === 'done') spend[cls] += cost;
+            if (['done', 'dry_run'].includes(r.outcome)) projectedBytes[cls] += copyBytes;
+            if (r.outcome === 'done') spendBytes[cls] += copyBytes;
         }
         for (const cls of storagePolicy.CLASSES) {
-            out.constraints.hot_usd_per_month[cls] = { spend: spend[cls], projected: projected[cls], ceiling: storagePolicy.hotCeilingFor(cls) };
+            out.constraints.hot_usd_per_month[cls] = { spend: usdForBytes(spendBytes[cls], price), projected: usdForBytes(projectedBytes[cls], price), ceiling: storagePolicy.hotCeilingFor(cls) };
         }
 
         // Demand (F2.4): stage media.object.hot for objects over the hourly read threshold.
@@ -788,7 +874,8 @@ async function report({ appId = null, limit = 20 } = {}) {
         sweep: {
             last_run_at: sweepState.lastRunAt ? new Date(sweepState.lastRunAt).toISOString() : null,
             last_result: last ? { gate: last.gate, promoted: last.promoted, demoted: last.demoted, would_promote: last.would_promote, would_demote: last.would_demote,
-                refused: last.refused, failed: last.failed, error: last.error || null } : null,
+                refused: last.refused, failed: last.failed, deferred_promotions: last.deferred_promotions || 0, headroom: last.headroom || null,
+                error: last.error || null } : null,
         },
     };
 }

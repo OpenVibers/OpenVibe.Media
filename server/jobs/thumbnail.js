@@ -319,12 +319,13 @@ function isBlackName(url) {
 }
 
 function hasPicture(row) {
-    const url = String((row && row.thumbnail_url) || '');
-    if (!url) return false;
-    let name;
-    try { name = path.basename(new URL(url, 'http://media.invalid').pathname); } catch { name = path.basename(url); }
-    if (!name) return false;
-    try { return fs.existsSync(path.join(require('../thumbnails/thumbnail-service').THUMB_DIR, name)); } catch { return false; }
+    return require('../thumbnails/thumbnail-service').pictureState(row && row.thumbnail_url) === 'present';
+}
+
+/** The sweep leaves a stored picture alone unless its file is proven gone: a read that failed for another reason (an
+ *  I/O error, the folder unreadable for a moment) is not a missing picture, and remaking it would delete the old file. */
+function pictureUnreadable(row) {
+    return require('../thumbnails/thumbnail-service').pictureState(row && row.thumbnail_url) === 'unknown';
 }
 
 /** This item's latest thumbnail job (any status), for the due time. */
@@ -420,6 +421,7 @@ async function sweepKind(app, kind, { now, batch, minAgeMs }) {
         // A black picture is a missing one too, once (the owner, 12-05: openvibe.video's cards were black; their names end
         // in -000000, a frame from the black start of a stream still live). After one regeneration of the finished
         // recording, a black picture stays: that recording really is dark.
+        if (pictureUnreadable(row)) continue;
         const pic = hasPicture(row);
         const dark = pic && isBlackName(row.thumbnail_url);
         if (pic && !dark) continue;

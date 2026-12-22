@@ -730,7 +730,8 @@ it created and the jobs on objects it owns.
 
 **Worker.** In-process, polling every `MEDIA_JOBS_POLL_MS`, in three lanes: `light`
 (`MEDIA_JOBS_LIGHT_CONCURRENCY`, 2), `heavy` (`MEDIA_JOBS_HEAVY_CONCURRENCY`, 1; waits while a
-recording runs unless `MEDIA_JOBS_HEAVY_WHILE_RECORDING=1`) and `finalize`
+recording runs unless `MEDIA_JOBS_HEAVY_WHILE_RECORDING=1`, and while the host's headroom says defer when
+`MEDIA_HEADROOM_CMD` is set) and `finalize`
 (`MEDIA_JOBS_FINALIZE_CONCURRENCY`, 1; runs while recording, as the recorder's own finalize does). A running job holds a lease
 (`MEDIA_JOBS_LEASE_S`) renewed by a heartbeat; at start, jobs the previous process left `running` are
 requeued (or failed when out of attempts). Handlers checkpoint progress and resume from it.
@@ -910,6 +911,7 @@ Revision 1 sets nothing, so every key is its built-in default until a revision s
 | `active` | `false` | **the site-level activation gate.** Off: nothing moves (not through the sweep, not through a direct `promote()`/`demote()`); the sweep records what it would do as `dry_run` decisions |
 | `promoteMinUniqueViewers7d` | 500 | unique viewers over the last 7 UTC days to promote (1 to 10⁹) |
 | `promoteRecentAccessDays` | 3 | …and viewed within this many days, today included (1-30) |
+| `promoteMinDaysViewed` | 1 | …and viewed on at least this many distinct UTC days of those 7 (1-7): days with at least one viewer, from today − 6 through today (a zero count or a row dated after the sweep's day is not a viewed day). Sustained demand: above 1, a one-day burst (a single referrer spike, say) never promotes alone, and with Valkey demand an hour of reads promotes only when the daily counts show these days too. 1 adds nothing to the other thresholds. Each promotion decision records `inputs.days_viewed_7d`, the same counts the sweep chose it on |
 | `promoteMinSizeMb` / `promoteMaxSizeMb` | 16 / 4096 | size bounds: a small object is cheap to serve locally; the upper bound caps the bytes one promotion hashes and reads back |
 | `maxPromotionsPerSweep` | 3 | promotions (and dry runs) per sweep (0-100) |
 | `demoteIdleDays` | 14 | no viewer for this many days, and in R2 at least that long: demote (1-30) |
@@ -1009,6 +1011,7 @@ deleted object's R2 copy stays (so its purge waits) until the gate is on again.
 | `MEDIA_DURATION_RECONCILE_HOURS` | 0 | schedule `vod.duration.reconcile` per tenant this often (`0` = only on demand) |
 | `MEDIA_DURATION_RECONCILE_APPLY` / `_BATCH` | off / 25 | scheduled runs repair (`1`) or only report; VODs per scheduled run |
 | `MEDIA_JOBS_HEAVY_WHILE_RECORDING` | off | `1` lets split/remux run while a recording is being written |
+| `MEDIA_HEADROOM_CMD` / `_CACHE_S` | empty / 60 | a command (e.g. `ovhost headroom --json`) asked at most once per `_CACHE_S` before batch work: while its `batch` answer is `defer` (or it gives none) the heavy lane claims nothing and the tiering sweep promotes nothing; light, finalize, clips and playback never wait. Empty = never asked |
 | `MEDIA_JOBS_LEASE_S` | 120 | running-job lease (renewed by the heartbeat) |
 | `MEDIA_INVARIANT_SCAN_HOURS` | 24 | the size-invariant validator's schedule per tenant (`0` = on demand only) |
 | `MEDIA_JOBS_RETENTION_DAYS` | 30 | finished thumbnail jobs are pruned after this |

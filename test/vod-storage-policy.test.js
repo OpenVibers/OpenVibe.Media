@@ -22,8 +22,9 @@ const assert = require('assert');
     const disk = (usePct, freeGb, totalGb = 96) => ({ total: totalGb * GB, used: (totalGb - freeGb) * GB, available: freeGb * GB, usePct, mount: '/' });
 
     // ── Candidate selection: only rows with a real, non-quarantined local file ──
-    // The test already has a migrated Media fixture for the revisioned policies.
-    // Exercise the exact query against its actual VOD schema, not a second PostgreSQL instance.
+    // The test already has a migrated Media fixture for the revisioned policies (the runner's database,
+    // test/helpers/pg-preload.mjs — no second PostgreSQL/PGlite boots for this file).
+    // Exercise the exact query against its actual VOD schema, not a shadow table.
     const db = require('../server/db/database').getDb();
     const ins = db.prepare(`INSERT INTO vods (id, file_path, file_size, storage_provider, is_recording, health_status, created_at)
         OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?, ?, ?, datetime('now', '-2 days')) RETURNING id`);
