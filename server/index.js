@@ -399,6 +399,9 @@ const ready = (async () => {
             reads: broadcastService,
         }));
         extraTools.push(...require('./broadcasts/frame-tool').createFrameTools({ frames: frameService, reads: broadcastService, objects: require('./objects/model') }));
+        extraTools.push(require('./transcripts/mcp-tool').createTranscriptTranslationTool({
+            transcript: transcriptEnabled ? transcriptService : null,
+        }));
         app.use(broadcastReads.createRoutes({ verify: userAuthClient.verify, delegatedVerify: userAuthClient.verifyDelegated,
             origin: new URL(config.publicUrl).origin, enabled: broadcastReads.enabledBy(process.env),
             service: broadcastService, eventSecret, extraTools }));

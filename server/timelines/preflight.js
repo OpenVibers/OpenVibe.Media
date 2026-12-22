@@ -12,6 +12,10 @@ const OBJECT_ID = '(?:med_[0-9A-HJKMNP-TV-Z]{26}|(?:(?:live|stream)(?::|%3[Aa]))
 const EPOCH = 'e[a-f0-9]{32}';
 const ASSET = '(?:init(?:-[0-9]{1,6})?\\.mp4|(?:part|seg)-[0-9]{1,16}\\.m4s)';
 const MARKER = '[A-Za-z0-9][A-Za-z0-9_-]{0,127}';
+const CLIP_MOUNTS = '(?:\\/v1|\\/api\\/v1)\\/clips';
+const CLIP_ID = 'med_[0-9A-HJKMNP-TV-Z]{26}';
+const CLIP_ROOT = new RegExp(`^${CLIP_MOUNTS}\\/?$`);
+const CLIP_ITEM = new RegExp(`^${CLIP_MOUNTS}\\/${CLIP_ID}\\/?$`);
 const SNAPSHOT = new RegExp(`^${MOUNTS}/${OBJECT_ID}\\/?$`);
 const ENDPOINTS = [
     { re: new RegExp(`^${MOUNTS}/${OBJECT_ID}/(?:hls\\.m3u8|storyboard\\.vtt|sprite\\.jpg|at)\\/?$`), methods: ['GET', 'HEAD'] },
@@ -21,6 +25,8 @@ const ENDPOINTS = [
 
 function timelineEndpointMethods(pathname) {
     const path = String(pathname || '');
+    if (CLIP_ROOT.test(path)) return ['POST'];
+    if (CLIP_ITEM.test(path)) return ['GET'];
     if (SNAPSHOT.test(path)) return ['GET', 'HEAD'];
     for (const endpoint of ENDPOINTS) {
         if (endpoint.re.test(path)) return endpoint.methods;

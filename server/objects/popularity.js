@@ -155,15 +155,17 @@ async function rotate({ now = Date.now() } = {}) {
 /**
  * Unique viewers over the last `days` UTC days (today included), per object: Map(object_id → { unique_viewers,
  * last_viewed_day, last_viewed_at, days_viewed }). `ids` narrows it (else every object with a view in the window).
+ * The window is exact and inclusive: windowStart(today, days) through today, never a later day's row (a count
+ * dated after `now` is not evidence yet). Only days with viewers count: a zero row is not a viewed day.
  */
 async function stats({ ids = null, days = WINDOW_DAYS, now = Date.now() } = {}) {
-    const since = windowStart(dayOf(now), days);
+    const today = dayOf(now);
     const list = ids == null ? null : [].concat(ids).filter(Boolean);
     if (list && !list.length) return new Map();
-    const rows = await db.all(`SELECT object_id, SUM(unique_viewers)::bigint AS viewers, MAX(day) AS last_day, MAX(last_viewed_at) AS last_at, COUNT(*) AS days
-                         FROM media_object_views_daily WHERE day >= ?${list ? ` AND object_id IN (${list.map(() => '?').join(',')})` : ''}
-                         GROUP BY object_id`, [since, ...(list || [])]);
-    return new Map(rows.map((r) => [r.object_id, { unique_viewers: r.viewers, last_viewed_day: r.last_day, last_viewed_at: r.last_at, days_viewed: r.days }]));
+    const rows = await db.all(`SELECT object_id, SUM(unique_viewers)::bigint AS viewers, MAX(day) AS last_day, MAX(last_viewed_at) AS last_at, COUNT(DISTINCT day) AS days
+                         FROM media_object_views_daily WHERE day >= ? AND day <= ? AND unique_viewers > 0${list ? ` AND object_id IN (${list.map(() => '?').join(',')})` : ''}
+                         GROUP BY object_id`, [windowStart(today, days), today, ...(list || [])]);
+    return new Map(rows.map((r) => [r.object_id, { unique_viewers: r.viewers, last_viewed_day: r.last_day, last_viewed_at: r.last_at, days_viewed: Number(r.days) || 0 }]));
 }
 
 /** The last day anyone viewed the object (in the kept counts), or null. */

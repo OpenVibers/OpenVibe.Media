@@ -19,6 +19,7 @@
 
 const path = require('path');
 const fs = require('fs');
+const { pipeFile } = require('../objects/pipe-file');
 const { spawn } = require('child_process');
 const config = require('../config');
 const db = require('../db/database');
@@ -405,11 +406,7 @@ const variants = () => _variants || (_variants = require('./variants').createVar
 /** Stream one file with the thumbnail headers. */
 function sendFile(res, filePath, size, contentType, cacheControl) {
     res.writeHead(200, { 'Content-Type': contentType, 'Content-Length': size, 'Cache-Control': cacheControl, 'X-Robots-Tag': 'noindex' });
-    const stream = fs.createReadStream(filePath);
-    const done = () => { try { stream.destroy(); } catch { /* */ } };
-    res.on('close', done); res.on('finish', done); res.on('error', done);
-    stream.on('error', () => { try { res.destroy(); } catch { /* */ } });
-    stream.pipe(res);
+    pipeFile(res, filePath);
 }
 
 // A recording's or clip's thumbnail is named for it (vod-<id>-<time>.jpg, clip-<id>-<time>.jpg). Once the item is deleted
