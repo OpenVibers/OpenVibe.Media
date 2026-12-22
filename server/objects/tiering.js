@@ -141,9 +141,11 @@ function r2KeyFor(obj, canon) {
 /** The class a canonical copy serves: the Media host's disk is the regional cache, a remote provider the online canonical. */
 const canonicalClass = (provider) => (provider === 'local' ? 'regional-cache' : 'online-canonical');
 
-/** R2 Standard's list price of keeping `bytes` for a month (media.cost_tiers). */
+/** R2 Standard's list price of keeping `bytes` for a month (media.cost_tiers; decimal GB = 1e9 bytes). */
 function hotUsdPerMonth(bytes) {
-    return (Number(bytes) || 0) / value.GB * (Number(costTiers.settings().r2.standard.storagePerGbMonth) || 0);
+    const n = Number(bytes);
+    const size = Number.isFinite(n) && n > 0 ? n : 0;
+    return size / value.GB * (Number(costTiers.settings().r2.standard.storagePerGbMonth) || 0);
 }
 
 const fmtUsd = (v) => `$${Number(Number(v).toPrecision(4))}`;

@@ -735,7 +735,7 @@ const crypto = require('crypto');
         // The ceiling: room for one more 4 KB video copy; the first in line takes it, the next is refused and closes the class.
         const spend0 = (await tiering.hotSpend()).video;
         const one = tiering.hotUsdPerMonth(4096);
-        assert.ok(one > 0 && Math.abs(one - 4096 / 1073741824 * 0.015) < 1e-15, `R2 Standard list price of 4 KB a month: ${one}`);
+        assert.ok(one > 0 && Math.abs(one - 4096 / 1000000000 * 0.015) < 1e-15, `R2 Standard list price of 4 KB a month: ${one}`);
         const ceiling = spend0 + one * 1.5;
         await sp.set({ classes: { video: { maxPromotionsPerSweep: 3, maxHotUsdPerMonth: ceiling } } }, { reason: 'test: a video storage ceiling' });
         const gD = [await addObject({ mime: 'video/mp4' }), await addObject({ mime: 'video/mp4' }), await addObject({ mime: 'video/mp4' })];
