@@ -34,6 +34,7 @@ const sharp = require('sharp');
     app.put('/api/v2/:app/objects/:id/content', ...objectRoutes.contentHandlers);
     app.use(express.json());
     app.use('/api/v2/:app/objects', objectRoutes);
+    app.use('/o', objectRoutes.publicRouter);
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -81,15 +82,282 @@ const sharp = require('sharp');
         const original = await sharp(`${loc.key}.original`).metadata();
         assert.deepStrictEqual([original.width, original.height], [30, 20]);
 
-        // A second quarter turn accumulates, and the kept original is still the first one.
-        r = await call('POST', `/api/v2/media-hub/objects/${id}/rotate`, { headers: { 'X-OV-Subject': SUBJECT }, body: { degrees: 90 } });
+        // A second quarter turn accumulates on a new committed generation, and the kept original is still the first one.
+        r = await call('POST', `/api/v2/media-hub/objects/${id}/rotate`, { headers: { 'X-OV-Subject': SUBJECT, 'Idempotency-Key': 'rotate-op-1' }, body: { degrees: 90 } });
         assert.strictEqual(r.status, 200, r.text);
         assert.strictEqual(r.body.rotation, 180);
         assert.strictEqual(r.body.metadata.rotation_audit.length, 2);
-        const twice = await sharp(loc.key).metadata();
+        const loc2 = (await model.listLocations(id)).find((l) => l.provider === 'local');
+        assert.notStrictEqual(loc2.key, loc.key, 'a committed turn switches to a new immutable generation file');
+        const twice = await sharp(loc2.key).metadata();
         assert.deepStrictEqual([twice.width, twice.height], [30, 20]);
-        assert.strictEqual((await sharp(`${loc.key}.original`).metadata()).width, 30);
-        console.log('image rotate: owner term only, pixels turned, original kept, audit recorded');
+        assert.strictEqual((await sharp(`${loc2.key}.original`).metadata()).width, 30);
+        // Replaying with the same Idempotency-Key does not turn or audit the picture again.
+        r = await call('POST', `/api/v2/media-hub/objects/${id}/rotate`, { headers: { 'X-OV-Subject': SUBJECT, 'Idempotency-Key': 'rotate-op-1' }, body: { degrees: 90 } });
+        assert.strictEqual(r.status, 200, r.text);
+        assert.strictEqual(r.body.rotation, 180, 'idempotent replay changes nothing');
+        assert.strictEqual(r.body.metadata.rotation_audit.length, 2);
+        assert.strictEqual((await model.listLocations(id)).find((l) => l.provider === 'local').key, loc2.key);
+        await model.updateObject(id, { visibility: 'public' });
+        const publicPixels = async () => {
+            const res = await fetch(`${base}/o/${id}`);
+            assert.strictEqual(res.status, 200);
+            const meta = await sharp(Buffer.from(await res.arrayBuffer())).metadata();
+            return [meta.width, meta.height];
+        };
+        assert.deepStrictEqual(await publicPixels(), [30, 20], 'public read serves the committed generation');
+
+        // Rolled-back and unknown outcomes: an uncommitted generation file is never served to the public.
+        const failingUpsert = model.upsertLocation;
+        const realPrepare = db.getDb().prepare;
+        let verifyFails = false;
+        db.getDb().prepare = (sql) => {
+            if (verifyFails && /SELECT operation_id, object_id, content_hash, size_bytes, rotation\s+FROM media_image_turn_receipts/.test(String(sql))) {
+                throw new Error('synthetic receipt verification outage');
+            }
+            return realPrepare(sql);
+        };
+        model.upsertLocation = async (oid, data) => {
+            if (oid === id) throw new Error('synthetic location write failure');
+            return failingUpsert(oid, data);
+        };
+        try {
+            r = await call('POST', `/api/v2/media-hub/objects/${id}/rotate`, { headers: { 'X-OV-Subject': SUBJECT }, body: { degrees: 90 } });
+            assert.strictEqual(r.status, 422, 'failed turn is refused');
+            assert.deepStrictEqual(await publicPixels(), [30, 20], 'a rolled-back turn still serves the prior committed generation');
+            assert.strictEqual((await model.listLocations(id)).find((l) => l.provider === 'local').key, loc2.key);
+            let mdAfter = model.parseJson((await model.getObject(id)).metadata, {});
+            assert.deepStrictEqual([mdAfter.rotation, mdAfter.rotation_audit.length], [180, 2]);
+            // Commit confirmation unavailable: both files may remain, public reads still follow the committed location.
+            verifyFails = true;
+            r = await call('POST', `/api/v2/media-hub/objects/${id}/rotate`, { headers: { 'X-OV-Subject': SUBJECT }, body: { degrees: 90 } });
+            assert.strictEqual(r.status, 422, 'unknown commit outcome reports failure for a retry');
+            assert.deepStrictEqual(await publicPixels(), [30, 20], 'an unknown outcome serves only the committed generation');
+            mdAfter = model.parseJson((await model.getObject(id)).metadata, {});
+            assert.deepStrictEqual([mdAfter.rotation, mdAfter.rotation_audit.length], [180, 2]);
+            assert.strictEqual((await model.listLocations(id)).find((l) => l.provider === 'local').key, loc2.key);
+        } finally {
+            model.upsertLocation = failingUpsert;
+            db.getDb().prepare = realPrepare;
+        }
+
+        const picture = async () => {
+            let res = await call('POST', '/api/v2/media-hub/objects', { headers: { 'X-OV-Subject': SUBJECT }, body: { kind: 'file', mime_type: 'image/jpeg', size_bytes: file.length, filename: 'p.jpg', visibility: 'public', content_hash: sha(file) } });
+            assert.strictEqual(res.status, 201, res.text);
+            const pid = res.body.id;
+            res = await call('PUT', `${base}/api/v2/media-hub/objects/${pid}/content`, { bearer: 'mh-key', headers: { 'Content-Type': 'application/octet-stream' }, raw: file });
+            assert.strictEqual(res.status, 200, res.text);
+            res = await call('POST', `/api/v2/media-hub/objects/${pid}/complete`, { headers: { 'X-OV-Subject': SUBJECT }, body: {} });
+            assert.strictEqual(res.status, 200, res.text);
+            return pid;
+        };
+        const turn = (pid, headers = {}, body = { degrees: 90 }) => call('POST', `/api/v2/media-hub/objects/${pid}/rotate`, { headers: { 'X-OV-Subject': SUBJECT, ...headers }, body });
+        const localKeyOf = async (pid) => (await model.listLocations(pid)).find((l) => l.provider === 'local').key;
+        const rowOf = async (pid) => { const o = await model.getObject(pid); return { o, md: model.parseJson(o.metadata, {}) }; };
+        const pixelsOf = async (pid) => {
+            const res = await fetch(`${base}/o/${pid}`);
+            assert.strictEqual(res.status, 200);
+            const meta = await sharp(Buffer.from(await res.arrayBuffer())).metadata();
+            return [meta.width, meta.height];
+        };
+        const raw = db.getDb();
+        const { familyFiles, rootOf } = require('../server/images/generations');
+
+        // Generation names stay one turn segment past the root: ordinary turns never run into the file name limit.
+        {
+            const pid = await picture();
+            const lengths = new Set();
+            for (let n = 1; n <= 8; n++) {
+                const res = await turn(pid);
+                assert.strictEqual(res.status, 200, `ordinary turn ${n}: ${res.text}`);
+                assert.strictEqual(res.body.rotation, (n * 90) % 360);
+                lengths.add(path.basename(await localKeyOf(pid)).length);
+            }
+            assert.strictEqual(lengths.size, 1, 'every generation name has the same length');
+            assert.deepStrictEqual(await pixelsOf(pid), [30, 20], 'eight quarter turns are upright again');
+            assert.strictEqual((await rowOf(pid)).md.rotation_audit.length, 8);
+        }
+        console.log('image rotate: generation names do not grow; eight ordinary turns succeed');
+
+        // A client that names the picture its click was made on (If-Match / expected_content_hash) gets one turn per
+        // click: a retry after a lost reply is answered from the receipt, a new click on the turned picture turns again,
+        // and a click on a picture that has changed since is refused.
+        {
+            const pid = await picture();
+            const h0 = (await rowOf(pid)).o.content_hash;
+            let res = await turn(pid, { 'If-Match': `"${h0}"` });
+            assert.strictEqual(res.status, 200, res.text);
+            assert.strictEqual(res.body.rotation, 90);
+            const h1 = res.body.content_hash;
+            const keyAfterFirst = await localKeyOf(pid);
+            res = await turn(pid, { 'If-Match': `"${h0}"` });
+            assert.strictEqual(res.status, 200, 'a retry of the same click answers success');
+            assert.strictEqual(res.body.rotation, 90, 'a retry does not turn the picture again');
+            assert.strictEqual(res.body.metadata.rotation_audit.length, 1, 'a retry adds no audit entry');
+            assert.strictEqual(await localKeyOf(pid), keyAfterFirst);
+            res = await turn(pid, {}, { degrees: 90, expected_content_hash: h0 });
+            assert.deepStrictEqual([res.status, res.body.rotation, res.body.metadata.rotation_audit.length], [200, 90, 1], 'the body form is the same click');
+            res = await turn(pid, { 'If-Match': h1 });
+            assert.strictEqual(res.status, 200, res.text);
+            assert.deepStrictEqual([res.body.rotation, res.body.metadata.rotation_audit.length], [180, 2], 'a new click on the turned picture turns it');
+            res = await turn(pid, { 'If-Match': h0 }, { degrees: 180 });
+            assert.deepStrictEqual([res.status, res.body.code], [412, 'media.rotate.stale'], 'a click on an older picture is stale');
+            res = await turn(pid, { 'If-Match': 'not-a-hash' });
+            assert.deepStrictEqual([res.status, res.body.code], [400, 'media.rotate.invalid']);
+            assert.deepStrictEqual([(await rowOf(pid)).md.rotation, (await rowOf(pid)).md.rotation_audit.length], [180, 2]);
+        }
+        console.log('image rotate: If-Match tells a retry from a new click');
+
+        // An uncertain COMMIT (the connection drops while PostgreSQL is still committing): a read on another
+        // connection would not see the commit yet, so the outcome is settled under the object's row lock before any
+        // file is removed. The committed JPEG stays, the turn reports success, and later turns work.
+        {
+            const pid = await picture();
+            const realTx = raw.tx;
+            const realPrepare = raw.prepare;
+            let openGate = null;
+            let pending = null;
+            let armed = true;
+            let settleFails = false;
+            raw.tx = (callback, opts) => {
+                const outer = !raw.inTransaction();
+                if (outer && armed) {
+                    armed = false;
+                    let workEnded;
+                    const ended = new Promise((resolve, reject) => { workEnded = { resolve, reject }; });
+                    const gate = new Promise((resolve) => { openGate = resolve; });
+                    pending = realTx(async (t) => {
+                        let out;
+                        try { out = await callback(t); } catch (err) { workEnded.reject(err); throw err; }
+                        workEnded.resolve();
+                        await gate;
+                        return out;
+                    }, opts);
+                    pending.catch(() => {});
+                    return ended.then(() => { throw new Error('synthetic connection lost during COMMIT'); });
+                }
+                if (outer && openGate) {
+                    if (settleFails) return Promise.reject(new Error('synthetic database unavailable'));
+                    // The row lock waits for the in-flight commit to finish.
+                    const open = openGate;
+                    openGate = null;
+                    open();
+                    return pending.then(() => realTx(callback, opts));
+                }
+                return realTx(callback, opts);
+            };
+            raw.prepare = (sql) => {
+                if (openGate && /SELECT operation_id, object_id, content_hash, size_bytes, rotation\s+FROM media_image_turn_receipts/.test(String(sql))) {
+                    // A read on another connection before the in-flight COMMIT lands sees no receipt yet.
+                    const open = openGate;
+                    openGate = null;
+                    return { get: async () => { open(); return undefined; }, all: async () => { open(); return []; }, run: async () => { open(); return {}; } };
+                }
+                return realPrepare(sql);
+            };
+            let res;
+            try {
+                res = await turn(pid);
+                await pending;
+            } finally {
+                raw.tx = realTx;
+                raw.prepare = realPrepare;
+            }
+            let { o, md } = await rowOf(pid);
+            assert.strictEqual(md.rotation, 90, 'the turn committed');
+            let key = await localKeyOf(pid);
+            assert.ok(fs.existsSync(key), 'the committed generation file was not removed before its commit was settled');
+            assert.strictEqual(sha(fs.readFileSync(key)), o.content_hash);
+            assert.strictEqual(res.status, 200, `a settled commit reports success: ${res.text}`);
+            assert.strictEqual(res.body.rotation, 90);
+            assert.deepStrictEqual(await pixelsOf(pid), [20, 30]);
+            // A later turn starts from that committed generation.
+            res = await turn(pid);
+            assert.strictEqual(res.status, 200, `a later turn works: ${res.text}`);
+            assert.strictEqual(res.body.rotation, 180);
+
+            // Settling unavailable: every file stays, whichever way the commit went, and later turns still work.
+            armed = true;
+            settleFails = true;
+            raw.tx = (callback, opts) => {
+                const outer = !raw.inTransaction();
+                if (outer && armed) {
+                    armed = false;
+                    let workEnded;
+                    const ended = new Promise((resolve, reject) => { workEnded = { resolve, reject }; });
+                    const gate = new Promise((resolve) => { openGate = resolve; });
+                    pending = realTx(async (t) => {
+                        const out = await callback(t);
+                        workEnded.resolve();
+                        await gate;
+                        return out;
+                    }, opts);
+                    pending.catch(() => {});
+                    return ended.then(() => { throw new Error('synthetic connection lost during COMMIT'); });
+                }
+                if (outer && openGate) return Promise.reject(new Error('synthetic database unavailable'));
+                return realTx(callback, opts);
+            };
+            raw.prepare = (sql) => {
+                if (openGate && /SELECT operation_id, object_id, content_hash, size_bytes, rotation\s+FROM media_image_turn_receipts/.test(String(sql))) {
+                    return { get: async () => { throw new Error('synthetic database unavailable'); } };
+                }
+                return realPrepare(sql);
+            };
+            try {
+                res = await turn(pid);
+                assert.deepStrictEqual([res.status, res.body.code], [422, 'media.rotate.failed'], 'an unsettled outcome is reported for a retry');
+                const open = openGate;
+                openGate = null;
+                if (open) open();
+                await pending;
+            } finally {
+                raw.tx = realTx;
+                raw.prepare = realPrepare;
+            }
+            ({ o, md } = await rowOf(pid));
+            assert.strictEqual(md.rotation, 270, 'the unsettled turn committed after all');
+            key = await localKeyOf(pid);
+            assert.ok(fs.existsSync(key), 'an unsettled outcome keeps the generation file');
+            assert.strictEqual(sha(fs.readFileSync(key)), o.content_hash);
+            res = await turn(pid);
+            assert.deepStrictEqual([res.status, res.body.rotation], [200, 0], 'a later turn after an unsettled one works');
+            assert.deepStrictEqual(await pixelsOf(pid), [30, 20]);
+        }
+        console.log('image rotate: an uncertain commit keeps its JPEG until it is settled');
+
+        // Purge erases every generation of a turned picture: retired generations, original links, an interrupted
+        // turn's staging and the subject-bearing receipts, but not a file another object still points at.
+        {
+            const pid = await picture();
+            for (let n = 0; n < 3; n++) assert.strictEqual((await turn(pid)).status, 200);
+            const current = await localKeyOf(pid);
+            const rootKey = rootOf(current);
+            const receipts = await raw.prepare('SELECT old_key, new_key FROM media_image_turn_receipts WHERE object_id = ? ORDER BY created_at').all(pid);
+            assert.strictEqual(receipts.length, 3);
+            // An interrupted turn whose outcome could not be settled left its generation and staging behind.
+            const stray = rootKey + '.turn-00000000-0000-4000-8000-000000000000';
+            fs.writeFileSync(stray, 'x');
+            fs.writeFileSync(`${stray}.original`, 'x');
+            fs.writeFileSync(path.join(path.dirname(stray), `.${path.basename(stray)}.tmp`), 'x');
+            // Another object still points at one retired generation: that file is an active reference.
+            const other = await picture();
+            const shared = receipts[1].old_key;
+            await raw.prepare("UPDATE media_locations SET key = ? WHERE object_id = ? AND provider = 'local'").run(shared, other);
+            const before = familyFiles(rootKey);
+            assert.ok(before.length >= 10, `generations, originals and staging are on disk (${before.length})`);
+            await model.softDelete(await model.getObject(pid));
+            assert.strictEqual(await model.purgeOne(await model.getObject(pid)), true, 'purge reports success');
+            assert.deepStrictEqual(familyFiles(rootKey), [shared], 'every generation file is erased except the active reference');
+            assert.ok(fs.existsSync(shared));
+            const left = await raw.prepare('SELECT count(*)::int AS n FROM media_image_turn_receipts WHERE object_id = ?').get(pid);
+            assert.strictEqual(left.n, 0, 'the subject-bearing receipts are erased');
+            assert.strictEqual((await model.listLocations(pid)).length, 0);
+            assert.ok(model.parseJson((await model.getObject(pid)).metadata, {}).purged_at);
+        }
+        console.log('image rotate: purge erases every retired generation and receipt, keeping active references');
+
+        console.log('image rotate: owner term only, pixels turned, original kept, audit recorded, committed generations only');
     } finally {
         await new Promise((r) => server.close(r));
         await db.close().catch(() => {});

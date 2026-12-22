@@ -14,6 +14,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { pipeFile } = require('../objects/pipe-file');
 const config = require('../config');
 const db = require('../db/database');
 
@@ -109,11 +110,7 @@ async function servePreview(req, res) {
     res.status(range ? 206 : 200);
     res.set('Content-Length', String(end - start + 1));
     if (range) res.set('Content-Range', `bytes ${start}-${end}/${stat.size}`);
-    const stream = fs.createReadStream(file, { start, end });
-    const done = () => { try { stream.destroy(); } catch { /* */ } };
-    res.on('close', done); res.on('finish', done); res.on('error', done);
-    stream.on('error', () => { try { res.destroy(); } catch { /* */ } });
-    stream.pipe(res);
+    pipeFile(res, file, { start, end });
 }
 
 module.exports = {

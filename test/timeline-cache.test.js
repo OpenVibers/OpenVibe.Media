@@ -111,7 +111,9 @@ const { EventEmitter } = require('events');
         storage.presignGet = async () => 'https://durable.invalid/chunk';
         global.fetch = async (_url, opts) => {
             const m = /^bytes=(\d+)-(\d+)$/.exec(opts.headers.range);
-            return new Response(packed.subarray(Number(m[1]), Number(m[2]) + 1), { status: 206 });
+            return new Response(packed.subarray(Number(m[1]), Number(m[2]) + 1), {
+                status: 206, headers: { 'Content-Range': `bytes ${m[1]}-${m[2]}/${packed.length}` },
+            });
         };
         try {
             const req = new EventEmitter();
@@ -137,7 +139,9 @@ const { EventEmitter } = require('events');
         storage.presignGet = async () => 'https://r2.invalid/init';
         global.fetch = async (_url, opts) => {
             const m = /^bytes=(\d+)-(\d+)$/.exec(opts.headers.range);
-            return new Response(initBytes.subarray(Number(m[1]), Number(m[2]) + 1), { status: 206 });
+            return new Response(initBytes.subarray(Number(m[1]), Number(m[2]) + 1), {
+                status: 206, headers: { 'Content-Range': `bytes ${m[1]}-${m[2]}/${initBytes.length}` },
+            });
         };
         try {
             const req = new EventEmitter();
@@ -152,6 +156,8 @@ const { EventEmitter } = require('events');
         } finally {
             storage.headObject = realHead;
             router.route = realRoute;
+            storage.presignGet = realPresign;
+            global.fetch = realFetch;
         }
         assert.strictEqual(fs.existsSync(only), true);
         console.log('timeline cache: oldest verified copies and packed range evicted; sole copy retained');

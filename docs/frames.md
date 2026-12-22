@@ -14,7 +14,7 @@ same current access, source policy, generation and revocation rules as playback.
 
 `at_ms` is a required nonnegative safe integer; `format` is `webp`, `jpeg`/`jpg` or `avif`. Invalid arguments
 answer `400 frames.invalid_request`; an out-of-range or undecodable moment answers `404 frames.not_available`; a
-missing source answers `410 frames.vod_gone` unless the retained cached frame still exists; a full rebuild queue
+missing source answers `410 frames.vod_gone` unless the exact retained cached frame still exists (the durable index keeps built elapsed times addressable after source removal/restart); a full rebuild queue
 answers `429 frames.busy` with `Retry-After`. Responses are `private, no-store`.
 
 Every metadata, image, strip and asset read rechecks current object access and the current source generation. Assets
@@ -23,7 +23,8 @@ serve completed video objects only: active live timeline recordings return the i
 live timeline frame handler is mounted after them, and live DVR asset leaves (`[fs]-<40 hex>.webp`) are likewise not
 answered; live hover previews are not available on these routes yet. The cache is bounded in memory, disk size and
 disk entry count, prunes oldest entries first, and coalesces duplicate rebuild probes; there is no durable
-pre-sampling job.
+pre-sampling job. Every ten minutes the service erases the cached frames, variants and retained index of each object
+that is deleted, has no row, or sits under the wrong tenant; a restored object rebuilds its frames on demand.
 
 The SDK's deployed frame surface is `sdk.frames(objectId).at()`, `.strip()` and `.search()` (the routes above),
 documented in `docs/on-demand-frames.md` and `docs/frame-search.md`. The Media MCP server also exposes read-only
