@@ -12,17 +12,27 @@ const listSchema = { type: 'object', additionalProperties: false, properties: {
 const idSchema = { type: 'object', additionalProperties: false, required: ['object_id'], properties: {
     object_id: { type: 'string', pattern: OBJECT.source },
 } };
+const positionSchema = { type: 'object', additionalProperties: false, required: ['object_id', 'at_ms'], properties: {
+    object_id: { type: 'string', pattern: OBJECT.source },
+    at_ms: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+} };
 const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const eventsSchema = { type: 'object', additionalProperties: false, required: ['object_id'], properties: {
     object_id: { type: 'string', pattern: OBJECT.source },
     limit: { type: 'integer', minimum: 1, maximum: 100 },
     cursor: { type: 'string', pattern: '^[A-Za-z0-9._~-]{8,512}$' },
 } };
+const mergeDryRunSchema = { type: 'object', additionalProperties: false, properties: {
+    days: { type: 'integer', minimum: 1, maximum: 90 },
+    gap_minutes: { type: 'integer', minimum: 1, maximum: 120 },
+} };
 const baseTools = [
     ['list', 'List your canonical broadcasts, newest object ID first.', listSchema],
     ['get', 'Read one of your canonical broadcast snapshots.', idSchema],
     ['parts', 'Read sealed parts and verified gaps of one of your broadcasts.', idSchema],
     ['health', 'Read interruption count, length and causes for one of your broadcasts.', idSchema],
+    ['position', 'Find which sealed part or gap an elapsed moment of one of your broadcasts falls in, and where playback resumes.', positionSchema],
+    ['merge_dry_run', 'Preview which of your recent broadcasts would merge inside the continuity gap window, without changing anything.', mergeDryRunSchema],
 ];
 const eventsTool = ['events', 'Read the verified part-boundary and gap event page of one of your broadcasts.', eventsSchema];
 const own = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
@@ -35,6 +45,14 @@ function eventQuery(q = {}) {
         out.limit = typeof q.limit === 'string' && /^\d{1,3}$/.test(q.limit) ? Number(q.limit) : NaN;
     }
     if (Object.prototype.hasOwnProperty.call(q, 'cursor')) out.cursor = typeof q.cursor === 'string' ? q.cursor : '';
+    return out;
+}
+
+function mergeQuery(q = {}) {
+    const out = {};
+    for (const key of ['days', 'gap_minutes']) if (own(q, key)) {
+        out[key] = typeof q[key] === 'string' && /^\d{1,3}$/.test(q[key]) ? Number(q[key]) : NaN;
+    }
     return out;
 }
 
@@ -111,12 +129,13 @@ function createRoutes({ verify, delegatedVerify = null, service, origin, enabled
         }
         return subject;
     };
-    const operation = (fn) => async (req, res) => {
+    const operation = (fn, badDetail = 'Invalid page') => async (req, res) => {
         try {
             res.json(await fn(req, req.broadcastOwner));
         } catch (err) {
             if (err?.status === 404) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Broadcast not found' });
-            if (err?.status === 400) return http.sendProblem(res, 400, 'invalid.request', { detail: 'Invalid page' });
+            if (err?.status === 400) return http.sendProblem(res, 400, 'invalid.request', {
+                detail: err.message === 'Invalid position' ? 'Invalid position' : badDetail });
             return http.sendProblem(res, 503, 'broadcast.unavailable', { detail: 'Verified broadcast data is unavailable' });
         }
     };
@@ -125,9 +144,12 @@ function createRoutes({ verify, delegatedVerify = null, service, origin, enabled
             typeof req.query.limit === 'string' && /^\d{1,2}$/.test(req.query.limit) ? Number(req.query.limit) : NaN),
         before: req.query.before,
     })));
+    routes.get('/merge-dry-run', owner, operation((req, actor) => reads.mergeDryRun(actor, mergeQuery(req.query)), 'Invalid merge dry-run query'));
     routes.get('/:objectId', owner, operation((req, actor) => reads.get(actor, req.params.objectId)));
     routes.get('/:objectId/parts', owner, operation((req, actor) => reads.parts(actor, req.params.objectId)));
     routes.get('/:objectId/health', owner, operation((req, actor) => reads.health(actor, req.params.objectId)));
+    routes.get('/:objectId/position', owner, operation((req, actor) => reads.position(actor, req.params.objectId,
+        typeof req.query.at_ms === 'string' && /^\d{1,15}$/.test(req.query.at_ms) ? Number(req.query.at_ms) : NaN)));
     routes.get('/:objectId/events', owner, operation((req, actor) => reads.events(actor, req.params.objectId, eventQuery(req.query))));
     // The timeline event twin from the same contract (docs/broadcast-owner-reads.md): a timeline object that is a
     // broadcast answers the same verified events, with the same owner token and cursor. The timeline router has no
@@ -193,7 +215,9 @@ function createRoutes({ verify, delegatedVerify = null, service, origin, enabled
                     : name === 'media.broadcast.get' ? await reads.get(actor, args.object_id)
                         : name === 'media.broadcast.events' ? await reads.events(actor, args.object_id, query)
                             : name === 'media.broadcast.health' ? await reads.health(actor, args.object_id)
-                            : await reads.parts(actor, args.object_id);
+                                : name === 'media.broadcast.position' ? await reads.position(actor, args.object_id, args.at_ms)
+                                    : name === 'media.broadcast.merge_dry_run' ? await reads.mergeDryRun(actor, args)
+                                        : await reads.parts(actor, args.object_id);
             const cleanup = result && typeof result.release === 'function' ? result.release.bind(result) : null;
             let cleaned = false;
             const finish = () => { if (cleaned) return; cleaned = true; try { cleanup(); } catch { /* best effort */ } };

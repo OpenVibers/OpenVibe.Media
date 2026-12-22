@@ -163,6 +163,10 @@ const config = {
         playbackConcurrency: Math.max(1, intEnv('MEDIA_JOBS_PLAYBACK_CONCURRENCY', 1)),   // attachment.playback (the composer's web copy)
         // Heavy jobs wait while a recording is running (as the health job does), unless this is on.
         heavyWhileRecording: ['1', 'true', 'on'].includes(String(process.env.MEDIA_JOBS_HEAVY_WHILE_RECORDING || '').toLowerCase()),
+        // Ask the host before batch work (server/jobs/headroom.js): e.g. `ovhost headroom --json`. Empty (default) = never
+        // ask, batch work runs as before. On, the heavy lane and the tiering sweep's R2 promotions wait while it says defer.
+        headroomCmd: String(process.env.MEDIA_HEADROOM_CMD || '').trim(),
+        headroomCacheS: Math.max(10, intEnv('MEDIA_HEADROOM_CACHE_S', 60)),
         leaseS: Math.max(30, intEnv('MEDIA_JOBS_LEASE_S', 120)),
         // The size-invariant validator runs this often (hours; 0 = only on demand). It proposes jobs, never runs them.
         invariantScanHours: intEnv('MEDIA_INVARIANT_SCAN_HOURS', 24),
