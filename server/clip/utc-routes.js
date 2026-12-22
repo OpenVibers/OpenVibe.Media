@@ -22,6 +22,7 @@ function createUtcClipRouter({ service, authenticate }) {
         res.set('Access-Control-Allow-Methods', `${methods}, OPTIONS`);
         res.set('Access-Control-Allow-Headers', headers);
         res.set('Access-Control-Max-Age', '600');
+        res.set('Vary', 'Access-Control-Request-Method, Access-Control-Request-Headers');
         return res.status(204).end();
     };
     router.options('/', preflight('POST', 'Accept, Authorization, Content-Type, Idempotency-Key, X-OpenVibe-Request-Id, traceparent'));

@@ -51,6 +51,8 @@ const { isTimelinePreflight, timelineEndpointMethods } = require('../server/time
             assert.match(create.headers.get('access-control-allow-headers') || '', /Idempotency-Key/i);
             assert.match(create.headers.get('access-control-allow-headers') || '', /traceparent/i);
             assert.strictEqual(create.headers.get('cache-control'), 'private, no-store');
+            assert.match(create.headers.get('vary') || '', /Access-Control-Request-Method/i);
+            assert.match(create.headers.get('vary') || '', /Access-Control-Request-Headers/i);
             const status = await preflight(`${root}/${CLIP}`, 'GET');
             assert.strictEqual(status.status, 204, `${root}/${CLIP} GET preflight`);
             assert.strictEqual(status.headers.get('x-tenant-options'), null);
