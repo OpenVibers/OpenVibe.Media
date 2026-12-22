@@ -255,7 +255,7 @@ and in `scripts/smoke-test.sh`.
 | GET | `/vods/:id/rundown-authority?stream_id=…` | Internal Live-only check (`svc:live`, existing `media.object.read` grant, no user delegation). Reads the exact finished Live recording's eligibility and its current share together; 200 returns only `{ exists, visibility }` with `no-store` and `x-ov-fresh-read: 1`. Missing, mismatched or ineligible recordings return `false/null`; a failed check is not proof. |
 | GET | `/vods?limit&offset&user_id&stream_id&managed_stream_id&include_private&order&since` | list; `include_private` app-key only; `order` = newest\|oldest\|views; `since` = created at or after (ISO 8601 or `YYYY-MM-DD HH:MM:SS`, UTC) |
 | PUT | `/vods/:id` | `{ title?, description?, visibility?, stream_id? }` (`stream_id`: the app only, once: files a VOD another service recorded under the app's stream; 409 `media.vod.stream_linked` if it is filed under another) |
-| DELETE | `/vods/:id` | deletes local + B2 + R2 objects + row |
+| DELETE | `/vods/:id` | deletes local + B2 + R2 objects + row; `deletion` says what happened to each stored copy (`deleted`, `not_there`, `retrying` with `retry_in_s`, `failed`) and the end state (`deleted`, `retrying`, `in_progress`, `incomplete`, `nothing_stored`) |
 
 `status`: `pending → recording → ready | failed` (derived; failures come from
 health quarantine: corrupt / zero-byte / missing file).
