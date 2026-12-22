@@ -26,7 +26,7 @@ function isClipPreflight(pathname, method) {
 // wildcard goes only to an Origin without a Cookie, and never with Access-Control-Allow-Credentials.
 // Retry-After is not a CORS-safelisted response header: without exposing it a browser client cannot
 // read the back-off on a 429 (too many pending clip jobs).
-const EXPOSE = 'Retry-After';
+const EXPOSE = 'Location, Retry-After, X-OpenVibe-Request-Id';
 
 function setClipCors(req, res) {
     if (!req.get('Origin') || req.get('Cookie')) return;
