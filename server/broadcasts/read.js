@@ -1,6 +1,6 @@
 'use strict';
 
-const { projectBroadcast } = require('./projection');
+const { projectBroadcast, projectLifecycle } = require('./projection');
 const { createEventReader } = require('./verified-events');
 const SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -71,11 +71,14 @@ function createReadService({ db = require('../db/database'), eventSecret = null,
     async function list(actor, { limit = 20, before } = {}) {
         needSubject(actor);
         if (!bounded(limit) || (before !== undefined && !has(OBJECT, before))) throw fault(400, 'Invalid page');
-        const rows = await db.all(`SELECT b.object_id,b.revision,b.state ${OWNED}
+        const rows = await db.all(`SELECT b.object_id,b.revision,b.state,b.interrupted_at,b.rejoin_until_at,
+            b.interruption_reason,b.ended_at,b.end_reason ${OWNED}
             ${before ? 'AND b.object_id<?' : ''} ORDER BY b.object_id DESC LIMIT ?`,
         [actor, ...(before ? [before] : []), limit + 1]);
+        // Same lifecycle shape as get(): why a broadcast ended (creator_end vs grace_expired) is what
+        // decides whether it can ever join another, and a list that hides it forces a get per row.
         const broadcasts = rows.slice(0, limit).map((r) => ({
-            object_id: r.object_id, revision: Number(r.revision), state: r.state,
+            object_id: r.object_id, revision: Number(r.revision), state: r.state, lifecycle: projectLifecycle(r),
         }));
         return { broadcasts, next_before: rows.length > limit ? broadcasts.at(-1).object_id : null };
     }

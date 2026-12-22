@@ -18,7 +18,7 @@ const CLIP_ROOT = new RegExp(`^${CLIP_MOUNTS}\\/?$`);
 const CLIP_ITEM = new RegExp(`^${CLIP_MOUNTS}\\/${CLIP_ID}\\/?$`);
 const SNAPSHOT = new RegExp(`^${MOUNTS}/${OBJECT_ID}\\/?$`);
 const ENDPOINTS = [
-    { re: new RegExp(`^${MOUNTS}/${OBJECT_ID}/(?:hls\\.m3u8|storyboard\\.vtt|sprite\\.jpg)\\/?$`), methods: ['GET', 'HEAD'] },
+    { re: new RegExp(`^${MOUNTS}/${OBJECT_ID}/(?:hls\\.m3u8|storyboard\\.vtt|sprite\\.jpg|at)\\/?$`), methods: ['GET', 'HEAD'] },
     { re: new RegExp(`^${MOUNTS}/${OBJECT_ID}/asset/${EPOCH}/${ASSET}\\/?$`), methods: ['GET', 'HEAD'] },
     { re: new RegExp(`^${MOUNTS}/${OBJECT_ID}/markers/${MARKER}\\/?$`), methods: ['PUT', 'DELETE'] },
 ];
