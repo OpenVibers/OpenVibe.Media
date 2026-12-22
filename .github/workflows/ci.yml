@@ -48,6 +48,7 @@ jobs:
           node --import ./test/helpers/pg-preload.mjs test/c2pa-sign.test.js
           node --import ./test/helpers/pg-preload.mjs test/thumbnail-publication.test.js
           node --import ./test/helpers/pg-preload.mjs test/thumbnail-audio-source.test.js
+          node --import ./test/helpers/pg-preload.mjs test/thumbnail-commit-proof.test.js
         env:
           C2PA_TEST_REQUIRED: '1'
           C2PA_TEST_TOOL: /tmp/c2patool/c2patool

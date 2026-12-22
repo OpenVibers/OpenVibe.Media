@@ -112,9 +112,11 @@ const THUMB_PUBLIC = {
     vod: "is_public = 1 AND COALESCE(visibility, 'public') = 'public' AND COALESCE(clips_only, 0) = 0",
     clip: "COALESCE(is_public, 1) = 1 AND COALESCE(visibility, 'public') = 'public'",
 };
-function thumbListable(name, publicIds) {
+// Only the revision a committed row names: a file whose cover write rolled back (or a superseded one not yet removed)
+// lies in the directory under the item's prefix, but no row names it.
+function thumbListable(name, publicThumbs) {
     const m = /^(vod|clip)-(\d+)-/i.exec(name);
-    return !m || publicIds[m[1].toLowerCase()].has(Number(m[2]));
+    return !m || publicThumbs[m[1].toLowerCase()].get(Number(m[2])) === name;
 }
 
 let _thumbListCache = { at: 0, list: [] };
@@ -122,9 +124,11 @@ async function thumbList() {
     if (Date.now() - _thumbListCache.at < 60_000) return _thumbListCache.list;
     let list = [];
     try {
+        const { thumbFileFromUrl } = require('../objects/model');
+        const named = (rows) => new Map(rows.map(r => [Number(r.id), thumbFileFromUrl(r.thumbnail_url)]));
         const publicIds = {
-            vod: new Set((await db.all(`SELECT id FROM vods WHERE ${THUMB_PUBLIC.vod}`)).map(r => r.id)),
-            clip: new Set((await db.all(`SELECT id FROM clips WHERE ${THUMB_PUBLIC.clip}`)).map(r => r.id)),
+            vod: named(await db.all(`SELECT id, thumbnail_url FROM vods WHERE ${THUMB_PUBLIC.vod} AND thumbnail_url IS NOT NULL`)),
+            clip: named(await db.all(`SELECT id, thumbnail_url FROM clips WHERE ${THUMB_PUBLIC.clip} AND thumbnail_url IS NOT NULL`)),
         };
         list = fs.readdirSync(THUMB_DIR, { withFileTypes: true })
             .filter(entry => entry.isFile() && isPublishedThumbnailName(entry.name) && thumbListable(entry.name, publicIds))

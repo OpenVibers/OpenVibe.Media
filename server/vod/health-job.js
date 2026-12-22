@@ -353,7 +353,25 @@ async function _putBackServing(vod, local) {
     catch (e) { console.warn(`[VOD-Health] layout: vod ${vod.id} repaired but not put back on ${serving}: ${e.message}`); return 'failed'; }
 }
 
-async function _publishRepaired(vodId, { offload = true } = {}) {
+/** Put the repaired file back (_publishRepairedBytes), then re-prove the audio-only fact on the repaired bytes: the
+ *  remux and the same-key uploads change what the recording's path and key hold. */
+async function _publishRepaired(vodId, opts = {}) {
+    const storage = require('./vod-storage');
+    const vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
+    const local = vod && storage.localPathForVod(vod);
+    const thumbs = require('../thumbnails/thumbnail-service');
+    const hasVideo = local && fs.existsSync(local) ? await thumbs.hasVideoStream(local) : null;
+    const published = await _publishRepairedBytes(vodId, opts);
+    if (vod) await _reproveAudioOnly(vodId, hasVideo);
+    return published;
+}
+
+async function _reproveAudioOnly(vodId, hasVideo) {
+    try { await require('../thumbnails/thumbnail-service').reproveAudioOnly(vodId, hasVideo); }
+    catch (e) { console.warn(`[VOD-Health] layout: vod ${vodId}'s audio-only fact not re-proved: ${e.message}`); }
+}
+
+async function _publishRepairedBytes(vodId, { offload = true } = {}) {
     const storage = require('./vod-storage');
     const vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
     if (!vod) return 'failed';
@@ -450,8 +468,10 @@ async function _republishFromR2(vod) {
     const [mine, canonical] = await Promise.all([layout.layoutOf({ url: r2Url }), layout.layoutOf({ url: b2Url })]);
     if (!mine.ok || mine.fragmented || !mine.moovFirst || !canonical.ok || !canonical.fragmented) return null;
     let published = 'published';
+    const hasVideo = await require('../thumbnails/thumbnail-service').hasVideoStream(r2Url);
     try { await storage.copyBetweenProviders('r2', 'b2', key); }
     catch (e) { published = 'failed'; console.warn(`[VOD-Health] layout: vod ${vod.id}'s R2 copy not copied to B2: ${e.message}`); }
+    await _reproveAudioOnly(vod.id, hasVideo);
     console.log(`[VOD-Health] layout: vod ${vod.id}'s B2 copy was still fragmented; R2's repaired copy put over it (${published})`);
     return { id: vod.id, status: 'republished', published };
 }

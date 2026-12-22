@@ -261,7 +261,14 @@ async function runInner(job) {
                     JOIN media_recording_parts b ON a.recording_object_id = b.recording_object_id
                     WHERE a.vod_id = ? AND b.vod_id = ?`, [id, part.id])) throw changed();
             }
-            if (source.kind === 'file' && `${Number(sourceRow.id)}:file:${fileFingerprint(source.value)}` !== failedSourceSig) throw changed();
+            // The proof holds only for the revision FFprobe read: the same file on disk, or the same stored object
+            // version at the same key (a storage repair can replace the bytes and the ETag under an unchanged key and row).
+            // Checked under the row lock; a repair that lands after this commit re-proves the fact itself (health-job).
+            // An unknown remote version proves nothing about which bytes were read.
+            const revision = source.kind === 'file'
+                ? `${Number(sourceRow.id)}:file:${fileFingerprint(source.value)}`
+                : await fingerprint({ source }, sourceRow);
+            if (revision == null || revision !== failedSourceSig || revision.endsWith(':unknown')) throw changed();
         };
         const options = { audioOnly: true, thumbnailVersion, verifyAudioSource };
         const url = kind === 'vod'

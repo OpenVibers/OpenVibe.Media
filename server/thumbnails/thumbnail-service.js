@@ -369,25 +369,61 @@ async function publishItemThumbnail(kind, id, file, name, { audioOnly = false, v
     const table = kind === 'vod' ? 'vods' : 'clips';
     const url = `/t/${name}`;
     const stamp = storedThumbStamp(url, kind, id);
-    const result = await db.withObject(kind, id, async () => {
-        const row = await db.get(`SELECT * FROM ${table} WHERE id = ? FOR UPDATE`, [id]);
-        if (!row) return { current: null };
-        if (verifyAudioSource) await verifyAudioSource(row);
-        const old = row.thumbnail_url;
-        if (storedThumbStamp(old, kind, id) >= stamp) {
-            // A newer cover wins the picture, not the fact FFprobe established about this same source.
-            if (verifyAudioSource && !row.audio_only) await db.run(`UPDATE ${table} SET audio_only = TRUE WHERE id = ?`, [id]);
-            return { current: old };
-        }
-        await db.run(`UPDATE ${table} SET thumbnail_url = ?${audioOnly ? ', audio_only = TRUE' : ''} WHERE id = ?`, [url, id]);
-        // The update is still private to this transaction. Link the complete signed (or intentionally
-        // unsigned) file before commit, without replacing bytes at any previously issued URL.
-        fs.linkSync(file, path.join(THUMB_DIR, name));
-        return { current: url, old };
-    });
+    let linked = false;
+    let result;
+    try {
+        result = await db.withObject(kind, id, async () => {
+            const row = await db.get(`SELECT * FROM ${table} WHERE id = ? FOR UPDATE`, [id]);
+            if (!row) return { current: null };
+            if (verifyAudioSource) await verifyAudioSource(row);
+            const old = row.thumbnail_url;
+            if (storedThumbStamp(old, kind, id) >= stamp) {
+                // A newer cover wins the picture, not the fact FFprobe established about this same source.
+                if (verifyAudioSource && !row.audio_only) await db.run(`UPDATE ${table} SET audio_only = TRUE WHERE id = ?`, [id]);
+                return { current: old };
+            }
+            await db.run(`UPDATE ${table} SET thumbnail_url = ?${audioOnly ? ', audio_only = TRUE' : ''} WHERE id = ?`, [url, id]);
+            // The update is still private to this transaction. Link the complete signed (or intentionally
+            // unsigned) file before commit, without replacing bytes at any previously issued URL.
+            fs.linkSync(file, path.join(THUMB_DIR, name));
+            linked = true;
+            return { current: url, old };
+        });
+    } catch (err) {
+        // The transaction failed after the file was linked (a projection or the commit): the bytes may name nothing.
+        if (linked) await _dropUncommittedThumb(table, id, url, name);
+        throw err;
+    }
     if (result.current === url) _removeOldThumb(result.old, url);
-    // If commit acknowledgement was lost, leave the complete file intact: the DB may already name it.
     return result.current;
+}
+
+/** A linked file whose transaction failed goes unless the row names it: when the commit landed but its acknowledgement
+ *  was lost, it is the winner. When the row cannot be read the outcome is unknown and the file stays (the gallery lists
+ *  only the revision a row names). The row's current picture, whichever it is, is never touched here. */
+async function _dropUncommittedThumb(table, id, url, name) {
+    let row;
+    try { row = await db.get(`SELECT thumbnail_url FROM ${table} WHERE id = ?`, [id]); } catch { return; }
+    if (row && row.thumbnail_url === url) return;
+    try { fs.unlinkSync(path.join(THUMB_DIR, name)); } catch { /* already gone */ }
+}
+
+/**
+ * A recording's bytes were replaced where they lie (an in-place remux, a same-key upload over its stored copy): the
+ * audio-only fact proved for the old revision no longer holds. Call it after the replacement, with what FFprobe says
+ * about the new bytes (hasVideoStream); unless they have no video stream, the VOD and the virtual clips that read it
+ * stop being audio-only. The picture is left as it is, so a newer cover keeps winning. A thumbnail job that read the
+ * old bytes is refused by its own revision check under the row lock; this covers one that committed before the
+ * replacement (the UPDATE waits for its lock). → true when the fact was cleared.
+ */
+async function reproveAudioOnly(vodId, hasVideo) {
+    if (hasVideo === false) return false;
+    await db.withObject('vod', vodId, async () => await db.run('UPDATE vods SET audio_only = FALSE WHERE id = ? AND audio_only', [vodId]));
+    const clips = await db.all('SELECT id FROM clips WHERE vod_id = ? AND file_path IS NULL AND audio_only', [vodId]);
+    for (const c of clips) {
+        await db.withObject('clip', c.id, async () => await db.run('UPDATE clips SET audio_only = FALSE WHERE id = ? AND file_path IS NULL AND audio_only', [c.id]));
+    }
+    return true;
 }
 
 async function stageItemThumbnail(kind, id, buffer, version, { title, audioOnly = false, verifyAudioSource } = {}) {
@@ -685,6 +721,7 @@ module.exports = {
     isPublishedThumbnailName,
     reserveThumbnailVersion,
     saveItemThumbnail,
+    reproveAudioOnly,
     hasVideoStream,
     generateVodThumbnail,
     generateClipThumbnail,
