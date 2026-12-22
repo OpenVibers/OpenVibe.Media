@@ -41,6 +41,33 @@ function summarizeHealth(broadcast) {
         lifecycle: broadcast.lifecycle, interruptions: { count, total_ms: totalMs, longest_ms: longestMs, causes } };
 }
 
+/**
+ * Where an elapsed broadcast moment (a shared moment link, a chat line's time) lands among the sealed parts of one
+ * snapshot, so a player or chat replay can seek, skip a gap or wait without guessing. Elapsed time only: parts cover
+ * [from_ms, to_ms), gaps keep their recorded reason and get no playback coordinate, and past the last sealed part is
+ * `after` only once the broadcast ended (until then more media may still be sealed, so it stays `unsealed`).
+ */
+function locate(broadcast, atMs) {
+    const parts = Array.isArray(broadcast.parts) ? broadcast.parts : [];
+    const sealedTo = parts.length ? Math.max(...parts.map((p) => p.to_ms)) : null;
+    const out = { object_id: broadcast.object_id, revision: broadcast.revision, snapshot_at: broadcast.snapshot_at,
+        lifecycle: broadcast.lifecycle, at_ms: atMs, position: 'unsealed', part_id: null, part_elapsed_ms: null,
+        gap: null, resume: null, sealed_to_ms: sealedTo, playback: null };
+    const inside = parts.find((p) => atMs >= p.from_ms && atMs < p.to_ms);
+    if (inside) return { ...out, position: 'part', part_id: inside.part_id, part_elapsed_ms: atMs - inside.from_ms };
+    const next = parts.filter((p) => p.from_ms > atMs).sort((a, b) => a.from_ms - b.from_ms)[0];
+    const resume = next ? { part_id: next.part_id, at_ms: next.from_ms } : null;
+    const before = parts.filter((p) => p.to_ms <= atMs).map((p) => p.to_ms);
+    if (next && !before.length) return { ...out, position: 'before', resume };
+    if (next) {
+        const from = Math.max(...before);
+        const known = (broadcast.gaps || []).find((g) => g.from_ms === from && g.to_ms === next.from_ms);
+        const reason = GAP_CAUSES.has(known?.reason) ? known.reason : 'unknown';
+        return { ...out, position: 'gap', gap: { from_ms: from, to_ms: next.from_ms, reason }, resume };
+    }
+    return parts.length && broadcast.lifecycle?.state === 'ended' ? { ...out, position: 'after' } : out;
+}
+
 function createReadService({ db = require('../db/database'), eventSecret = null, now = Date.now } = {}) {
     const needSubject = (actor) => {
         if (!has(SUBJECT, actor)) throw fault(401, 'A verified owner token is required');
@@ -105,6 +132,12 @@ function createReadService({ db = require('../db/database'), eventSecret = null,
         return summarizeHealth(await get(actor, id));
     }
 
+    async function position(actor, id, atMs) {
+        needSubject(actor);
+        if (!Number.isSafeInteger(atMs) || atMs < 0) throw fault(400, 'Invalid position');
+        return locate(await get(actor, id), atMs);
+    }
+
     // Whether any broadcast row exists for this canonical object, regardless of who owns it, whether it was revoked or
     // whether it has ended. Owner-only frame tools use this to keep the non-broadcast object fallback narrow: a 404
     // from get() can mean revoked, not absent.
@@ -113,7 +146,7 @@ function createReadService({ db = require('../db/database'), eventSecret = null,
         return !!(await db.get('SELECT 1 AS found FROM media_broadcasts WHERE object_id = ? LIMIT 1', [objectId]));
     }
 
-    return { list, get, parts, events, health, isBroadcast };
+    return { list, get, parts, events, health, position, isBroadcast };
 }
 
-module.exports = { createReadService, summarizeHealth, SUBJECT, OBJECT };
+module.exports = { createReadService, summarizeHealth, locate, SUBJECT, OBJECT };

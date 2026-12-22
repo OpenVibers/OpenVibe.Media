@@ -10,7 +10,7 @@ const db = require('../server/db/database');
 const model = require('../server/objects/model');
 const { createAuthClient } = require('../server/user-auth');
 const { createRoutes, enabledBy } = require('../server/broadcasts/read-routes');
-const { summarizeHealth } = require('../server/broadcasts/read');
+const { summarizeHealth, locate } = require('../server/broadcasts/read');
 const owner = 'usr_01JAB2C3D4E5F6G7H8J9K0MNA1';
 const other = 'usr_01JAB2C3D4E5F6G7H8J9K0MNB2';
 const when = '2026-12-17T10:00:00.000Z';
@@ -134,6 +134,32 @@ async function main() {
         { object_id: first, revision: 2, snapshot_at: '2026-01-01T00:00:00.000Z', lifecycle: { state: 'ended' },
             interruptions: { count: 3, total_ms: 6500, longest_ms: 4000,
                 causes: { restart: { count: 1, total_ms: 1000 }, away: { count: 1, total_ms: 4000 }, unknown: { count: 1, total_ms: 1500 } } } });
+        // Position: an elapsed moment before, inside, between and after the two sealed parts (live broadcast).
+        const at = async (ms) => { const r = await get(path + '/position?at_ms=' + ms, 'owner'); assert.equal(r.status, 200, String(ms)); return r.json(); };
+        const head = { object_id: first, revision: broadcast.revision, snapshot_at: broadcast.snapshot_at, lifecycle: broadcast.lifecycle };
+        const none = { part_id: null, part_elapsed_ms: null, gap: null, resume: null, sealed_to_ms: 9000, playback: null };
+        assert.deepEqual(await at(0), { ...head, ...none, at_ms: 0, position: 'part', part_id: 'part1', part_elapsed_ms: 0 });
+        assert.deepEqual(await at(3999), { ...head, ...none, at_ms: 3999, position: 'part', part_id: 'part1', part_elapsed_ms: 3999 });
+        assert.deepEqual(await at(4000), { ...head, ...none, at_ms: 4000, position: 'gap',
+            gap: { from_ms: 4000, to_ms: 7000, reason: 'network' }, resume: { part_id: 'part2', at_ms: 7000 } }, 'a gap moment resumes at the next part');
+        assert.deepEqual(await at(7500), { ...head, ...none, at_ms: 7500, position: 'part', part_id: 'part2', part_elapsed_ms: 500 });
+        assert.deepEqual(await at(9000), { ...head, ...none, at_ms: 9000, position: 'unsealed' }, 'past the sealed end of a live broadcast is not "after"');
+        for (const bad of ['', '-1', '1.5', 'abc', '9999999999999999']) {
+            const r = await get(path + '/position?at_ms=' + bad, 'owner');
+            assert.equal(r.status, 400, bad);
+            assert.equal((await r.json()).detail, 'Invalid position');
+        }
+        assert.equal((await get(path + '/position', 'owner')).status, 400);
+        assert.equal((await get(path + '/position?at_ms=0', 'other')).status, 404);
+        assert.equal((await get(path + '/position?at_ms=0', null)).status, 401);
+        const ended = { object_id: first, revision: 1, snapshot_at: when, lifecycle: { state: 'ended' }, gaps: [],
+            parts: [{ part_id: 'a', from_ms: 2000, to_ms: 5000 }, { part_id: 'b', from_ms: 5000, to_ms: 6000 }, { part_id: 'c', from_ms: 8000, to_ms: 9000 }] };
+        assert.deepEqual([locate(ended, 1000).position, locate(ended, 1000).resume], ['before', { part_id: 'a', at_ms: 2000 }]);
+        assert.deepEqual([locate(ended, 5000).part_id, locate(ended, 5000).part_elapsed_ms], ['b', 0], 'a touching boundary belongs to the next part');
+        assert.deepEqual(locate(ended, 6500).gap, { from_ms: 6000, to_ms: 8000, reason: 'unknown' }, 'an unrecorded gap reason stays unknown');
+        assert.deepEqual([locate(ended, 9000).position, locate(ended, 9000).resume], ['after', null]);
+        assert.deepEqual([locate({ ...ended, parts: [] }, 0).position, locate({ ...ended, parts: [] }, 0).sealed_to_ms], ['unsealed', null],
+            'no sealed parts is unknown, never "after"');
         const missing = await get(path, 'other', { 'X-OV-User-Id': owner });
         assert.equal(missing.status, 404);
         const notBroadcast = await get('/v1/broadcasts/' + 'med_00000000000000000000000000', 'owner');
@@ -164,11 +190,11 @@ async function main() {
         // Without the stable cursor secret the verified events stay dark (and are not advertised as an MCP tool).
         assert.equal((await get('/nosecret/v1/broadcasts/' + first + '/events', 'owner')).status, 503);
         const noSecretTools = await (await rpc({ method: 'tools/list' }, 'owner', {}, '/nosecret')).json();
-        assert.deepEqual(noSecretTools.result.tools.map((t) => t.name), ['media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts', 'media.broadcast.health']);
+        assert.deepEqual(noSecretTools.result.tools.map((t) => t.name), ['media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts', 'media.broadcast.health', 'media.broadcast.position']);
         // A too-short cursor secret is refused the same way (dark events, no events tool); only a valid >=32-byte secret works.
         assert.equal((await get('/shortsecret/v1/broadcasts/' + first + '/events', 'owner')).status, 503);
         const shortSecretTools = await (await rpc({ method: 'tools/list' }, 'owner', {}, '/shortsecret')).json();
-        assert.deepEqual(shortSecretTools.result.tools.map((t) => t.name), ['media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts', 'media.broadcast.health']);
+        assert.deepEqual(shortSecretTools.result.tools.map((t) => t.name), ['media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts', 'media.broadcast.health', 'media.broadcast.position']);
         // With the secret, the owner reads the durable part-boundary and gap event page.
         const eventsRes = await get(path + '/events', 'owner');
         assert.equal(eventsRes.status, 200);
@@ -215,7 +241,8 @@ async function main() {
         assert.equal(legacy.result.capabilities.tools !== undefined, true);
         const listing = await (await rpc({ method: 'tools/list' }, null)).json();
         assert.deepEqual(listing.result.tools.map((t) => t.name), [
-            'media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts', 'media.broadcast.health', 'media.broadcast.events',
+            'media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts', 'media.broadcast.health', 'media.broadcast.position',
+            'media.broadcast.events',
         ]);
         assert.ok(listing.result.tools.every((t) => t.annotations.readOnlyHint === true));
         const named = (op, args) => ({ method: 'tools/call', params: { name: 'media.broadcast.' + op, arguments: args } });
@@ -233,6 +260,10 @@ async function main() {
         const parts = await (await rpc(modern.body, 'owner', modern.headers)).json();
         assert.equal(parts.result.resultType, 'complete');
         assert.deepEqual(parts.result.structuredContent.parts, broadcast.parts);
+        const viaMcp = await (await rpc(named('position', { object_id: first, at_ms: 5000 }), 'delegatedRead')).json();
+        assert.deepEqual([viaMcp.result.structuredContent.position, viaMcp.result.structuredContent.resume], ['gap', { part_id: 'part2', at_ms: 7000 }]);
+        assert.equal((await (await rpc(named('position', { object_id: first, at_ms: '5' }))).json()).result.isError, true);
+        assert.equal((await rpc(named('position', { object_id: first }))).status, 400, 'at_ms is required');
         const noPeek = await (await rpc(named('get', { object_id: first }), 'other')).json();
         assert.deepEqual(noPeek.result.content, [{ type: 'text', text: 'Broadcast not found' }]);
         const modernEvents = modernRequest({ id: 1, ...named('events', { object_id: first, limit: 2 }) });
