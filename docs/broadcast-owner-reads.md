@@ -21,7 +21,7 @@ admin override, or anonymous data access.
 
 | MCP tool | Private REST equivalent | Result |
 | --- | --- | --- |
-| `media.broadcast.list` | `GET /v1/broadcasts?limit=20&before=med_…` | `broadcasts` summaries ordered by canonical object ID descending, with `next_before` when another page exists (max 50; no cross-owner count). |
+| `media.broadcast.list` | `GET /v1/broadcasts?limit=20&before=med_…` | `broadcasts` summaries ordered by canonical object ID descending, with `next_before` when another page exists (max 50; no cross-owner count). Each item carries the same additive `lifecycle` object get returns — `{state:'live'}`, `{state:'interrupted', interrupted_at, rejoin_until_at, reason}` or `{state:'ended', ended_at, reason}` — so browsing shows why a broadcast ended (`creator_end` vs `grace_expired`, the distinction that decides whether two broadcasts can ever join) without a get per row; the plain `state` word stays for compatibility. |
 | `media.broadcast.get` | `GET /v1/broadcasts/:objectId` | Released `media.broadcast@1`: current committed snapshot, only sealed parts. |
 | `media.broadcast.parts` | `GET /v1/broadcasts/:objectId/parts` | Object ID and revision, with the same sealed parts and gaps as get. |
 | `media.broadcast.health` | `GET /v1/broadcasts/:objectId/health` | Interruption health from the same snapshot: `interruptions.count`, `total_ms`, `longest_ms`, and `causes` (restart/network/away/unknown), plus object ID, revision, snapshot time and lifecycle. Read-only, private/no-store. |
