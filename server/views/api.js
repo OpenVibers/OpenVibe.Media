@@ -47,26 +47,29 @@
 const express = require('express');
 const views = require('./unified');
 const auth = require('../auth');
+// One rule for the real numbers (the creator's own counts): the creator, an admin, a first-party service.
+const { realReader, isPrivileged, isWikiRef, isWikiService } = require('./real');
 
-/** Who is asking: { service, subject, admin }. A bad or missing token is a member of the public, never an error. */
+/** A missing or invalid credential is public. Verified non-service principals are not people or recorders. */
 async function callerOf(req) {
     const m = /^Bearer ([A-Za-z0-9._~+/=-]{10,4096})$/.exec(String(req.get('authorization') || ''));
-    const anon = { service: false, subject: null, admin: false };
+    const anon = { service: false, subject: null, admin: false, readOnly: false };
     if (!m) return anon;
-    try { const claims = await auth.verifyServiceToken(m[1]); if (claims) return { service: true, subject: null, admin: false, claims }; } catch { /* a person, maybe */ }
-    try { const who = await auth.viewerOf(m[1]); if (who) return { service: false, subject: who.subject, admin: who.admin }; } catch { /* */ }
+    try {
+        const verified = await auth.verifyServiceTokenResult(m[1]);
+        // The verifier has authenticated the token before returning this refusal. Never opt sandbox
+        // credentials in or let an authenticated project silently fall through to the anonymous write path.
+        if (verified.code === 'token.sandbox_refused') return { ...anon, readOnly: true };
+        if (verified.ok) {
+            const { claims } = verified;
+            if (claims.actor_type === 'service' && /^svc:/.test(claims.sub)) return { ...anon, service: true, claims };
+            return { ...anon, readOnly: true };
+        }
+    } catch { /* a person, maybe */ }
+    try { const who = await auth.viewerOf(m[1]); if (who) return { ...anon, subject: who.subject, admin: who.admin }; } catch { /* */ }
     return anon;
 }
 const wantsReal = (req) => req.query.real === '1' || req.query.real === 'true';
-/** A Wiki-owned ref: real numbers are gated to Media's trusted svc:wiki service (or an admin), never client creator data. */
-const isWikiRef = (ref) => !!ref && ref.service === 'wiki';
-const isWikiService = (caller) => !!(caller && caller.service && caller.claims && !auth.isAppPrincipal(caller.claims)
-    && String(caller.claims.sub || '') === 'svc:wiki');
-/** Whether this caller reads an item's real numbers, given the item's stored creator and ref. */
-const realReader = (caller) => (creator, ref) => {
-    if (isWikiRef(ref)) return isWikiService(caller) || caller.admin;
-    return caller.service || caller.admin || (!!caller.subject && !!creator && caller.subject === creator);
-};
 
 const router = express.Router();
 
@@ -89,14 +92,17 @@ router.post('/', async (req, res) => {
     const list = Array.isArray(body) ? body : Array.isArray(body.events) ? body.events : body.ref ? [body] : null;
     if (!list || !list.length) return res.status(400).json({ error: 'Send { events: [ … ] } with at least one view', code: 'views.batch_size' });
     if (list.length > views.MAX_BATCH) return res.status(400).json({ error: `At most ${views.MAX_BATCH} views in one call`, code: 'views.batch_size' });
-    const caller = list.some((e) => e && (e.how === 'bot' || e.subject != null)) ? await callerOf(req) : { service: false };
+    const caller = await callerOf(req);
+    if (caller.readOnly) {
+        return res.json({ results: list.map(() => ({ accepted: false, counted: false, engaged: false, public: false, reason: 'principal' })) });
+    }
     // Only a first-party service holding media.views.record exactly may record for the person it acted
     // for (an event's subject): never a developer-app token (verifyServiceToken accepts those too), never
     // a person's token (that path is service:false), and no wildcard grant counts for another person's name.
     // The namespaces the token may assert people in (its ns claim, from the grant's namespaces):
     // record() honors an event's subject only when the event's ref service is one of them, so
     // Community's record grant (ns ['community']) can never assert people on another site's refs.
-    const canActFor = !!(caller.service && caller.claims && !auth.isAppPrincipal(caller.claims)
+    const canActFor = !!(caller.service && caller.claims
         && Array.isArray(caller.claims.cap) && caller.claims.cap.includes('media.views.record'));
     const actForNamespaces = canActFor ? (Array.isArray(caller.claims.ns) ? caller.claims.ns : []) : null;
     const out = await views.record(list, { req, service: caller.service, actForNamespaces });
@@ -163,9 +169,10 @@ router.get('/aggregate', async (req, res) => {
     // numbers the creator's, an admin's or a service's only (12-16).
     const openStats = scope === 'site' && !creator && !service && !kind && !item_id;
     const realRequested = wantsReal(req);
+    const creatorListing = scope === 'creator' && (id == null || id === '');
     let caller = null;
-    if (realRequested || (liveNow && !openStats) || (scope === 'creator' && (id == null || id === ''))) caller = await callerOf(req);
-    if (scope === 'creator' && (id == null || id === '') && !(caller && (caller.service || caller.admin))) {
+    if (realRequested || (liveNow && !openStats) || creatorListing) caller = await callerOf(req);
+    if (creatorListing && !isPrivileged(caller)) {
         res.set('Cache-Control', 'private, no-store');
         res.set('Vary', 'Origin, Authorization');
         return res.status(403).json({ error: 'every creator\'s numbers are for a service or an admin', code: 'views.creators' });
@@ -176,7 +183,7 @@ router.get('/aggregate', async (req, res) => {
         const wikiQuery = service === 'wiki';
         const wikiGate = () => caller.admin || isWikiService(caller);
         if (wikiQuery) real = wikiGate();
-        else if (caller.service || caller.admin) real = true;
+        else if (isPrivileged(caller)) real = true;
         else if (openStats) real = true;
         else if (scope === 'creator') real = !!caller.subject && caller.subject === id;
         else if (creator) real = !!caller.subject && caller.subject === creator;
@@ -188,15 +195,19 @@ router.get('/aggregate', async (req, res) => {
     }
     // The bare site-total open-stats exception keeps anonymous totals real, but a narrower by-kind breakdown needs
     // its own authority (a service, an admin, or a creator for their own scope if real was granted above).
-    const byKindReal = byKind && real && (!openStats || !!(caller && (caller.service || caller.admin)));
+    const byKindReal = byKind && real && (!openStats || isPrivileged(caller));
     // Any real=1 aggregate depends on who is asking (Wiki's gate, creator ownership, service/admin), and the
     // network-wide creator listing requires service/admin credentials even without real=1: never in a shared cache,
     // including a denied request whose answer is public-only, and vary by Authorization in every case.
-    const creatorListing = scope === 'creator' && (id == null || id === '');
     res.set('Cache-Control', realRequested || liveNow || (real && !openStats) || byKindReal || creatorListing ? 'private, no-store' : 'public, max-age=60');
     if (realRequested || real || liveNow || creatorListing) res.set('Vary', 'Origin, Authorization');
     const out = await views.aggregate({
         real,
+        // Bare site totals are aggregate-only for anonymous callers: per-site rows omit creator attribution and
+        // the live summary omits profile item identifiers (which would otherwise expose a creator's stable subject,
+        // such as a formerly or withdrawn public Network profile). Authorized service/admin and creator-scoped reads
+        // keep their attribution, profile summaries and numbers.
+        creator_visible: !openStats || isPrivileged(caller),
         wiki_allowed: !!(caller && (caller.admin || isWikiService(caller))),
         scope,
         id,

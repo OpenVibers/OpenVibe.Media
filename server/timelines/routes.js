@@ -31,6 +31,27 @@ function sendBytes(req, res, bytes, type, { cacheable = false } = {}) {
     return req.method === 'HEAD' ? res.end() : res.end(bytes.subarray(a, b + 1));
 }
 
+const RFC3339 = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|[+-]\d{2}:\d{2})$/;
+const MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+// Epoch milliseconds (digits) or a strict RFC 3339 instant; calendar overflow (2026-02-30) is
+// refused here instead of rolling over the way Date.parse would.
+function parseAtParam(value) {
+    const raw = String(value ?? '');
+    if (/^\d+$/.test(raw)) {
+        const n = Number(raw);
+        return Number.isSafeInteger(n) && n <= 9007199254740991 ? n : null;
+    }
+    const m = RFC3339.exec(raw);
+    if (!m) return null;
+    const [, y, mo, d, h, mi, sec] = m.map((v, i) => (i > 0 && i < 7 ? Number(v) : v));
+    const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+    const off = /([+-])(\d{2}):(\d{2})/.exec(m[8]);
+    if (mo < 1 || mo > 12 || d < 1 || d > MONTH_DAYS[mo - 1] + (mo === 2 && leap ? 1 : 0)
+        || h > 23 || mi > 59 || sec > 59 || (off && (Number(off[2]) > 23 || Number(off[3]) > 59))) return null;
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? ms : null;
+}
+
 function createRoutes({ service, clip = null }) {
     const root = express.Router();
     const router = express.Router();
@@ -83,6 +104,14 @@ function createRoutes({ service, clip = null }) {
         const recap = buildRecap(snapshot, req.query || {});
         cors(res, actor);
         return res.json(recap);
+    }));
+    router.get('/:objectId/at', read(async (req, res, actor) => {
+        const wallMs = parseAtParam(req.query.at);
+        if (wallMs == null) return http.sendProblem(res, 400, 'timeline.invalid_at', { detail: 'Query at must be epoch milliseconds or an RFC 3339 instant' });
+        const payload = await service.at(req.params.objectId, wallMs, actor);
+        cors(res, actor);
+        return res.json(payload);
+
     }));
     router.get('/:objectId/hls.m3u8', read(async (req, res, actor) => {
         const v = await service.view(req.params.objectId, actor, { withMarkers: false });

@@ -45,11 +45,24 @@ const http = require('http');
     };
     // Tokens: the real numbers go to the creator, an admin or a service (server/views/api.js callerOf).
     const auth = require('../server/auth');
-    const SERVICE = 'svc_token_for_tests_0001', CREATOR = 'creator_token_for_tests_01', ADMIN = 'admin_token_for_tests_0001', OTHER = 'other_token_for_tests_0001', RECORDER = 'recorder_token_for_tests_01', LIVERECORDER = 'live_recorder_token_tests', APPRECORDER = 'app_recorder_token_tests', WILDSERVICE = 'wildcard_token_for_tests_01';
-    auth.verifyServiceToken = async (t) => (t === SERVICE ? { sub: 'service:live' } : t === RECORDER ? { sub: 'service:community', cap: ['media.views.record'], ns: ['community'] }
-        : t === LIVERECORDER ? { sub: 'service:live', cap: ['media.views.record'], ns: ['live'] }
-        : t === APPRECORDER ? { sub: 'app:prj_01JAB2C3D4E5F6G7H8J9K0MNPQ', actor_type: 'app', cap: ['media.views.record'] }
-        : t === WILDSERVICE ? { sub: 'service:live', cap: ['media.*'] } : null);
+    const SERVICE = 'svc_token_for_tests_0001', CREATOR = 'creator_token_for_tests_01', ADMIN = 'admin_token_for_tests_0001', OTHER = 'other_token_for_tests_0001';
+    const RECORDER = 'recorder_token_for_tests_01', LIVERECORDER = 'live_recorder_token_tests', APPRECORDER = 'app_recorder_token_tests';
+    const APPSCOPED = 'app_scoped_token_tests_01', SANDBOX = 'app_sandbox_token_tests_01', MOD = 'mod_token_for_tests_01', WILDSERVICE = 'wildcard_token_for_tests_01';
+    const appPrincipal = { actor_type: 'app', sub: 'app:app_01JAB2C3D4E5F6G7H8J9K0MNPQ', project_id: 'prj_01JAB2C3D4E5F6G7H8J9K0MNPQ', cap: ['media.views.record'] };
+    const principals = {
+        [SERVICE]: { actor_type: 'service', sub: 'svc:live' },
+        [RECORDER]: { actor_type: 'service', sub: 'svc:community', cap: ['media.views.record'], ns: ['community'] },
+        [LIVERECORDER]: { actor_type: 'service', sub: 'svc:live', cap: ['media.views.record'], ns: ['live'] },
+        [APPRECORDER]: appPrincipal,
+        [APPSCOPED]: { ...appPrincipal, ns: ['community'] },
+        [MOD]: { actor_type: 'mod', sub: 'mod:mod_01JAB2C3D4E5F6G7H8J9K0MNPQ', cap: ['media.views.record'], ns: ['community'] },
+        [WILDSERVICE]: { actor_type: 'service', sub: 'svc:live', cap: ['media.*'] },
+    };
+    auth.verifyServiceTokenResult = async (t, opts) => {
+        assert.notStrictEqual(opts?.acceptSandbox, true, 'the view API never opts in to sandbox credentials');
+        if (t === SANDBOX) return { ok: false, code: 'token.sandbox_refused' };
+        return principals[t] ? { ok: true, claims: principals[t] } : { ok: false, code: 'token.invalid_claims' };
+    };
     auth.viewerOf = async (t) => ({ [CREATOR]: { subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', admin: false }, [ADMIN]: { subject: 'usr_admin', admin: true },
         [OTHER]: { subject: 'usr_someone_else', admin: false } })[t] || null;
     auth.viewerSubject = async (t) => ({ [CREATOR]: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', [ADMIN]: 'usr_admin', [OTHER]: 'usr_someone_else' })[t] || null;   // the actor a person's own post counts as (unified.js actorFor)
@@ -171,6 +184,58 @@ const http = require('http');
         assert.deepStrictEqual([r.json.results[0].accepted, r.json.results[0].reason], [false, 'how'], 'only a service says a bot fetched a page');
         r = await postAuthed({ events: [bot] }, SERVICE);
         assert.strictEqual(r.json.results[0].public, true, 'a site server reports a crawler that fetched the page');
+    });
+
+    await check('a later write failure rolls back the crawler count, releases the slot and retries once', async () => {
+        const bot = { ref: { service: 'media', kind: 'clip', id: '108' }, how: 'bot', agent: 'Claude-User', seconds: 0 };
+        const originalRun = db.run;
+        let failedOnce = false;
+        db.run = async function (sql, args) {
+            // Fail the second counting statement after content_view_counts has already run in the transaction.
+            if (!failedOnce && String(sql).includes('INSERT INTO content_view_days') && args && args[2] === '108') {
+                failedOnce = true;
+                throw new Error('simulated later store failure');
+            }
+            return await originalRun.call(this, sql, args);
+        };
+        try {
+            const first = await postAuthed({ events: [bot] }, SERVICE);
+            assert.deepStrictEqual([first.json.results[0].accepted, first.json.results[0].public, first.json.results[0].reason], [true, false, 'error'], 'the failed write reports no count');
+            assert.strictEqual((await countsOf('media', 'clip', '108')).views, 0, 'the item count rolled back with the later failed statement');
+            const retry = await postAuthed({ events: [bot] }, SERVICE);
+            assert.strictEqual(retry.json.results[0].public, true, 'the retry within the hour is not suppressed by the failed attempt');
+            const again = await postAuthed({ events: [bot] }, SERVICE);
+            assert.strictEqual(again.json.results[0].public, false, 'once stored, the hourly dedupe still holds');
+            assert.strictEqual((await countsOf('media', 'clip', '108')).views, 1, 'exactly one public bot view was stored after the retry');
+            assert.strictEqual(failedOnce, true, 'the simulated failure ran');
+        } finally { db.run = originalRun; }
+    });
+
+    await check('concurrent requests for the same crawler and item count once', async () => {
+        const bot = { ref: { service: 'media', kind: 'clip', id: '109' }, how: 'bot', agent: 'Claude-User', seconds: 0 };
+        const originalRun = db.run;
+        let release = null;
+        let started = null;
+        const gate = new Promise((resolve) => { release = resolve; });
+        const entered = new Promise((resolve) => { started = resolve; });
+        db.run = async function (sql, args) {
+            if (String(sql).includes('INSERT INTO content_view_counts') && args && args[2] === '109') {
+                started();
+                await gate;
+            }
+            return await originalRun.call(this, sql, args);
+        };
+        try {
+            const firstPromise = postAuthed({ events: [bot] }, SERVICE);
+            await entered;
+            const second = await postAuthed({ events: [bot] }, SERVICE);
+            assert.strictEqual(second.json.results[0].public, false, 'the concurrent duplicate sees the held slot');
+            assert.strictEqual(second.json.results[0].reason, 'bot');
+            release();
+            const first = await firstPromise;
+            assert.strictEqual(first.json.results[0].public, true, 'only the first request counts');
+            assert.strictEqual((await countsOf('media', 'clip', '109')).views, 1, 'one stored public view');
+        } finally { db.run = originalRun; }
     });
 
     await check('which crawlers looked: by name in real answers only, never in public ones', async () => {
@@ -466,6 +531,80 @@ const http = require('http');
         assert.strictEqual((await get(refsQ({ service: 'chat', kind: 'room', id: 'room1' }))).json.counts['chat:room:room1'].real, undefined, 'chats is a real-only number: no real block publicly');
     });
 
+    await check('network profiles: stable subject keys correct all five rollups; legacy handles are never reassigned', async () => {
+        const raw = db.getDb();
+        const A = 'usr_01JZ0000000000000000000AAA';
+        const B = 'usr_01JZ0000000000000000000BBB';
+        const C = 'usr_01JZ0000000000000000000CCC';
+        const day = new Date().toISOString().slice(0, 10);
+        const hour = new Date().toISOString().slice(0, 13);
+        const human = (id, session, creator = B) => ({ events: [{ ref: { service: 'network', kind: 'profile', id, site: 'network', creator }, how: 'watch', seconds: 30, of_seconds: 40, session, start: true }] });
+        const crawler = async (id, ua) => {
+            const res = await fetch(base, { method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': ua }, body: JSON.stringify({ events: [{ ref: { service: 'network', kind: 'profile', id, site: 'network', creator: B }, how: 'open', seconds: 6, session: `crawl_${id}`, start: true }] }) });
+            return res.status;
+        };
+        const readCreator = async (table, id) => {
+            const row = table === 'content_view_bot_days'
+                ? await raw.prepare("SELECT creator_subject FROM content_view_bot_days WHERE service = 'network' AND kind = 'profile' AND item_id = ? ORDER BY day DESC LIMIT 1").get(id)
+                : table === 'content_view_hours'
+                    ? await raw.prepare("SELECT creator_subject FROM content_view_hours WHERE service = 'network' AND kind = 'profile' AND item_id = ? ORDER BY hour DESC LIMIT 1").get(id)
+                    : await raw.prepare(`SELECT creator_subject FROM ${table} WHERE service = 'network' AND kind = 'profile' AND item_id = ?${table === 'content_view_days' || table === 'content_view_site_days' ? " ORDER BY day DESC LIMIT 1" : ''}`).get(id);
+            return row ? row.creator_subject : undefined;
+        };
+        // Fresh human and crawler visits: creator is the stable subject key, not the forged client creator.
+        await post(human(A, 'profile_fresh_human'));
+        assert.strictEqual(await crawler(A, 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)'), 200);
+        for (const table of ['content_view_counts', 'content_view_days', 'content_view_site_days', 'content_view_hours', 'content_view_bot_days']) {
+            assert.strictEqual(await readCreator(table, A), A, `${table}: fresh stable subject owner, never the client creator`);
+        }
+        // Historical rows keyed by a stable subject but carrying an old/null/mismatched owner are corrected by writes.
+        for (const id of [B, C]) {
+            for (const [table, cols, vals] of [
+                ['content_view_counts', 'service, kind, item_id, site, creator_subject, views', ['network', 'profile', id, 'network', A, 3]],
+                ['content_view_days', 'service, kind, item_id, day, site, creator_subject, views', ['network', 'profile', id, day, 'network', null, 3]],
+                ['content_view_site_days', 'service, kind, item_id, site, day, creator_subject, views', ['network', 'profile', id, 'network', day, A, 3]],
+                ['content_view_hours', 'service, kind, item_id, hour, creator_subject, views, engaged', ['network', 'profile', id, hour, A, 2, 1]],
+                ['content_view_bot_days', 'service, kind, item_id, day, agent, creator_subject, views', ['network', 'profile', id, day, 'OldBot', A, 2]],
+            ]) await raw.prepare(`INSERT INTO ${table} (${cols}) VALUES (${vals.map(() => '?').join(', ')})`).run(...vals);
+        }
+        // Current reads already trust the stable key even before a write corrects the stored row.
+        const before = (await getAuthed(`/aggregate?scope=item&service=network&kind=profile&id=${C}&days=7&real=1`, SERVICE)).json.rows[0];
+        assert.strictEqual(before.creator, C, 'Report derives a stable-subject profile owner from its item key');
+        assert.ok((await getAuthed(`/counts?service=network&kind=profile&id=${C}&real=1`, SERVICE)).json.counts.real, 'real counts answer for a stable subject key');
+        assert.strictEqual((await getAuthed(`/retention?service=network&kind=profile&id=${C}`, SERVICE)).status, 200, 'retention reads a stable subject key');
+        // Human visit updates counts/days/site_days/hours; crawler visit updates counts/days/site_days/bot_days.
+        await post(human(B, 'profile_fix_human'));
+        assert.strictEqual(await crawler(B, 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)'), 200);
+        for (const table of ['content_view_counts', 'content_view_days', 'content_view_site_days', 'content_view_hours', 'content_view_bot_days']) {
+            assert.strictEqual(await readCreator(table, B), B, `${table}: historical mismatched/null owner corrected to the stable subject`);
+        }
+        const after = await raw.prepare(`SELECT creator_subject FROM content_view_counts WHERE service = 'network' AND kind = 'profile' AND item_id = ?`).get(B);
+        assert.strictEqual(after.creator_subject, B);
+        // Anonymous bare site totals are aggregate-only: they never disclose the stable subject owner (for example a
+        // profile that is no longer public) while authorized site rows and every total stay unchanged.
+        const anonSite = (await get('/aggregate?scope=site&id=network&days=7&real=1')).json;
+        assert.strictEqual(anonSite.real, true);
+        const anonNet = anonSite.rows.find((r) => r.id === 'network');
+        assert.ok(anonNet && anonNet.watched >= 1, 'open stats still carry the real totals');
+        assert.ok(anonSite.rows.every((r) => r.creator === null), 'anonymous site rows omit creator attribution');
+        assert.ok(!/usr_/.test(JSON.stringify(anonSite)), 'anonymous site answer exposes no stable subject');
+        const svcSite = (await getAuthed('/aggregate?scope=site&id=network&days=7&real=1', SERVICE)).json;
+        const svcNet = svcSite.rows.find((r) => r.id === 'network');
+        assert.ok(svcNet && /^usr_/.test(svcNet.creator || ''), 'authorized service site rows keep owner attribution');
+        assert.deepStrictEqual(anonNet, { ...svcNet, creator: null }, 'anonymous site row matches the authorized row minus creator');
+        assert.deepStrictEqual(anonSite.totals, svcSite.totals, 'anonymous site totals are unchanged');
+        const report = (await getAuthed(`/aggregate?scope=item&service=network&kind=profile&id=${B}&days=7&real=1`, SERVICE)).json.rows[0];
+        assert.strictEqual(report.creator, B, 'Report shows the corrected stable subject owner');
+        // Legacy handle-keyed rows stay untouched: a new write never reassigns them to today's owner.
+        await raw.prepare(`INSERT INTO content_view_counts (service, kind, item_id, site, creator_subject, views) VALUES ('network', 'profile', 'legacy_handle', 'network', ?, 4)`).run(A);
+        await post(human('legacy_handle', 'profile_legacy_human', B));
+        const legacy = await raw.prepare("SELECT creator_subject FROM content_view_counts WHERE service = 'network' AND kind = 'profile' AND item_id = 'legacy_handle'").get();
+        assert.strictEqual(legacy.creator_subject, A, 'a legacy handle row keeps its historical owner and is not reassigned to the current subject');
+        await post(human('not-a-subject', 'profile_bad_id', B));
+        const bogus = await raw.prepare("SELECT creator_subject FROM content_view_counts WHERE service = 'network' AND kind = 'profile' AND item_id = 'not-a-subject'").get();
+        assert.strictEqual(bogus.creator_subject, null, 'a non-subject profile key gets no creator');
+    });
+
     await check('watching now: live heartbeats inside 90 seconds, distinct people, busiest item named', async () => {
         const now = Date.now();
         await recordAt('test', 'stream', 'n1', 'live', 5, 'now_session_a1', { now, ip: '10.9.4.1', start: true });
@@ -481,6 +620,38 @@ const http = require('http');
         assert.ok(site.totals.live_now >= 3, 'the bare site total is public open stats');
         assert.ok(site.live_busiest && site.live_busiest.live_now >= 2, 'and it names the busiest live item, never a person');
         assert.ok(!JSON.stringify(site.live_busiest).includes('now_session'), 'never actor ids, only counts');
+    });
+
+    await check('anonymous site live summary never names profile activity (stable, legacy or withdrawn)', async () => {
+        const now = Date.now();
+        let ip = 0;
+        const liveProfile = (id, count) => Promise.all(Array.from({ length: count }, (_, i) =>
+            recordAt('network', 'profile', id, 'live', 5, `live_profile_${id}_${i}`, { now, ip: `10.9.8.${++ip}`, start: true })));
+        const stable = 'usr_01JZ0000000000000000000DDD';
+        const legacy = 'legacy_live_profile';
+        const withdrawn = 'usr_01JZ0000000000000000000EEE';
+        const site = async () => (await get('/aggregate?scope=site&days=7&real=1&now=1')).json;
+        const authorized = async () => (await getAuthed('/aggregate?scope=site&days=7&real=1&now=1', SERVICE)).json;
+        const baseline = await site();
+        const checkHidden = async (id, count, prior = null) => {
+            if (prior) await db.run('DELETE FROM content_view_actors WHERE service = ? AND kind = ? AND item_id = ?', ['network', 'profile', prior]);
+            await liveProfile(id, count);
+            const anon = await site();
+            const svc = await authorized();
+            assert.deepStrictEqual(anon.totals, svc.totals, 'totals include profile viewers and match the authorized summary');
+            assert.deepStrictEqual(svc.live_busiest, { service: 'network', kind: 'profile', item_id: id, live_now: count }, 'authorized attribution keeps the profile item');
+            assert.ok(anon.live_busiest && anon.live_busiest.service !== 'network' && anon.live_busiest.kind !== 'profile', 'anonymous summary hides profile activity');
+            assert.ok(!JSON.stringify(anon).includes(id), 'the anonymous response never contains the profile identifier');
+            assert.ok(!JSON.stringify(anon.live_busiest).includes('usr_'), 'anonymous live summary exposes no stable subject');
+        };
+        await checkHidden(stable, 4);
+        await checkHidden(legacy, 5, stable);
+        await checkHidden(withdrawn, 6, legacy);
+        const anon = await site();
+        assert.deepStrictEqual(anon.live_busiest, baseline.live_busiest, 'ordinary stream summary is unchanged');
+        assert.ok(anon.totals.live_now >= baseline.totals.live_now + 6, 'profile viewers still count in the anonymous total');
+        const svc = await authorized();
+        assert.deepStrictEqual(svc.live_busiest, { service: 'network', kind: 'profile', item_id: withdrawn, live_now: 6 });
     });
 
     await check('a service with media.views.record records for the person it acted for; without the cap the subject is ignored', async () => {
@@ -529,9 +700,44 @@ const http = require('http');
         assert.strictEqual(r.json.results[0].accepted, false, 'nor on a community ref');
     });
 
+    await check('non-service principals can read public views but cannot record or read private counts', async () => {
+        const own = ev('community', 'post', 801, 'impression', 1, 'beacon_session_801');
+        const foreign = ev('live', 'stream', 802, 'impression', 1, 'beacon_session_802');
+        const bot = { ref: { service: 'community', kind: 'post', id: '803' }, how: 'bot', seconds: 1, agent: 'TestBot' };
+        for (const [role, token] of [['app', APPRECORDER], ['scoped app', APPSCOPED], ['sandbox', SANDBOX], ['moderator', MOD]]) {
+            const r = await postAuthed({ events: [own, foreign, bot] }, token);
+            assert.strictEqual(r.status, 200, role);
+            assert.deepStrictEqual(r.json.results, Array.from({ length: 3 }, () => ({
+                accepted: false, counted: false, engaged: false, public: false, reason: 'principal',
+            })), role);
+        }
+        for (const ref of [own.ref, foreign.ref, bot.ref]) {
+            const publicCounts = await countsOf(ref.service, ref.kind, ref.id);
+            assert.ok(!publicCounts || publicCounts.views === 0, 'refused batches did not record anything');
+        }
+        // Public browser beacons and signed-in people retain their existing recording path.
+        assert.strictEqual((await post({ events: [own] })).json.results[0].public, true);
+        assert.strictEqual((await postAuthed({ events: [foreign] }, CREATOR)).json.results[0].public, true);
+        for (const token of [APPRECORDER, APPSCOPED, SANDBOX, MOD]) {
+            const c = await getAuthed('/counts?service=community&kind=post&id=801&real=1', token);
+            assert.ok(c.json.counts.views >= 1, 'public views are still readable');
+            assert.strictEqual(c.json.counts.real, undefined);
+            assert.strictEqual(c.headers.get('cache-control'), 'private, no-store');
+            assert.match(c.headers.get('vary') || '', /Authorization/);
+            const agg = await getAuthed('/aggregate?scope=item&service=community&kind=post&id=801&real=1', token);
+            assert.strictEqual(agg.json.real, false);
+            assert.strictEqual(agg.json.totals.watched, undefined);
+            assert.strictEqual(agg.headers.get('cache-control'), 'private, no-store');
+            assert.match(agg.headers.get('vary') || '', /Authorization/);
+            const ret = await getAuthed('/retention?service=community&kind=post&id=801', token);
+            assert.strictEqual(ret.status, 403);
+        }
+        assert.ok((await realCounts('community', 'post', '801')).real, 'first-party service still reads real numbers');
+    });
+
     await check('the network-wide creator listing is private and varies by Authorization even without real=1', async () => {
         const listing = '/aggregate?scope=creator&days=7';
-        for (const [name, token, status] of [['anonymous', null, 403], ['a person', CREATOR, 403], ['service', SERVICE, 200]]) {
+        for (const [name, token, status] of [['anonymous', null, 403], ['a person', CREATOR, 403], ['a scoped app', APPSCOPED, 403], ['a moderator', MOD, 403], ['service', SERVICE, 200]]) {
             const r = token ? await getAuthed(listing, token) : await get(listing);
             assert.strictEqual(r.status, status, `${name}: ${status}`);
             assert.strictEqual(r.headers.get('cache-control'), 'private, no-store', `${name}: never a shared cache`);
