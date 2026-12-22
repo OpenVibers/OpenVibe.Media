@@ -30,7 +30,11 @@ async function main() {
     await dbApi.initDb();
     const config = require('../server/config');
     const model = require('../server/objects/model');
+    const events = require('../server/events');
     const { createDetector } = require('../server/images/ai-orientation');
+    // Operator scripts queue their events in the same database for the running service's relay; dry runs write none.
+    // With Events disabled (EVENTS_PUBLISH=off) or no outbox table, initWriter returns null and orientation still runs.
+    if (opts.apply) await events.initWriter();
     const detector = createDetector({ config, db: dbApi });
     const totals = Object.fromEntries([['scanned', 0], ['found', 0], ...STATUSES.map((s) => [s, 0])]);
     totals.batches = 0;
@@ -69,12 +73,12 @@ async function main() {
         totals.after = cursor;
         totals.mode = opts.apply ? 'apply' : 'dry-run';
         console.log(JSON.stringify(totals));
-        if (totals.errors) process.exitCode = 1;
+        return totals.errors ? 1 : 0;
     } finally {
         await dbApi.close();
     }
 }
 
-if (require.main === module) main().catch((err) => { console.error(`orientation-detect: ${err.message}`); process.exitCode = 1; });
+if (require.main === module) main().then((code) => process.exit(code)).catch((err) => { console.error(`orientation-detect: ${err.message}`); process.exit(1); });
 
 module.exports = { parseArgs };

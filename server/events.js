@@ -15,13 +15,18 @@
  *   an object deleted / its visibility changed → media.object.deleted | media.object.visibility_changed
  *                                             (subject object <id>; payload object id, tenant,
  *                                             kind, legacy_ref and the times/visibilities, nothing else)
+ *   ai.activity (verified public image AI work) → ai.activity (anonymous internal envelope: service actor and
+ *                                             subject media, Contracts ai.activity@1 payload with actor null;
+ *                                             server/ai-activity.js; never picture-linked or public)
  *
  * The outbox row is written INSIDE the PostgreSQL transaction that makes the state change it describes
  * (record(), called from announce()): the event exists if and only if the change committed,
  * so a crash can neither lose an outcome nor announce one that rolled back. Delivery from the outbox
- * is at least once. Every event is `internal` visibility: a VOD's own visibility decides who may
- * see it, and consumers (Live, Search) apply it. Lifecycle outcomes are `important` (roadmap §6.3);
- * only storage.recovered is `low`.
+ * is at least once. Every event is `internal` visibility: a VOD's own visibility decides who may see it,
+ * consumers (Live, Search) apply it, and `ai.activity` is anonymous service-only so Network publishes only
+ * its rollups. Before delivering an `ai.activity` row the relay rechecks the internal object binding: a
+ * picture deleted, held, moderated or made non-public before delivery is skipped, not sent. Lifecycle
+ * outcomes are `important` (roadmap §6.3); only storage.recovered is `low`.
  *
  * Off unless EVENTS_URL and OV_OAUTH_CLIENT_SECRET are set (EVENTS_PUBLISH=off disables it).
  */
@@ -54,8 +59,114 @@ const JOB_TRANSITIONS = {
 };
 
 let outbox = null;
+let pruneTimer = null;
 let drainTimer = null;
 const stats = { queued: 0, lastError: null };
+
+const RETRYABLE_EVENT_STATUSES = new Set([401, 408, 409, 425, 429]);
+
+/** Mirrors openvibe-sdk/events outbox isPermanent: only Events refusing the envelope is terminal. */
+function isPermanentEventRejection(err) {
+    const status = err && err.status;
+    if (err && typeof err.url === 'string' && /\/oauth\/token(\?|$)/.test(err.url)) return false;
+    if (status === 409 && err.code === 'events.loop_detected') return true;
+    return Number.isInteger(status) && status >= 400 && status < 500 && !RETRYABLE_EVENT_STATUSES.has(status);
+}
+
+/**
+ * The activity lane sends one envelope per claim; check its full bound state at the HTTP
+ * handoff, after token resolution, with no subsequent lookups before fetch. Definitive
+ * withdrawal settles that row without publishing; a read error retries only it. Anything
+ * that is not an activity Events POST is unrelated traffic and passes straight through.
+ */
+function handoffActivityFetch(raw, baseFetch) {
+    return async (url, opts = {}) => {
+        const requestUrl = String(url);
+        const method = String((opts && opts.method) || 'GET').toUpperCase();
+        if (method !== 'POST' || !/\/api\/v1\/events(?:\?|$)/.test(requestUrl) || typeof (opts && opts.body) !== 'string') {
+            return await baseFetch(url, opts);
+        }
+        let parsed;
+        try { parsed = JSON.parse(opts.body); } catch { return await baseFetch(url, opts); }
+        const many = parsed && Array.isArray(parsed.events);
+        const envs = many ? parsed.events : [parsed];
+        if (!envs.some((env) => env && env.event_type === 'ai.activity')) return await baseFetch(url, opts);
+        const kept = [];
+        let dropped = false;
+        for (const env of envs) {
+            if (!env || env.event_type !== 'ai.activity') { kept.push(env); continue; }
+            const binding = await raw.prepare('SELECT object_id FROM media_ai_activity_bindings WHERE event_id = ?').get(env.event_id);
+            // A pending activity event always has its binding until the outbox row is settled atomically. Do not
+            // synthesize a successful sent result for a missing binding: let the row retry instead.
+            if (!binding) throw new Error(`activity binding missing for pending event ${String(env.event_id)}`);
+            if (await require('./ai-activity').eligibilityState(raw, binding.object_id)) kept.push(env);
+            else dropped = true;
+        }
+        if (!kept.length) {
+            const result = many ? { results: [] } : { event_id: envs[0] && envs[0].event_id, duplicate: true, cursor: null };
+            return Response.json(result);
+        }
+        if (dropped) {
+            return await baseFetch(url, { ...opts, body: JSON.stringify(many ? { ...parsed, events: kept } : kept[0]) });
+        }
+        return await baseFetch(url, opts);
+    };
+}
+
+/**
+ * The activity outbox settles each claimed row (sent_at or rejected_at) locally after Events answers. Clean
+ * the picture binding in the same SQL statement as that settlement, so a failed local settlement can never
+ * combine with early binding cleanup to make a retry look sent: both commit together or neither does.
+ * Every other statement passes straight through to the handle.
+ */
+function activityOutboxDb(raw) {
+    const settle = async (sql, params = []) => {
+        const text = String(sql);
+        if (/^\s*UPDATE\s+media_activity_event_outbox\s+SET\s+sent_at\b/i.test(text)) {
+            return await raw.query(`WITH updated AS (${text} RETURNING event_id)
+                DELETE FROM media_ai_activity_bindings WHERE event_id IN (SELECT event_id FROM updated)`, params);
+        }
+        if (/^\s*UPDATE\s+media_activity_event_outbox\s+SET\s+rejected_at\b/i.test(text)) {
+            return await raw.query(`WITH updated AS (${text} RETURNING event_id)
+                DELETE FROM media_ai_activity_bindings WHERE event_id IN (SELECT event_id FROM updated)`, params);
+        }
+        return await raw.query(sql, params);
+    };
+    return new Proxy(raw, {
+        get(target, prop) {
+            if (prop === 'query') return settle;
+            const value = target[prop];
+            return typeof value === 'function' ? value.bind(target) : value;
+        },
+    });
+}
+
+function activityEvents(raw, client) {
+    return {
+        prepare: (...args) => client.prepare(...args),
+        // Delivery only talks to Events; the binding is removed atomically with the outbox settlement above.
+        publish: (env, opts) => client.publish(env, opts),
+    };
+}
+
+function combineRelays(normal, activity) {
+    async function both(method, ...args) {
+        return Promise.all([normal[method](...args), activity[method](...args)]);
+    }
+    return {
+        enqueue(t, env) { return (env.event_type === 'ai.activity' ? activity : normal).enqueue(t, env); },
+        start() { normal.start(); activity.start(); },
+        kick() { normal.kick(); activity.kick(); },
+        stop: () => both('stop'),
+        async flush() {
+            const [a, b] = await both('flush');
+            return { sent: a.sent + b.sent, failed: a.failed + b.failed, rejected: a.rejected + b.rejected };
+        },
+        async pending() { const [a, b] = await both('pending'); return Number(a) + Number(b); },
+        async rejected() { const [a, b] = await both('rejected'); return Number(a) + Number(b); },
+        prune: (...args) => both('prune', ...args),
+    };
+}
 
 function init({
     eventsUrl = (process.env.EVENTS_URL || '').replace(/\/+$/, ''),
@@ -75,21 +186,27 @@ function init({
         }
         return null;
     }
-    const tokens = createServiceTokenClient({ tokenUrl: `${networkUrl}/oauth/token`, clientId, clientSecret, fetch: fetchImpl });
-    const client = createClient({ baseUrls: { events: eventsUrl }, tokenProvider: tokens, fetch: fetchImpl, retries: 0 });
-    // The PostgreSQL outbox (its table is in migrations/0001_initial.sql); enqueue() joins the caller's transaction.
-    outbox = createPgOutbox(db.getDb(), {
-        events: createEventsClient(client, { source: 'media' }),
-        intervalMs,
-        onError: (err) => {
-            const msg = err && err.message;
-            if (msg !== stats.lastError) console.warn('[Events] publish failed (will retry):', msg);
-            stats.lastError = msg;
-        },
+    const fetch = (url, opts) => (fetchImpl || globalThis.fetch)(url, opts);
+    const tokens = createServiceTokenClient({ tokenUrl: `${networkUrl}/oauth/token`, clientId, clientSecret, fetch });
+    const raw = db.getDb();
+    const clientOptions = { baseUrls: { events: eventsUrl }, tokenProvider: tokens, retries: 0 };
+    const eventsClient = (fetch) => createEventsClient(createClient({ ...clientOptions, fetch }), { source: 'media' });
+    const onError = (err) => {
+        const msg = err && err.message;
+        if (msg !== stats.lastError) console.warn('[Events] publish failed (will retry):', msg);
+        stats.lastError = msg;
+    };
+    const normal = createPgOutbox(raw, {
+        events: eventsClient(fetch), intervalMs, onError, table: 'media_normal_event_outbox',
     });
+    const activity = createPgOutbox(activityOutboxDb(raw), {
+        events: activityEvents(raw, eventsClient(handoffActivityFetch(raw, fetch))),
+        intervalMs, onError, table: 'media_activity_event_outbox', batchSize: 1,
+    });
+    outbox = combineRelays(normal, activity);
     outbox.start();
-    const prune = setInterval(() => { outbox.prune().catch(() => { /* next time */ }); }, 6 * 60 * 60 * 1000);
-    if (prune.unref) prune.unref();
+    pruneTimer = setInterval(() => { outbox.prune().catch(() => { /* next time */ }); }, 6 * 60 * 60 * 1000);
+    if (pruneTimer.unref) pruneTimer.unref();
     // Object changes that no Media transaction recorded (a row deleted outside one, operator SQL).
     if (drainTimer) clearInterval(drainTimer);
     drainTimer = setInterval(() => { drainObjectChanges().catch((err) => console.warn('[Events] object changes:', err.message)); }, intervalMs);
@@ -268,6 +385,37 @@ async function recordIndexDocument(eventType, subject, payload) {
 }
 
 /**
+ * Queue one verified public image AI activity event (ai.activity@1, server/ai-activity.js) inside the
+ * transaction that records the work. The envelope must be anonymous and internal (service actor and
+ * subject media, payload actor null); the object id stays only in Media's internal binding table so the
+ * relay can recheck eligibility before delivery. Returns the prepared envelope (with event_id), or null
+ * when the outbox is off. Throws outside a transaction or when the insert fails, so the caller's
+ * transaction can roll back its part.
+ */
+async function recordAiActivity(envelope, { objectId } = {}) {
+    if (!outbox) return null;
+    if (!envelope || envelope.event_type !== 'ai.activity') throw new Error('recordAiActivity expects an ai.activity envelope');
+    if (envelope.visibility !== 'internal'
+        || envelope.actor?.type !== 'service' || envelope.actor?.id !== 'media'
+        || envelope.subject?.type !== 'service' || envelope.subject?.id !== 'media') {
+        throw new Error('recordAiActivity expects an anonymous internal service ai.activity envelope');
+    }
+    if (typeof objectId !== 'string' || !objectId || objectId.length > 128) throw new Error('recordAiActivity expects a bounded internal object binding');
+    const t = inTx();
+    const env = await outbox.enqueue(t, {
+        event_type: envelope.event_type,
+        actor: envelope.actor,
+        subject: envelope.subject,
+        visibility: envelope.visibility,
+        priority: envelope.priority,
+        payload: envelope.payload,
+    });
+    await t.query('INSERT INTO media_ai_activity_bindings (event_id, object_id) VALUES ($1, $2)', [env.event_id, objectId]);
+    stats.queued++;
+    return env;
+}
+
+/**
  * Queue a staff action on someone else's media (media.moderation.action, common.moderation-action@1) for
  * Network's moderation audit. Same rule as record(): inside the transaction that performs the action.
  * Sandbox tenants announce nothing.
@@ -292,6 +440,8 @@ async function recordModeration(appId, payload) {
  */
 async function initWriter() {
     if (outbox) return outbox;
+    // Explicitly disabled publishing, or a restore drill: the running service relays nothing, so write no rows.
+    if (process.env.EVENTS_PUBLISH === 'off' || require('./drill').enabled) return null;
     const raw = db.getDb();
     if (!await raw.prepare("SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'event_outbox'").get()) return null;
     const client = createClient({ baseUrls: { events: 'http://127.0.0.1:9' }, retries: 0 });
@@ -388,9 +538,10 @@ async function status() {
 function _reset() {
     if (outbox) outbox.stop();
     outbox = null;
+    if (pruneTimer) { clearInterval(pruneTimer); pruneTimer = null; }
     if (drainTimer) { clearInterval(drainTimer); drainTimer = null; }
     stats.queued = 0; stats.lastError = null;
 }
 
 module.exports = {
-    recordView, init, initWriter, record, publish, recordPlacement, recordTimeline, recordIndexDocument, recordModeration, recordJob, recordUsage, checkUsage, recordObjectChanges, drainObjectChanges, discardObjectChanges, objectChangeEvent, kick, status, TYPES, PLACEMENT_TYPES, TIMELINE_TYPES, JOB_TRANSITIONS, _reset };
+    recordView, init, initWriter, record, publish, recordPlacement, recordTimeline, recordIndexDocument, recordAiActivity, recordModeration, recordJob, recordUsage, checkUsage, recordObjectChanges, drainObjectChanges, discardObjectChanges, objectChangeEvent, kick, status, TYPES, PLACEMENT_TYPES, TIMELINE_TYPES, JOB_TRANSITIONS, _reset };

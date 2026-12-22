@@ -772,6 +772,10 @@ async function purgeOne(obj) {
     const lockerErasure = obj.app_id === 'locker' && md.no_restore === true;
     if (!lockerErasure && locations.some(l => l.provider === 'r2')) return false;
     const root = path.resolve(config.objects.path) + path.sep;
+    // A turned picture (images/rotate.js) leaves retired generations, their `.original` links and possibly an
+    // interrupted turn's staging beside the current copy; none of them is a location. Erase the whole family of
+    // every key this object ever stored, except a file another object still points at.
+    if (!await purgeGenerations(obj, locations, root)) return false;
     for (const l of locations) {
         if (l.provider !== 'local') {
             if (!lockerErasure) continue;
@@ -792,8 +796,40 @@ async function purgeOne(obj) {
     // is not marked done and the next pass retries it rather than losing the key.
     const tl = await require('./timeline').removeObject(obj.id);
     if (tl.pending) return false;
+    // The turn receipts name who turned it (a user subject): they go once their files are gone.
+    await db.run('DELETE FROM media_image_turn_receipts WHERE object_id = ?', [obj.id]);
     md.purged_at = new Date().toISOString();
     await db.run('UPDATE media_objects SET metadata = ?, updated_at = ov_now() WHERE id = ?', [JSON.stringify(md), obj.id]);
+    return true;
+}
+
+/**
+ * Unlink every generation file of a purged object: the families of its local locations, of every key its turn
+ * receipts recorded and of its own stored path. A file named by another object's location or canonical key is
+ * an active reference and stays. false when a file outside the objects root or a failed delete must be retried.
+ */
+async function purgeGenerations(obj, locations, root) {
+    const { familyFiles } = require('../images/generations');
+    const keys = new Set([objectFilePath(obj)]);
+    for (const l of locations) if (l.provider === 'local' && l.key) keys.add(l.key);
+    const receipts = await db.all('SELECT old_key, new_key FROM media_image_turn_receipts WHERE object_id = ?', [obj.id]);
+    for (const r of receipts) for (const k of [r.old_key, r.new_key]) if (k) keys.add(k);
+    const files = new Set();
+    for (const key of keys) {
+        if (!path.resolve(key).startsWith(root)) return false;
+        let found;
+        try { found = familyFiles(key); } catch { return false; }
+        for (const f of found) files.add(f);
+    }
+    for (const file of files) {
+        const forms = [...new Set([file, path.resolve(file)])];
+        const marks = forms.map(() => '?').join(', ');
+        const inUse = await db.get(`SELECT 1 AS used FROM media_locations WHERE provider = 'local' AND key IN (${marks}) AND object_id <> ?
+                                    UNION ALL SELECT 1 FROM media_objects WHERE canonical_provider = 'local' AND canonical_key IN (${marks}) AND id <> ?
+                                    LIMIT 1`, [...forms, obj.id, ...forms, obj.id]);
+        if (inUse) continue;
+        try { fs.unlinkSync(file); } catch (e) { if (e.code !== 'ENOENT') return false; }
+    }
     return true;
 }
 
