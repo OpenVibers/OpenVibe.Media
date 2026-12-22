@@ -21,14 +21,17 @@ merges, mutates or emits anything.
   `ended_at`; unsettled rows use the first committed seal, or object creation when there is no seal, for ordering
   only. Stable barrier evidence that straddles a possible join blocks that join. An accepted historical End receipt is authoritative even if the row still says `grace_expired`. An intentional
   End can complete a chain, but never joins the next broadcast. Filtered rows are counted only, without exposing
-  their IDs or private details. A join requires `0 <= gap < gap_minutes` (default 30) between verified captures, the
-  same logical source and compatible visibility/source kind, and at most 256 epochs (abandoned epochs count).
+  their IDs or private details. A join requires `0 <= gap < gap_minutes` (default 30) between adjacent verified captures,
+  the same logical source and compatible visibility/source kind, and at most 256 epochs (abandoned epochs count).
+  Lifecycle neighbours that would skip or overlap another verified capture are not joined.
 - Every candidate group reports its object ids, verified capture `from_at`/`to_at` (and `capture_from_ms`/
   `capture_to_ms`), ordered sealed parts with elapsed bounds and commit seal times, the per-broadcast summary (media
   duration, elapsed span and internal gaps), and each join's capture gap in milliseconds.
-- The scan is bounded (`LIMIT` plus an explicit row cap and a returned-group cap with `truncated` metadata). Coverage is
-  limited to `media_broadcasts` authority rows; legacy source-kind rows are labeled `source_kind: 'legacy'`, and legacy
-  VODs without an authority row are outside the dry run's coverage.
+- The scan is bounded (`LIMIT` plus an explicit row cap and a returned-group cap). `counts.groups` and
+  `counts.broadcasts_in_groups` are totals across all candidate groups. `limits.groups_returned` and
+  `limits.broadcasts_returned` count only the groups and broadcasts in this report, and `truncated` indicates
+  omitted groups. Coverage is limited to `media_broadcasts` authority rows; legacy source-kind rows are labeled
+  `source_kind: 'legacy'`, and legacy VODs without an authority row are outside the dry run's coverage.
 
 ## Use
 

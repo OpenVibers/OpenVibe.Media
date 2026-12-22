@@ -385,6 +385,20 @@ async function planMergeDryRun({ database = require('../db/database'), owner = n
         // One shared chronology for every row (candidates and all barrier kinds): lifecycle commit ordering.
         if (list.some((item) => item.order_ms == null)) continue; // unknown barrier position; do not guess
         list.sort((a, b) => a.order_ms - b.order_ms || Number(a.eligible) - Number(b.eligible) || a.object_id.localeCompare(b.object_id));
+        // A separate capture order is a fence, not the traversal order: delayed completion can otherwise make
+        // two lifecycle neighbours skip a verified capture. Do not re-order lifecycle barriers to fix that.
+        const captures = list.filter((item) => item.eligible)
+            .sort((a, b) => a.capture_from_ms - b.capture_from_ms || a.capture_to_ms - b.capture_to_ms
+                || a.object_id.localeCompare(b.object_id));
+        const captureNext = new Map();
+        let earlierCaptureEnd = -Infinity;
+        for (let i = 0; i + 1 < captures.length; i++) {
+            const previous = captures[i], next = captures[i + 1], following = captures[i + 2];
+            if (earlierCaptureEnd <= previous.capture_from_ms && (!following || next.capture_to_ms <= following.capture_from_ms)) {
+                captureNext.set(previous, next);
+            }
+            earlierCaptureEnd = Math.max(earlierCaptureEnd, previous.capture_to_ms);
+        }
         // A barrier's stable evidence can straddle a candidate's order. Do not pick one of those times to
         // justify a join across the others; move monotonically through the ranges with the sorted candidates.
         const barriers = list.filter((item) => !item.eligible)
@@ -406,6 +420,7 @@ async function planMergeDryRun({ database = require('../db/database'), owner = n
             const gap = item.capture_from_ms - previous.capture_to_ms;
             const epochs = chain.reduce((total, entry) => total + entry.epoch_count, 0) + item.epoch_count;
             const joinable = previous.end_reason === 'grace_expired'
+                && captureNext.get(previous) === item
                 && !crossesBarrier(previous.order_ms, item.order_ms)
                 && gap >= 0 && gap < gapMs
                 && item.source_kind === previous.source_kind
@@ -428,7 +443,7 @@ async function planMergeDryRun({ database = require('../db/database'), owner = n
             scanned_broadcasts: scanned,
             eligible_broadcasts: eligible.length,
             groups: totalGroups,
-            broadcasts_in_groups: returnedGroups.reduce((total, group) => total + group.object_ids.length, 0),
+            broadcasts_in_groups: groups.reduce((total, group) => total + group.object_ids.length, 0),
             skipped,
         },
         coverage: {
@@ -438,7 +453,9 @@ async function planMergeDryRun({ database = require('../db/database'), owner = n
         },
         unresolved: { clock: skipped.unresolved_clock },
         truncated: totalGroups > returnedGroups.length,
-        limits: { max_scan_rows: MAX_SCAN_ROWS, max_groups: MAX_REPORT_GROUPS, scan_rows: rows.length, groups_returned: returnedGroups.length },
+        limits: { max_scan_rows: MAX_SCAN_ROWS, max_groups: MAX_REPORT_GROUPS, scan_rows: rows.length,
+            groups_returned: returnedGroups.length,
+            broadcasts_returned: returnedGroups.reduce((total, group) => total + group.object_ids.length, 0) },
         groups: returnedGroups,
     };
 }

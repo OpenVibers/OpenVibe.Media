@@ -12,6 +12,15 @@
  */
 const path = require('path');
 
+function reportCountsLines(report) {
+    const c = report.counts;
+    const lines = [`Window ${c.eligible_broadcasts} eligible of ${c.scanned_broadcasts} scanned broadcast(s); ${c.groups} candidate group(s), ${c.broadcasts_in_groups} broadcast(s).`];
+    if (report.truncated) {
+        lines.push(`Showing ${report.limits.groups_returned} of ${c.groups} groups and ${report.limits.broadcasts_returned} of ${c.broadcasts_in_groups} grouped broadcasts (truncated).`);
+    }
+    return lines;
+}
+
 async function run(args, { log = console.log, error = console.error } = {}) {
     try {
         await main(args, log);
@@ -53,7 +62,7 @@ async function main(args, log) {
     } else {
         const c = report.counts;
         log(`Broadcast merge dry run (read-only, no writes), ${report.generated_at}`);
-        log(`Window ${c.eligible_broadcasts} eligible of ${c.scanned_broadcasts} scanned broadcast(s); ${c.groups} candidate group(s), ${c.broadcasts_in_groups} broadcast(s).`);
+        for (const line of reportCountsLines(report)) log(line);
         for (const [name, count] of Object.entries(c.skipped)) log(`  skipped ${name.padEnd(20)} ${count}`);
         log('');
         for (const group of report.groups) {
@@ -68,4 +77,4 @@ async function main(args, log) {
 
 // A piped stdout may still have pending writes after close() returns. Do not force exit.
 if (require.main === module) run(process.argv.slice(2)).then((code) => { process.exitCode = code; });
-module.exports = { run };
+module.exports = { run, reportCountsLines };
