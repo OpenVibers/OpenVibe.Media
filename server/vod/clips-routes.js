@@ -67,10 +67,14 @@ const clipUpload = multer({
 // the clip.ready / clip.failed payloads leave them out, as vodPublic's do. `hls` selects the playlist
 // fields: undefined = discover them for this row (a single-item read), false = omit them (an event payload
 // must never carry a signed URL into the outbox), an object = the answer a list route already batched.
-async function clipPublic(clip, { readiness = false, hls, counts = false } = {}) {
+async function clipPublic(clip, { readiness = false, hls, counts = false, realFor = null } = {}) {
     if (!clip) return null;
+    // The distinct-visitor count is the creator's number as much as the real counts are: it is published only to a
+    // caller that may read this item's real numbers (server/views/real.js).
+    const reader = typeof realFor === 'function' ? realFor : (counts === 'real' ? () => true : null);
+    const mayReal = reader ? reader(null, { service: 'media', kind: 'clip', id: String(clip.id) }) : true;
     const out = {
-        unique_views: clip.unique_views || 0,
+        ...(mayReal ? { unique_views: clip.unique_views || 0 } : {}),
 
         id: clip.id,
         app_id: clip.app_id,
@@ -124,7 +128,8 @@ async function clipPublic(clip, { readiness = false, hls, counts = false } = {})
     else if (hls) Object.assign(out, hls);
     if (readiness) out.readiness = await require('../objects/readiness').forRow(clip);
     // The one view store's numbers (server/views/unified.js); see vodPublic's note on why this is opt-in.
-    if (counts) out.counts = await require('../views/unified').countsFor({ service: 'media', kind: 'clip', id: String(clip.id) }, { realFor: () => counts === 'real' });
+    if (counts) out.counts = await require('../views/unified').countsFor({ service: 'media', kind: 'clip', id: String(clip.id) },
+        { realFor: typeof realFor === 'function' ? realFor : (counts === 'real' ? () => true : () => false) });
     return out;
 }
 
@@ -309,7 +314,7 @@ router.post('/', tenantAuth({ verb: 'write', allowUser: true }), clipUpload.sing
         await registerClip(req, clipId, visibility);
         if (win) {
             await clipJobs.makeVirtual(clipId, win);
-            return res.status(201).json({ ...await clipPublic(await db.getClipById(clipId, appId), { readiness: true }) });
+            return res.status(201).json(require('../views/real').privateAnswer(res, { ...await clipPublic(await db.getClipById(clipId, appId), { readiness: true, realFor: require('../views/real').tenantRealFor(req) }) }));
         }
 
         // The cut is a media job (clip.cut, WS-G task 3): media.job.* events, retries with backoff, and a
@@ -372,7 +377,7 @@ async function _createRecordingClip(req, res, vod, startTime, endTime, body) {
     const clipId = result.lastInsertRowid;
     await registerClip(req, clipId, visibility);
     await require('./clip-jobs').makeVirtual(clipId, { objectId: rec.id, endTime: startTime + Number(last.end_ms) / 1000 });
-    return res.status(201).json({ ...await clipPublic(await db.getClipById(clipId, req.appId), { readiness: true }) });
+    return res.status(201).json(require('../views/real').privateAnswer(res, { ...await clipPublic(await db.getClipById(clipId, req.appId), { readiness: true, realFor: require('../views/real').tenantRealFor(req) }) }));
 }
 
 /**
@@ -430,7 +435,7 @@ async function _createUploadedClip(req, res) {
             .catch(err => console.warn(`[Clips] Thumbnail failed for clip ${clipId}:`, err.message));
 
         console.log(`[Clips] Direct upload: clip ${clipId} (${req.appId}, ${duration.toFixed ? duration.toFixed(1) : duration}s)`);
-        res.status(201).json({ ...await clipPublic(await db.getClipById(clipId, req.appId), { readiness: true }) });
+        res.status(201).json(require('../views/real').privateAnswer(res, { ...await clipPublic(await db.getClipById(clipId, req.appId), { readiness: true, realFor: require('../views/real').tenantRealFor(req) }) }));
     } catch (err) {
         console.error('[Clips] Upload error:', err.message);
         tools.cleanupTempFile(clipPath);
@@ -473,11 +478,13 @@ router.get('/', tenantAuth({ verb: 'list', allowUser: true }), async (req, res) 
         const clips = await db.listClips(req.appId, filters);
         const total = await db.countClips(req.appId, filters);
         const hls = await require('../objects/hls').discoveryMany(clips);
-        const outClips = await Promise.all(clips.map(async c => await clipPublic(c, { readiness: true, hls: hls.get(String(c.object_id)) || null })));
+        const outClips = await Promise.all(clips.map(async c => await clipPublic(c, { readiness: true, hls: hls.get(String(c.object_id)) || null, realFor: require('../views/real').tenantRealFor(req) })));
         // One batched read of the view store for the page the app renders (never one query a card).
-        const viewCounts = await require('../views/unified').countsMany(outClips.map((c) => ({ service: 'media', kind: 'clip', id: String(c.id) })), { realFor: () => req.query.real === '1' });
+        // The real numbers are the creator's, an admin's and a first-party service's (server/views/real.js): the
+        // reader asks per item, so ?real=1 never publishes another creator's numbers to this caller.
+        const viewCounts = await require('../views/unified').countsMany(outClips.map((c) => ({ service: 'media', kind: 'clip', id: String(c.id) })), { realFor: require('../views/real').tenantRealFor(req) });
         for (const c of outClips) c.counts = viewCounts[`media:clip:${c.id}`];
-        res.json({ clips: outClips, total, limit, offset, hasMore: offset + clips.length < total });
+        res.json(require('../views/real').privateAnswer(res, { clips: outClips, total, limit, offset, hasMore: offset + clips.length < total }));
     } catch (err) {
         console.error('[Clips] List error:', err.message);
         res.status(500).json({ error: 'Failed to list clips' });
@@ -513,7 +520,7 @@ router.get('/:id', tenantAuth({ verb: 'read', allowUser: true }), async (req, re
         }
         // Bare object, mirroring GET /vods/:id per CONTRACTS.md.
         // Detail responses carry the transcript too (lists stay light).
-        res.json({ ...await clipPublic(clip, { readiness: true, counts: req.query.real === '1' ? 'real' : true }), ai_transcript: clip.ai_transcript || null });
+        res.json(require('../views/real').privateAnswer(res, { ...await clipPublic(clip, { readiness: true, counts: true, realFor: require('../views/real').tenantRealFor(req) }), ai_transcript: clip.ai_transcript || null }));
     } catch (err) {
         res.status(500).json({ error: 'Failed to get clip' });
     }
@@ -544,7 +551,7 @@ router.post('/:id/recut', tenantAuth({ verb: 'write' }), async (req, res) => {
             const win = await clipJobs.timelineWindow(vod, Number(clip.start_time) || 0, Number(clip.end_time) || 0);
             if (win) {
                 await clipJobs.makeVirtual(clipId, win);
-                return res.json({ ...await clipPublic(await db.getClipById(clipId, req.appId), { readiness: true }) });
+                return res.json(require('../views/real').privateAnswer(res, { ...await clipPublic(await db.getClipById(clipId, req.appId), { readiness: true, realFor: require('../views/real').tenantRealFor(req) }) }));
             }
         }
         // A manual retry resets the attempt counter so it gets the full ladder again (not projected: no object change).
@@ -584,7 +591,10 @@ router.post('/:id/trim', tenantAuth({ verb: 'write' }), async (req, res) => {
         if (from < 0 || to > len + 0.5) return res.status(400).json({ error: `start_s and end_s must lie inside the clip (0 to ${len.toFixed(1)} s)` });
         to = Math.min(to, len);
         if (to - from < 1) return res.status(400).json({ error: 'Clip must be at least 1 second' });
-        if (from < 0.05 && to > len - 0.05) return res.json({ ...await clipPublic(clip, { readiness: true }), unchanged: true });
+        // The whole clip: nothing changes. The distinct-visitor count is the creator's number, so it goes only to a
+        // caller that may read this item's real numbers, and an answer that carries a creator's number is never cached.
+        if (from < 0.05 && to > len - 0.05) return res.json(require('../views/real').privateAnswer(res,
+            { ...await clipPublic(clip, { readiness: true, realFor: require('../views/real').tenantRealFor(req) }), unchanged: true }));
         if (await objects.isHeldRow(clip)) return res.status(409).json({ error: 'Clip is under a retention hold', code: 'media.object.held' });
         const clipJobs = require('./clip-jobs');
         if (await clipJobs.activeCut(req.appId, clip.id)) return res.status(409).json({ error: 'Clip is still being cut' });
@@ -617,7 +627,8 @@ router.post('/:id/trim', tenantAuth({ verb: 'write' }), async (req, res) => {
         if (file && !(set && set.changes)) return res.status(409).json({ error: 'Clip is still being cut' });
         if (win) {
             await clipJobs.makeVirtual(clip.id, win);
-            return res.json({ ...await clipPublic(await db.getClipById(clip.id, req.appId), { readiness: true }) });
+            return res.json(require('../views/real').privateAnswer(res,
+                { ...await clipPublic(await db.getClipById(clip.id, req.appId), { readiness: true, realFor: require('../views/real').tenantRealFor(req) }) }));
         }
         let job;
         try { ({ job } = await clipJobs.enqueueCut(req.appId, clip.id, { reason: 'trim', createdBy: `app:${req.appId}`, prev })); }
@@ -672,7 +683,7 @@ router.put('/:id', tenantAuth({ verb: 'write' }), async (req, res) => {
             // Made public (or already public): its watch page and the sitemap are indexable now.
             await require('../indexnow-notify').pingWatch('clip', await db.getClipById(clip.id));
         }
-        res.json({ clip: await clipPublic(await db.getClipById(clip.id, req.appId), { readiness: true, counts: req.query.real === '1' ? 'real' : true }) });
+        res.json(require('../views/real').privateAnswer(res, { clip: await clipPublic(await db.getClipById(clip.id, req.appId), { readiness: true, counts: true, realFor: require('../views/real').tenantRealFor(req) }) }));
     } catch (err) {
         res.status(500).json({ error: 'Failed to update clip' });
     }

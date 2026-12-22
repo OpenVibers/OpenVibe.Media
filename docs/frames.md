@@ -14,7 +14,7 @@ same current access, source policy, generation and revocation rules as playback.
 
 `at_ms` is a required nonnegative safe integer; `format` is `webp`, `jpeg`/`jpg` or `avif`. Invalid arguments
 answer `400 frames.invalid_request`; an out-of-range or undecodable moment answers `404 frames.not_available`; a
-missing source answers `410 frames.vod_gone` unless the retained cached frame still exists; a full rebuild queue
+missing source answers `410 frames.vod_gone` unless the exact retained cached frame still exists (the durable index keeps built elapsed times addressable after source removal/restart); a full rebuild queue
 answers `429 frames.busy` with `Retry-After`. Responses are `private, no-store`.
 
 Every metadata, image, strip and asset read rechecks current object access and the current source generation. Assets
