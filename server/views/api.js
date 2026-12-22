@@ -203,6 +203,11 @@ router.get('/aggregate', async (req, res) => {
     if (realRequested || real || liveNow || creatorListing) res.set('Vary', 'Origin, Authorization');
     const out = await views.aggregate({
         real,
+        // Bare site totals are aggregate-only for anonymous callers: per-site rows omit creator attribution and
+        // the live summary omits profile item identifiers (which would otherwise expose a creator's stable subject,
+        // such as a formerly or withdrawn public Network profile). Authorized service/admin and creator-scoped reads
+        // keep their attribution, profile summaries and numbers.
+        creator_visible: !openStats || isPrivileged(caller),
         wiki_allowed: !!(caller && (caller.admin || isWikiService(caller))),
         scope,
         id,

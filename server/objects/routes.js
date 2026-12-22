@@ -45,6 +45,7 @@
 const express = require('express');
 const fs = require('fs');
 const { pipeFile } = require('./pipe-file');
+const { parseRangeHeader, matchesUpstreamRange } = require('../range-cap');
 const path = require('path');
 const crypto = require('crypto');
 const { ids, http } = require('openvibe-contracts');
@@ -1094,26 +1095,23 @@ publicRouter.get('/:id/source/index.m3u8', hlsRoute(async (req, res, { obj, quer
     res.type(HLS_TYPE).send(timeline.mediaPlaylist(rows, { query }));
 }));
 
-/** The client's Range over a `length`-byte body: { start, end } (inclusive), null for the whole, false if unsatisfiable. */
-function sliceRange(header, length) {
-    const m = /^bytes=(\d*)-(\d*)$/.exec(String(header || '').trim());
-    if (!m || (!m[1] && !m[2])) return null;
-    let start = m[1] ? Number(m[1]) : Math.max(0, length - Number(m[2]));
-    let end = m[1] && m[2] ? Math.min(Number(m[2]), length - 1) : length - 1;
-    if (start >= length || end < start) return false;
-    return { start, end };
-}
-
 /**
  * A packed segment: bytes [offset, offset + length) of its chunk, from a local file or a ranged GET of a presigned URL,
  * answered as if the segment were its own file (Range over the segment, 206/416, Content-Length).
  */
-async function sendSlice(req, res, { file, url, offset, length, headers }) {
-    const r = sliceRange(req.headers.range, length);
+async function sendSlice(req, res, { file, url, offset, length, packed = false, headers }) {
+    const sliceEnd = offset + length;
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length)
+        || length <= 0 || !Number.isSafeInteger(sliceEnd)) return false;
+    const r = parseRangeHeader(req.headers.range, length);
     if (r === false) { res.writeHead(416, { 'Content-Range': `bytes */${length}`, ...headers }); return res.end(); }
     const { start, end } = r || { start: 0, end: length - 1 };
     const head = { ...headers, 'Accept-Ranges': 'bytes', 'Content-Length': end - start + 1, ...(r && { 'Content-Range': `bytes ${start}-${end}/${length}` }) };
     if (file) {
+        const stat = await fs.promises.stat(file).catch(() => null);
+        if (!stat || !stat.isFile() || stat.size < sliceEnd) return false;
+        if (res.destroyed) return;
+        require('./timeline-cache').served(file);
         res.writeHead(r ? 206 : 200, head);
         // Closed however the response ends: a seek aborts this slice, and an open descriptor would keep an offloaded
         // VOD's deleted bytes on disk (pipe-file.js).
@@ -1126,7 +1124,16 @@ async function sendSlice(req, res, { file, url, offset, length, headers }) {
     let body = null;
     try {
         const up = await fetch(url, { headers: { range: `bytes=${offset + start}-${offset + end}` }, signal: AbortSignal.any([ac.signal, AbortSignal.timeout(SLICE_FETCH_MS)]) });
-        body = up.status === 206 ? Buffer.from(await up.arrayBuffer()) : null;
+        // Verify the upstream answered the exact window before its bytes are relabeled as this
+        // segment's slice below: a shifted or whole-object answer of the right length is still
+        // the wrong bytes, and must fail over to the next copy instead.
+        const limits = { minimumLength: sliceEnd, ...(packed ? {} : { exactLength: sliceEnd }) };
+        if (up.status === 206 && matchesUpstreamRange(up.headers.get('content-range'), offset + start, offset + end, limits)) {
+            body = Buffer.from(await up.arrayBuffer());
+        } else {
+            // Release a failed copy before trying the next one.
+            await up.body?.cancel();
+        }
     } catch {
         body = null;
     } finally {
@@ -1148,7 +1155,7 @@ async function sendSegmentRow(req, res, { obj, closed }, row, rendition) {
     const mime = Number(row.seq) <= 0 ? 'video/mp4' : 'video/iso.segment';
     const headers = { 'Content-Type': mime, 'Cache-Control': closed ? 'private, no-store' : 'public, max-age=3600' };
     const packed = !!row.packed_object_id;
-    const slice = { offset: Number(row.byte_offset), length: Number(row.byte_length), headers };
+    const slice = { offset: Number(row.byte_offset), length: Number(row.byte_length), packed, headers };
     // The router ranks this node's copy and the durable one, and the served read counts as demand for the object and
     // its segment (the timeline's own bucket): a hot beginning is visible apart from a cold middle. A local file is
     // streamed; a remote unpacked segment is a redirect to a short presigned URL; a remote packed one is read as a byte
@@ -1161,10 +1168,13 @@ async function sendSegmentRow(req, res, { obj, closed }, row, rendition) {
     for (const loc of decision.candidates || []) {
         headers['X-OV-Media-Provider'] = loc.provider;
         if (loc.provider === 'local') {
+            if (packed) {
+                if (await sendSlice(req, res, { file: loc.key, ...slice }) !== false) return;
+                continue;
+            }
             if (!fs.existsSync(loc.key)) continue;
             require('./timeline-cache').served(loc.key);
-            if (packed) return sendSlice(req, res, { file: loc.key, ...slice });
-            return require('../public/routes').streamFileWithRange(req, res, loc.key, headers);
+            return require('../public/routes').streamFileWithRange(req, res, loc.key, headers, { completeOpenEnded: false });
         }
         const url = (!packed && loc.provider === decision.provider && decision.url)
             || await require('../vod/vod-storage').presignGet(loc.provider, loc.key, 300, packed ? {} : { contentType: mime }).catch(() => null);
