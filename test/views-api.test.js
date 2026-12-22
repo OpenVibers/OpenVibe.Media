@@ -606,6 +606,7 @@ const http = require('http');
     });
 
     await check('watching now: live heartbeats inside 90 seconds, distinct people, busiest item named', async () => {
+        const raw = db.getDb();
         const now = Date.now();
         await recordAt('test', 'stream', 'n1', 'live', 5, 'now_session_a1', { now, ip: '10.9.4.1', start: true });
         await recordAt('test', 'stream', 'n1', 'live', 5, 'now_session_a2', { now, ip: '10.9.4.2', start: true });
@@ -622,6 +623,27 @@ const http = require('http');
         assert.ok(site.totals.live_now >= 3, 'the bare site total is public open stats');
         assert.ok(site.live_busiest && site.live_busiest.live_now >= 2, 'and it names the busiest live item, never a person');
         assert.ok(!JSON.stringify(site.live_busiest).includes('now_session'), 'never actor ids, only counts');
+
+        const ooo = Date.now();
+        await recordAt('test', 'stream', 'n_ooo', 'live', 5, 'ooo_session', { now: ooo, ip: '10.9.4.6', start: true });
+        await recordAt('test', 'stream', 'n_ooo', 'live', 6, 'ooo_session', { now: ooo - 5000, ip: '10.9.4.6', start: true });
+        const oooRow = await raw.prepare("SELECT last_seen_ms, watched_seconds FROM content_view_actors WHERE service = 'test' AND kind = 'stream' AND item_id = 'n_ooo'").get();
+        assert.strictEqual(Number(oooRow.last_seen_ms), ooo, 'a delayed heartbeat cannot pull the newest timestamp back');
+        assert.strictEqual(Number(oooRow.watched_seconds), 6, 'newer watched seconds still advance');
+
+        const stall = Date.now();
+        await recordAt('test', 'stream', 'n_stall', 'live', 5, 'stall_session', { now: stall, ip: '10.9.4.7', start: true });
+        await recordAt('test', 'stream', 'n_stall', 'live', 5, 'stall_session', { now: stall + 15000, ip: '10.9.4.7' });
+        const stallRow = await raw.prepare("SELECT last_seen_ms FROM content_view_actors WHERE service = 'test' AND kind = 'stream' AND item_id = 'n_stall'").get();
+        assert.strictEqual(Number(stallRow.last_seen_ms), stall, 'a non-progress beat or terminal does not renew watching-now');
+
+        const fut = Date.now();
+        await recordAt('test', 'stream', 'future_peak', 'live', 5, 'future_session', { now: fut, ip: '10.9.4.8', start: true });
+        await raw.prepare("UPDATE content_view_actors SET last_seen_ms = ? WHERE service = 'test' AND kind = 'stream' AND item_id = 'future_peak'").run(fut + 600000);
+        await recordAt('test', 'stream', 'future_peak', 'live', 5, 'fresh_future', { now: fut, ip: '10.9.4.9', start: true });
+        const future = (await getAuthed('/aggregate?scope=item&service=test&kind=stream&id=future_peak&days=7&real=1&now=1', SERVICE)).json;
+        assert.strictEqual(future.totals.live_now, 1, 'a future-skewed heartbeat is not watching now');
+        assert.strictEqual(future.totals.peak_concurrent, 1, 'and cannot bake into the permanent peak');
     });
 
     await check('anonymous site live summary never names profile activity (stable, legacy or withdrawn)', async () => {

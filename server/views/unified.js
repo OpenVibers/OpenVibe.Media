@@ -328,6 +328,7 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
             if (prevBucket == null || b > prevBucket) bucket = b;
         }
         const movedBucket = bucket !== prevBucket;
+        const renewSeen = how === 'live' && seconds > prevWatched;
 
         await db.run(`INSERT INTO content_view_actors (service, kind, item_id, actor, first_ms, last_view_ms, last_public_ms, people_ms,
                     completed_ms, last_seen_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms)
@@ -337,7 +338,7 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
                     last_public_ms = COALESCE(excluded.last_public_ms, content_view_actors.last_public_ms),
                     people_ms = COALESCE(content_view_actors.people_ms, excluded.people_ms),
                     completed_ms = COALESCE(content_view_actors.completed_ms, excluded.completed_ms),
-                    last_seen_ms = CASE WHEN ? THEN excluded.last_seen_ms ELSE content_view_actors.last_seen_ms END,
+                    last_seen_ms = CASE WHEN ? THEN CASE WHEN content_view_actors.last_seen_ms IS NULL OR excluded.last_seen_ms > content_view_actors.last_seen_ms THEN excluded.last_seen_ms ELSE content_view_actors.last_seen_ms END ELSE content_view_actors.last_seen_ms END,
                     watched_seconds = GREATEST(content_view_actors.watched_seconds, excluded.watched_seconds),
                     engaged_ms = COALESCE(content_view_actors.engaged_ms, excluded.engaged_ms),
                     chat_ms = CASE WHEN ? THEN excluded.chat_ms ELSE content_view_actors.chat_ms END,
@@ -349,7 +350,7 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
                         ELSE content_view_actors.furthest_bucket END`,
         [ref.service, ref.kind, ref.id, actor, now, real ? now : null, pub ? now : null, newPerson ? now : null,
             completed ? now : null, now, watched, engaged ? now : null, how === 'live', bucket, how === 'chat' ? now : null,
-            how === 'live', how === 'chat', how === 'live']);
+            renewSeen, how === 'chat', how === 'live']);
 
         if (movedBucket) {
             if (prevBucket != null) {
@@ -364,8 +365,8 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
         let livePeak = null;
         if (how === 'live') {
             const seen = await db.get(
-                'SELECT COUNT(*) AS n FROM content_view_actors WHERE service = ? AND kind = ? AND item_id = ? AND live = true AND last_seen_ms >= ?',
-                [ref.service, ref.kind, ref.id, now - LIVE_WINDOW_MS]);
+                'SELECT COUNT(*) AS n FROM content_view_actors WHERE service = ? AND kind = ? AND item_id = ? AND live = true AND last_seen_ms >= ? AND last_seen_ms <= ?',
+                [ref.service, ref.kind, ref.id, now - LIVE_WINDOW_MS, now]);
             livePeak = Math.max(1, n(seen && seen.n));
         }
 
