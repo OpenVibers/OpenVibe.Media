@@ -45,8 +45,13 @@ const { spawn, spawnSync } = require('child_process');
                 if (!b) { res.statusCode = 404; return res.end(); }
                 const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range || '');
                 if (!m) return res.end(b);
-                res.statusCode = 206;
-                return res.end(b.subarray(Number(m[1]), Number(m[2]) + 1));
+                const start = Number(m[1]), end = Math.min(Number(m[2]), b.length - 1);
+                if (start > end) {
+                    res.writeHead(416, { 'Content-Range': `bytes */${b.length}` });
+                    return res.end();
+                }
+                res.writeHead(206, { 'Content-Range': `bytes ${start}-${end}/${b.length}`, 'Content-Length': end - start + 1 });
+                return res.end(b.subarray(start, end + 1));
             }
             res.setHeader('Content-Type', 'application/json');
             if (req.url === '/oauth/token') return res.end(JSON.stringify({ access_token: 'tok', token_type: 'Bearer', expires_in: 300 }));
@@ -175,7 +180,9 @@ const { spawn, spawnSync } = require('child_process');
         await timeline.replace(shorty, 'source', rows.slice(0, 2));   // init + one 3 s segment: the timeline ends at 3 s
         const st = await runJob(shorty, {}, 'object.sprite');
         assert.strictEqual(st.status, 'succeeded', JSON.stringify(st.error));
-        assert.deepStrictEqual(st.result.sprite, require('../server/jobs/previews').spriteLayout(7, { frames: 100, columns: 10, tile_width: 160 }), 'the object duration, not the 3 s timeline end, lays the sheet out');
+        // The tiles past the 3 s timeline have no footage, so the sheet fills them black and records which ones
+        // are black (the storyboard leaves those cues empty rather than showing a fake preview of the gap).
+        assert.deepStrictEqual(st.result.sprite, { ...require('../server/jobs/previews').spriteLayout(7, { frames: 100, columns: 10, tile_width: 160 }), black_tiles: [1, 2] }, 'the object duration, not the 3 s timeline end, lays the sheet out');
         assert.deepStrictEqual([st.result.sprite.count, st.result.sprite.interval_seconds], [3, 2.333], 'same interval/count as the seek path over the 7 s source');
         const sto = await model.getObject(st.result.object_id);
         assert.strictEqual(model.parseJson(sto.metadata, {}).source_duration_seconds, 7, 'the seek metadata carries the real duration');

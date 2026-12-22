@@ -7,6 +7,7 @@
  * the page metadata so a price change is one revision, validated, with who-and-why.
  *
  * Defaults reflect what the doc accepts as the starting point:
+ *   (Tariff GB values below are decimal GB = 1,000,000,000 bytes, matching OpenVibe.Media billing and estimateCloudCosts.)
  *   R2 Standard       $0.015/GB-mo, $4.50/M Class A, $0.36/M Class B, 10 GB free, 1M Class A free,
  *                     10M Class B free, egress free
  *   R2 Infrequent     $0.01/GB-mo + $0.01/GB retrieval + 30-day minimum, $9/M Class A, $0.90/M Class B
