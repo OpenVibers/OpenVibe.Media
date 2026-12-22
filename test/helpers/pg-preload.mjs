@@ -10,8 +10,10 @@ const require = createRequire(import.meta.url);
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 // These files either own another database or exercise rendering only. Keep them on the
 // same runner and backend matrix without preparing a second, unused Media schema.
+// h15-repair reuses the prepared PGlite fixture on the PGlite runner; under PostgreSQL it keeps its own
+// PGlite because its temporary schema needs one session and PostgreSQL test connections rotate.
 const independent = new Set([
-    'h15-repair.test.js',
+    ...(process.env.MEDIA_TEST_STORE === 'pg' ? ['h15-repair.test.js'] : []),
     'indexnow.test.js',
     'n-1.test.js',
     'range-cap.test.js',
