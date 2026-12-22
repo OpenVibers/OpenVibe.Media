@@ -102,6 +102,58 @@ const crypto = require('crypto');
     assert.ok(!await db.get("SELECT 1 AS x FROM media_locations WHERE provider = 'r2'"), 'no R2 copy was made');
     console.log('✅ sweep: a dry run names the viewed days and records days_viewed_7d and the threshold; nothing copied');
 
+    // ── 5. The evidence: positive viewed days, in the exact inclusive UTC window that ends today ──
+    // promoteMinDaysViewed is 3 here (section 4). A zero row is not a viewed day; a row dated after the sweep's day
+    // (a Dec 23 count seen by a Dec 22 sweep) is not in its window; the window's first day (today - 6) is.
+    const zeros = await addObject();
+    await views(zeros, [[0, 900], [-1, 0], [-2, 0]]);
+    const ahead = await addObject();
+    await views(ahead, [[0, 300], [-1, 300], [1, 300]]);
+    const edges = await addObject();
+    await views(edges, [[0, 300], [-6, 300], [-7, 300]]);
+    const st = await popularity.stats({ ids: [zeros, ahead, edges] });
+    assert.deepStrictEqual([zeros, ahead, edges].map((id) => [Number(st.get(id).unique_viewers), st.get(id).days_viewed, st.get(id).last_viewed_day]),
+        [[900, 1, today], [600, 2, today], [600, 2, today]], 'only positive days in [today - 6, today]');
+    c = await tiering.promotionCandidates(policy.settings());
+    assert.deepStrictEqual(ids(c), [steady], 'daily counts: zero rows and a later day earn nothing');
+    c = await tiering.promotionCandidates(policy.settings(), { demand });
+    assert.deepStrictEqual(ids(c), [steady], 'Valkey demand: zero rows and a later day earn nothing');
+    assert.deepStrictEqual([c[0].pop.days_viewed, Number(c[0].pop.unique_viewers)], [3, 600], 'the counts it was chosen on stay on the row');
+    console.log('✅ evidence: 900 viewers on one day plus two zero rows, and a day after today, do not make 3 viewed days');
+
+    // ── 6. A Valkey sweep records the days it was chosen on, even when a view lands before the decision ──
+    const later = await addObject();
+    await views(later, [[-1, 200], [-2, 200], [-3, 200]]);
+    const placement = require('../server/placement/demand');
+    placement.useValkey({ key: (...p) => 'ov:media:' + p.join(':'), client: {
+        async mget(...keys) { return keys.map(() => '1000'); },
+        async zrange() { return []; },
+    } });
+    const stats0 = popularity.stats;
+    let statsCalls = 0;
+    popularity.stats = async (...a) => {
+        const out = await stats0(...a);
+        // Today's first view of `later` arrives after the candidates were read, before the decision is logged.
+        if (++statsCalls === 1) await views(later, [[0, 1]]);
+        return out;
+    };
+    let vs;
+    try {
+        vs = await tiering.runSweep();
+    } finally {
+        popularity.stats = stats0;
+        placement.useValkey(null);
+    }
+    assert.strictEqual(vs.demand_source, 'valkey', JSON.stringify(vs));
+    const d = await db.get("SELECT outcome, reason, inputs FROM media_object_tier_decisions WHERE action = 'promote' AND object_id = ?", [later]);
+    assert.ok(d && d.outcome === 'dry_run', JSON.stringify(d));
+    assert.ok(/viewed on 3 of the last 7 days >= promoteMinDaysViewed 3/.test(d.reason), d.reason);
+    const inp = JSON.parse(d.inputs);
+    assert.deepStrictEqual([inp.days_viewed_7d, Number(inp.unique_viewers_7d), inp.last_viewed_day], [3, 600, popularity.addDays(today, -1)],
+        'the decision records the evidence the sweep chose it on');
+    assert.ok(!await db.get("SELECT 1 AS x FROM media_object_tier_decisions WHERE action = 'promote' AND object_id IN (?, ?, ?)", [zeros, ahead, edges]));
+    console.log('✅ Valkey sweep: the decision records the 3 viewed days it was chosen on, not a later read');
+
     fs.rmSync(tmp, { recursive: true, force: true });
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

@@ -481,13 +481,14 @@ const SWEEP_KEEP = 500;              // top-ranked promotion candidates a sweep 
 async function promotionCandidates(settings, { now = Date.now(), appId = null, limit = 200, excludeSandbox = false, demand = null } = {}) {
     if (demand) return await hotPromotionCandidates(settings, demand, { now, appId, limit, excludeSandbox });
     const today = popularity.dayOf(now);
-    const args = [popularity.windowStart(today, popularity.WINDOW_DAYS)];
+    // The exact, inclusive 7-day window ending today, as popularity.stats reads it: a row dated after today is not counted.
+    const args = [popularity.windowStart(today, popularity.WINDOW_DAYS), today];
     const rank = (a, b) => b.value_per_dollar - a.value_per_dollar || Number(b.unique_viewers_7d) - Number(a.unique_viewers_7d) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     let best = [];
     for (let after = ''; ;) {
         const rows = await db.all(`SELECT o.*, p.viewers AS unique_viewers_7d, p.last_day AS last_viewed_day, p.days AS days_viewed_7d
-        FROM (SELECT object_id, SUM(unique_viewers)::bigint AS viewers, MAX(day) AS last_day, COUNT(*) AS days FROM media_object_views_daily
-              WHERE day >= ? AND unique_viewers > 0 GROUP BY object_id) p
+        FROM (SELECT object_id, SUM(unique_viewers)::bigint AS viewers, MAX(day) AS last_day, COUNT(DISTINCT day) AS days FROM media_object_views_daily
+              WHERE day >= ? AND day <= ? AND unique_viewers > 0 GROUP BY object_id) p
         JOIN media_objects o ON o.id = p.object_id
         WHERE o.id > ? AND o.legacy_ref IS NULL AND o.lifecycle_status = 'ready'
           AND p.viewers >= ? AND p.last_day >= ? AND p.days >= ? AND o.size_bytes >= ? AND o.size_bytes <= ?
@@ -523,7 +524,8 @@ function minDaysViewed(settings) {
  * (SCAN_PAGE rows, one hotness MGET per page), kept when their reads in the last hour reach their class's
  * promoteReadsPerHour; ranked by value per dollar at that rate, then reads. A failed read throws (the sweep falls back).
  * With promoteMinDaysViewed above 1, an hour's reads are not enough alone: the object must also have viewers on that
- * many distinct days of the 7-day window in the daily counts (one query per page, for the hot rows only).
+ * many distinct days of the 7-day window in the daily counts (one query per page, for the hot rows only). The
+ * counts read are kept on the row (`pop`), so the sweep's decision records the evidence it was chosen on.
  */
 async function hotPromotionCandidates(settings, demand, { now = Date.now(), appId = null, limit = 200, excludeSandbox = false } = {}) {
     const minDays = minDaysViewed(settings);
@@ -550,7 +552,10 @@ async function hotPromotionCandidates(settings, demand, { now = Date.now(), appI
         let sustained = hot;
         if (minDays > 1 && hot.length) {
             const days = await popularity.stats({ ids: hot.map((r) => r.id), days: popularity.WINDOW_DAYS, now });
-            for (const r of hot) r.days_viewed_7d = Number((days.get(r.id) || {}).days_viewed) || 0;
+            for (const r of hot) {
+                r.pop = days.get(r.id) || null;
+                r.days_viewed_7d = r.pop ? r.pop.days_viewed : 0;
+            }
             sustained = hot.filter((r) => r.days_viewed_7d >= minDays);
         }
         best = best.concat(sustained).sort(rank).slice(0, limit);
@@ -776,7 +781,7 @@ async function runSweep({ trigger = 'sweep', now = Date.now() } = {}) {
                     ? `class ${cls} R2 storage would reach ${fmtUsd(usdForBytes(projectedBytes[cls] + copyBytes, price))}/month (${fmtUsd(usd)} now + ${fmtUsd(cost)} for this copy) > maxHotUsdPerMonth ${fmtUsd(ceiling)} (media.storage_policy); the class promotes nothing more this sweep`
                     : null;
             const r = await promote(c.id, { trigger, reason: promoteReason(c, settings, (spent.promote[cls] || 0) + 1), settings, now, residency, valuePerDollar: c.value_per_dollar,
-                demand: c.demand, budget, overBudget, pop: picked.source === 'pg' ? { unique_viewers: c.unique_viewers_7d, last_viewed_day: c.last_viewed_day, days_viewed: c.days_viewed_7d } : undefined });
+                demand: c.demand, budget, overBudget, pop: picked.source === 'pg' ? { unique_viewers: c.unique_viewers_7d, last_viewed_day: c.last_viewed_day, days_viewed: c.days_viewed_7d } : c.pop });
             tally(out, { ...r, action: 'promote' });
             blocked(r);
             if (r.blocked === 'budget') closed.add(cls);
