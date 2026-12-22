@@ -500,8 +500,8 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
     async function resolveRecording(recObj, principal, forObject) {
         let r;
         try {
-            // A transcript read is side-effect-free: ask for the recording plan only, without HLS discovery/queues.
-            r = await recordingService.get(recObj.app_id, recObj.id, { derive: false, hls: false });
+            // A transcript read is side-effect-free: a plain recording-plan lookup, without HLS discovery/queues.
+            r = await recordingService.get(recObj.app_id, recObj.id, { derive: false });
         } catch { throw unavailable('The recording store is unavailable'); }
         if (!r || !Array.isArray(r.parts) || !r.parts.length || r.parts.length > 200) throw notFound();
         const parts = [];

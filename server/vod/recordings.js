@@ -58,10 +58,11 @@ async function partLengths(parts) {
 
 /**
  * A recording's public answer: its object id, state, length and parts with their place (recording time, ms).
- * `hls: false` skips discovery entirely (a side-effect-free plan read: no CMAF/rendition work is queued and no
- * timeline/HLS reads happen); `derive: false` keeps discovery on its no-queue path.
+ * `hls: false` or `derive: false` skips discovery entirely for a side-effect-free plan read (no CMAF/rendition
+ * work is queued and no timeline/HLS reads happen); other reads keep discovery, with derive on by default for a
+ * v1 timeline.
  */
-async function present(rec, { derive = null, hls = true } = {}) {
+async function present(rec, { derive: deriveOpt = null, hls = true } = {}) {
     if (!rec) return null;
     const parts = await partsOf(rec.object_id);
     const lengths = await partLengths(parts);
@@ -73,10 +74,10 @@ async function present(rec, { derive = null, hls = true } = {}) {
         return part;
     });
     let info = null;
-    if (hls) {
+    if (hls && deriveOpt !== false) {
         const obj = await model.getObject(rec.object_id);
-        const deriveNow = derive == null ? model.parseJson(obj?.metadata, {}).timeline_v1 !== true : derive;
-        info = await require('../objects/hls').discoveryForObject(obj, { derive: deriveNow }).catch(() => null);
+        const derive = deriveOpt === true || (deriveOpt == null && model.parseJson(obj?.metadata, {}).timeline_v1 !== true);
+        info = await require('../objects/hls').discoveryForObject(obj, { derive }).catch(() => null);
     }
     return {
         id: rec.object_id, key: rec.group_key, state: rec.state, duration_ms: at, duration_seconds: Math.round(at / 1000),
