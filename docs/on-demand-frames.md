@@ -55,7 +55,9 @@ coalesced before probing, with a bounded
 in-memory probe cache, bounded concurrent rebuild workers/queue (429 `frames.busy` with Retry-After when full),
 bounded memory entries/bytes and bounded disk entries/bytes (oldest frames pruned first). Slow rebuilds and retained
 asset reads recheck current access and the current source generation before returning. There is no durable
-pre-sampling job.
+pre-sampling job. A removed object keeps no frames: every ten minutes `sweepRemoved()` deletes
+`OBJECTS_PATH/.frames/<app>/<object>/` when the object is deleted, has no row, or belongs to another tenant (a
+failed lookup deletes nothing), and a restored object rebuilds its frames from its source on demand.
 
 The deployed SDK surface is `sdk.frames(objectId).at()`, `.strip()` and `.search()`; search calls the mounted
 `POST /v1/frames/:objectId/search` route documented in `docs/frame-search.md`. The Media MCP server exposes read-only

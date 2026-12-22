@@ -974,7 +974,53 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         }
     }
 
-    return { authorize, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset, frameStrip, frameSearch };
+    /**
+     * Erase the cached frames of removed objects. Reads already stop at authorization once an object is deleted, but
+     * its rebuilt frames, format variants and retained index stayed on disk until the size bound pruned them. This
+     * walks OBJECTS_PATH/.frames/<app>/<object>/ and removes each folder whose object row is gone, deleted, or names
+     * another tenant, then drops that object's memory and probe entries. A ready object keeps its frames, including
+     * frames retained after its source went away. A failed lookup removes nothing.
+     */
+    async function sweepRemoved() {
+        const dirs = [];
+        let apps;
+        try { apps = await fs.readdir(root(), { withFileTypes: true }); } catch { return { checked: 0, removed: 0 }; }
+        for (const app of apps) {
+            if (!app.isDirectory() || app.name.startsWith('.')) continue;
+            let objects;
+            try { objects = await fs.readdir(path.join(root(), app.name), { withFileTypes: true }); } catch { continue; }
+            for (const obj of objects) {
+                if (obj.isDirectory() && OBJECT.test(obj.name)) dirs.push({ app: app.name, id: obj.name });
+            }
+        }
+        const removedIds = new Set();
+        let removed = 0;
+        for (let i = 0; i < dirs.length; i += 200) {
+            const chunk = dirs.slice(i, i + 200);
+            const rows = await database.all(`SELECT id, app_id, lifecycle_status FROM media_objects WHERE id IN (${chunk.map(() => '?').join(', ')})`,
+                chunk.map((d) => d.id));
+            const byId = new Map(rows.map((r) => [r.id, r]));
+            for (const d of chunk) {
+                const row = byId.get(d.id);
+                if (row && row.lifecycle_status !== 'deleted' && String(row.app_id) === d.app) continue;
+                const dir = path.join(root(), d.app, d.id);
+                if (!within(root(), dir)) continue;
+                await withDiskLock(async () => {
+                    await fs.rm(dir, { recursive: true, force: true });
+                    diskState = null;   // the next write rescans the real total
+                });
+                removedIds.add(d.id);
+                removed++;
+            }
+        }
+        if (removedIds.size) {
+            for (const key of [...memory.keys()]) if (removedIds.has(key.split('|')[0])) dropMemory(key);
+            for (const key of [...probes.keys()]) if (removedIds.has(key.split('|')[0])) probes.delete(key);
+        }
+        return { checked: dirs.length, removed };
+    }
+
+    return { authorize, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset, frameStrip, frameSearch, sweepRemoved };
 }
 
 module.exports = { createFrameService, normalizeFormat, LEAF, frameError, limits: { MAX_WORKERS, MAX_QUEUE, MAX_MEMORY_BYTES, MAX_DISK_BYTES, MAX_DISK_ENTRIES, STRIP_BUDGET_MS, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SEARCH_MAX_ATTEMPTS, SEARCH_MAX_MARKERS, SEARCH_BUDGET_MS } };
