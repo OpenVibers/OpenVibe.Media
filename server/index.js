@@ -219,7 +219,7 @@ const ready = (async () => {
         if (origin && appRow && db.appAllowedOrigins(appRow).includes(origin)) {
             res.set('Access-Control-Allow-Origin', origin);
             res.set('Vary', 'Origin');
-            res.set('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Upload-Token, X-Content-SHA256, Idempotency-Key, traceparent, X-OpenVibe-Request-Id');
+            res.set('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Upload-Token, X-Content-SHA256, Idempotency-Key, If-Match, traceparent, X-OpenVibe-Request-Id');
             res.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
         }
         res.sendStatus(204);
@@ -362,6 +362,13 @@ const ready = (async () => {
     const transcriptService = require('./transcripts/service').createTranscriptService();
     app.locals.transcriptService = transcriptService;
     app.use(transcriptRoutes.createRoutes({ enabled: transcriptEnabled, service: transcriptService }));
+    const searchModule = require('./timelines/search');
+    app.use(searchModule.createRoutes({
+        service: searchModule.createSearchService({ timeline: timeline.service, transcript: transcriptEnabled ? transcriptService : null }),
+        authenticate: require('./timelines/access').authenticate,
+        accessPrincipal: transcriptRoutes.defaultAccessPrincipal,
+        enabled: !drill.enabled,
+    }));
     timeline.publisher.start();
     if (!drill.enabled && process.env.MEDIA_TIMELINE_ENABLED === '1' && process.env.MEDIA_BROADCAST_READ_ENABLED === '1') {
         const broadcastReads = require('./broadcasts/read-routes');
@@ -392,6 +399,9 @@ const ready = (async () => {
             reads: broadcastService,
         }));
         extraTools.push(...require('./broadcasts/frame-tool').createFrameTools({ frames: frameService, reads: broadcastService, objects: require('./objects/model') }));
+        extraTools.push(require('./transcripts/mcp-tool').createTranscriptTranslationTool({
+            transcript: transcriptEnabled ? transcriptService : null,
+        }));
         app.use(broadcastReads.createRoutes({ verify: userAuthClient.verify, delegatedVerify: userAuthClient.verifyDelegated,
             origin: new URL(config.publicUrl).origin, enabled: broadcastReads.enabledBy(process.env),
             service: broadcastService, eventSecret, extraTools }));

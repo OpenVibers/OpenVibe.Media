@@ -368,7 +368,8 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
     }
 
     async function resolveRecording(recObj, principal, forObject) {
-        const r = await recordingService.get(recObj.app_id, recObj.id);
+        // Plain source lookup: a caption read must not derive (and queue HLS jobs for) the recording it reads.
+        const r = await recordingService.get(recObj.app_id, recObj.id, { derive: false });
         if (!r || !Array.isArray(r.parts) || !r.parts.length || r.parts.length > 200) throw notFound();
         const parts = [];
         for (const p of r.parts) {
