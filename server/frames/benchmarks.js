@@ -18,19 +18,38 @@
  */
 const MAX_ROWS = 5000;
 const MAX_ORIGINS = 30;
-const ISO_RE = /^\d{4}-\d{2}-\d{2}T/;
+const ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+const DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const DECIMAL_RE = /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 function intNum(v, { min = 0 } = {}) {
-    if (v == null || v === '' || typeof v === 'boolean') return null;
-    if (typeof v === 'string' && !/^-?\d+$/.test(v.trim())) return null;
-    const n = Number(v);
-    if (!Number.isFinite(n) || !Number.isInteger(n) || n < min) return null;
-    return n;
+    if (typeof v === 'number') return Number.isSafeInteger(v) && v >= min ? v : null;
+    if (typeof v !== 'string') return null;
+    if (!/^-?\d+$/.test(v.trim())) return null;
+    const n = Number(v.trim());
+    return Number.isSafeInteger(n) && n >= min ? n : null;
 }
 function num(v, { min = 0 } = {}) {
-    if (v == null || v === '' || typeof v === 'boolean') return null;
-    const n = Number(v);
-    return Number.isFinite(n) && n >= min ? n : null;
+    let n;
+    if (typeof v === 'number') n = v;
+    else if (typeof v === 'string' && DECIMAL_RE.test(v.trim())) n = Number(v.trim());
+    else return null;
+    if (!Number.isFinite(n) || n < min || !Number.isSafeInteger(Math.trunc(n))) return null;
+    return n;
+}
+function validRecordingDate(text) {
+    if (typeof text !== 'string') return null;
+    const m = ISO_RE.exec(text);
+    if (!m) return null;
+    const year = Number(m[1]), month = Number(m[2]), day = Number(m[3]);
+    const hour = Number(m[4]), minute = Number(m[5]), second = Number(m[6]);
+    if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59) return null;
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    const maxDay = month === 2 ? 28 + (leap ? 1 : 0) : DAYS[month - 1];
+    if (day > maxDay) return null;
+    if (m[8] !== 'Z' && (Number(m[10]) > 23 || Number(m[11]) > 59)) return null;
+    const ms = Date.parse(text);
+    return Number.isSafeInteger(ms) ? text : null;
 }
 const round = (n, digits = 4) => Number.isFinite(n) ? Math.round(n * 10 ** digits) / 10 ** digits : null;
 const hours = (ms) => ms / 3_600_000;
@@ -43,7 +62,7 @@ function percentile(values, p) {
 function emptyBucket() {
     return {
         streams: 0, media_ms: 0, expected: 0, kept: 0, bytes: 0,
-        cpu_ms: 0, cpu_kept: 0, cpu_rows: 0,
+        cpu_ms: 0, cpu_kept: 0, cpu_rows: 0, cpu_media_ms: 0,
         deduped: 0, dedupe_rows: 0, dedupe_kept: 0,
         coverages: [],
     };
@@ -56,7 +75,7 @@ function addValid(bucket, row, v) {
     bucket.kept += v.kept;
     bucket.bytes += v.bytes;
     bucket.coverages.push(round(v.kept / v.expected, 6));
-    if (v.cpu != null) { bucket.cpu_ms += v.cpu; bucket.cpu_kept += v.kept; bucket.cpu_rows++; }
+    if (v.cpu != null) { bucket.cpu_ms += v.cpu; bucket.cpu_kept += v.kept; bucket.cpu_rows++; bucket.cpu_media_ms += v.media; }
     if (v.deduped != null) { bucket.deduped += v.deduped; bucket.dedupe_rows++; bucket.dedupe_kept += v.kept; }
 }
 
@@ -77,7 +96,7 @@ function view(bucket) {
         bytes: hasKept ? bucket.bytes : null,
         bytes_per_stream_hour: mediaHours > 0 ? round(bucket.bytes / mediaHours, 0) : null,
         cpu_ms_per_frame: bucket.cpu_rows > 0 && bucket.cpu_kept > 0 ? round(bucket.cpu_ms / bucket.cpu_kept, 3) : null,
-        cpu_ms_per_stream_hour: bucket.cpu_rows > 0 && mediaHours > 0 ? round(bucket.cpu_ms / mediaHours, 3) : null,
+        cpu_ms_per_stream_hour: bucket.cpu_rows > 0 && bucket.cpu_media_ms > 0 ? round(bucket.cpu_ms / hours(bucket.cpu_media_ms), 3) : null,
         deduped_frames: bucket.dedupe_rows > 0 ? bucket.deduped : null,
         dedupe_ratio: bucket.dedupe_rows > 0 && dedupeBase > 0 ? round(bucket.deduped / dedupeBase, 4) : null,
     };
@@ -90,21 +109,21 @@ function frameCoverageBenchmark(rows) {
     const origins = new Map();
     let skipped = 0;
     for (const row of rows) {
-        if (!row || typeof row !== 'object') { skipped++; continue; }
+        if (!row || typeof row !== 'object' || Array.isArray(row)) { skipped++; continue; }
         const media = num(row.media_ms, { min: 1 });
         const expected = intNum(row.expected_frames, { min: 1 });
         const kept = intNum(row.kept_frames, { min: 0 });
         const bytes = intNum(row.bytes, { min: 0 });
-        const cpu = row.cpu_ms == null ? null : intNum(row.cpu_ms, { min: 0 });
+        const cpu = row.cpu_ms == null ? null : num(row.cpu_ms, { min: 0 });
         const deduped = row.deduped_frames == null ? null : intNum(row.deduped_frames, { min: 0 });
-        if (media == null || expected == null || kept == null || bytes == null
+        const rawOrigin = row.origin;
+        const badOrigin = rawOrigin != null && typeof rawOrigin !== 'string';
+        if (badOrigin || media == null || expected == null || kept == null || bytes == null
             || (row.cpu_ms != null && cpu == null) || (row.deduped_frames != null && deduped == null)
             || kept > expected) { skipped++; continue; }
+        const origin = String(rawOrigin || 'unknown').trim().slice(0, 40) || 'unknown';
         const v = { media, expected, kept, bytes, cpu, deduped };
         addValid(total, row, v);
-        const rawOrigin = row.origin;
-        if (rawOrigin != null && typeof rawOrigin !== 'string') { skipped++; continue; }
-        const origin = String(rawOrigin || 'unknown').trim().slice(0, 40) || 'unknown';
         if (!origins.has(origin)) {
             if (origins.size >= MAX_ORIGINS) continue;
             origins.set(origin, emptyBucket());
@@ -119,7 +138,12 @@ function frameCoverageBenchmark(rows) {
 }
 
 function recordFrameBenchmarks({ rows = [], at = null } = {}) {
-    const when = at != null && ISO_RE.test(String(at)) ? String(at) : new Date().toISOString();
+    let when;
+    if (at == null) when = new Date().toISOString();
+    else {
+        when = validRecordingDate(at);
+        if (!when) throw new TypeError('at must be an ISO date and time that exists');
+    }
     const report = frameCoverageBenchmark(rows);
     return { recorded_at: when, samples: report.streams, ...report };
 }
