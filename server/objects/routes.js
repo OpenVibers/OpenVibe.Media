@@ -15,7 +15,8 @@
  * GET    /                    cursor list (?namespace&kind&visibility&status&owner&user_id&include_deleted&limit&cursor)
  * DELETE /:id                 soft delete (bytes kept MEDIA_DELETE_RETENTION_DAYS); 409 when held
  * POST   /:id/restore         undo a soft delete inside the retention period
- * POST   /:id/rotate          turn a ready JPEG/PNG/WebP picture 90/180/270 degrees (owner only; audited)
+ * POST   /:id/rotate          turn a ready JPEG/PNG/WebP picture 90/180/270 degrees (owner only; audited;
+ *                              Idempotency-Key or If-Match: content_hash makes a retry answer once)
  * GET    /:id/download        302 to the public location, or a signed short-lived URL for private objects
  * GET    /:id/holds           retention holds (?all=1 includes released), and the holds a clip inherits from its VOD
  * POST   /:id/holds           place a hold  { kind, reason, note, placed_by | created_by }   (app key only)
@@ -868,8 +869,11 @@ router.post('/:id/rotate', upload, limits('media.object.rotate', { minute: 60, h
         const owner = (req.authType === 'user' && obj.owner_user_id != null && obj.owner_user_id === req.userId)
             || (Boolean(subject) && Boolean(obj.owner_subject) && subject === obj.owner_subject);
         if (!owner) return problem(res, 403, 'media.rotate.forbidden', 'Only the picture\'s owner can turn it');
-        const { rotateObject, degreesOf } = require('../images/rotate');
+        const { rotateObject, degreesOf, fromHashOf } = require('../images/rotate');
         const degrees = degreesOf(req.body);
+        // The picture this click was made on (If-Match or expected_content_hash: the object's content_hash). It
+        // tells a retry of the same click from a new click without an Idempotency-Key (images/rotate.js).
+        const fromHash = fromHashOf(req.get('If-Match') || (req.body && req.body.expected_content_hash));
         const by = subject ? `user:${subject}` : `user_id:${req.userId}`;
         const headerKey = req.get('Idempotency-Key');
         const bodyKey = req.body && (req.body.operation_id != null ? req.body.operation_id : req.body.operationId);
@@ -879,7 +883,7 @@ router.post('/:id/rotate', upload, limits('media.object.rotate', { minute: 60, h
             operationId = String(rawKey);
             if (!/^[\x21-\x7e]{1,200}$/.test(operationId)) return problem(res, 400, 'media.rotate.invalid', 'operation id must be 1-200 visible ASCII characters');
         }
-        const updated = await rotateObject(obj, degrees, { by, ...(operationId ? { operationId } : {}) });
+        const updated = await rotateObject(obj, degrees, { by, ...(operationId ? { operationId } : {}), ...(fromHash ? { fromHash } : {}) });
         await namespaces.reconcileChain(req.appRow, obj.namespace);
         const out = await model.objectPublic(updated);
         return res.json({ ...out, rotation: Number(model.parseJson(updated.metadata, {}).rotation) || 0 });

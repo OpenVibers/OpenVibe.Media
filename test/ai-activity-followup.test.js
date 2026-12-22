@@ -497,7 +497,8 @@ const sharp = require('sharp');
             raw.tx = async (callback, opts) => {
                 const outer = !raw.inTransaction();
                 const result = await realTx(callback, opts);
-                if (outer) {
+                // Only the turn's own acknowledgement is lost; the settling check that follows is answered.
+                if (outer && !lost) {
                     lost = true;
                     throw new Error('synthetic lost commit acknowledgement');
                 }

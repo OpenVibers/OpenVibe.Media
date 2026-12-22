@@ -20,6 +20,7 @@ const path = require('path');
 const crypto = require('crypto');
 const model = require('../objects/model');
 const database = require('../db/database');
+const generations = require('./generations');
 
 const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
 const OPERATION_ID_RE = /^[\x21-\x7e]{1,200}$/;
@@ -96,9 +97,34 @@ async function reconcileLocalCopy(file, expectedHash) {
     return false;
 }
 
-function operationIdOf(options = {}) {
+const CONTENT_HASH_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * The picture a click was made on, as its client saw it (the object's `content_hash`, from `If-Match` or
+ * `expected_content_hash`), or null. A malformed value is refused rather than ignored.
+ */
+function fromHashOf(value) {
+    if (value == null || value === '') return null;
+    const hash = String(value).trim().replace(/^W\//, '').replace(/^"(.*)"$/, '$1').toLowerCase();
+    if (!CONTENT_HASH_RE.test(hash)) throw new RotateError('media.rotate.invalid', 400, 'If-Match / expected_content_hash must be the picture\'s 64-character content_hash');
+    return hash;
+}
+
+/**
+ * The operation id of a turn. An explicit one (Idempotency-Key) wins. Otherwise a click that names the picture
+ * it was made on gets a stable id from that picture, the actor and the turn: a retry after a lost reply repeats
+ * it and is answered from its receipt, while a new click is made on the turned picture and so is a new turn.
+ * Without either, every request is a new turn (the compatible answer for older clients).
+ */
+function operationIdOf(options = {}, objectId = null, degrees = null) {
     const given = options.operationId;
-    if (given == null) return crypto.randomUUID();
+    if (given == null) {
+        if (options.fromHash) {
+            const key = [objectId, String(options.by || 'unknown').slice(0, 200), degrees, options.fromHash].join('\n');
+            return `turn:${crypto.createHash('sha256').update(key).digest('hex')}`;
+        }
+        return crypto.randomUUID();
+    }
     const id = String(given);
     if (!OPERATION_ID_RE.test(id)) throw new RotateError('media.rotate.invalid', 422, 'operation id must be 1-200 visible ASCII characters');
     return id;
@@ -119,37 +145,60 @@ async function turnOperationCommitted(raw, change) {
 }
 
 /**
+ * After the work ran but the transaction reported an error (a lost COMMIT acknowledgement, a dropped connection),
+ * PostgreSQL may still be committing it. Take the object's row lock first: every turn holds that lock from its
+ * first statement until it ends, so once this transaction has it the earlier one has committed or rolled back
+ * for good, and the receipt read after it is definitive. Throws when that cannot be learnt (the database is
+ * unavailable or the lock does not come within VERIFY_LOCK_TIMEOUT).
+ */
+const VERIFY_LOCK_TIMEOUT = '10s';
+async function settleTurn(raw, change) {
+    return await raw.tx(async () => {
+        await raw.prepare(`SELECT set_config('lock_timeout', '${VERIFY_LOCK_TIMEOUT}', true)`).get();
+        await raw.prepare('SELECT id FROM media_objects WHERE id = ? FOR UPDATE').get(change.generation.objectId);
+        return await turnOperationCommitted(raw, change);
+    }, { retries: 0 });
+}
+
+/**
  * The outer transaction owns the metadata/location switch: new pixels live in a fresh generation file that
  * no reader can reach until this transaction commits its location pointer. No automatic transaction retry may
- * replay a filesystem write. On failure, a committed receipt proves success even when a newer turn committed
- * first; otherwise only the uncommitted generation file is removed (a committed file is never touched).
+ * replay a filesystem write. A file is removed only when the rollback is definitive: the work itself failed (no
+ * COMMIT was ever sent), or the settled receipt check above proves the turn did not commit. A committed receipt
+ * proves success even when a newer turn committed first; an outcome that cannot be settled keeps every file.
  */
 async function rotationTransaction(raw, work) {
     if (raw.inTransaction()) throw new Error('The outer rotation transaction must stage the turn');
     let change = null;
+    let workDone = false;
     let workResult;
     try {
         const result = await raw.tx(async () => {
             const value = await work((staged) => { change = staged; });
             workResult = value;
+            workDone = true;
             return value;
         }, { retries: 0 });
         return result;
     } catch (err) {
-        if (change) {
-            let committed = false;
-            let uncertain = false;
-            try {
-                committed = await turnOperationCommitted(raw, change);
-            } catch (verifyErr) {
-                uncertain = true;
-                console.error('[Media] Could not verify whether the turn committed:', verifyErr.message);
+        if (change && !workDone) {
+            // The work threw, so COMMIT was never sent: the transaction rolled back. Remove only the fresh
+            // uncommitted generation and its original link; the committed generation was never touched.
+            try { change.cleanup(); } catch (cleanupErr) {
+                console.error('[Media] Could not remove uncommitted turn file:', cleanupErr.message);
             }
-            if (committed) {
+        } else if (change && change.generation && change.generation.contentHash) {
+            let committed = null;
+            try {
+                committed = await settleTurn(raw, change);
+            } catch (verifyErr) {
+                console.error('[Media] Could not settle whether the turn committed:', verifyErr.message);
+            }
+            if (committed === true) {
                 // The database committed this operation even though its acknowledgement was lost (possibly
                 // followed by a newer turn): report success with the current committed generation and leave
                 // every committed file in place.
-                if (change.generation && change.generation.objectId && typeof model.getObject === 'function') {
+                if (typeof model.getObject === 'function') {
                     try {
                         const current = await model.getObject(change.generation.objectId);
                         if (current) return current;
@@ -157,15 +206,15 @@ async function rotationTransaction(raw, work) {
                 }
                 if (workResult !== undefined) return workResult;
                 return null;
-            } else if (!uncertain) {
-                // The transaction definitely did not commit: remove only the fresh uncommitted generation and
-                // its original link; the committed generation the database still points at was never touched.
+            } else if (committed === false) {
+                // Settled under the row lock: the transaction did not commit, so its fresh files are unreachable.
                 try { change.cleanup(); } catch (cleanupErr) {
                     console.error('[Media] Could not remove uncommitted turn file:', cleanupErr.message);
                 }
             } else {
                 // Unknown outcome: leave both generation files in place. Public reads follow the database's
-                // committed location pointer, so they still serve only a complete committed generation.
+                // committed location pointer, so they still serve only a complete committed generation, and a
+                // purge erases whichever generation was not kept.
                 console.warn('[Media] Turn commit state unknown; leaving the new generation file in place');
             }
         }
@@ -199,7 +248,7 @@ async function rotateObject(obj, degrees, options = {}) {
         // Standalone/manual calls own the transaction; a model commit passes its outer stage.
         return await rotationTransaction(raw, (register) => rotateObject(obj, degrees, { ...options, stage: register }));
     }
-    const operationId = operationIdOf(options);
+    const operationId = operationIdOf(options, obj.id, degrees);
     const staged = createTurnStage();
     staged.operationId = operationId;
     stage(staged);
@@ -217,6 +266,10 @@ async function rotateObject(obj, degrees, options = {}) {
         }
         return await model.getObject(current.id);
     }
+    // Not a replay: a click made on an older picture than the committed one is stale, not a second turn.
+    if (options.fromHash && String(current.content_hash || '') !== options.fromHash) {
+        throw new RotateError('media.rotate.stale', 412, 'The picture changed since this turn was asked for; load it again and turn it from there');
+    }
     const local = await localCopy(current);
     const expectedHash = current.content_hash || local.checksum || null;
     if (expectedHash && !await reconcileLocalCopy(local.key, String(expectedHash))) {
@@ -227,9 +280,8 @@ async function rotateObject(obj, degrees, options = {}) {
     const originalPath = `${oldKey}.original`;
     try { fs.copyFileSync(oldKey, originalPath, fs.constants.COPYFILE_EXCL); }
     catch (err) { if (err.code !== 'EEXIST') throw err; }
-    const ext = path.extname(oldKey);
-    const base = ext ? oldKey.slice(0, -ext.length) : oldKey;
-    const newKey = `${base}.turn-${crypto.randomUUID()}${ext}`;
+    // One turn segment past the generation root: a name never grows with the number of turns.
+    const newKey = generations.nextKey(oldKey);
     const tmp = path.join(path.dirname(newKey), `.${path.basename(newKey)}.tmp`);
     staged.generation = { objectId: current.id, operationId, oldKey, newKey, contentHash: null, sizeBytes: null, rotation: null };
     const lib = sharp || require('sharp');
@@ -293,4 +345,4 @@ async function rotateObject(obj, degrees, options = {}) {
     }
 }
 
-module.exports = { rotateObject, rotationTransaction, reconcileLocalCopy, degreesOf, RotateError, IMAGE_TYPES };
+module.exports = { rotateObject, rotationTransaction, reconcileLocalCopy, degreesOf, fromHashOf, RotateError, IMAGE_TYPES };
