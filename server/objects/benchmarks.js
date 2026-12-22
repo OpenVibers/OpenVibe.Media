@@ -3,7 +3,7 @@
  * Pipeline benchmarks for Media objects (media brain item 165): backfill, compute and storage,
  * recorded from measured observations only.
  *
- * The same rules as OpenVibe.AI's speech benchmark (server/speech-benchmark.js there): every
+ * Observation rules: every
  * number comes from an observation the caller hands in; a measure with no successful observation
  * is null, never 0; a failed backfill row counts against availability and contributes no
  * throughput; rows without valid finite measures are counted as skipped, never invented. Every
@@ -18,7 +18,8 @@
  * Rows that identify a Media object (`object_id`, or `media_id`/`objectId`/`mediaId`) share its
  * media duration: per bucket the duration is counted once per object (its largest recorded
  * duration), so stages of one object and storage artifacts (original, frames, thumbnails, …) do
- * not multiply unique media hours. Rows without an id share one default media series.
+ * not multiply unique media hours. Compute and storage rows without an id share one default
+ * media series; in backfill an id-less row is its own series (media and wall add up).
  *
  *   backfill(rows)  rows { media_ms, wall_ms, ok?, object_id? } -> media hours per wall hour,
  *                   wall ms per media hour, wall p50/p95 per object, availability
@@ -55,7 +56,9 @@ function round(n, digits = 6) {
 function ratio(numerator, denominator, digits) {
     if (!Number.isFinite(numerator) || !Number.isFinite(denominator) || denominator <= 0) return null;
     const raw = numerator / denominator;
-    return Number.isFinite(raw) ? round(raw, digits) : null;
+    if (!Number.isFinite(raw) || raw > MAX_SAFE) return null;
+    const out = round(raw, digits);
+    return out != null && Math.abs(out) <= MAX_SAFE ? out : null;
 }
 const rowsOf = (rows, what) => {
     if (!Array.isArray(rows)) throw new TypeError(`${what} rows must be an array`);
@@ -109,13 +112,22 @@ function backfillBenchmark(rows) {
     const list = rowsOf(rows, 'backfill');
     const mediaMap = new Map();
     const wallMap = new Map();
+    const unkeyedWalls = [];
     let succeeded = 0, failed = 0, skipped = 0;
     let mediaMsTotal = 0;
     let wallMsTotal = 0;
     for (const row of list) {
         if (!row || typeof row !== 'object' || Array.isArray(row)) { skipped++; continue; }
         if (row.ok !== undefined && row.ok !== null && typeof row.ok !== 'boolean') { skipped++; continue; }
-        if (row.ok === false) { failed++; continue; }
+        if (row.ok === false) {
+            let valid = true;
+            for (const [key, min] of [['media_ms', 1], ['wall_ms', 1]]) {
+                if (Object.prototype.hasOwnProperty.call(row, key) && row[key] != null && num(row[key], { min }) == null) valid = false;
+            }
+            if (!valid) { skipped++; continue; }
+            failed++;
+            continue;
+        }
         const m = num(row.media_ms, { min: 1 });
         const w = num(row.wall_ms, { min: 1 });
         if (m == null || w == null) { skipped++; continue; }
@@ -127,7 +139,7 @@ function backfillBenchmark(rows) {
             if (!Number.isFinite(nextMedia) || nextMedia > MAX_SAFE || !Number.isFinite(nextWall) || nextWall > MAX_SAFE) { skipped++; continue; }
             mediaMsTotal = nextMedia;
             wallMsTotal = nextWall;
-            wallMap.set(`__row_${succeeded}`, w);
+            unkeyedWalls.push(w);
             succeeded++;
             continue;
         }
@@ -145,7 +157,7 @@ function backfillBenchmark(rows) {
     }
     const mediaMs = mediaMsTotal;
     const wallMs = wallMsTotal;
-    const wallPerObject = [...wallMap.values()];
+    const wallPerObject = [...wallMap.values(), ...unkeyedWalls];
     const attempts = succeeded + failed;
     return {
         attempts, succeeded, failed, skipped,

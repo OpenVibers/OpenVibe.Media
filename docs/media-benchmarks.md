@@ -8,12 +8,14 @@ measure with no successful observation.
 Every measurement must be an actual finite JavaScript number (`0` is a measured zero and stays
 `0`; `null`/missing optional measures stay `null`). String, array, boolean and other coerced values
 are rejected, as are negatives, NaN/Infinity, values above `Number.MAX_SAFE_INTEGER`, and rows that
-would overflow an aggregate — those rows are counted as `skipped`, never rounded or invented.
+would overflow an aggregate — those rows are counted as `skipped`, never rounded or invented. A
+calculated rate above `Number.MAX_SAFE_INTEGER` is reported as `null` rather than an unbounded number.
 Backfill needs `media_ms > 0` and `wall_ms > 0`: a zero wall time cannot produce a finite or
 meaningful throughput. Rows sharing an `object_id` (or `media_id`) are one media object; its
 duration is counted once per bucket (the largest duration recorded for that object), so compute
-stages and storage artifacts do not multiply unique media hours. Rows without an id share one
-default media series, so pass an id per object for multi-object runs.
+stages and storage artifacts do not multiply unique media hours. Compute and storage rows without an id share one
+default media series; backfill rows without an id are separate series whose media and wall add up,
+so pass an id per object for multi-object runs.
 
 | Function | Rows | Reports |
 |---|---|---|
@@ -51,4 +53,4 @@ milliseconds. Today `media_jobs` records wall clock (`created_at`/`finished_at`)
 such as duration and bytes, but it does not capture CPU/GPU time per stage; inventing or inferring
 those rows would violate the observation-only rule above. When per-stage CPU/GPU capture exists, a
 production run passes those measured job/object rows (with `object_id`) into `recordBenchmarks`
-and records that JSON unchanged — the same rules as OpenVibe.AI's `docs/speech-benchmark.md`.
+and records that JSON unchanged.

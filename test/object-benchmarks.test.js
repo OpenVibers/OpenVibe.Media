@@ -81,6 +81,25 @@ const sameObjectWall = bm.backfillBenchmark([
 assert.strictEqual(sameObjectWall.succeeded, 2, 'repeating one object keeps its largest wall, not the sum');
 assert.strictEqual(sameObjectWall.skipped, 0);
 assert.strictEqual(sameObjectWall.wall_p95_ms, Number.MAX_SAFE_INTEGER);
+assert.strictEqual(sameObjectWall.media_hours, 1, 'duplicate successes of one object count its media once');
+const unkeyedCollision = bm.backfillBenchmark([
+    { object_id: '__row_0', media_ms: 3600000, wall_ms: 100 },
+    { media_ms: 3600000, wall_ms: 900 },
+]);
+assert.strictEqual(unkeyedCollision.wall_p50_ms, 100, 'id-less wall samples do not collide with a real __row_0 object');
+const junkFailed = bm.backfillBenchmark([{ ok: false, media_ms: 'bad', wall_ms: -5 }, { ok: false, media_ms: 1000, wall_ms: 10 }]);
+assert.strictEqual(junkFailed.failed, 1);
+assert.strictEqual(junkFailed.skipped, 1);
+assert.strictEqual(junkFailed.availability, 0);
+const absurdBackfill = bm.backfillBenchmark([{ media_ms: 1, wall_ms: Number.MAX_SAFE_INTEGER }]);
+assert.strictEqual(absurdBackfill.succeeded, 1);
+assert.strictEqual(absurdBackfill.wall_ms_per_media_hour, null);
+const absurdCompute = bm.computeBenchmark([{ media_ms: 1, cpu_ms: Number.MAX_SAFE_INTEGER, gpu_ms: Number.MAX_SAFE_INTEGER, wall_ms: Number.MAX_SAFE_INTEGER }]);
+assert.strictEqual(absurdCompute.cpu_ms_per_media_hour, null);
+assert.strictEqual(absurdCompute.gpu_ms_per_media_hour, null);
+assert.strictEqual(absurdCompute.wall_ms_per_media_hour, null);
+const absurdStorage = bm.storageBenchmark([{ media_ms: 1, bytes: Number.MAX_SAFE_INTEGER }]);
+assert.strictEqual(absurdStorage.bytes_per_media_hour, null);
 
 // Compute: per media hour overall and per stage; missing measures stay null.
 const compute = bm.computeBenchmark([
