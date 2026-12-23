@@ -9,7 +9,7 @@
  * retention hold) or what it would cut short (a recording or upload still going: active, stale or unknown), what Media
  * removes with it (the stored copies its inventory names, thumbnail, preview, playable timelines, chapters and
  * highlights, transcript and AI overview), the recording it is a part of (a recording plays whole or not at all), and
- * every clip that depends on it with what happens to that clip. Media never deletes a clip with its VOD: a clip with
+ * every clip that depends on it (UTC clips too) with what happens to that clip. Media never deletes a clip with its VOD: a clip with
  * bytes or a timeline of its own keeps playing, a virtual clip (a window over this VOD or its recording) stops, and a
  * clip still being cut cannot finish. The caller chooses which of them to delete too (DELETE /clips/:id). Comments, AI
  * notes, Rundown entries, pastes and feed items are other services' and are named, not counted.
@@ -19,6 +19,8 @@
  */
 
 const fs = require('fs');
+const path = require('path');
+const config = require('../config');
 const db = require('../db/database');
 const recorder = require('./recorder');
 const chunkSessions = require('./chunk-sessions');
@@ -46,43 +48,72 @@ function clipVisibleTo(clip, viewer) {
  *   not_playing_now  it plays nothing today (failed, or no playable window), and the delete changes nothing
  */
 async function clipAfter(clip, gone = new Set()) {
-    if (clip.file_path || clip.storage_key) return 'keeps_playing';
     const status = clip.status || 'ready';
+    if (clip.file_path || clip.storage_key) return await fileClipPlays(clip) ? 'keeps_playing' : 'not_playing_now';
     if (status === 'processing' || status === 'pending') return 'cannot_finish';
     if (status !== 'ready' || !clip.object_id) return 'not_playing_now';
     const obj = await objects.getObject(clip.object_id);
     if (!obj) return 'not_playing_now';
-    const { rows, window } = await require('../objects/hls').timelineOf(obj, { derive: false });
-    if (!rows.some((r) => Number(r.seq) > 0)) return 'not_playing_now';
+    // Read fresh: a recording's joined rows are a 20 s warm cache for players, and a preview answers for now.
+    const { rows, window } = await require('../objects/hls').timelineOf(obj, { derive: false, fresh: true });
+    // A playable timeline has its init (seq 0) and at least one media segment; segments with no init play nothing.
+    if (!rows.some((r) => Number(r.seq) === 0) || !rows.some((r) => Number(r.seq) > 0)) return 'not_playing_now';
     if (!window) return 'keeps_playing';   // materialized: rows of its own, whose bytes a source delete keeps
     return gone.has(String(window.sourceId)) ? 'stops_playing' : 'keeps_playing';
 }
 
 /**
+ * Whether a clip with a file of its own has its bytes somewhere today: on this disk (its own path or the clips
+ * directory), or a present copy on the remote provider its row names. A clip whose file is gone plays nothing.
+ */
+async function fileClipPlays(clip) {
+    const provider = vodStorage.providerOf(clip);
+    if (provider !== 'local' && clip.object_id) {
+        const remote = await db.get("SELECT 1 AS ok FROM media_locations WHERE object_id = ? AND provider = ? AND state = 'present'",
+            [clip.object_id, provider]);
+        if (remote) return true;
+    }
+    if (!clip.file_path) return false;
+    try {
+        return fs.existsSync(clip.file_path) || fs.existsSync(path.join(config.vod.clipsPath, path.basename(clip.file_path)));
+    } catch { return false; }
+}
+
+/**
  * The stored copies, from the VOD's inventory (media_locations, which every tier move and sync re-projects), checked
- * against the providers this node is configured for: a copy on a configured provider is removed, one on a provider it
- * cannot reach stays where it is. A VOD with no inventory yet falls back to its row's own placement.
+ * against the providers this node is configured for. The delete removes what is on disk and tries the VOD's key on
+ * every configured remote (vod-storage.deleteVodObjects), so:
+ *   removed      a present copy on a provider the delete reaches (the disk copy only while the file is there)
+ *   unconfirmed  a provider the delete reaches where the inventory holds no present copy (one still pending):
+ *                whatever is there by then goes, nothing is promised
+ * A VOD with no inventory yet falls back to its row's own placement.
+ *   unreachable  a copy on a provider this node is not configured for: the delete cannot reach it, so it stays
  */
 async function copiesOf(vod) {
-    const removed = [], unreachable = [];
-    if (!vod.file_path) return { removed, unreachable };
+    const removed = [], unconfirmed = [], unreachable = [];
+    if (!vod.file_path) return { removed, unconfirmed, unreachable };
     let locations = [];
     if (vod.object_id) {
         locations = await db.all("SELECT provider, state FROM media_locations WHERE object_id = ? AND state <> 'missing' ORDER BY provider", [vod.object_id]);
     }
     const local = (() => { try { return fs.existsSync(vodStorage.localPathForVod(vod)) || fs.existsSync(vod.file_path); } catch { return false; } })();
-    const providers = new Set(locations.map((l) => l.provider));
+    const present = new Set(locations.filter((l) => l.state === 'present').map((l) => l.provider));
+    const named = new Set(locations.map((l) => l.provider));
     if (!locations.length) {
+        // No inventory yet: the row's own placement is where its copy is.
         const provider = vodStorage.providerOf(vod);
-        if (provider !== 'local') providers.add(provider);
+        if (provider !== 'local') { named.add(provider); present.add(provider); }
     }
-    if (local) providers.add('local');
-    else providers.delete('local');   // the delete removes what is on disk; a stale local row names nothing to remove
-    for (const p of [...providers].sort()) {
-        if (p === 'local' || vodStorage.providerConfigured(p)) removed.push(p);
-        else unreachable.push(p);
+    // The delete removes what is on disk; a stale local row names nothing to remove.
+    named.delete('local'); present.delete('local');
+    if (local) removed.push('local');
+    for (const p of [...named].sort()) {
+        if (!vodStorage.providerConfigured(p)) unreachable.push(p);
+        else if (present.has(p)) removed.push(p);
+        else unconfirmed.push(p);
     }
-    return { removed, unreachable };
+    removed.sort();
+    return { removed, unconfirmed, unreachable };
 }
 
 /** The VOD's timelines that play today: a rendition with an init and at least one media segment. */
@@ -108,8 +139,9 @@ async function recordingOf(vod) {
     const others = parts.filter((p) => Number(p.vod_id) !== Number(vod.id));
     const obj = await objects.getObject(part.recording_object_id);
     const recordings = require('./recordings');
+    // Read fresh, not the players' 20 s warm cache: a part re-cut or gone since then changes the answer.
     const playsNow = !!obj && obj.lifecycle_status === 'ready'
-        && (await recordings.rowsOf(obj, { derive: false })).some((r) => Number(r.seq) > 0);
+        && (await recordings.rowsOf(obj, { derive: false, fresh: true })).some((r) => Number(r.seq) > 0);
     return {
         id: part.recording_object_id,
         part: Number(part.seq),
@@ -126,15 +158,26 @@ async function recordingOf(vod) {
  * What the delete would cut short. Each one is `active` (bytes are arriving now), `stale` (Media holds it open but
  * nothing has arrived within its window), `unknown` (Media cannot tell) or `none`. The windows are the ones /api/ready
  * counts protected sessions with (vod/chunk-sessions.js, protected-sessions.js).
+ *
+ * A VOD that is a canonical broadcast part (media_broadcast_parts.legacy_vod_id) is written by the canonical recorder,
+ * not by this process: its row keeps is_recording = 0 and no file_path (broadcasts/authority.js), so neither the
+ * recorder map nor a file can tell. A part `writing` under a lease that has not run out is active; any other listed
+ * part is unknown, as GET /:id/ingest answers it (broadcasts/legacy-protection.js: no age or mtime proves one idle).
+ * The lookup failing throws (a 500), never "none".
  */
-function ongoingOf(vod, now = Date.now()) {
+async function ongoingOf(vod, now = Date.now()) {
     const session = chunkSessions.sessions.get(vod.id) || chunkSessions.sessions.get(Number(vod.id)) || null;
     const upload = !session ? { state: 'none', last_activity_at: null }
         : { state: now - (session.lastChunkAt || 0) <= chunkSessions.CHUNK_SESSION_IDLE_MS ? 'active' : 'stale',
             last_activity_at: session.lastChunkAt ? new Date(session.lastChunkAt).toISOString() : null };
 
     let recording = { state: 'none', last_activity_at: null };
-    if (recorder.isRecording(vod.id)) recording = { state: 'active', last_activity_at: null };   // ffmpeg is writing it
+    const part = await db.get('SELECT state, lease_until_at FROM media_broadcast_parts WHERE legacy_vod_id = ?', [vod.id]);
+    if (part) {
+        const lease = part.lease_until_at == null ? NaN : new Date(part.lease_until_at).getTime();
+        recording = { state: part.state === 'writing' && Number.isFinite(lease) && lease > now ? 'active' : 'unknown',
+            last_activity_at: null, authority: 'canonical' };
+    } else if (recorder.isRecording(vod.id)) recording = { state: 'active', last_activity_at: null };   // ffmpeg is writing it
     else if (Number(vod.is_recording) === 1) {
         if (upload.state === 'active') recording = { state: 'active', last_activity_at: upload.last_activity_at };
         else if (require('../drill').enabled) recording = { state: 'unknown', last_activity_at: null };   // a drill reads no file
@@ -152,6 +195,25 @@ function ongoingOf(vod, now = Date.now()) {
 }
 
 /**
+ * Every clip that depends on this VOD: cut from it (vod_id), over the recording it is a part of (recording_object_id),
+ * or an accepted UTC clip (clips.utc_clip, created with vod_id = null: clip/utc-store.js) whose canonical object is
+ * this VOD's or its recording's, or whose pinned source is this VOD (media_utc_clips.source: pinObjectId, vodId). One
+ * row per clip, in id order, of this app only.
+ */
+async function dependentClipsOf(vod, recordingId) {
+    const rows = await db.all(`SELECT * FROM clips WHERE app_id = ? AND (vod_id = ? OR (recording_object_id IS NOT NULL AND recording_object_id = ?))
+        ORDER BY id`, [vod.app_id, vod.id, recordingId]);
+    const objectIds = [vod.object_id, recordingId].filter(Boolean);
+    const utc = await db.all(`SELECT c.*, u.object_id AS utc_object_id FROM media_utc_clips u
+        JOIN clips c ON c.id = u.clip_id AND c.app_id = u.app_id AND c.utc_clip
+        WHERE u.app_id = ? AND (u.object_id = ANY(?) OR u.source->>'pinObjectId' = ANY(?) OR u.source->>'vodId' = ?)
+        ORDER BY c.id`, [vod.app_id, objectIds, objectIds, String(vod.id)]);
+    const byId = new Map(rows.map((c) => [Number(c.id), c]));
+    for (const c of utc) if (!byId.has(Number(c.id))) byId.set(Number(c.id), c);
+    return [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id));
+}
+
+/**
  * The preview. `viewer` is { app: true } for the app key, { userId } when acting for a user. `clipsLimit` (1..500) and
  * `clipsAfter` (a clip id) page the clip items; `clips.next_after` names the next page's cursor.
  */
@@ -159,7 +221,7 @@ async function previewOf(vod, { viewer = { app: true }, clipsLimit = MAX_CLIPS, 
     // The delete's hold rule (objects.isHeldRow: a VOD row is held through its object), but a lookup that fails throws
     // (500) instead of reading as "not held": the preview never promises a delete it could not check.
     const held = vod.object_id ? await objects.isHeld(vod.object_id) : false;
-    const ongoing = ongoingOf(vod);
+    const ongoing = await ongoingOf(vod);
     const copies = await copiesOf(vod);
     const timelines = await playableTimelinesOf(vod.object_id);
 
@@ -175,10 +237,8 @@ async function previewOf(vod, { viewer = { app: true }, clipsLimit = MAX_CLIPS, 
     const recording = await recordingOf(vod);
     const gone = new Set([vod.object_id, recording && recording.stops_playing ? recording.id : null].filter(Boolean).map(String));
 
-    // Every clip that depends on this VOD: cut from it, or over the recording it is a part of. Only the caller's own
-    // and what anyone may see are disclosed.
-    const clipRows = (await db.all(`SELECT * FROM clips WHERE app_id = ? AND (vod_id = ? OR (recording_object_id IS NOT NULL AND recording_object_id = ?))
-        ORDER BY id`, [vod.app_id, vod.id, recording ? recording.id : null])).filter((c) => clipVisibleTo(c, viewer));
+    // Every clip that depends on this VOD (dependentClipsOf). Only the caller's own and what anyone may see are disclosed.
+    const clipRows = (await dependentClipsOf(vod, recording ? recording.id : null)).filter((c) => clipVisibleTo(c, viewer));
     const limit = Math.min(Math.max(Number.parseInt(clipsLimit, 10) || MAX_CLIPS, 1), MAX_CLIPS);
     const after = clipsAfter != null && Number.isFinite(Number(clipsAfter)) ? Number(clipsAfter) : null;
     const counts = { keeps_playing: 0, stops_playing: 0, cannot_finish: 0, not_playing_now: 0 };
@@ -191,7 +251,8 @@ async function previewOf(vod, { viewer = { app: true }, clipsLimit = MAX_CLIPS, 
         if (items.length >= limit) { more = true; continue; }
         items.push({
             id: Number(c.id), title: c.title || null, user_id: c.user_id ?? null, auto_generated: Number(c.auto_generated) === 1,
-            visibility: visibilityOf(c), status: c.status || null, over_recording: !!c.recording_object_id,
+            visibility: visibilityOf(c), status: c.status || null,
+            over_recording: !!c.recording_object_id || (!!recording && c.utc_object_id === recording.id), utc: !!c.utc_clip,
             created_at: isoTime(c.created_at), after: fate,
         });
     }
@@ -217,6 +278,8 @@ async function previewOf(vod, { viewer = { app: true }, clipsLimit = MAX_CLIPS, 
             highlights,
             derivatives,
         },
+        // A provider the delete tries where no present copy is known (a copy still pending): nothing promised either way.
+        copies_unconfirmed: copies.unconfirmed,
         // A copy on a provider this node is not configured for: the delete cannot reach it, so it stays.
         copies_staying: copies.unreachable,
         recording,
@@ -229,4 +292,4 @@ async function previewOf(vod, { viewer = { app: true }, clipsLimit = MAX_CLIPS, 
     };
 }
 
-module.exports = { previewOf, clipAfter, clipVisibleTo, ongoingOf, copiesOf, MAX_CLIPS };
+module.exports = { previewOf, clipAfter, clipVisibleTo, ongoingOf, copiesOf, dependentClipsOf, MAX_CLIPS };

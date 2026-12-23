@@ -139,10 +139,13 @@ const ROWS_TTL_MS = 20000;
 const ROWS_MAX = 200;
 const rowsCache = new Map();   // object id → { at, rows }
 
-/** The joined source rows of a recording object, or [] (not a recording, a part missing, a part with no timeline). */
-async function rowsOf(obj, { derive = true } = {}) {
+/**
+ * The joined source rows of a recording object, or [] (not a recording, a part missing, a part with no timeline).
+ * `fresh` skips the warm cache (a caller that answers for now, not a player); the fresh rows refill it.
+ */
+async function rowsOf(obj, { derive = true, fresh = false } = {}) {
     if (!isRecording(obj)) return [];
-    const hit = rowsCache.get(obj.id);
+    const hit = fresh ? null : rowsCache.get(obj.id);
     if (hit && Date.now() - hit.at < ROWS_TTL_MS) return hit.rows;
     const rows = await joinedRows(obj, derive);
     if (rows.length) {

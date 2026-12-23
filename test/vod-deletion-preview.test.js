@@ -3,7 +3,9 @@
 // copies its inventory names on the providers this node reaches, thumbnail, transcript, playable timelines, chapters),
 // names its owner and exact UTC creation time, says the delete cannot be undone, says whether a recording or upload is
 // active, stale or unknown, says what happens to the recording it is a part of, and lists every clip that depends on it
-// (paged, past 500) with what happens to that clip, disclosing only what the caller may see. It reads only. The delete
+// (paged, past 500; UTC clips included) with what happens to that clip, disclosing only what the caller may see. A
+// canonical broadcast part's writer counts as ongoing, a pending copy is not counted as removed, and a fate reads the
+// timeline fresh (an init and a segment) and a file clip's file. It reads only. The delete
 // then keeps every clip (the caller chooses which to delete), and the preview's words for each clip come true.
 //   node test/vod-deletion-preview.test.js
 const assert = require('assert');
@@ -119,6 +121,17 @@ const http = require('http');
             'a recording plays whole or not at all');
         assert.deepStrictEqual(p.clips.items.map((c) => [c.id, c.after, c.over_recording]), [[15, 'stops_playing', true]],
             'a clip over the recording depends on every part, not just the one its vod_id names');
+        // The recording's joined rows are a 20 s warm cache for players; the preview answers for now. A part whose
+        // timeline went since the last read leaves a recording that plays nothing, and the preview says so at once.
+        const v2Rows = await db.all('SELECT * FROM media_timeline WHERE object_id = ? ORDER BY seq', [v2.object]);
+        await db.run('DELETE FROM media_timeline WHERE object_id = ?', [v2.object]);
+        p = await preview(2);
+        assert.deepStrictEqual([p.recording.plays_now, p.recording.stops_playing, p.clips.items[0].after], [false, false, 'not_playing_now'],
+            'read past the warm cache: a recording missing a part\'s timeline plays nothing now');
+        await cut(v2.object);
+        assert.strictEqual(v2Rows.length, 3);
+        p = await preview(2);
+        assert.deepStrictEqual([p.recording.plays_now, p.clips.items[0].after], [true, 'stops_playing'], 'and plays again once it is back');
 
         // (1) Copies come from the VOD's inventory, checked against what this node reaches: a configured provider's copy
         // goes, an unconfigured one's stays.
@@ -129,6 +142,7 @@ const http = require('http');
         try { p = await preview(1); } finally { vodStorage.providerConfigured = realConfigured; }
         assert.deepStrictEqual(p.goes_with_it.copies, ['b2', 'local'], 'the copies the inventory names on reachable providers');
         assert.deepStrictEqual(p.copies_staying, ['r2'], 'a copy on a provider this node does not reach is not claimed as removed');
+        assert.deepStrictEqual(p.copies_unconfirmed, []);
         p = await preview(1);
         assert.deepStrictEqual([p.goes_with_it.copies, p.copies_staying], [['local'], ['b2', 'r2']], 'nothing configured: only the disk copy goes');
 
@@ -199,12 +213,87 @@ const http = require('http');
 
         // (3) Past 500: a VOD with 503 clips lists 500, then the rest from the cursor; the counts cover all 503.
         await raw.prepare(`INSERT INTO clips (app_id, vod_id, user_id, title, file_path, is_public, visibility, status)
-             SELECT 'live', 4, 5, 'c' || g, 'c' || g || '.webm', 1, 'public', 'ready' FROM generate_series(1, 503) g`).run();
+             SELECT 'live', 4, 5, 'c' || g, ?, 1, 'public', 'ready' FROM generate_series(1, 503) g`).run(path.join(process.env.CLIPS_PATH, 'clip-10.webm'));
         const big1 = await preview(4, {}, '?clips_limit=9999');
         assert.deepStrictEqual([big1.clips.limit, big1.clips.items.length, big1.clips.total, big1.clips.keeps_playing], [500, 500, 503, 503]);
         assert.strictEqual(big1.clips.next_after, big1.clips.items[499].id);
         const big2 = await preview(4, {}, `?clips_after=${big1.clips.next_after}`);
         assert.deepStrictEqual([big2.clips.items.length, big2.clips.next_after], [3, null], 'the rest, and no further page');
+
+        // UTC clips (clip/utc-store.js) are created with vod_id = null and tied to their source by media_utc_clips: the
+        // canonical object they cut (object_id) and the source the window pinned (source.pinObjectId / vodId). An
+        // accepted one in flight over this VOD cannot finish once it goes; a published one has its own rows and keeps
+        // playing. Each is disclosed by the clip rule (UTC clips are private: the app, or their own user).
+        const v5 = await vod(5, 'UTC source');
+        await cut(v5.object);
+        const utcClip = async (id, { userId, status, objectId, source }) => {
+            await clip(id, { vod_id: null, user_id: userId, title: `UTC ${id}`, utc_clip: true, visibility: 'private', is_public: 0, status,
+                start_time: 0, end_time: 2 });
+            const clipObject = (await db.get('SELECT object_id FROM clips WHERE id = ?', [id])).object_id;
+            await db.run(`INSERT INTO media_utc_clips (scope_key, request_hash, app_id, object_id, principal, axis, from_ms, to_ms, source,
+                clip_id, clip_object_id, job_id, accepted) VALUES (?, 'h', 'live', ?, '{}'::jsonb, 'elapsed', 0, 2000, ?::jsonb, ?, ?, ?, '{}'::jsonb)`,
+            [`scope-${id}`, objectId, JSON.stringify(source), id, clipObject, `job-${id}`]);
+            return clipObject;
+        };
+        await utcClip(9001, { userId: 5, status: 'processing', objectId: 'obj_broadcast_of_5', source: { pinObjectId: v5.object, vodId: 5, format: 'utc-v1' } });
+        await cut(await utcClip(9002, { userId: 5, status: 'ready', objectId: v5.object, source: { pinObjectId: v5.object, vodId: null, format: 'static-v1' } }));
+        await utcClip(9003, { userId: 8, status: 'processing', objectId: 'obj_broadcast_of_5', source: { pinObjectId: v5.object, vodId: 5, format: 'utc-v1' } });
+        await utcClip(9004, { userId: 5, status: 'processing', objectId: v2.object, source: { pinObjectId: v2.object, vodId: 2, format: 'utc-v1' } });
+        await utcClip(9005, { userId: 5, status: 'processing', objectId: recId, source: { pinObjectId: v1.object, vodId: 1, format: 'utc-v1' } });
+        // (4) A clip whose own timeline has media segments and no init plays nothing; nor does a file clip whose file is gone.
+        await clip(9010, { vod_id: 5, user_id: 5, title: 'No init', storage_provider: 'timeline', ...pub });
+        const noInit = (await db.get('SELECT object_id FROM clips WHERE id = 9010')).object_id;
+        await raw.prepare(`INSERT INTO media_timeline (object_id, rendition, seq, name, start_ms, end_ms, key, byte_length, sha256)
+             VALUES (?, 'source', 1, 's1.m4s', 0, 2000, ?, 10, 'x')`).run(noInit, `${noInit}/k1`);
+        await clip(9011, { vod_id: 5, user_id: 5, title: 'File gone', file_path: path.join(tmp, 'nowhere', 'clip-9011.webm'), storage_provider: 'local', ...pub });
+        p = await preview(5);
+        assert.deepStrictEqual(p.clips.items.map((c) => [c.id, c.after, c.utc]), [[9001, 'cannot_finish', true], [9002, 'keeps_playing', true],
+            [9003, 'cannot_finish', true], [9010, 'not_playing_now', false], [9011, 'not_playing_now', false]],
+            'UTC clips over or pinned to this VOD are listed with their fate; a timeline with no init or a missing file plays nothing');
+        assert.deepStrictEqual([p.clips.total, p.clips.cannot_finish, p.clips.keeps_playing, p.clips.not_playing_now], [5, 2, 1, 2]);
+        p = await preview(5, { 'x-ov-user-id': '5' });
+        assert.deepStrictEqual(p.clips.items.map((c) => c.id), [9001, 9002, 9010, 9011], 'someone else\'s private UTC clip is not disclosed');
+        p = await preview(2);
+        assert.deepStrictEqual(p.clips.items.map((c) => [c.id, c.after, c.over_recording]), [[15, 'stops_playing', true], [9004, 'cannot_finish', false],
+            [9005, 'cannot_finish', true]], 'a UTC clip over this part or over its recording');
+
+        // (4) Copies: a pending copy is not a copy the delete removes; the delete still tries that provider.
+        await db.run("INSERT INTO media_locations (object_id, provider, key, state) VALUES (?, 'b2', 'vods/vod-live-5.webm', 'pending')", [v5.object]);
+        vodStorage.providerConfigured = (name) => name === 'b2';
+        try { p = await preview(5); } finally { vodStorage.providerConfigured = realConfigured; }
+        assert.deepStrictEqual([p.goes_with_it.copies, p.copies_unconfirmed, p.copies_staying], [['local'], ['b2'], []],
+            'a pending copy is unconfirmed, not counted as removed');
+
+        // Canonical broadcast parts are written by the canonical recorder: the row says is_recording = 0 with no file
+        // (broadcasts/authority.js), so only media_broadcast_parts can tell. A writing part under a live lease is
+        // active; any other listed part is unknown, as /ingest answers it; a failed lookup is a 500, never "none".
+        await raw.prepare("INSERT INTO vods (id, app_id, user_id, stream_id, title, is_recording, visibility) OVERRIDING SYSTEM VALUE VALUES (6, 'live', 5, 78, 'Canonical part', 0, 'private')").run();
+        const broadcast = await model.createObject({ app_id: 'live', owner_subject: 'usr_5', kind: 'asset', lifecycle_status: 'ready', mime_type: 'video/mp4', visibility: 'private' });
+        await db.run(`INSERT INTO media_broadcasts (object_id, owner_subject, source_key, revision, state, generation, changed_at)
+            VALUES (?, 'usr_5', 'source-5', 1, 'live', 1, ?)`, [broadcast, new Date().toISOString()]);
+        await db.run('INSERT INTO media_broadcast_live_aliases (live_stream_id, object_id) VALUES (78, ?)', [broadcast]);
+        await db.run(`INSERT INTO media_broadcast_parts (object_id, part_id, live_stream_id, legacy_vod_id, generation, owner_fence_digest,
+            journal_lineage, lease_until_at, state, from_ms, gap_reason, manifest_digest)
+            VALUES (?, 'part1', 78, 6, 1, ?, 'epoch_1', ?, 'writing', 0, 'unknown', ?)`, [broadcast, 'a'.repeat(64), new Date(Date.now() + 60_000).toISOString(), 'b'.repeat(64)]);
+        p = await preview(6);
+        assert.deepStrictEqual(p.ongoing, { recording: { state: 'active', last_activity_at: null, authority: 'canonical' },
+            upload: { state: 'none', last_activity_at: null }, stops_on_delete: true }, 'the canonical writer holds a live lease: the delete cuts it');
+        await db.run('UPDATE media_broadcast_parts SET lease_until_at = ? WHERE legacy_vod_id = 6', [new Date(Date.now() - 60_000).toISOString()]);
+        p = await preview(6);
+        assert.deepStrictEqual([p.ongoing.recording.state, p.ongoing.stops_on_delete], ['unknown', null], 'a lapsed lease proves nothing idle');
+        await db.run("UPDATE media_broadcast_parts SET state = 'fenced', lease_until_at = ? WHERE legacy_vod_id = 6", [new Date(Date.now() + 60_000).toISOString()]);
+        p = await preview(6);
+        assert.deepStrictEqual([p.ongoing.recording.state, p.ongoing.stops_on_delete], ['unknown', null], 'a fenced part is unknown');
+        {
+            const realGet = db.get;
+            db.get = async (sql, ...rest) => {
+                if (/media_broadcast_parts/.test(String(sql))) throw new Error('statement timeout');
+                return await realGet(sql, ...rest);
+            };
+            let failed;
+            try { failed = await call('GET', '/live/vods/6/deletion-preview'); } finally { db.get = realGet; }
+            assert.strictEqual(failed.status, 500, 'a failed canonical lookup is not "nothing ongoing"');
+        }
 
         // Who may ask: the same as who may delete. Another user's private VOD is missing; another app cannot name it.
         assert.strictEqual((await call('GET', '/live/vods/1/deletion-preview', { 'x-ov-user-id': '6' })).status, 404, 'someone else: as if missing');
