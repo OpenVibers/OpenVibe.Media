@@ -277,10 +277,17 @@ async function rotateObject(obj, degrees, options = {}) {
         }
         // A click id comes from the picture it was made on. Turned right and back left, a PNG is the same bytes
         // again, so a new click there repeats an old id: it is a retry only when that turn made the stored copy
-        // now; otherwise it is a new click and turns the picture, under an id of its own.
+        // now; otherwise it is a new click and turns the picture, under an id of its own. The stored copy is the
+        // database's local location (one per object), whatever its file looks like: a failed lookup fails the turn,
+        // and a new click on a picture whose local copy is gone is refused below like any other turn, never
+        // answered as done with nothing turned.
+        const storedKey = async () => {
+            const local = (await model.listLocations(current.id)).find((l) => l.provider === 'local');
+            return local ? local.key : null;
+        };
         const freshClick = options.operationId == null && options.fromHash
             && String(current.content_hash || '') === options.fromHash
-            && prior.new_key !== await localCopy(current).then((l) => l.key, () => prior.new_key);
+            && prior.new_key !== await storedKey();
         if (!freshClick) return await model.getObject(current.id);
         operationId = `${operationId}:${crypto.randomUUID()}`;
         staged.operationId = operationId;
