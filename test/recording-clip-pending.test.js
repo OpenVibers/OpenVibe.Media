@@ -173,10 +173,57 @@ const express = require('express');
     assert.strictEqual(r.status, 202, JSON.stringify(r.body));
     const orphanId = r.body.id;
     await require('../server/jobs/queue').cancel(r.body.job_id, { by: 'test' });
+    // A queue at its cap (429 from the clips lane) when a pending clip's job is queued: the row is made, its job is not.
+    for (let i = 0; i < 50; i++) {
+        await db.run(`INSERT INTO media_jobs (id, app_id, job_type, status, request_hash, params, max_attempts) VALUES (?, 'live', 'clip.cut', 'queued', ?, ?, 4)`,
+            [`mjob_filler${i}`, `filler${i}`, JSON.stringify({ clip_id: 0, reason: 'cut' })]);
+    }
+    r = await call('POST', '/api/v1/live/clips', { vod_id: p2.id, start_s: 5, end_s: 45, recording_time: true });
+    assert.strictEqual(r.status, 500, JSON.stringify(r.body));
+    await db.run("DELETE FROM media_jobs WHERE id LIKE 'mjob_filler%'");
+    const jobless = await db.get('SELECT id FROM clips WHERE recording_object_id = ? AND start_time = 5 AND end_time = 45', [rec.id]);
+    assert.ok(jobless, 'the row was made before its job was refused');
     await require('../server/vod/clip-jobs').start();
     assert.strictEqual((await db.getClipById(failedId)).status, 'processing', 'its job still waits for the parts');
     assert.strictEqual((await db.getClipById(orphanId)).status, 'failed', 'nothing waits for it any more: it is not pending forever');
+    assert.strictEqual((await db.getClipById(jobless.id)).status, 'failed');
     console.log('✅ a restart keeps a waiting recording clip pending and fails one whose job was cancelled');
+
+    // ── the retry sweep retries a failed recording clip over the recording, never as a clip of its first part ──
+    // 5-45 s covers parts 1, 2 and 3; part 3 is not cut. As part 1's clip it would turn virtual over part 1's 0-10 s and
+    // be "ready" at 5-10 s, or have part 1's file cut at recording times.
+    const cutter = require('../server/vod/clip-cutter');
+    const cutFile = cutter.cutClipFile;
+    const cutCalls = [];
+    cutter.cutClipFile = async (a) => { cutCalls.push(a); return { ok: false, error: 'not in this test' }; };
+    await require('../server/vod/clip-jobs').sweep();
+    cutter.cutClipFile = cutFile;
+    assert.deepStrictEqual(cutCalls, [], 'part 1\'s file is never cut at recording times');
+    clip = await db.getClipById(jobless.id);
+    assert.deepStrictEqual([clip.status, Number(clip.start_time), Number(clip.end_time)], ['processing', 5, 45], 'pending again, its whole window');
+    const sweptJob = await require('../server/vod/clip-jobs').activeCut('live', jobless.id);
+    assert.ok(sweptJob, 'a clip.cut job follows it');
+    assert.strictEqual(JSON.parse((await db.get('SELECT params FROM media_jobs WHERE id = ?', [sweptJob.id])).params).reason, 'recording');
+    job = await worker.runNow(sweptJob.id);
+    assert.deepStrictEqual([job.status, job.error_code], ['queued', 'media.recording.pending'], 'it waits for part 3');
+    await cut(p3, [row(0, 0, 0), row(1, 0, 15000), row(2, 15000, 30000)]);
+    job = await worker.runNow(sweptJob.id);
+    assert.strictEqual(job.status, 'succeeded', JSON.stringify(job));
+    clip = await db.getClipById(jobless.id);
+    assert.deepStrictEqual([clip.status, clip.storage_provider, Number(clip.start_time), Number(clip.end_time)], ['ready', 'timeline', 5, 45]);
+    await require('../server/vod/clip-jobs').sweep();
+    assert.strictEqual(await require('../server/vod/clip-jobs').activeCut('live', jobless.id), null, 'retried once, not on every sweep');
+    console.log('✅ the retry sweep retries a failed recording clip over the recording\'s parts');
+
+    // ── a trim of a recording clip stays in recording time ──
+    // 8-13 s across the join, narrowed to 1-4 s of it: 9-12 s of the recording, not part 1's share of it (9-10 s).
+    r = await call('POST', `/api/v1/live/clips/${clipId}/trim`, { start_s: 1, end_s: 4 });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    clip = await db.getClipById(clipId);
+    assert.deepStrictEqual([clip.status, clip.storage_provider, Number(clip.start_time), Number(clip.end_time), Number(clip.duration_seconds)], ['ready', 'timeline', 9, 12, 3]);
+    const trimmed = (await get(`/o/${clipObj}/source/index.m3u8`)).text.toString();
+    assert.ok(trimmed.includes('p1-000003.m4s') && trimmed.includes('p2-000001.m4s'), trimmed);
+    console.log('✅ a trim of a recording clip stays in recording time');
 
     server.close();
     console.log('recording-clip-pending: all passed');

@@ -437,6 +437,19 @@ async function _recutRecordingClip(req, res, clip) {
 }
 
 /**
+ * The window [startTime, endTime) seconds of recording time over the recording's parts it touches → { objectId, endTime }
+ * (endTime clamped to the last segment), or null: MEDIA_HLS_ENABLED off, the recording gone or another tenant's, or a
+ * touched part not playing.
+ */
+async function _recordingWindow(req, recordingObjectId, startTime, endTime) {
+    const recObj = config.hls.enabled ? await objects.getObject(recordingObjectId) : null;
+    if (!recObj || recObj.app_id !== req.appId) return null;
+    const rows = await require('./recordings').windowRows(recObj, Math.round(startTime * 1000), Math.round(endTime * 1000), { derive: false });
+    if (!rows.some((r) => Number(r.seq) > 0)) return null;
+    return { objectId: recObj.id, endTime: startTime + Number(rows[rows.length - 1].end_ms) / 1000 };
+}
+
+/**
  * The parts a recording window still needs cut, when every one can be: a ready part object with a verified copy that is
  * present (local, B2 or R2). → [{ vod_id, object_id }], or null (nothing to recover, or a part with no verified copy).
  */
@@ -679,6 +692,18 @@ router.post('/:id/trim', tenantAuth({ verb: 'write' }), async (req, res) => {
         // A plain virtual clip plays the narrower window at once; a materialized one has rows of its own, which the cut rebuilds.
         const obj = virtual ? await objects.getObject(clip.object_id) : null;
         const materialized = !!(obj && /"materialized":\s*true/.test(String(obj.metadata || '')));
+        // A clip over a recording is in recording time: it plays the narrower window of the recording's parts, never of its
+        // first part alone, and it is not cut again from its first part's file at recording times.
+        if (clip.recording_object_id) {
+            if (!virtual || materialized) return res.status(422).json({ error: 'A clip over a recording can be trimmed only while it plays from the recording' });
+            const rwin = await _recordingWindow(req, clip.recording_object_id, start, end);
+            if (!rwin) return res.status(409).json({ error: 'This recording is still being prepared; a clip across its parts works in a few minutes.', code: 'media.recording.not_ready' });
+            await objects.withObject('clip', clip.id, async () => await db.run('UPDATE clips SET start_time = ?, end_time = ?, duration_seconds = ?, cut_attempts = 0 WHERE id = ?',
+                [start, end, end - start, clip.id]));
+            await clipJobs.makeVirtual(clip.id, rwin);
+            return res.json(require('../views/real').privateAnswer(res,
+                { ...await clipPublic(await db.getClipById(clip.id, req.appId), { readiness: true, realFor: require('../views/real').tenantRealFor(req) }) }));
+        }
         const win = virtual && !materialized && await clipJobs.timelineWindow(vod, start, end);
         // Anything else is cut again: refuse now, before the window changes, when there is nothing to cut it from (no
         // readable source file, and no source timeline for a materialized cut either).

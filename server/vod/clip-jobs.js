@@ -25,6 +25,8 @@
  *                                   local disk (moveToHot) — cutting a multi-hour recording
  *                                   over HTTP is what used to time out — as long as there is
  *                                   comfortable free space for it.
+ *                                   A failed clip over a recording is pending again on the recording's
+ *                                   parts instead (retryRecording, the clip.cut reason 'recording' job).
  */
 'use strict';
 const fs = require('node:fs');
@@ -249,17 +251,39 @@ async function retryVirtual(clipId) {
     return true;
 }
 
+/**
+ * The sweep's retry of a failed clip over a recording that no job follows (its job was refused, a restart failed it):
+ * processing again (row and object together) under the clip.cut job reason 'recording' (settleRecordingClip), which makes
+ * it virtual once the parts its window touches play, or fails it. The job's row keeps the sweep from retrying it again;
+ * a queue that refuses the job leaves the clip failed, for the next sweep.
+ */
+async function retryRecording(row) {
+    const set = await objects().withObject('clip', row.id, async () => await db.run(
+        "UPDATE clips SET status = 'processing', cut_error = NULL, cut_next_at = NULL WHERE id = ? AND status = 'failed'", [row.id]));
+    if (!(set && set.changes)) return;
+    try {
+        await enqueueCut(row.app_id, row.id, { reason: 'recording', maxAttempts: 10, ownerUserId: row.user_id ?? null, createdBy: `app:${row.app_id}` });
+    } catch (err) {
+        await objects().withObject('clip', row.id, async () => await db.run(
+            "UPDATE clips SET status = 'failed', cut_error = ? WHERE id = ? AND status = 'processing'", [String(err.message).slice(0, 500), row.id]));
+        throw err;
+    }
+}
+
 async function sweep() {
     if (_busy) return;
     _busy = true;
     try {
-        const due = await db.all(`SELECT id FROM clips WHERE status = 'failed' AND NOT utc_clip AND vod_id IS NOT NULL
+        const due = await db.all(`SELECT id, app_id, user_id, recording_object_id FROM clips WHERE status = 'failed' AND NOT utc_clip AND vod_id IS NOT NULL
             AND COALESCE(cut_attempts, 0) < ? AND (cut_next_at IS NULL OR cut_next_at <= ov_now())
             AND created_at >= datetime('now', '-30 days')
             AND NOT EXISTS (SELECT 1 FROM media_jobs j WHERE j.job_type = 'clip.cut' AND j.app_id = clips.app_id AND CAST(json_extract(j.params, '$.clip_id') AS INTEGER) = clips.id)
             ORDER BY created_at DESC LIMIT 4`, [MAX_ATTEMPTS]) || [];
         for (const row of due) {
             try {
+                // A clip over a recording is in recording time: it is pending again on the recording's parts (as its re-cut
+                // is), never a window of nor a cut from its first part alone.
+                if (row.recording_object_id) { await retryRecording(row); continue; }
                 // The same recovery as POST /api/clips/:id/recut: a failed clip whose source now has a timeline turns virtual.
                 if (!(await retryVirtual(row.id))) await recutClip(row.id, { reason: 'auto-retry' });
             } catch (e) { console.warn(`[Clips] auto-retry ${row.id}:`, e.message); }
