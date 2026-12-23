@@ -58,6 +58,9 @@ const crypto = require('crypto');
     let vodObjectId = null;        // set once the vod row exists (descriptions stub key)
     let lastAiAuth = '';
     const slowObjects = new Set();   // objects whose AI answer is delayed (revocation-during-await tests)
+    const aiDown = new Set();        // objects whose AI reads answer a retryable 503
+    const malformedAnswer = new Set(); // objects whose AI success carries malformed segments
+    const rawSourceLangs = new Map();  // object_id -> explicit upstream langs array (mixed-version raw tags)
     const ai = http.createServer((req, res) => {
         const json = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
         if (req.url === '/oauth/token') return json(200, { access_token: 'svc-token', token_type: 'Bearer', expires_in: 3600 });
@@ -73,6 +76,7 @@ const crypto = require('crypto');
                 if (auth !== 'Bearer svc-token' && authSub !== OWNER_SUB && authSub !== FRIEND_SUB) return json(401, { code: 'token.invalid' });
                 const objectId = String(b.object_id || '');
                 if (privateObjects.has(objectId) && authSub !== OWNER_SUB && auth !== 'Bearer owner-token' && auth !== 'Bearer claims-owner-token' && auth !== 'Bearer bearer-owner-token') return json(403, { code: 'media.not_readable' });
+                if (aiDown.has(objectId)) return json(503, { code: 'track.read_failed', error: { code: 'track.read_failed' } });
                 if (b.kind === 'descriptions') {
                     if (descBoth.has(objectId)) {
                         const cues = b.lang === 'fr'
@@ -106,12 +110,13 @@ const crypto = require('crypto');
                 }
                 const answer = () => {
                 const lang = String(b.lang || 'en');
-                const langs = [...tracks.keys()]
+                const langs = rawSourceLangs.get(objectId) || [...tracks.keys()]
                     .filter((k) => k.startsWith(`${objectId}|`))
                     .map((k) => ({ lang: k.split('|')[1], source_lang: tracks.get(k).source_lang }))
                     .sort((x, y) => x.lang.localeCompare(y.lang));
                 const hit = tracks.get(`${objectId}|${lang}`);
                 if (!hit) return json(200, { object_id: objectId, lang, kind: 'captions', found: false, segments: [], langs });
+                if (malformedAnswer.has(objectId)) return json(200, { object_id: objectId, lang, kind: 'captions', found: true, segments: [{ from: 0 }], langs });
                 return json(200, { object_id: objectId, lang, kind: 'captions', found: true, segments: hit.segments, source_lang: hit.source_lang, source_revision: hit.source_revision || null, langs });
                 };
                 if (slowObjects.has(objectId)) return setTimeout(answer, 400);
@@ -141,6 +146,8 @@ const crypto = require('crypto');
     assert.strictEqual(captions.cleanLang('../../etc'), null, 'a path is not a language');
     assert.strictEqual(captions.cleanLang('zh-Hant-TW'), 'zh-Hant-TW', 'a script+region tag is a real language (06:13)');
     assert.strictEqual(captions.cleanLang('EN-gb'), 'en-GB', 'tags canonicalize the Intl way on both services');
+    assert.strictEqual(captions.cleanLang('zh-cmn'), 'zh', 'a grandfathered legacy tag maps to the valid tag it means');
+    assert.strictEqual(captions.cleanLang('deu'), 'de', 'a legacy 3-letter alias maps to its canonical language');
 
     const db = require('../server/db/database');
     const pages = require('../server/public/pages');
@@ -500,6 +507,57 @@ const crypto = require('crypto');
     await db.run('UPDATE media_objects SET review_status = ? WHERE id = ?', ['quarantined', peopledRecord.object_id]);
     assert.strictEqual((await get(`/v/${peopledId}/captions.vtt?lang=en`, { cookie: `ov_token=${FRIEND_JWT}` })).status, 404, 'moderation still bars the invited viewer');
     assert.strictEqual((await get(`/v/${peopledId}/captions.vtt?lang=en`, { cookie: `ov_token=${OWNER_JWT}` })).status, 404, 'moderation bars the owner too: hard object bars precede the owner exemption (06:26)');
+
+    // Legacy/raw source tags and AI outages: raw source_lang still selects the true source
+    // default, and an AI 503 is a retryable 503 that neither caches empty languages nor leaves
+    // the default track missing after recovery. A malformed success is also retryable, not found.
+    {
+        const legacy = await db.createVod({ app_id: 'media', user_id: 3, title: 'Legacy-sourced captions', visibility: 'public', duration_seconds: 60 });
+        const legacyId = Number(legacy.lastInsertRowid);
+        const legacyRec = await db.getVodById(legacyId);
+        tracks.set(`${legacyRec.object_id}|he`, { source_lang: 'iw', segments: [{ from: 0, to: 2, text: 'Legacy words' }] });
+        tracks.set(`${legacyRec.object_id}|es`, { source_lang: 'iw', segments: [{ from: 0, to: 2, text: 'Legacy words', translation: 'Palabras' }] });
+        const legacyLangs = await captions.languagesForRecord('vod', legacyRec, { cookies: {}, app });
+        assert.strictEqual(legacyLangs.find((e) => e.lang === 'he').isDefault, true, `the raw iw source tag marks canonical he default (${JSON.stringify(legacyLangs)})`);
+        assert.strictEqual(legacyLangs.find((e) => e.lang === 'es').isDefault, false, 'the translation sorted first is not falsely default');
+        const legacyDefault = await get(`/v/${legacyId}/captions.vtt`);
+        assert.strictEqual(legacyDefault.status, 200, `the legacy-sourced default serves (${legacyDefault.status})`);
+        assert.ok(legacyDefault.body.includes('Legacy words'), 'the source track serves as default through the raw source tag');
+        assert.ok(!legacyDefault.body.includes('Palabras'), 'the translation does not replace the raw-tagged source default');
+
+        const recover = await db.createVod({ app_id: 'media', user_id: 3, title: 'Recovering captions', visibility: 'public', duration_seconds: 60 });
+        const recoverId = Number(recover.lastInsertRowid);
+        const recoverRec = await db.getVodById(recoverId);
+        tracks.set(`${recoverRec.object_id}|en`, { source_lang: 'en', segments: [{ from: 0, to: 2, text: 'Recovered words' }] });
+        tracks.set(`${recoverRec.object_id}|es`, { source_lang: 'en', segments: [{ from: 0, to: 2, text: 'Recovered words', translation: 'Palabras recuperadas' }] });
+        aiDown.add(recoverRec.object_id);
+        const down = await get(`/v/${recoverId}/captions.vtt`);
+        assert.strictEqual(down.status, 503, `an AI 503 is retryable, not an empty inventory (${down.status})`);
+        assert.match(down.headers['cache-control'] || '', /private, no-store/, 'a failed caption answer is not cacheable');
+        assert.deepStrictEqual(await captions.languagesForRecord('vod', recoverRec, { cookies: {}, app }), [], 'the outage probe answers no languages');
+        const explicitDown = await get(`/v/${recoverId}/captions.vtt?lang=es`);
+        assert.strictEqual(explicitDown.status, 503, 'an explicit-language AI 503 is retryable too');
+        aiDown.delete(recoverRec.object_id);
+        const up = await get(`/v/${recoverId}/captions.vtt`);
+        assert.strictEqual(up.status, 200, `after AI recovery the default captions serve, not a cached empty inventory (${up.status})`);
+        assert.ok(up.body.includes('Recovered words'), 'the recovered source track serves by default');
+        assert.deepStrictEqual((await captions.languagesForRecord('vod', recoverRec, { cookies: {}, app })).map((e) => e.lang), ['en', 'es'], 'recovered languages list again after an outage');
+        const explicitUp = await get(`/v/${recoverId}/captions.vtt?lang=es`);
+        assert.strictEqual(explicitUp.status, 200, 'the explicit track recovers too');
+        assert.ok(explicitUp.body.includes('Palabras recuperadas'));
+        const mal = await db.createVod({ app_id: 'media', user_id: 3, title: 'Malformed AI captions', visibility: 'public', duration_seconds: 60 });
+        const malId = Number(mal.lastInsertRowid);
+        const malRec = await db.getVodById(malId);
+        tracks.set(`${malRec.object_id}|fr`, { source_lang: 'en', segments: [{ from: 0, to: 2, text: 'Bonjour' }] });
+        malformedAnswer.add(malRec.object_id);
+        const bad = await get(`/v/${malId}/captions.vtt?lang=fr`);
+        assert.strictEqual(bad.status, 503, `a malformed AI success is retryable 503, not not-found (${bad.status})`);
+        assert.match(bad.headers['cache-control'] || '', /private, no-store/, 'a malformed upstream answer is not cacheable');
+        malformedAnswer.delete(malRec.object_id);
+        const fixed = await get(`/v/${malId}/captions.vtt?lang=fr`);
+        assert.strictEqual(fixed.status, 200, 'the repaired upstream answer serves after malformed recovery');
+        assert.ok(fixed.body.includes('Bonjour'));
+    }
 
     console.log('captions-track: vtt render, translation + source serving, missing 404, private forwarded-owner rule, languages probe + page emit, same-id isolation, object-review refusal, authoritative eligibility, tightened-share + lookup-failure refusal');
     server.close(); ai.close();

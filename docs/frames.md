@@ -23,7 +23,8 @@ serve completed video objects only: active live timeline recordings return the i
 live timeline frame handler is mounted after them, and live DVR asset leaves (`[fs]-<40 hex>.webp`) are likewise not
 answered; live hover previews are not available on these routes yet. The cache is bounded in memory, disk size and
 disk entry count, prunes oldest entries first, and coalesces duplicate rebuild probes; there is no durable
-pre-sampling job.
+pre-sampling job. Every ten minutes the service erases the cached frames, variants and retained index of each object
+that is deleted, has no row, or sits under the wrong tenant; a restored object rebuilds its frames on demand.
 
 The SDK's deployed frame surface is `sdk.frames(objectId).at()`, `.strip()` and `.search()` (the routes above),
 documented in `docs/on-demand-frames.md` and `docs/frame-search.md`. The Media MCP server also exposes read-only

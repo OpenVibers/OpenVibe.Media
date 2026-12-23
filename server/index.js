@@ -224,7 +224,7 @@ const ready = (async () => {
         if (origin && appRow && db.appAllowedOrigins(appRow).includes(origin)) {
             res.set('Access-Control-Allow-Origin', origin);
             res.set('Vary', 'Origin');
-            res.set('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Upload-Token, X-Content-SHA256, Idempotency-Key, traceparent, X-OpenVibe-Request-Id');
+            res.set('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Upload-Token, X-Content-SHA256, Idempotency-Key, If-Match, traceparent, X-OpenVibe-Request-Id');
             res.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
         }
         res.sendStatus(204);
@@ -403,7 +403,13 @@ const ready = (async () => {
             timeline: timeline.service,
             reads: broadcastService,
         }));
+        if (transcriptEnabled) {
+            extraTools.push(require('./broadcasts/transcript-tool').createTranscriptTranslateTool({ transcript: transcriptService, objects: require('./objects/model') }));
+        }
         extraTools.push(...require('./broadcasts/frame-tool').createFrameTools({ frames: frameService, reads: broadcastService, objects: require('./objects/model') }));
+        extraTools.push(require('./transcripts/mcp-tool').createTranscriptTranslationTool({
+            transcript: transcriptEnabled ? transcriptService : null,
+        }));
         app.use(broadcastReads.createRoutes({ verify: userAuthClient.verify, delegatedVerify: userAuthClient.verifyDelegated,
             origin: new URL(config.publicUrl).origin, enabled: broadcastReads.enabledBy(process.env),
             service: broadcastService, eventSecret, extraTools }));
@@ -504,6 +510,15 @@ const ready = (async () => {
             try { await s3usage.prune(); } catch (err) { console.warn('[S3] usage prune:', err.message); }
         });
         every(60 * 60 * 1000, () => thumbService.cleanupOldThumbnails());  // stale live thumbs
+        // On-demand frames of deleted or missing objects: their cached files, variants and retained index are erased.
+        // One sweep at a time; an object whose removal failed keeps its folder and is retried by the next sweep.
+        every(10 * 60 * 1000, async () => {
+            try {
+                const r = await frameService.sweepRemoved();
+                if (r.removed) console.log(`[Frames] Removed the cached frames of ${r.removed} deleted object(s)`);
+                if (r.failed) console.warn(`[Frames] removal sweep: ${r.failed} object(s) kept for the next sweep`);
+            } catch (err) { console.warn('[Frames] removal sweep:', err.message); }
+        });
         // Object model: purge native objects whose soft-delete retention has passed (held ones are kept).
         every(60 * 60 * 1000, async () => {
             try { const n = await require('./objects/model').purgeExpired(); if (n) console.log(`[Objects] Purged ${n} expired deleted object(s)`); } catch (err) { console.warn('[Objects] purge:', err.message); }
