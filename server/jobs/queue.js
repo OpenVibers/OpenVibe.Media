@@ -331,18 +331,19 @@ async function cancel(id, { by = null, reason = null } = {}) {
 
 /**
  * Take the oldest due queued job of these types (or exactly `id`): running, attempts + 1, leased, with
- * a fresh lease_token. Returns the row (its lease_token is the holder's fence) or null. An enrichment
- * backfill job of an older object (created_by system:enrich-backfill, enrich-backfill.js) waits while any
- * other job of these types is due, so live and new work goes first even when it was queued later.
+ * a fresh lease_token. Returns the row (its lease_token is the holder's fence) or null. `waitedS`: only a job
+ * queued at least that long ago (an approved proposal is queued when it was approved, decided_at, not when proposed).
+ * An enrichment backfill job of an older object (created_by system:enrich-backfill, enrich-backfill.js) waits while
+ * any other job of these types is due, so live and new work goes first even when it was queued later.
  */
-async function claim(types, { leaseS = 120, id = null } = {}) {
+async function claim(types, { leaseS = 120, id = null, waitedS = 0 } = {}) {
     if (!id && !types.length) return null;
     let row = null;
     await db.getDb().tx(async () => {
         const next = id
             ? await db.get("SELECT id FROM media_jobs WHERE id = ? AND status = 'queued'", [id])
             : await db.get(`SELECT id FROM media_jobs WHERE status = 'queued' AND job_type IN (${types.map(() => '?').join(', ')})
-                        AND (run_after IS NULL OR run_after <= datetime('now'))
+                        AND (run_after IS NULL OR run_after <= datetime('now'))${waitedS > 0 ? ` AND COALESCE(decided_at, created_at) <= datetime('now', '-${Math.round(waitedS)} seconds')` : ''}
                         ORDER BY CASE WHEN created_by = 'system:enrich-backfill' THEN 1 ELSE 0 END, id LIMIT 1`, types);
         if (!next) return;
         if (!await update(next.id, 'queued', `status = 'running', attempts = attempts + 1, started_at = COALESCE(started_at, ov_now()),

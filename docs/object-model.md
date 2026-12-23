@@ -730,7 +730,8 @@ it created and the jobs on objects it owns.
 
 **Worker.** In-process, polling every `MEDIA_JOBS_POLL_MS`, in three lanes: `light`
 (`MEDIA_JOBS_LIGHT_CONCURRENCY`, 2), `heavy` (`MEDIA_JOBS_HEAVY_CONCURRENCY`, 1; waits while a
-recording runs unless `MEDIA_JOBS_HEAVY_WHILE_RECORDING=1`, and while the host's headroom says defer when
+recording runs unless `MEDIA_JOBS_HEAVY_WHILE_RECORDING=1`, but a job that has waited
+`MEDIA_JOBS_HEAVY_MAX_WAIT_MIN` (60) goes anyway, one at a time; and while the host's headroom says defer when
 `MEDIA_HEADROOM_CMD` is set) and `finalize`
 (`MEDIA_JOBS_FINALIZE_CONCURRENCY`, 1; runs while recording, as the recorder's own finalize does). A running job holds a lease
 (`MEDIA_JOBS_LEASE_S`) renewed by a heartbeat; at start, jobs the previous process left `running` are
@@ -1012,6 +1013,7 @@ deleted object's R2 copy stays (so its purge waits) until the gate is on again.
 | `MEDIA_DURATION_RECONCILE_HOURS` | 0 | schedule `vod.duration.reconcile` per tenant this often (`0` = only on demand) |
 | `MEDIA_DURATION_RECONCILE_APPLY` / `_BATCH` | off / 25 | scheduled runs repair (`1`) or only report; VODs per scheduled run |
 | `MEDIA_JOBS_HEAVY_WHILE_RECORDING` | off | `1` lets split/remux run while a recording is being written |
+| `MEDIA_JOBS_HEAVY_MAX_WAIT_MIN` | 60 | while a recording runs, a heavy job waits at most this long, then runs alone (`0` = until no recording runs) |
 | `MEDIA_HEADROOM_CMD` / `_CACHE_S` | empty / 60 | a command (e.g. `ovhost headroom --json`) asked at most once per `_CACHE_S` before batch work: while its `batch` answer is `defer` (or it gives none) the heavy lane claims nothing and the tiering sweep promotes nothing; light, finalize, clips and playback never wait. Empty = never asked |
 | `MEDIA_JOBS_LEASE_S` | 120 | running-job lease (renewed by the heartbeat) |
 | `MEDIA_INVARIANT_SCAN_HOURS` | 24 | the size-invariant validator's schedule per tenant (`0` = on demand only) |
