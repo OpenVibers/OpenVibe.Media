@@ -289,11 +289,13 @@ async function getVodById(id, appId = null) {
 // Sort orders shared by the vod/clip lists (inherited query shapes). The
 // predecessor's 'peak_viewers' needed a streams join that lives in the owning
 // app now — view_count is the closest popularity proxy here.
+// Every order ends in the id: rows made in the same second have no order of their own, so two pages of one
+// list could show a clip twice and leave another out.
 const LIST_ORDERS = {
-    newest: 'created_at DESC',
-    oldest: 'created_at ASC',
-    views: 'view_count DESC, created_at DESC',
-    peak_viewers: 'view_count DESC, created_at DESC',
+    newest: 'created_at DESC, id DESC',
+    oldest: 'created_at ASC, id ASC',
+    views: 'view_count DESC, created_at DESC, id DESC',
+    peak_viewers: 'view_count DESC, created_at DESC, id DESC',
 };
 function _listOrder(order) { return LIST_ORDERS[order] || LIST_ORDERS.newest; }
 
@@ -609,7 +611,7 @@ async function listAssets(appId, { kind = null, limit = 100, offset = 0 } = {}) 
     const conds = ['app_id = ?']; const params = [appId];
     if (kind) { conds.push('kind = ?'); params.push(kind); }
     params.push(limit, offset);
-    return await all(`SELECT * FROM assets WHERE ${conds.join(' AND ')} ORDER BY created_at DESC LIMIT ? OFFSET ?`, params);
+    return await all(`SELECT * FROM assets WHERE ${conds.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`, params);
 }
 async function countAssets(appId, { kind = null } = {}) {
     const conds = ['app_id = ?']; const params = [appId];
@@ -619,7 +621,7 @@ async function countAssets(appId, { kind = null } = {}) {
 async function deleteAsset(id) { return await run('DELETE FROM assets WHERE id = ?', [id]); }
 
 async function listFiles(appId, { limit = 100, offset = 0 } = {}) {
-    return await all('SELECT * FROM files WHERE app_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?', [appId, limit, offset]);
+    return await all('SELECT * FROM files WHERE app_id = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?', [appId, limit, offset]);
 }
 
 // The object is marked deleted by trg_files_object_deleted in the same statement.
