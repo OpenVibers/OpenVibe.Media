@@ -655,17 +655,22 @@ function cleanupStaleDownloads() {
     } catch { /* */ }
 }
 
-/** Restore an offloaded VOD to local disk. Restoring one served from R2 drops its R2 copy: logged as a demotion. */
+/**
+ * Restore an offloaded VOD to local disk. Restoring one served from R2 drops its R2 copy: logged as a demotion.
+ * ctx.copies: how many more copies of the file the caller will write beside it (a remux: 1). Such background work keeps
+ * the disk's whole reserve; a restore someone asked for keeps VOD_DISK_WARN_GB. Too little room: { ok: false, noRoom: true }
+ * before a byte is downloaded.
+ */
 async function moveToHot(vodId, ctx = {}) {
     const before = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
-    const result = await _moveToHot(vodId);
+    const result = await _moveToHot(vodId, ctx);
     if (before && providerOf(before) === 'r2') {
         await recordTierDecision({ vod: before, vodId, action: 'demote', from: 'r2', to: 'local', result, trigger: ctx.trigger || 'manual', reason: ctx.reason || 'restored to local disk' });
     }
     return result;
 }
 
-async function _moveToHot(vodId) {
+async function _moveToHot(vodId, { copies = null } = {}) {
     const vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
     if (!vod || !vod.file_path) return { ok: false, error: 'VOD not found' };
     // A hold freezes placement: restoring would flip the row to local and drop an R2 copy.
@@ -698,6 +703,13 @@ async function _moveToHot(vodId) {
             if (head) { provider = p; break; }
         }
         if (!head) return { ok: false, error: 'Object missing from remote storage' };
+        // 2026-12-23: the health job brought 22 GB back here in a quarter of an hour, one recording after another, and only
+        // then found no room to work on any of them: 40 GB free became 12.
+        const dir = path.dirname(local), size = Number(head.size) || 0;
+        const room = copies == null
+            ? await fs.promises.statfs(dir).then((s) => s.bavail * s.bsize - size >= getSettings().recorderWarnGb * GB, () => true)
+            : await tools().hasRoomFor(dir, size * (1 + copies));
+        if (!room) return { ok: false, noRoom: true, error: `no room on this disk for its ${(size / GB).toFixed(1)} GB` };
 
         const client = clientFor(provider);
         const obj = await client.send(new S3.GetObjectCommand({ Bucket: PROVIDER_ENV[provider].bucket, Key: key }));
