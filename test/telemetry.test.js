@@ -1,8 +1,9 @@
 'use strict';
 // Request telemetry (openvibe-sdk/service, plan T1 step 10): server/index.js mounts the process-wide middleware right after
 // the metrics, calls telemetry.init() for service 'media' with a PostgreSQL sink and starts the 14-day retention, never
-// under a restore drill, and flushes before the database closes. Through express, five hits on one route flush as ONE
-// aggregated http.request sample; the migration's table takes the retention.
+// under a restore drill, and flushes before the database closes (the buffered origin reads are written between).
+// Through express, five hits on one route flush as ONE aggregated http.request sample; the migration's table takes the
+// retention.
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -15,7 +16,9 @@ const { pruneTelemetry } = require('openvibe-sdk/telemetry');
     assert.ok(src.indexOf('app.use(telemetry.middleware)') > src.indexOf('observability.instrument(app'), 'the middleware follows the metrics');
     assert.match(src, /if \(!drill\.enabled\) \{\n\s+telemetry\.init\(\{ service: 'media', sink: createPgTelemetrySink\(/, 'init, never under a drill');
     assert.match(src, /telemetryRetention = startTelemetryRetention\(\{ db: db\.getDb\(\), log: console, olderThanDays: 14 \}\)/);
-    assert.match(src, /close: \[async \(\) => \{ if \(telemetryRetention\) await telemetryRetention\.stop\(\); await telemetry\.stop\(\); \}, \(\) => db\.close\(\)\]/, 'the flush runs before the database closes');
+    // The telemetry flush is the first close step and the database closes last; the buffered origin reads
+    // (objects/origin-reads.js) are written between them.
+    assert.match(src, /close: \[async \(\) => \{ if \(telemetryRetention\) await telemetryRetention\.stop\(\); await telemetry\.stop\(\); \},\s*\(\) => require\('\.\/objects\/origin-reads'\)\.flush\(\), \(\) => db\.close\(\)\]/, 'the flush runs before the database closes');
 
     const app = express();
     app.use(telemetry.middleware);
