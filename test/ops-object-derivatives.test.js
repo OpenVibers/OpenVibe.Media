@@ -82,6 +82,21 @@ const express = require('express');
     await timeline(durable, 15, { durable: true, endMs: 59000 });
     const none = await vod(105, { visibility: 'private' });
     const other = await vod(201, { app: 'tools', thumb: 'vod-201-1000.jpg' });
+    // Timeline-backed clips (no file of their own): clipProjection gives both kinds metadata.virtual. A virtual clip
+    // plays its VOD's window and has no rows; a materialized one (F3.6) plays its OWN rows, which are its bytes.
+    const timelineClip = async (id, { materialized }) => {
+        await db.run(`INSERT INTO clips (id, app_id, vod_id, title, file_path, storage_provider, start_time, end_time, duration_seconds, is_public, visibility, status)
+                      OVERRIDING SYSTEM VALUE VALUES (?, 'live', 101, 'c', NULL, 'timeline', 0, 12, 12, 1, 'public', 'ready')`, [id]);
+        const obj = await model.createObject({ app_id: 'live', kind: 'clip', visibility: 'public', lifecycle_status: 'ready', mime_type: null, size_bytes: 0,
+            legacy_ref: model.legacyRef('live', 'clip', id), metadata: { virtual: true, ...(materialized ? { materialized: true } : {}) } });
+        await db.run('UPDATE clips SET object_id = ? WHERE id = ?', [obj, id]);
+        return obj;
+    };
+    const matGone = await timelineClip(301, { materialized: true });
+    await timeline(matGone, 3, { gone: [3], endMs: 12000 });
+    const matOk = await timelineClip(302, { materialized: true });
+    await timeline(matOk, 3, { endMs: 12000 });
+    const virtualClip = await timelineClip(303, { materialized: false });
 
     const AUD = ['openvibe.media', 'openvibe.network'];
     const CLAIMS = {
@@ -142,6 +157,15 @@ const express = require('express');
         await check('nothing made yet: no thumbnail, no timeline', async () => {
             const r = await live(`object_id=${none}`);
             assert.deepStrictEqual([r.json.thumbnail.state, r.json.cmaf.state, r.json.cmaf.segments], ['none', 'none', 0]);
+        });
+        await check('a materialized clip is judged by its own timeline rows; a virtual clip (no rows) plays its source', async () => {
+            let r = await live(`object_id=${matGone}`);
+            assert.strictEqual(r.status, 200, r.text);
+            assert.deepStrictEqual([r.json.cmaf.state, r.json.cmaf.local_files.absent, r.json.stored.cmaf], ['files_missing', 1, false]);
+            r = await live('clip_id=302');
+            assert.deepStrictEqual([r.json.object.id, r.json.cmaf.state, r.json.cmaf.segments, r.json.stored.cmaf], [matOk, 'local_only', 3, true]);
+            r = await live(`object_id=${virtualClip}`);
+            assert.deepStrictEqual([r.json.cmaf.state, r.json.stored.cmaf], ['not_applicable', false]);
         });
         await check('a thumbnail that cannot be read for a moment is unknown, not present and not gone', async () => {
             const realStat = fs.statSync;

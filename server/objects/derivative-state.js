@@ -10,7 +10,8 @@
  *   preview     the MP4 and WebM files of preview_url / preview_webm_url, the same states, or not_expected when the
  *               preview job would make none (private, audio only, under 1.5 s: jobs/preview.js)
  *   cmaf        the source rendition's media_timeline rows: segments, the init, how many are durable, every local-only
- *               segment's file on this disk, and the end of the last segment against the item's duration
+ *               segment's file on this disk, and the end of the last segment against the item's duration. A
+ *               materialized clip's own rows are judged the same way; a virtual object with none is not_applicable
  *   bytes       readiness.compute (a verified copy of the object itself)
  *
  * It reads; nothing is written, queued or repaired, and no provider is called: a durable segment counts as stored
@@ -78,8 +79,10 @@ async function cmafOf(obj, src) {
     const derive = require('../jobs/derive');
     const out = { hls_enabled: !!config.hls.enabled };
     if (!derive.isMediaObject(obj)) return { ...out, state: 'not_applicable' };
-    if (readiness.isVirtual(obj)) return { ...out, state: 'not_applicable', note: 'virtual: it plays from its source\'s timeline' };
     const rows = await db.all("SELECT seq, durability, durable_provider, local_path, end_ms FROM media_timeline WHERE object_id = ? AND rendition = 'source' ORDER BY seq", [obj.id]);
+    // A virtual object with no rows of its own plays from its source's timeline (a virtual clip) or its parts (a
+    // recording). A materialized clip is virtual too (clipProjection), but its own rows are its bytes: judge them.
+    if (readiness.isVirtual(obj) && !rows.length) return { ...out, state: 'not_applicable', note: 'virtual: it plays from its source\'s timeline' };
     const media = rows.filter(r => Number(r.seq) > 0);
     const local = { present: 0, absent: 0, unknown: 0, unchecked: 0 };
     let durable = 0;

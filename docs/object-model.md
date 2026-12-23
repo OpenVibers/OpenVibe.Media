@@ -449,7 +449,8 @@ writes, queues and repairs nothing and calls no provider:
   proof it is gone), `none` (no URL), or for the preview `not_expected` (private, audio only, under 1.5 s).
 - `cmaf`: the source timeline: `none`, `no_init`, `files_missing` (a local-only segment's file is gone), `unknown`,
   `short` (the last segment ends more than 10 s, or 2% when that is longer, before the item's duration), `local_only`, or `durable` (every row
-  confirmed by its provider). Up to 2000 local files are checked.
+  confirmed by its provider). Up to 2000 local files are checked. A materialized clip's own rows are judged the same
+  way; a virtual clip or recording with no rows of its own is `not_applicable` (it plays from its source).
 - `bytes`: the object's own [readiness](#readiness), reported apart; `stored` sums up the three derivatives.
 
 ## Readiness
