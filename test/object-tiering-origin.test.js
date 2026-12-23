@@ -154,6 +154,35 @@ const crypto = require('crypto');
     assert.ok(!await db.get("SELECT 1 AS x FROM media_locations WHERE provider = 'r2'"), 'no R2 copy was made');
     console.log('✅ sweep: a dry run with the misses and cost in its reason and inputs.origin_7d; nothing copied');
 
+    // ── 6. The counts survive a failed write, and a flush waits for the one in flight (the sweep reads after it) ──
+    const realTx = db.getDb().tx;
+    const lost = await addObject();
+    await steadyViews(lost.id);
+    for (let i = 0; i < 40; i++) origin.record({ objectId: lost.id, provider: 'b2', bytes: GB, now });
+    db.getDb().tx = async () => { throw new Error('connection reset'); };
+    assert.strictEqual(await origin.flush(), 0, 'the write failed');
+    db.getDb().tx = realTx;
+    c = (await tiering.promotionCandidates(policy.settings(), { now })).filter((r) => r.id === lost.id);
+    assert.deepStrictEqual(c.map((r) => r.origin_7d), [{ misses: 40, bytes: 40 * GB, usd: 0.4 }],
+        'the 40 reads a failed write held are written by the next flush (the sweep\'s), and the object is a candidate');
+    console.log('✅ a failed write keeps its counts: the sweep\'s flush writes them and the object still qualifies');
+
+    const racing = await addObject();
+    for (let i = 0; i < 40; i++) origin.record({ objectId: racing.id, provider: 'b2', bytes: GB, now });
+    let open;
+    const gate = new Promise((r) => { open = r; });
+    db.getDb().tx = async (fn) => { await gate; return realTx.call(db.getDb(), fn); };
+    const timerFlush = origin.flush();         // the minute's flush, its write not committed yet
+    db.getDb().tx = realTx;
+    let sweepFlushed = false;
+    const sweepFlush = origin.flush().then(() => { sweepFlushed = true; });
+    await new Promise((r) => setImmediate(r));
+    assert.strictEqual(sweepFlushed, false, 'a flush called while another writes waits for it (or the sweep reads before those counts commit)');
+    open();
+    await Promise.all([timerFlush, sweepFlush]);
+    assert.strictEqual((await origin.stats({ ids: [racing.id], now })).get(racing.id).misses, 40);
+    console.log('✅ a flush during another one returns after that write commits: the sweep never reads before it');
+
     fs.rmSync(tmp, { recursive: true, force: true });
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

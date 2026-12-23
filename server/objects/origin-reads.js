@@ -5,7 +5,8 @@
  *   record({ objectId, provider, bytes })  GET /o/:id served the object's bytes from `provider` (local, b2), not from
  *                                          an R2 hot copy: one hot-cache miss and the bytes asked of that origin, in
  *                                          this UTC hour. Buffered in memory, never throws, never waits
- *   flush()                                write the buffer (one upsert per object, hour and provider)
+ *   flush()                                write the buffer (one upsert per object, hour and provider); one write at
+ *                                          a time, a failed one keeps its counts for the next; at shutdown too
  *   stats({ ids, days, now })              per object over the last `days` UTC days (today included): Map(object_id →
  *                                          { misses, bytes, usd }), usd at list price (media.cost_tiers)
  *   prune({ now })                         delete hourly rows older than KEEP_DAYS
@@ -19,7 +20,8 @@
  * cache, placement/shield.js) counts as a miss with 0 bytes: Node cannot see which slices nginx fetched, and repeats
  * come from its cache. Cost per provider: misses × classBPerMillion / 1e6 + bytes / 1e9 × egressPerGb (0 when
  * b2.partnerEgressFree); free allowances are not counted, as the promotion score prices at the margin. A local copy
- * costs $0 a read (prepaid host bandwidth). A lost buffer (a crash between flushes) only delays a promotion.
+ * costs $0 a read (prepaid host bandwidth). A lost buffer (a crash between flushes) only delays a promotion; a
+ * graceful stop writes it (server/index.js).
  */
 'use strict';
 
@@ -33,6 +35,7 @@ const BUFFER_MAX = 10000;            // buffered keys before an early flush
 
 const buffer = new Map();            // `${object}|${hour}|${provider}` → { misses, bytes }
 let timer = null;
+let writing = null;                  // the write in flight (flush)
 
 /** YYYY-MM-DDTHH (UTC) of an epoch-ms time. */
 function hourOf(ms = Date.now()) {
@@ -59,16 +62,33 @@ function record({ objectId, provider, bytes = 0, now = Date.now() }) {
         e.misses += 1;
         e.bytes += Math.max(0, Math.floor(Number(bytes) || 0));
         buffer.set(key, e);
-        if (buffer.size >= BUFFER_MAX) flush().catch(() => {});
-        else if (!timer) { timer = setTimeout(() => { timer = null; flush().catch(() => {}); }, FLUSH_MS); timer.unref(); }
+        if (buffer.size >= BUFFER_MAX && !writing) flush().catch(() => {});
+        else schedule();
     } catch { /* a count is a hint */ }
 }
 
+function schedule() {
+    if (timer) return;
+    timer = setTimeout(() => { timer = null; flush().catch(() => {}); }, FLUSH_MS);
+    timer.unref();
+}
+
+/**
+ * Write the buffer. One write at a time: a flush called while another is writing waits for it and then writes what
+ * is left, so a caller that awaits flush() (the sweep, before it reads stats) reads every count recorded before it
+ * called. A write that fails puts its counts back for the next flush (the timer is armed again); nothing is dropped.
+ */
 async function flush() {
+    while (writing) await writing;
     if (timer) { clearTimeout(timer); timer = null; }
     if (!buffer.size) return 0;
     const rows = [...buffer.entries()];
     buffer.clear();
+    writing = write(rows);
+    try { return await writing; } finally { writing = null; }
+}
+
+async function write(rows) {
     try {
         await db.getDb().tx(async () => {
             for (const [key, e] of rows) {
@@ -80,7 +100,14 @@ async function flush() {
         });
         return rows.length;
     } catch (err) {
-        console.warn(`[OriginReads] ${rows.length} hourly count(s) not written: ${err.message}`);
+        for (const [key, e] of rows) {
+            const b = buffer.get(key) || { misses: 0, bytes: 0 };
+            b.misses += e.misses;
+            b.bytes += e.bytes;
+            buffer.set(key, b);
+        }
+        schedule();
+        console.warn(`[OriginReads] ${rows.length} hourly count(s) not written, kept for the next flush: ${err.message}`);
         return 0;
     }
 }
@@ -118,4 +145,4 @@ async function prune({ now = Date.now() } = {}) {
     return (await db.run('DELETE FROM media_object_origin_hourly WHERE hour < ?', [from])).changes;
 }
 
-module.exports = { KEEP_DAYS, hourOf, bytesAsked, record, flush, stats, prune, usdOf, _reset: () => { buffer.clear(); if (timer) clearTimeout(timer); timer = null; } };
+module.exports = { KEEP_DAYS, hourOf, bytesAsked, record, flush, stats, prune, usdOf, _reset: () => { buffer.clear(); if (timer) clearTimeout(timer); timer = null; writing = null; } };
