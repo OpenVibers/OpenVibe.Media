@@ -1313,10 +1313,17 @@ publicRouter.get('/:id', async (req, res) => {
                 return pipeFile(res, v.file);
             }
         }
+        // A read a copy other than R2 serves is a hot-cache miss (objects/origin-reads.js: per object and hour, no
+        // reader data); the tiering's origin-cost rule reads these. Native, non-sandbox GETs only, as the viewers above.
+        const originReads = require('./origin-reads');
+        const missed = (provider, bytes) => {
+            if (!obj.legacy_ref && !sandbox && req.method === 'GET') originReads.record({ objectId: obj.id, provider, bytes });
+        };
+        const asked = () => originReads.bytesAsked(req.headers.range, obj.size_bytes);
         for (const loc of decision.candidates || []) {
             const provider = loc.provider;
             if (provider === 'local') {
-                if (fs.existsSync(loc.key)) return require('../public/routes').streamFileWithRange(req, res, loc.key, headers);
+                if (fs.existsSync(loc.key)) { missed('local', asked()); return require('../public/routes').streamFileWithRange(req, res, loc.key, headers); }
                 continue;
             }
             // The origin shield (placement/shield.js): a public copy on a shielded provider is served by nginx through its
@@ -1330,11 +1337,12 @@ publicRouter.get('/:id', async (req, res) => {
             if (shielded && shield.onEdge(req) && !sandbox && obj.visibility !== 'private') {
                 const inner = await require('../vod/vod-storage').presignGet(provider, loc.key, shield.SHIELD_TTL_SECONDS, { contentType: mime, contentDisposition: headers['Content-Disposition'] }).catch(() => null);
                 const t = inner && shield.target({ provider, url: inner, visibility: obj.visibility, sandbox, edge: shield.edgeOf(req) });
-                if (t) return shield.send(res, t, headers);
+                // nginx's slice cache serves repeats, and Node cannot see which slices it fetched: a miss, 0 origin bytes.
+                if (t) { missed(provider, 0); return shield.send(res, t, headers); }
             }
             // The router already signed its first choice; a fallback copy is signed here.
             const url = (provider === decision.provider && decision.url) || await require('../vod/vod-storage').presignGet(provider, loc.key, 300, { contentType: mime, contentDisposition: headers['Content-Disposition'] }).catch(() => null);
-            if (url) { res.set('Cache-Control', 'private, max-age=0'); res.set('X-Robots-Tag', 'noindex'); return res.redirect(302, url); }
+            if (url) { missed(provider, asked()); res.set('Cache-Control', 'private, max-age=0'); res.set('X-Robots-Tag', 'noindex'); return res.redirect(302, url); }
         }
         res.status(404).json({ error: 'Object bytes unavailable' });
     } catch (err) {
