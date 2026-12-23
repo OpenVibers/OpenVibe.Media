@@ -3,6 +3,7 @@
  *
  *   thumbnail.regenerate   light   the thumbnail (re)generation the v1 thumbnail route used to do inline
  *   invariant.scan         light   the size-invariant validator: proposes object.split / object.remux
+ *   tiering.oversize.scan  light   proposes object.split / object.remux for objects in demand over promoteMaxSizeMb
  *   object.split           heavy   stream-copy parts of a large vod/clip as new private objects
  *   object.remux           heavy   a stream-copy remux of a vod/clip as a new private object
  *   object.waveform        heavy   the audio waveform (PNG) of a vod/clip as the source's `waveform` variant
@@ -26,6 +27,7 @@ const queue = require('./queue');
 
 queue.register('thumbnail.regenerate', require('./thumbnail').spec);
 queue.register('invariant.scan', require('./invariant-scan').spec);
+queue.register('tiering.oversize.scan', require('./oversize-scan').spec);
 queue.register('object.split', require('./derive').split);
 queue.register('object.remux', require('./derive').remux);
 queue.register('object.waveform', require('./previews').waveform);

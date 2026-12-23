@@ -13,10 +13,11 @@
  * Proposals wait in status `proposed` for the owner (approve -> queued, cancel -> cancelled): nothing
  * is split, remuxed, re-encoded or made private automatically. Idempotency key
  * invariant:<object id>:<type>, so a later scan never proposes the same thing twice and an owner's
- * "no" (cancelled) stands. A proposal whose object stopped violating (made private, deleted, shrunk)
- * is withdrawn (cancelled by system:invariant.scan).
+ * "no" (cancelled) stands. An object with the same work open or done from someone else (a person, or
+ * ./oversize-scan.js's proposal for promotion) gets none (has_work). A proposal whose object stopped
+ * violating (made private, deleted, shrunk) is withdrawn (cancelled by system:invariant.scan).
  *
- *   result { thresholds, counts, violations, proposed, already_proposed, withdrawn, by_type }
+ *   result { thresholds, counts, violations, proposed, already_proposed, has_work, withdrawn, by_type }
  */
 'use strict';
 
@@ -54,7 +55,7 @@ async function scanTenant(appId, { dryRun = false, scanJobId = null } = {}) {
     const report = await invariant.scan({ record: !dryRun, appId });
     const t = report.thresholds;
     const out = {
-        thresholds: t, counts: report.counts, violations: 0, proposed: 0, already_proposed: 0, withdrawn: 0,
+        thresholds: t, counts: report.counts, violations: 0, proposed: 0, already_proposed: 0, has_work: 0, withdrawn: 0,
         by_type: {}, dry_run: dryRun, proposals: [],
     };
     const violating = new Set();
@@ -67,6 +68,9 @@ async function scanTenant(appId, { dryRun = false, scanJobId = null } = {}) {
         const plan = planFor(obj, t);
         out.by_type[plan.type] = (out.by_type[plan.type] || 0) + 1;
         const key = proposalKey(obj.id, plan.type);
+        // The same work, open or done, from someone else (a person, or the oversize scan's promotion proposal): not twice.
+        const other = await require('./oversize-scan').existingWork(appId, obj.id, plan.type, { statuses: ['proposed', 'queued', 'running', 'succeeded'] });
+        if (other && !String(other.created_by || '').startsWith(SYSTEM)) { out.has_work++; continue; }
         if (dryRun) {
             const prior = await db.get('SELECT id, status FROM media_jobs WHERE app_id = ? AND idempotency_key = ?', [appId, key]);
             if (prior) out.already_proposed++; else out.proposed++;
