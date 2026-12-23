@@ -631,6 +631,17 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return obj;
     }
 
+    // A pending answer is sent after the answer wait, so the object may have been made private, deleted or reopened as
+    // a recording meanwhile: check access and open state again right before it, as a finished build is rechecked
+    // before its URL or bytes. Missing/denied stay 404 and an open recording goes to the live handler. Other errors
+    // pass through unchanged.
+    async function recheckBeforePending(objectId, principal, err) {
+        if (!err || err.status !== 202) throw err;
+        await authorize(objectId, principal);
+        if (await isActiveRecordingId(objectId)) return { active: true };
+        throw err;
+    }
+
     async function frameAt(objectId, atMs, principal, { format, pending: answerPending = false } = {}) {
         if (!Number.isSafeInteger(atMs) || atMs < 0 || atMs > MAX_AT_MS) throw invalid();
         const fmt = normalizeFormat(format);
@@ -653,7 +664,9 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             authorized = current;
         }
         const generation = await sourceGeneration(authorized, source);
-        const got = await buildFrame(authorized, atMs, source, generation, fmt, 30000, 0, answerPending === true);
+        let got;
+        try { got = await buildFrame(authorized, atMs, source, generation, fmt, 30000, 0, answerPending === true); }
+        catch (err) { return await recheckBeforePending(objectId, principal, err); }
         const current = await recheckAfterBuild(objectId, principal, generation);
         if (!current) return { active: true };
         return frameResult(current, atMs, got.width, got.height, got.leaf);
@@ -681,7 +694,9 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             authorized = current;
         }
         const generation = await sourceGeneration(authorized, source);
-        const got = await buildFrame(authorized, atMs, source, generation, fmt, 30000, 0, answerPending === true);
+        let got;
+        try { got = await buildFrame(authorized, atMs, source, generation, fmt, 30000, 0, answerPending === true); }
+        catch (err) { return await recheckBeforePending(objectId, principal, err); }
         if (!await recheckAfterBuild(objectId, principal, generation)) return { active: true };
         return { bytes: got.bytes, mime: mimeOfLeaf(got.leaf) };
     }

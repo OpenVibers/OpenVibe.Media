@@ -14,6 +14,7 @@
  * returns the frame instead of failing with "Frame data is unavailable".
  * failed-build-answers-error: a build that fails after its caller got 202 gives its error (503) to the next read,
  * instead of starting another build and answering 202 again for as long as the source keeps failing.
+ * pending-rechecks-access: an object made private while its rebuild runs answers 404 when the wait ends, not 202.
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -214,7 +215,28 @@ const { spawnSync } = require('child_process');
         assert.strictEqual(stepped.calls, 3, 'reading the failure starts no new build');
         stepped.release(2); stepped.release(3);
 
-        console.log('frame pending: a slow rebuild answers 202 frames.pending with Retry-After and no URL, retries share one build, the finished frame is then served; missing stays 404; off by default; search and the MCP tool still wait; a failed build answers its error to the next read');
+        // ── pending-rechecks-access ──
+        // The object is made private while its rebuild runs: when the answer wait ends, the anonymous reader gets the
+        // same 404 as a missing object (no 202 and no CORS header saying it exists), on both single-frame routes.
+        let hideTarget = null, openHide;
+        const hideGate = new Promise((r) => { openHide = r; });
+        const hideDerive = Object.create(derive);
+        hideDerive.ffmpeg = async (...args) => {
+            await model.updateObject(hideTarget, { visibility: 'private' });
+            await hideGate;
+            return derive.ffmpeg(...args);
+        };
+        const requestHide = await serve(createFrameService({ deriveJobs: hideDerive, pendingAfterMs: 1000 }));
+        for (const route of ['', '/image']) {
+            hideTarget = await mkImage('hidden' + route.replace('/', '-'));
+            const hidden = await requestHide(`/v1/frames/${hideTarget}${route}?at_ms=0`);
+            assert.strictEqual(hidden.status, 404, `made private during the wait (${route || 'metadata'}): ` + hidden.text.slice(0, 300));
+            assert.strictEqual(hidden.headers.get('access-control-allow-origin'), null);
+            assert.ok(!/pending/.test(hidden.text), 'nothing says a build is pending');
+        }
+        openHide();
+
+        console.log('frame pending: a slow rebuild answers 202 frames.pending with Retry-After and no URL, retries share one build, the finished frame is then served; missing stays 404; off by default; search and the MCP tool still wait; a failed build answers its error to the next read; access is rechecked before a pending answer');
     } finally {
         servers.forEach((s) => s.close());
         fs.rmSync(tmp, { recursive: true, force: true });

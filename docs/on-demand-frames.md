@@ -68,8 +68,9 @@ a cold rebuild; if the rebuild is still queued or running, the answer is `202` J
 "pending", code: "frames.pending", detail, retry_after_s }` with `Retry-After` and `private, no-store`, never a frame
 URL or bytes. The rebuild goes on under its own deadline, worker slot and removal fence; a retry joins that same
 build, and once it ends the next read is a normal 200 from the cache. Only an authorized, non-active object can be
-pending: denied and missing objects stay 404. A build that fails still answers its error (for example 503
-`frames.unavailable`) to the next read. Only these two HTTP routes answer pending: strips, search and the MCP frame
+pending: denied and missing objects stay 404, and access and open state are checked again right before a pending
+answer, so an object made private, deleted or reopened as a recording during the wait is never answered 202. A build
+that fails still answers its error (for example 503 `frames.unavailable`) to the next read. Only these two HTTP routes answer pending: strips, search and the MCP frame
 tools keep their single work budget and wait as before.
 
 The deployed SDK surface is `sdk.frames(objectId).at()`, `.strip()` and `.search()`; search calls the mounted
