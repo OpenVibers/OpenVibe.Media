@@ -20,6 +20,7 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         if (err && err.status === 400) return http.sendProblem(res, 400, err.code || 'frames.invalid_request', { detail: err.message || 'Invalid frame request' });
         if (err && err.status === 403) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Frame not found' });
         if (err && err.status === 404) return http.sendProblem(res, 404, err.code || 'resource.not_found', { detail: err.message || 'Frame not found' });
+        if (err && err.status === 413) return http.sendProblem(res, 413, err.code || 'media.quota.exceeded', { detail: err.message || 'The storage quota would be exceeded' });
         if (err && err.status === 410) return http.sendProblem(res, 410, err.code || 'frames.vod_gone', { detail: err.message || 'The source video is gone' });
         if (err && err.status === 429) { res.set('Retry-After', '5'); return http.sendProblem(res, 429, err.code || 'frames.busy', { detail: err.message || 'Frame rebuild queue is busy' }); }
         if (err && err.status === 503) return http.sendProblem(res, 503, err.code || 'frames.unavailable', { detail: err.message || 'Frame is unavailable' });
@@ -63,6 +64,32 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         return res.status(204).end();
     };
     router.options('/:objectId/search', searchPreflight);
+    router.options('/:objectId/batch', searchPreflight);
+    // Up to 60 frames at chosen times with one crop/width, from the same cache (a read: anonymous callers see public items).
+    router.post('/:objectId/batch', express.json({ limit: '16kb' }), async (req, res, next) => {
+        let actor = null;
+        try {
+            actor = await actorOf(req);
+            const out = await service.frameBatch(req.params.objectId, req.body, actor);
+            if (out && out.active) return next();
+            if (out && typeof out.release === 'function') {
+                const done = () => { try { out.release(); } catch { /* */ } };
+                if (res.destroyed || res.writableEnded || res.closed) done();
+                else { res.once('finish', done); res.once('close', done); res.once('error', done); }
+            }
+            if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
+            return res.json(out);
+        } catch (err) {
+            if (actor && actor.type === 'anonymous' && err && [400, 429, 503].includes(err.status)) res.set('Access-Control-Allow-Origin', '*');
+            return fail(res, next, err);
+        }
+    });
+    // Keep one frame as a private derived image of its owner (a write: a verified owner, never anonymous or delegated).
+    router.post('/:objectId/keep', express.json({ limit: '4kb' }), wrap(async (req, res) => {
+        const actor = await authenticate(req, { allowAnonymous: false, capability: 'media.derivative.create' });
+        const out = await service.frameKeep(req.params.objectId, req.body, actor);
+        return res.status(out.created ? 201 : 200).json(out);
+    }));
     router.post('/:objectId/search', async (req, res, next) => {
         let actor = null;
         try {
@@ -100,7 +127,7 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         const format = formatOf(req, res, next);
         if (format == null) return;
         const actor = await actorOf(req);
-        const out = await service.frameImage(req.params.objectId, at, actor, { format });
+        const out = await service.frameImage(req.params.objectId, at, actor, { format, crop: req.query.crop, width: req.query.w });
         if (out && out.active) return next();
         if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
         res.type(out.mime || 'image/webp');
