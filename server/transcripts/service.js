@@ -25,17 +25,109 @@ const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 const LEGACY = /^legacy:([^:]+):(vod|clip):(\d+)$/;
 const SUBJECT = /^(usr|gst)_[0-9A-HJKMNP-TV-Z]{26}$/;
 const unavailable = (detail = 'The transcript source is unavailable') => Object.assign(new Error(detail), { status: 503, code: 'transcript.unavailable' });
-const LANGUAGE_RE = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
+// AI's cleanLang (server/api/audio-lines.js) lowercases and validates with this pattern, and rejects tags over 20
+// characters; Media must accept and reject the same language tags so a valid-looking long tag never reaches AI only
+// to fail there as an unavailable translation source.
+const LANGUAGE_RE = /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/;
+const MAX_LANGUAGE_LENGTH = 20;
+const MAX_TRANSLATION_BYTES = 4 * 1024 * 1024;
+const MAX_TRANSLATION_SEGMENTS = 10000;
 let _translationTokens = null;
 
-/** Canonical language tag (same Intl rule as public/captions.js), or null for an invalid explicit tag. */
+/** Canonical language tag accepted by AI's cleanLang (same Intl rule as public/captions.js), or null for an invalid tag. */
 function cleanLanguage(value) {
-    const raw = String(value || '').trim();
-    if (!raw || raw.length > 35) return null;
+    if (typeof value !== 'string' || !value || value.length > MAX_LANGUAGE_LENGTH) return null;
     try {
-        const [canonical] = Intl.getCanonicalLocales(raw);
-        return canonical && LANGUAGE_RE.test(canonical) ? canonical : null;
+        const [canonical] = Intl.getCanonicalLocales(value);
+        if (!canonical || canonical.length > MAX_LANGUAGE_LENGTH) return null;
+        return LANGUAGE_RE.test(canonical.toLowerCase()) ? canonical : null;
     } catch { return null; }
+}
+
+/**
+ * Read a JSON answer with a hard byte cap before parsing. A streamed web Response is cut off and cancelled as soon
+ * as it exceeds the cap; plain text() and minimal json()-only test fakes remain supported. Returns the parsed value
+ * and the bytes actually read/estimated so callers can share one budget across several responses.
+ */
+async function readBoundedJsonBytes(res, maxBytes, label = 'Translation response') {
+    const tooLarge = () => new Error(`${label} is too large`);
+    const declared = res && res.headers && typeof res.headers.get === 'function' ? Number(res.headers.get('content-length')) : NaN;
+    if (Number.isFinite(declared) && declared > maxBytes) {
+        try {
+            const cancelled = res.body && typeof res.body.cancel === 'function' ? res.body.cancel() : null;
+            if (cancelled && typeof cancelled.catch === 'function') cancelled.catch(() => { /* gone */ });
+        } catch { /* gone */ }
+        throw tooLarge();
+    }
+    const parse = (text) => {
+        if (typeof text !== 'string') throw tooLarge();
+        const bytes = Buffer.byteLength(text, 'utf8');
+        if (bytes > maxBytes) throw tooLarge();
+        return { value: JSON.parse(text), bytes };
+    };
+    const stream = res && res.body;
+    if (stream && typeof stream.getReader === 'function') {
+        const reader = stream.getReader();
+        const chunks = [];
+        let total = 0;
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value == null) continue;
+            const chunk = Buffer.isBuffer(value) ? value
+                : typeof value === 'string' ? Buffer.from(value, 'utf8')
+                    : ArrayBuffer.isView(value) ? Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+                        : value instanceof ArrayBuffer ? Buffer.from(value) : Buffer.from(String(value), 'utf8');
+            total += chunk.length;
+            if (total > maxBytes) {
+                try {
+                    const cancelled = typeof reader.cancel === 'function' ? reader.cancel() : null;
+                    if (cancelled && typeof cancelled.catch === 'function') cancelled.catch(() => { /* gone */ });
+                } catch { /* gone */ }
+                throw tooLarge();
+            }
+            chunks.push(chunk);
+        }
+        const text = Buffer.concat(chunks, total).toString('utf8');
+        return { value: JSON.parse(text), bytes: total };
+    }
+    if (res && typeof res.text === 'function') return parse(await res.text());
+    if (res && typeof res.json === 'function') {
+        const value = await res.json();
+        const bytes = estimateJsonBytes(value);
+        if (bytes > maxBytes) throw tooLarge();
+        return { value, bytes };
+    }
+    throw new Error('Translation response is unreadable');
+}
+
+/**
+ * Byte estimate for a json()-only test fake that has no raw body to read. Object keys and strings are counted;
+ * arrays are counted from their length without reading elements, so an injected huge array still refuses on its
+ * row count before anything iterates it.
+ */
+function estimateJsonBytes(value, depth = 0, seen = new Set()) {
+    if (depth > 20) return 32;
+    if (value == null) return 4;
+    if (typeof value === 'string') return Buffer.byteLength(value, 'utf8') + 2;
+    if (typeof value === 'number' || typeof value === 'boolean') return String(value).length;
+    if (typeof value !== 'object') return 2;
+    if (seen.has(value)) return 2;
+    seen.add(value);
+    let bytes = 2;
+    if (Array.isArray(value)) {
+        bytes += value.length * 2;
+    } else {
+        for (const key of Object.keys(value)) {
+            bytes += Buffer.byteLength(key, 'utf8') + 4 + estimateJsonBytes(value[key], depth + 1, seen);
+        }
+    }
+    seen.delete(value);
+    return bytes;
+}
+
+async function readBoundedJson(res, maxBytes, label = 'Translation response') {
+    return (await readBoundedJsonBytes(res, maxBytes, label)).value;
 }
 
 /** Read one stored translated caption track from OpenVibe.AI (/v1/audio/captions; fixed operator URL). */
@@ -81,12 +173,19 @@ async function defaultFetchTranslation(objectId, lang, options = {}) {
     // authorization failures from AI) is an unavailable translation source, never a missing record.
     if (!res.ok) throw unavailable('The translation source is unavailable');
     let body;
-    try { body = await res.json(); } catch { throw unavailable('The translation source is unavailable'); }
+    try { body = await readBoundedJson(res, MAX_TRANSLATION_BYTES); } catch { throw unavailable('The translation source is unavailable'); }
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw unavailable('The translation source is unavailable');
+    if (Array.isArray(body.segments) && body.segments.length > MAX_TRANSLATION_SEGMENTS) {
+        throw unavailable('The translation source returned too many segments');
+    }
     return body;
 }
 
 const FETCH_BATCH = 50;   // Live's batch source takes 50 ids per request; recordings may have up to 200 parts.
+// One recording can read up to four batches: the byte and row budgets are shared across all of them, checked before
+// parsing/merging/spreading, so a popular or malicious part cannot make the MCP translation call unbounded.
+const MAX_SOURCE_TRANSCRIPT_BYTES = MAX_TRANSLATION_BYTES;
+const MAX_SOURCE_TRANSCRIPT_ROWS = MAX_TRANSLATION_SEGMENTS;
 
 function defaultFetchTranscripts(appId, vodIds, options = {}) {
     const ids = [...new Set((vodIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))].slice(0, 200);
@@ -102,38 +201,63 @@ function defaultFetchTranscripts(appId, vodIds, options = {}) {
     // The owning app's side-effect-free batch source returns one physical VOD part's transcript per id (never a joined
     // recording or page view): Live asks Media for the current decision on each physical part, authorizes a private
     // part for the forwarded viewer, and returns its immutable object id, which is checked against the part plan below.
-    return Promise.all(batches.map(async (batch) => {
-        let res;
-        try {
-            res = await fetch(`${root}/api/chat-ai/vod-transcripts?ids=${batch.join(',')}`, { headers, signal: AbortSignal.timeout(5000) });
-        } catch { throw unavailable(); }
-        if (!res.ok) throw unavailable();
-        let body;
-        try { body = await res.json(); } catch { throw unavailable(); }
-        const tx = body && body.transcripts;
-        if (!tx || typeof tx !== 'object') throw unavailable();
-        return tx;
-    })).then((parts) => {
-        const tx = Object.assign({}, ...parts);
+    return (async () => {
+        const tx = {};
         const expected = new Map((Array.isArray(options.parts) ? options.parts : []).map((p) => [Number(p.vodId), p]));
+        let totalBytes = 0;
+        let totalRows = 0;
+        for (const batch of batches) {
+            const remaining = MAX_SOURCE_TRANSCRIPT_BYTES - totalBytes;
+            if (remaining <= 0) throw unavailable('The transcript source returned too much data');
+            let res;
+            try {
+                res = await fetch(`${root}/api/chat-ai/vod-transcripts?ids=${batch.join(',')}`, { headers, signal: AbortSignal.timeout(5000) });
+            } catch { throw unavailable(); }
+            if (!res.ok) throw unavailable();
+            let parsed;
+            try {
+                parsed = await readBoundedJsonBytes(res, remaining, 'Transcript response');
+            } catch {
+                throw unavailable('The transcript source returned too much data');
+            }
+            totalBytes += parsed.bytes;
+            if (totalBytes > MAX_SOURCE_TRANSCRIPT_BYTES) throw unavailable('The transcript source returned too much data');
+            const body = parsed.value;
+            const partMap = body && body.transcripts;
+            if (!partMap || typeof partMap !== 'object' || Array.isArray(partMap)) throw unavailable();
+            for (const key of Object.keys(partMap)) {
+                const t = partMap[key];
+                if (!t || typeof t !== 'object' || Array.isArray(t)) continue;
+                totalRows += (Array.isArray(t.segments) ? t.segments.length : 0)
+                    + (Array.isArray(t.events) ? t.events.length : 0);
+                if (totalRows > MAX_SOURCE_TRANSCRIPT_ROWS) throw unavailable('The transcript source returned too many rows');
+            }
+            Object.assign(tx, partMap);
+        }
         for (const id of ids) {
             const t = tx[id], part = expected.get(Number(id));
             if (!t || !part) continue;
+            if (typeof t !== 'object' || Array.isArray(t)) throw unavailable('The transcript source returned malformed transcripts');
             if (!part.objectId || t.object_id !== part.objectId) throw unavailable('The transcript source returned another object');
+            if (!Array.isArray(t.segments) || (t.events != null && !Array.isArray(t.events))) {
+                throw unavailable('The transcript source returned malformed transcripts');
+            }
             const durationMs = Number(part.durationMs);
             if (Number.isFinite(durationMs) && durationMs > 0) {
                 const maxSec = durationMs / 1000 + 1;
-                const list = [...(Array.isArray(t.segments) ? t.segments : []), ...(Array.isArray(t.events) ? t.events : [])];
-                for (const s of list) {
-                    const start = num(s && s.start), end = num(s && s.end);
-                    if (start == null || end == null || start < 0 || end < start || end > maxSec) {
-                        throw unavailable('The transcript source returned segments outside the part bounds');
+                const lists = [t.segments, ...(Array.isArray(t.events) ? [t.events] : [])];
+                for (const list of lists) {
+                    for (const s of list) {
+                        const start = num(s && s.start), end = num(s && s.end);
+                        if (start == null || end == null || start < 0 || end < start || end > maxSec) {
+                            throw unavailable('The transcript source returned segments outside the part bounds');
+                        }
                     }
                 }
             }
         }
         return tx;
-    });
+    })();
 }
 
 const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
@@ -275,7 +399,7 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
         let share;
         try {
             share = await database.get("SELECT audience, owner_subject FROM shares WHERE service = 'media' AND kind = ? AND resource_id = ?", [kind, String(rowId)]);
-        } catch { throw notFound(); }   // a broken sharing lookup fails closed, never falls back to the old visibility column
+        } catch { throw unavailable('The sharing store is unavailable'); }   // operational failure is retryable, never missing content or legacy fallback
         if (share && ['public', 'link', 'people', 'private'].includes(share.audience)) return { audience: share.audience, share };
         const vis = rowVisibility(row);
         return { audience: vis === 'public' ? 'public' : vis === 'unlisted' ? 'link' : 'private', share: null };
@@ -322,10 +446,14 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
     }
 
     async function authorizeRequested(objectId, principal) {
-        if (!OBJECT.test(String(objectId))) throw notFound();
+        if (typeof objectId !== 'string' || !OBJECT.test(objectId)) throw notFound();
         const who = viewerOf(principal);
         let obj = null;
-        try { obj = await objectAccess.objectFor(objectId, who); } catch { obj = null; }
+        try { obj = await objectAccess.objectFor(objectId, who); } catch (err) {
+            // The access helper's 404 is a confirmed missing/denied object; a database or service failure is retryable.
+            if (err && err.status === 404) obj = null;
+            else throw unavailable('The object store is unavailable');
+        }
         if (obj) {
             if (!await serviceScopeAllows(obj, principal)) throw notFound();
             const legacy = await legacyRow(obj);
@@ -338,8 +466,10 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
             return obj;
         }
         // A person on a `people` share reads an item whose fail-closed column/object is private.
-        let raw = null;
-        try { raw = await database.get('SELECT * FROM media_objects WHERE id = ?', [objectId]); } catch { raw = null; }
+        let raw;
+        try { raw = await database.get('SELECT * FROM media_objects WHERE id = ?', [objectId]); } catch {
+            throw unavailable('The object store is unavailable');
+        }
         if (!raw) throw notFound();
         const legacy = await legacyRow(raw);
         if (!legacy) throw notFound();
@@ -368,8 +498,11 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
     }
 
     async function resolveRecording(recObj, principal, forObject) {
-        // Plain source lookup: a caption read must not derive (and queue HLS jobs for) the recording it reads.
-        const r = await recordingService.get(recObj.app_id, recObj.id, { derive: false });
+        let r;
+        try {
+            // A transcript read is side-effect-free: a plain recording-plan lookup, without HLS discovery/queues.
+            r = await recordingService.get(recObj.app_id, recObj.id, { derive: false });
+        } catch { throw unavailable('The recording store is unavailable'); }
         if (!r || !Array.isArray(r.parts) || !r.parts.length || r.parts.length > 200) throw notFound();
         const parts = [];
         for (const p of r.parts) {
@@ -471,10 +604,19 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
         return { segments, events, durationMs };
     }
 
+    /** The caller's own person subject (a delegated service uses its verified viewer), for owner-only tool reads. */
+    function ownerSubject(principal) {
+        const who = viewerOf(principal);
+        return who && who.type === 'user' && typeof who.subject === 'string' ? who.subject : null;
+    }
+    const ownsRequested = (obj, principal) => !!obj && obj.owner_subject === ownerSubject(principal);
+    const ownerAllowed = (obj, principal, options) => !(options && options.ownerOnly) || ownsRequested(obj, principal);
+
     /** Recheck the requested object, its current sources, ordered parts and every source row before returning bytes. */
-    async function recheckSourcePlan(objectId, obj, src, principal) {
+    async function recheckSourcePlan(objectId, obj, src, principal, options = {}) {
         const objNow = await authorizeRequested(objectId, principal);
         if (!objNow || objNow.id !== obj.id) throw notFound();
+        if (!ownerAllowed(objNow, principal, options)) throw notFound();
         const srcNow = await resolve(objNow, principal);
         if (!samePlan(src, srcNow)) throw notFound();
         for (let i = 0; i < src.parts.length; i++) {
@@ -491,15 +633,39 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
         return objNow;
     }
 
+    /**
+     * A source read failed. Recheck current visibility and the source plan before choosing the answer: a source or
+     * object withdrawn while the read ran is 404 (never leaked as an unavailable source), while the same failure with
+     * the access and plan still valid is the original transient 503.
+     */
+    async function throwAfterReadFailure(err, objectId, obj, src, principal, options = {}) {
+        try {
+            await recheckSourcePlan(objectId, obj, src, principal, options);
+        } catch (recheckErr) {
+            if (recheckErr && recheckErr.status === 404) throw recheckErr;
+            if (recheckErr && (recheckErr.status === 503 || recheckErr.status === undefined)) {
+                throw unavailable('The access check is unavailable');
+            }
+            throw recheckErr;
+        }
+        throw err;
+    }
+
     async function get(objectId, principal, options = {}) {
-        if (!OBJECT.test(String(objectId))) throw notFound();
+        if (typeof objectId !== 'string' || !OBJECT.test(objectId)) throw notFound();
         const obj = await authorizeRequested(objectId, principal);
+        if (!ownerAllowed(obj, principal, options)) throw notFound();
         const src = await resolve(obj, principal);
-        const doc = await loadTranscriptDocument(src, principal, options);
+        let doc;
+        try {
+            doc = await loadTranscriptDocument(src, principal, options);
+        } catch (err) {
+            await throwAfterReadFailure(err, objectId, obj, src, principal, options);
+        }
         // Recheck the requested object, its current sources and every source read from before returning bytes; the
         // exact source/window/ordered-part plan must still be the one that was fetched (an edit during the read cannot
         // return the previous cut's captions).
-        const objNow = await recheckSourcePlan(objectId, obj, src, principal);
+        const objNow = await recheckSourcePlan(objectId, obj, src, principal, options);
         return {
             object_id: objNow.id,
             app_id: src.appId,
@@ -522,20 +688,36 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
     async function translation(objectId, lang, principal, options = {}) {
         const clean = cleanLanguage(lang);
         if (!clean) throw Object.assign(new Error('lang must be a language tag like "es" or "pt-BR"'), { status: 400, code: 'input.invalid' });
-        if (!OBJECT.test(String(objectId))) throw notFound();
+        if (typeof objectId !== 'string' || !OBJECT.test(objectId)) throw notFound();
         const obj = await authorizeRequested(objectId, principal);
+        if (!ownerAllowed(obj, principal, options)) throw notFound();
         const src = await resolve(obj, principal);
         const viewer = (principal && principal.type === 'user' && SUBJECT.test(principal.subject)) ? principal.subject
             : (delegatedService(principal) && principal.viewer && SUBJECT.test(principal.viewer.subject)) ? principal.viewer.subject
                 : (typeof options.viewer === 'string' && SUBJECT.test(options.viewer) ? options.viewer : null);
-        const [data, transcript] = await Promise.all([
-            fetchTranslation(obj.id, clean, { authorization: options.authorization || null, actor: principal, viewer }),
-            loadTranscriptDocument(src, principal, options),
-        ]);
+        let data, transcript;
+        try {
+            [data, transcript] = await Promise.all([
+                fetchTranslation(obj.id, clean, { authorization: options.authorization || null, actor: principal, viewer }),
+                loadTranscriptDocument(src, principal, options),
+            ]);
+        } catch (err) {
+            // A failed source read must not return before visibility is rechecked: withdrawal during the read is 404,
+            // a transient source failure with the access and plan intact keeps its original 503.
+            await throwAfterReadFailure(err, objectId, obj, src, principal, options);
+        }
         // Recheck the requested object and its source plan after the AI read: a withdrawal during the await answers 404,
         // and the re-read part rows must be the exact rows of the authorised plan.
-        const objNow = await recheckSourcePlan(objectId, obj, src, principal);
-        if (!data || data.found !== true || !Array.isArray(data.segments)) throw notFound();
+        const objNow = await recheckSourcePlan(objectId, obj, src, principal, options);
+        // Only AI's explicit found:false is a confirmed missing track; an absent or malformed upstream success is
+        // an unavailable translation source (503), never a 404.
+        if (data && data.found === false) throw notFound();
+        if (!data || typeof data !== 'object' || Array.isArray(data) || data.found !== true || !Array.isArray(data.segments)) {
+            throw unavailable('The translation source returned an invalid answer');
+        }
+        if (data.segments.length > MAX_TRANSLATION_SEGMENTS) {
+            throw unavailable('The translation source returned too many segments');
+        }
         if (data.object_id !== obj.id) throw unavailable('The translation source returned another object');
         if (data.kind !== 'captions') throw unavailable('The translation source returned another caption kind');
         if (typeof data.lang !== 'string' || cleanLanguage(data.lang) !== clean) {
@@ -620,4 +802,7 @@ function sanitizeMs(n) {
     return Number.isFinite(v) && v >= 0 ? Math.min(Math.round(v), 8.64e15) : 0;
 }
 
-module.exports = { createTranscriptService, defaultFetchTranscripts, defaultFetchTranslation, cleanLanguage, normalise, sliceWindow, unavailable };
+module.exports = {
+    createTranscriptService, defaultFetchTranscripts, defaultFetchTranslation, cleanLanguage, normalise, sliceWindow, unavailable,
+    MAX_TRANSLATION_BYTES, MAX_TRANSLATION_SEGMENTS,
+};

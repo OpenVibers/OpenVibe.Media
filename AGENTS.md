@@ -48,7 +48,7 @@ No build step. There is no site bundle: public pages/explorer are server-rendere
   first-party tenants seeded token-only (`live`, `community`, `tools`, `games`, `wiki`, `blog`, `inventory`,
   `media-hub`); developer-project tenants (ADR-014) created on first use, production `prj_…` and sandbox
   `prj_…-sandbox`, with their own quotas and no public URLs.
-- **VODs/clips:** [server/vod/](server/vod/) — `recorder.js` (RTMP pull/RTP), `media-tools.js`, `finalize.js`,
+- **VODs/clips:** [server/vod/](server/vod/) — `recorder.js` (RTMP pull/MPEG-TS pull/RTP), `media-tools.js`, `finalize.js`,
   `routes.js`, `clip-cutter.js`, `clips-routes.js`, `vod-storage.js`, `health-scanner.js`, `health-job.js`.
 - **Objects/timeline/jobs:** [server/objects/](server/objects/) (`model.js`, `routes.js`, `timeline.js`,
   `multipart.js`, `signing.js`, `tiering.js`, `tier-policy.js`, `reconcile.js`, `invariant.js`, `readiness.js`,
@@ -124,7 +124,7 @@ public `/v /c /t /f /o`, `/p/:slug` redirects to Community. `/api/health`, `/api
   audio, PDF and plain text inline — everything else `attachment`. View counts store no identifiers.
 - **Client IP:** `trust proxy` is `loopback`; `req.ip` is the nginx-set `X-Forwarded-For` and the socket address
   otherwise. Never read `X-Forwarded-For`/`CF-Connecting-IP` directly for limits or view counting.
-- **Egress:** recording only from `MEDIA_RTMP_PULL_ALLOW`; avatar ingestion through the SSRF guard; every other call
+- **Egress:** recording only from `MEDIA_RTMP_PULL_ALLOW` and `MEDIA_MPEGTS_PULL_ALLOW`; avatar ingestion through the SSRF guard; every other call
   goes to a configured Network/Live/Events/B2/R2 endpoint. Never fetch a user-chosen URL.
 - **N-1:** every client call the previous release made must still answer compatibly, and every migration it ran must
   still be present unchanged. After a deploy, `npm run n-1:record` and commit the fixtures.

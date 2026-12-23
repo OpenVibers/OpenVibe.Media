@@ -232,15 +232,24 @@ function bearerToken(req) {
     return m && m[1].length < 4096 ? m[1] : null;
 }
 
-// The one tag validator, end to end (06:13): Intl canonical form, shape-checked --
-// the same rule MediaHub's canonicalTag applies. Script+region tags (zh-Hant-TW) are
-// real stored languages on both sides; a one-subtag shape here made Media serve the
-// default track under a requested multi-subtag label.
+// Canonical language tag (same Intl rule as AI's cleanLang): script+region tags
+// (zh-Hant-TW) are real stored languages; old lowercase-only grandfathered tags
+// (zh-cmn, i-klingon) map to the valid tag they mean before canonicalizing.
+const GRANDFATHERED_LANGS = new Map([
+    ['zh-cmn', 'zh'], ['zh-cmn-hans', 'zh-hans'], ['zh-cmn-hant', 'zh-hant'],
+    ['zh-yue', 'yue'], ['zh-gan', 'gan'], ['zh-wuu', 'wuu'], ['zh-hakka', 'hak'],
+    ['zh-min-nan', 'nan'], ['zh-guoyu', 'zh'], ['zh-xiang', 'hsn'],
+    ['i-klingon', 'tlh'], ['i-lux', 'lb'], ['i-navajo', 'nv'], ['i-pwn', 'pwn'],
+    ['i-tao', 'tao'], ['i-tay', 'tay'], ['i-tsu', 'tsu'],
+    ['art-lojban', 'jbo'], ['cel-gaulish', 'xtg'], ['en-gb-oed', 'en-gb-oxendict'],
+    ['sgn-be-fr', 'sfb'], ['sgn-be-nl', 'vgt'], ['sgn-ch-de', 'sgg'],
+]);
 function cleanLang(v) {
     const raw = String(v || '').trim();
     if (!raw || raw.length > 35) return null;
     try {
-        const [c] = Intl.getCanonicalLocales(raw);
+        const input = GRANDFATHERED_LANGS.get(raw.toLowerCase()) || raw;
+        const [c] = Intl.getCanonicalLocales(input);
         return c && /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(c) ? c : null;
     } catch { return null; }
 }
@@ -275,7 +284,12 @@ async function aiHeaders(req, opts) {
     } catch { return null; }
 }
 
-/** One AI captions read ({found, segments, langs} or null when unreachable/refused). */
+// A retryable AI failure is not an empty track: keep it distinct from a confirmed
+// missing/refused answer so no caller caches emptiness or reports 404 for an outage.
+const AI_UNAVAILABLE = Symbol('captions unavailable');
+
+/** One AI captions read: a body object, null for a confirmed refusal/absence, AI_UNAVAILABLE
+ *  for an operational failure (network/timeout/5xx/429 or unreadable success). */
 async function fromAi(objectId, lang, req, timeoutMs, fetchOpts, kind = 'captions') {
     const base = aiBase();
     if (!base || !objectId) return null;
@@ -288,13 +302,28 @@ async function fromAi(objectId, lang, req, timeoutMs, fetchOpts, kind = 'caption
             body: JSON.stringify({ object_id: objectId, lang, kind }),
             signal: AbortSignal.timeout(timeoutMs || 5000),
         });
-        if (!res.ok) return null;
-        const body = await res.json();
-        return body && typeof body === 'object' ? body : null;
+        if (!res.ok) {
+            if (res.status >= 500 || res.status === 408 || res.status === 425 || res.status === 429) return AI_UNAVAILABLE;
+            return null;
+        }
+        let body;
+        try { body = await res.json(); } catch { return AI_UNAVAILABLE; }
+        return body && typeof body === 'object' && !Array.isArray(body) ? body : AI_UNAVAILABLE;
     } catch (err) {
         console.warn('[Captions] AI fetch failed:', err.message);
-        return null;
+        return AI_UNAVAILABLE;
     }
+}
+
+/** A stored caption track marked found must carry usable segments, not junk the renderer
+ *  would silently drop into an empty/missing track. */
+function validCaptionSegments(segments) {
+    return Array.isArray(segments) && segments.length > 0 && segments.every((s) =>
+        !!s && typeof s === 'object' && !Array.isArray(s)
+        && Number.isFinite(s.from) && Number.isFinite(s.to) && s.from >= 0 && s.to > s.from
+        && (s.text === undefined || typeof s.text === 'string')
+        && (s.translation === undefined || typeof s.translation === 'string')
+        && ((typeof s.text === 'string' && s.text.trim()) || (typeof s.translation === 'string' && s.translation.trim())));
 }
 
 /** Sound/scene description cues as caption segments (M34): sounds read "[laughter]",
@@ -344,34 +373,50 @@ function langLabel(lang) {
     try { return new Intl.DisplayNames(['en'], { type: 'language' }).of(lang) || lang; } catch { return lang; }
 }
 
+function unavailable(res) {
+    res.set('Cache-Control', 'private, no-store');
+    return res.status(503).json({ error: 'Captions are temporarily unavailable' });
+}
+
 /**
- * The caption languages AI holds for this record: [{lang, label, isDefault}]. The source
- * track (its stored source_lang is itself) is default; else the first. Probed with the
- * caller's credentials and cached 60 s for public items without a caller token.
+ * The caption languages AI holds for this record: { langs: [{lang, label, isDefault}], unavailable }.
+ * The source track (its stored source_lang canonicalizes to its own language) is default; else
+ * the first. Probed with the caller's credentials; only a valid AI answer is cached for public
+ * anonymous callers -- an outage is never cached as an empty inventory and never poisons recovery.
  */
-async function languagesForRecord(kind, record, req) {
-    if (drill.enabled) return [];   // offline in drill mode: no AI probe (Review 7)
+async function readLanguages(kind, record, req) {
+    if (drill.enabled) return { langs: [] };   // offline in drill mode: no AI probe (Review 7)
     const objectId = record && record.object_id;
-    if (!objectId) return [];
+    if (!objectId) return { langs: [] };
     const gate = await effectiveAudience(kind, record, req);
-    if (!mayServeTrack(gate, req)) return [];
-    if (await objectBlocksAnon(record, gate.ownerAccess, gate.audience)) return [];
+    if (!mayServeTrack(gate, req)) return { langs: [] };
+    if (await objectBlocksAnon(record, gate.ownerAccess, gate.audience)) return { langs: [] };
     const mayUseCache = gate.audience === 'public' && anonymousEligible(req);
     const key = objectId;
     if (mayUseCache) {
         const hit = _langCache.get(key);
-        if (hit && Date.now() - hit.at < LANG_CACHE_TTL_MS) return hit.langs;
+        if (hit && Date.now() - hit.at < LANG_CACHE_TTL_MS) return { langs: hit.langs };
     }
     const data = await fromAi(objectId, 'en', req, 2500, fetchOptsFor(gate, req));
-    if (!(await gateStillServes(kind, record, req))) return [];   // revalidated after the await (03:27)
-    const raw = data && Array.isArray(data.langs) ? data.langs : [];
-    const langs = raw
-        .filter((e) => e && cleanLang(e.lang))
-        .map((e) => ({ lang: cleanLang(e.lang), label: langLabel(e.lang), isDefault: false }));
+    if (!(await gateStillServes(kind, record, req))) return { langs: [] };   // revalidated after the await (03:27)
+    if (data === AI_UNAVAILABLE) return { langs: [], unavailable: true };
+    if (!data) return { langs: [] };   // confirmed refusal/absence: never cached as an empty inventory
+    const raw = Array.isArray(data.langs) ? data.langs : [];
+    const seen = new Map();
+    for (const e of raw) {
+        const lang = cleanLang(e && e.lang);
+        if (!lang) continue;
+        const sourceLang = e && e.source_lang != null ? cleanLang(e.source_lang) : null;
+        const entryKey = lang.toLowerCase();
+        const prev = seen.get(entryKey);
+        if (!prev) seen.set(entryKey, { lang, sourceLang });
+        else if (!prev.sourceLang && sourceLang) prev.sourceLang = sourceLang;
+    }
+    const entries = [...seen.values()];
+    const langs = entries.map((e) => ({ lang: e.lang, label: langLabel(e.lang), isDefault: false }));
     if (langs.length) {
-        const source = raw.find((e) => e && e.lang === e.source_lang);
-        const def = langs.find((e) => source && e.lang === source.lang) || langs[0];
-        def.isDefault = true;
+        const source = entries.findIndex((e) => e.sourceLang && e.sourceLang.toLowerCase() === e.lang.toLowerCase());
+        (source >= 0 ? langs[source] : langs[0]).isDefault = true;
     }
     if (mayUseCache) {
         if (_langCache.size > 500) {
@@ -380,7 +425,11 @@ async function languagesForRecord(kind, record, req) {
         }
         _langCache.set(key, { at: Date.now(), langs });
     }
-    return langs;
+    return { langs };
+}
+
+async function languagesForRecord(kind, record, req) {
+    return (await readLanguages(kind, record, req)).langs;
 }
 
 async function handle(kind, req, res) {
@@ -406,8 +455,9 @@ async function handle(kind, req, res) {
     const cacheKeyFor = (l) => `${record.object_id}:${l}`;
     if (!lang) {
         // No language asked: the source track AI reports, nothing invented.
-        const langs = await languagesForRecord(kind, record, req);
-        const def = langs.find((e) => e.isDefault) || langs[0];
+        const probe = await readLanguages(kind, record, req);
+        if (probe.unavailable) return unavailable(res);
+        const def = probe.langs.find((e) => e.isDefault) || probe.langs[0];
         if (!def) return notFound(res);
         lang = def.lang;
     }
@@ -416,6 +466,7 @@ async function handle(kind, req, res) {
         if (hit && Date.now() - hit.at < CACHE_TTL_MS) return send(res, hit.vtt, hit.sourceRevision);   // cache serves only exist on the public-anon path
         if (_inFlight.has(cacheKeyFor(lang))) {
             const got = await _inFlight.get(cacheKeyFor(lang));
+            if (got && got.unavailable) return unavailable(res);
             if (!got || !got.vtt) return notFound(res);
             if (!(await gateStillServes(kind, record, req))) return notFound(res);
             return send(res, got.vtt, got.sourceRevision);
@@ -423,7 +474,9 @@ async function handle(kind, req, res) {
     }
     const pending = (async () => {
         const data = await fromAi(record.object_id, lang, req, undefined, fetchOptsFor(gate, req));
+        if (data === AI_UNAVAILABLE) return { unavailable: true };
         if (!data || !data.found) return null;
+        if (!validCaptionSegments(data.segments)) return { unavailable: true };
         // Descriptions live in the SOURCE language only (Review 8): read them under the
         // track's own source_lang whatever language is being served. A declared
         // source_lang of 'auto' (or none) names no language at all (05:46, 06:36):
@@ -470,6 +523,7 @@ async function handle(kind, req, res) {
         pending.finally(() => _inFlight.delete(cacheKeyFor(lang))).catch(() => {});
     }
     const got = await pending;
+    if (got && got.unavailable) return unavailable(res);
     if (!got || !got.vtt) return notFound(res);
     if (!(await gateStillServes(kind, record, req))) return notFound(res);   // revalidated after the await (03:27): no bytes, no cache fill
     if (mayUseCache) {
