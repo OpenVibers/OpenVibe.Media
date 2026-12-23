@@ -1116,8 +1116,9 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         const got = await buildFrame(obj, atMs, source, generation, 'jpeg', 30000, 0, shape);
         const current = await recheckAfterBuild(objectId, principal, generation);
         if (!current || !objectAccess.owns(current, principal)) throw notFound();
-        const kept = await database.get(`SELECT o.id FROM media_variants v JOIN media_objects o ON o.id = v.derived_object_id
+        const keptNow = () => database.get(`SELECT o.id FROM media_variants v JOIN media_objects o ON o.id = v.derived_object_id
             WHERE v.object_id = ? AND v.recipe = ? AND o.lifecycle_status = 'ready' LIMIT 1`, [current.id, recipe]);
+        const kept = await keptNow();
         if (kept) return answer(kept.id, false, got);
         try { await deriveJobs.checkRoom(current, got.bytes.length); }
         catch (err) {
@@ -1133,11 +1134,26 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                 src: current, file, ext: '.jpg', job: { id: 'frames.keep', type: 'frames.keep' }, kind: 'asset', suffix: `frame-${atMs}`,
                 relation: { method: 'frame', at_ms: atMs, crop: shape.crop, width: shape.width },
                 metadata: { frame: { at_ms: atMs, crop: shape.crop && shape.crop.map((n) => n / 1e4), width: got.width, height: got.height } },
-                checkpointFor: (id) => ({ object_id: id }),
+                checkpointFor: (id, size) => ({ object_id: id, size }),
+                // One transaction under the tenant's quota lock (held to commit): the quota is checked with the row it
+                // admits, and a keep of the same frame and shape that committed meanwhile is answered instead of a second
+                // object, so two keeps at once (a double click, a retry after a timeout) neither duplicate nor overrun.
                 // The variant row makes the kept frame follow its source's deletion (0013); one row per kept object.
-                saveCheckpoint: (cp, inTx) => database.getDb().tx(async () => { await inTx(); await model.setVariant(current.id, `frame-${cp.object_id}`, cp.object_id, recipe); }),
+                saveCheckpoint: (cp, inTx) => database.getDb().tx(async () => {
+                    const app = await database.getApp(current.app_id);
+                    if (!app) throw frameError(503, 'frames.unavailable', 'There is no room to keep this frame now');
+                    const over = await require('../objects/namespaces').checkQuota(app, current.namespace || database.rootNamespace(app), { bytes: cp.size, objects: 1 });
+                    if (over) throw frameError(413, 'media.quota.exceeded', 'The storage quota would be exceeded');
+                    const already = await keptNow();
+                    if (already) throw Object.assign(new Error('Already kept'), { keptId: already.id });
+                    await inTx();
+                    await model.setVariant(current.id, `frame-${cp.object_id}`, cp.object_id, recipe);
+                }),
             });
             return answer(made.id, true, got);
+        } catch (err) {
+            if (err && typeof err.keptId === 'string') return answer(err.keptId, false, got);
+            throw err;
         } finally { await fs.unlink(file).catch(() => {}); }
     }
 

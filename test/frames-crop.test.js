@@ -36,7 +36,7 @@ const jwt = require('jsonwebtoken');
     const auth = require('../server/auth');
     const sharp = require('sharp');
     const { createRoutes } = require('../server/frames/routes');
-    const { frameShape } = require('../server/frames/service');
+    const { frameShape, createFrameService } = require('../server/frames/service');
     const { createFrameTools } = require('../server/broadcasts/frame-tool');
     const keys = crypto.generateKeyPairSync('rsa', { modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
     auth._setNetworkPublicKeyForTests(keys.publicKey);
@@ -58,8 +58,13 @@ const jwt = require('jsonwebtoken');
     const pub = await mk('Public quadrants', 'public');
     const priv = await mk('Private quadrants', 'private');
 
+    // checkRoom is the early room check before a kept frame is written; a gate holds callers there so a test can put
+    // two keeps past it together (the window a quota check outside the admitting transaction leaves open).
+    const derive = require('../server/jobs/derive');
+    let gate = null;
+    const deriveJobs = { ...derive, checkRoom: async (...args) => { if (gate) await gate(); return derive.checkRoom(...args); } };
     const app = require('express')();
-    app.use(createRoutes());
+    app.use(createRoutes({ service: createFrameService({ deriveJobs }) }));
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const base = 'http://127.0.0.1:' + server.address().port;
@@ -153,6 +158,27 @@ const jwt = require('jsonwebtoken');
         const whole = await call(`/v1/frames/${pub}/keep`, { method: 'POST', body: { at_ms: 1000 }, headers: owner });
         assert.strictEqual(whole.status, 201);
         assert.notStrictEqual(whole.body.object_id, kept.id);
+
+        // Two keeps of the same frame at once (a double click, a retry after a timeout) keep one object, not two.
+        const keptCount = async () => (await db.get("SELECT COUNT(*) AS n FROM media_objects WHERE kind = 'asset' AND lifecycle_status = 'ready' AND json_extract(metadata, '$.derived_from') = ?", [pub])).n;
+        const before = await keptCount();
+        const twice = await Promise.all([0, 1].map(() => call(`/v1/frames/${pub}/keep`, { method: 'POST', body: { at_ms: 3000 }, headers: owner })));
+        assert.deepStrictEqual(twice.map((t) => t.status).sort(), [200, 201], twice.map((t) => t.text.slice(0, 200)).join('\n'));
+        assert.strictEqual(twice[0].body.object_id, twice[1].body.object_id, 'both answers name the one kept object');
+        assert.strictEqual(Number(await keptCount()), Number(before) + 1, 'one object is kept for one frame and shape');
+
+        // Two keeps at once with room for one: the quota admits one and refuses the other (checked with the row it admits).
+        const size = Number((await model.getObject(kept.id)).size_bytes);
+        const used = Number((await db.get("SELECT COALESCE(SUM(size_bytes), 0) AS b FROM media_objects WHERE app_id = 'live' AND legacy_ref IS NULL AND lifecycle_status = 'ready'")).b);
+        await db.run("UPDATE apps SET quota_bytes = ? WHERE app_id = 'live'", [used + Math.floor(size * 1.5)]);
+        const waiting = [];
+        gate = () => new Promise((resolve) => { waiting.push(resolve); if (waiting.length === 2) waiting.forEach((go) => go()); });
+        const pair = await Promise.all([4000, 5000].map((at) => call(`/v1/frames/${pub}/keep`, { method: 'POST', body: { at_ms: at, crop: { x: 0, y: 0, w: 0.5, h: 0.5 } }, headers: owner })));
+        assert.deepStrictEqual(pair.map((t) => t.status).sort(), [201, 413], pair.map((t) => t.text.slice(0, 200)).join('\n'));
+        assert.strictEqual(pair.find((t) => t.status === 413).body.code, 'media.quota.exceeded');
+        gate = null;
+        await db.run("UPDATE apps SET quota_bytes = 0 WHERE app_id = 'live'");
+
         await db.run("UPDATE media_objects SET lifecycle_status = 'deleted', deleted_at = ov_now() WHERE id = ?", [pub]);
         assert.strictEqual((await model.getObject(kept.id)).lifecycle_status, 'deleted', 'a kept frame is deleted with its source');
         assert.strictEqual((await model.getObject(whole.body.object_id)).lifecycle_status, 'deleted');
