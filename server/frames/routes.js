@@ -54,15 +54,21 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         const n = Number(raw);
         return Number.isSafeInteger(n) ? n : null;
     };
-    const searchPreflight = (req, res) => {
-        res.set('Allow', 'OPTIONS, POST');
+    const preflight = (methods) => (req, res) => {
+        res.set('Allow', methods);
         res.set('Access-Control-Allow-Origin', '*');
-        res.set('Access-Control-Allow-Methods', 'POST, OPTIONS');
-        res.set('Access-Control-Allow-Headers', 'Accept, Authorization, Content-Type, X-OpenVibe-Request-Id, traceparent');
+        res.set('Access-Control-Allow-Methods', methods);
+        res.set('Access-Control-Allow-Headers', 'Accept, Authorization, Content-Type, Idempotency-Key, X-OpenVibe-Request-Id, traceparent');
         res.set('Access-Control-Max-Age', '600');
         return res.status(204).end();
     };
+    const READ_PREFLIGHT = preflight('GET, HEAD, OPTIONS');
+    const searchPreflight = preflight('POST, OPTIONS');
     router.options('/:objectId/search', searchPreflight);
+    router.options('/:objectId', READ_PREFLIGHT);
+    router.options('/:objectId/strip', READ_PREFLIGHT);
+    router.options('/:objectId/image', READ_PREFLIGHT);
+    router.options('/:objectId/assets/:leaf', READ_PREFLIGHT);
     router.post('/:objectId/search', async (req, res, next) => {
         let actor = null;
         try {

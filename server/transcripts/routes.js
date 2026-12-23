@@ -140,6 +140,16 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
     if (!enabled) return root;
     const router = express.Router();
     router.use(noStore);
+    const preflight = (req, res) => {
+        res.set('Allow', 'GET, HEAD, OPTIONS');
+        res.set('Access-Control-Allow-Origin', '*');
+        res.set('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+        res.set('Access-Control-Allow-Headers', 'Accept, Authorization, Content-Type, Idempotency-Key, X-OpenVibe-Request-Id, traceparent');
+        res.set('Access-Control-Max-Age', '600');
+        return res.status(204).end();
+    };
+    router.options('/:objectId', preflight);
+    router.options('/:objectId/translations/:lang', preflight);
     router.post('/access', createAccessHandler({ service, accessPrincipal }));
     // Both representations read the same verified document: a service token keeps its namespace/capability scope and
     // may read a private object as a verified owner only with the explicit viewer delegation as /access.
@@ -215,6 +225,7 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
     // windows as the transcript document, without speech segments/text.
     const audio = express.Router();
     audio.use(noStore);
+    audio.options('/:objectId', preflight);
     audio.get('/:objectId', (req, res, next) => {
         Promise.resolve().then(async () => {
             const objectId = String(req.params.objectId || '');
