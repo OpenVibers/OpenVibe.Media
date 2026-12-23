@@ -329,18 +329,24 @@ async function cancel(id, { by = null, reason = null } = {}) {
 
 // ── Worker side ──────────────────────────────────────────────
 
+/** The WHERE of a queued, due job of these types (one ? per type) that claim() may take; `waitedS` as claim(). */
+function dueWhere(types, waitedS = 0) {
+    return `status = 'queued' AND job_type IN (${types.map(() => '?').join(', ')})
+                        AND (run_after IS NULL OR run_after <= datetime('now'))${waitedS > 0 ? ` AND COALESCE(decided_at, created_at) <= datetime('now', '-${Math.round(waitedS)} seconds')` : ''}`;
+}
+
 /**
  * Take the oldest due queued job of these types (or exactly `id`): running, attempts + 1, leased, with
- * a fresh lease_token. Returns the row (its lease_token is the holder's fence) or null.
+ * a fresh lease_token. Returns the row (its lease_token is the holder's fence) or null. `waitedS`: only a job
+ * queued at least that long ago (an approved proposal is queued when it was approved, decided_at, not when proposed).
  */
-async function claim(types, { leaseS = 120, id = null } = {}) {
+async function claim(types, { leaseS = 120, id = null, waitedS = 0 } = {}) {
     if (!id && !types.length) return null;
     let row = null;
     await db.getDb().tx(async () => {
         const next = id
             ? await db.get("SELECT id FROM media_jobs WHERE id = ? AND status = 'queued'", [id])
-            : await db.get(`SELECT id FROM media_jobs WHERE status = 'queued' AND job_type IN (${types.map(() => '?').join(', ')})
-                        AND (run_after IS NULL OR run_after <= datetime('now')) ORDER BY id LIMIT 1`, types);
+            : await db.get(`SELECT id FROM media_jobs WHERE ${dueWhere(types, waitedS)} ORDER BY id LIMIT 1`, types);
         if (!next) return;
         if (!await update(next.id, 'queued', `status = 'running', attempts = attempts + 1, started_at = COALESCE(started_at, ov_now()),
                                           lease_until = datetime('now', '+${Math.round(leaseS)} seconds'), run_after = NULL, lease_token = ?`, [newLeaseToken()])) return;
@@ -351,11 +357,10 @@ async function claim(types, { leaseS = 120, id = null } = {}) {
     return row;
 }
 
-/** The ids claim() would take next for these types (queued and due), oldest first; reads only. */
-async function dueIds(types, { limit = 100 } = {}) {
+/** The ids claim() would take next for these types (queued and due; `waitedS` as claim()), oldest first; reads only. */
+async function dueIds(types, { limit = 100, waitedS = 0 } = {}) {
     if (!types.length) return [];
-    return (await db.all(`SELECT id FROM media_jobs WHERE status = 'queued' AND job_type IN (${types.map(() => '?').join(', ')})
-                AND (run_after IS NULL OR run_after <= datetime('now')) ORDER BY id LIMIT ?`, [...types, Math.max(1, Math.floor(limit))])).map((r) => r.id);
+    return (await db.all(`SELECT id FROM media_jobs WHERE ${dueWhere(types, waitedS)} ORDER BY id LIMIT ?`, [...types, Math.max(1, Math.floor(limit))])).map((r) => r.id);
 }
 
 /**

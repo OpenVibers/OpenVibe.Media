@@ -94,6 +94,27 @@ const host = (batch, reasons = [], code = batch === 'run' ? 0 : 1) => ({ code, s
     answer = host('run');
     headroom._setRunner(async () => answer);
     assert.strictEqual((await queue.waitFor(heavy, 5000)).status, 'succeeded', 'it runs once the host says run');
+
+    // ── 3b. Beside a recording a heavy job may go only after MEDIA_JOBS_HEAVY_MAX_WAIT_MIN (60): a younger one is held
+    //        by the recording, not the host, so only the job past its hour counts as held by headroom ──
+    const recorder = require('../server/vod/recorder');
+    const activeCount = recorder.activeCount;
+    recorder.activeCount = () => 1;
+    const young = (await queue.enqueue({ appId: 'live', type: 'test.hr.heavy', params: { n: 'young' } })).job.id;
+    const aged = (await queue.enqueue({ appId: 'live', type: 'test.hr.heavy', params: { n: 'aged' } })).job.id;
+    await db.run(`UPDATE media_jobs SET created_at = datetime('now', '-61 minutes') WHERE id = ?`, [aged]);
+    assert.deepStrictEqual(await queue.dueIds(['test.hr.heavy']), [young, aged], 'no wait: both are due');
+    assert.deepStrictEqual(await queue.dueIds(['test.hr.heavy'], { waitedS: 3600 }), [aged], 'an hour: only the job claim() would take');
+    const heldBefore = await heldN('heavy_job');
+    answer = host('defer', ['CPU 95.0% busy over 15 minutes, above 80.0%']);
+    headroom._setRunner(async () => answer);
+    for (let i = 0; i < 2; i++) {   // two light jobs one after the other: the worker has been round the heavy lane since
+        const l = (await queue.enqueue({ appId: 'live', type: 'test.hr.light', params: { i } })).job.id;
+        assert.strictEqual((await queue.waitFor(l, 5000)).status, 'succeeded');
+    }
+    assert.deepStrictEqual([(await queue.get(young)).status, (await queue.get(aged)).status], ['queued', 'queued']);
+    assert.strictEqual(await heldN('heavy_job') - heldBefore, 1, 'only the job past its hour is held by the host');
+    recorder.activeCount = activeCount;
     worker.stop();
     console.log('✅ worker: defer keeps the heavy job queued, the light job runs; run lets it go');
 
