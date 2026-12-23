@@ -832,10 +832,12 @@ async function _demoteFromR2(vodId) {
  * where is 'local' or a remote ('b2', 'r2'); primary marks the copy playback came from (storage_provider); result is
  * 'deleted', 'not_there' (local only: there was no file), 'retrying' (a remote delete failed and is tried again,
  * retry_in_s says when) or 'failed' (a local file would not go, and the daily recording clean-up removes it; or the
- * remote playback came from is not configured here, reason 'not_configured', and nothing here can remove it). state is
+ * row says holds a copy is not configured here, reason 'not_configured', and nothing here can remove it). state is
  * 'deleted' when every copy is gone, 'retrying' while a remote one is still being tried, 'incomplete' when a copy
- * stayed, 'held' when a retention hold kept every byte, and 'nothing_stored' when the row named no file. Any other
- * remote that is not configured is not listed.
+ * stayed, 'held' when a retention hold kept every byte, and 'nothing_stored' when the row named no file. The row says a
+ * remote holds a copy by the rule the object model projects its locations with (objects/model.js tieredLocations): B2,
+ * the canonical copy, once the VOD left local (a promoted or restored-local VOD keeps it), and R2 while playback comes
+ * from it. Any other remote that is not configured is not listed.
  */
 async function deleteVodObjects(vod) {
     if (!vod?.file_path) return { state: 'nothing_stored', copies: [] };
@@ -844,6 +846,9 @@ async function deleteVodObjects(vod) {
     // Its CMAF segments and timeline rows (F3.1, objects/timeline.js) go with it.
     if (vod.object_id) await require('../objects/timeline').removeObject(vod.object_id).catch((err) => console.warn(`[VodStorage] timeline of ${vod.object_id}: ${err.message}`));
     const primary = providerOf(vod);
+    const expected = new Set();   // the remotes the row says hold a copy (objects/model.js tieredLocations)
+    if (primary !== 'local' || vod.storage_key) expected.add('b2');
+    if (primary === 'r2') expected.add('r2');
     const copies = [];
     const local = localPathForVod(vod);
     // Clips live in the clips dir — also try the record's own absolute path.
@@ -855,8 +860,9 @@ async function deleteVodObjects(vod) {
     const key = keyForVod(vod);
     for (const p of REMOTE_PROVIDERS) {
         if (!providerConfigured(p)) {
-            // The row says playback came from this remote, so its copy is there and stays: never report that as gone.
-            if (primary === p) copies.push({ where: p, primary: true, result: 'failed', reason: 'not_configured' });
+            // The row says this remote holds a copy, so it is there and stays (no client, no retry, and the daily
+            // clean-up lists configured remotes only): never report that as gone.
+            if (expected.has(p)) copies.push({ where: p, primary: primary === p, result: 'failed', reason: 'not_configured' });
             continue;
         }
         if (await deleteObject(p, key)) { copies.push({ where: p, primary: primary === p, result: 'deleted' }); continue; }
