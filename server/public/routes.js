@@ -508,7 +508,7 @@ router.get('/og-image.png', (req, res) => {
 // ── Thumbnails and their hover previews ─────────────────────
 // A preview lives in the same directory and shares the thumbnail route (its file name is vod|clip-<id>-<time>.mp4|webm):
 // /p/ is Community's legacy paste namespace in production, so it cannot be this route's home.
-router.get('/t/:id', sharingLib.attachViewer, async (req, res) => {
+router.get('/t/:id', optionalIdentity, sharingLib.attachViewer, async (req, res) => {
     if (drill.refuseBytes(res)) return;
     // Open to every origin like the other public images: Live's player samples a stream thumbnail's colours on a
     // canvas (an anonymous CORS load), which failed with a console error on every offline channel page (2026-10-23).
@@ -516,12 +516,28 @@ router.get('/t/:id', sharingLib.attachViewer, async (req, res) => {
     res.set('Access-Control-Allow-Origin', '*');
     res.set('Cross-Origin-Resource-Policy', 'cross-origin');
     const previewName = path.basename(String(req.params.id || ''));
-    if (require('../thumbnails/preview-service').NAME_RE.test(previewName)) {
-        return require('../thumbnails/preview-service').servePreview(req, res);
+    // A private item's pictures (thumbnail and hover preview, under any name) answer only its owning app, its owner,
+    // staff, its share list or a signed picture URL, never into a shared cache; everybody else gets a missing file's
+    // answer. Asked on every request: a change to private must close the next one (server/thumbnails/private-pictures.js).
+    let gate = { private: false };
+    const item = /^(vod|clip)-(\d{1,15})-/.exec(previewName);
+    if (item) {
+        try { gate = await require('../thumbnails/private-pictures').gate(req, item[1], Number(item[2]), previewName); } catch (err) {
+            console.warn('[Public] picture access:', err.message);
+            res.set({ 'Cache-Control': 'no-store', 'Retry-After': '30' });
+            return res.status(503).end();
+        }
+        if (!gate.allowed) {
+            res.set('Cache-Control', 'private, no-store');
+            return res.status(404).end();
+        }
     }
+    if (require('../thumbnails/preview-service').NAME_RE.test(previewName)) {
+        return require('../thumbnails/preview-service').servePreview(req, res, { noStore: gate.private });
+    }
+    if (gate.private) return require('../thumbnails/thumbnail-service').serveThumbnail(req, res, { noStore: true });
     // A Specific-people recording's picture is part of it: only the owner and the people on its list may fetch
-    // it, by the same check the watch page and its bytes use. A private thumbnail keeps its old unguessable-URL
-    // behaviour (changing that is not this step).
+    // it, by the same check the watch page and its bytes use.
     try {
         const m = /^(vod|clip)-(\d+)-/i.exec(String(req.params.id || ''));
         const sharing = req.app && req.app.locals ? req.app.locals.sharing : null;

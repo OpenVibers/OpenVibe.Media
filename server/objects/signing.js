@@ -135,6 +135,23 @@ function verifyMedia(kind, id, exp, sig) {
     return safeEqual(sig, mac(kind === 'clip' ? 'getc' : 'getv', `${kind}:${id}`, e));
 }
 
+/**
+ * A private VOD or clip's picture (thumbnail, hover preview) for its owner's own pages: /t/<name>?exp=&sig= (purpose
+ * 'gett', id space the file name). It opens that one file, never the recording's bytes. The expiry is the end of the
+ * next 6-hour bucket, so one page load after another names the same URL (6 to 12 hours ahead).
+ */
+const PICTURE_BUCKET_S = 6 * 3600;
+function signedPictureQuery(name) {
+    const exp = (Math.floor(nowS() / PICTURE_BUCKET_S) + 2) * PICTURE_BUCKET_S;
+    return `exp=${exp}&sig=${mac('gett', String(name), exp)}`;
+}
+
+function verifyPicture(name, exp, sig) {
+    const e = Number(exp);
+    if (!Number.isInteger(e) || e < nowS() || e > nowS() + 2 * PICTURE_BUCKET_S + 60) return false;
+    return safeEqual(sig, mac('gett', String(name), e));
+}
+
 function macOf(parts) {
     return crypto.createHmac('sha256', secret()).update(parts.map(String).join('\n')).digest('base64url');
 }
@@ -200,5 +217,6 @@ function verifyMultipartToken(token, { tenant, objectId, uploadId, totalSize }) 
 
 module.exports = {
     signedDownloadUrl, verifyDownload, signedOperatorUrl, verifyOperator, signedPlaylistUrl, verifyPlaylist, signedFileUrl, verifyFile, signedMediaUrl, verifyMedia,
+    signedPictureQuery, verifyPicture,
     uploadToken, uploadTtl, checkUploadToken, verifyUploadToken, multipartToken, verifyMultipartToken,
 };
