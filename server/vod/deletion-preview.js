@@ -156,7 +156,9 @@ function ongoingOf(vod, now = Date.now()) {
  * `clipsAfter` (a clip id) page the clip items; `clips.next_after` names the next page's cursor.
  */
 async function previewOf(vod, { viewer = { app: true }, clipsLimit = MAX_CLIPS, clipsAfter = null } = {}) {
-    const held = await objects.isHeldRow(vod);
+    // The delete's hold rule (objects.isHeldRow: a VOD row is held through its object), but a lookup that fails throws
+    // (500) instead of reading as "not held": the preview never promises a delete it could not check.
+    const held = vod.object_id ? await objects.isHeld(vod.object_id) : false;
     const ongoing = ongoingOf(vod);
     const copies = await copiesOf(vod);
     const timelines = await playableTimelinesOf(vod.object_id);

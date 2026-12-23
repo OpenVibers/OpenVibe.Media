@@ -217,6 +217,21 @@ const http = require('http');
         assert.strictEqual(p.can_delete, false);
         assert.strictEqual(p.blocked.code, 'media.object.held');
         assert.strictEqual((await call('DELETE', '/live/vods/1')).status, 409, 'the delete agrees');
+        // A hold lookup that fails is not "no hold": the preview does not promise the delete is free, and the delete
+        // does not go ahead on a VOD it could not check. The hold is still on while the lookup fails.
+        const realGet = db.get;
+        db.get = async (sql, ...rest) => {
+            if (/media_holds/.test(String(sql))) throw new Error('statement timeout');
+            return await realGet(sql, ...rest);
+        };
+        let failedPreview, failedDelete;
+        try {
+            failedPreview = await call('GET', '/live/vods/1/deletion-preview');
+            failedDelete = await call('DELETE', '/live/vods/1');
+        } finally { db.get = realGet; }
+        assert.strictEqual(failedPreview.status, 500, `a failed hold lookup is not "can delete": ${JSON.stringify(failedPreview.json)}`);
+        assert.strictEqual(failedDelete.status, 500, 'the delete refuses a VOD whose hold it could not check');
+        assert.ok(await db.get('SELECT id FROM vods WHERE id = 1'), 'the held VOD is still there');
         await db.run('UPDATE media_holds SET released_at = ov_now() WHERE id = ?', [hold.id]);
 
         // The preview changed nothing.
