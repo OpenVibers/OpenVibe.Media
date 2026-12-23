@@ -6,7 +6,8 @@
   deadline answered 503, so a client could not tell work still going from work that failed. With
   `MEDIA_FRAMES_PENDING_AFTER_MS` above 0, `GET /v1/frames/:id` and `/image` wait at most that long, then answer 202
   `frames.pending` with `Retry-After` and no frame URL while the rebuild goes on; a retry joins the same build and the
-  next read after it is a normal 200. Missing or denied objects stay 404. Docs: `docs/on-demand-frames.md`.
+  next read after it is a normal 200, or the build's error if it failed. Missing or denied objects stay 404. Search,
+  strips and the MCP frame tools never answer pending; they wait as before. Docs: `docs/on-demand-frames.md`.
 
 - **MPEG-TS (JSMPEG) streams can be recorded (2026-12-22).** A JSMPEG stream had no VOD, no clips and no transcript,
   because Media had no MPEG-TS ingest. `POST /api/v1/:app/vods/:id/ingest/mpegts { url, audio_url? }` answers 202 like

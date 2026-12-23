@@ -116,7 +116,11 @@ const removeTreeDefault = (dir) => fs.rm(dir, { recursive: true, force: true });
 
 function createFrameService({ database = db, objectAccess = access, deriveJobs = derive, config: cfg = config, maxDiskBytes = MAX_DISK_BYTES, maxDiskEntries = MAX_DISK_ENTRIES, stripBudgetMs = STRIP_BUDGET_MS, searchBudgetMs = SEARCH_BUDGET_MS, searchMaxMarkers = SEARCH_MAX_MARKERS, removeTree = removeTreeDefault, pendingAfterMs = (cfg.frames && cfg.frames.pendingAfterMs) || 0 } = {}) {
     const pendingMs = Number.isFinite(pendingAfterMs) && pendingAfterMs > 0 ? Math.floor(pendingAfterMs) : 0;
-    const building = new Map();   // flight -> queued-or-running single-frame build (pending mode only)
+    const building = new Map();   // flight -> { promise, abandoned }: a queued-or-running build a pending read joined
+    // flight -> { err, until }: a build that failed after a reader was answered 202 keeps its error for the next read
+    // (once, within the work deadline), so a client that follows Retry-After learns of the failure instead of starting
+    // another build and being told "pending" again for as long as the source keeps failing.
+    const failedBuilds = new Map();
     const root = () => path.join(path.resolve(cfg.objects.path), '.frames');
     // Removal fence (sweepRemoved): an object's epoch is raised, under the disk lock, when its frames are erased
     // because it is deleted or has no row. Every authorized object carries the epoch read before its row was read; a
@@ -556,37 +560,51 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return await work;
     }
 
-    async function buildFrame(obj, atMs, source, generation, format = 'webp', timeoutMs = 30000, deadline = 0) {
+    async function buildFrame(obj, atMs, source, generation, format = 'webp', timeoutMs = 30000, deadline = 0, answerPending = false) {
         // A warm frame is served before taking a worker slot; only a miss waits in the bounded rebuild queue.
         const hit = memoryLookup(obj, atMs, generation, format);
         if (hit) return hit;
         const flight = `${obj.id}|${atMs}|${generation}|${format}|${epochOf(obj)}`;
-        // Pending mode: the caller waits at most pendingMs (shorter than the work deadline); the build keeps its own
-        // deadline and slot, and a retry joins the same queued or running build instead of queueing another.
-        if (pendingMs && pendingMs < timeoutMs) {
-            let build = inflight.get(flight) || building.get(flight);
-            if (!build) {
-                build = limited(() => frameNow(obj, atMs, source, generation, format, { timeoutMs, deadline }), { timeoutMs, deadline });
-                const own = build;
-                building.set(flight, own);
-                own.finally(() => { if (building.get(flight) === own) building.delete(flight); }).catch(() => {});
+        // Pending mode, only for a caller that can answer 202 (the single-frame HTTP routes; search, strips and the MCP
+        // tools keep waiting): the caller waits at most pendingMs (shorter than the work deadline); the build keeps its
+        // own deadline and slot, and a retry joins the same queued or running build instead of queueing another.
+        if (answerPending && pendingMs && pendingMs < timeoutMs) {
+            const failed = failedBuilds.get(flight);
+            if (failed) {
+                failedBuilds.delete(flight);
+                if (Date.now() < failed.until) throw failed.err;
             }
-            return await answerOrPending(build, pendingMs);
+            let entry = building.get(flight);
+            if (!entry) {
+                const promise = inflight.get(flight)
+                    || limited(() => frameNow(obj, atMs, source, generation, format, { timeoutMs, deadline }), { timeoutMs, deadline });
+                const own = { promise, abandoned: false };
+                entry = own;
+                building.set(flight, own);
+                promise.then(() => {}, (err) => {
+                    if (!own.abandoned) return;
+                    failedBuilds.delete(flight);
+                    failedBuilds.set(flight, { err, until: Date.now() + timeoutMs });
+                    while (failedBuilds.size > MAX_PROBE_ENTRIES) failedBuilds.delete(failedBuilds.keys().next().value);
+                }).finally(() => { if (building.get(flight) === own) building.delete(flight); });
+            }
+            return await answerOrPending(entry, pendingMs);
         }
         if (inflight.has(flight)) return await timedWait(inflight.get(flight), timeoutMs, 'Frame rebuild did not finish within the work deadline');
         return await limited(() => frameNow(obj, atMs, source, generation, format, { timeoutMs, deadline }), { timeoutMs, deadline });
     }
 
-    function answerOrPending(build, waitMs) {
+    function answerOrPending(entry, waitMs) {
         return new Promise((resolve, reject) => {
             let done = false;
             const timer = setTimeout(() => {
                 if (done) return;
                 done = true;
+                entry.abandoned = true;   // its outcome now belongs to the next read
                 reject(pending(Math.max(1, Math.ceil(waitMs / 1000))));
             }, waitMs);
             if (timer.unref) timer.unref();
-            build.then((value) => { if (!done) { done = true; clearTimeout(timer); resolve(value); } },
+            entry.promise.then((value) => { if (!done) { done = true; clearTimeout(timer); resolve(value); } },
                 (err) => { if (!done) { done = true; clearTimeout(timer); reject(err); } });
         });
     }
@@ -613,7 +631,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return obj;
     }
 
-    async function frameAt(objectId, atMs, principal, { format } = {}) {
+    async function frameAt(objectId, atMs, principal, { format, pending: answerPending = false } = {}) {
         if (!Number.isSafeInteger(atMs) || atMs < 0 || atMs > MAX_AT_MS) throw invalid();
         const fmt = normalizeFormat(format);
         if (!fmt) throw invalid('format must be webp, jpeg or avif');
@@ -635,13 +653,13 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             authorized = current;
         }
         const generation = await sourceGeneration(authorized, source);
-        const got = await buildFrame(authorized, atMs, source, generation, fmt);
+        const got = await buildFrame(authorized, atMs, source, generation, fmt, 30000, 0, answerPending === true);
         const current = await recheckAfterBuild(objectId, principal, generation);
         if (!current) return { active: true };
         return frameResult(current, atMs, got.width, got.height, got.leaf);
     }
 
-    async function frameImage(objectId, atMs, principal, { format } = {}) {
+    async function frameImage(objectId, atMs, principal, { format, pending: answerPending = false } = {}) {
         if (!Number.isSafeInteger(atMs) || atMs < 0 || atMs > MAX_AT_MS) throw invalid();
         const fmt = normalizeFormat(format);
         if (!fmt) throw invalid('format must be webp, jpeg or avif');
@@ -663,7 +681,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             authorized = current;
         }
         const generation = await sourceGeneration(authorized, source);
-        const got = await buildFrame(authorized, atMs, source, generation, fmt);
+        const got = await buildFrame(authorized, atMs, source, generation, fmt, 30000, 0, answerPending === true);
         if (!await recheckAfterBuild(objectId, principal, generation)) return { active: true };
         return { bytes: got.bytes, mime: mimeOfLeaf(got.leaf) };
     }

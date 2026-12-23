@@ -102,7 +102,7 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         const format = formatOf(req, res, next);
         if (format == null) return;
         const actor = await actorOf(req);
-        const out = await pendingOf(req, res, actor, at, () => service.frameAt(req.params.objectId, at, actor, { format }));
+        const out = await pendingOf(req, res, actor, at, () => service.frameAt(req.params.objectId, at, actor, { format, pending: true }));
         if (out === null) return;
         if (out && out.active) return next();
         if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
@@ -114,7 +114,7 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         const format = formatOf(req, res, next);
         if (format == null) return;
         const actor = await actorOf(req);
-        const out = await pendingOf(req, res, actor, at, () => service.frameImage(req.params.objectId, at, actor, { format }));
+        const out = await pendingOf(req, res, actor, at, () => service.frameImage(req.params.objectId, at, actor, { format, pending: true }));
         if (out === null) return;
         if (out && out.active) return next();
         if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');

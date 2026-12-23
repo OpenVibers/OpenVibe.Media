@@ -8,6 +8,12 @@
  * image-route-pending: the image route answers the same 202 JSON instead of bytes.
  * no-pending-for-missing: a missing object stays 404 in pending mode; nothing hints that it exists.
  * off-by-default: without pendingAfterMs the same slow build is awaited and answers 200, never 202.
+ * search-waits: with pendingAfterMs set, a frame search whose marker frame takes longer than that wait still waits
+ * within its own budget and answers 200 with the match (a pending answer is only for the single-frame routes).
+ * mcp-tool-waits: the media.frame.at MCP tool, which shares the frame service, waits for the same slow build and
+ * returns the frame instead of failing with "Frame data is unavailable".
+ * failed-build-answers-error: a build that fails after its caller got 202 gives its error (503) to the next read,
+ * instead of starting another build and answering 202 again for as long as the source keeps failing.
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -35,6 +41,8 @@ const { spawnSync } = require('child_process');
     const sharp = require('sharp');
     const { createRoutes } = require('../server/frames/routes');
     const { createFrameService } = require('../server/frames/service');
+    const { createFrameTools } = require('../server/broadcasts/frame-tool');
+    const { createStore } = require('../server/timelines/store');
 
     assert.strictEqual(config.frames.pendingAfterMs, 0, 'pending answers are off by default');
 
@@ -67,20 +75,49 @@ const { spawnSync } = require('child_process');
         return g;
     };
 
+    // A derive whose ffmpeg is slower than the answer wait: it starts its own (longer) timer after the service armed
+    // its pending timer, so the pending timer always fires first.
+    const slowDerive = (ms) => {
+        const d = Object.create(derive);
+        d.ffmpeg = async (...args) => { await new Promise((r) => setTimeout(r, ms)); return derive.ffmpeg(...args); };
+        return d;
+    };
+    // A derive whose every ffmpeg call waits on its own gate; calledN(n) resolves once call n has started.
+    const steppedDerive = () => {
+        const g = { calls: 0, gates: [], waiters: [] };
+        const gate = (i) => g.gates[i] || (g.gates[i] = (() => { let open; const p = new Promise((r) => { open = r; }); p.open = open; return p; })());
+        g.release = (i, value) => gate(i).open(value);
+        g.calledN = (n) => (g.calls >= n ? Promise.resolve() : new Promise((r) => g.waiters.push({ n, r })));
+        g.derive = Object.create(derive);
+        g.derive.ffmpeg = async (...args) => {
+            const i = ++g.calls;
+            g.waiters.filter((w) => w.n <= i).forEach((w) => w.r());
+            g.waiters = g.waiters.filter((w) => w.n > i);
+            const how = await gate(i);
+            if (how === 'fail') return { ok: false, stderr: 'decoder failed' };
+            return derive.ffmpeg(...args);
+        };
+        return g;
+    };
+
     const servers = [];
     const serve = async (service) => {
         const app = require('express')();
+        app.use(require('express').json({ limit: '64kb' }));
         app.use(createRoutes({ service }));
         const server = http.createServer(app);
         await new Promise((r) => server.listen(0, '127.0.0.1', r));
         servers.push(server);
         const base = 'http://127.0.0.1:' + server.address().port;
-        return async (p) => {
-            const res = await fetch(base + p, { signal: AbortSignal.timeout(10000) });   // a blocked answer fails, not hangs
+        const send = async (p, init = {}) => {
+            const res = await fetch(base + p, { ...init, signal: AbortSignal.timeout(10000) });   // a blocked answer fails, not hangs
             const buf = Buffer.from(await res.arrayBuffer());
             let body = null; try { body = JSON.parse(buf.toString('utf8')); } catch { /* bytes */ }
             return { status: res.status, headers: res.headers, body, text: buf.toString('utf8') };
         };
+        const get = (p) => send(p);
+        get.post = (p, body) => send(p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        return get;
     };
     try {
         // ── pending-202-then-ready ──
@@ -141,7 +178,43 @@ const { spawnSync } = require('child_process');
         assert.strictEqual(answered.status, 200, 'without pendingAfterMs the caller waits for the build: ' + answered.text.slice(0, 300));
         assert.ok(answered.body.frame && answered.body.frame.url);
 
-        console.log('frame pending: a slow rebuild answers 202 frames.pending with Retry-After and no URL, retries share one build, the finished frame is then served; missing stays 404; off by default');
+        // ── search-waits ──
+        const searchService = createFrameService({ deriveJobs: slowDerive(150), pendingAfterMs: 20 });
+        const searchBase = await serve(searchService);
+        const searchId = await mkImage('slow-search');
+        await createStore().upsertMarker(searchId, 'robot_intro', { at_ms: 0, kind: 'chapter' }, 'test');
+        const found = await searchBase.post(`/v1/frames/${searchId}/search`, { query: 'robot', from_ms: 0, to_ms: 1000 });
+        assert.strictEqual(found.status, 200, 'search waits for its frame within its own budget: ' + found.text.slice(0, 300));
+        assert.strictEqual(found.body.matches.length, 1);
+        assert.ok(found.body.matches[0].frame.url);
+
+        // ── mcp-tool-waits ──
+        const toolService = createFrameService({ deriveJobs: slowDerive(150), pendingAfterMs: 20 });
+        const [atTool] = createFrameTools({ frames: toolService, reads: { get: async () => ({ lifecycle: { state: 'ended' } }) } });
+        const toolId = await mkImage('slow-tool');
+        const toolOut = await atTool.run({ object_id: toolId, at_ms: 0 }, { actor: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ' });
+        assert.ok(toolOut && toolOut.frame && toolOut.frame.url, 'the MCP tool returns the slow frame');
+
+        // ── failed-build-answers-error ──
+        const stepped = steppedDerive();
+        const requestStepped = await serve(createFrameService({ deriveJobs: stepped.derive, pendingAfterMs: 20 }));
+        const failId = await mkImage('failing');
+        const p1 = await requestStepped(`/v1/frames/${failId}?at_ms=0`);
+        assert.strictEqual(p1.status, 202, p1.text.slice(0, 300));
+        await stepped.calledN(1);
+        // Fill the second worker slot and queue a third build: the third starts only once the first build has settled.
+        assert.strictEqual((await requestStepped(`/v1/frames/${failId}?at_ms=0&format=jpeg`)).status, 202);
+        await stepped.calledN(2);
+        assert.strictEqual((await requestStepped(`/v1/frames/${failId}?at_ms=0&format=avif`)).status, 202);
+        stepped.release(1, 'fail');
+        await stepped.calledN(3);
+        const failed = await requestStepped(`/v1/frames/${failId}?at_ms=0`);
+        assert.strictEqual(failed.status, 503, 'the failed build answers its error to the next read: ' + failed.text.slice(0, 300));
+        assert.strictEqual(failed.body.code, 'frames.unavailable');
+        assert.strictEqual(stepped.calls, 3, 'reading the failure starts no new build');
+        stepped.release(2); stepped.release(3);
+
+        console.log('frame pending: a slow rebuild answers 202 frames.pending with Retry-After and no URL, retries share one build, the finished frame is then served; missing stays 404; off by default; search and the MCP tool still wait; a failed build answers its error to the next read');
     } finally {
         servers.forEach((s) => s.close());
         fs.rmSync(tmp, { recursive: true, force: true });
