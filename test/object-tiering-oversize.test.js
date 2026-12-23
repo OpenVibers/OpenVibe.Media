@@ -95,6 +95,23 @@ const path = require('path');
     assert.ok(html.includes('<dt>Too big to promote</dt><dd>none: in demand but over 1 MB</dd>') && !html.includes('Objects too big to promote'));
     console.log('✅ /me/ops: its own line and a table with the work each needs; "none" when no in-demand object is over the bound');
 
+    // ── 4. A split counts only when the parts the job would write fit under the bound ──
+    // object.split writes ceil(duration / segment_seconds) parts, at most 1000: a 2000 MB, 2-hour VOD under a 1 MB
+    // bound gets 8-second segments, 900 parts of about 2.2 MB; a 10 MB, 5-second one gets 1-second segments, 5 parts
+    // of 2 MB. Neither split brings the object under the bound.
+    const capped = await addObject({ size: 2000 * MB, duration: 7200 }); await views(capped, 900);
+    const short = await addObject({ size: 10 * MB, duration: 5 }); await views(short, 900);
+    r = await tiering.report();
+    const over = new Map(r.oversize_blocked.objects.map((o) => [o.object_id, o.work]));
+    assert.deepStrictEqual(r.oversize_blocked.by_work, { 'object.split': 0, 'object.remux': 0, none: 2 }, JSON.stringify(r.oversize_blocked));
+    assert.deepStrictEqual([over.get(capped).type, over.get(capped).reason, over.get(capped).parts, over.get(capped).segment_seconds, over.get(capped).part_bytes],
+        [null, 'parts_over_bound', 900, 8, Math.ceil(2000 * MB / 900)], JSON.stringify(over.get(capped)));
+    assert.deepStrictEqual([over.get(short).type, over.get(short).reason, over.get(short).parts, over.get(short).part_bytes], [null, 'parts_over_bound', 5, 2 * MB]);
+    html = pages.renderOps({ person, report: await require('../server/me/ops').report({}), canRecompute: false });
+    assert.ok(html.includes('split: 0 · remux first: 0 · cannot split: 2') && html.includes('cannot split under the bound: 900 parts of about 2.2 MB')
+        && html.includes('cannot split under the bound: 5 parts of about 2.0 MB') && !html.includes('parts of about 1.0 MB'), html);
+    console.log('✅ split: an object whose parts would stay over the bound (the 1000-part cap, whole-second segments) is counted as one that cannot be split');
+
     fs.rmSync(tmp, { recursive: true, force: true });
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

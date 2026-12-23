@@ -337,8 +337,9 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     const t = r.tiering;
     const no = t.native_objects || null;
     const big = no && no.oversize_blocked ? no.oversize_blocked : null;
-    const bigWork = (w) => (w.type === 'object.split' ? `split into ${num(w.parts)} parts of about ${fmtBytes(w.target_bytes)}`
-        : w.type === 'object.remux' ? 'remux first (length unknown), then split' : 'cannot split: not video or audio');
+    const bigWork = (w) => (w.type === 'object.split' ? `split into ${num(w.parts)} parts of about ${fmtBytes(w.part_bytes || w.target_bytes)}`
+        : w.type === 'object.remux' ? 'remux first (length unknown), then split'
+            : w.reason === 'parts_over_bound' ? `cannot split under the bound: ${num(w.parts)} parts of about ${fmtBytes(w.part_bytes)}` : 'cannot split: not video or audio');
     const projection = r.projection;
     const m = r.missing;
     const body = `

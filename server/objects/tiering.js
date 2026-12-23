@@ -877,26 +877,46 @@ async function oversizeBlocked(settings, { now = Date.now(), appId = null, limit
     [popularity.windowStart(today, popularity.WINDOW_DAYS), today, settings.promoteMinUniqueViewers7d, popularity.windowStart(today, settings.promoteRecentAccessDays),
         minDaysViewed(settings), maxBytes, ...(appId ? [appId] : [])]);
     const { planFor } = require('../jobs/invariant-scan');
-    const { isMediaObject } = require('../jobs/derive');
+    const { isMediaObject, MAX_PARTS } = require('../jobs/derive');
     // Parts at the public target size, or smaller when the promotion bound is: each part then fits under the bound.
     const t = { maxBytes, targetBytes: Math.min(require('./invariant').thresholds().targetBytes, maxBytes) };
     const out = { count: rows.length, bytes: 0, max_bytes: maxBytes, by_work: { 'object.split': 0, 'object.remux': 0, none: 0 }, objects: [] };
     for (const r of rows) {
-        out.bytes += Number(r.size_bytes) || 0;
-        const plan = isMediaObject(r) ? planFor(r, t) : null;
-        out.by_work[plan ? plan.type : 'none']++;
+        const size = Number(r.size_bytes) || 0;
+        out.bytes += size;
+        const work = oversizeWork(r, size, t, { planFor, isMediaObject, maxParts: MAX_PARTS });
+        out.by_work[work.type || 'none']++;
         if (out.objects.length >= limit) continue;
         const job = await db.get(`SELECT id, job_type, status FROM media_jobs WHERE object_id = ? AND job_type IN ('object.split', 'object.remux')
                                   ORDER BY created_at DESC, id DESC LIMIT 1`, [r.id]);
         out.objects.push({
             object_id: r.id, app_id: r.app_id, kind: r.kind, size_bytes: Number(r.size_bytes) || 0,
             unique_viewers_7d: Number(r.unique_viewers_7d) || 0, days_viewed_7d: Number(r.days_viewed_7d) || 0, last_viewed_day: r.last_viewed_day,
-            work: plan ? { type: plan.type, parts: plan.params.parts || null, segment_seconds: plan.params.segment_seconds || null, target_bytes: t.targetBytes }
-                : { type: null, note: 'not video or audio: it cannot be split or remuxed' },
+            work,
             job: job ? { id: job.id, type: job.job_type, status: job.status } : null,
         });
     }
     return out;
+}
+
+/**
+ * The work that brings one oversize object under the bound. A split is counted as one only when the parts it would
+ * really write fit: object.split runs ceil(duration / segment_seconds) parts, at most 1000 (../jobs/derive.js), so a
+ * rounded-up segment length or the part cap can leave each part over maxBytes; such an object cannot be split under
+ * the bound and is counted with the ones that cannot be split at all, with the part size it would get.
+ */
+function oversizeWork(r, size, t, { planFor, isMediaObject, maxParts }) {
+    if (!isMediaObject(r)) return { type: null, reason: 'not_media', note: 'not video or audio: it cannot be split or remuxed' };
+    const plan = planFor(r, t);
+    if (plan.type !== 'object.split') return { type: plan.type, parts: null, segment_seconds: null, target_bytes: t.targetBytes };
+    const seg = plan.params.segment_seconds;
+    const parts = Math.min(maxParts, Math.ceil(plan.params.source_duration_seconds / seg));
+    const partBytes = Math.ceil(size / parts);
+    if (partBytes > t.maxBytes) {
+        return { type: null, reason: 'parts_over_bound', parts, segment_seconds: seg, part_bytes: partBytes,
+            note: 'a split cannot bring it under promoteMaxSizeMb: its parts would still be over the bound' };
+    }
+    return { type: 'object.split', parts, segment_seconds: seg, target_bytes: t.targetBytes, part_bytes: partBytes };
 }
 
 /** The operator views' part (server/me/ops.js): database only, no provider or file. */
