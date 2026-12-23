@@ -40,6 +40,9 @@ stub('server/db/database', {
     run: async (sql, params) => { runs.push([sql.replace(/\s+/g, ' ').trim(), params]); return { changes: 1 }; },
     get: async (sql, params) => (params && byId[params[0]]) || fresh,
     all: async () => rows,
+    // As in database.js: a write and its object projection in one transaction (objects/model, stood in for below).
+    // The publish step sets the recording's audio-only fact aside through it before it replaces the bytes.
+    withObject: async (kind, ids, write) => await require('../server/objects/model').withObject(kind, ids, write),
 });
 stub('server/objects/model', { withObject: async (kind, id, fn) => await fn() });
 const storageCalls = [];
@@ -150,8 +153,14 @@ function serve(file) {
         fresh = { id: 31, local: hotFile };
         byId[31] = fresh;
         heads['vods/31.mp4'] = { size: fs.statSync(FRAG).size };
+        runs.length = 0;
         out = await job._checkLayout({ id: 31, storage_provider: 'b2', storage_key: 'vods/31.mp4', duration_seconds: 6 });
         assert.deepStrictEqual([out.status, out.published], ['remuxed', 'published']);
+        // The video bytes replace the old ones only after the audio-only fact was set aside and the replacement marked;
+        // the mark is cleared after them.
+        const marks = runs.map(([sql]) => sql).filter((sql) => /bytes_replacing_since/.test(sql));
+        assert.deepStrictEqual(marks, ['UPDATE vods SET audio_only = FALSE, bytes_replacing_since = ? WHERE id = ?',
+            'UPDATE vods SET bytes_replacing_since = NULL WHERE id = ? AND bytes_replacing_since IS NOT NULL'], JSON.stringify(runs));
         assert.deepStrictEqual(storageCalls, [['moveToHot', 31], ['moveToCold', 31]], 'brought here, repaired, put back');
         storageCalls.length = 0;
         const here = copy(FRAG, 'here.mp4');
