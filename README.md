@@ -48,8 +48,8 @@ without `DATABASE_URL`, development uses an embedded PGlite database in `data/pg
   export and deletion), OpenVibe.Live (`live.lineage.resolve`), OpenVibe.Events (the outbox relay and
   the account and revocation subscriptions)
 - Backblaze B2 and Cloudflare R2 (S3 API) when configured; `ffmpeg`/`ffprobe` on the host
-- `openvibe-contracts` v0.484.0, `openvibe-sdk` v0.227.0 (tokens, events outbox, usage readings, per-actor limits),
-  `openvibe-shared` v4.486.0, pinned by release tarball
+- `openvibe-contracts` v0.489.0, `openvibe-sdk` v0.237.0 (tokens, events outbox, usage readings, per-actor limits),
+  `openvibe-shared` v4.490.0, pinned by release tarball
 
 ## Capabilities
 
@@ -132,7 +132,7 @@ server/
                          storage.orphans.scan (monthly storage orphan report, service-wide, report only),
                          storage.move.cleanup (the alert for placement moves whose delete keeps failing, service-wide)
   client-ip.js           trust proxy = loopback; req.ip is the only client address
-(openvibe-shared v4.486.0, openvibe-contracts v0.484.0, openvibe-sdk v0.227.0: pinned release tarballs, installed by npm)
+(openvibe-shared v4.490.0, openvibe-contracts v0.489.0, openvibe-sdk v0.237.0: pinned release tarballs, installed by npm)
 scripts/smoke-test.sh    end-to-end smoke test (boots a temp instance)
 scripts/reconcile-objects.js / object-invariant.js / no-good-copy-report.js   object-model operator tools
 scripts/media-jobs.js     list jobs, run the size-invariant scan (dry run by default), approve/cancel proposals
@@ -141,6 +141,8 @@ scripts/vod-duration-reconcile.js   stored VOD durations vs the real files (dry 
 scripts/vods-orphans-report.js      read-only report on the B2 vods-orphans/ prefix (matches, sizes, recommendations);
                                     --storage: the whole storage against the database (files and keys no row names,
                                     copies that are not there, open multipart uploads), as the monthly job does
+scripts/broadcast-merge-dry-run.js  read-only 30-day broadcast merge dry run over verified media clocks (SELECT-only
+                                    report connection, private non-overwriting JSON report; merges nothing)
 ```
 
 ## Visitor sign-in
@@ -243,6 +245,7 @@ and in `scripts/smoke-test.sh`.
 |---|---|---|
 | POST | `/vods` | `{ title?, stream_id?, stream_key?, managed_stream_id?, user_id?, meta?, visibility?, clips_only? }` → `{ id }` |
 | POST | `/vods/:id/ingest/rtmp` | `{ rtmp_url }` → **202**; ffmpeg pulls the URL, lossless stream-copy → fragmented `.mp4`. Only allow-listed RTMP servers (`MEDIA_RTMP_PULL_ALLOW`, a list of `host:port` or `host:low-high`, default `127.0.0.1:1935,localhost:1935,[::1]:1935,127.0.0.1:19360-19399`: Live's RTMP server and OpenRestream's loopback play ports on this host) and a plain `rtmp[s]://host[:port]/path` shape (no user info, whitespace or backslash); anything else is **400** and starts nothing |
+| POST | `/vods/:id/ingest/mpegts` | `{ url, audio_url? }` → **202**, same guards and answers as RTMP. Media GETs the `http://` MPEG-TS stream itself (JSMPEG: MPEG-1 video + MP2 audio), follows no redirect, and pipes the bytes into ffmpeg, which never sees the URL: H.264 (`libx264` veryfast, CRF 21, even dimensions, a keyframe every 2 s) + AAC 128k in the same fragmented `.mp4`. `audio_url` is a second source with the sound alone; a source with no picture records as audio only. The recording ends when `url` ends or sends nothing for 15 s (`MEDIA_MPEGTS_IDLE_MS`). Only allow-listed sources (`MEDIA_MPEGTS_PULL_ALLOW`, default `127.0.0.1:9710-9899`: Live's JSMPEG relay ports) and a plain `http://host[:port]/path` shape (no user info, query or fragment); anything else is **400** and starts nothing. The path holds the stream key and is never logged. Ingest status says `kind: "mpegts"` |
 | POST | `/vods/:id/ingest/rtp/start` | `{ video: {payloadType, codec, clockRate, ssrc?, parameters?}, audio?: {…} }` → `{ videoPort, audioPort }` from UDP 12000-12199; point PlainRtpTransports at `127.0.0.1` (RTCP = port+1) |
 | POST | `/vods/:id/ingest/rtp/stop` | finalizes the recording |
 | GET | `/vods/:id/ingest` | whether this process records it now (`recording`, `row_recording`, `kind`, `since`, `bytes`, `file_age_ms`): after a restart the row still says recording while nothing does, so an app resumes at once |
@@ -570,7 +573,7 @@ aggregated and stay queued. The runbook is `docs/cutover-media-billing-readings.
 | `GET /p/:slug` | **301** to OpenVibe.Community, the canonical home for pastes since 2026-09-22 (every slug, found or not) |
 | `GET /p/:slug/raw` | **301** to Community's raw text |
 | `GET /p/:slug/screenshot` | 301 to a ready, nonprivate legacy screenshot or avatar object; otherwise 301 to Community |
-| `GET /t/:id` | thumbnail (id = filename), `noindex`. **`?w=` and/or `?fmt=`** answer a variant (Media Fabric F4, `server/thumbnails/variants.js`): the width snaps up to 64, 96, 160, 320, 480 or 640 (never wider than the source), the format is `webp` (the default), `avif` or `jpeg`, named in the URL and never negotiated (Cloudflare ignores `Vary`). Made on the first request and kept in a bounded cache (`THUMBNAIL_VARIANTS_PATH`, default `thumbnail-variants` beside the thumbnails; `MEDIA_THUMB_VARIANTS_MAX_BYTES` 512 MiB, least recently used dropped; `MEDIA_THUMB_VARIANTS_CONCURRENCY` 2). The key holds the source's modification time, so a rewritten live thumbnail gets a fresh variant. Same caching as the original; a busy cache answers the original with `max-age=60`; a bad `w` or `fmt` is a 400. A 640 px VOD thumbnail of about 24 KB is about 13 KB as a 480 px WebP |
+| `GET /t/:id` | thumbnail (id = filename), `noindex`. **`?w=` and/or `?fmt=`** answer a variant (Media Fabric F4, `server/thumbnails/variants.js`): the width snaps up to 64, 96, 160, 320, 480 or 640 (never wider than the source), the format is `webp` (the default), `avif` or `jpeg`, named in the URL and never negotiated (Cloudflare ignores `Vary`). Made on the first request and kept in a bounded cache (`THUMBNAIL_VARIANTS_PATH`, default `thumbnail-variants` beside the thumbnails; `MEDIA_THUMB_VARIANTS_MAX_BYTES` 512 MiB, least recently used dropped; `MEDIA_THUMB_VARIANTS_CONCURRENCY` 2). The key holds the source's modification time, so a rewritten live thumbnail gets a fresh variant. Same caching as the original; a busy cache answers the original with `max-age=60`; a bad `w` or `fmt` is a 400. A file that cannot be read just now (an I/O error, not a missing file) answers a `503` with `Retry-After: 30` and `no-store` instead of the blank pixel, and a regenerate request keeps the stored picture (`{ url, current: true, unverified: true }`) rather than replacing it. A 640 px VOD thumbnail of about 24 KB is about 13 KB as a 480 px WebP |
 | `GET /f/:key` | file with stored Content-Type + Range, `noindex` |
 | `GET /live/:sel/transcript.json` | **transcript + AI timeline API** — full audio-transcription log and AI overview timeline. `:sel` = slot id / slot slug → slot-scoped sessions; **`@username`** → user-scoped (all their slots, works while offline). Returns `{ live, current, sessions[] (each: ai_overview, transcript, duration…), streamer (overview + stream memories), user }`. `?limit=1..50` sessions (default 10), `?app=`. Cached **30s** (that's the rate limit), CORS-open. |
 | `GET /live/:sel/chat-insight.json` | **chat insight API** — a user's chat-related AI insight/timeline (`:sel` = `@username` or numeric user id): today-vs-alltime chat overviews, condensed memory, event timeline, plus their streamer overview + stream memories when they stream. Proxied from the app's public chat-AI API over loopback; cached **30s**, CORS-open. |
@@ -659,6 +662,9 @@ model current. Full reference: **[docs/object-model.md](docs/object-model.md)**.
   270 degrees; only its owner (the `X-OV-Subject` or app user it belongs to) may. The stored pixels are turned,
   the uploader's file is kept beside them as `<file>.original`, and every size follows because the variants are
   made from the stored file. Each turn is recorded with who and when in the object's `metadata.rotation_audit`.
+  A retry after a lost reply turns once: send an `Idempotency-Key`, or name the picture the click was made on with
+  `If-Match: "<content_hash>"` (or `expected_content_hash`): the same click again answers from its receipt, a click
+  on a picture that has turned since is 412 `media.rotate.stale`. A purge erases every generation file and receipt.
   A picture whose EXIF did not settle its orientation is marked `orientation_status: orientation unknown`;
   with the owner's detector on in OpenVibe.AI (`pics.orientation`; off by default) `server/images/ai-orientation.js`
   asks it about a 256 px copy and turns the picture only above the owner's confidence. `node
@@ -777,7 +783,7 @@ Reporting a vulnerability: [SECURITY.md](SECURITY.md). The rules the code keeps:
   `/metrics` answers direct loopback callers only; `/internal/events` deliveries are signed
   (`MEDIA_INBOUND_EVENTS_SECRET`).
 - **Egress.** Recording pulls only from allow-listed RTMP servers (`MEDIA_RTMP_PULL_ALLOW`,
-  `test/rtmp-allowlist.test.js`); avatar
+  `test/rtmp-allowlist.test.js`) and MPEG-TS sources (`MEDIA_MPEGTS_PULL_ALLOW`, `test/mpegts-ingest.test.js`); avatar
   ingestion fetches through the SSRF guard; other calls go to the configured Network, Live, Events, B2
   and R2 endpoints.
 - **Secrets.** `OV_OAUTH_CLIENT_SECRET`, `MEDIA_SIGNING_SECRET`, `MEDIA_SECRET`, `MEDIA_B2_*`, `MEDIA_R2_*`, `MEDIA_INBOUND_EVENTS_SECRET` and
@@ -803,7 +809,7 @@ Rollback: ovhost puts the previous sha back by itself when `/api/ready` does not
 restart; afterwards `sudo ovhost rollback media --to <sha>`.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.484.0
-- openvibe-sdk: v0.227.0
-- openvibe-shared: v4.486.0
+- openvibe-contracts: v0.489.0
+- openvibe-sdk: v0.237.0
+- openvibe-shared: v4.490.0
 <!-- versions:end -->

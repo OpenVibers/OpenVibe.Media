@@ -559,9 +559,33 @@ const express = require('express');
         fetchTranscripts: async (_appId, ids) => { calls.push({ appId: 'failing', ids }); return Object.fromEntries(ids.map((id) => [id, source(id)])); },
     });
     const callsBeforeFail = calls.length;
-    await assert.rejects(() => failClosed.get(sharedVodObj, { type: 'anonymous' }), (e) => e.status === 404, 'a sharing lookup error denies the transcript');
+    await assert.rejects(() => failClosed.get(sharedVodObj, { type: 'anonymous' }), (e) => e.status === 503 && e.code === 'transcript.unavailable', 'a sharing lookup error is a retryable unavailable error, not missing content');
     assert.ok(shareLookupCalls > 0);
     assert.strictEqual(calls.length, callsBeforeFail, 'a failed sharing lookup never queries the transcript source');
+
+    // Operational object-store failures are retryable too, never disguised as a confirmed missing object.
+    {
+        const downService = createTranscriptService({
+            database: db,
+            objectAccess: {
+                objectFor: async () => { throw new Error('object store unavailable'); },
+                allow: async () => true, owns: () => false, safe: () => true,
+            },
+            fetchTranscripts: async () => ({}),
+        });
+        await assert.rejects(() => downService.get(vodObj, { type: 'anonymous' }), (e) => e.status === 503 && e.code === 'transcript.unavailable',
+            'an access-helper database error is retryable');
+        const missingAccess = createTranscriptService({
+            database: { get: async () => { throw new Error('object row read unavailable'); }, all: async () => [] },
+            objectAccess: {
+                objectFor: async () => { throw Object.assign(new Error('missing'), { status: 404, code: 'resource.not_found' }); },
+                allow: async () => true, owns: () => false, safe: () => true,
+            },
+            fetchTranscripts: async () => ({}),
+        });
+        await assert.rejects(() => missingAccess.get(vodObj, { type: 'anonymous' }), (e) => e.status === 503 && e.code === 'transcript.unavailable',
+            'an object-row database error is retryable');
+    }
 
     // Joined parts keep their immutable object id and playable bounds: a part duration edit during the read invalidates
     // the stale captions instead of returning them.
@@ -618,7 +642,9 @@ const express = require('express');
                         ? { object_id: oid, segments: [{ start: 1, end: 3, text: 'Owner private words.' }], events: [] }
                         : mode === 'wrong'
                             ? { object_id: vodObj, segments: [{ start: 1, end: 3, text: 'Wrong object words.' }], events: [] }
-                            : { object_id: oid, segments: [{ start: 25, end: 30, text: 'Out of bounds words.' }], events: [] };
+                            : mode === 'malformed'
+                                ? { object_id: oid, segments: 'not-an-array', events: [] }
+                                : { object_id: oid, segments: [{ start: 25, end: 30, text: 'Out of bounds words.' }], events: [] };
                 }
             }
             res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'private, no-store' });
@@ -637,6 +663,8 @@ const express = require('express');
             await assert.rejects(() => realUpstream.get(privObj, { type: 'user', subject: OWNER }, { authorization: 'Bearer owner-token' }), (e) => e.status === 503, 'a response for another object id is refused');
             mode = 'bounds';
             await assert.rejects(() => realUpstream.get(privObj, { type: 'user', subject: OWNER }, { authorization: 'Bearer owner-token' }), (e) => e.status === 503, 'segments outside the physical part bounds are refused');
+            mode = 'malformed';
+            await assert.rejects(() => realUpstream.get(privObj, { type: 'user', subject: OWNER }, { authorization: 'Bearer owner-token' }), (e) => e.status === 503, 'a malformed upstream transcript success is refused as unavailable, not read as missing content');
             // 200-part recordings are fetched in batches of at most 50 ids (Live's batch cap) and merged; every part's
             // immutable object id and bounds are verified.
             const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';

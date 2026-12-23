@@ -448,6 +448,15 @@ function createBroadcastAuthority({
         const reason = expiry ? 'grace_expired' : 'creator_end';
         return await operation(req, expiry ? 'expire' : 'end', [], async (t, row, now, op) => {
             if (row.state === 'ended') {
+                // An explicit creator End arriving after a grace expiry (e.g. a late click or retry after the
+                // background expire) preserves that intentional End in end_reason while keeping the original
+                // lifecycle ended_at; expire after an explicit End still returns the stored row unchanged.
+                if (!expiry && row.end_reason !== 'creator_end') {
+                    const upgraded = await query(t, `UPDATE media_broadcasts SET revision=revision+1,end_reason='creator_end',changed_at=?
+                        WHERE object_id=? RETURNING *`, iso(now), req.objectId);
+                    await emit('ended', upgraded, op, { reason: 'creator_end' });
+                    return checkContract('media.broadcast-write-result@1', { broadcast: await snapshot(t, upgraded), new_object_id: null });
+                }
                 return checkContract('media.broadcast-write-result@1', { broadcast: await snapshot(t, row), new_object_id: null });
             }
             if (expiry && (row.state !== 'interrupted' || at(row.rejoin_until_at) > now)) conflict('Broadcast grace has not expired');
