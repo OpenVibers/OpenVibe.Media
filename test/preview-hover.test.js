@@ -7,6 +7,7 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 const { spawnSync } = require('child_process');
 
 (async () => {
@@ -22,6 +23,9 @@ const { spawnSync } = require('child_process');
     const previewJob = require('../server/jobs/preview');
     const thumbService = require('../server/thumbnails/thumbnail-service');
     const previewService = require('../server/thumbnails/preview-service');
+    const model = require('../server/objects/model');
+    const events = require('../server/events');
+    const contracts = require('openvibe-contracts');
     const hasFfmpeg = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0;
 
     // ── The seek ladder and the range parser, no ffmpeg needed ──
@@ -43,7 +47,11 @@ const { spawnSync } = require('child_process');
     const VIDEO = path.join(process.env.VOD_PATH, 'bright.mp4');
     const LEADER = path.join(process.env.VOD_PATH, 'black-leader.mp4');
     if (hasFfmpeg) {
-        assert.strictEqual(spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=duration=8:size=320x180:rate=15',
+        // A moving test pattern cuts to a solid colour halfway: a real cut the scene scan can report.
+        assert.strictEqual(spawnSync('ffmpeg', ['-v', 'error', '-y',
+            '-f', 'lavfi', '-i', 'testsrc=duration=4:size=320x180:rate=15',
+            '-f', 'lavfi', '-i', 'color=c=blue:s=320x180:d=4:r=15',
+            '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0[v]', '-map', '[v]',
             '-c:v', 'libx264', '-pix_fmt', 'yuv420p', VIDEO], { stdio: 'ignore' }).status, 0);
         // Two seconds of black, then six seconds of moving test pattern: the first seek candidate is black.
         assert.strictEqual(spawnSync('ffmpeg', ['-v', 'error', '-y',
@@ -71,6 +79,11 @@ const { spawnSync } = require('child_process');
 
     const old = await insertVod({ title: 'old', created_at: new Date(Date.now() - 30 * 86400000).toISOString() });
     const recent = await insertVod({ title: 'recent' });
+    const objectId = await model.createObject({ app_id: 'live', kind: 'asset', visibility: 'public', lifecycle_status: 'ready',
+        mime_type: 'video/mp4', size_bytes: 4096, content_hash: crypto.createHash('sha256').update('preview-hover-fixture').digest('hex'),
+        canonical_provider: 'local', canonical_key: '/tmp/preview-hover-fixture.mp4' });
+    await db.run('UPDATE vods SET object_id = ? WHERE id = ?', [objectId, recent]);
+    events.init({ eventsUrl: 'http://127.0.0.1:1', clientSecret: 's', networkUrl: 'http://127.0.0.1:1', intervalMs: 3600000, fetchImpl: async () => { throw new Error('off'); } });
     const audioOnly = await insertVod({ title: 'audio', audio: true });
     const privateVod = await insertVod({ title: 'private', isPublic: false });
     const clip = await insertClip({ title: 'recent clip', vodId: recent });
@@ -105,11 +118,47 @@ const { spawnSync } = require('child_process');
     const row = await db.get('SELECT preview_url, preview_webm_url FROM vods WHERE id = ?', [recent]);
     assert.strictEqual(row.preview_url, out.preview_url, 'the row names the MP4');
     assert.strictEqual(row.preview_webm_url, out.preview_webm_url, 'and the WebM');
+    const sceneEvents = async () => (await db.all('SELECT envelope FROM event_outbox ORDER BY id')).map((r) => typeof r.envelope === 'string' ? JSON.parse(r.envelope) : r.envelope).filter((e) => e.event_type === 'media.frame.scene');
+    const firstScenes = await sceneEvents();
+    assert.strictEqual(firstScenes.length, 1, 'the preview job commits one media.frame.scene outbox event');
+    const sceneEnv = firstScenes[0];
+    assert.strictEqual(sceneEnv.subject.id, objectId);
+    assert.strictEqual(sceneEnv.payload.object_id, objectId);
+    assert.strictEqual(sceneEnv.payload.id, `preview_vod_${recent}`);
+    assert.ok(Number.isInteger(sceneEnv.payload.at_ms) && sceneEnv.payload.at_ms >= 0 && sceneEnv.payload.at_ms <= 8000, 'elapsed scan offset, not job time');
+    assert.ok(!('at' in sceneEnv.payload), 'the job run time is not part of the contract payload');
+    assert.ok(sceneEnv.payload.score > 0 && sceneEnv.payload.score <= 1);
+    assert.ok(contracts.validate('media.frame.scene@1', sceneEnv.payload).valid);
 
-    // A second run replaces the pair and removes the old files.
+    // A second run replaces the pair and removes the old files, without duplicating the scene moment.
     const again = await previewJob.spec.run({ app_id: 'live', params: { kind: 'vod', id: recent } }, {});
     assert.notStrictEqual(again.preview_url, out.preview_url, 'a new picture gets new names');
     assert.ok(!fs.existsSync(path.join(previewService.PREVIEW_DIR, path.basename(out.preview_url))), 'the old pair is removed');
+    assert.strictEqual((await sceneEvents()).length, 1, 'a re-run of the same moment does not enqueue a second event');
+
+    // A recording made private while ffmpeg runs is rechecked in the publishing transaction: no row update, no scene event.
+    const originalGetVod = db.getVodById;
+    for (const [label, onSecond] of [
+        ['private', (fresh) => ({ ...fresh, visibility: 'private', is_public: 0 })],
+        ['deleted', () => null],
+    ]) {
+        let lookups = 0;
+        db.getVodById = async function (idArg, appArg) {
+            const fresh = await originalGetVod.call(db, idArg, appArg);
+            lookups++;
+            if (lookups === 2 && Number(idArg) === recent) return onSecond(fresh);
+            return fresh;
+        };
+        let raced;
+        try {
+            raced = await previewJob.spec.run({ app_id: 'live', params: { kind: 'vod', id: recent } }, {});
+        } finally {
+            db.getVodById = originalGetVod;
+        }
+        assert.strictEqual(raced.preview_url, null, `${label} during encoding: no new preview URL published`);
+        assert.strictEqual((await sceneEvents()).length, 1, `${label} during encoding: no new scene event`);
+        assert.strictEqual((await db.get('SELECT preview_url FROM vods WHERE id = ?', [recent])).preview_url, again.preview_url, `${label} during encoding: old row untouched`);
+    }
 
     // ── A black first frame is skipped: the picture comes from later in the file ──
     const leader = await insertVod({ title: 'black leader', file: LEADER, duration: 8 });
@@ -118,5 +167,6 @@ const { spawnSync } = require('child_process');
     assert.strictEqual(await thumbService.frameIsBlack(path.join(thumbService.THUMB_DIR, path.basename(made))), false,
         'the thumbnail is not the black leader');
 
+    events._reset();
     console.log('preview-hover: all checks passed');
 })().catch((e) => { console.error(e); process.exit(1); });
