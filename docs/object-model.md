@@ -620,7 +620,10 @@ that only moved to B2/R2 keeps it. Test: `test/content-hash.test.js`.
 **No good copy.** A ready object has *no good copy* when none of its locations is `present` or
 `pending` without a stale checksum (a recorded checksum that is not the object's sha256). The verify job
 marks such a copy `stale` in its detail, never counts it good, never re-uploads from it, and a copy it
-restores records the checksum of the bytes it got. This includes ready objects with no location row at all. They show up in three places:
+restores records the checksum of the bytes it got. Stale is what the row records, so a stale copy whose provider
+answers an error or is not configured is still no good copy. A local copy the job (or `reconcile-objects.js --verify
+--hash`) hashes to the object's sha256 records that sha256, and so does a copy `scripts/h15-repair.js` rebaselines,
+resizes or regenerates. This includes ready objects with no location row at all. They show up in three places:
 
 - `media_objects_no_good_copy` on `/metrics`, next to `media_verify_last_run_timestamp_seconds`.
 - The optional `object_copies` check in `/api/ready`. It is degraded while the count is above zero and never makes Media not-ready.

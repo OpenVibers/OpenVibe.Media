@@ -116,7 +116,11 @@ async function reconcile({ verify = false, hash = false, head = defaultHead, has
                 if (actual && actual !== obj.content_hash) {
                     state = 'corrupt';
                     issue('hash_mismatch', { object_id: obj.id, provider: 'local', expected: obj.content_hash, actual });
-                } else if (actual) proven.add(loc.id);
+                } else if (actual) {
+                    proven.add(loc.id);
+                    // Proven bytes: with --verify the copy records the object's sha256 instead of an older checksum.
+                    if (verify) await model.recordCopyChecksum(loc, actual);
+                }
             }
             effective.set(loc.id, state);
             await write(loc, state, st.size);

@@ -28,6 +28,7 @@ const crypto = require('crypto');
     const verify = require('../server/objects/verify-job');
     const copyReport = require('../server/objects/copy-report');
     const retire = require('../server/objects/retire');
+    const h15 = require('../server/objects/h15-repair');
 
     const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
     const OLD = Buffer.from('picture-before-turn'), NEW = Buffer.from('picture-after--turn');
@@ -110,6 +111,26 @@ const crypto = require('crypto');
     assert.deepStrictEqual(uploads, []);
     console.log('✅ verify job: stale copies are not good and not overwritten; a second run says the same');
 
+    // ── Stale is what the row records: a provider that answers 5xx, times out or is not configured here changes nothing ──
+    for (const [why, failing] of [['5xx', async () => { throw new Error('503 Service Unavailable'); }], ['not configured', async () => undefined]]) {
+        const r = await verify.verifyObject(await load(ids.onlyStale), { ...opts(), head: failing });
+        assert.deepStrictEqual([r.status, r.good_providers, r.locations[0].stale], ['no_good_copy', [], true], `HEAD ${why}: a stale copy is still no good copy`);
+    }
+    console.log('✅ verify job: a stale copy whose provider fails is still no good copy');
+
+    // ── A local copy the job hashed to the object's sha256 records it: the no-good-copy count and readiness agree ──
+    const provenRow = async () => await db.get("SELECT * FROM media_locations WHERE object_id = ? AND provider = 'local'", [ids.provenLocal]);
+    assert.strictEqual((await provenRow()).checksum, sha(NEW));
+    assert.ok(readiness.isVerifiedCopy(await load(ids.provenLocal), await provenRow()), 'readiness: the proven copy is verified');
+    assert.deepStrictEqual((await copyReport.listNoGoodCopy(db)).map(o => o.id), [ids.onlyStale], 'the proven copy is a good copy for the count too');
+    // …but only while the object still has those bytes: a turn committed while the job hashed wins.
+    const turning = await obj('turning', { canonical: 'local', locs: [{ provider: 'local', key: put('turning', NEW), state: 'present', checksum: sha(OLD) }] });
+    const seen = await load(turning);
+    await model.updateObject(turning, { content_hash: sha(Buffer.from('a third picture')) });
+    await verify.verifyObject(seen, opts());
+    assert.strictEqual((await db.get('SELECT checksum FROM media_locations WHERE object_id = ?', [turning])).checksum, sha(OLD), 'nothing recorded over a newer turn');
+    console.log('✅ verify job: a hashed local copy records the object sha256, unless the object changed meanwhile');
+
     // ── A re-upload from a good local copy records the new bytes' checksum, not the old one ──
     const restored = await verify.verifyObject(await load(ids.restore), opts());
     assert.strictEqual(restored.locations.find(l => l.provider === 'b2').stale, undefined, 'missing, so not stale');
@@ -121,8 +142,29 @@ const crypto = require('crypto');
     assert.ok(readiness.isVerifiedCopy(await load(ids.restore), await db.get("SELECT * FROM media_locations WHERE object_id = ? AND provider = 'b2'", [ids.restore])));
     console.log('✅ verify job: a restored copy carries the checksum of the bytes it got');
 
+    // ── The twin path: reconcile --verify --hash records a proven local copy's sha256 too ──
+    const byReconcile = await obj('by-reconcile', { canonical: 'local', locs: [{ provider: 'local', key: put('by-reconcile', NEW), state: 'present', checksum: sha(OLD) }] });
+    const rv = await reconcile({ head, hash: true, verify: true });
+    assert.ok(!rv.issues.stale_copy.items.some(i => i.object_id === byReconcile));
+    assert.strictEqual((await db.get('SELECT checksum FROM media_locations WHERE object_id = ?', [byReconcile])).checksum, sha(NEW));
+    assert.ok(!(await copyReport.listNoGoodCopy(db)).some(o => o.id === byReconcile));
+    console.log('✅ reconcile --verify --hash: a proven local copy records the object sha256');
+
+    // ── h15-repair regenerates a lost screenshot: its copy records the new frame's sha256, so it has a good copy ──
+    const shotFile = path.join(env.OBJECTS_PATH, 'live', 'ai-moment-vod7-30.jpg');
+    const shot = await model.createObject({ app_id: 'live', kind: 'screenshot', lifecycle_status: 'ready', visibility: 'private', size_bytes: OLD.length, content_hash: sha(OLD),
+        canonical_provider: 'local', mime_type: 'image/jpeg', metadata: {} });
+    await model.upsertLocation(shot, { provider: 'local', key: shotFile, state: 'missing', checksum: sha(OLD), size_bytes: OLD.length, verified: true });
+    const reportItem = async () => (await copyReport.buildReport(db, {})).objects.find(o => o.object_id === shot);
+    const step = h15.plan(await reportItem());
+    assert.strictEqual(step.action, 'regenerate');
+    fs.writeFileSync(shotFile, NEW);
+    assert.ok(!(await h15.apply(db.getDb(), step, { size: NEW.length, sha256: sha(NEW) })).skipped);
+    assert.strictEqual(await reportItem(), undefined, 'the regenerated screenshot has a good copy: no second h15 run calls it lost');
+    console.log('✅ h15-repair: a regenerated copy records the sha256 of its bytes');
+
     // ── Nothing was deleted ──
-    assert.strictEqual((await db.get('SELECT COUNT(*) AS n FROM media_locations')).n, 8);
+    assert.strictEqual((await db.get('SELECT COUNT(*) AS n FROM media_locations')).n, 11);
     assert.ok(fs.existsSync(path.join(env.OBJECTS_PATH, 'live', 'turned')));
 
     await db.close();

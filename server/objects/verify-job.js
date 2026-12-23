@@ -27,6 +27,7 @@ const crypto = require('crypto');
 const db = require('../db/database');
 const config = require('../config');
 const copyReport = require('./copy-report');
+const model = require('./model');
 const { virtualSql, checksumContradicts } = require('./readiness');
 
 const MB = 1024 * 1024;
@@ -79,6 +80,10 @@ async function verifyObject(obj, opts) {
     const locs = await db.all('SELECT * FROM media_locations WHERE object_id = ? ORDER BY id', [obj.id]);
     const results = [];
     let goodLocal = null, goodLocalSum = null;
+    // Stale is what the row records, not what a HEAD answers: a stale copy whose provider failed or is not configured
+    // here is still no good copy (and no reason to call the object unverifiable).
+    const STALE = 'stale: recorded checksum is not the object\'s sha256';
+    const markStale = (r, loc) => { if (r.state === 'present' && checksumContradicts(obj, loc)) { r.stale = true; r.note = r.note ? `${STALE}; ${r.note}` : STALE; } };
 
     for (const loc of locs) {
         const r = { provider: loc.provider, key: loc.key, before: loc.state, state: loc.state, size_bytes: null, note: null };
@@ -103,22 +108,24 @@ async function verifyObject(obj, opts) {
             }
             r.state = state;
             await writeState(loc, state, st.size);
-            if (state === 'present' && hashOk !== true && checksumContradicts(obj, loc)) { r.stale = true; r.note = 'stale: recorded checksum is not the object\'s sha256'; continue; }
+            // Hashed to the object's sha256: the copy is proven and records it, so the no-good-copy count and readiness agree.
+            if (hashOk === true) await model.recordCopyChecksum(loc, obj.content_hash);
+            else if (state === 'present') { markStale(r, loc); if (r.stale) continue; }
             if (state === 'present' && sizeOk && hashOk !== false) { goodLocal = loc; goodLocalSum = hashOk ? obj.content_hash : (loc.checksum || null); }
             continue;
         }
         // b2 / r2
         let h;
         try { h = await head(loc.provider, loc.key, loc.bucket); }
-        catch (err) { r.state = loc.state; r.note = `unverifiable: ${err.message}`; r.unverifiable = true; continue; }
-        if (h === undefined) { r.state = loc.state; r.note = 'unverifiable: provider not configured'; r.unverifiable = true; continue; }
+        catch (err) { r.state = loc.state; r.note = `unverifiable: ${err.message}`; r.unverifiable = true; markStale(r, loc); continue; }
+        if (h === undefined) { r.state = loc.state; r.note = 'unverifiable: provider not configured'; r.unverifiable = true; markStale(r, loc); continue; }
         if (!h) { r.state = 'missing'; await writeState(loc, 'missing', null); continue; }
         r.size_bytes = Number(h.size);
         const state = expected && Number(h.size) !== expected ? 'corrupt' : 'present';
         if (state === 'corrupt') r.note = `size ${h.size} ≠ expected ${expected}`;
         r.state = state;
         await writeState(loc, state, Number(h.size));
-        if (state === 'present' && checksumContradicts(obj, loc)) { r.stale = true; r.note = 'stale: recorded checksum is not the object\'s sha256'; }
+        markStale(r, loc);
     }
 
     // Restore missing (and, when allowed, corrupt) remote copies from a verified-good local copy.
@@ -147,7 +154,7 @@ async function verifyObject(obj, opts) {
     }
 
     const good = results.filter(x => x.state === 'present' && !x.stale).map(x => x.provider);
-    const unknown = results.some(x => x.unverifiable || x.state === 'pending');
+    const unknown = results.some(x => (x.unverifiable || x.state === 'pending') && !x.stale);
     const status = good.length ? 'good' : unknown ? 'unverifiable' : 'no_good_copy';
     return { status, good_providers: good, locations: results, reuploads };
 }
