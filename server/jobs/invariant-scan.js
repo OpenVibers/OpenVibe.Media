@@ -28,14 +28,24 @@ const queue = require('./queue');
 const MAX_PARTS = 1000;
 const SYSTEM = 'system:invariant.scan';
 
+/**
+ * The length an object's metadata declares, in seconds, or 0 when it is unknown. Metadata is the uploader's JSON, so
+ * only a number or a numeric string counts: an object, array or boolean is unknown (Number() of an object whose
+ * valueOf and toString are not functions throws, and Number([600]) is 600). A length is known only when it is a
+ * finite positive number: a declared "Infinity" (or "1e400") plans no parts a split can write, so it is unknown too,
+ * and the remux measures it.
+ */
+function declaredDuration(value) {
+    if (typeof value !== 'number' && typeof value !== 'string') return 0;
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
 /** What to propose for one violating object: { type, params }. */
 function planFor(obj, t = invariant.thresholds()) {
     const md = model.parseJson(obj.metadata, {});
     const size = Number(obj.size_bytes) || 0;
-    // A length is known only when it is a finite positive number: a declared "Infinity" (or "1e400") plans no parts
-    // a split can write, so it is unknown too, and the remux measures it.
-    const declared = Number(md.duration_seconds);
-    const duration = Number.isFinite(declared) && declared > 0 ? declared : 0;
+    const duration = declaredDuration(md.duration_seconds);
     const target = Math.max(1, t.targetBytes);
     const parts = Math.min(MAX_PARTS, Math.max(2, Math.ceil(size / target)));
     const base = { source_size_bytes: size, target_bytes: t.targetBytes, max_bytes: t.maxBytes, reason: 'public_object_too_large' };
@@ -110,5 +120,5 @@ function validate({ obj }) {
 
 module.exports = {
     spec: { lane: 'light', maxAttempts: 2, timeoutMs: 10 * 60 * 1000, needsObject: false, validate, run },
-    planFor, scanTenant, proposalKey,
+    planFor, declaredDuration, scanTenant, proposalKey,
 };

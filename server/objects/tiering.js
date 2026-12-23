@@ -900,23 +900,37 @@ async function oversizeBlocked(settings, { now = Date.now(), appId = null, limit
 }
 
 /**
- * The work that brings one oversize object under the bound. A split is counted as one only when the parts it would
- * really write fit: object.split runs ceil(duration / segment_seconds) parts, at most 1000 (../jobs/derive.js), so a
- * rounded-up segment length or the part cap can leave each part over maxBytes; such an object cannot be split under
- * the bound and is counted with the ones that cannot be split at all, with the part size it would get.
+ * The work that brings one oversize object under the bound. object.split cuts whole segments of segment_seconds from
+ * the start, ceil(duration / segment_seconds) of them, at most 1000 (../jobs/derive.js), and only the last one is
+ * shorter: so a part is estimated at the source's average rate over the longest segment, never over the part count
+ * (10 s of 3 MB in 4-second segments is 1.2/1.2/0.6 MB, not three of 1 MB). When the invariant plan's segment leaves
+ * that part over maxBytes, the longest shorter whole-second segment that fits is taken (4 s of 3 MB under 1 MB:
+ * four 1-second parts of 0.75 MB), as long as the job writes all of its parts. Only when no whole-second segment fits
+ * in 1000 parts is the object one that cannot be split under the bound, with the plan's parts and the size they get.
  */
 function oversizeWork(r, size, t, { planFor, isMediaObject, maxParts }) {
     if (!isMediaObject(r)) return { type: null, reason: 'not_media', note: 'not video or audio: it cannot be split or remuxed' };
     const plan = planFor(r, t);
     if (plan.type !== 'object.split') return { type: plan.type, parts: null, segment_seconds: null, target_bytes: t.targetBytes };
-    const seg = plan.params.segment_seconds;
-    const parts = Math.min(maxParts, Math.ceil(plan.params.source_duration_seconds / seg));
-    const partBytes = Math.ceil(size / parts);
-    if (partBytes > t.maxBytes) {
-        return { type: null, reason: 'parts_over_bound', parts, segment_seconds: seg, part_bytes: partBytes,
+    const duration = plan.params.source_duration_seconds;
+    const cut = (seg) => ({ segment_seconds: seg, parts: Math.ceil(duration / seg), part_bytes: Math.ceil(size * Math.min(seg, duration) / duration) });
+    const fits = (c) => c.part_bytes <= t.maxBytes && c.parts <= maxParts;
+    const planned = cut(plan.params.segment_seconds);
+    let chosen = fits(planned) ? planned : null;
+    if (!chosen) {
+        // The longest whole second that fits, from the rate (within one of the answer either way), checked on the cut.
+        for (let seg = Math.min(planned.segment_seconds - 1, Math.floor(t.maxBytes * duration / size) + 1); seg >= 1; seg--) {
+            const c = cut(seg);
+            if (c.part_bytes > t.maxBytes) continue;
+            if (fits(c)) chosen = c;
+            break;              // a shorter segment only adds parts
+        }
+    }
+    if (!chosen) {
+        return { type: null, reason: 'parts_over_bound', parts: Math.min(maxParts, planned.parts), segment_seconds: planned.segment_seconds, part_bytes: planned.part_bytes,
             note: 'a split cannot bring it under promoteMaxSizeMb: its parts would still be over the bound' };
     }
-    return { type: 'object.split', parts, segment_seconds: seg, target_bytes: t.targetBytes, part_bytes: partBytes };
+    return { type: 'object.split', parts: chosen.parts, segment_seconds: chosen.segment_seconds, target_bytes: t.targetBytes, part_bytes: chosen.part_bytes };
 }
 
 /** The operator views' part (server/me/ops.js): database only, no provider or file. */

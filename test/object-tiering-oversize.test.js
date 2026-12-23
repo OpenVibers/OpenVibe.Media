@@ -131,6 +131,49 @@ const path = require('path');
     assert.ok(html.includes('split: 0 · remux first: 2 · cannot split: 2') && !html.includes('split into 0 parts'), html);
     console.log('✅ length: a declared length that is not finite ("Infinity", "1e400") needs a remux first, not a split of no parts');
 
+    // ── 6. A part is sized by the longest segment the job cuts, and a shorter segment is tried before "cannot split" ──
+    // object.split cuts whole segments from the start and only the last is shorter. 3 MB under a 1 MB bound: 4 s plans
+    // 2-second segments (1.5 MB each) but four 1-second parts of 0.75 MB fit; 10 s plans 4-second segments, which cut
+    // 4/4/2 s (1.2/1.2/0.6 MB, not three of 1 MB), so 3-second segments are taken: 3/3/3/1 s, at most 0.9 MB.
+    const four = await addObject({ size: 3 * MB, duration: 4 }); await views(four, 900);
+    const ten = await addObject({ size: 3 * MB, duration: 10 }); await views(ten, 900);
+    r = await tiering.report();
+    const cuts = new Map(r.oversize_blocked.objects.map((o) => [o.object_id, o.work]));
+    const shape = (w) => [w.type, w.parts, w.segment_seconds, w.part_bytes];
+    assert.deepStrictEqual(shape(cuts.get(four)), ['object.split', 4, 1, Math.ceil(3 * MB / 4)], JSON.stringify(cuts.get(four)));
+    assert.deepStrictEqual(shape(cuts.get(ten)), ['object.split', 4, 3, Math.ceil(3 * MB * 3 / 10)], JSON.stringify(cuts.get(ten)));
+    for (const w of [cuts.get(four), cuts.get(ten)]) {
+        // What the worker writes with that segment (../jobs/derive.js runSplit): every part under the bound.
+        const lens = [];
+        const d = w === cuts.get(four) ? 4 : 10;
+        for (let i = 0; i < Math.min(1000, Math.ceil(d / w.segment_seconds)); i++) lens.push(Math.min(w.segment_seconds, d - i * w.segment_seconds));
+        assert.ok(lens.every((len) => 3 * MB * len / d <= MB) && lens.reduce((a, b) => a + b, 0) === d, JSON.stringify(lens));
+    }
+    assert.deepStrictEqual(r.oversize_blocked.by_work, { 'object.split': 2, 'object.remux': 2, none: 2 }, JSON.stringify(r.oversize_blocked.by_work));
+    console.log('✅ split: parts sized by the longest segment, and a shorter whole-second segment that fits is taken before "cannot split"');
+
+    // ── 7. A declared length of the wrong type is unknown: no 500, remux first ──
+    // Upload metadata is any JSON: Number() of {"valueOf":1,"toString":1} throws, and Number([600]) is 600. One such
+    // row must not take down the report (or /me/ops), and neither is a length to plan a split from.
+    const odd = [];
+    for (const d of [{ valueOf: 1, toString: 1 }, [600], true, { n: 600 }]) {
+        const id = await model.createObject({ app_id: 'live', namespace: 'live', kind: 'vod', visibility: 'public', lifecycle_status: 'ready', mime_type: 'video/mp4',
+            size_bytes: 3 * MB, canonical_provider: 'local', metadata: { filename: 'x.mp4', duration_seconds: d } });
+        await views(id, 900);
+        odd.push(id);
+    }
+    r = await tiering.report();
+    assert.deepStrictEqual(r.oversize_blocked.by_work, { 'object.split': 2, 'object.remux': 6, none: 2 }, JSON.stringify(r.oversize_blocked.by_work));
+    for (const id of odd) {
+        assert.strictEqual(r.oversize_blocked.objects.find((o) => o.object_id === id).work.type, 'object.remux');
+        assert.strictEqual(planFor(await model.getObject(id)).type, 'object.remux', 'the invariant scan plans a remux too');
+    }
+    const { declaredDuration } = require('../server/jobs/invariant-scan');
+    assert.deepStrictEqual([600, '600', ' 12.5 ', '', 'x', 0, -5, null, undefined].map(declaredDuration), [600, 600, 12.5, 0, 0, 0, 0, 0, 0]);
+    html = pages.renderOps({ person, report: await require('../server/me/ops').report({}), canRecompute: false });
+    assert.ok(html.includes('split: 2 · remux first: 6 · cannot split: 2'), html);
+    console.log('✅ length: a declared length that is not a number or numeric string is unknown, and the report still answers');
+
     fs.rmSync(tmp, { recursive: true, force: true });
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });
