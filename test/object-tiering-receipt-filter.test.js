@@ -107,6 +107,30 @@ const http = require('http');
     assert.ok(r.body.decisions.recent.length === 7 && r.body.decisions.recent.every((d) => tiering.RECEIPTS.includes(d.receipt)), 'the policy view labels its recent rows too');
     console.log('✅ the list and receipts24h classify alike; two calls at once agree; the policy view shows each receipt');
 
+    // ── 6. Rows the previous release wrote: a hold placed during the copy was error 'changed during the copy' ──
+    // (its reason says so); a removal during the copy has the same error and stays a plain refusal.
+    const legacy = async (objectId, reason) => await db.run(`INSERT INTO media_object_tier_decisions (decided_at, object_id, app_id, action, from_provider, to_provider, outcome, trigger, reason, error)
+            VALUES (ov_now_iso('-5 minutes'), ?, 'live', 'promote', 'local', 'r2', 'refused', 'sweep', ?, 'changed during the copy')`, [objectId, reason]);
+    const model = require('../server/objects/model');
+    const lateHold = await model.createObject({ app_id: 'live', namespace: 'live', kind: 'file', visibility: 'public', lifecycle_status: 'ready',
+        mime_type: 'application/octet-stream', size_bytes: 4096, content_hash: 'a'.repeat(64), canonical_provider: 'local', metadata: { filename: 'x.bin' } });
+    await legacy(lateHold, 'popular: 900 unique viewers in 7 days; refused: the object was put under a hold during the copy (the copy was removed)');
+    const removed = 'med_rf_removed';
+    await legacy(removed, 'popular: 900 unique viewers in 7 days; refused: the object was removed during the copy (the copy was removed)');
+    r = await call('/tiers/objects/decisions?receipt=held');
+    assert.deepStrictEqual(ids(r), [lateHold, heldDemote, heldPromote], "the previous release's late hold lists as held");
+    r = await call('/tiers/objects/decisions?receipt=refused');
+    assert.deepStrictEqual(ids(r), [removed, otherRefusal], 'a removal during the copy stays a refusal');
+    const counts2 = await tiering.receipts24h({ appId: 'live' });
+    assert.deepStrictEqual([counts2.promote.held, counts2.promote.refused], [2, 2], JSON.stringify(counts2.promote));
+    // The sweep logs one refusal of each kind a day: the old late-hold row is a hold's, so another refusal of that
+    // object the same day is still logged (its canonical copy is not on record) and lists as refused.
+    const refusedNow = await tiering.promote(lateHold, { trigger: 'sweep', reason: 'popular' });
+    assert.deepStrictEqual([refusedNow.outcome, refusedNow.repeat, refusedNow.error], ['refused', false, 'no canonical copy on record'], JSON.stringify(refusedNow));
+    r = await call(`/tiers/objects/decisions?object_id=${lateHold}`);
+    assert.deepStrictEqual(r.body.decisions.map((d) => d.receipt), ['refused', 'held'], JSON.stringify(r.body));
+    console.log("✅ the previous release's hold during the copy lists and counts as held; the next other refusal is still logged");
+
     server.close();
     fs.rmSync(tmp, { recursive: true, force: true });
     process.exit(0);

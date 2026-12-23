@@ -67,8 +67,13 @@ const OUTCOMES = ['done', 'already', 'refused', 'failed', 'dry_run'];
 // Receipts (plan new 118): each decision row is one of these, so a held move, a proposal and an applied move never
 // share a count. held = refused with error 'held' (a hold froze placement); refused = every other refusal.
 const RECEIPTS = ['decided', 'applied', 'already', 'held', 'refused', 'failed'];
-// The one place a row's receipt is decided: receipts24h counts by it and listDecisions filters and labels by it.
-const RECEIPT_SQL = `(CASE WHEN outcome = 'refused' AND COALESCE(error, '') = 'held' THEN 'held'
+// The one place a row's receipt is decided: receipts24h counts by it, listDecisions filters and labels by it, and
+// loggedToday tells a hold's refusal from the others by it. A hold placed during the copy was logged by releases
+// before plan new 118 as error 'changed during the copy' with the reason '… put under a hold during the copy …'
+// (a removal or delete during the copy has the same error and another reason); such a row is held too.
+const HELD_SQL = `(outcome = 'refused' AND (COALESCE(error, '') = 'held'
+    OR (COALESCE(error, '') = 'changed during the copy' AND COALESCE(reason, '') LIKE '%put under a hold during the copy%')))`;
+const RECEIPT_SQL = `(CASE WHEN ${HELD_SQL} THEN 'held'
     WHEN outcome = 'dry_run' THEN 'decided' WHEN outcome = 'done' THEN 'applied' ELSE outcome END)`;
 const DAY_MS = 864e5;
 const MONTH_DAYS = 30;               // value.js prices a month
@@ -276,11 +281,11 @@ async function recordDecision({ obj, action, from, to, outcome, trigger, reason,
 
 /**
  * The sweep logged the same outcome for this object and action within the last day. A refusal repeats only one
- * of its own kind, a hold's (error 'held') or any other: a hold placed after another refusal that day is logged,
+ * of its own kind, a hold's (HELD_SQL) or any other: a hold placed after another refusal that day is logged,
  * so the receipts count it as held, not among the refusals.
  */
 async function loggedToday(objectId, action, outcome, held = false) {
-    const kind = outcome === 'refused' ? ` AND (COALESCE(error, '') = 'held') = ${held ? 'TRUE' : 'FALSE'}` : '';
+    const kind = outcome === 'refused' ? ` AND ${HELD_SQL} = ${held ? 'TRUE' : 'FALSE'}` : '';
     return !!await db.get(`SELECT 1 AS x FROM media_object_tier_decisions WHERE object_id = ? AND action = ? AND outcome = ? AND trigger = 'sweep'
                      AND decided_at >= ov_now_iso('-1 day')${kind} LIMIT 1`, [objectId, action, outcome]);
 }
