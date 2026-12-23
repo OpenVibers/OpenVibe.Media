@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A review queue for Network's review inbox (2026-12-22).** Images held by the unsafe-image review had no list a
+  person could read, so Network's review inbox could not show them beside the publications. `GET
+  /api/v1/review-queue` answers the pending and hidden images, oldest first, to staff holding
+  `staff.content.moderate`: ids, tenant, type, state and the reason in words, never the image, a URL, a file name or
+  the owner. It is read-only: Vision's operator route still decides. Quarantines stay with Vision's operator report.
+
 - **MPEG-TS (JSMPEG) streams can be recorded (2026-12-22).** A JSMPEG stream had no VOD, no clips and no transcript,
   because Media had no MPEG-TS ingest. `POST /api/v1/:app/vods/:id/ingest/mpegts { url, audio_url? }` answers 202 like
   `/ingest/rtmp`. Media GETs the allow-listed `http://` source itself (`MEDIA_MPEGTS_PULL_ALLOW`, default

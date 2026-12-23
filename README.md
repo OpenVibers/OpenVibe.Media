@@ -636,6 +636,14 @@ event. `GET /:id` includes `review: { category, status, report_id, hold_id, revi
 `public_url` is null for a hidden, quarantined or pending object. Rows uploaded before this migration have NULL review
 fields and keep serving as they did. Tests: `test/object-review.test.js`.
 
+`GET /api/v1/review-queue` lists what waits for a person, for OpenVibe.Network's review inbox: `pending` and `hidden`
+images that still exist, oldest wait first, as `{ site: 'media', items, counts: { pending, hidden }, more }`. Each item
+is `{ site, kind: 'media_image', id, app, title, state, createdAt, reasons, review: { decided_by, path } }`, with no
+URL, file name, owner or note. A person's Network token for openvibe.media holding `staff.content.moderate` reads it
+(401 signed out or not a person, 403 `review.forbidden` without the capability). It decides nothing: `review.path`
+is the `review-decision` route above, which only Vision's operator token may call. A quarantine (`minor_sexual`) is
+never listed; it is Vision's operator report. Tests: `test/review-queue.test.js`.
+
 ## S3 surface and zones
 
 Media answers a subset of S3 at `https://s3.openvibe.media` (ADR-031; DNS-only since 2026-10-21, so an object may be larger than Cloudflare's 100 MB; `https://s3.openvibe.network` is the same surface behind Cloudflare). Each bucket is a zone of a project environment, and zones are managed by OpenVibe.Zone. Media issues and verifies the `ovk_` access keys, and every object stays an ordinary Media object.
