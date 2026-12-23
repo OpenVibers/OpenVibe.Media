@@ -112,10 +112,18 @@ async function apply(vod, choice, { go, stay, mine, known, userId }) {
                     if (!choice[kind]) continue;
                     if (!mine(c)) { out[kind] = 'kept_not_yours'; notDone++; continue; }
                     if (c._held) { out[kind] = 'kept_held'; notDone++; continue; }   // a held item is not changed at all
-                    // Asked of the row as it is now, not of the plan's copy: text written since then goes too.
+                    // Asked of the row as it is now, not of the plan's copy: text written since then goes too. The hold is
+                    // asked in the same statement: no trigger guards an UPDATE, and a hold placed after the plan (or one
+                    // the plan's lookup failed to see) keeps the text.
                     const r = await objects.withObject('clip', c.id, async () => await db.run(
-                        `UPDATE clips SET ${cols} WHERE id = ? AND vod_id = ? AND app_id = ? AND ${col} IS NOT NULL${own}`, [c.id, vod.id, vod.app_id, ...ownArgs]));
-                    out[kind] = r.changes ? 'removed' : 'none';
+                        `UPDATE clips SET ${cols} WHERE id = ? AND vod_id = ? AND app_id = ? AND ${col} IS NOT NULL${own} AND NOT ${db.heldSql('clips.object_id')}`,
+                        [c.id, vod.id, vod.app_id, ...ownArgs]));
+                    if (r.changes) { out[kind] = 'removed'; continue; }
+                    // Not cleared: say why, from the row as it is now.
+                    const now = await db.get(`SELECT user_id, ${col} AS text, ${db.heldSql('clips.object_id')} AS held FROM clips WHERE id = ?`, [c.id]);
+                    const theirs = userId != null && !(now && now.user_id != null && String(now.user_id) === userId);
+                    out[kind] = !now || now.text == null ? 'none' : theirs ? 'kept_not_yours' : now.held ? 'kept_held' : 'none';
+                    if (out[kind] !== 'none') notDone++;
                 }
                 clips.push(out);
             }

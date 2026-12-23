@@ -174,6 +174,46 @@ const http = require('http');
     assert.ok(await clip(81), 'and its chosen clip was not removed by it');
     console.log('✅ a clip cut, a hold placed or the VOD deleted after the plan stops the delete with nothing changed');
 
+    // ── A hold placed on a clip that stays, after the plan: its text is not cleared (no trigger guards an UPDATE) ──
+    await insVod(9);
+    await insClip(91, 9, { transcript: 'evidence', overview: 'o' });
+    await insClip(92, 9, { userId: 7, transcript: 'given away' });
+    const text = related.parse({ body: { also_delete: ['transcript', 'analysis'] }, query: {} }).choice;
+    p = await related.plan({ authType: 'user', userId: '7' }, await vod(9), text);
+    await model.placeHold({ object_id: (await clip(91)).object_id, kind: 'evidence', reason: 'test' });
+    await db.run('UPDATE clips SET user_id = 8 WHERE id = 92');
+    const done = await related.apply(await vod(9), text, p);
+    assert.deepStrictEqual(done.related.clips, [
+        { id: 91, result: 'kept', transcript: 'kept_held', analysis: 'kept_held' },
+        { id: 92, result: 'kept', transcript: 'kept_not_yours', analysis: 'none' },
+    ]);
+    assert.strictEqual(done.notDone, 3);
+    const c91 = await clip(91);
+    assert.deepStrictEqual([c91.ai_transcript, c91.ai_overview], ['evidence', 'o'], 'a clip held after the plan keeps its text');
+    assert.strictEqual((await clip(92)).ai_transcript, 'given away');
+    console.log('✅ a hold placed on a kept clip after the plan keeps its text, and the answer says why');
+
+    // ── A refused delete leaves a recording running; a committed one stops it ──
+    const recorder = require('../server/vod/recorder');
+    const { isRecording, stopRecording } = recorder;
+    const stopped = [];
+    recorder.isRecording = () => true;
+    recorder.stopRecording = (id) => { stopped.push(Number(id)); return true; };
+    try {
+        await insVod(10);
+        await insClip(101, 10);
+        const realPlan = related.plan;
+        related.plan = async (...a) => { const out = await realPlan(...a); await insClip(102, 10); return out; };   // a viewer clips the live recording
+        try { r = await call('DELETE', '/api/v1/live/vods/10', { also_delete: ['clips'] }); } finally { related.plan = realPlan; }
+        assert.deepStrictEqual([r.status, r.body.code], [409, 'media.delete.related_changed']);
+        assert.ok(await vod(10) && await clip(101) && await clip(102));
+        assert.deepStrictEqual(stopped, [], 'the 409 changed nothing: the recording goes on');
+        r = await call('DELETE', '/api/v1/live/vods/10', { also_delete: ['clips'] });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+        assert.deepStrictEqual(stopped, [10], 'the committed delete stops it');
+    } finally { Object.assign(recorder, { isRecording, stopRecording }); }
+    console.log('✅ a delete refused after the plan does not stop the recording; the one that commits does');
+
     server.close();
     await db.close();
     fs.rmSync(tmp, { recursive: true, force: true });

@@ -519,19 +519,24 @@ router.delete('/:id', tenantAuth({ verb: 'delete' }), async (req, res) => {
         const plan = asked && await related.plan(req, vod, asked.choice);
         if (plan && plan.refuse) return res.status(plan.refuse.status).json(plan.refuse.body);
 
-        if (recorder.isRecording(vod.id)) recorder.stopRecording(vod.id);
-        activeChunkUploads.delete(vod.id);
+        const stopIngest = () => {
+            if (recorder.isRecording(vod.id)) recorder.stopRecording(vod.id);
+            activeChunkUploads.delete(vod.id);
+        };
 
         if (plan) {
+            // A refusal below changes nothing, so the recording and its chunk uploads stop only once the delete committed.
             const done = await related.apply(vod, asked.choice, plan);
             if (!done) return res.status(404).json({ error: 'VOD not found' });   // a delete that ran at the same time won
             if (done.held) return res.status(409).json({ error: 'A chosen item is under a retention hold', code: 'media.object.held' });
             if (done.changed) return res.status(409).json({ error: 'A clip was cut from this VOD just now: look again before deleting', code: 'media.delete.related_changed' });
+            stopIngest();
             _removeVodBytes(vod);
             const left = done.notDone ? `; ${done.notDone} chosen item${done.notDone === 1 ? '' : 's'} kept (see related)` : '';
             return res.json({ message: `VOD deleted${left}`, related: done.related });
         }
 
+        stopIngest();
         _removeVodBytes(vod);
         await db.run('DELETE FROM vods WHERE id = ?', [vod.id]);   // its object is marked deleted by the row-delete trigger, same statement
         res.json({ message: 'VOD deleted' });
