@@ -23,6 +23,9 @@ const express = require('express');
         [704, 'emote', 'NoUploader', '', 'carol'],
         [705, 'emote', 'BothBad', '<b>x</b>', '<i>y</i>'],
         [706, 'sound', 'Horn', 'Bad Name!', 'goodchan'],
+        // Blanks, as POST /api/v1/:app/assets stores them: no name, not an empty one.
+        [707, 'emote', 'BlankUploader', '   ', 'dave'],
+        [708, 'emote', 'BlankChannel', 'erin', '   '],
     ];
     for (const [id, kind, name, username, channel] of rows) {
         await raw.prepare(`INSERT INTO assets (id, app_id, kind, name, file_path, mime, username, channel_username, created_at) OVERRIDING SYSTEM VALUE
@@ -60,6 +63,10 @@ const express = require('express');
                 'uploaded by unknown · channel <span data-ov-user="carol">@carol</span>', `${tab}: no uploader is "unknown"`);
             assert.strictEqual(desc(r.body, 'emote', 705),
                 'uploaded by &lt;b&gt;x&lt;/b&gt; · channel @&lt;i&gt;y&lt;/i&gt;', `${tab}: both invalid, escaped, unmarked`);
+            assert.strictEqual(desc(r.body, 'emote', 707),
+                'uploaded by unknown · channel <span data-ov-user="dave">@dave</span>', `${tab}: a blank uploader is "unknown"`);
+            assert.strictEqual(desc(r.body, 'emote', 708),
+                'uploaded by <span data-ov-user="erin">erin</span>', `${tab}: a blank channel is left out`);
             assert.ok(!r.body.includes('<b>x</b>') && !r.body.includes('<i>y</i>'), `${tab}: no name markup gets through`);
         }
         const s = await get('/?tab=sounds');

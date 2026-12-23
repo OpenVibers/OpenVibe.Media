@@ -71,7 +71,8 @@ function assetCard(a) {
         thumb: isEmote ? `${config.publicUrl}/a/${a.id}` : null,
         duration: !isEmote ? a.duration_seconds : null,
         text: `uploaded by ${a.username || 'unknown'}${channel ? ` · channel @${channel}` : ''}`,
-        names: { by: String(a.username || ''), channel: String(channel) },
+        // A name that is only blanks is no name: "unknown" for the uploader, no channel part (as before plan 185).
+        names: { by: String(a.username || '').trim() ? String(a.username) : '', channel: String(channel).trim() ? String(channel) : '' },
         view: `${config.publicUrl}/a/${a.id}`,
         ref: { service: 'media', kind: /^[a-z][a-z0-9_]{1,39}$/.test(String(a.kind || '')) ? a.kind : 'asset', id: String(a.id) },
         source: channel ? `${appUrl(a.app_id)}/@${encodeURIComponent(channel)}` : null,
