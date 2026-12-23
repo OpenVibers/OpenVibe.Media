@@ -110,7 +110,8 @@ function isolate(root, s3) {
         MEDIA_B2_ENDPOINT: s3.endpoint, MEDIA_B2_BUCKET: 'load-b2', MEDIA_B2_KEY_ID: 'load', MEDIA_B2_APP_KEY: 'load', MEDIA_B2_REGION: 'us-west-004',
         AWS_REQUEST_CHECKSUM_CALCULATION: 'WHEN_REQUIRED', AWS_RESPONSE_CHECKSUM_VALIDATION: 'WHEN_REQUIRED', AWS_MAX_ATTEMPTS: '1',
     });
-    for (const k of ['MEDIA_R2_ENDPOINT', 'MEDIA_R2_BUCKET', 'EVENTS_URL', 'MEDIA_HEADROOM_CMD']) delete process.env[k];
+    // Emptied, not deleted: config.js loads ./.env with dotenv, which puts a deleted key back from that file.
+    for (const k of ['MEDIA_R2_ENDPOINT', 'MEDIA_R2_BUCKET', 'EVENTS_URL', 'MEDIA_HEADROOM_CMD']) process.env[k] = '';
 }
 
 /**
@@ -248,6 +249,9 @@ if (require.main === module) {
     (async () => {
         let opts;
         try { opts = args(process.argv.slice(2)); } catch (err) { console.error(err.message); return process.exit(2); }
+        // config.js loads ./.env (dotenv) when it is first required: load it now, so a database, production or host
+        // command named there is refused like one in the environment, not found only after the checks.
+        require('dotenv').config({ quiet: true });
         const why = refusal();
         if (why) { console.error(`headroom-load: refused: ${why}`); return process.exit(2); }
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-headroom-load-'));

@@ -22,13 +22,26 @@ const SCRIPT = path.join(__dirname, '..', 'scripts', 'headroom-load.js');
         assert.strictEqual(r.code, 2, `${JSON.stringify(env)} → ${r.code} ${r.err}`);
         assert.match(r.err, /refused/);
     }
+    // The same named only in ./.env, which config.js loads with dotenv: still refused, before any database is opened.
+    const inDir = async (envFile, fn) => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-headroom-load-cwd-')), cwd = process.cwd();
+        fs.writeFileSync(path.join(dir, '.env'), envFile);
+        process.chdir(dir);
+        try { return await fn(); } finally { process.chdir(cwd); }
+    };
+    for (const envFile of ['DATABASE_URL=postgres://u:p@127.0.0.1:1/ov_media\n', 'NODE_ENV=production\n', 'MEDIA_HEADROOM_CMD=ovhost headroom --json\n']) {
+        const r = await inDir(envFile, () => runScript(SCRIPT, ['--window-ms', '100']));
+        assert.deepStrictEqual([r.code, /refused/.test(r.err)], [2, true], `.env ${envFile.trim()} → ${r.code} ${r.err}`);
+    }
     assert.strictEqual(require.cache[require.resolve('../server/config')], undefined, 'a refused run loads no server module');
     assert.strictEqual(load.refusal({}), null);
     console.log('✅ refuses DATABASE_URL, production and a real host command');
 
     // ── The run ──
     const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-headroom-load-test-')), 'run.json');
-    const r = await runScript(SCRIPT, ['--heavy', '3', '--light', '3', '--work-ms', '15', '--window-ms', '800', '--out', out]);
+    // Run beside a ./.env that names a real R2 bucket and Events: what isolate() takes away stays away.
+    const r = await inDir('MEDIA_R2_ENDPOINT=http://r2.invalid\nMEDIA_R2_BUCKET=real\nMEDIA_R2_ACCESS_KEY_ID=k\nMEDIA_R2_SECRET_ACCESS_KEY=s\nEVENTS_URL=http://events.invalid\n',
+        () => runScript(SCRIPT, ['--heavy', '3', '--light', '3', '--work-ms', '15', '--window-ms', '800', '--out', out]));
     const art = JSON.parse(fs.readFileSync(out, 'utf8'));
     assert.strictEqual(r.code, 0, `${r.out}\n${r.err}\n${JSON.stringify(art.failures)}`);
     assert.deepStrictEqual([art.verdict, art.failures], ['pass', []]);
@@ -76,6 +89,7 @@ const SCRIPT = path.join(__dirname, '..', 'scripts', 'headroom-load.js');
     // The run wrote only into its own temporary folders; a second run in a process whose config is already loaded
     // (with other folders) refuses instead of writing into them.
     assert.match(require('../server/config').vod.path, /ov-media-headroom-load-/);
+    assert.strictEqual(require('../server/vod/vod-storage').providerConfigured('r2'), false, 'R2 from ./.env came back');
     const again = await runScript(SCRIPT, ['--window-ms', '100']);
     assert.deepStrictEqual([again.code, /loaded before isolation/.test(again.err)], [2, true], again.err);
     console.log('✅ only its own temporary folders; refuses when the config was loaded first');
