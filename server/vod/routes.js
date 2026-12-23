@@ -13,7 +13,8 @@
  * GET    /:id                    VOD meta
  * GET    /                       list (?limit&offset&user_id&stream_id)
  * PUT    /:id                    update title/description/visibility
- * DELETE /:id                    delete everywhere (local + B2 + R2)
+ * DELETE /:id                    delete everywhere (local + B2 + R2); also_delete [clips|clip:<id>|transcript|analysis|thumbnails]
+ *                                removes only the related items the owner chose (related-delete.js) → { related }
  */
 'use strict';
 
@@ -495,25 +496,43 @@ router.put('/:id', tenantAuth({ verb: 'write' }), async (req, res) => {
     }
 });
 
+/** Delete a VOD's media everywhere (local + B2 + R2); the remote part runs in the background. */
+function _removeVodBytes(vod) {
+    if (!vod.file_path) return;
+    require('./vod-storage').deleteVodObjects(vod).catch((err) => {
+        console.warn(`[VOD] Object cleanup failed for VOD ${vod.id}:`, err.message);
+    });
+    tools.cleanupSeekableFile(vod.file_path);
+    try { if (vod.master_file_path && fs.existsSync(vod.master_file_path)) fs.unlinkSync(vod.master_file_path); } catch { /* */ }
+}
+
 // ── Delete ───────────────────────────────────────────────────
 router.delete('/:id', tenantAuth({ verb: 'delete' }), async (req, res) => {
     try {
         const vod = await _getVodForWrite(req, res);
         if (!vod) return;
+        // The related items the owner chose to remove too (related-delete.js); none named, none removed.
+        const related = require('./related-delete');
+        const asked = related.parse(req);
+        if (asked && asked.status) return res.status(asked.status).json(asked.body);
         if (await objects.isHeldRow(vod)) return res.status(409).json({ error: 'VOD is under a retention hold', code: 'media.object.held' });
+        const plan = asked && await related.plan(req, vod, asked.choice);
+        if (plan && plan.refuse) return res.status(plan.refuse.status).json(plan.refuse.body);
 
         if (recorder.isRecording(vod.id)) recorder.stopRecording(vod.id);
         activeChunkUploads.delete(vod.id);
 
-        // Delete media everywhere (local + B2 + R2)
-        if (vod.file_path) {
-            require('./vod-storage').deleteVodObjects(vod).catch((err) => {
-                console.warn(`[VOD] Object cleanup failed for VOD ${vod.id}:`, err.message);
-            });
-            tools.cleanupSeekableFile(vod.file_path);
-            try { if (vod.master_file_path && fs.existsSync(vod.master_file_path)) fs.unlinkSync(vod.master_file_path); } catch { /* */ }
+        if (plan) {
+            const done = await related.apply(vod, asked.choice, plan);
+            if (!done) return res.status(404).json({ error: 'VOD not found' });   // a delete that ran at the same time won
+            if (done.held) return res.status(409).json({ error: 'A chosen item is under a retention hold', code: 'media.object.held' });
+            if (done.changed) return res.status(409).json({ error: 'A clip was cut from this VOD just now: look again before deleting', code: 'media.delete.related_changed' });
+            _removeVodBytes(vod);
+            const left = done.notDone ? `; ${done.notDone} chosen item${done.notDone === 1 ? '' : 's'} kept (see related)` : '';
+            return res.json({ message: `VOD deleted${left}`, related: done.related });
         }
 
+        _removeVodBytes(vod);
         await db.run('DELETE FROM vods WHERE id = ?', [vod.id]);   // its object is marked deleted by the row-delete trigger, same statement
         res.json({ message: 'VOD deleted' });
     } catch (err) {

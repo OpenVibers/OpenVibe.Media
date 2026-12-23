@@ -689,6 +689,34 @@ router.put('/:id', tenantAuth({ verb: 'write' }), async (req, res) => {
     }
 });
 
+/**
+ * A clip's bytes: its local file, any offloaded B2/R2 object, and its own media_timeline rows. DELETE /clips/:id and a
+ * VOD delete that chose this clip (related-delete.js) both remove a clip this way.
+ */
+async function removeClipBytes(clip) {
+    // Delete the local file + any offloaded B2/R2 object (clips carry
+    // storage_provider/storage_key like VODs).
+    if (clip.file_path && fs.existsSync(clip.file_path)) {
+        try { fs.unlinkSync(clip.file_path); } catch { /* ignore */ }
+    }
+    if (clip.storage_provider && clip.storage_provider !== 'local' && clip.storage_key) {
+        require('./vod-storage').deleteVodObjects(clip).catch(err =>
+            console.warn(`[Clips] Remote object cleanup failed for clip ${clip.id}:`, err.message));
+    }
+    // The clip's own bytes are its media_timeline rows (F3.5/F3.6): remove them and the bytes only it names. A
+    // location another object's rows still name — a materialized clip's interior, the source's segments — is kept
+    // (timeline.removeObject, F3.4), so deleting a clip never deletes its source's bytes. Every clip object is
+    // asked, not only a `timeline` one: a materialized clip that got a file of its own keeps its provider 'local'
+    // while its rows are still there (removeObject returns early when it has none, so a normal file clip is a no-op).
+    if (clip.object_id) {
+        const tl = await require('../objects/timeline').removeObject(clip.object_id)
+            .catch(err => { console.warn(`[Clips] Timeline cleanup failed for clip ${clip.id}:`, err.message); return null; });
+        // A durable delete that failed keeps its rows (removeObject) so it is not lost; the clips row (and its
+        // object) go after this, and the hourly object sweep retries the rows for a projected object whose row is gone.
+        if (tl && tl.pending) console.warn(`[Clips] Clip ${clip.id}: ${tl.pending} timeline segment row(s) kept — their durable copy could not be deleted; the object sweep retries`);
+    }
+}
+
 // ── Delete ───────────────────────────────────────────────────
 router.delete('/:id', tenantAuth({ verb: 'delete' }), async (req, res) => {
     try {
@@ -696,28 +724,7 @@ router.delete('/:id', tenantAuth({ verb: 'delete' }), async (req, res) => {
         if (!clip) return;
         if (await objects.isHeldRow(clip)) return res.status(409).json({ error: 'Clip is under a retention hold', code: 'media.object.held' });
 
-        // Delete the local file + any offloaded B2/R2 object (clips carry
-        // storage_provider/storage_key like VODs).
-        if (clip.file_path && fs.existsSync(clip.file_path)) {
-            try { fs.unlinkSync(clip.file_path); } catch { /* ignore */ }
-        }
-        if (clip.storage_provider && clip.storage_provider !== 'local' && clip.storage_key) {
-            require('./vod-storage').deleteVodObjects(clip).catch(err =>
-                console.warn(`[Clips] Remote object cleanup failed for clip ${clip.id}:`, err.message));
-        }
-        // The clip's own bytes are its media_timeline rows (F3.5/F3.6): remove them and the bytes only it names. A
-        // location another object's rows still name — a materialized clip's interior, the source's segments — is kept
-        // (timeline.removeObject, F3.4), so deleting a clip never deletes its source's bytes. Every clip object is
-        // asked, not only a `timeline` one: a materialized clip that got a file of its own keeps its provider 'local'
-        // while its rows are still there (removeObject returns early when it has none, so a normal file clip is a no-op).
-        if (clip.object_id) {
-            const tl = await require('../objects/timeline').removeObject(clip.object_id)
-                .catch(err => { console.warn(`[Clips] Timeline cleanup failed for clip ${clip.id}:`, err.message); return null; });
-            // A durable delete that failed keeps its rows (removeObject) so it is not lost; the clips row (and its
-            // object) go below, and the hourly object sweep retries the rows for a projected object whose row is gone.
-            if (tl && tl.pending) console.warn(`[Clips] Clip ${clip.id}: ${tl.pending} timeline segment row(s) kept — their durable copy could not be deleted; the object sweep retries`);
-        }
-
+        await removeClipBytes(clip);
         await db.run('DELETE FROM clips WHERE id = ?', [clip.id]);   // its object is marked deleted by the row-delete trigger, same statement
         res.json({ message: 'Clip deleted' });
     } catch (err) {
@@ -727,4 +734,5 @@ router.delete('/:id', tenantAuth({ verb: 'delete' }), async (req, res) => {
 
 module.exports = router;
 module.exports.clipPublic = clipPublic;
+module.exports.removeClipBytes = removeClipBytes;
 module.exports.capVisibility = capVisibility;
