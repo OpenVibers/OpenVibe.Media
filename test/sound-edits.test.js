@@ -1,0 +1,172 @@
+'use strict';
+// Sounds after they are made (docs/sounds.md): PATCH a title, a visibility or a new recipe (a new version; the same edit
+// again is none; an edit from an old version is a conflict), GET /versions, DELETE (for good, renders too), the list of
+// sounds made from my own moments (?made_from=me, without who made them), and /withdraw by the owner of a quoted moment:
+// the sound stops playing at once, a signed address handed out before stops too, a restored source brings nothing back,
+// and a render that was running when it was taken back saves no file. Skipped without ffmpeg.
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+const { spawnSync } = require('child_process');
+
+(async () => {
+    if (spawnSync('ffmpeg', ['-version']).status !== 0 || spawnSync('ffprobe', ['-version']).status !== 0) { console.log('sound edits: skipped (ffmpeg not found)'); return; }
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-sound-edits-'));
+    const dir = (n) => { const d = path.join(tmp, n); fs.mkdirSync(d, { recursive: true }); return d; };
+    for (const [k, n] of [['VOD_PATH', 'vods'], ['CLIPS_PATH', 'clips'], ['FILES_PATH', 'files'], ['THUMBNAILS_PATH', 'thumbnails'], ['PASTES_PATH', 'pastes'], ['OBJECTS_PATH', 'objects']]) process.env[k] = dir(n);
+    process.env.MEDIA_JOBS_POLL_MS = '50';
+    process.env.MEDIA_INVARIANT_SCAN_HOURS = '0';
+    process.env.MEDIA_UPLOAD_MIN_FREE_MB = '0';
+    process.env.MEDIA_PUBLIC_URL = 'https://media.test';
+
+    const stub = http.createServer((req, res) => { req.resume(); req.on('end', () => { res.setHeader('Content-Type', 'application/json'); res.end(req.url === '/oauth/token' ? '{"access_token":"tok","token_type":"Bearer","expires_in":300}' : '{}'); }); });
+    await new Promise((r) => stub.listen(0, '127.0.0.1', r));
+    const stubUrl = `http://127.0.0.1:${stub.address().port}`;
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const waitFor = async (fn, ms = 60000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await fn()) return true; await sleep(50); } return false; };
+
+    const db = require('../server/db/database');
+    await db.upsertApp({ app_id: 'live', api_key: 'live-key' });
+    require('../server/events').init({ eventsUrl: stubUrl, clientSecret: 's', networkUrl: stubUrl, intervalMs: 60000 });
+    const model = require('../server/objects/model');
+    const queue = require('../server/jobs/queue');
+    const worker = require('../server/jobs/worker');
+    const render = require('../server/sounds/render');
+    const express = require('express');
+    const app = express();
+    app.use(express.json());
+    app.use('/api/v2/:app/sounds', require('../server/sounds/routes'));
+    app.use('/o', require('../server/objects/routes').publicRouter);
+    app.use(require('../server/sounds/routes').publicRouter);
+    const server = http.createServer(app);
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const api = `http://127.0.0.1:${server.address().port}`;
+    const call = async (method, p, { body, key, user = 5 } = {}) => {
+        const res = await fetch(api + p, { method, redirect: 'manual', body: body === undefined ? undefined : JSON.stringify(body),
+            headers: { authorization: 'Bearer live-key', 'content-type': 'application/json', 'x-ov-user-id': String(user), ...(key && { 'idempotency-key': key }) } });
+        return { status: res.status, headers: res.headers, body: await res.json().catch(() => null) };
+    };
+    const anon = async (url) => { const res = await fetch(url.startsWith('http') ? url.replace('https://media.test', api) : api + url, { redirect: 'manual' }); return { status: res.status, location: res.headers.get('location') }; };
+    await worker.start();
+
+    const mk = async (name, owner, visibility) => {
+        const f = path.join(process.env.VOD_PATH, name);
+        assert.strictEqual(spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=12', '-c:a', 'aac', f]).status, 0);
+        const id = await model.createObject({ app_id: 'live', owner_user_id: owner, lifecycle_status: 'ready', kind: 'file', visibility, mime_type: 'audio/mp4', size_bytes: fs.statSync(f).size });
+        await model.upsertLocation(id, { provider: 'local', key: f, state: 'present', size_bytes: fs.statSync(f).size, verified: true });
+        return id;
+    };
+    const mine = await mk('mine.m4a', 5, 'unlisted');     // the maker's own recording
+    const hers = await mk('hers.m4a', 6, 'public');       // user 6's, quoted by the maker
+    const recipe = (to) => ({ v: 1, parts: [{ src: mine, from_ms: 0, to_ms: 2000 }, { src: hers, from_ms: 1000, to_ms: to }] });
+    const ready = async (id) => {
+        let s = null;
+        assert.ok(await waitFor(async () => { s = (await call('GET', `/api/v2/live/sounds/${id}`)).body.sound; return s.status !== 'rendering'; }), 'the render finishes');
+        return s;
+    };
+    const versionsOf = async (id) => (await call('GET', `/api/v2/live/sounds/${id}/versions`)).body.versions.map((v) => [v.version, v.head, v.duration_ms]);
+
+    const made = await call('POST', '/api/v2/live/sounds', { key: 'k1', body: { title: 'Two voices', visibility: 'unlisted', recipe: recipe(3000) } });
+    assert.strictEqual(made.status, 202, JSON.stringify(made.body));
+    const snd = made.body.sound.id;
+    const v1 = await ready(snd);
+    assert.strictEqual(v1.status, 'ready', JSON.stringify(v1));
+    assert.deepStrictEqual(await versionsOf(snd), [[1, true, 4000]]);
+
+    // ── PATCH: the maker's only; the same recipe again is no new version; an edit from an old version is a conflict ──
+    assert.strictEqual((await call('PATCH', `/api/v2/live/sounds/${snd}`, { user: 6, body: { title: 'Mine now' } })).status, 404, "someone else's sound is missing to them");
+    assert.strictEqual((await call('PATCH', `/api/v2/live/sounds/${snd}`, { body: { colour: 'red' } })).status, 400);
+    const same = await call('PATCH', `/api/v2/live/sounds/${snd}`, { body: { recipe: recipe(3000) } });
+    assert.deepStrictEqual([same.status, same.body.changed, same.body.sound.version], [200, false, 1], 'the same recipe is no new version');
+    const edit = await call('PATCH', `/api/v2/live/sounds/${snd}`, { body: { recipe: recipe(4000), version: 1, title: 'Two voices, longer' } });
+    assert.deepStrictEqual([edit.status, edit.body.changed, edit.body.sound.version, edit.body.sound.duration_ms, edit.body.sound.title], [200, true, 2, 5000, 'Two voices, longer'], JSON.stringify(edit.body));
+    const retry = await call('PATCH', `/api/v2/live/sounds/${snd}`, { body: { recipe: recipe(4000), version: 1, title: 'Two voices, longer' } });
+    assert.deepStrictEqual([retry.status, retry.body.changed, retry.body.sound.version], [200, false, 2], 'a retry after a lost reply makes no third version');
+    const both = await Promise.all([5000, 6000].map((to) => call('PATCH', `/api/v2/live/sounds/${snd}`, { body: { recipe: recipe(to), version: 2 } })));
+    assert.deepStrictEqual(both.map((r) => r.status).sort(), [200, 409], 'two edits of version 2 at once: one wins, one is told');
+    assert.strictEqual(both.find((r) => r.status === 409).body.code, 'media.sound.version_conflict');
+    assert.deepStrictEqual((await versionsOf(snd)).map(([v, head]) => [v, head]), [[3, true], [2, false], [1, false]], 'every recipe is kept, newest first');
+    const up = await call('PATCH', `/api/v2/live/sounds/${snd}`, { body: { visibility: 'public' } });
+    assert.strictEqual(up.body.sound.visibility, 'unlisted', 'never more visible than its least visible source');
+    assert.strictEqual((await ready(snd)).status, 'ready', 'the new version is rendered');
+
+    // ── ?made_from=me: user 6 sees the sounds that quote her, with only her moments and never who made them ──
+    const quiet = await call('POST', '/api/v2/live/sounds', { key: 'k2', body: { title: 'My private notes', visibility: 'private', recipe: { v: 1, parts: [{ src: hers, from_ms: 0, to_ms: 1500 }] } } });
+    const deleted = await call('POST', '/api/v2/live/sounds', { key: 'k3', body: { recipe: { v: 1, parts: [{ src: hers, from_ms: 0, to_ms: 2500 }] } } });
+    await ready(quiet.body.sound.id);
+    await ready(deleted.body.sound.id);
+    assert.strictEqual((await call('GET', '/api/v2/live/sounds')).status, 400, 'only made_from=me is a list for now');
+    let list = (await call('GET', '/api/v2/live/sounds?made_from=me', { user: 6 })).body;
+    assert.deepStrictEqual(list.sounds.map((s) => s.id), [deleted.body.sound.id, quiet.body.sound.id, snd]);
+    const row = list.sounds.find((s) => s.id === snd);
+    assert.deepStrictEqual(row.moments.map((m) => [m.object_id, m.from_ms]), [[hers, 1000], [hers, 1000], [hers, 1000]], 'her moment in each of the three versions');
+    assert.ok(!JSON.stringify(list).includes(mine), "the maker's own moments are not shown to her");
+    assert.ok(!/"owner|"maker|user:5/.test(JSON.stringify(list)), 'nor who made them');
+    assert.deepStrictEqual([row.title, list.sounds.find((s) => s.id === quiet.body.sound.id).title], ['Two voices, longer', null], "a private sound's title is not hers to read");
+    assert.deepStrictEqual((await call('GET', '/api/v2/live/sounds?made_from=me', { user: 7 })).body.sounds, [], 'nothing quotes user 7');
+    assert.deepStrictEqual((await call('GET', '/api/v2/live/sounds?made_from=me&limit=1', { user: 6 })).body.next_before, deleted.body.sound.id);
+
+    // ── DELETE: for good, twice is fine, the renders go, and a restored source brings nothing back ──
+    const gone = deleted.body.sound;
+    const goneRender = (await call('GET', `/api/v2/live/sounds/${gone.id}`)).body.sound.media_id;
+    assert.strictEqual((await call('DELETE', `/api/v2/live/sounds/${gone.id}`, { user: 6 })).status, 404, 'not hers to delete');
+    assert.strictEqual((await call('DELETE', `/api/v2/live/sounds/${gone.id}`)).status, 204);
+    assert.strictEqual((await call('DELETE', `/api/v2/live/sounds/${gone.id}`)).status, 204, 'twice is the same');
+    assert.strictEqual((await call('GET', `/api/v2/live/sounds/${gone.id}`)).body.sound.status, 'deleted');
+    assert.strictEqual((await model.getObject(goneRender)).lifecycle_status, 'deleted', 'its render is deleted with it');
+    assert.strictEqual((await anon(`/s/${gone.id}/audio`)).status, 404);
+    assert.ok(!(await call('GET', '/api/v2/live/sounds?made_from=me', { user: 6 })).body.sounds.some((s) => s.id === gone.id), 'a deleted sound is not listed');
+
+    // ── /withdraw: only the owner of a quoted moment; at once and for good ──
+    const head = (await call('GET', `/api/v2/live/sounds/${snd}`)).body.sound;
+    const before = await anon(`/s/${snd}/audio`);
+    assert.strictEqual(before.status, 302, 'it plays before');
+    const dl = await call('GET', `/api/v2/live/sounds/${snd}/download`);
+    assert.strictEqual(dl.status, 302);
+    assert.strictEqual((await anon(before.location)).status, 200, 'the signed address works before');
+    assert.strictEqual((await call('POST', `/api/v2/live/sounds/${snd}/withdraw`, { user: 7 })).status, 404, 'a stranger may not take it back');
+    assert.strictEqual((await call('POST', `/api/v2/live/sounds/${snd}/withdraw`, { user: 6, body: { reason: 'because' } })).status, 400);
+    const w = await call('POST', `/api/v2/live/sounds/${snd}/withdraw`, { user: 6, body: { reason: 'not_consented' } });
+    assert.deepStrictEqual([w.status, w.body.sound.status], [200, 'withdrawn'], JSON.stringify(w.body));
+    assert.strictEqual((await anon(`/s/${snd}/audio`)).status, 404, 'it stops playing at once');
+    assert.strictEqual((await anon(before.location)).status, 410, 'an address signed before stops too (the file is gone)');
+    assert.strictEqual((await anon(dl.headers.get('location'))).status, 410, 'and so does the download handed out before');
+    assert.strictEqual((await model.getObject(head.media_id)).lifecycle_status, 'deleted', 'its render is deleted');
+    const seen = (await call('GET', `/api/v2/live/sounds/${snd}`)).body.sound;
+    assert.deepStrictEqual([seen.status, seen.withdrawn_reason, seen.media_id], ['withdrawn', 'not_consented', null], 'the maker is told it was taken back');
+    assert.ok(!JSON.stringify(seen).includes('user:6'), 'but not by whom');
+    assert.deepStrictEqual([(await call('PATCH', `/api/v2/live/sounds/${snd}`, { body: { title: 'Back?' } })).status, (await call('GET', `/api/v2/live/sounds/${snd}/download?format=wav`)).status], [409, 404],
+        'a withdrawn sound cannot be edited or downloaded');
+    assert.deepStrictEqual([(await call('POST', `/api/v2/live/sounds/${snd}/withdraw`, { user: 6 })).body.sound.status], ['withdrawn'], 'twice is the same');
+    assert.strictEqual((await db.get('SELECT withdrawn_reason FROM media_sounds WHERE id = ?', [snd])).withdrawn_reason, 'not_consented', 'the first withdrawal is kept');
+    list = (await call('GET', '/api/v2/live/sounds?made_from=me', { user: 6 })).body;
+    assert.strictEqual(list.sounds.find((s) => s.id === snd).withdrawn_by_you, true);
+    await model.softDelete(await model.getObject(hers));
+    await model.restore(await model.getObject(hers));
+    assert.deepStrictEqual([(await db.get('SELECT status FROM media_sounds WHERE id = ?', [snd])).status, (await db.get('SELECT status FROM media_sounds WHERE id = ?', [gone.id])).status,
+        (await model.getObject(head.media_id)).lifecycle_status, (await model.getObject(goneRender)).lifecycle_status], ['withdrawn', 'deleted', 'deleted', 'deleted'],
+    'a restored source brings back neither the sounds nor their renders');
+    assert.strictEqual((await anon(`/s/${quiet.body.sound.id}/audio`)).status, 404, 'private stays private');
+
+    // ── Taken back while its render runs: the job saves no file ──
+    const original = render.render;
+    let withdrawDuring = null;
+    render.render = async (opts) => { const out = await original(opts); if (withdrawDuring) { await withdrawDuring(); withdrawDuring = null; } return out; };
+    const late = await call('POST', '/api/v2/live/sounds', { key: 'k4', body: { recipe: { v: 1, parts: [{ src: hers, from_ms: 0, to_ms: 3500 }] } } });
+    const lateId = late.body.sound.id;
+    withdrawDuring = async () => assert.strictEqual((await call('POST', `/api/v2/live/sounds/${lateId}/withdraw`, { user: 6 })).status, 200);
+    assert.ok(await waitFor(async () => ['failed', 'succeeded'].includes((await queue.get(late.body.sound.job_id)).status)), 'the job ends');
+    const lateJob = await queue.get(late.body.sound.job_id);
+    assert.deepStrictEqual([lateJob.status, withdrawDuring], ['failed', null], `it was taken back mid-render and failed: ${lateJob.status}`);
+    assert.strictEqual((await db.all("SELECT id FROM media_objects WHERE kind = 'asset' AND lifecycle_status = 'ready' AND metadata LIKE ?", [`%${lateId}%`])).length, 0, 'and saved no file');
+    render.render = original;
+
+    worker.stop();
+    server.close();
+    stub.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+    console.log('sound edits: all checks passed');
+    process.exit(0);
+})().catch((err) => { console.error(err); process.exit(1); });

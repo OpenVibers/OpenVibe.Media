@@ -65,6 +65,11 @@ that user can see), a Network token with the verb, or a project token. `X-OV-Sub
 |---|---|
 | `POST /api/v2/:app/sounds` | `{ title?, visibility?, recipe }`, `Idempotency-Key` required → `202 { sound, deduped }`. The same key and body → `200` + `Idempotent-Replayed: true`; another body → `409 media.sound.idempotency_conflict`. |
 | `GET /api/v2/:app/sounds/:snd` | `{ sound }`: `status` is `rendering`, `ready`, `failed` or `deleted`; `media_id` is the m4a render once ready. |
+| `PATCH /api/v2/:app/sounds/:snd` | `{ title?, visibility?, recipe?, version? }` → `200 { sound, changed }`. A new recipe is a new version and its playback render starts; the same recipe again is no new version (`changed: false`), so a retry is safe. `version` is the head the edit was made from: another edit first → `409 media.sound.version_conflict`. Visibility is capped by the sources, as when it was made. A withdrawn sound → `409 media.sound.withdrawn`. |
+| `DELETE /api/v2/:app/sounds/:snd` | `204`, also the second time. Deleted for good, with its renders. |
+| `GET /api/v2/:app/sounds/:snd/versions` | `{ versions }`: every recipe with its length, cuts and moments, newest first; `head` marks the one that plays. |
+| `GET /api/v2/:app/sounds?made_from=me` | `{ sounds, next_before }`: the sounds that quote the caller's own objects (in any version), not deleted ones, newest first (`limit` up to 100, `before=<snd>`). Each shows only the caller's own moments, never who made it; a private sound's title is `null` unless it is the caller's. |
+| `POST /api/v2/:app/sounds/:snd/withdraw` | `{ reason? }` (`not_consented`, `out_of_context` or `other`) → `200 { sound: { id, status } }`. Only the owner of a quoted object may; to anyone else it is `404`. |
 | `GET /api/v2/:app/sounds/:snd/download?format=` | `302` to a signed URL when that format is rendered, otherwise `202 { job }`. |
 | `GET /s/:snd/audio` | `302` to a short signed URL of the playback render, rechecked on every read; `404` for anyone who may not hear it. |
 
@@ -75,6 +80,13 @@ missing id. Sandbox tenants have no public URL (`url`/`audio_url` are null) and 
 
 **Deletion.** Deleting any source deletes the renders (trigger 0013) and marks the sound `deleted` (trigger 0049).
 Restoring brings both back once every source of the sound is ready again.
+
+**Taking a sound back.** The owner of any moment in a sound can withdraw it (`/withdraw`): it stops playing at once,
+its renders are deleted (so an address signed before answers 410), and it cannot be edited or downloaded again. The
+maker sees `status: withdrawn` and the reason, never who took it back. It is for good: the first withdrawal is kept,
+and restoring a source brings back neither the sound nor its renders (their variant rows are removed). The maker's
+own `DELETE` works the same way. A render that is running when its sound is deleted or withdrawn checks again before
+it saves, and saves no file. A render under a legal hold stays, as every held object.
 
 ## Limits
 
