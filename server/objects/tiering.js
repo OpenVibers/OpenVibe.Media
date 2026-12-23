@@ -860,9 +860,9 @@ async function counts24h(appId = null) {
  * refused, failed }, demote: {…}, backoff: { promote, demote, objects: [{ object_id, app_id, action, failed_at,
  * retry_after, error }] } }. backoff is now, not 24 hours: the objects whose move is still open (a ready object not
  * yet in R2, an R2 copy still on record) and failed within FAILED_BACKOFF_H hours (as inBackoff reads it), so the
- * sweep skips them, newest failure first, at most `limit` listed.
+ * sweep skips them, newest failure first, at most `limit` listed (none with list false: the counts alone, as /metrics reads them).
  */
-async function receipts24h({ appId = null, limit = 20 } = {}) {
+async function receipts24h({ appId = null, limit = 20, list = true } = {}) {
     const empty = () => Object.fromEntries(RECEIPTS.map((k) => [k, 0]));
     const out = { promote: empty(), demote: empty(), backoff: { promote: 0, demote: 0, objects: [] } };
     const scope = appId ? ' AND app_id = ?' : '';
@@ -884,7 +884,7 @@ async function receipts24h({ appId = null, limit = 20 } = {}) {
     for (const w of waiting) {
         if (out.backoff[w.action] === undefined) continue;
         out.backoff[w.action]++;
-        if (out.backoff.objects.length >= n) continue;
+        if (!list || out.backoff.objects.length >= n) continue;
         const e = await db.get('SELECT error FROM media_object_tier_decisions WHERE id = ?', [w.last_id]);
         const at = msOf(w.failed_at);
         out.backoff.objects.push({ object_id: w.object_id, app_id: w.app_id || null, action: w.action, failed_at: w.failed_at,
