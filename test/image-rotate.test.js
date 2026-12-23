@@ -281,6 +281,47 @@ const sharp = require('sharp');
         }
         console.log('image rotate: the bytes alone never turn a right-left picture again');
 
+        // A square of one colour is the same bytes after a turn. An immediate retry naming only the bytes, while the
+        // generation that turn committed is still the stored one, is answered from its receipt (200, 90 degrees, one
+        // audit entry) even with the file offline; a failed location lookup fails it rather than guessing; once
+        // another turn has committed, the same bytes are 428 again.
+        {
+            // Its own size: an upload of the same bytes by the same owner is a duplicate of the square below.
+            const square = await pngOf(18, 18, false);
+            const s0 = (await rowOf(square)).o.content_hash;
+            let res = await turn(square, { 'If-Match': s0 }, { degrees: 90 });
+            assert.deepStrictEqual([res.status, res.body.rotation, res.body.content_hash], [200, 90, s0], res.text);
+            const squareKey = await localKeyOf(square);
+            fs.renameSync(squareKey, `${squareKey}.away`);
+            try {
+                res = await turn(square, { 'If-Match': s0 }, { degrees: 90 });
+            } finally {
+                fs.renameSync(`${squareKey}.away`, squareKey);
+            }
+            assert.deepStrictEqual([res.status, res.body.rotation, res.body.metadata && res.body.metadata.rotation_audit.length], [200, 90, 1], `an immediate bare-hash retry is answered once: ${res.text}`);
+            res = await turn(square, {}, { degrees: 90, expected_content_hash: s0 });
+            assert.deepStrictEqual([res.status, res.body.rotation, res.body.metadata && res.body.metadata.rotation_audit.length], [200, 90, 1], `the body form is the same retry: ${res.text}`);
+            const realList = model.listLocations;
+            let failOnce = true;
+            model.listLocations = async (oid) => {
+                if (oid === square && failOnce) { failOnce = false; throw new Error('synthetic location lookup failure'); }
+                return realList(oid);
+            };
+            try {
+                res = await turn(square, { 'If-Match': s0 }, { degrees: 90 });
+            } finally {
+                model.listLocations = realList;
+            }
+            assert.deepStrictEqual([res.status, res.body.code], [422, 'media.rotate.failed'], `a failed lookup is neither a replay nor a turn: ${res.text}`);
+            assert.deepStrictEqual(await stateOf(square), [90, 1]);
+            res = await turn(square, { 'If-Match': s0 }, { degrees: 270 });
+            assert.deepStrictEqual([res.status, res.body.rotation], [200, 0], res.text);
+            res = await turn(square, { 'If-Match': s0 }, { degrees: 90 });
+            assert.deepStrictEqual([res.status, res.body.code], [428, 'media.rotate.tag_required'], `after another turn the bytes alone are not a retry: ${res.text}`);
+            assert.deepStrictEqual(await stateOf(square), [0, 2]);
+        }
+        console.log('image rotate: an immediate bare-hash retry of a square is answered from its receipt');
+
         // A square of one colour is the same bytes after every turn. Right, left, right and an immediate retry
         // naming only the bytes once turned it four times (90, 0, 90, 180): now a click whose bytes have had a receipt
         // is refused until it names its generation, and with the tag the third click turns once.

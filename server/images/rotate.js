@@ -266,7 +266,7 @@ async function rotateObject(obj, degrees, options = {}) {
     if (current.legacy_ref) throw new RotateError('media.rotate.legacy', 409, 'A legacy picture is turned through its own product');
     const actor = String(by).slice(0, 200);
     // Idempotent replay: an operation id with a durable receipt already committed, even if later turns/edits came after.
-    const receiptOf = (id) => raw.prepare(`SELECT r.operation_id, r.object_id, r.actor, r.degrees, o.app_id
+    const receiptOf = (id) => raw.prepare(`SELECT r.operation_id, r.object_id, r.actor, r.degrees, r.new_key, o.app_id
         FROM media_image_turn_receipts r LEFT JOIN media_objects o ON o.id = r.object_id WHERE r.operation_id = ?`).get(id);
     let prior = await receiptOf(operationId);
     if (!prior && options.operationId != null) {
@@ -285,8 +285,14 @@ async function rotateObject(obj, degrees, options = {}) {
         // (turned right and back left, or a picture a turn does not change): a late retry would undo the turns
         // since, and a new click would be answered as done with nothing turned. Neither is guessed: the client is
         // asked for the generation (turn_tag) it saw. A click that named its generation is always this click.
+        // While the generation this receipt committed is still the stored one, nothing has turned since: the
+        // request is the immediate retry of that click and is answered from the receipt (file on disk or not). A
+        // failed location lookup fails the request; it is never read as either answer.
         if (options.operationId == null && !options.fromGeneration && String(current.content_hash || '') === options.fromHash) {
-            throw new RotateError('media.rotate.tag_required', 428, 'This picture has had these bytes before, so this click cannot be told from a retry; send its turn_tag as If-Match');
+            const stored = (await model.listLocations(current.id)).find((l) => l.provider === 'local');
+            if (!stored || !prior.new_key || stored.key !== prior.new_key) {
+                throw new RotateError('media.rotate.tag_required', 428, 'This picture has had these bytes before, so this click cannot be told from a retry; send its turn_tag as If-Match');
+            }
         }
         return await model.getObject(current.id);
     }

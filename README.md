@@ -666,9 +666,10 @@ model current. Full reference: **[docs/object-model.md](docs/object-model.md)**.
   person is another turn), or name the picture the click was made on with `If-Match: "<turn_tag>"` (or
   `expected_content_hash`), the object's `turn_tag` (`<content_hash>.<generation>`, new with every committed turn):
   the same click again answers from its receipt, even after later turns, and a click on a picture that has turned
-  since is 412 `media.rotate.stale`. A bare `content_hash` still works, but once a click's bytes come back (turned
-  right then left) it cannot tell a late retry from a new click, so it is 428 `media.rotate.tag_required`, never
-  guessed. A purge erases every generation file and receipt.
+  since is 412 `media.rotate.stale`. A bare `content_hash` still works: its retry while that turn is still the
+  latest is answered from the receipt, but once other turns bring its bytes back (turned right then left) it cannot
+  tell a late retry from a new click, so it is 428 `media.rotate.tag_required`, never guessed. A purge erases every
+  generation file and receipt.
   A picture whose EXIF did not settle its orientation is marked `orientation_status: orientation unknown`;
   with the owner's detector on in OpenVibe.AI (`pics.orientation`; off by default) `server/images/ai-orientation.js`
   asks it about a 256 px copy and turns the picture only above the owner's confidence. `node
