@@ -24,10 +24,15 @@ function notFoundError() {
     return out;
 }
 
-function translationToolError(err) {
+// The caller's ownership of the object is confirmed before the read, so a 404 from the translation read means this
+// object has no current stored track in that language (never built, or built from an older transcript): say so,
+// rather than tell the owner their own media does not exist.
+const NO_TRACK = 'No translated captions are stored for this media in that language yet';
+
+function translationToolError(err, owned = false) {
     const status = err?.status === 400 ? 400 : err?.status === 404 ? 404 : 503;
     const message = status === 400 ? 'Invalid tool arguments'
-        : status === 404 ? 'Media object not found' : 'Translated captions are unavailable';
+        : status === 404 ? (owned ? NO_TRACK : 'Media object not found') : 'Translated captions are unavailable';
     const out = new Error(message);
     out.status = status;
     out.mcpMessage = message;
@@ -66,14 +71,22 @@ function createTranscriptTranslateTool({ transcript, objects } = {}) {
             throw err;
         }
         const principal = { type: 'user', subject: context.actor, key: context.actor, staff: false };
+        let owned = false;
         try {
             await requireObjectOwner(objects, context, args.object_id);
-            const out = await transcript.translation(args.object_id, language, principal, {
-                authorization: context.authorization || null, viewer: null, ownerOnly: true,
-            });
+            let out;
+            try {
+                out = await transcript.translation(args.object_id, language, principal, {
+                    authorization: context.authorization || null, viewer: null, ownerOnly: true,
+                });
+            } catch (err) {
+                // Still the caller's own media after the failed read: a missing track is not a missing object.
+                if (err?.status === 404) { await requireObjectOwner(objects, context, args.object_id); owned = true; }
+                throw err;
+            }
             await requireObjectOwner(objects, context, args.object_id);
             return out;
-        } catch (err) { throw translationToolError(err); }
+        } catch (err) { throw translationToolError(err, owned); }
     }
     return { name: 'media.transcript.translate',
         description: 'Read the stored translated caption track of one of your media objects in a target language tag (such as es or pt-BR), with current ownership and source-plan checks before and after the read.',

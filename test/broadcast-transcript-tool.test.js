@@ -19,9 +19,11 @@ const translated = () => ({
 (async () => {
     const calls = [];
     let objectReads = 0;
+    let noTrack = false;
     const transcript = {
         translation: async (objectId, language, principal, options) => {
             calls.push({ objectId, language, principal, options });
+            if (noTrack) throw Object.assign(new Error('Transcript not found'), { status: 404, code: 'resource.not_found' });
             return translated();
         },
     };
@@ -98,7 +100,8 @@ const translated = () => ({
         (err) => err.status === 503 && err.mcpMessage === 'Translated captions are unavailable');
 
     for (const [status, expectedStatus, message] of [
-        [400, 400, 'Invalid tool arguments'], [404, 404, 'Media object not found'],
+        // The caller owns the object, so the read's 404 is a missing track, never "Media object not found".
+        [400, 400, 'Invalid tool arguments'], [404, 404, 'No translated captions are stored for this media in that language yet'],
         [503, 503, 'Translated captions are unavailable'], [418, 503, 'Translated captions are unavailable'],
     ]) {
         const failing = createTranscriptTranslateTool({ transcript: { translation: async () => {
@@ -107,6 +110,26 @@ const translated = () => ({
         await assert.rejects(() => failing.run({ object_id: OBJECT_ID, language: 'es' }, { actor: OWNER }),
             (err) => err.status === expectedStatus && err.mcpMessage === message);
     }
+
+    // The object stopped being the caller's while the read answered 404: that is still a missing object.
+    let movedAway = false;
+    const movedTool = createTranscriptTranslateTool({
+        transcript: { translation: async () => { movedAway = true; throw Object.assign(new Error('gone'), { status: 404 }); } },
+        objects: { getObject: async () => ({ id: OBJECT_ID, owner_subject: movedAway ? OTHER : OWNER, lifecycle_status: 'ready' }) },
+    });
+    await assert.rejects(() => movedTool.run({ object_id: OBJECT_ID, language: 'es' }, { actor: OWNER }),
+        (err) => err.status === 404 && err.mcpMessage === 'Media object not found');
+    // The owner recheck after a 404 read failing operationally stays retryable.
+    let lookups = 0;
+    const recheckDown = createTranscriptTranslateTool({
+        transcript: { translation: async () => { throw Object.assign(new Error('none'), { status: 404 }); } },
+        objects: { getObject: async () => {
+            if (++lookups > 1) throw new Error('database unavailable');
+            return { id: OBJECT_ID, owner_subject: OWNER, lifecycle_status: 'ready' };
+        } },
+    });
+    await assert.rejects(() => recheckDown.run({ object_id: OBJECT_ID, language: 'es' }, { actor: OWNER }),
+        (err) => err.status === 503 && err.mcpMessage === 'Translated captions are unavailable');
 
     const app = express();
     app.use(express.json());
@@ -146,6 +169,14 @@ const translated = () => ({
             arguments: { object_id: OBJECT_ID, language: 'es' } } }, 'reader-token')).json();
         assert.strictEqual(reader.result.isError, true, 'a delegated reader who does not own the public object is refused');
         assert.strictEqual(reader.result.content[0].text, 'Media object not found');
+        // First-time state over MCP: the owner's media has no stored Spanish track yet.
+        noTrack = true;
+        const none = await (await rpc({ method: 'tools/call', params: { name: 'media.transcript.translate',
+            arguments: { object_id: OBJECT_ID, language: 'es' } } }, 'owner-token')).json();
+        noTrack = false;
+        assert.strictEqual(none.result.isError, true);
+        assert.strictEqual(none.result.content[0].text, 'No translated captions are stored for this media in that language yet',
+            'an owner asking for a language with no stored track is told the track is missing, not the media');
         const missing = await rpc({ method: 'tools/call', params: { name: 'media.transcript.translate',
             arguments: { object_id: OBJECT_ID } } }, 'owner-token');
         assert.strictEqual(missing.status, 400);
