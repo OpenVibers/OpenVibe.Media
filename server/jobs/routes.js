@@ -104,15 +104,26 @@ router.post('/', transform, limits('media.job.create', QUEUE), async (req, res) 
         } else if (spec.needsObject) {
             return problem(res, 400, 'media.job.invalid', `${type} needs object_id`);
         }
-        if (!await mayTransform(req, res, obj)) return;
         if (b.params != null && (typeof b.params !== 'object' || Array.isArray(b.params) || JSON.stringify(b.params).length > 16384)) {
             return problem(res, 400, 'media.job.invalid', 'params must be an object of at most 16 KB');
         }
         const params = spec.validate ? await spec.validate({ appId: req.appId, obj, params: b.params || {} }) : (b.params || {});
+        let targetObj = obj;
+        if (typeof spec.targetObject === 'function') {
+            targetObj = await spec.targetObject({ appId: req.appId, params });
+            if (obj && targetObj && obj.id !== targetObj.id) return problem(res, 400, 'media.job.invalid', 'object_id does not match the job target');
+            if (req.authType === 'user' && !targetObj) return problem(res, 404, 'media.object.not_found', 'No such object in this namespace');
+            if (req.authType === 'user' && (targetObj.owner_user_id == null || targetObj.owner_user_id !== req.userId)) {
+                return problem(res, targetObj.visibility === 'private' ? 404 : 403,
+                    targetObj.visibility === 'private' ? 'media.object.not_found' : 'media.object.forbidden',
+                    targetObj.visibility === 'private' ? 'No such object in this namespace' : 'Not your object');
+            }
+        }
+        if (!await mayTransform(req, res, targetObj || obj)) return;
         const key = req.headers['idempotency-key'] || b.idempotency_key || null;
         if (key != null && !/^[\x21-\x7e]{1,200}$/.test(String(key))) return problem(res, 400, 'media.job.invalid', 'Idempotency-Key must be 1-200 visible ASCII characters');
         const r = await queue.enqueue({
-            appId: req.appId, type, objectId: obj ? obj.id : null, params, idempotencyKey: key,
+            appId: req.appId, type, objectId: targetObj ? targetObj.id : (obj ? obj.id : null), params, idempotencyKey: key,
             createdBy: who(req), ownerUserId: req.authType === 'user' ? req.userId : null, maxAttempts: b.max_attempts,
         });
         if (r.replayed) res.set('Idempotent-Replayed', 'true');

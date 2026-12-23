@@ -25,6 +25,7 @@ const db = require('../db/database');
 const config = require('../config');
 const { JobError } = require('./queue');
 const previews = require('../thumbnails/preview-service');
+const events = require('../events');
 
 const TYPE = 'preview.make';
 const MIN_SOURCE_SECONDS = 1.5;
@@ -52,6 +53,21 @@ async function validate({ appId, params }) {
     return t;
 }
 
+/** The canonical object of the selected VOD or clip, for the jobs API to authorize before queueing. */
+async function targetObject({ appId, params }) {
+    const t = targetOf(params || {});
+    const row = await rowOf(appId, t.kind, t.id);
+    if (!row) return null;
+    let objectId = typeof row.object_id === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(row.object_id) ? row.object_id : null;
+    if (!objectId && t.kind === 'clip' && row.vod_id != null) {
+        const vod = await db.getVodById(row.vod_id, appId);
+        if (vod && typeof vod.object_id === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(vod.object_id)) objectId = vod.object_id;
+    }
+    if (!objectId) return null;
+    const obj = await require('../objects/model').getObject(objectId);
+    return obj && obj.app_id === appId ? obj : null;
+}
+
 /** The file ffmpeg previews, the clip window's start in it, and the window's own duration. */
 async function sourceOf(appId, kind, row) {
     const vodStorage = require('../vod/vod-storage');
@@ -74,13 +90,25 @@ async function firstSceneChange(input, remote, from, scanSeconds, ctx) {
     const r = await require('./derive').ffmpeg([
         '-hide_banner', '-nostdin', '-v', 'info', ...require('./derive').inputArgs({ remote }),
         '-ss', from.toFixed(2), '-t', scanSeconds.toFixed(2), '-i', input,
-        '-an', '-vf', "select='gt(scene,0.08)',showinfo", '-f', 'null', '-',
-    ], { signal: ctx.signal, timeoutMs: 5 * 60 * 1000 });
+        '-an', '-vf', "select='gt(scene,0.08)',metadata=print:file=-", '-f', 'null', '-',
+    ], { signal: ctx.signal, timeoutMs: 5 * 60 * 1000, captureStdout: true });
     if (!r.ok) return null;
-    const m = /pts_time:([0-9.]+)/.exec(String(r.stderr || ''));
-    if (!m) return null;
-    const at = Number(m[1]);
-    return Number.isFinite(at) && at >= 0 ? at : null;
+    return parseSceneOutput(r.stdout);
+}
+
+/** Parse ffmpeg metadata=print output for one selected frame: the elapsed time and the actual scene score. */
+function parseSceneOutput(text) {
+    const blocks = String(text || '').split(/(?=frame:)/);
+    for (const block of blocks) {
+        const t = /pts_time:([0-9.]+)/.exec(block);
+        const s = /lavfi\.scene_score=([0-9.]+)/.exec(block);
+        if (!t || !s) continue;
+        const at = Number(t[1]);
+        const score = Number(s[1]);
+        if (!Number.isFinite(at) || at < 0 || !Number.isFinite(score) || score < 0 || score > 1) return null;
+        return { at, score };
+    }
+    return null;
 }
 
 /** Where the preview starts (seconds inside the item's own window) and how long it is. */
@@ -144,11 +172,12 @@ async function run(job, ctx) {
     const { len, anchor } = pickWindow(duration);
     // A moment with motion: the first scene change in a 20 s window just before the 10% mark.
     let start = anchor;
+    let scene = null;
     const scanStart = Math.max(0, anchor - 4);
     const scanLen = Math.min(20, Math.max(0, duration - scanStart));
     if (scanLen > 1) {
-        const at = await firstSceneChange(src.input, src.remote, src.offset + scanStart, scanLen, { signal: ctx && ctx.signal }).catch(() => null);
-        if (at != null && at + len <= scanLen + 0.25) start = scanStart + at;
+        scene = await firstSceneChange(src.input, src.remote, src.offset + scanStart, scanLen, { signal: ctx && ctx.signal }).catch(() => null);
+        if (scene && scene.at + len <= scanLen + 0.25) start = scanStart + scene.at;
     }
     start = Math.max(0, Math.min(start, Math.max(0, duration - len)));
     const names = previews.previewNames(kind, id);
@@ -171,7 +200,35 @@ async function run(job, ctx) {
     const webmUrl = webm ? previews.previewUrl(names.webm) : null;
     const old = { preview_url: row.preview_url, preview_webm_url: row.preview_webm_url };
     const table = kind === 'vod' ? 'vods' : 'clips';
-    await db.run(`UPDATE ${table} SET preview_url = ?, preview_webm_url = ? WHERE id = ? AND app_id = ?`, [previewUrl, webmUrl, id, job.app_id]);
+    const objectId = typeof row.object_id === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(row.object_id) ? row.object_id : null;
+    const sceneEvent = scene && objectId ? {
+        object_id: objectId,
+        id: `preview_${kind}_${id}`,
+        at_ms: Math.max(0, Math.min(Math.round(duration * 1000), Math.round((scanStart + scene.at) * 1000))),
+        score: Math.round(scene.score * 1e6) / 1e6,
+    } : null;
+    let skipped = null;
+    try {
+        await db.getDb().tx(async () => {
+            // The item may have become private, audio-only or been deleted while ffmpeg ran: recheck eligibility
+            // and require the row update to land in the same transaction that queues the scene event.
+            const fresh = await rowOf(job.app_id, kind, id);
+            const freshVisibility = fresh && (fresh.visibility || (Number(fresh.is_public) ? 'public' : 'private'));
+            if (!fresh || freshVisibility === 'private' || Number(fresh.audio_only)) { skipped = 'no_longer_eligible'; return; }
+            const updated = await db.get(`UPDATE ${table} SET preview_url = ?, preview_webm_url = ? WHERE id = ? AND app_id = ? RETURNING id`,
+                [previewUrl, webmUrl, id, job.app_id]);
+            if (!updated) { skipped = 'no_longer_eligible'; return; }
+            const freshObjectId = typeof fresh.object_id === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(fresh.object_id) ? fresh.object_id : null;
+            if (sceneEvent && freshObjectId === objectId) await events.recordFrameScene(objectId, sceneEvent);
+        });
+    } catch (err) {
+        try { for (const f of [mp4Path, webmPath]) fs.unlinkSync(f); } catch { /* gone */ }
+        throw err;
+    }
+    if (skipped) {
+        try { for (const f of [mp4Path, webmPath]) fs.unlinkSync(f); } catch { /* gone */ }
+        return { kind, id, preview_url: null, preview_webm_url: null, skipped };
+    }
     previews.removePreviewFiles(old.preview_url, old.preview_webm_url);
     return { kind, id, preview_url: previewUrl, preview_webm_url: webmUrl, start_seconds: Math.round(startAbs * 1000) / 1000, seconds: len, bytes: mp4 || webm, webm_bytes: webm || 0 };
 }
@@ -277,6 +334,6 @@ async function sweepMissing({ now = Date.now(), limit = null, appId = null, minA
 }
 
 module.exports = {
-    spec: { lane: 'light', maxAttempts: 2, timeoutMs: 5 * 60 * 1000, needsObject: false, backoffS: () => 120, validate, run },
-    targetOf, pickWindow, sourceOf, queuePreview, sweepMissing, dueAt,
+    spec: { lane: 'light', maxAttempts: 2, timeoutMs: 5 * 60 * 1000, needsObject: false, backoffS: () => 120, validate, targetObject, run },
+    targetOf, pickWindow, sourceOf, queuePreview, sweepMissing, dueAt, parseSceneOutput,
 };
