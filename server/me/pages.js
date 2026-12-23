@@ -336,6 +336,9 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     const kv = (obj) => Object.entries(obj || {}).map(([k, v]) => `${esc(k.replace(/_/g, ' '))} ${num(v)}`).join(' · ') || 'none';
     const t = r.tiering;
     const no = t.native_objects || null;
+    const big = no && no.oversize_blocked ? no.oversize_blocked : null;
+    const bigWork = (w) => (w.type === 'object.split' ? `split into ${num(w.parts)} parts of about ${fmtBytes(w.target_bytes)}`
+        : w.type === 'object.remux' ? 'remux first (length unknown), then split' : 'cannot split: not video or audio');
     const projection = r.projection;
     const m = r.missing;
     const body = `
@@ -427,8 +430,13 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
       <dt>Activation gate</dt><dd>${no.gate.active ? '<strong>on</strong>: the sweep moves objects' : 'off: dry runs only'} (${esc(no.gate.source)})</dd>
       <dt>Policy</dt><dd>promote at ${num(no.policy.promoteMinUniqueViewers7d)} unique viewers in 7 days, viewed within ${esc(no.policy.promoteRecentAccessDays)} d, ${Number(no.policy.promoteMinDaysViewed) > 1 ? `on ${esc(no.policy.promoteMinDaysViewed)} of 7 days, ` : ''}${esc(no.policy.promoteMinSizeMb)} to ${esc(no.policy.promoteMaxSizeMb)} MB · demote after ${esc(no.policy.demoteIdleDays)} idle days</dd>
       <dt>In R2</dt><dd>${num(no.r2_copies.count)} objects, ${esc(fmtBytes(no.r2_copies.bytes))} · eligible to promote now: ${num(no.eligible_to_promote)}</dd>
+      ${big ? `<dt>Too big to promote</dt><dd>${big.count ? `<strong>${num(big.count)} objects</strong>, ${esc(fmtBytes(big.bytes))}` : 'none'}: in demand but over ${esc(no.policy.promoteMaxSizeMb)} MB${big.count ? ` · split: ${num(big.by_work['object.split'])} · remux first: ${num(big.by_work['object.remux'])} · cannot split: ${num(big.by_work.none)}` : ''}</dd>` : ''}
       <dt>Decisions, 24 h</dt><dd>promote: ${kv(no.decisions_24h.promote)} · demote: ${kv(no.decisions_24h.demote)}</dd>
     </dl>
+    ${big && big.objects.length ? table('Objects too big to promote', ['Tenant', 'Object', 'Size', 'Viewers, 7 days', 'Work needed', 'Job'], big.objects.map(o => [
+        esc(o.app_id), `<code class="id">${esc(o.object_id)}</code>`, esc(fmtBytes(o.size_bytes)), num(o.unique_viewers_7d), esc(bigWork(o.work)),
+        o.job ? `${esc(o.job.type.replace('object.', ''))} ${esc(o.job.status)}` : 'none yet',
+    ]), { numeric: [2, 3] }) : ''}
     ${table('Recent native object tier decisions', ['When', 'Tenant', 'Object', 'Action', 'Outcome', 'Why'], no.recent.map(d => [
         esc(fmtWhen(d.decided_at)), esc(d.app_id || ''), `<code class="id">${esc(d.object_id)}</code>`, esc(d.action), esc(d.outcome.replace('_', ' ')), esc(d.error || d.reason || ''),
     ])) || '<p class="empty">None.</p>'}` : ''}

@@ -437,7 +437,7 @@ cheap and renders in a drill.
 - `jobs`: counts by status; failed jobs of the last 7 days by type and error code; the most recent failures with their error text.
 - `missing`: ready objects with no good copy; copies recorded missing or corrupt; copies by provider and state; quarantined VODs; the last verification run.
 - `projection`: rows with no object yet; objects whose owner subject is unresolved; whether upload reservations were seeded.
-- `tiering`: providers and policy; VODs and clips per provider; objects per canonical copy (native or projected); VODs eligible to offload; R2 decisions of the last 24 h and recent refusals and failures; the sweep's state in this process; and `native_objects`: the [object tiering](#tiering-of-native-objects)'s activation gate and policy, native objects in R2, how many are eligible to promote now, its decisions of the last 24 h (dry runs included) and the most recent ones, and its last sweep.
+- `tiering`: providers and policy; VODs and clips per provider; objects per canonical copy (native or projected); VODs eligible to offload; R2 decisions of the last 24 h and recent refusals and failures; the sweep's state in this process; and `native_objects`: the [object tiering](#tiering-of-native-objects)'s activation gate and policy, native objects in R2, how many are eligible to promote now, `oversize_blocked` (the native objects with the demand to promote on the daily counts but over `promoteMaxSizeMb`, counted apart so the eligible count never hides them: their count and bytes, how many need an `object.split` into parts under the bound, an `object.remux` first (length unknown) or cannot be split (not video or audio), and per object the work and the latest split or remux job on record; it proposes and queues nothing), its decisions of the last 24 h (dry runs included) and the most recent ones, and its last sweep.
 - `namespaces`: every namespace with quota and usage snapshot.
 
 ## Readiness
@@ -912,7 +912,7 @@ Revision 1 sets nothing, so every key is its built-in default until a revision s
 | `promoteMinUniqueViewers7d` | 500 | unique viewers over the last 7 UTC days to promote (1 to 10⁹) |
 | `promoteRecentAccessDays` | 3 | …and viewed within this many days, today included (1-30) |
 | `promoteMinDaysViewed` | 1 | …and viewed on at least this many distinct UTC days of those 7 (1-7): days with at least one viewer, from today − 6 through today (a zero count or a row dated after the sweep's day is not a viewed day). Sustained demand: above 1, a one-day burst (a single referrer spike, say) never promotes alone, and with Valkey demand an hour of reads promotes only when the daily counts show these days too. 1 adds nothing to the other thresholds. Each promotion decision records `inputs.days_viewed_7d`, the same counts the sweep chose it on |
-| `promoteMinSizeMb` / `promoteMaxSizeMb` | 16 / 4096 | size bounds: a small object is cheap to serve locally; the upper bound caps the bytes one promotion hashes and reads back |
+| `promoteMinSizeMb` / `promoteMaxSizeMb` | 16 / 4096 | size bounds: a small object is cheap to serve locally; the upper bound caps the bytes one promotion hashes and reads back. An object in demand above it is never promoted: the operator views count it apart (`oversize_blocked`) with the split or remux it needs |
 | `maxPromotionsPerSweep` | 3 | promotions (and dry runs) per sweep (0-100) |
 | `demoteIdleDays` | 14 | no viewer for this many days, and in R2 at least that long: demote (1-30) |
 | `maxDemotionsPerSweep` | 10 | demotions per sweep (0-500) |

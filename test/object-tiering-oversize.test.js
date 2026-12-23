@@ -1,0 +1,100 @@
+'use strict';
+// Objects too big to promote (plan new 118): a native object with the demand to promote but over promoteMaxSizeMb is
+// never an R2 candidate, so the eligible count alone hides it. The tiering report (and /me/ops through it) counts
+// these apart, each with the split or remux it needs to fit under the bound and the job already on record. The
+// report reads the database only: the gate stays off, nothing is proposed, queued or copied.
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+(async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-oversize-'));
+    const dir = (n) => { const d = path.join(tmp, n); fs.mkdirSync(d, { recursive: true }); return d; };
+    Object.assign(process.env, {
+        VOD_PATH: dir('vods'), CLIPS_PATH: dir('clips'), FILES_PATH: dir('files'),
+        THUMBNAILS_PATH: dir('thumbnails'), PASTES_PATH: dir('pastes'), OBJECTS_PATH: dir('objects'),
+    });
+    const db = require('../server/db/database');
+    const model = require('../server/objects/model');
+    const storage = require('../server/vod/vod-storage');
+    await storage.tierConfig.init(storage.DEFAULTS);
+    await require('../server/objects/tier-policy').init();
+    await require('../server/placement/storage-policy').init();
+    require('../server/jobs/types');
+    const queue = require('../server/jobs/queue');
+    const popularity = require('../server/objects/popularity');
+    const policy = require('../server/objects/tier-policy');
+    const tiering = require('../server/objects/tiering');
+    await db.upsertApp({ app_id: 'live', api_key: 'live-key-oversize' });
+    await db.upsertApp({ app_id: 'tools', api_key: 'tools-key-oversize' });
+    const projectId = 'prj_01J8Z3Q4X5Y6Z7A8B9C0D1E2F3';
+    await db.ensureProjectTenant(projectId, 'sandbox', 0);
+    await policy.set({ promoteMinSizeMb: 0.001, promoteMaxSizeMb: 1 }, { actor: { type: 'service', id: 'live' }, reason: 'test: small bounds' });
+    assert.strictEqual(policy.settings().active, false, 'the gate stays off');
+
+    const MB = 1024 * 1024;
+    const today = popularity.dayOf(Date.now());
+    const addObject = async ({ app = 'live', kind = 'vod', mime = 'video/mp4', size, duration = null }) => model.createObject({
+        app_id: app, namespace: app, kind, visibility: 'public', lifecycle_status: 'ready', mime_type: mime, size_bytes: size,
+        canonical_provider: 'local', metadata: duration ? { filename: 'x.mp4', duration_seconds: duration } : { filename: 'x.bin' },
+    });
+    const views = async (id, n) => db.run('INSERT INTO media_object_views_daily (object_id, day, unique_viewers, last_viewed_at) VALUES (?, ?, ?, ?)',
+        [id, today, n, `${today}T12:00:00.000Z`]);
+
+    // In demand (900 viewers today, threshold 500) and over the 1 MB bound: blocked, each with its work.
+    const longVod = await addObject({ size: 3 * MB, duration: 600 });               // length known: split
+    const noLength = await addObject({ size: 2 * MB });                              // length unknown: remux first
+    const archive = await addObject({ app: 'tools', kind: 'file', mime: 'application/zip', size: 5 * MB });   // not media: no work
+    for (const id of [longVod, noLength, archive]) await views(id, 900);
+    // Not blocked: in bounds (eligible instead), too few viewers, a sandbox tenant, already in R2.
+    const fits = await addObject({ size: MB / 2, duration: 60 }); await views(fits, 900);
+    const quiet = await addObject({ size: 3 * MB, duration: 600 }); await views(quiet, 10);
+    const sandboxed = await addObject({ app: `${projectId}-sandbox`, size: 3 * MB, duration: 600 }); await views(sandboxed, 900);
+    const cached = await addObject({ size: 3 * MB, duration: 600 }); await views(cached, 900);
+    await model.upsertLocation(cached, { provider: 'r2', bucket: 'r2-bucket', key: `objects/live/${cached}`, storage_class: 'cache', state: 'present', size_bytes: 3 * MB });
+    // An owner already has a proposed split for the long VOD.
+    const proposed = await queue.enqueue({ appId: 'live', type: 'object.split', objectId: longVod, params: { parts: 3 }, status: 'proposed', createdBy: 'test' });
+
+    // ── 1. The report: blocked objects counted apart from the eligible ones ──
+    const jobsBefore = (await db.get('SELECT COUNT(*) AS n FROM media_jobs')).n;
+    let r = await tiering.report();
+    const big = r.oversize_blocked;
+    assert.strictEqual(r.eligible_to_promote, 1, 'only the object within bounds is eligible');
+    assert.deepStrictEqual([big.count, big.bytes, big.max_bytes], [3, 10 * MB, MB], JSON.stringify(big));
+    assert.deepStrictEqual(big.by_work, { 'object.split': 1, 'object.remux': 1, none: 1 });
+    const byId = new Map(big.objects.map((o) => [o.object_id, o]));
+    assert.deepStrictEqual([...byId.keys()].sort(), [longVod, noLength, archive].sort(), 'no quiet, sandbox or cached object');
+    const split = byId.get(longVod);
+    assert.deepStrictEqual([split.work.type, split.work.parts, split.work.segment_seconds, split.work.target_bytes], ['object.split', 3, 200, MB],
+        'parts sized under the promotion bound');
+    assert.deepStrictEqual(split.job, { id: proposed.job.id, type: 'object.split', status: 'proposed' });
+    assert.deepStrictEqual([split.unique_viewers_7d, split.days_viewed_7d, split.last_viewed_day], [900, 1, today]);
+    assert.deepStrictEqual([byId.get(noLength).work.type, byId.get(noLength).job], ['object.remux', null]);
+    assert.deepStrictEqual([byId.get(archive).work.type, byId.get(archive).app_id], [null, 'tools']);
+    assert.strictEqual((await db.get('SELECT COUNT(*) AS n FROM media_jobs')).n, jobsBefore, 'the report proposes nothing');
+    assert.ok(!await db.get("SELECT 1 AS x FROM media_object_tier_decisions"), 'and decides nothing');
+    console.log('✅ report: 3 in-demand objects over promoteMaxSizeMb counted apart (split, remux first, none), not in the eligible count');
+
+    // ── 2. Scope and the list limit: the counts stay whole ──
+    r = await tiering.report({ appId: 'tools' });
+    assert.deepStrictEqual([r.oversize_blocked.count, r.oversize_blocked.objects.map((o) => o.object_id)], [1, [archive]]);
+    r = await tiering.report({ limit: 1 });
+    assert.deepStrictEqual([r.oversize_blocked.count, r.oversize_blocked.objects.length], [3, 1], 'a short list never shrinks the count');
+    console.log('✅ scope: one tenant counts its own; a list limit keeps the full count');
+
+    // ── 3. /me/ops shows the count and the work, and none when there is nothing ──
+    const pages = require('../server/me/pages');
+    const person = { subject: 'usr_01J8Z3Q4X5Y6Z7A8B9C0D1E2F3' };
+    let html = pages.renderOps({ person, report: await require('../server/me/ops').report({}), canRecompute: false });
+    assert.ok(/<dt>Too big to promote<\/dt><dd><strong>3 objects<\/strong>, 10\.0 MB: in demand but over 1 MB · split: 1 · remux first: 1 · cannot split: 1<\/dd>/.test(html), html);
+    assert.ok(html.includes('Objects too big to promote') && html.includes(longVod) && html.includes('split into 3 parts of about 1.0 MB') && html.includes('split proposed'));
+    assert.ok(html.includes('remux first (length unknown), then split') && html.includes('cannot split: not video or audio') && html.includes('none yet'));
+    await db.run('DELETE FROM media_object_views_daily WHERE object_id IN (?, ?, ?)', [longVod, noLength, archive]);
+    html = pages.renderOps({ person, report: await require('../server/me/ops').report({}), canRecompute: false });
+    assert.ok(html.includes('<dt>Too big to promote</dt><dd>none: in demand but over 1 MB</dd>') && !html.includes('Objects too big to promote'));
+    console.log('✅ /me/ops: its own line and a table with the work each needs; "none" when no in-demand object is over the bound');
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+    process.exit(0);
+})().catch((err) => { console.error(err); process.exit(1); });

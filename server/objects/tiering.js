@@ -32,7 +32,8 @@
  *                           before it is recorded present, which makes it the playback source
  *   demote(id, ctx)         remove the R2 copy, after the canonical copy is confirmed good (hashed again)
  *   candidates({ appId })   what the policy would promote now, and what would refuse it (database only)
- *   report({ appId })       the operator views' part (database only)
+ *   report({ appId })       the operator views' part (database only), with the objects over promoteMaxSizeMb
+ *                           that have the demand to promote counted apart (oversizeBlocked)
  *
  * The gate: while `active` is false nothing moves, here or through promote()/demote(); the sweep records what
  * it would do as dry_run decisions. A hold freezes placement: a held object is never promoted or demoted
@@ -853,6 +854,51 @@ async function listDecisions({ appId = null, objectId = null, action = null, out
     return { decisions: page.map(decisionPublic), next_before_id: rows.length > n ? page[page.length - 1].id : null, limit: n };
 }
 
+/**
+ * Objects the size bound keeps out of R2 (plan new 118): ready native objects with the demand to promote on the daily
+ * counts (viewers, recency and viewed days, as promotionCandidates reads them) but above promoteMaxSizeMb, so no sweep
+ * ever ranks them and the eligible count never shows them. Counted on their own, each with the work that would bring
+ * it under the bound: object.split into parts of at most promoteMaxSizeMb when its duration is known, object.remux
+ * first when it is not (the plan of ../jobs/invariant-scan.js), none when it is not video or audio. With the latest
+ * split or remux job already on record for the object. Database only: it proposes, queues and moves nothing.
+ */
+async function oversizeBlocked(settings, { now = Date.now(), appId = null, limit = 20 } = {}) {
+    const today = popularity.dayOf(now);
+    const maxBytes = Math.floor(settings.promoteMaxSizeMb * MB);
+    const rows = await db.all(`SELECT o.id, o.app_id, o.kind, o.mime_type, o.size_bytes, o.metadata,
+                p.viewers AS unique_viewers_7d, p.last_day AS last_viewed_day, p.days AS days_viewed_7d
+        FROM (SELECT object_id, SUM(unique_viewers)::bigint AS viewers, MAX(day) AS last_day, COUNT(DISTINCT day) AS days FROM media_object_views_daily
+              WHERE day >= ? AND day <= ? AND unique_viewers > 0 GROUP BY object_id) p
+        JOIN media_objects o ON o.id = p.object_id
+        WHERE o.legacy_ref IS NULL AND o.lifecycle_status = 'ready' AND p.viewers >= ? AND p.last_day >= ? AND p.days >= ? AND o.size_bytes > ?
+          AND NOT EXISTS (SELECT 1 FROM media_locations l WHERE l.object_id = o.id AND l.provider = 'r2' AND l.state = 'present')
+          AND NOT EXISTS (SELECT 1 FROM apps a WHERE a.app_id = o.app_id AND a.env = 'sandbox')${appId ? ' AND o.app_id = ?' : ''}
+        ORDER BY p.viewers DESC, o.size_bytes DESC, o.id`,
+    [popularity.windowStart(today, popularity.WINDOW_DAYS), today, settings.promoteMinUniqueViewers7d, popularity.windowStart(today, settings.promoteRecentAccessDays),
+        minDaysViewed(settings), maxBytes, ...(appId ? [appId] : [])]);
+    const { planFor } = require('../jobs/invariant-scan');
+    const { isMediaObject } = require('../jobs/derive');
+    // Parts at the public target size, or smaller when the promotion bound is: each part then fits under the bound.
+    const t = { maxBytes, targetBytes: Math.min(require('./invariant').thresholds().targetBytes, maxBytes) };
+    const out = { count: rows.length, bytes: 0, max_bytes: maxBytes, by_work: { 'object.split': 0, 'object.remux': 0, none: 0 }, objects: [] };
+    for (const r of rows) {
+        out.bytes += Number(r.size_bytes) || 0;
+        const plan = isMediaObject(r) ? planFor(r, t) : null;
+        out.by_work[plan ? plan.type : 'none']++;
+        if (out.objects.length >= limit) continue;
+        const job = await db.get(`SELECT id, job_type, status FROM media_jobs WHERE object_id = ? AND job_type IN ('object.split', 'object.remux')
+                                  ORDER BY created_at DESC, id DESC LIMIT 1`, [r.id]);
+        out.objects.push({
+            object_id: r.id, app_id: r.app_id, kind: r.kind, size_bytes: Number(r.size_bytes) || 0,
+            unique_viewers_7d: Number(r.unique_viewers_7d) || 0, days_viewed_7d: Number(r.days_viewed_7d) || 0, last_viewed_day: r.last_viewed_day,
+            work: plan ? { type: plan.type, parts: plan.params.parts || null, segment_seconds: plan.params.segment_seconds || null, target_bytes: t.targetBytes }
+                : { type: null, note: 'not video or audio: it cannot be split or remuxed' },
+            job: job ? { id: job.id, type: job.job_type, status: job.status } : null,
+        });
+    }
+    return out;
+}
+
 /** The operator views' part (server/me/ops.js): database only, no provider or file. */
 async function report({ appId = null, limit = 20 } = {}) {
     const settings = policy.settings();
@@ -868,6 +914,8 @@ async function report({ appId = null, limit = 20 } = {}) {
         policy: Object.fromEntries(Object.keys(policy.DEFAULTS).filter((k) => k !== 'active').map((k) => [k, settings[k]])),
         r2_copies: { count: r2.n, bytes: r2.b },
         eligible_to_promote: eligible,
+        // Kept apart from the eligible count: demand enough to promote, but over promoteMaxSizeMb (see oversizeBlocked).
+        oversize_blocked: await oversizeBlocked(settings, { appId, limit: n }),
         decisions_24h: await counts24h(appId),
         recent: (await listDecisions({ appId, limit: n })).decisions.map((d) => ({ id: d.id, decided_at: d.decided_at, app_id: d.app_id, object_id: d.object_id,
             action: d.action, outcome: d.outcome, trigger: d.trigger, reason: String(d.reason || '').slice(0, 300), error: d.error ? String(d.error).slice(0, 300) : null })),
@@ -884,5 +932,5 @@ module.exports = {
     FAILED_BACKOFF_H, OUTCOMES, hotSpend, hotUsdPerMonth,
     runSweep, promote, demote, candidates, promotionCandidates, demotionCandidates,
     canonicalUnverified, confirmCanonical, r2KeyFor,
-    counts24h, listDecisions, decisionPublic, report,
+    counts24h, listDecisions, decisionPublic, report, oversizeBlocked,
 };
