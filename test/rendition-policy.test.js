@@ -152,6 +152,22 @@ const http = require('http');
     assert.strictEqual(jobs[1].status, 'queued');
     console.log('✅ withdrawing unlists at once, keeps rows and source, stops the queued job; a new approval gets a new job');
 
+    // ── The approval lookup fails while the job runs: the job is retried, not failed for good as "not approved" ──
+    // (its idempotency key would otherwise answer every later play request with that failed job until re-approval)
+    const flaky = await video();
+    const fe = (await call('GET', `/api/v1/live/admin/storage/renditions/${flaky}`)).body.renditions[0];
+    assert.strictEqual((await call('PUT', `/api/v1/live/admin/storage/renditions/${flaky}/720p`, { body: { approved_by: 'admin:1', estimate_id: fe.estimate_id } })).status, 201);
+    const fj = (await rendJobs(flaky))[0];
+    const realGet = db.get;
+    db.get = async (sql, params) => (/media_rendition_grants/.test(sql) ? Promise.reject(new Error('lookup down')) : realGet(sql, params));
+    let fr;
+    try { fr = await worker.runNow(fj.id); } finally { db.get = realGet; }
+    fr = await queue.get(fj.id);
+    assert.notStrictEqual(fr.error_code, 'media.rendition.not_approved', 'an unreadable approval is not a withdrawn one');
+    assert.strictEqual(fr.status, 'queued', `a failed approval lookup is retried (${fr.status} ${fr.error_code})`);
+    assert.notStrictEqual((await call('GET', `/api/v1/live/admin/storage/renditions/${flaky}`)).body.renditions[0].readiness, 'failed');
+    console.log('✅ an approval lookup that fails inside the job retries the job instead of refusing it for good');
+
     // ── An approval lookup that fails counts as none: source only, nothing queued ──
     const realAll = db.all;
     db.all = async (sql, params) => (/media_rendition_grants/.test(sql) ? Promise.reject(new Error('lookup down')) : realAll(sql, params));

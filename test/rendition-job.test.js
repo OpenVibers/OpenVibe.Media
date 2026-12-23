@@ -309,6 +309,28 @@ const { spawn, spawnSync } = require('child_process');
         assert.strictEqual(fs.readdirSync(path.join(process.env.OBJECTS_PATH, '.jobs')).length, 0, 'the work directory is removed');
         console.log('✅ an approval withdrawn during the encode publishes nothing');
 
+        // ── Withdrawn after the encode, while the segments are being stored (a slow B2/R2 upload): still nothing is
+        // published; the commit's own check refuses and the staged files are removed ──
+        const slow = await media(srcFile, 'public', { duration_seconds: 6 });
+        await runJob('object.cmaf', slow, { segment_seconds: 2 });
+        await approve(slow);
+        const realProvider = timeline.durableProvider;
+        let storing = false;
+        timeline.durableProvider = async (...a) => {
+            storing = true;   // publishRendition asks where to store the segments: the encode is done, the upload begins
+            await require('../server/objects/rendition-grants').withdraw(slow, '720p');
+            return realProvider(...a);
+        };
+        try {
+            const sj = await runJob('rendition.create', slow, {});
+            assert.ok(storing, 'the withdrawal came during the store step');
+            assert.deepStrictEqual([sj.status, sj.error_code], ['failed', 'media.rendition.not_approved'], JSON.stringify(sj));
+        } finally { timeline.durableProvider = realProvider; }
+        assert.strictEqual(await timeline.has(slow, '720p'), false, 'no 720p rows after a withdrawal during the upload');
+        const slowFiles = path.join(timeline.localRoot(), 'live', slow, '720p');
+        assert.ok(!fs.existsSync(slowFiles) || !fs.readdirSync(slowFiles, { recursive: true }).some((f) => /\.(m4s|mp4)$/.test(f)), 'the staged 720p files are removed');
+        console.log('✅ an approval withdrawn during the upload publishes nothing and removes the staged files');
+
         // ── MEDIA_RENDITIONS off: nothing is queued or cut; the job is refused ──
         const off = await media(srcFile, 'public', { duration_seconds: 6 });
         await runJob('object.cmaf', off, { segment_seconds: 2 });

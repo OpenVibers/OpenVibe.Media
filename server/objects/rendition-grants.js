@@ -6,9 +6,10 @@
  * its CPU and storage estimate: the approval must name the estimate_id it read, and a changed estimate (a re-cut source)
  * is refused. Without an approval row (media_rendition_grants) the rung is off for that object everywhere:
  *   - timeline-queue.queueRendition (the lazy path of /o/:id/master.m3u8 and download?format=json) queues no job,
- *   - jobs/rendition.js refuses the job when it is posted and again when it runs and right before it publishes,
+ *   - jobs/rendition.js refuses the job when it is posted, when it runs, and in the transaction that publishes its rows,
  *   - objects/hls.js renditionsFor leaves it out of the master playlist, and /o/:id/<rung>/index.m3u8 is 404.
- * A lookup that fails counts as "not approved". Withdrawing an approval keeps the stored rows (cleanup is a separate
+ * A lookup that fails counts as "not approved" for listing and queueing; inside the job it throws (grantNow), so the job
+ * is retried rather than refused for good. Withdrawing an approval keeps the stored rows (cleanup is a separate
  * decision) and never touches the source. Analytics or a play request never approve anything.
  */
 'use strict';
@@ -37,6 +38,16 @@ async function grantOf(objectId, rendition) {
         console.warn(`[Renditions] Approval lookup failed for ${objectId}/${rendition}:`, err.message);
         return null;
     }
+}
+
+/**
+ * The approval row of one object and rung for a job, or null. Unlike grantOf a failed lookup throws, so the job is
+ * retried instead of failing for good as "not approved" while the approval stands. With `lock` (inside the caller's
+ * transaction) the row is held FOR SHARE until it commits: a withdrawal waits for that commit, or wins before it.
+ */
+async function grantNow(objectId, rendition, { lock = false } = {}) {
+    return await db.get(`SELECT * FROM media_rendition_grants WHERE object_id = ? AND rendition = ?${lock ? ' FOR SHARE' : ''}`,
+        [String(objectId), String(rendition)]) || null;
 }
 
 /** What making one rung of an object would cost, from its source timeline; estimate_id names this exact answer. */
@@ -122,4 +133,4 @@ async function withdraw(objectId, rendition) {
     return !!(r && r.changes);
 }
 
-module.exports = { grantsOf, grantOf, estimate, status, approve, withdraw, keySuffix };
+module.exports = { grantsOf, grantOf, grantNow, estimate, status, approve, withdraw, keySuffix };

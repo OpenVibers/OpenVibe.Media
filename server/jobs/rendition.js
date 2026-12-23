@@ -56,9 +56,13 @@ function notApproved(rendition) {
     return new JobError('media.rendition.not_approved', `No administrator approved ${rendition} for this object (admin/storage/renditions)`, { permanent: true, status: 409 });
 }
 
-/** Refuse a rung that is not approved for the object now: on posting, on running and right before publishing. */
-async function checkApproved(objectId, rendition) {
-    if (!await require('../objects/rendition-grants').grantOf(objectId, rendition)) throw notApproved(rendition);
+/**
+ * Refuse a rung that is not approved for the object now: on posting, on running and in the transaction that publishes
+ * its rows (`lock`, so a withdrawal during the upload publishes nothing). A lookup that fails throws as it is: the job
+ * is retried, not failed for good as if the approval were gone.
+ */
+async function checkApproved(objectId, rendition, { lock = false } = {}) {
+    if (!await require('../objects/rendition-grants').grantNow(objectId, rendition, { lock })) throw notApproved(rendition);
 }
 
 async function validate({ obj, params }) {
@@ -136,8 +140,10 @@ async function run(job, ctx) {
     const boundaries = srcRows.length && srcRows.length <= 2000 ? srcRows.map((r) => (Number(r.start_ms) / 1000).toFixed(3)) : [];
     const dir = derive.workDir(job.id);
     const publish = async (list) => {
-        await checkApproved(src.id, rendition);   // withdrawn during the encode: nothing is published
-        const published = await segments.publishRendition({ job, ctx, src, rendition, out: path.join(dir, 'out'), list, label: 'Rendition' });
+        await checkApproved(src.id, rendition);   // withdrawn during the encode: nothing is uploaded
+        // Withdrawn during the upload: the commit's own check refuses, and the staged bytes are removed.
+        const published = await segments.publishRendition({ job, ctx, src, rendition, out: path.join(dir, 'out'), list, label: 'Rendition',
+            check: () => checkApproved(src.id, rendition, { lock: true }) });
         return {
             source_id: src.id, rendition, target_height: targetHeight, skipped: false, already: false,
             segments: published.segments, duration_ms: published.duration_ms, bytes: published.bytes,
