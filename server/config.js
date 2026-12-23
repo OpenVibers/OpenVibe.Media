@@ -198,6 +198,14 @@ const config = {
             .split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
     },
 
+    // Where POST /vods/:id/ingest/mpegts may pull an MPEG-TS stream over plain HTTP (the same SSRF guard, same
+    // entry shapes). By default the loopback ports Live's JSMPEG relay listens on (9710-9899). Media itself makes
+    // the request, follows no redirect and hands ffmpeg only the bytes. A URL without a port means 80.
+    mpegtsPull: {
+        allow: String(process.env.MEDIA_MPEGTS_PULL_ALLOW || '127.0.0.1:9710-9899')
+            .split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
+    },
+
     rtp: {
         portMin: intEnv('RTP_PORT_MIN', 12000),
         portMax: intEnv('RTP_PORT_MAX', 12199),
