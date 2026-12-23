@@ -253,6 +253,38 @@ const sharp = require('sharp');
         }
         console.log('image rotate: an Idempotency-Key is scoped to the tenant and the person');
 
+        // Across a deploy: the previous release stored an Idempotency-Key as sent. A turn it committed whose reply was
+        // lost (the restart) is retried on this release with the same key: it is answered from that receipt, not turned
+        // again. Someone else's receipt under the same raw key still neither answers nor blocks this owner's turn.
+        {
+            const pid = await picture();
+            let res = await turn(pid, { 'Idempotency-Key': 'n-1-turn' });
+            assert.deepStrictEqual([res.status, res.body.rotation], [200, 90], res.text);
+            // What the previous release wrote for that turn: the same receipt under the raw key.
+            await raw.prepare(`UPDATE media_image_turn_receipts SET operation_id = ? WHERE object_id = ?`).run('n-1-turn', pid);
+            const keyBefore = await localKeyOf(pid);
+            res = await turn(pid, { 'Idempotency-Key': 'n-1-turn' });
+            assert.deepStrictEqual([res.status, res.body.rotation, res.body.metadata.rotation_audit.length], [200, 90, 1],
+                `a retry of a turn the previous release committed does not turn again: ${res.text}`);
+            assert.strictEqual(await localKeyOf(pid), keyBefore);
+            res = await turn(pid, { 'Idempotency-Key': 'n-1-turn' }, { degrees: 180 });
+            assert.deepStrictEqual([res.status, res.body.code], [409, 'media.rotate.idempotency_conflict'], 'the same key for another turn is still refused');
+
+            // OTHER's picture, turned by OTHER under the raw key the previous release stored.
+            const theirs = await call('POST', '/api/v2/media-hub/objects', { headers: { 'X-OV-Subject': OTHER }, body: { kind: 'file', mime_type: 'image/jpeg', size_bytes: file.length, filename: 'p.jpg', visibility: 'public', content_hash: sha(file) } });
+            const tid = theirs.body.id;
+            assert.strictEqual((await call('PUT', `${base}/api/v2/media-hub/objects/${tid}/content`, { headers: { 'Content-Type': 'application/octet-stream' }, raw: file })).status, 200);
+            assert.strictEqual((await call('POST', `/api/v2/media-hub/objects/${tid}/complete`, { headers: { 'X-OV-Subject': OTHER }, body: {} })).status, 200);
+            res = await call('POST', `/api/v2/media-hub/objects/${tid}/rotate`, { headers: { 'X-OV-Subject': OTHER, 'Idempotency-Key': 'n-1-shared' }, body: { degrees: 90 } });
+            assert.strictEqual(res.status, 200, res.text);
+            await raw.prepare(`UPDATE media_image_turn_receipts SET operation_id = ? WHERE object_id = ?`).run('n-1-shared', tid);
+            const mine = await picture();
+            res = await turn(mine, { 'Idempotency-Key': 'n-1-shared' });
+            assert.deepStrictEqual([res.status, res.body.rotation, res.body.metadata.rotation_audit.length], [200, 90, 1],
+                `another person's raw receipt neither answers nor blocks this turn: ${res.text}`);
+        }
+        console.log('image rotate: a retry of a turn the previous release committed under its raw key turns once');
+
         // An uncertain COMMIT (the connection drops while PostgreSQL is still committing): a read on another
         // connection would not see the commit yet, so the outcome is settled under the object's row lock before any
         // file is removed. The committed JPEG stays, the turn reports success, and later turns work.

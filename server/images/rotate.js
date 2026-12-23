@@ -261,8 +261,16 @@ async function rotateObject(obj, degrees, options = {}) {
     if (current.lifecycle_status !== 'ready') throw new RotateError('media.rotate.not_ready', 409, 'The picture is not ready');
     if (current.legacy_ref) throw new RotateError('media.rotate.legacy', 409, 'A legacy picture is turned through its own product');
     // Idempotent replay: an operation id with a durable receipt already committed, even if later turns/edits came after.
-    const prior = await raw.prepare(`SELECT operation_id, object_id, degrees, rotation, content_hash, new_key
-        FROM media_image_turn_receipts WHERE operation_id = ?`).get(operationId);
+    const receiptOf = (id) => raw.prepare(`SELECT operation_id, object_id, actor, degrees, rotation, content_hash, new_key
+        FROM media_image_turn_receipts WHERE operation_id = ?`).get(id);
+    let prior = await receiptOf(operationId);
+    if (!prior && options.operationId != null) {
+        // The previous release stored an Idempotency-Key as sent: a retry of a turn it committed (its reply lost in
+        // the restart) is answered from that receipt. Only the caller's own receipt on this very picture counts, so
+        // someone else's use of the same key still neither answers nor blocks this turn.
+        const legacy = await receiptOf(String(options.operationId));
+        if (legacy && legacy.object_id === current.id && legacy.actor === String(by).slice(0, 200)) prior = legacy;
+    }
     if (prior) {
         if (prior.object_id !== current.id || Number(prior.degrees) !== Number(degrees)) {
             throw new RotateError('media.rotate.idempotency_conflict', 409, 'This operation id was already used for a different turn');
