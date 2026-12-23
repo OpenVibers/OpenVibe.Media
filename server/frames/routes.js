@@ -54,21 +54,23 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         const n = Number(raw);
         return Number.isSafeInteger(n) ? n : null;
     };
-    const preflight = (methods) => (req, res) => {
-        res.set('Allow', methods);
+    const preflight = (allow, methods) => (req, res) => {
+        res.set('Allow', allow);
         res.set('Access-Control-Allow-Origin', '*');
         res.set('Access-Control-Allow-Methods', methods);
         res.set('Access-Control-Allow-Headers', 'Accept, Authorization, Content-Type, Idempotency-Key, X-OpenVibe-Request-Id, traceparent');
         res.set('Access-Control-Max-Age', '600');
         return res.status(204).end();
     };
-    const READ_PREFLIGHT = preflight('GET, HEAD, OPTIONS');
-    const searchPreflight = preflight('POST, OPTIONS');
+    const searchPreflight = preflight('OPTIONS, POST', 'POST, OPTIONS');
+    // Browser SDK frame reads (at, image, strip, asset) send tracing headers, so they need the same preflight the
+    // search route has; OPTIONS never authenticates or touches a frame.
+    const readPreflight = preflight('OPTIONS, GET', 'GET, OPTIONS');
+    router.options('/:objectId', readPreflight);
+    router.options('/:objectId/image', readPreflight);
+    router.options('/:objectId/strip', readPreflight);
+    router.options('/:objectId/assets/:leaf', readPreflight);
     router.options('/:objectId/search', searchPreflight);
-    router.options('/:objectId', READ_PREFLIGHT);
-    router.options('/:objectId/strip', READ_PREFLIGHT);
-    router.options('/:objectId/image', READ_PREFLIGHT);
-    router.options('/:objectId/assets/:leaf', READ_PREFLIGHT);
     router.post('/:objectId/search', async (req, res, next) => {
         let actor = null;
         try {
