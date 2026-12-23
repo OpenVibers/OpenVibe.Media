@@ -209,7 +209,7 @@ function browseJsonLd(tab, cards) {
     const abs = (u) => { try { return new URL(u, `${config.publicUrl}/`).toString(); } catch { return null; } };
     const items = cards.map((c) => ({ name: c.title || 'Untitled', url: abs(c.view) })).filter((it) => it.url);
     return [
-        tab === 'all' ? seo.jsonLd.website({ name: 'OpenVibe.Media', url: `${config.publicUrl}/`, description: 'Video hosting and a public media library for the OpenVibe network: watch and download public videos, clips, files and thumbnails without an account.' }) : null,
+        tab === 'all' ? seo.jsonLd.website({ name: 'OpenVibe.Media', url: `${config.publicUrl}/`, description: 'Video hosting for the OpenVibe network: public videos, clips and files to watch without an account.' }) : null,
         tab === 'all' ? seo.jsonLd.organization() : null,
         items.length ? seo.jsonLd.itemList(tab === 'all' ? 'Latest public media' : `Latest public ${tab}`, items, { url: `${config.publicUrl}/${tab === 'all' ? '' : `?tab=${tab}`}` }) : null,
     ].filter(Boolean);
