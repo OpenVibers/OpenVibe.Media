@@ -14,6 +14,10 @@
  *   missing_local_file              ready object's local location whose file is not on disk
  *   remote_missing                  ready object's B2/R2 location whose HEAD says 404 (verify)
  *   size_mismatch / hash_mismatch   bytes differ from the object's size / sha256
+ *   stale_copy                      ready object's present copy whose recorded checksum is not the object's
+ *                                   sha256 (older bytes, e.g. a B2/R2 copy left from before a picture turn);
+ *                                   it counts as no copy for the canonical and no_present_copy checks. Only
+ *                                   reported: never rewritten or deleted here
  *   orphan_location                 location rows whose object does not exist
  *   deleted_publicly_reachable      deleted object still served (legacy row, or a thumbnail of it)
  *   missing_projection              inherited rows with no object yet (investigate the write path)
@@ -26,10 +30,11 @@ const fs = require('fs');
 const crypto = require('crypto');
 const db = require('../db/database');
 const model = require('./model');
+const { checksumContradicts } = require('./readiness');
 
 const MB = 1024 * 1024;
 const ISSUES = ['no_canonical_location', 'canonical_missing_replica_present', 'no_present_copy', 'missing_local_file', 'remote_missing',
-    'size_mismatch', 'hash_mismatch', 'orphan_location', 'deleted_publicly_reachable', 'missing_projection', 'incomplete_multipart'];
+    'size_mismatch', 'hash_mismatch', 'stale_copy', 'orphan_location', 'deleted_publicly_reachable', 'missing_projection', 'incomplete_multipart'];
 
 /** Real provider: undefined when the provider is not configured here (cannot verify), null on 404. */
 async function defaultHead(provider, key) {
@@ -73,6 +78,8 @@ async function reconcile({ verify = false, hash = false, head = defaultHead, has
     report.counts.locations = locations.length;
 
     const effective = new Map();   // location id → state after this run's checks
+    const stale = new Set();       // location ids whose recorded checksum contradicts the object's sha256
+    const proven = new Set();      // local location ids whose bytes this run hashed to the object's sha256
     const byObject = new Map();
     const write = async (loc, state, size) => {
         if (!verify) return;
@@ -109,7 +116,7 @@ async function reconcile({ verify = false, hash = false, head = defaultHead, has
                 if (actual && actual !== obj.content_hash) {
                     state = 'corrupt';
                     issue('hash_mismatch', { object_id: obj.id, provider: 'local', expected: obj.content_hash, actual });
-                }
+                } else if (actual) proven.add(loc.id);
             }
             effective.set(loc.id, state);
             await write(loc, state, st.size);
@@ -141,6 +148,17 @@ async function reconcile({ verify = false, hash = false, head = defaultHead, has
         await write(loc, state, Number(h.size));
     }
 
+    // A present copy of a ready object that records other bytes than the object's is stale (unless this run hashed it).
+    for (const loc of locations) {
+        const obj = byId.get(loc.object_id);
+        if (!obj || obj.lifecycle_status !== 'ready' || effective.get(loc.id) !== 'present' || proven.has(loc.id)) continue;
+        if (!checksumContradicts(obj, loc)) continue;
+        stale.add(loc.id);
+        issue('stale_copy', { object_id: obj.id, provider: loc.provider, key: loc.key, recorded: loc.checksum, expected: obj.content_hash,
+            canonical: loc.provider === obj.canonical_provider, legacy_ref: obj.legacy_ref });
+    }
+    const gone = (l) => ['missing', 'corrupt'].includes(effective.get(l.id)) || stale.has(l.id);
+
     // Per object: is the canonical copy there, and is any copy there at all?
     for (const obj of objects) {
         if (obj.lifecycle_status !== 'ready') continue;
@@ -149,13 +167,13 @@ async function reconcile({ verify = false, hash = false, head = defaultHead, has
         if (model.parseJson(obj.metadata, {}).virtual) continue;
         const locs = byObject.get(obj.id) || [];
         const canon = obj.canonical_provider ? locs.find(l => l.provider === obj.canonical_provider) : null;
-        const present = locs.filter(l => effective.get(l.id) === 'present');
+        const present = locs.filter(l => effective.get(l.id) === 'present' && !stale.has(l.id));
         if (!canon) {
             issue('no_canonical_location', { object_id: obj.id, kind: obj.kind, canonical_provider: obj.canonical_provider, legacy_ref: obj.legacy_ref });
-        } else if (['missing', 'corrupt'].includes(effective.get(canon.id))) {
+        } else if (gone(canon)) {
             if (present.length) issue('canonical_missing_replica_present', { object_id: obj.id, canonical: canon.provider, present: present.map(l => l.provider), legacy_ref: obj.legacy_ref });
         }
-        const knownGone = locs.length && locs.every(l => ['missing', 'corrupt'].includes(effective.get(l.id)));
+        const knownGone = locs.length && locs.every(gone);
         if (knownGone) issue('no_present_copy', { object_id: obj.id, kind: obj.kind, legacy_ref: obj.legacy_ref });
     }
 

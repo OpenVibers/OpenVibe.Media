@@ -13,6 +13,9 @@
  *     MEDIA_VERIFY_REPAIR_CORRUPT=1;
  *   - records the outcome in media_verifications (one row per object) and the run in media_verify_runs.
  *
+ * A present copy whose recorded checksum is not the object's sha256 (and that this run did not hash to it) is
+ * stale: older bytes. It is reported (stale: true), never counted good, never a re-upload source, never rewritten.
+ *
  * It NEVER deletes anything: no file unlink, no remote delete, no row delete. Objects with no good
  * copy anywhere are only counted (media_objects_no_good_copy on /metrics, the optional
  * `object_copies` readiness check) and listed by scripts/no-good-copy-report.js for an operator.
@@ -24,7 +27,7 @@ const crypto = require('crypto');
 const db = require('../db/database');
 const config = require('../config');
 const copyReport = require('./copy-report');
-const { virtualSql } = require('./readiness');
+const { virtualSql, checksumContradicts } = require('./readiness');
 
 const MB = 1024 * 1024;
 // Every remote tier the fabric knows — the canonical list lives in vod-storage (REMOTE_PROVIDERS);
@@ -75,7 +78,7 @@ async function verifyObject(obj, opts) {
     const expected = Number(obj.size_bytes) || 0;
     const locs = await db.all('SELECT * FROM media_locations WHERE object_id = ? ORDER BY id', [obj.id]);
     const results = [];
-    let goodLocal = null;
+    let goodLocal = null, goodLocalSum = null;
 
     for (const loc of locs) {
         const r = { provider: loc.provider, key: loc.key, before: loc.state, state: loc.state, size_bytes: null, note: null };
@@ -100,7 +103,8 @@ async function verifyObject(obj, opts) {
             }
             r.state = state;
             await writeState(loc, state, st.size);
-            if (state === 'present' && sizeOk && hashOk !== false) goodLocal = loc;
+            if (state === 'present' && hashOk !== true && checksumContradicts(obj, loc)) { r.stale = true; r.note = 'stale: recorded checksum is not the object\'s sha256'; continue; }
+            if (state === 'present' && sizeOk && hashOk !== false) { goodLocal = loc; goodLocalSum = hashOk ? obj.content_hash : (loc.checksum || null); }
             continue;
         }
         // b2 / r2
@@ -114,6 +118,7 @@ async function verifyObject(obj, opts) {
         if (state === 'corrupt') r.note = `size ${h.size} ≠ expected ${expected}`;
         r.state = state;
         await writeState(loc, state, Number(h.size));
+        if (state === 'present' && checksumContradicts(obj, loc)) { r.stale = true; r.note = 'stale: recorded checksum is not the object\'s sha256'; }
     }
 
     // Restore missing (and, when allowed, corrupt) remote copies from a verified-good local copy.
@@ -131,6 +136,8 @@ async function verifyObject(obj, opts) {
                 if (out === undefined) { reuploads.push({ provider: loc.provider, key: loc.key, ok: false, error: 'provider not configured' }); continue; }
                 const size = Number(out && out.size) || fs.statSync(goodLocal.key).size;
                 await writeState(loc, 'present', size);
+                // The copy now holds the local bytes: record their checksum (or none when unknown), never the old one.
+                await db.run('UPDATE media_locations SET checksum = ? WHERE id = ? AND key = ?', [goodLocalSum, loc.id, loc.key]);
                 r.state = 'present'; r.size_bytes = size; r.note = `re-uploaded from ${goodLocal.key}`;
                 reuploads.push({ provider: loc.provider, key: loc.key, ok: true, size_bytes: size, from: goodLocal.key });
             } catch (err) {
@@ -139,7 +146,7 @@ async function verifyObject(obj, opts) {
         }
     }
 
-    const good = results.filter(x => x.state === 'present').map(x => x.provider);
+    const good = results.filter(x => x.state === 'present' && !x.stale).map(x => x.provider);
     const unknown = results.some(x => x.unverifiable || x.state === 'pending');
     const status = good.length ? 'good' : unknown ? 'unverifiable' : 'no_good_copy';
     return { status, good_providers: good, locations: results, reuploads };
