@@ -64,7 +64,7 @@ proves the transcript is public: Media sends one plain-text Search document thro
 OpenVibe.Search keeps the words after the source transcript goes away; private reads and signed-in reads
 never index, and the transcript response never fails because indexing did.
 
-`transcript_index_pushes` (migration `0045_transcript_index_pushes.sql`) keeps each object's content
+`transcript_index_pushes` (migration `0049_transcript_index_pushes.sql`) keeps each object's content
 hash (excluding the read timestamp) and monotonic revision: an unchanged transcript sends nothing, a
 changed transcript bumps the revision once, and a refused outbox record leaves no push row. Off when
 Media's events outbox is off (`/events` disabled), so no document is sent outside the normal relay.
