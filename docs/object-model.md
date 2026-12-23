@@ -975,10 +975,12 @@ in `media_tier_decisions_24h{target="object",action,outcome}` on `/metrics` (VOD
 **Receipts.** The same rows are also read as receipts (`tiering.receipts24h`), so a held or backed-off move is
 never lost among refusals: per action, `decided` (a dry run: what the sweep would move), `applied` (a move made),
 `already`, `held` (refused because a hold froze placement, including a hold placed during the copy; the row's
-`error` is `held`), `refused` (every other refusal) and `failed`. `backoff` is now, not 24 hours: how many objects
-per action the sweep skips because a move of theirs failed within 6 hours, and each one's `failed_at`,
-`retry_after` and error. The sweep's result also counts `held` (of its refusals) and `skipped_backoff`. Reporting
-only: no row, outcome or move changes.
+`error` is `held`), `refused` (every other refusal) and `failed`. A sweep's refusal is logged once a day per kind,
+a hold's or any other, so a hold placed after another refusal that day is still logged and counted as held.
+`backoff` is now, not 24 hours: how many objects per action the sweep skips because a move of theirs failed within
+6 hours and is still open (a ready object not yet in R2, an R2 copy still on record; a deleted object or a move
+made since waits for nothing), and each one's `failed_at`, `retry_after` and error. The sweep's result also counts
+`held` (of its refusals) and `skipped_backoff`. No outcome or move changes.
 
 **Admin API** (`/api/v1/:app/admin/storage`, the app key, this app's objects only):
 

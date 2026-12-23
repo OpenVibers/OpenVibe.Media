@@ -43,7 +43,8 @@
  * is promoted, and a demotion never removes the last good copy: the canonical copy must check out first.
  * Every decision (done, already, refused, failed, dry_run) goes to media_object_tier_decisions with its
  * inputs and the policy in force, and counts in media_tier_decisions_24h{target="object"} on /metrics. A
- * refusal or dry run the sweep would repeat is logged once a day per object (a repeated dry run does not use
+ * refusal or dry run the sweep would repeat is logged once a day per object (a refusal per kind, a hold's or
+ * any other; a repeated dry run does not use
  * up the sweep's budget, so over a day the log shows what successive sweeps would move); an object whose move
  * failed waits FAILED_BACKOFF_H hours before the sweep tries it again.
  */
@@ -271,10 +272,15 @@ async function recordDecision({ obj, action, from, to, outcome, trigger, reason,
     }
 }
 
-/** The sweep logged the same outcome for this object and action within the last day. */
-async function loggedToday(objectId, action, outcome) {
+/**
+ * The sweep logged the same outcome for this object and action within the last day. A refusal repeats only one
+ * of its own kind, a hold's (error 'held') or any other: a hold placed after another refusal that day is logged,
+ * so the receipts count it as held, not among the refusals.
+ */
+async function loggedToday(objectId, action, outcome, held = false) {
+    const kind = outcome === 'refused' ? ` AND (COALESCE(error, '') = 'held') = ${held ? 'TRUE' : 'FALSE'}` : '';
     return !!await db.get(`SELECT 1 AS x FROM media_object_tier_decisions WHERE object_id = ? AND action = ? AND outcome = ? AND trigger = 'sweep'
-                     AND decided_at >= ov_now_iso('-1 day') LIMIT 1`, [objectId, action, outcome]);
+                     AND decided_at >= ov_now_iso('-1 day')${kind} LIMIT 1`, [objectId, action, outcome]);
 }
 
 /** A move of this object failed within the back-off window. */
@@ -308,7 +314,7 @@ async function frame(objectId, action, ctx) {
     const from = action === 'promote' ? (canon ? canon.provider : null) : 'r2';
     const to = action === 'promote' ? 'r2' : (canon ? canon.provider : null);
     const log = async (outcome, reason, extra = {}) => {
-        const repeat = trigger === 'sweep' && (outcome === 'refused' || outcome === 'dry_run') && await loggedToday(obj.id, action, outcome);
+        const repeat = trigger === 'sweep' && (outcome === 'refused' || outcome === 'dry_run') && await loggedToday(obj.id, action, outcome, !!extra.held);
         if (!repeat) await recordDecision({ obj, action, from, to, outcome, trigger, reason, inputs, settings, error: extra.error });
         return { ok: outcome === 'done' || outcome === 'already', outcome, object_id: obj.id, repeat, ...extra };
     };
@@ -852,8 +858,9 @@ async function counts24h(appId = null) {
 /**
  * The last day's decisions as receipts, by action (appId narrows them): { promote: { decided, applied, already, held,
  * refused, failed }, demote: {…}, backoff: { promote, demote, objects: [{ object_id, app_id, action, failed_at,
- * retry_after, error }] } }. backoff is now, not 24 hours: the objects the sweep skips because a move of theirs failed
- * within FAILED_BACKOFF_H hours (as inBackoff reads it), newest failure first, at most `limit` listed.
+ * retry_after, error }] } }. backoff is now, not 24 hours: the objects whose move is still open (a ready object not
+ * yet in R2, an R2 copy still on record) and failed within FAILED_BACKOFF_H hours (as inBackoff reads it), so the
+ * sweep skips them, newest failure first, at most `limit` listed.
  */
 async function receipts24h({ appId = null, limit = 20 } = {}) {
     const empty = () => Object.fromEntries(RECEIPTS.map((k) => [k, 0]));
@@ -864,9 +871,15 @@ async function receipts24h({ appId = null, limit = 20 } = {}) {
         const k = r.held ? 'held' : RECEIPT_OF[r.outcome];
         if (out[r.action] && k) out[r.action][k] += Number(r.n) || 0;
     }
-    const waiting = await db.all(`SELECT object_id, MAX(app_id) AS app_id, action, MAX(decided_at) AS failed_at, MAX(id) AS last_id
-                            FROM media_object_tier_decisions WHERE outcome = 'failed' AND decided_at >= ov_now_iso(?)${scope}
-                            GROUP BY object_id, action ORDER BY failed_at DESC, last_id DESC`, [`-${FAILED_BACKOFF_H} hours`, ...(appId ? [appId] : [])]);
+    // Only a move still open waits: a promotion of a ready native object with no R2 copy yet, a demotion of an R2
+    // copy still on record. A deleted object, or a move made since (manually or by the next try), retries nothing.
+    const waiting = await db.all(`SELECT d.object_id, MAX(d.app_id) AS app_id, d.action, MAX(d.decided_at) AS failed_at, MAX(d.id) AS last_id
+                            FROM media_object_tier_decisions d JOIN media_objects o ON o.id = d.object_id
+                            WHERE d.outcome = 'failed' AND d.decided_at >= ov_now_iso(?)${appId ? ' AND d.app_id = ?' : ''}
+                              AND ((d.action = 'promote' AND o.lifecycle_status = 'ready' AND o.legacy_ref IS NULL
+                                    AND NOT EXISTS (SELECT 1 FROM media_locations l WHERE l.object_id = o.id AND l.provider = 'r2' AND l.state = 'present'))
+                                OR (d.action = 'demote' AND EXISTS (SELECT 1 FROM media_locations l WHERE l.object_id = o.id AND l.provider = 'r2')))
+                            GROUP BY d.object_id, d.action ORDER BY failed_at DESC, last_id DESC`, [`-${FAILED_BACKOFF_H} hours`, ...(appId ? [appId] : [])]);
     const n = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 50);
     for (const w of waiting) {
         if (out.backoff[w.action] === undefined) continue;

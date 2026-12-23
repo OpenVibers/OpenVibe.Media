@@ -95,6 +95,33 @@ const crypto = require('crypto');
     assert.ok(html.includes('Moves waiting to retry') && html.includes(retrying) && html.includes('1 promotions, 0 demotions'), 'the back-off table');
     console.log('✅ operator views: receipts_24h in the report, held and skipped_backoff in the last sweep, both on /me/ops');
 
+    // ── 4. A hold placed after another refusal that day is logged as held, not lost in the once-a-day repeat ──
+    const late = await addObject();
+    await db.run(`INSERT INTO media_object_tier_decisions (decided_at, object_id, app_id, action, from_provider, to_provider, outcome, trigger, reason, error)
+            VALUES (ov_now_iso('-2 hours'), ?, 'live', 'promote', 'local', 'r2', 'refused', 'sweep', 'test', 'R2 is not available')`, [late]);
+    await model.placeHold({ object_id: late, kind: 'admin', reason: 'test' });
+    await db.run('DELETE FROM media_object_views_daily WHERE object_id != ?', [late]);   // the only candidate: no budget spent ahead of it
+    const before = (await tiering.receipts24h({ appId: 'live' })).promote;
+    const s4 = await tiering.runSweep();
+    assert.strictEqual(s4.held, 1, `the sweep counts the new hold: ${JSON.stringify(s4)}`);
+    const after = (await tiering.receipts24h({ appId: 'live' })).promote;
+    assert.deepStrictEqual([after.held - before.held, after.refused - before.refused], [1, 0], 'the receipts count it as held');
+    const s5 = await tiering.runSweep();
+    assert.deepStrictEqual([s5.held, (await tiering.receipts24h({ appId: 'live' })).promote.held], [0, after.held], 'a repeated held refusal is still logged once a day');
+    console.log('✅ a hold placed after another refusal that day counts as held, once');
+
+    // ── 5. Only a move still open waits to retry: not a deleted object's, nor one made since ──
+    const gone = await addObject();
+    await row(gone, 'failed', 1, 'failed, then the object was deleted');
+    await model.softDelete(await model.getObject(gone), { allowInUse: true });
+    const moved = await addObject();
+    await row(moved, 'failed', 2, 'failed, then promoted by hand');
+    await row(moved, 'done', 1);
+    await model.upsertLocation(moved, { provider: 'r2', key: `objects/live/${moved}`, state: 'present', size_bytes: 4096, verified: true });
+    const b = (await tiering.receipts24h({ appId: 'live' })).backoff;
+    assert.deepStrictEqual([b.promote, b.objects.map((o) => o.object_id)], [1, [retrying]], 'only the open move waits');
+    console.log('✅ backoff: a deleted object and a move made since are not waiting to retry');
+
     fs.rmSync(tmp, { recursive: true, force: true });
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });
