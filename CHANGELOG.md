@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **A recording's repair copy stays until it is proven unneeded (2026-12-23).** A WebM recording's lossless
+  `.master.mkv` was removed by finalize even when its length could not be measured, the decode check could not run,
+  the merge failed or the recording was under a hold. The health job removed it after any clean probe, without
+  comparing lengths, and the master sweep removed the master of a healthy VOD, or of a removed VOD that was still
+  held, and did the same when it could not read the VOD rows at all. All three now ask one rule
+  (`server/vod/master-retention.js`): a measured master, a served file as long (8 s slack), a passed decode, no
+  finalize issue, no hold or broadcast-part protection. Otherwise the master stays and the log says why. The sweep
+  only takes masters of removed, unheld VODs.
+
 - **MPEG-TS (JSMPEG) streams can be recorded (2026-12-22).** A JSMPEG stream had no VOD, no clips and no transcript,
   because Media had no MPEG-TS ingest. `POST /api/v1/:app/vods/:id/ingest/mpegts { url, audio_url? }` answers 202 like
   `/ingest/rtmp`. Media GETs the allow-listed `http://` source itself (`MEDIA_MPEGTS_PULL_ALLOW`, default

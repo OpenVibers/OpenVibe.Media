@@ -423,7 +423,8 @@ async function _doFinalize(vodId, opts) {
     // 2026-11-10). Decode the opening seconds before the ready transition. A recording that fails is marked
     // needs_repair and hidden; the health job re-encodes it (server/vod/vod-repair.js), lifts the quarantine and
     // re-cuts its timeline. Failure here is never fatal to the bytes: the file stays for that repair.
-    let decode = { ok: true };
+    // A check that could not run proves nothing: it is not a pass (the master below stays for the health job).
+    let decode = { ok: false };
     try { decode = await require('./decode-check').scan(filePath); }
     catch (err) { console.warn(`[VOD] vod ${vodId}: decode check could not run (${err.message})`); }
     if (decode.fault) {
@@ -445,18 +446,20 @@ async function _doFinalize(vodId, opts) {
         await _queueRetry(vodId, 'stat_failed', opts);
         return null;
     }
-    // The lossless .master.mkv archive is only a fallback. Delete it ONLY once
-    // the served webm is confirmed complete; if recovery failed, KEEP it.
+    // The lossless .master.mkv archive is the crash-repair copy. Delete it ONLY on positive evidence
+    // (server/vod/master-retention.js): the master was measured, the served webm is as long, it decoded, finalize
+    // noted nothing and no hold applies. Otherwise KEEP it; the health job's clean scan asks again later.
     if (masterPath) {
         try {
-            const webmComplete = !masterDur || durationSeconds >= masterDur - 8;
             if (fs.existsSync(masterPath)) {
-                if (webmComplete) {
+                const v = await require('./master-retention').verdict(await db.getVodById(vodId) || vod,
+                    { masterPath, masterSeconds: masterDur, servedSeconds: durationSeconds, issues, decodeOk: !!decode.ok });
+                if (v.remove) {
                     await fs.promises.unlink(masterPath);
-                    console.log(`[VOD] Removed master archive for vod ${vodId} (${path.basename(masterPath)})`);
+                    console.log(`[VOD] Removed master archive for vod ${vodId} (${path.basename(masterPath)}, ${v.reason})`);
                     await db.run('UPDATE vods SET master_file_path = NULL WHERE id = ?', [vodId]);   // not projected: no object change
                 } else {
-                    console.warn(`[VOD] vod ${vodId}: KEEPING master (webm ${durationSeconds}s still < master ${masterDur}s)`);
+                    console.warn(`[VOD] vod ${vodId}: KEEPING master (${v.reason}; webm ${durationSeconds}s, master ${masterDur}s)`);
                 }
             } else {
                 await db.run('UPDATE vods SET master_file_path = NULL WHERE id = ?', [vodId]);

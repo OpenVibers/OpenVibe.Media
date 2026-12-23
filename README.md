@@ -296,7 +296,10 @@ always `.webm`): RTMP and RTP-H.264 record by lossless stream copy into a
 fragmented **`.mp4`** (audio → AAC on the RTP path); RTP-VP8/VP9 copies into
 **`.webm`** (Opus copied); exotic codecs fall back to a libvpx re-encode with a
 lossless `.master.mkv` recovery archive. A `.seekable` sidecar is remuxed every
-60 s during recording so `/v/:id` is DVR-seekable while live.
+60 s during recording so `/v/:id` is DVR-seekable while live. The master is removed
+only when it was measured, the served file is as long and decoded, finalize noted no
+failure and no hold applies (`server/vod/master-retention.js`); anything less keeps it
+for the health job's next scan.
 
 ### Clips
 

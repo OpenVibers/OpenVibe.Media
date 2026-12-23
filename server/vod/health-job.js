@@ -23,6 +23,7 @@ const db = require('../db/database');
 const config = require('../config');
 const scanner = require('./health-scanner');
 const repair = require('./vod-repair');
+const cleanup = require('./recording-cleanup');
 
 const TICK_MS = 5 * 60 * 1000;      // scan pass every 5 minutes
 const SCAN_STALE_DAYS = 45;         // re-scan a healthy VOD at most this often
@@ -125,8 +126,9 @@ async function _scanOne(vod, { deep }) {
     if (!broken) {
         // Healthy (or duration just repaired) — record the clean scan.
         try { await db.updateVodHealth(vod.id, { status: 'ok', issues: scan.issues || [] }); } catch { /* */ }
-        // The lossless .master.mkv is only a finalize-time recovery fallback. This
-        // VOD probed healthy and is long finished — reclaim a lingering master.
+        // The lossless .master.mkv is the crash-repair copy. This VOD probed healthy and is finished: reclaim a
+        // lingering master only when the served file is as long as the measured master and no hold applies
+        // (server/vod/master-retention.js). A failed lookup or probe keeps it for the next scan.
         try {
             // Only WebM recordings have a separate .master.mkv. Guard the extension:
             // for an MP4 the regex wouldn't match and `master` would resolve to the
@@ -134,12 +136,21 @@ async function _scanOne(vod, { deep }) {
             const master = vod.master_file_path
                 || (vod.file_path && vod.file_path.endsWith('.webm') ? vod.file_path.replace(/\.webm$/, '.master.mkv') : null);
             if (master && fs.existsSync(master)) {
-                const freedMb = (fs.statSync(master).size / 1024 / 1024).toFixed(0);
-                fs.unlinkSync(master);
-                if (vod.master_file_path) { try { await db.run('UPDATE vods SET master_file_path = NULL WHERE id = ?', [vod.id]); } catch { /* */ } }   // not projected
-                console.log(`[VOD-Health] Reclaimed orphaned master for vod ${vod.id} (${freedMb}MB)`);
+                const mi = await scanner.probeMediaInfo(master).catch(() => null);
+                // An offloaded VOD is not probed here: its length is the one finalize measured on this host.
+                const served = scan.probe && scan.probe.ok ? scan.probe.duration : (Number(vod.probe_duration_seconds) || 0);
+                const v = await require('./master-retention').verdict((await db.getVodById(vod.id)) || vod,
+                    { masterPath: master, masterSeconds: mi && mi.ok ? mi.duration : 0, servedSeconds: served });
+                if (v.remove) {
+                    const freedMb = (fs.statSync(master).size / 1024 / 1024).toFixed(0);
+                    fs.unlinkSync(master);
+                    if (vod.master_file_path) { try { await db.run('UPDATE vods SET master_file_path = NULL WHERE id = ?', [vod.id]); } catch { /* */ } }   // not projected
+                    console.log(`[VOD-Health] Reclaimed master for vod ${vod.id} (${freedMb}MB, ${v.reason})`);
+                } else {
+                    console.log(`[VOD-Health] Keeping the master of vod ${vod.id}: ${v.reason}`);
+                }
             }
-        } catch { /* */ }
+        } catch (e) { console.warn(`[VOD-Health] master of vod ${vod.id} kept: ${e.message}`); }
         return { id: vod.id, status: 'ok' };
     }
 
@@ -246,9 +257,10 @@ async function _cleanupPass(deep) {
 }
 
 // Filesystem sweep for orphaned .master.mkv files: reclaim masters whose VOD is
-// gone or finished-and-healthy. PROTECTS masters that are still needed — any
-// recording, and any broken/quarantined VOD whose master is a recovery source —
-// plus a 30-min mtime grace so a just-finished finalize is never raced.
+// gone. A master an existing VOD row names is that VOD's crash-repair copy: only
+// the clean scan above decides it (server/vod/master-retention.js). The master of a
+// removed VOD that is still held stays, and so does everything when the rows or a
+// hold cannot be read. A 30-min mtime grace means a just-finished finalize is never raced.
 async function _masterSweep() {
     let dir, files;
     try {
@@ -259,15 +271,12 @@ async function _masterSweep() {
 
     const protectedNames = new Set();
     try {
-        const rows = await db.all(`SELECT file_path, master_file_path FROM vods
-            WHERE COALESCE(is_recording,0)=1
-               OR quarantined_at IS NOT NULL
-               OR health_status IN ('corrupt','zero_byte','needs_review')`);
+        const rows = await db.all('SELECT file_path, master_file_path FROM vods');
         for (const v of rows) {
             if (v.master_file_path) protectedNames.add(path.basename(v.master_file_path));
             if (v.file_path) protectedNames.add(path.basename(v.file_path.replace(/\.webm$/, '.master.mkv')));
         }
-    } catch { /* on error, protect nothing extra — the mtime guard still applies */ }
+    } catch (e) { console.warn(`[VOD-Health] Master sweep skipped: the VOD rows could not be read (${e.message})`); return; }
     // Belt-and-suspenders: never touch a master an active recording holds right now.
     try {
         const rec = require('./recorder');
@@ -282,6 +291,8 @@ async function _masterSweep() {
         try {
             const st = fs.statSync(fp);
             if (now - st.mtimeMs < 30 * 60 * 1000) continue;   // too fresh — finalize may still need it
+            const id = cleanup.vodIdOf(f);
+            if (id == null || await cleanup.heldVod(id)) continue;   // unknown owner or still held: kept (a failed lookup throws: kept)
             fs.unlinkSync(fp);
             freed += st.size; n++;
             if (n >= 25) break;                                 // cap per sweep
@@ -597,4 +608,4 @@ function stop() {
     if (_timer) { clearInterval(_timer); _timer = null; }
 }
 
-module.exports = { start, stop, _tick, _scanOne, _repairBackoff, _repairWaiting, _repairFailed, _layoutSweep, _checkLayout, _remuxVerified, _publishRepaired, _republishPass, _republishFromR2 };
+module.exports = { start, stop, _tick, _scanOne, _masterSweep, _repairBackoff, _repairWaiting, _repairFailed, _layoutSweep, _checkLayout, _remuxVerified, _publishRepaired, _republishPass, _republishFromR2 };
