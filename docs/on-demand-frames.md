@@ -62,6 +62,15 @@ the object's current row under its row lock, so a restore that lands first keeps
 fences frame work still pending for that object, so a retired result never recreates the cache; and one object whose
 erase fails is counted and retried by the next sweep without holding up the others.
 
+Pending work is told apart from finished work when `MEDIA_FRAMES_PENDING_AFTER_MS` is above 0 (off by default; it
+must be shorter than the 30 s work deadline to take effect). Then a metadata or image read waits at most that long for
+a cold rebuild; if the rebuild is still queued or running, the answer is `202` JSON `{ object_id, at_ms, status:
+"pending", code: "frames.pending", detail, retry_after_s }` with `Retry-After` and `private, no-store`, never a frame
+URL or bytes. The rebuild goes on under its own deadline, worker slot and removal fence; a retry joins that same
+build, and once it ends the next read is a normal 200 from the cache. Only an authorized, non-active object can be
+pending: denied and missing objects stay 404. A build that fails still answers its error (for example 503
+`frames.unavailable`) to the next read. Strips and search keep their single work budget and are unchanged.
+
 The deployed SDK surface is `sdk.frames(objectId).at()`, `.strip()` and `.search()`; search calls the mounted
 `POST /v1/frames/:objectId/search` route documented in `docs/frame-search.md`. The Media MCP server exposes read-only
 `media.frame.at`, `media.frame.strip` and `media.frame.search` tools for completed broadcasts. Describe-this-frame,

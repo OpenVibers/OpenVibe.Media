@@ -25,6 +25,19 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         if (err && err.status === 503) return http.sendProblem(res, 503, err.code || 'frames.unavailable', { detail: err.message || 'Frame is unavailable' });
         return http.sendProblem(res, 503, 'frames.unavailable', { detail: 'Frame is unavailable' });
     };
+    // A rebuild still running after the answer wait (service pendingAfterMs) is pending, not failed: 202 with a
+    // retry hint and no frame URL; an anonymous browser reader of a public object can read it like the 200.
+    const pendingOf = async (req, res, actor, at, run) => {
+        try { return await run(); } catch (err) {
+            if (!err || err.status !== 202 || res.headersSent) throw err;
+            const retryAfterS = Number.isSafeInteger(err.retryAfterS) && err.retryAfterS > 0 ? err.retryAfterS : 1;
+            if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
+            res.set('Retry-After', String(retryAfterS));
+            res.status(202).json({ object_id: req.params.objectId, at_ms: at, status: 'pending', code: 'frames.pending',
+                detail: 'The frame is still being built; retry shortly', retry_after_s: retryAfterS });
+            return null;
+        }
+    };
     const atOf = (req) => {
         const raw = req.query.at_ms;
         if (typeof raw !== 'string' || !AT_MS.test(raw)) return null;
@@ -89,7 +102,8 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         const format = formatOf(req, res, next);
         if (format == null) return;
         const actor = await actorOf(req);
-        const out = await service.frameAt(req.params.objectId, at, actor, { format });
+        const out = await pendingOf(req, res, actor, at, () => service.frameAt(req.params.objectId, at, actor, { format }));
+        if (out === null) return;
         if (out && out.active) return next();
         if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
         return res.json(out);
@@ -100,7 +114,8 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         const format = formatOf(req, res, next);
         if (format == null) return;
         const actor = await actorOf(req);
-        const out = await service.frameImage(req.params.objectId, at, actor, { format });
+        const out = await pendingOf(req, res, actor, at, () => service.frameImage(req.params.objectId, at, actor, { format }));
+        if (out === null) return;
         if (out && out.active) return next();
         if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
         res.type(out.mime || 'image/webp');

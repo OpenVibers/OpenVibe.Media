@@ -87,6 +87,10 @@ const notAvailable = (detail = 'No frame is available at that time') => frameErr
 const vodGone = (detail = 'The source video is gone and no retained frame exists') => frameError(410, 'frames.vod_gone', detail);
 const invalid = (detail = 'at_ms must be a nonnegative integer') => frameError(400, 'frames.invalid_request', detail);
 const busy = (detail = 'The frame rebuild queue is busy; retry shortly') => frameError(429, 'frames.busy', detail);
+// Not an error to the caller: an authorized rebuild still running after the answer wait (pendingAfterMs) keeps going in
+// the background, and the route answers 202 frames.pending with Retry-After so a client can tell it from failed work.
+const pending = (retryAfterS) => Object.assign(frameError(202, 'frames.pending', 'The frame is still being built; retry shortly'),
+    { retryAfterS });
 
 function within(root, candidate) {
     const a = path.resolve(root), b = path.resolve(candidate);
@@ -110,7 +114,9 @@ function isFrameObject(obj) {
 
 const removeTreeDefault = (dir) => fs.rm(dir, { recursive: true, force: true });
 
-function createFrameService({ database = db, objectAccess = access, deriveJobs = derive, config: cfg = config, maxDiskBytes = MAX_DISK_BYTES, maxDiskEntries = MAX_DISK_ENTRIES, stripBudgetMs = STRIP_BUDGET_MS, searchBudgetMs = SEARCH_BUDGET_MS, searchMaxMarkers = SEARCH_MAX_MARKERS, removeTree = removeTreeDefault } = {}) {
+function createFrameService({ database = db, objectAccess = access, deriveJobs = derive, config: cfg = config, maxDiskBytes = MAX_DISK_BYTES, maxDiskEntries = MAX_DISK_ENTRIES, stripBudgetMs = STRIP_BUDGET_MS, searchBudgetMs = SEARCH_BUDGET_MS, searchMaxMarkers = SEARCH_MAX_MARKERS, removeTree = removeTreeDefault, pendingAfterMs = (cfg.frames && cfg.frames.pendingAfterMs) || 0 } = {}) {
+    const pendingMs = Number.isFinite(pendingAfterMs) && pendingAfterMs > 0 ? Math.floor(pendingAfterMs) : 0;
+    const building = new Map();   // flight -> queued-or-running single-frame build (pending mode only)
     const root = () => path.join(path.resolve(cfg.objects.path), '.frames');
     // Removal fence (sweepRemoved): an object's epoch is raised, under the disk lock, when its frames are erased
     // because it is deleted or has no row. Every authorized object carries the epoch read before its row was read; a
@@ -555,8 +561,34 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         const hit = memoryLookup(obj, atMs, generation, format);
         if (hit) return hit;
         const flight = `${obj.id}|${atMs}|${generation}|${format}|${epochOf(obj)}`;
+        // Pending mode: the caller waits at most pendingMs (shorter than the work deadline); the build keeps its own
+        // deadline and slot, and a retry joins the same queued or running build instead of queueing another.
+        if (pendingMs && pendingMs < timeoutMs) {
+            let build = inflight.get(flight) || building.get(flight);
+            if (!build) {
+                build = limited(() => frameNow(obj, atMs, source, generation, format, { timeoutMs, deadline }), { timeoutMs, deadline });
+                const own = build;
+                building.set(flight, own);
+                own.finally(() => { if (building.get(flight) === own) building.delete(flight); }).catch(() => {});
+            }
+            return await answerOrPending(build, pendingMs);
+        }
         if (inflight.has(flight)) return await timedWait(inflight.get(flight), timeoutMs, 'Frame rebuild did not finish within the work deadline');
         return await limited(() => frameNow(obj, atMs, source, generation, format, { timeoutMs, deadline }), { timeoutMs, deadline });
+    }
+
+    function answerOrPending(build, waitMs) {
+        return new Promise((resolve, reject) => {
+            let done = false;
+            const timer = setTimeout(() => {
+                if (done) return;
+                done = true;
+                reject(pending(Math.max(1, Math.ceil(waitMs / 1000))));
+            }, waitMs);
+            if (timer.unref) timer.unref();
+            build.then((value) => { if (!done) { done = true; clearTimeout(timer); resolve(value); } },
+                (err) => { if (!done) { done = true; clearTimeout(timer); reject(err); } });
+        });
     }
 
     // resolveSource returns null only when the source is confirmed absent; a rejection (database, placement or

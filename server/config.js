@@ -111,6 +111,13 @@ const config = {
         maxChildNamespaces: Math.max(0, intEnv('MEDIA_NAMESPACE_MAX_CHILDREN', 100)),   // children per tenant
     },
 
+    // On-demand frames (server/frames/service.js, docs/on-demand-frames.md): with MEDIA_FRAMES_PENDING_AFTER_MS > 0 a
+    // single-frame read waits at most that long; a rebuild still running then answers 202 frames.pending with
+    // Retry-After while the work goes on. 0 (the default) keeps waiting for the whole work deadline.
+    frames: {
+        pendingAfterMs: Math.max(0, intEnv('MEDIA_FRAMES_PENDING_AFTER_MS', 0)),
+    },
+
     // Per-actor limits at the capability boundaries (server/actor-limits.js, roadmap WS-R task 4): what a
     // read route allows each caller. Uploads, deletes and jobs set tighter numbers where they are mounted.
     limits: {
