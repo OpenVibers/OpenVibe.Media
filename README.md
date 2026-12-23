@@ -48,8 +48,8 @@ without `DATABASE_URL`, development uses an embedded PGlite database in `data/pg
   export and deletion), OpenVibe.Live (`live.lineage.resolve`), OpenVibe.Events (the outbox relay and
   the account and revocation subscriptions)
 - Backblaze B2 and Cloudflare R2 (S3 API) when configured; `ffmpeg`/`ffprobe` on the host
-- `openvibe-contracts` v0.490.0, `openvibe-sdk` v0.237.0 (tokens, events outbox, usage readings, per-actor limits),
-  `openvibe-shared` v4.492.0, pinned by release tarball
+- `openvibe-contracts` v0.490.0, `openvibe-sdk` v0.239.0 (tokens, events outbox, usage readings, per-actor limits),
+  `openvibe-shared` v4.495.0, pinned by release tarball
 
 ## Capabilities
 
@@ -132,7 +132,7 @@ server/
                          storage.orphans.scan (monthly storage orphan report, service-wide, report only),
                          storage.move.cleanup (the alert for placement moves whose delete keeps failing, service-wide)
   client-ip.js           trust proxy = loopback; req.ip is the only client address
-(openvibe-shared v4.492.0, openvibe-contracts v0.490.0, openvibe-sdk v0.237.0: pinned release tarballs, installed by npm)
+(openvibe-shared v4.495.0, openvibe-contracts v0.490.0, openvibe-sdk v0.239.0: pinned release tarballs, installed by npm)
 scripts/smoke-test.sh    end-to-end smoke test (boots a temp instance)
 scripts/reconcile-objects.js / object-invariant.js / no-good-copy-report.js   object-model operator tools
 scripts/media-jobs.js     list jobs, run the size-invariant scan (dry run by default), approve/cancel proposals
@@ -662,9 +662,14 @@ model current. Full reference: **[docs/object-model.md](docs/object-model.md)**.
   270 degrees; only its owner (the `X-OV-Subject` or app user it belongs to) may. The stored pixels are turned,
   the uploader's file is kept beside them as `<file>.original`, and every size follows because the variants are
   made from the stored file. Each turn is recorded with who and when in the object's `metadata.rotation_audit`.
-  A retry after a lost reply turns once: send an `Idempotency-Key`, or name the picture the click was made on with
-  `If-Match: "<content_hash>"` (or `expected_content_hash`): the same click again answers from its receipt, a click
-  on a picture that has turned since is 412 `media.rotate.stale`. A purge erases every generation file and receipt.
+  A retry after a lost reply turns once: send an `Idempotency-Key` (yours alone: the same key from another app or
+  person is another turn), or name the picture the click was made on with `If-Match: "<turn_tag>"` (or
+  `expected_content_hash`), the object's `turn_tag` (`<content_hash>.<generation>`, new with every committed turn):
+  the same click again answers from its receipt, even after later turns, and a click on a picture that has turned
+  since is 412 `media.rotate.stale`. A bare `content_hash` still works: its retry while that turn is still the
+  latest is answered from the receipt, but once other turns bring its bytes back (turned right then left) it cannot
+  tell a late retry from a new click, so it is 428 `media.rotate.tag_required`, never guessed. A purge erases every
+  generation file and receipt.
   A picture whose EXIF did not settle its orientation is marked `orientation_status: orientation unknown`;
   with the owner's detector on in OpenVibe.AI (`pics.orientation`; off by default) `server/images/ai-orientation.js`
   asks it about a 256 px copy and turns the picture only above the owner's confidence. `node
@@ -810,6 +815,6 @@ restart; afterwards `sudo ovhost rollback media --to <sha>`.
 
 <!-- versions:start -->
 - openvibe-contracts: v0.490.0
-- openvibe-sdk: v0.237.0
-- openvibe-shared: v4.492.0
+- openvibe-sdk: v0.239.0
+- openvibe-shared: v4.495.0
 <!-- versions:end -->
