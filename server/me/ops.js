@@ -9,6 +9,7 @@
  *   recompute({ appId })       refresh the namespaces' usage snapshot from the rows (namespaces.reconcile),
  *                              the one write here
  *
+ * b2_reads is what left B2 today against its daily cap, by purpose, and the last 14 days (service-wide).
  * Read from the database only: no provider is called, no file is opened and no directory is walked, so
  * a page load stays cheap and a restore drill (MEDIA_DRILL) can render it. Nothing runs at load.
  * Callers: GET /api/v2/me/ops and /me/ops (a Network token with staff.site.view; the recompute needs
@@ -209,6 +210,8 @@ async function report({ appId = null, limit = 50 } = {}) {
         projection: await projection(appId),
         tiering: await tiering(appId, n),
         namespaces: await namespaceSnapshot(appId),
+        // Service-wide whatever the scope: B2's daily download cap is the account's (server/placement/b2-reads.js).
+        b2_reads: await require('../placement/b2-reads').report(),
     };
 }
 

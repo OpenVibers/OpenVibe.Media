@@ -1,0 +1,131 @@
+/**
+ * OpenVibe.Media — what leaves B2 (the paid store) each UTC day, by purpose, held against its daily download cap.
+ *
+ * On 12-23 B2's daily cap was reached and nobody could say from what: only reads through the shield were logged. This
+ * counts the reads Media makes itself, by the bytes that actually came through their stream: moves between stores and
+ * restores to the disk, fetches to cut a clip, rebuilds (seeking, repair), copy checks and the shield's cache refresh.
+ *
+ *   add(provider, purpose, bytes, { reads, now })   count bytes read from a provider (only B2 is counted); the day is
+ *                                                   the UTC day of `now`, so a flush after midnight keeps it there
+ *   meter(provider, purpose, body)                  the same stream, counting each chunk as it passes (one read)
+ *   await flush()                                   add the counts kept in memory to media_b2_read_days (every 30 s and
+ *                                                   at stop); on failure they are put back and the error is thrown
+ *   await report({ now, days })                     today against the cap, by purpose, and the last `days` days
+ *
+ * The cap is the storage_tier setting b2DailyReadCapGb (200 GB, decimal like B2's own). Not counted yet: viewers
+ * through the shield (nginx fetches those slices), presigned reads handed to ffmpeg or a viewer (`not_counted_yet`).
+ */
+'use strict';
+
+const { Transform, pipeline } = require('stream');
+const db = require('../db/database');
+
+const PURPOSES = {
+    move: 'Moves between stores',
+    clip: 'Fetched to cut a clip',
+    rebuild: 'Rebuild for seeking or repair',
+    verify: 'Copy checks',
+    cache_refresh: 'Cache refresh',
+    other: 'Other',
+};
+const NOT_COUNTED_YET = ['Viewers through the shield (cache hit or miss)', 'Crawlers', 'Thumbnails and previews read by ffmpeg', 'Presigned links handed to viewers'];
+const GB = 1e9;
+const DAY_MS = 86400000;
+
+const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
+let pending = new Map();   // day|purpose → { day, purpose, reads, bytes }
+
+function add(provider, purpose, bytes, { reads = 1, now = Date.now() } = {}) {
+    if (String(provider || '').toLowerCase() !== 'b2') return;
+    const p = Object.prototype.hasOwnProperty.call(PURPOSES, purpose) ? purpose : 'other';
+    const day = dayOf(now);
+    const k = `${day}|${p}`;
+    const b = pending.get(k) || { day, purpose: p, reads: 0, bytes: 0 };
+    b.reads += Math.max(0, Math.round(Number(reads) || 0));
+    b.bytes += Math.max(0, Math.round(Number(bytes) || 0));
+    pending.set(k, b);
+}
+
+/** A pass-through of `body` that counts what it reads; errors and destroy() reach the source (pipeline). */
+function meter(provider, purpose, body) {
+    if (String(provider || '').toLowerCase() !== 'b2' || !body || typeof body.pipe !== 'function') return body;
+    add(provider, purpose, 0);
+    const counter = new Transform({
+        transform(chunk, _enc, cb) { add(provider, purpose, chunk.length, { reads: 0 }); cb(null, chunk); },
+    });
+    pipeline(body, counter, () => { /* the consumer sees the error on `counter` */ });
+    return counter;
+}
+
+async function flush() {
+    if (!pending.size) return 0;
+    const batch = [...pending.values()];
+    pending = new Map();
+    try {
+        await db.getDb().tx(async () => {
+            for (const b of batch) {
+                await db.run(`INSERT INTO media_b2_read_days (day, purpose, reads, bytes, updated_at) VALUES (?, ?, ?, ?, now())
+                    ON CONFLICT (day, purpose) DO UPDATE SET reads = media_b2_read_days.reads + excluded.reads,
+                    bytes = media_b2_read_days.bytes + excluded.bytes, updated_at = now()`, [b.day, b.purpose, b.reads, b.bytes]);
+            }
+        });
+    } catch (err) {
+        for (const b of batch) {
+            const k = `${b.day}|${b.purpose}`;
+            const t = pending.get(k) || { day: b.day, purpose: b.purpose, reads: 0, bytes: 0 };
+            t.reads += b.reads; t.bytes += b.bytes;
+            pending.set(k, t);
+        }
+        throw err;
+    }
+    return batch.length;
+}
+
+function capBytes() {
+    const vs = require('../vod/vod-storage');
+    const gb = Number(vs.getSettings().b2DailyReadCapGb);
+    return { bytes: gb > 0 ? Math.round(gb * GB) : null, source: vs.settingSource('b2DailyReadCapGb') };
+}
+
+/** Today against the cap and the last `days` UTC days (newest first, empty days as 0). A failed query throws. */
+async function report({ now = Date.now(), days = 14 } = {}) {
+    const n = Math.min(Math.max(parseInt(days, 10) || 14, 1), 60);
+    const list = Array.from({ length: n }, (_, i) => dayOf(now - i * DAY_MS));
+    const exists = await db.get("SELECT 1 AS x FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'media_b2_read_days'");
+    const cap = capBytes();
+    if (!exists) return { available: false, cap_bytes: cap.bytes, cap_source: cap.source, note: 'Not counted on this database yet.' };
+    const rows = await db.all('SELECT day, purpose, reads, bytes FROM media_b2_read_days WHERE day >= ? AND day <= ?', [list[n - 1], list[0]]);
+    // What this process counted and has not written yet belongs in the answer too.
+    for (const b of pending.values()) if (b.day >= list[n - 1] && b.day <= list[0]) rows.push(b);
+    const byDay = new Map(list.map((d) => [d, { day: d, reads: 0, bytes: 0, by_purpose: {} }]));
+    for (const r of rows) {
+        const d = byDay.get(String(r.day));
+        if (!d) continue;
+        const p = d.by_purpose[r.purpose] || (d.by_purpose[r.purpose] = { reads: 0, bytes: 0 });
+        p.reads += Number(r.reads); p.bytes += Number(r.bytes);
+        d.reads += Number(r.reads); d.bytes += Number(r.bytes);
+    }
+    const today = byDay.get(list[0]);
+    const midnight = new Date(`${list[0]}T00:00:00.000Z`).getTime() + DAY_MS;
+    return {
+        available: true,
+        provider: 'b2',
+        cap_bytes: cap.bytes,
+        cap_source: cap.source,
+        today: {
+            day: today.day, reads: today.reads, bytes: today.bytes,
+            share: cap.bytes ? today.bytes / cap.bytes : null,
+            resets_at: new Date(midnight).toISOString(),
+            by_purpose: Object.entries(today.by_purpose).map(([purpose, v]) => ({ purpose, label: PURPOSES[purpose] || purpose, ...v }))
+                .sort((a, b) => b.bytes - a.bytes || a.purpose.localeCompare(b.purpose)),
+        },
+        days: [...byDay.values()],
+        purposes: PURPOSES,
+        not_counted_yet: NOT_COUNTED_YET,
+        note: 'Service-wide: B2\'s cap is the account\'s, not one tenant\'s. Bytes are what came through each read\'s stream.',
+    };
+}
+
+function _reset() { pending = new Map(); }
+
+module.exports = { add, meter, flush, report, dayOf, PURPOSES, NOT_COUNTED_YET, _reset };

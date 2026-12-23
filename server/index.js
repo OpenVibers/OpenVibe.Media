@@ -508,6 +508,8 @@ const ready = (async () => {
         // minute, and every closed hour sent as media.usage.recorded (server/s3/usage.js).
         const s3usage = require('./s3/usage');
         every(30 * 1000, async () => { try { await s3usage.flush(); } catch (err) { console.warn('[S3] usage flush:', err.message); } });
+        // Bytes read out of B2 by purpose, against its daily cap (server/placement/b2-reads.js; the admin storage page).
+        every(30 * 1000, async () => { try { await require('./placement/b2-reads').flush(); } catch (err) { console.warn('[B2] read counts flush:', err.message); } });
         every(60 * 1000, async () => { try { await s3usage.sample(); } catch (err) { console.warn('[S3] usage sample:', err.message); } });
         every(5 * 60 * 1000, async () => {
             try { const n = await s3usage.emit(); if (n) console.log(`[S3] ${n} usage rollup(s) sent`); } catch (err) { console.warn('[S3] usage rollups:', err.message); }
@@ -642,6 +644,7 @@ const ready = (async () => {
             () => { const v = require('./actor-limits').valkey(); if (v) v.close().catch(() => {}); },
             () => { for (const t of timers) clearInterval(t); },
             () => require('./s3/usage').flush().catch((err) => console.warn('[S3] usage flush at stop:', err.message)),
+            () => require('./placement/b2-reads').flush().catch((err) => console.warn('[B2] read counts flush at stop:', err.message)),
         ],
         close: [async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); }, () => db.close()],
         deadlineMs: 70000,

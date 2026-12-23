@@ -328,6 +328,35 @@ function renderDetail({ person, obj }) {
 
 // ── Operator views (/me/ops) ─────────────────────────────────
 
+/** Decimal GB, as B2 counts its cap. */
+const gb = (n) => `${(Number(n) || 0) >= 1e11 ? Math.round(n / 1e9) : ((Number(n) || 0) / 1e9).toFixed(2)} GB`;
+const pct = (share) => (share == null ? '' : `${Math.round(share * 100)} %`);
+
+/** What left the paid store (B2) today against its daily cap, by purpose, and the last days. */
+function b2ReadsSection(b) {
+    if (!b) return '';
+    if (!b.available) return `<section aria-labelledby="b2-h"><h2 id="b2-h">Paid store reads</h2><p class="empty">${esc(b.note)}</p></section>`;
+    const t = b.today;
+    const label = (p) => esc((b.purposes && b.purposes[p]) || p);
+    const top = (d) => Object.entries(d.by_purpose).sort((x, y) => y[1].bytes - x[1].bytes)[0];
+    return `<section aria-labelledby="b2-h">
+    <h2 id="b2-h">Paid store reads</h2>
+    <p class="hint">Bytes read out of B2 today (UTC), against its daily cap. ${esc(b.note)}</p>
+    <dl class="facts">
+      <dt>Today</dt><dd><strong>${esc(gb(t.bytes))}</strong>${b.cap_bytes ? ` of ${esc(gb(b.cap_bytes))} · ${esc(pct(t.share))} of the cap` : ' · no cap set'} · ${num(t.reads)} reads</dd>
+      <dt>Resets</dt><dd>${esc(fmtWhen(t.resets_at))}</dd>
+      <dt>Not counted yet</dt><dd>${(b.not_counted_yet || []).map(esc).join(' · ')}</dd>
+    </dl>
+    <h3>Today by purpose</h3>
+    ${table('Paid store reads today by purpose', ['Purpose', 'Read', 'Reads'], t.by_purpose.map(x => [esc(x.label), esc(gb(x.bytes)), num(x.reads)]), { numeric: [1, 2] }) || '<p class="empty">Nothing read today.</p>'}
+    <h3>Last ${num(b.days.length)} days</h3>
+    ${table('Paid store reads by day', ['Day', 'Read', 'Of the cap', 'Most from'], b.days.map(d => {
+        const m = top(d);
+        return [esc(d.day), esc(gb(d.bytes)), esc(b.cap_bytes ? pct(d.bytes / b.cap_bytes) : ''), m ? `${label(m[0])} <span class="sub">${esc(gb(m[1].bytes))}</span>` : 'none'];
+    }), { numeric: [1, 2] })}
+  </section>`;
+}
+
 function renderOps({ person, report, canRecompute, recomputed = null }) {
     const r = report;
     const opt = (v, label) => `<option value="${esc(v)}"${(r.scope === 'all' ? '' : r.scope) === v ? ' selected' : ''}>${esc(label)}</option>`;
@@ -353,6 +382,8 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     ${card(num(Object.values(projection.unprojected).reduce((a, b) => a + b, 0)), 'rows without an object')}
     ${card(num(t.pending_offload), 'VODs eligible to offload')}
   </div>
+
+  ${b2ReadsSection(r.b2_reads)}
 
   <section aria-labelledby="jobs-h">
     <h2 id="jobs-h">Failed jobs</h2>

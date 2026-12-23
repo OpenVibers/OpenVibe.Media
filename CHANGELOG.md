@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **What is read from the paid store, by purpose (2026-12-23).** B2's daily download cap was reached on 12-23 and
+  nobody could say from what: only reads through the shield were logged. Media now counts every read it makes of B2
+  itself, by the bytes that came through the read's stream, per UTC day and purpose (`media_b2_read_days`): moves
+  between stores, restores to the disk for a rebuild or a clip, copy checks and the shield's cache refresh. `GET
+  /api/v1/:app/admin/storage/b2-reads` and `/me/ops` show today against the cap (`b2DailyReadCapGb`, 200 GB), by
+  purpose, and the last 14 days. Viewers and crawlers through the shield and presigned reads by ffmpeg are not counted
+  yet, and the page says so. Nothing pauses yet.
+
 - **MPEG-TS (JSMPEG) streams can be recorded (2026-12-22).** A JSMPEG stream had no VOD, no clips and no transcript,
   because Media had no MPEG-TS ingest. `POST /api/v1/:app/vods/:id/ingest/mpegts { url, audio_url? }` answers 202 like
   `/ingest/rtmp`. Media GETs the allow-listed `http://` source itself (`MEDIA_MPEGTS_PULL_ALLOW`, default

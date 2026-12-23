@@ -121,7 +121,10 @@ async function purge({ provider, key, size, presign, fetchImpl = globalThis.fetc
             const range = `bytes=${i * SLICE_BYTES}-${(i + 1) * SLICE_BYTES - 1}`;
             try {
                 const r = await fetchImpl(base + refresh, { headers: { Range: range }, signal: AbortSignal.timeout(15000) });
-                try { await r.arrayBuffer(); } catch { /* drained */ }
+                // nginx fetched this slice from the provider again to store it: those bytes left the store.
+                let bytes = 0;
+                try { bytes = (await r.arrayBuffer()).byteLength; } catch { /* drained */ }
+                require('./b2-reads').add(provider, 'cache_refresh', bytes);
                 purged++;
             } catch { failed++; }
         }
