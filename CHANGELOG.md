@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Lower renditions are approved per video, after their cost is shown (2026-12-23, plan 327).** With
+  `MEDIA_RENDITIONS=1`, every video anyone played was queued a 720p re-encode: CPU and storage nobody had approved.
+  Source quality is now the default for every video. An administrator, through the app's key, reads
+  `GET /api/v1/:app/admin/storage/renditions/:objectId` (the CPU seconds and storage bytes the rung would cost, and
+  its readiness) and approves it with `PUT …/:objectId/720p { estimate_id, approved_by }`. A creator acting through
+  the app cannot approve, and neither can a play request or analytics. Without an approval no job is queued or run,
+  the master playlist lists only the source, and the rung's own playlist URL is 404. 720p rows made before this
+  change stay stored but unlisted until someone approves them. A failed rung leaves the source playing. `DELETE`
+  withdraws an approval: the rung leaves the playlist at once, a queued job is refused when it runs, and the source
+  and stored rows stay. Migration `0049_rendition_grants`.
+
 - **MPEG-TS (JSMPEG) streams can be recorded (2026-12-22).** A JSMPEG stream had no VOD, no clips and no transcript,
   because Media had no MPEG-TS ingest. `POST /api/v1/:app/vods/:id/ingest/mpegts { url, audio_url? }` answers 202 like
   `/ingest/rtmp`. Media GETs the allow-listed `http://` source itself (`MEDIA_MPEGTS_PULL_ALLOW`, default

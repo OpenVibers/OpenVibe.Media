@@ -19,9 +19,10 @@
  * queueRendition(appId, objectId, { rendition }) enqueues `rendition.create` for a ready media object that does not have
  * that rendition yet (docs/media-fabric.md §5, F4): lazily, from the master playlist route and from
  * GET …/download?format=json (objects/hls.js). Nothing happens (null) with MEDIA_HLS_ENABLED or MEDIA_RENDITIONS off,
- * for a missing, unready, held or non-media object, for a virtual clip (it plays its source's window), or once the rows
- * exist. One job per object, rendition AND source cut: dedupeActive joins a queued or running one, and the idempotency
- * key `rendition.create:<id>:<name>:<srcver>` (srcver = a short hash of the source rows) answers a later request with
+ * for a missing, unready, held or non-media object, for a virtual clip (it plays its source's window), for a rung no
+ * administrator approved for this object (objects/rendition-grants.js), or once the rows exist. One job per object,
+ * rendition, source cut AND approval: dedupeActive joins a queued or running one, and the idempotency key
+ * `rendition.create:<id>:<name>:<srcver>:<grant>` (srcver = a short hash of the source rows) answers a later request with
  * the same job — so a source below the rung's height settles after the one job that decided to skip it, while a re-cut
  * source gets a new key and is queued again. → the job id, or null.
  */
@@ -133,14 +134,20 @@ async function queueRendition(appId, objectId, { rendition = null } = {}) {
     if (isVirtualClip(obj) || (obj.kind === 'clip' && !await timeline.has(obj.id))) return null;
     const queue = require('../jobs/queue');
     const names = rendition ? [String(rendition)] : renditionNames();
+    // Only a rung an administrator approved for this object (objects/rendition-grants.js); a failed lookup queues none.
+    let grants;
+    try { grants = await require('./rendition-grants').grantsOf(obj.id); } catch (err) {
+        console.warn(`[HLS] Rendition approvals unreadable for ${obj.id}:`, err.message);
+        return null;
+    }
     const srcVer = sourceVersion(await timeline.list(obj.id, timeline.SOURCE));
     let first = null;
     for (const name of names) {
-        if (await timeline.has(obj.id, name)) continue;
-        const params = require('../jobs/rendition').spec.validate({ appId, obj, params: { rendition: name } });
+        if (!grants.has(name) || await timeline.has(obj.id, name)) continue;
+        const params = await require('../jobs/rendition').spec.validate({ appId, obj, params: { rendition: name } });
         const r = await queue.enqueue({
             appId, type: 'rendition.create', objectId: obj.id, params,
-            dedupeActive: true, idempotencyKey: `rendition.create:${obj.id}:${name}:${srcVer}`, createdBy: 'system:rendition',
+            dedupeActive: true, idempotencyKey: `rendition.create:${obj.id}:${name}:${srcVer}${require('./rendition-grants').keySuffix(grants.get(name))}`, createdBy: 'system:rendition',
         });
         if (r.created) require('../jobs/worker').kick();
         if (first == null && r.job) first = r.job.id;
@@ -169,4 +176,4 @@ async function queueRecut(appId, objectId, { reason = 'repair', version = null, 
     return r.job ? r.job.id : null;
 }
 
-module.exports = { queueCmaf, queuePack, queueRendition, queueRecut, isVirtualClip };
+module.exports = { queueCmaf, queuePack, queueRendition, queueRecut, isVirtualClip, sourceVersion };

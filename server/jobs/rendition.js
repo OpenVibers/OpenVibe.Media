@@ -17,7 +17,8 @@
  * A source whose picture changes shape (jobs/shapes.js) is cut as its source timeline is: one period per shape, each on
  * its own canvas scaled to the rung's height, with its own init segment.
  *
- * Refused: MEDIA_HLS_ENABLED or MEDIA_RENDITIONS off, a source that is not ready or not media (permanent), an object
+ * Refused: MEDIA_HLS_ENABLED or MEDIA_RENDITIONS off, a rung no administrator approved for the object (checked when
+ * posted, when run and again right before publishing; objects/rendition-grants.js), a source that is not ready or not media (permanent), an object
  * under a hold (retried), a source with no video stream (permanent), less free disk than the source size plus
  * MEDIA_UPLOAD_MIN_FREE_MB (retried later). Idempotent: a re-run whose bytes match reuses the rows and locations, and
  * only uploads what is not durable yet; an abort or a failure before the commit removes what it staged.
@@ -51,7 +52,16 @@ function disabled() {
     return new JobError('media.renditions.disabled', 'On-demand renditions are off on this server (MEDIA_RENDITIONS)', { permanent: true, status: 409 });
 }
 
-function validate({ obj, params }) {
+function notApproved(rendition) {
+    return new JobError('media.rendition.not_approved', `No administrator approved ${rendition} for this object (admin/storage/renditions)`, { permanent: true, status: 409 });
+}
+
+/** Refuse a rung that is not approved for the object now: on posting, on running and right before publishing. */
+async function checkApproved(objectId, rendition) {
+    if (!await require('../objects/rendition-grants').grantOf(objectId, rendition)) throw notApproved(rendition);
+}
+
+async function validate({ obj, params }) {
     if (!config.hls.enabled) throw hlsDisabled();
     if (!config.hls.renditions) throw disabled();
     if (!obj) throw new JobError('media.job.invalid', 'rendition.create needs object_id', { permanent: true });
@@ -60,6 +70,7 @@ function validate({ obj, params }) {
     const name = String(p.rendition || DEFAULT_RENDITION);
     if (!Object.prototype.hasOwnProperty.call(RENDITIONS, name)) throw new JobError('media.job.invalid', `params.rendition must be one of ${Object.keys(RENDITIONS).join(', ')}`, { permanent: true });
     p.rendition = name;
+    await checkApproved(obj.id, name);
     return p;
 }
 
@@ -84,6 +95,7 @@ async function run(job, ctx) {
     const rendition = String(job.params.rendition || DEFAULT_RENDITION);
     const targetHeight = RENDITIONS[rendition];
     if (!targetHeight) throw new JobError('media.job.invalid', `${rendition} is not a rendition of this server`, { permanent: true });
+    await checkApproved(src.id, rendition);
     if (await require('../objects/model').isHeld(src.id)) throw new JobError('media.object.held', 'The object is under a hold: no rendition is made', { retryAfterS: 6 * 3600 });
     // Rows already committed (another run, or a previous request): nothing to do. A pack may have moved them since.
     if (await timeline.has(src.id, rendition)) {
@@ -124,6 +136,7 @@ async function run(job, ctx) {
     const boundaries = srcRows.length && srcRows.length <= 2000 ? srcRows.map((r) => (Number(r.start_ms) / 1000).toFixed(3)) : [];
     const dir = derive.workDir(job.id);
     const publish = async (list) => {
+        await checkApproved(src.id, rendition);   // withdrawn during the encode: nothing is published
         const published = await segments.publishRendition({ job, ctx, src, rendition, out: path.join(dir, 'out'), list, label: 'Rendition' });
         return {
             source_id: src.id, rendition, target_height: targetHeight, skipped: false, already: false,

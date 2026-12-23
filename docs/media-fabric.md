@@ -332,8 +332,11 @@ formats (AVIF/WebP), preview clips and AI thumbnails are `rebuildable = true`:
   router's durable provider, one transaction, then the previous cut's unnamed bytes deleted; object.pack is queued for
   the rendition) and the source object is untouched. Behind `MEDIA_RENDITIONS`, which also needs `MEDIA_HLS_ENABLED`:
   off by default, no new rendition is cut or queued (one already produced keeps serving). The master playlist lists a
-  rendition only once its rows exist, and the variant plays at `/o/:id/<rendition>/index.m3u8`. Keep-vs-regenerate
-  economics, AV1 and compute placement stay open.
+  rendition only once its rows exist, and the variant plays at `/o/:id/<rendition>/index.m3u8`. Since 2026-12-23 a rung is
+  also per object: source-only is the default, and `rendition.create` is queued, run and listed only for an object an
+  administrator approved that rung for after reading its CPU/storage estimate (`/api/v1/:app/admin/storage/renditions`,
+  `server/objects/rendition-grants.js`); a play request or analytics never approves one, and withdrawing keeps the
+  source and the stored rows. Keep-vs-regenerate economics, AV1 and compute placement stay open.
 
 ## 6. Placement: one engine, every class, down to the segment bucket
 

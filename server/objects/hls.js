@@ -8,8 +8,9 @@
  * A playlist exists when MEDIA_HLS_ENABLED is on and the object's source timeline has a media row (seq > 0) — its own
  * rows, or for a virtual clip (F3.5) its source's window rows. With none, object.cmaf is queued (idempotent) and no URL
  * is answered, unless the object is a virtual clip (its source's window plays it; it is never cut a timeline of its own).
- * With a source timeline and MEDIA_RENDITIONS on, the missing renditions (F4: rendition.create) are queued the same lazy
- * way, so the master playlist lists them once they exist. A single-item read takes that path (deduped in-process); a
+ * With a source timeline and MEDIA_RENDITIONS on, the missing renditions an administrator approved for the object (F4:
+ * rendition.create, objects/rendition-grants.js) are queued the same lazy way, so the master playlist lists them once
+ * they exist. A single-item read takes that path (deduped in-process); a
  * list read uses discoveryMany, which answers a whole page in a constant number of queries and never queues anything.
  *
  * The URL is built exactly as the v2 route does: an open object (not private, not in a sandbox tenant) gets the plain
@@ -105,8 +106,8 @@ async function queueRenditionsOnce(obj) {
 }
 
 /**
- * The renditions an object's master playlist offers: `source` first, then every other rendition whose rows exist (the
- * route lists a rendition only once it was produced). `sourceRows` is the object's own source rows when the caller
+ * The renditions an object's master playlist offers: `source` first, then every other approved rendition whose rows
+ * exist (the route lists a rendition only once it was produced, and only while it is approved for the object). `sourceRows` is the object's own source rows when the caller
  * already has them (a virtual clip's window over its source), so it is not read twice. `meta` is the resolution/codecs
  * the cut stored in the object's metadata (renditions.<name>), so the playlist carries RESOLUTION/CODECS without
  * reading bytes; it is null for a rendition cut before this was stored.
@@ -117,7 +118,15 @@ async function renditionsFor(obj, sourceRows = null) {
     const source = sourceRows || (await timelineOf(obj)).rows;
     const out = [{ name: timeline.SOURCE, rows: source, meta: stored[timeline.SOURCE] || null }];
     const extra = await db.all('SELECT DISTINCT rendition FROM media_timeline WHERE object_id = ? AND rendition <> ? AND seq > 0 ORDER BY rendition', [obj.id, timeline.SOURCE]);
-    for (const r of extra) out.push({ name: r.rendition, rows: await timeline.list(obj.id, r.rendition), meta: stored[r.rendition] || null });
+    // A rung is listed only while an administrator's approval stands (objects/rendition-grants.js); rows made before an
+    // approval was needed, or kept after one was withdrawn, stay stored and unlisted. Unreadable approvals: source only.
+    let grants = new Map();
+    if (extra.length) {
+        try { grants = await require('./rendition-grants').grantsOf(obj.id); } catch (err) {
+            console.warn(`[HLS] Rendition approvals unreadable for ${obj.id}:`, err.message);
+        }
+    }
+    for (const r of extra.filter((x) => grants.has(x.rendition))) out.push({ name: r.rendition, rows: await timeline.list(obj.id, r.rendition), meta: stored[r.rendition] || null });
     return out;
 }
 

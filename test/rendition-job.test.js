@@ -115,6 +115,9 @@ const { spawn, spawnSync } = require('child_process');
             assert.ok(await worker.runNow(r.body.job.id), `${type} runs`);
             return queue.jobPublic(await queue.get(r.body.job.id));
         };
+        // An administrator's approval for the 720p rung (objects/rendition-grants.js; the admin route is tested in
+        // rendition-policy.test.js): without one nothing is queued, run or listed.
+        const approve = async (objectId) => db.run("INSERT INTO media_rendition_grants (app_id, object_id, rendition, grant_id, estimate, granted_by) VALUES ('live', ?, '720p', ?, '{}', 'test')", [objectId, `g-${objectId}`]);
         const rendJobs = async (objectId) => await db.all('SELECT * FROM media_jobs WHERE job_type = ? AND object_id = ?', ['rendition.create', objectId]);
 
         // A 6 s, 1280x800, 10 fps source with keyframes every 1.5 s: cuts at 3.0, 4.5, 6.0 for a 2 s target.
@@ -128,6 +131,7 @@ const { spawn, spawnSync } = require('child_process');
             return id;
         };
         const pub = await media(srcFile);
+        await approve(pub);
 
         // The source timeline, cut by a real object.cmaf (stream copy): 0-3000, 3000-4500, 4500-6000 ms.
         const cmaf = await runJob('object.cmaf', pub, { segment_seconds: 2 });
@@ -146,7 +150,7 @@ const { spawn, spawnSync } = require('child_process');
         assert.strictEqual(jobs.length, 1, 'the first master playlist request queues one rendition.create');
         const srcVer = crypto.createHash('sha256').update((await timeline.list(pub, 'source')).map((r) => `${Number(r.seq)}:${r.sha256 || ''}\n`).join('')).digest('hex').slice(0, 16);
         assert.deepStrictEqual([jobs[0].status, jobs[0].created_by, jobs[0].idempotency_key, JSON.parse(jobs[0].params).rendition],
-            ['queued', 'system:rendition', `rendition.create:${pub}:720p:${srcVer}`, '720p']);
+            ['queued', 'system:rendition', `rendition.create:${pub}:720p:${srcVer}:g-${pub}`, '720p']);
         await get(`/o/${pub}/master.m3u8`);
         jobs = await rendJobs(pub);
         assert.strictEqual(jobs.length, 1, 'a second request joins the active job');
@@ -233,6 +237,7 @@ const { spawn, spawnSync } = require('child_process');
         const mkSmall = spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=duration=2:size=640x360:rate=10', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-g', '10', smallFile]);
         assert.strictEqual(mkSmall.status, 0, String(mkSmall.stderr));
         const small = await media(smallFile, 'public', { duration_seconds: 2 });
+        await approve(small);
         const skip = await runJob('rendition.create', small, {});
         assert.deepStrictEqual([skip.status, skip.result.skipped], ['succeeded', true], JSON.stringify(skip.result));
         assert.strictEqual(await timeline.has(small, '720p'), false, 'nothing is written for a source at or below the rung');
@@ -240,6 +245,7 @@ const { spawn, spawnSync } = require('child_process');
 
         // ── A held object is left alone (retried, not cut) ──
         const held = await media(srcFile, 'public', { duration_seconds: 6 });
+        await approve(held);
         const hold = await model.placeHold({ object_id: held, kind: 'admin', reason: 'rendition test' });
         const hj = await runJob('rendition.create', held, {});
         assert.deepStrictEqual([hj.status, hj.error_code], ['queued', 'media.object.held'], JSON.stringify(hj));
@@ -248,6 +254,7 @@ const { spawn, spawnSync } = require('child_process');
 
         // ── The rendition key is scoped to the source cut: a failure replays against the same source, a re-cut requeues ──
         const scope = await media(srcFile, 'public', { duration_seconds: 6 });
+        await approve(scope);
         await runJob('object.cmaf', scope, { segment_seconds: 2 });
         const first = await queueRendition('live', scope);
         assert.ok(first, 'a missing rendition is queued');
@@ -275,12 +282,32 @@ const { spawn, spawnSync } = require('child_process');
 
         // ── A held object is queued no rendition at all (the lazy path checks the hold first) ──
         const heldQ = await media(srcFile, 'public', { duration_seconds: 6 });
+        await approve(heldQ);
         await runJob('object.cmaf', heldQ, { segment_seconds: 2 });
         const qh = await model.placeHold({ object_id: heldQ, kind: 'admin', reason: 'queue test' });
         assert.strictEqual(await queueRendition('live', heldQ), null, 'nothing is queued for a held object');
         assert.strictEqual((await rendJobs(heldQ)).length, 0, 'no rendition.create row exists');
         await model.releaseHold(qh.id);
         console.log('✅ a held object queues no rendition');
+
+        // ── An approval withdrawn during the encode: nothing is published, the work is removed ──
+        const late = await media(srcFile, 'public', { duration_seconds: 6 });
+        await runJob('object.cmaf', late, { segment_seconds: 2 });
+        await approve(late);
+        const derive = require('../server/jobs/derive');
+        const realFfmpeg = derive.ffmpeg;
+        derive.ffmpeg = async (...a) => {
+            const r = await realFfmpeg(...a);
+            if (a[0].includes('libx264')) await require('../server/objects/rendition-grants').withdraw(late, '720p');
+            return r;
+        };
+        try {
+            const lj = await runJob('rendition.create', late, {});
+            assert.deepStrictEqual([lj.status, lj.error_code], ['failed', 'media.rendition.not_approved'], JSON.stringify(lj));
+        } finally { derive.ffmpeg = realFfmpeg; }
+        assert.strictEqual(await timeline.has(late, '720p'), false, 'no 720p rows after a withdrawal during the encode');
+        assert.strictEqual(fs.readdirSync(path.join(process.env.OBJECTS_PATH, '.jobs')).length, 0, 'the work directory is removed');
+        console.log('✅ an approval withdrawn during the encode publishes nothing');
 
         // ── MEDIA_RENDITIONS off: nothing is queued or cut; the job is refused ──
         const off = await media(srcFile, 'public', { duration_seconds: 6 });
