@@ -1,7 +1,7 @@
 'use strict';
 // Tier decision receipts (plan new 118): media_object_tier_decisions read as receipts, so a held promotion and one
 // waiting out a failed move's back-off show apart from other refusals, and a decision (dry run) apart from an applied
-// move. Reporting only: the gate stays off, no row's outcome changes, and no byte is copied.
+// move. Reporting only: no row's outcome changes, and no byte is copied (the gate goes on only in section 6, with R2 stubbed).
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -121,6 +121,44 @@ const crypto = require('crypto');
     const b = (await tiering.receipts24h({ appId: 'live' })).backoff;
     assert.deepStrictEqual([b.promote, b.objects.map((o) => o.object_id)], [1, [retrying]], 'only the open move waits');
     console.log('✅ backoff: a deleted object and a move made since are not waiting to retry');
+
+    // ── 6. A hold placed while the bytes are copied is a held refusal; a delete then is not ──
+    // The gate goes on here only, with R2 stubbed in process: nothing is sent to the provider.
+    await policy.set({ active: true }, { actor: { type: 'service', id: 'live' }, reason: 'test: the copy path' });
+    let duringCopy = async () => {};
+    const removed = [];
+    let sum = null;
+    Object.assign(storage, {
+        providerAvailable: () => true,
+        uploadFile: async () => { await duringCopy(); },
+        copyBetweenProviders: async () => { await duringCopy(); },
+        headObject: async () => ({ size: 4096 }),
+        sha256Object: async () => ({ sha256: sum }),
+        deleteObject: async (p, key) => { removed.push(key); },
+    });
+    await db.run('DELETE FROM media_object_views_daily');
+    const copying = await addObject();
+    sum = (await model.getObject(copying)).content_hash;
+    duringCopy = async () => { await model.placeHold({ object_id: copying, kind: 'admin', reason: 'test: during the copy' }); };
+    const before6 = (await tiering.receipts24h({ appId: 'live' })).promote;
+    const s6 = await tiering.runSweep();
+    assert.deepStrictEqual([s6.promoted, s6.refused, s6.held], [0, 1, 1], `the late hold counts as held: ${JSON.stringify(s6)}`);
+    const d6 = await db.all("SELECT outcome, error FROM media_object_tier_decisions WHERE object_id = ? AND action = 'promote'", [copying]);
+    assert.deepStrictEqual(d6.map((x) => [x.outcome, x.error]), [['refused', 'held']], 'the row records error held');
+    assert.ok(removed.length === 1 && !await db.get("SELECT 1 AS x FROM media_locations WHERE object_id = ? AND provider = 'r2'", [copying]), 'the copy is removed, never recorded');
+    const after6 = (await tiering.receipts24h({ appId: 'live' })).promote;
+    assert.deepStrictEqual([after6.held - before6.held, after6.refused - before6.refused], [1, 0], 'the receipts count it as held');
+    const s7 = await tiering.runSweep();
+    assert.deepStrictEqual([s7.held, s7.repeats], [0, 1], 'the next sweep repeats the held refusal, not a new one');
+    assert.strictEqual((await db.all('SELECT id FROM media_object_tier_decisions WHERE object_id = ?', [copying])).length, 1);
+    await db.run('DELETE FROM media_object_views_daily');
+    const deleting = await addObject();
+    sum = (await model.getObject(deleting)).content_hash;
+    duringCopy = async () => { await model.softDelete(await model.getObject(deleting), { allowInUse: true }); };
+    const s8 = await tiering.runSweep();
+    assert.deepStrictEqual([s8.refused, s8.held], [1, 0], `a delete during the copy is not a hold: ${JSON.stringify(s8)}`);
+    assert.strictEqual((await db.get('SELECT error FROM media_object_tier_decisions WHERE object_id = ?', [deleting])).error, 'changed during the copy');
+    console.log('✅ a hold placed during the copy: refused with error held, counted held once; a delete then stays "changed during the copy"');
 
     fs.rmSync(tmp, { recursive: true, force: true });
     process.exit(0);
