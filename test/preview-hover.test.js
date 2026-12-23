@@ -136,6 +136,30 @@ const { spawnSync } = require('child_process');
     assert.ok(!fs.existsSync(path.join(previewService.PREVIEW_DIR, path.basename(out.preview_url))), 'the old pair is removed');
     assert.strictEqual((await sceneEvents()).length, 1, 'a re-run of the same moment does not enqueue a second event');
 
+    // A recording made private while ffmpeg runs is rechecked in the publishing transaction: no row update, no scene event.
+    const originalGetVod = db.getVodById;
+    for (const [label, onSecond] of [
+        ['private', (fresh) => ({ ...fresh, visibility: 'private', is_public: 0 })],
+        ['deleted', () => null],
+    ]) {
+        let lookups = 0;
+        db.getVodById = async function (idArg, appArg) {
+            const fresh = await originalGetVod.call(db, idArg, appArg);
+            lookups++;
+            if (lookups === 2 && Number(idArg) === recent) return onSecond(fresh);
+            return fresh;
+        };
+        let raced;
+        try {
+            raced = await previewJob.spec.run({ app_id: 'live', params: { kind: 'vod', id: recent } }, {});
+        } finally {
+            db.getVodById = originalGetVod;
+        }
+        assert.strictEqual(raced.preview_url, null, `${label} during encoding: no new preview URL published`);
+        assert.strictEqual((await sceneEvents()).length, 1, `${label} during encoding: no new scene event`);
+        assert.strictEqual((await db.get('SELECT preview_url FROM vods WHERE id = ?', [recent])).preview_url, again.preview_url, `${label} during encoding: old row untouched`);
+    }
+
     // ── A black first frame is skipped: the picture comes from later in the file ──
     const leader = await insertVod({ title: 'black leader', file: LEADER, duration: 8 });
     const made = await thumbService.generateVodThumbnail(leader, LEADER);

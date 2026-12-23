@@ -66,7 +66,13 @@ const path = require('path');
     // An unknown object produces no event; a stale/missing caller object cannot announce.
     await raw.tx(async () => { assert.strictEqual(await events.recordFrameScene('med_01ARZ3NDEKTSV4RRFFQ69G5FAV', payload), null); });
     assert.strictEqual((await frameEvents()).length, 1);
-    console.log('frame-scene-event: 8 checks passed');
+    // A withdrawn object (private or deleted tombstone) cannot announce a new scene even if the caller still asks.
+    await db.run("UPDATE media_objects SET visibility = 'private' WHERE id = ?", [objectId]);
+    await raw.tx(async () => { assert.strictEqual(await events.recordFrameScene(objectId, { ...payload, id: 'preview_vod_13' }), null); });
+    await db.run("UPDATE media_objects SET visibility = 'public', lifecycle_status = 'deleted', deleted_at = ov_now() WHERE id = ?", [objectId]);
+    await raw.tx(async () => { assert.strictEqual(await events.recordFrameScene(objectId, { ...payload, id: 'preview_vod_14' }), null); });
+    assert.strictEqual((await frameEvents()).length, 1, 'private/deleted objects queue no new scene');
+    console.log('frame-scene-event: 10 checks passed');
     events._reset();
     stub.close();
     await db.close();
