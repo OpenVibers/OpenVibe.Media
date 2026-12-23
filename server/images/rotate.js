@@ -111,23 +111,26 @@ function fromHashOf(value) {
 }
 
 /**
- * The operation id of a turn. An explicit one (Idempotency-Key) wins. Otherwise a click that names the picture
- * it was made on gets a stable id from that picture, the actor and the turn: a retry after a lost reply repeats
- * it and is answered from its receipt, while a new click is made on the turned picture and so is a new turn.
- * Without either, every request is a new turn (the compatible answer for older clients).
+ * The operation id of a turn. An explicit one (Idempotency-Key) wins; it is the caller's own key, so it is stored
+ * under the tenant and the actor that sent it: another tenant's or person's key can neither replay nor block this
+ * turn. Otherwise a click that names the picture it was made on gets a stable id from that picture, the actor and
+ * the turn: a retry after a lost reply repeats it and is answered from its receipt, while a new click is made on the
+ * turned picture and so is a new turn. Without either, every request is a new turn (the compatible answer for older
+ * clients).
  */
-function operationIdOf(options = {}, objectId = null, degrees = null) {
+function operationIdOf(options = {}, objectId = null, degrees = null, appId = null) {
     const given = options.operationId;
+    const by = String(options.by || 'unknown').slice(0, 200);
     if (given == null) {
         if (options.fromHash) {
-            const key = [objectId, String(options.by || 'unknown').slice(0, 200), degrees, options.fromHash].join('\n');
+            const key = [objectId, by, degrees, options.fromHash].join('\n');
             return `turn:${crypto.createHash('sha256').update(key).digest('hex')}`;
         }
         return crypto.randomUUID();
     }
     const id = String(given);
     if (!OPERATION_ID_RE.test(id)) throw new RotateError('media.rotate.invalid', 422, 'operation id must be 1-200 visible ASCII characters');
-    return id;
+    return `key:${crypto.createHash('sha256').update([String(appId || ''), by, id].join('\n')).digest('hex')}`;
 }
 
 /** Does the durable turn receipt prove this operation committed? It survives later turns, edits and rollbacks. */
@@ -248,7 +251,7 @@ async function rotateObject(obj, degrees, options = {}) {
         // Standalone/manual calls own the transaction; a model commit passes its outer stage.
         return await rotationTransaction(raw, (register) => rotateObject(obj, degrees, { ...options, stage: register }));
     }
-    const operationId = operationIdOf(options, obj.id, degrees);
+    let operationId = operationIdOf(options, obj.id, degrees, obj.app_id);
     const staged = createTurnStage();
     staged.operationId = operationId;
     stage(staged);
@@ -264,7 +267,15 @@ async function rotateObject(obj, degrees, options = {}) {
         if (prior.object_id !== current.id || Number(prior.degrees) !== Number(degrees)) {
             throw new RotateError('media.rotate.idempotency_conflict', 409, 'This operation id was already used for a different turn');
         }
-        return await model.getObject(current.id);
+        // A click id comes from the picture it was made on. Turned right and back left, a PNG is the same bytes
+        // again, so a new click there repeats an old id: it is a retry only when that turn made the stored copy
+        // now; otherwise it is a new click and turns the picture, under an id of its own.
+        const freshClick = options.operationId == null && options.fromHash
+            && String(current.content_hash || '') === options.fromHash
+            && prior.new_key !== await localCopy(current).then((l) => l.key, () => prior.new_key);
+        if (!freshClick) return await model.getObject(current.id);
+        operationId = `${operationId}:${crypto.randomUUID()}`;
+        staged.operationId = operationId;
     }
     // Not a replay: a click made on an older picture than the committed one is stale, not a second turn.
     if (options.fromHash && String(current.content_hash || '') !== options.fromHash) {

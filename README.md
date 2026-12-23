@@ -662,7 +662,8 @@ model current. Full reference: **[docs/object-model.md](docs/object-model.md)**.
   270 degrees; only its owner (the `X-OV-Subject` or app user it belongs to) may. The stored pixels are turned,
   the uploader's file is kept beside them as `<file>.original`, and every size follows because the variants are
   made from the stored file. Each turn is recorded with who and when in the object's `metadata.rotation_audit`.
-  A retry after a lost reply turns once: send an `Idempotency-Key`, or name the picture the click was made on with
+  A retry after a lost reply turns once: send an `Idempotency-Key` (yours alone: the same key from another app or
+  person is another turn), or name the picture the click was made on with
   `If-Match: "<content_hash>"` (or `expected_content_hash`): the same click again answers from its receipt, a click
   on a picture that has turned since is 412 `media.rotate.stale`. A purge erases every generation file and receipt.
   A picture whose EXIF did not settle its orientation is marked `orientation_status: orientation unknown`;

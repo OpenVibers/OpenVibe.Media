@@ -208,6 +208,51 @@ const sharp = require('sharp');
         }
         console.log('image rotate: If-Match tells a retry from a new click');
 
+        // A PNG turned right and back left is the same bytes again: the next right click is a new click, not a retry
+        // of the first one, so it turns the picture (and its own retry is still answered once).
+        {
+            const png = await sharp(Buffer.from(Array.from({ length: 30 * 20 * 3 }, (_, i) => (i * 37) % 251)), { raw: { width: 30, height: 20, channels: 3 } }).png().toBuffer();
+            let res = await call('POST', '/api/v2/media-hub/objects', { headers: { 'X-OV-Subject': SUBJECT }, body: { kind: 'file', mime_type: 'image/png', size_bytes: png.length, filename: 'p.png', visibility: 'public', content_hash: sha(png) } });
+            assert.strictEqual(res.status, 201, res.text);
+            const pid = res.body.id;
+            res = await call('PUT', `${base}/api/v2/media-hub/objects/${pid}/content`, { bearer: 'mh-key', headers: { 'Content-Type': 'application/octet-stream' }, raw: png });
+            assert.strictEqual(res.status, 200, res.text);
+            res = await call('POST', `/api/v2/media-hub/objects/${pid}/complete`, { headers: { 'X-OV-Subject': SUBJECT }, body: {} });
+            assert.strictEqual(res.status, 200, res.text);
+            res = await turn(pid, { 'If-Match': (await rowOf(pid)).o.content_hash }, { degrees: 90 });
+            assert.deepStrictEqual([res.status, res.body.rotation], [200, 90], res.text);
+            res = await turn(pid, { 'If-Match': res.body.content_hash }, { degrees: 270 });
+            assert.deepStrictEqual([res.status, res.body.rotation], [200, 0], res.text);
+            const back = res.body.content_hash;
+            res = await turn(pid, { 'If-Match': back }, { degrees: 90 });
+            assert.strictEqual(res.status, 200, res.text);
+            assert.deepStrictEqual([res.body.rotation, res.body.metadata.rotation_audit.length], [90, 3], 'a new click on bytes seen before turns the picture');
+            assert.deepStrictEqual(await pixelsOf(pid), [20, 30], 'the stored pixels are turned');
+            res = await turn(pid, { 'If-Match': back }, { degrees: 90 });
+            assert.deepStrictEqual([res.status, res.body.rotation, res.body.metadata.rotation_audit.length], [200, 90, 3], 'its retry is answered once');
+            assert.deepStrictEqual(await pixelsOf(pid), [20, 30]);
+        }
+        console.log('image rotate: a right-left-right click on a PNG turns it three times');
+
+        // An Idempotency-Key is the caller's own: someone else's picture turned with the same key earlier
+        // ('rotate-op-1' above) neither blocks this owner's turn nor answers it.
+        {
+            let res = await call('POST', '/api/v2/media-hub/objects', { headers: { 'X-OV-Subject': OTHER }, body: { kind: 'file', mime_type: 'image/jpeg', size_bytes: file.length, filename: 'p.jpg', visibility: 'public', content_hash: sha(file) } });
+            assert.strictEqual(res.status, 201, res.text);
+            const pid = res.body.id;
+            res = await call('PUT', `${base}/api/v2/media-hub/objects/${pid}/content`, { bearer: 'mh-key', headers: { 'Content-Type': 'application/octet-stream' }, raw: file });
+            assert.strictEqual(res.status, 200, res.text);
+            res = await call('POST', `/api/v2/media-hub/objects/${pid}/complete`, { headers: { 'X-OV-Subject': OTHER }, body: {} });
+            assert.strictEqual(res.status, 200, res.text);
+            const otherTurn = () => call('POST', `/api/v2/media-hub/objects/${pid}/rotate`, { headers: { 'X-OV-Subject': OTHER, 'Idempotency-Key': 'rotate-op-1' }, body: { degrees: 90 } });
+            res = await otherTurn();
+            assert.strictEqual(res.status, 200, `another person's key does not block this turn: ${res.text}`);
+            assert.deepStrictEqual([res.body.rotation, res.body.metadata.rotation_audit.length], [90, 1]);
+            res = await otherTurn();
+            assert.deepStrictEqual([res.status, res.body.rotation, res.body.metadata.rotation_audit.length], [200, 90, 1], 'the same key from the same person is a retry');
+        }
+        console.log('image rotate: an Idempotency-Key is scoped to the tenant and the person');
+
         // An uncertain COMMIT (the connection drops while PostgreSQL is still committing): a read on another
         // connection would not see the commit yet, so the outcome is settled under the object's row lock before any
         // file is removed. The committed JPEG stays, the turn reports success, and later turns work.
