@@ -137,6 +137,42 @@ const crypto = require('crypto');
         assert.deepStrictEqual(await rows('race-new.json'), ['ready'], 'and the loser leaves no row');
         console.log('✅ two writers racing on one ETag (and on a new key): one 200, one 412');
 
+        // ── A delete lands between the commit's read of the key and its write ──
+        // DeleteObject (and the native API's delete) tombstone through model.softDelete without the quota lock, so the
+        // object an If-Match write read under that lock can be gone by the time it replaces it. The write must then
+        // answer as for a missing key, not put a new object where the client's compare-and-swap named a deleted one.
+        {
+            const model = require('../server/objects/model');
+            const raced = await s3.send(new S3.PutObjectCommand({ Bucket: 'assets', Key: 'cas.json', Body: 'v1' }));
+            const realHeld = model.isHeld;
+            let deleted = 0;
+            model.isHeld = async (id) => {
+                const row = await db.get(`SELECT * FROM media_objects WHERE id = ? AND object_key = 'cas.json' AND lifecycle_status = 'ready'`, [id]);
+                if (row && !deleted++) await model.softDelete(row, { by: 'racing delete' });   // the delete commits here
+                return await realHeld(id);
+            };
+            try {
+                err = await s3.send(new S3.PutObjectCommand({ Bucket: 'assets', Key: 'cas.json', Body: 'v2', IfMatch: raced.ETag })).catch((e) => e);
+            } finally { model.isHeld = realHeld; }
+            assert.strictEqual(deleted, 1, 'the racing delete ran between the read and the write');
+            assert.deepStrictEqual([code(err), status(err)], ['NoSuchKey', 404], 'If-Match over an object deleted while the write waited is NoSuchKey');
+            assert.deepStrictEqual(await rows('cas.json'), ['deleted'], 'and nothing new is under the key');
+            // Without a condition the write still replaces: a key deleted meanwhile is simply written.
+            const again = await s3.send(new S3.PutObjectCommand({ Bucket: 'assets', Key: 'cas.json', Body: 'v1' }));
+            deleted = 0;
+            model.isHeld = async (id) => {
+                const row = await db.get(`SELECT * FROM media_objects WHERE id = ? AND object_key = 'cas.json' AND lifecycle_status = 'ready'`, [id]);
+                if (row && !deleted++) await model.softDelete(row, { by: 'racing delete' });
+                return await realHeld(id);
+            };
+            try {
+                await s3.send(new S3.PutObjectCommand({ Bucket: 'assets', Key: 'cas.json', Body: 'v3' }));
+            } finally { model.isHeld = realHeld; }
+            assert.ok(again.ETag && deleted === 1);
+            assert.strictEqual(String(await read('cas.json')), 'v3', 'a write without conditions over a key deleted meanwhile still writes');
+            console.log('✅ If-Match over an object deleted while the write waited: 404, nothing written');
+        }
+
         // ── CompleteMultipartUpload ──
         const complete = async (Key, cond) => {
             const { UploadId } = await s3.send(new S3.CreateMultipartUploadCommand({ Bucket: 'assets', Key }));

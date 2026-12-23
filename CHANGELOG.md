@@ -6,8 +6,9 @@
   `If-None-Match: *` (write only a new key) and `If-Match: <etag>` (write only over that object), as S3 does: 412
   `PreconditionFailed`, or 404 `NoSuchKey` for `If-Match` on a missing key. The check is made in the one commit path
   after the tenant's quota lock, and the key's current object is now read after that lock too. So of two writers
-  racing on one ETag only one commits; before, the second could pass a stale read and end in a 500. A refused
-  Complete keeps its upload. Nothing changes for a write without these headers.
+  racing on one ETag only one commits; before, the second could pass a stale read and end in a 500. A delete that
+  lands between that read and the write (deletes do not take the lock) makes an `If-Match` write `NoSuchKey`, not a new
+  object over the deleted one. A refused Complete keeps its upload. Nothing changes for a write without these headers.
 
 - **MPEG-TS (JSMPEG) streams can be recorded (2026-12-22).** A JSMPEG stream had no VOD, no clips and no transcript,
   because Media had no MPEG-TS ingest. `POST /api/v1/:app/vods/:id/ingest/mpegts { url, audio_url? }` answers 202 like

@@ -392,9 +392,16 @@ async function commitObject(req, zone, key, { tmp, bytes, sha256, mime, md }) {
                 pmd.pre_delete_status = previous.lifecycle_status;
                 pmd.retention_until = new Date(Date.now() + config.objects.retentionDays * 864e5).toISOString();
                 pmd.deleted_by = `${req.s3.key.id} (overwrite)`;
-                await db.run(`UPDATE media_objects SET lifecycle_status = 'deleted', deleted_at = ov_now(), metadata = ?, updated_at = ov_now() WHERE id = ?`,
-                    [JSON.stringify(pmd), previous.id]);
-                await namespaces.settle(previous.id);
+                // Only while it is still ready: a DeleteObject (or the native API's delete) does not take the quota
+                // lock, so it can tombstone the object after the read above. Then the key is empty and the
+                // conditions are checked again over that (If-Match on a deleted object is NoSuchKey).
+                const gone = await db.run(`UPDATE media_objects SET lifecycle_status = 'deleted', deleted_at = ov_now(), metadata = ?, updated_at = ov_now()
+                    WHERE id = ? AND lifecycle_status = 'ready'`, [JSON.stringify(pmd), previous.id]);
+                if (gone.changes) await namespaces.settle(previous.id);
+                else {
+                    const now = conditionFails(cond, null, key);
+                    if (now) return { error: now };
+                }
             }
             await namespaces.ensure(req.appRow, db.rootNamespace(req.appRow));
             const id = await model.createObject({
