@@ -1,0 +1,88 @@
+# Sounds: renders from ranges
+
+A **sound** is a short recipe over moments of Media objects: "these three moments, crossfade, make it as loud as a
+podcast". Media keeps the recipe, renders it on request and caches the file, so the same edit is never encoded twice
+and nothing is destroyed: the sources are only read.
+
+Code: `server/sounds/recipe.js` (validate, arithmetic, cache key), `server/sounds/render.js` (recipe → one ffmpeg
+graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/routes.js` (HTTP), `migrations/0049_sounds.sql`.
+
+## The recipe (`media.sound-recipe@1`)
+
+```json
+{ "v": 1, "parts": [
+    { "src": "med_…A", "from_ms": 812300, "to_ms": 819900, "fade_in_ms": 20, "fade_out_ms": 80 },
+    { "src": "med_…B", "from_ms": 1000,   "to_ms": 5400,   "join": { "crossfade_ms": 250 } },
+    { "src": "med_…A", "from_ms": 905000, "to_ms": 911200, "join": { "gap_ms": 400 } } ],
+  "out": { "loudness_lufs": -16, "channels": 1 } }
+```
+
+- Times are in the source's own milliseconds, half-open.
+- `join` is a crossfade (shorter than both parts, at most 5 s) or a gap of silence (at most 10 s); without it the parts
+  follow each other.
+- `out.loudness_lufs` is -16 (the default, podcast), -14 (music), -23 (broadcast) or `null` (left as it is).
+  `out.channels` is 1 (the default) or 2.
+- Length = the parts' lengths − crossfades + gaps. The example is 7600 + 4400 − 250 + 400 + 6200 = 18350 ms.
+- **Cuts are always shown.** Each join is a cut `{ at_ms, kind: join|crossfade|gap, from: "med_…:ms" }` in the answer
+  and in the render's metadata. A single part with no edits has none.
+- **Refused for good** (422 `sound.refused`): pitch or formant shifting, reversing, voice conversion, and any part
+  under 250 ms (that is how words get spliced into sentences nobody said).
+- **Not yet** (422 `sound.not_yet`): `mute` (bleeps), `take`, `speed`, `bed`, `clean`.
+- Limits: 32 KB, 64 parts, 16 sources, 30 min per part, 1 h per sound (4 h when every source is the maker's own).
+
+## Rendering
+
+- Each part is its own seeked input, resampled to 48 kHz, trimmed (`atrim`/`asetpts`) and faded (`afade`); parts are
+  joined with `concat`, `acrossfade` or `apad`, all in one `-filter_complex`.
+- Loudness is EBU R128 `loudnorm` in two passes (measure, then a linear gain). Over 20 minutes it takes one pass,
+  about 1 LU less exact, so a long render does not decode twice.
+- Formats: `m4a` (AAC 96 kb/s mono, 128 kb/s stereo; the playback copy, it plays everywhere including iPhone), `opus`
+  (Ogg Opus 64/96 kb/s), `mp3` (VBR V2), `wav` (16-bit) and `flac`. Every file carries the comment
+  `Made on OpenVibe from: <moment links>; stitched from N moments`.
+- A render is a private `asset` object of the maker, with a `derived_from` relationship and a `media_variants` row
+  (`snd-<key16>-<format>`) for **every** source. Migration 0013's trigger therefore deletes it when any source is
+  deleted; restoring brings it back only once every source is ready again (`objects/model.js` `restore()`).
+- The job runs in its own `sound` lane (`MEDIA_JOBS_SOUND_CONCURRENCY`, default 1), which keeps running while a
+  stream records.
+
+### The cache key
+
+```
+render_key = sha256("sound.render@1\n" + RENDERER_VERSION + "\n"
+                    + canonical(recipe with each src as { id, generation }) + "\n" + format)
+```
+
+The generation changes with the source's bytes (content hash, size, a clip's re-cut), so a changed source renders
+again. `media_sound_renders` is keyed by `(app_id, owner_subject, render_key, format)`: two people never share one
+output object; a second request for the same key joins the running job or gets the finished file (`deduped: true`).
+
+## HTTP
+
+Auth as the jobs API: the app key (with `X-OV-User-Id` the caller acts for one of its users and may quote only what
+that user can see), a Network token with the verb, or a project token. `X-OV-Subject` names the maker's user subject.
+
+| Route | What |
+|---|---|
+| `POST /api/v2/:app/sounds` | `{ title?, visibility?, recipe }`, `Idempotency-Key` required → `202 { sound, deduped }`. The same key and body → `200` + `Idempotent-Replayed: true`; another body → `409 media.sound.idempotency_conflict`. |
+| `GET /api/v2/:app/sounds/:snd` | `{ sound }`: `status` is `rendering`, `ready`, `failed` or `deleted`; `media_id` is the m4a render once ready. |
+| `GET /api/v2/:app/sounds/:snd/download?format=` | `302` to a signed URL when that format is rendered, otherwise `202 { job }`. |
+| `GET /s/:snd/audio` | `302` to a short signed URL of the playback render, rechecked on every read; `404` for anyone who may not hear it. |
+
+**Who may hear a sound.** A sound is never more visible than its least visible source: it is created at most as
+visible as each source, and lowering a source lowers every sound that quotes it (raising never raises it). On every
+read of `/s/:snd/audio` each source is checked again for that viewer, and any failure answers 404, the same as a
+missing id. Sandbox tenants have no public URL (`url`/`audio_url` are null) and `/s/` answers 404.
+
+**Deletion.** Deleting any source deletes the renders (trigger 0013) and marks the sound `deleted` (trigger 0049).
+Restoring brings both back once every source of the sound is ready again.
+
+## Limits
+
+| Thing | Limit | Past it |
+|---|---|---|
+| Rendered audio | 4 h per maker per day; 12 h when every source is their own | `429 media.sound.daily_limit` with `Retry-After` to the next UTC midnight |
+| Requests | 10 a minute, 200 an hour (as the jobs API) | `429 rate_limited` |
+| Active `sound` jobs | 50 per tenant (the queue's cap) | `429 media.job.too_many` |
+| Storage | renders count in the namespace quota | the job fails `quota_exceeded` |
+
+All of them are listed in `/limits.json`.

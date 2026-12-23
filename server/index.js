@@ -416,8 +416,10 @@ const ready = (async () => {
     app.use('/api/v1/:app/admin/storage', require('./admin/routes'));
     app.use('/api/v2/:app/objects', require('./objects/routes'));   // canonical object API (docs/object-model.md)
     app.use('/api/v2/:app/jobs', require('./jobs/routes'));         // media jobs: thumbnails, split/remux, invariant scans
+    app.use('/api/v2/:app/sounds', require('./sounds/routes'));     // sounds: recipes over moments, rendered and cached (docs/sounds.md)
     app.use('/api/v2/:app/namespaces', require('./objects/namespace-routes'));   // a tenant's namespaces: policy, quotas, usage
     app.use('/o', require('./objects/routes').publicRouter);        // object bytes (public, or signed)
+    app.use(require('./sounds/routes').publicRouter);                // /s/:snd/audio: the playback render, access rechecked
     // The agent layer (openvibe-shared/agent-layer): /.well-known/agent.json, and the Markdown twins of the public
     // pages (the media index and a watch page). Entered only for the manifest and a twin request — a `.md` path,
     // ?format=markdown or an explicit text/markdown preference — because the layer renders every page signed out, and a
