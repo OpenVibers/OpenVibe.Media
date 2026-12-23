@@ -509,6 +509,14 @@ const ready = (async () => {
             try { await s3usage.prune(); } catch (err) { console.warn('[S3] usage prune:', err.message); }
         });
         every(60 * 60 * 1000, () => thumbService.cleanupOldThumbnails());  // stale live thumbs
+        // A private item's old picture addresses whose Cloudflare purge has not been confirmed: sent again until it is
+        // (server/thumbnails/private-pictures.js; nothing is written down while the purge is not configured).
+        every(5 * 60 * 1000, async () => {
+            try {
+                const r = await require('./thumbnails/private-pictures').sweepPurges();
+                if (r.sent || r.failed || r.expired) console.log(`[Pictures] purge retry: ${r.sent} sent, ${r.failed} still failing, ${r.expired} past the edge's max-age`);
+            } catch (err) { console.warn('[Pictures] purge retry:', err.message); }
+        });
         // On-demand frames of deleted or missing objects: their cached files, variants and retained index are erased.
         // One sweep at a time; an object whose removal failed keeps its folder and is retried by the next sweep.
         every(10 * 60 * 1000, async () => {

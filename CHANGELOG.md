@@ -8,8 +8,10 @@
   bulk changes, a recording's other parts, the share sheet and the retire script) now gives `thumbnail_url`,
   `preview_url` and `preview_webm_url` new random names (a hard link, the row only while it is still private and still
   names the old files, then the old file unlinked) and purges the old `/t/` and `/p/` addresses and their `?w=&fmt=`
-  variants at Cloudflare (`MEDIA_CLOUDFLARE_PURGE_TOKEN`, `MEDIA_CLOUDFLARE_ZONE_ID`; unset = no purge). A missing
-  file keeps its column and never fails the change. `/t/` of a private item's picture answers only its owning app,
+  variants at Cloudflare (`MEDIA_CLOUDFLARE_PURGE_TOKEN`, `MEDIA_CLOUDFLARE_ZONE_ID`; unset = no purge). The old names
+  are written down first (`media_picture_purges`), and a purge Cloudflare does not confirm (a 5xx, a timeout, a 200
+  that is not a success, a restart) is sent again every 5 minutes, backing off to 6 hours, until it is confirmed or the
+  old copy's 7-day max-age has run out at the edge. A missing file keeps its column and never fails the change. `/t/` of a private item's picture answers only its owning app,
   its owner or staff signed in to Media, its share list or the signed URL its own API answer and watch page carry,
   always `private, no-store`; anybody else gets a 404, and a lookup that fails answers 503, never the file.
 

@@ -7,7 +7,10 @@
  *   rename(kind, id)        each of thumbnail_url, preview_url and preview_webm_url that names the item's own file gets
  *                           a new random name: a hard link, the row updated (only while it is still private and still
  *                           names the old files), then the old name unlinked. The old addresses are purged at
- *                           Cloudflare (when configured). A missing file keeps its column; nothing fails the change.
+ *                           Cloudflare (when configured), written down first in media_picture_purges so a purge that
+ *                           fails is sent again. A missing file keeps its column; nothing fails the change.
+ *   sweepPurges()           the purges Cloudflare has not confirmed, sent again with backoff until it does, or until
+ *                           the old answer's max-age (7 days) has run out at the edge.
  *   gate(req, kind, id, n)  /t/ of an item's picture: a private item's answers only its owning app (key), the owner
  *                           or a staff member signed in to Media, a member of its share list, or a signed picture URL.
  *   pictureUrl(kind, row, url, { hls })  a private row's picture URL, signed, for the item's own API answer (never an
@@ -47,7 +50,7 @@ function freshName(kind, id, old) {
     return `${kind}-${id}-${Date.now()}${digits}${colour ? colour[1] : ''}${path.extname(old)}`;
 }
 
-async function rename(kind, id, { fetchImpl = globalThis.fetch } = {}) {
+async function rename(kind, id, { fetchImpl = globalThis.fetch, now = Date.now } = {}) {
     const out = { renamed: 0, missing: 0, purge: Promise.resolve(null) };
     const table = tableOf(kind);
     const row = await db.get(`SELECT id, visibility, is_public, ${COLUMNS.join(', ')} FROM ${table} WHERE id = ?`, [Number(id)]);
@@ -81,11 +84,56 @@ async function rename(kind, id, { fetchImpl = globalThis.fetch } = {}) {
         }
         if (done) out.renamed = moves.length;
     }
-    // The old addresses leave Cloudflare's cache whatever happened above: a cached copy is the leak.
-    out.purge = purge(old, fetchImpl).catch((err) => {
-        console.warn(`[Pictures] ${kind} ${row.id}: Cloudflare purge failed (${err.message}); ${old.length} old address(es) may stay cached`);
+    // The old addresses leave Cloudflare's cache whatever happened above: a cached copy is the leak. They are written
+    // down before the purge is sent, so one that fails, times out or dies with the process is sent again by sweepPurges().
+    await remember(old, now());
+    out.purge = settle(old, fetchImpl, now, `${kind} ${row.id}`);
+    return out;
+}
+
+const purgeConfigured = () => !!(config.cloudflare && config.cloudflare.purgeToken && config.cloudflare.zoneId);
+// The old public answer was `max-age=604800`: past that (and an hour's margin) the edge has dropped it by itself.
+const EDGE_MAX_AGE_MS = (7 * 24 + 1) * 3600 * 1000;
+const PURGE_BATCH = 30;
+const RETRY_MAX_MS = 6 * 3600 * 1000;
+
+/** Write down the names whose purge Cloudflare has still to confirm (only while the purge is configured). */
+async function remember(names, nowMs) {
+    if (!names.length || !purgeConfigured()) return;
+    try {
+        await db.run(`INSERT INTO media_picture_purges (name, created_ms, next_ms) VALUES ${names.map(() => '(?, ?, ?)').join(', ')}
+            ON CONFLICT (name) DO NOTHING`, names.flatMap((n) => [n, nowMs, nowMs]));
+    } catch (err) { console.warn(`[Pictures] ${names.length} purge(s) not written down (${err.message}); they are sent once`); }
+}
+
+/** Send one purge; a confirmed one is crossed off, a failed one waits for the sweep (1 min, doubling, at most 6 h). */
+async function settle(names, fetchImpl, now, label) {
+    try {
+        const r = await purge(names, fetchImpl);
+        if (r) await db.run('DELETE FROM media_picture_purges WHERE name = ANY(?)', [names]).catch((err) => console.warn(`[Pictures] purge done, not crossed off (${err.message})`));
+        return r;
+    } catch (err) {
+        console.warn(`[Pictures] ${label}: Cloudflare purge failed (${err.message}); ${names.length} old address(es) are sent again`);
+        await db.run(`UPDATE media_picture_purges SET attempts = attempts + 1, last_error = ?,
+                next_ms = (? + LEAST(?, 60000 * POWER(2, LEAST(attempts, 20))))::bigint WHERE name = ANY(?)`,
+        [String(err.message).slice(0, 300), now(), RETRY_MAX_MS, names]).catch((e) => console.warn(`[Pictures] purge retry not scheduled (${e.message})`));
         return { ok: false };
-    });
+    }
+}
+
+/** The purges Cloudflare has not confirmed, sent again when due (server/index.js, every 5 minutes). */
+async function sweepPurges({ fetchImpl = globalThis.fetch, now = Date.now } = {}) {
+    const out = { sent: 0, failed: 0, expired: 0 };
+    if (!purgeConfigured()) return out;
+    const t = now();
+    out.expired = (await db.all('DELETE FROM media_picture_purges WHERE created_ms < ? RETURNING name', [t - EDGE_MAX_AGE_MS])).length;
+    for (let round = 0; round < 20; round++) {
+        const names = (await db.all('SELECT name FROM media_picture_purges WHERE next_ms <= ? ORDER BY next_ms, name LIMIT ?', [t, PURGE_BATCH])).map((r) => r.name);
+        if (!names.length) break;
+        const r = await settle(names, fetchImpl, now, 'retry');
+        if (!r || !r.ok) { out.failed += names.length; break; }   // Cloudflare is still failing: the rest wait their turn
+        out.sent += names.length;
+    }
     return out;
 }
 
@@ -137,4 +185,4 @@ function pictureUrl(kind, row, url, { hls } = {}) {
     return name ? `${url}${String(url).includes('?') ? '&' : '?'}${signing.signedPictureQuery(name)}` : url;
 }
 
-module.exports = { rename, gate, pictureUrl, ownName, purge, COLUMNS };
+module.exports = { rename, gate, pictureUrl, ownName, purge, sweepPurges, COLUMNS };

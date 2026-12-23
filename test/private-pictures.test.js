@@ -28,9 +28,11 @@ const http = require('http');
     // Cloudflare is a stub: every purge body is kept; everything else is the real fetch (the test's own requests).
     const realFetch = globalThis.fetch;
     const purges = [];
+    let cloudflare = null;   // null = success; a function = Cloudflare's answer for this test
     globalThis.fetch = async (url, opts) => {
         if (String(url).startsWith('https://api.cloudflare.com/')) {
             purges.push({ url: String(url), auth: opts.headers.Authorization, body: JSON.parse(opts.body) });
+            if (cloudflare) return cloudflare();
             return new Response(JSON.stringify({ success: true }), { status: 200 });
         }
         return realFetch(url, opts);
@@ -202,6 +204,49 @@ const http = require('http');
         assert.strictEqual((await row('vod', 4)).thumbnail_url, '/t/vod-4-1700000000000.jpg', 'the public item keeps its address');
         assert.deepStrictEqual(fs.readdirSync(T).filter((n) => n.startsWith('vod-4-')), ['vod-4-1700000000000.jpg'], 'no new link left behind');
         assert.strictEqual((await get('/t/vod-4-1700000000000.jpg')).body, 'p4');
+    });
+
+    await check('a purge Cloudflare fails is sent again until it is confirmed; past the edge\'s max-age it is dropped', async () => {
+        await vod(5, { thumb: file('vod-5-1700000000000.jpg', 'p5'), preview: file('vod-5-1700000000001.mp4', 'm5') });
+        const old = ['vod-5-1700000000000.jpg', 'vod-5-1700000000001.mp4'];
+        const sentFor = (names) => names.every((n) => purges.some((p) => (p.body.files || []).includes(`https://media.test/t/${n}`)));
+        const waiting = async () => (await db.all('SELECT name FROM media_picture_purges ORDER BY name')).map((r) => r.name);
+        cloudflare = () => new Response('<html>502 Bad Gateway</html>', { status: 502 });
+        purges.length = 0;
+        const t0 = Date.now();
+        const r = await put('/api/v1/live/vods/5', { visibility: 'private' });
+        assert.strictEqual(r.status, 200, 'a failed purge never fails the change');
+        assert.match(name((await row('vod', 5)).thumbnail_url), /^vod-5-\d{30,}\.jpg$/);
+        assert.ok(sentFor(old), 'sent at once');
+        assert.deepStrictEqual(await waiting(), old, 'Cloudflare failed: both old names wait for a retry');
+        assert.strictEqual((await put('/api/v1/live/vods/5', { visibility: 'private' })).status, 200);
+        assert.deepStrictEqual(await waiting(), old, 'sending private again is no retry, but the names still wait');
+        assert.deepStrictEqual((await db.all('SELECT attempts FROM media_picture_purges ORDER BY name')).map((x) => Number(x.attempts)), [1, 1], 'the failure is counted');
+        purges.length = 0;
+        let s = await pictures.sweepPurges({ now: () => t0 + 10 * 1000 });
+        assert.deepStrictEqual([s.sent, s.failed, purges.length], [0, 0, 0], 'not due yet: nothing sent');
+        cloudflare = () => new Response(JSON.stringify({ success: false, errors: [{ code: 1015 }] }), { status: 200 });
+        s = await pictures.sweepPurges({ now: () => t0 + 2 * 60 * 1000 });
+        assert.deepStrictEqual([s.sent, s.failed], [0, 2], 'a 200 that is not a success is a failure too');
+        assert.deepStrictEqual(await waiting(), old);
+        cloudflare = null;
+        purges.length = 0;
+        s = await pictures.sweepPurges({ now: () => t0 + 3 * 60 * 1000 });
+        assert.strictEqual(s.failed, 0);
+        assert.strictEqual(s.sent, 0, 'the backoff doubled: two minutes after the second failure is still too early');
+        s = await pictures.sweepPurges({ now: () => t0 + 10 * 60 * 1000 });
+        assert.deepStrictEqual([s.sent, s.failed], [2, 0]);
+        assert.ok(sentFor(old), 'the old addresses are purged at last');
+        assert.ok(purges.some((p) => (p.body.prefixes || []).includes('media.test/t/vod-5-1700000000000.jpg')), 'with their variants');
+        const fresh = name((await row('vod', 5)).thumbnail_url);
+        assert.ok(!purges.some((p) => JSON.stringify(p.body).includes(fresh)), 'never the new names');
+        assert.deepStrictEqual(await waiting(), [], 'confirmed: crossed off');
+        // A purge still failing after the old answer's max-age (7 days) is dropped: the edge no longer has the copy.
+        await db.run('INSERT INTO media_picture_purges (name, created_ms, next_ms) VALUES (?, ?, ?)', ['vod-5-1600000000000.jpg', t0, t0]);
+        purges.length = 0;
+        s = await pictures.sweepPurges({ now: () => t0 + 8 * 24 * 3600 * 1000 });
+        assert.deepStrictEqual([s.expired, s.sent, purges.length], [1, 0, 0]);
+        assert.deepStrictEqual(await waiting(), []);
     });
 
     await check('a failed lookup is never "public": the picture route answers 503, not the file', async () => {
