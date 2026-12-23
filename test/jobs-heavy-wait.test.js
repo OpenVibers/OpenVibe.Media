@@ -77,6 +77,19 @@ setInterval(() => {}, 1000);               // the worker's own timers do not hol
     assert.strictEqual(most, 1, 'never two at once beside a recording');
     console.log('✅ recording: a heavy job goes after its hour, one at a time; a fresh one waits, thumbnails do not');
 
+    // ── 1b. A proposal (the size validator's split/remux) is queued when it is approved, not when it was proposed ──
+    const proposed = (await queue.enqueue({ appId: 'live', type: 'test.hw.heavy', params: { n: 'proposed' }, status: 'proposed' })).job.id;
+    await age(proposed, 300);
+    assert.ok(await queue.approve(proposed, { by: 'test' }));
+    await round();
+    assert.strictEqual(await status(proposed), 'queued', 'approved just now beside a recording: it waits its hour, though proposed hours ago');
+    await db.run(`UPDATE media_jobs SET decided_at = datetime('now', '-61 minutes') WHERE id = ?`, [proposed]);
+    await round();
+    assert.strictEqual(await status(proposed), 'running', 'approved an hour ago: it goes');
+    await release(proposed);
+    assert.strictEqual(most, 1, 'never two at once beside a recording');
+    console.log('✅ an approved proposal waits its hour from the approval');
+
     // ── 2. 0 = the old rule: as long as a recording runs ──
     config.jobs.heavyMaxWaitMin = 0;
     await age(fresh, 600);
