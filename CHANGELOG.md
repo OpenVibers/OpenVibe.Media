@@ -7,7 +7,11 @@
   Now it stays `needs_review` and hidden at the duration measured from what merged (never the wall clock), the
   segments stay on the disk, and `vod.finalize` merges again with backoff; once the merge works the recording is ready
   at its full measured length and the quarantine lifts. An empty base file with a segment still waiting is no longer
-  deleted as zero-byte. A segment that merges on finalize's second try is no longer flagged.
+  deleted as zero-byte, and its segment becomes the recording (ffmpeg's concat cannot open an empty first file, so
+  that merge failed on every retry). A recording waiting for its merge is not offloaded by the storage sweep, and a
+  finalize never deletes a row whose recording is in B2/R2 (the retry used to delete an offloaded one as "no media").
+  A chunk that arrives after the recording was finished no longer ends the retry: it waits while the late upload is
+  written, then settles the recording. A segment that merges on finalize's second try is no longer flagged.
 
 - **MPEG-TS (JSMPEG) streams can be recorded (2026-12-22).** A JSMPEG stream had no VOD, no clips and no transcript,
   because Media had no MPEG-TS ingest. `POST /api/v1/:app/vods/:id/ingest/mpegts { url, audio_url? }` answers 202 like

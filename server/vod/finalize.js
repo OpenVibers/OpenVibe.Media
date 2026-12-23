@@ -305,6 +305,12 @@ async function _doFinalize(vodId, opts) {
 
     if (!filePath || !fs.existsSync(filePath)) {
         if (held) return await keepHeld('missing_file');
+        // Not on this disk because the storage sweep moved it to B2/R2 (a recording waiting for a retry is a finished
+        // row it may offload): that is media, not a recording that never got any. Nothing to do here; the row stays.
+        if (filePath && require('./vod-storage').isRemote(vod)) {
+            console.warn(`[VOD] vod ${vodId}: the recording is on ${vod.storage_provider}, not this disk — left as it is`);
+            return vod;
+        }
         // No media was ever written (ingest started but produced nothing, or the
         // process died before ffmpeg opened the file). Nothing to review — delete
         // the row so a 0:00 ghost never reaches listings.

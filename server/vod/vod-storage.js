@@ -913,12 +913,15 @@ function dirStats(dirPath) {
  * missing" — and under disk pressure they filled the whole candidate LIMIT every
  * sweep, so the real multi-GB recordings behind them were never reached and the
  * disk sat at 96%+ while the log said "draining" every 15 minutes.
+ * A recording whose chunk segment did not merge (needs_review, merge_failed) stays here too: its segments are on this
+ * disk and the vod.finalize retry merges them into this file, which it cannot do once the file is in B2.
  */
 const OFFLOADABLE_WHERE = `
     COALESCE(storage_provider, 'local') = 'local'
     AND COALESCE(is_recording, 0) = 0
     AND file_path IS NOT NULL
-    AND COALESCE(health_status, 'ok') NOT IN ('missing_file', 'zero_byte')`;
+    AND COALESCE(health_status, 'ok') NOT IN ('missing_file', 'zero_byte')
+    AND NOT (COALESCE(health_status, '') = 'needs_review' AND COALESCE(health_issues_json, '') LIKE '%"merge_failed"%')`;
 
 async function quarantineMissing(vodId, reason) {
     try {

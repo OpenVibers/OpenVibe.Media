@@ -42,6 +42,8 @@ function issuesOf(vod) {
     try { const v = JSON.parse(vod.health_issues_json || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
 }
 
+const chunkSessions = () => require('../vod/chunk-sessions');
+
 function chunkUploadActive(vodId) {
     try { return require('../vod/routes').activeChunkUploads.has(Number(vodId)); } catch { return false; }
 }
@@ -88,8 +90,17 @@ async function run(job) {
     if (await protection.isProtected(vodId)) return { outcome: 'skipped', vod_id: vodId, reason: 'canonical recorder authority owns this part' };
     const holder = busy(vodId);
     if (holder === 'finalizing') throw new JobError('busy', 'a finalize of this vod is already running', { retryAfterS: 60 });
-    if (holder) return { outcome: 'skipped', vod_id: vodId, reason: `${holder}: that path finalizes it` };
     const why = needsFinalize(vod);
+    if (holder === 'chunk upload in progress' && !vod.is_recording && why) {
+        // The recording was already finished (this is its retry): the session is a chunk that came after it (a retried
+        // upload), and no complete call will finalize it. Wait while it is still being written; an idle session is
+        // closed (vod/chunk-sessions.js), so this run drops it and settles the recording.
+        const rec = chunkSessions().sessions.get(vodId);
+        if (rec && Date.now() - (rec.lastChunkAt || 0) <= chunkSessions().CHUNK_SESSION_IDLE_MS) {
+            throw new JobError('busy', 'a chunk upload is still adding to this finished recording', { retryAfterS: 300 });
+        }
+        chunkSessions().sessions.delete(vodId);
+    } else if (holder) return { outcome: 'skipped', vod_id: vodId, reason: `${holder}: that path finalizes it` };
     if (!why) return { outcome: 'skipped', vod_id: vodId, reason: 'already finalized', health_status: vod.health_status };
 
     try {
