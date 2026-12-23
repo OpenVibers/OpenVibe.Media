@@ -154,7 +154,8 @@ const config = {
         // Heavy jobs wait while a recording is running (as the health job does), unless this is on.
         heavyWhileRecording: ['1', 'true', 'on'].includes(String(process.env.MEDIA_JOBS_HEAVY_WHILE_RECORDING || '').toLowerCase()),
         // Ask the host before batch work (server/jobs/headroom.js): e.g. `ovhost headroom --json`. Empty (default) = never
-        // ask, batch work runs as before. On, the heavy lane and the tiering sweep's R2 promotions wait while it says defer.
+        // ask, batch work runs as before. On, the heavy lane, the tiering sweep's R2 promotions and routine VOD offloads
+        // to B2 wait while it says defer; when it says storage offload, finished recordings move to B2 after a few hours.
         headroomCmd: String(process.env.MEDIA_HEADROOM_CMD || '').trim(),
         headroomCacheS: Math.max(10, intEnv('MEDIA_HEADROOM_CACHE_S', 60)),
         leaseS: Math.max(30, intEnv('MEDIA_JOBS_LEASE_S', 120)),
