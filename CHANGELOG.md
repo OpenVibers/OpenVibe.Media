@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **`/api/ready` asks the store it was given (2026-12-22).** The `db` check always went through the database module
+  (`db.getDb().ready()`), so readiness built with the app's own openvibe-sdk/db handle (PGlite or PostgreSQL) failed
+  `db` with "db.getDb is not a function" and answered 503 while the store worked. It now takes the store the caller
+  supplies, the module or the handle, runs that store's `ready()` (or a real round trip when it has none), counts the
+  tenants on it, and the gauges and the protected-session count read the same store. A broken store still fails `db`
+  by name. `test/ready-store.test.js`.
+
 - **MPEG-TS (JSMPEG) streams can be recorded (2026-12-22).** A JSMPEG stream had no VOD, no clips and no transcript,
   because Media had no MPEG-TS ingest. `POST /api/v1/:app/vods/:id/ingest/mpegts { url, audio_url? }` answers 202 like
   `/ingest/rtmp`. Media GETs the allow-listed `http://` source itself (`MEDIA_MPEGTS_PULL_ALLOW`, default
