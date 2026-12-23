@@ -134,6 +134,24 @@ const crypto = require('crypto');
     origin.stats = realStats;
     console.log('✅ an unreadable count fails the candidates and the sweep; nothing is ranked or recorded as $0');
 
+    // ── 7. Valkey healthy, the origin counts unreadable once: the sweep fails; it does not blame Valkey and switch ──
+    // to the daily counts (which would rank and dry-run on the second, successful read of the same table)
+    const placement = require('../server/placement/demand');
+    placement.useValkey({ key: (...p) => 'ov:media:' + p.join(':'), client: { async mget(...keys) { return keys.map(() => '5000'); }, async zrange() { return []; } } });
+    let statsCalls = 0;
+    origin.stats = async (...a) => { if (++statsCalls === 1) throw new Error('statement timeout'); return realStats(...a); };
+    let once;
+    try {
+        once = await tiering.runSweep({ now: now + 2 * 864e5 });
+    } finally {
+        origin.stats = realStats;
+        placement.useValkey(null);
+    }
+    assert.ok(/origin reads unreadable: statement timeout/.test(once.error || ''), JSON.stringify(once));
+    assert.ok(once.demand_source === undefined && once.demand_fallback === undefined, 'not reported as a Valkey failure');
+    assert.strictEqual((await db.get('SELECT COUNT(*)::int AS n FROM media_object_tier_decisions')).n, before, 'no decision from a fallback');
+    console.log('✅ Valkey sweep: one failed read of the origin counts fails the sweep; no "Valkey read failed" fallback, no decision');
+
     fs.rmSync(tmp, { recursive: true, force: true });
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

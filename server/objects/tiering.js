@@ -542,7 +542,13 @@ const originScoreOn = (s) => s.promoteScoreByOriginCost === true;
 async function withOriginDemand(settings, rows, now) {
     if ((!originRuleOn(settings) && !originScoreOn(settings)) || !rows.length) return rows;
     await originReads.flush();
-    const got = await originReads.stats({ ids: rows.map((r) => r.id), now });
+    let got;
+    try {
+        got = await originReads.stats({ ids: rows.map((r) => r.id), now });
+    } catch (err) {
+        // A PostgreSQL read, not Valkey's: the sweep must fail on it, not fall back to the daily counts (sweepCandidates).
+        throw Object.assign(new Error(`origin reads unreadable: ${err.message}`), { originReads: true, cause: err });
+    }
     const minMisses = Number(settings.promoteMinOriginMisses7d) || 0;
     const minUsd = Number(settings.promoteMinOriginUsd7d) || 0;
     return rows.filter((r) => {
@@ -740,6 +746,9 @@ async function sweepCandidates(settings, now) {
             return { source: 'valkey', fallback, demote: await demotionCandidates(settings, { now, demand: heat }),
                 promote: await promotionCandidates(settings, { now, limit: SWEEP_KEEP, excludeSandbox: true, demand: heat }) };
         } catch (err) {
+            // Unreadable origin counts are not a Valkey failure: the daily-count path reads the same table, so the
+            // sweep fails (no decision) rather than switching its demand signal and blaming Valkey.
+            if (err.originReads) throw err;
             fallback = `Valkey read failed: ${err.message}`;
         }
     }
