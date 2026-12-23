@@ -112,6 +112,25 @@ const path = require('path');
         && html.includes('cannot split under the bound: 5 parts of about 2.0 MB') && !html.includes('parts of about 1.0 MB'), html);
     console.log('✅ split: an object whose parts would stay over the bound (the 1000-part cap, whole-second segments) is counted as one that cannot be split');
 
+    // ── 5. A declared length that is not a finite number is an unknown length: remux first, never "split into 0 parts" ──
+    // Object metadata is the uploader's: "Infinity" or "1e400" reads as Infinity, which plans no part a split can
+    // write. The remux measures the real length, so that is the work, in the report and in the invariant scan's plan.
+    const endless = [];
+    for (const d of ['Infinity', '1e400']) {
+        const id = await model.createObject({ app_id: 'live', namespace: 'live', kind: 'vod', visibility: 'public', lifecycle_status: 'ready', mime_type: 'video/mp4',
+            size_bytes: 5 * MB, canonical_provider: 'local', metadata: { filename: 'x.mp4', duration_seconds: d } });
+        await views(id, 900);
+        endless.push(id);
+    }
+    r = await tiering.report();
+    assert.deepStrictEqual(r.oversize_blocked.by_work, { 'object.split': 0, 'object.remux': 2, none: 2 }, JSON.stringify(r.oversize_blocked));
+    for (const id of endless) assert.strictEqual(r.oversize_blocked.objects.find((o) => o.object_id === id).work.type, 'object.remux');
+    const { planFor } = require('../server/jobs/invariant-scan');
+    assert.strictEqual(planFor(await model.getObject(endless[0])).type, 'object.remux', 'the invariant scan proposes the remux too');
+    html = pages.renderOps({ person, report: await require('../server/me/ops').report({}), canRecompute: false });
+    assert.ok(html.includes('split: 0 · remux first: 2 · cannot split: 2') && !html.includes('split into 0 parts'), html);
+    console.log('✅ length: a declared length that is not finite ("Infinity", "1e400") needs a remux first, not a split of no parts');
+
     fs.rmSync(tmp, { recursive: true, force: true });
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

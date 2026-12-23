@@ -32,7 +32,10 @@ const SYSTEM = 'system:invariant.scan';
 function planFor(obj, t = invariant.thresholds()) {
     const md = model.parseJson(obj.metadata, {});
     const size = Number(obj.size_bytes) || 0;
-    const duration = Number(md.duration_seconds) || 0;
+    // A length is known only when it is a finite positive number: a declared "Infinity" (or "1e400") plans no parts
+    // a split can write, so it is unknown too, and the remux measures it.
+    const declared = Number(md.duration_seconds);
+    const duration = Number.isFinite(declared) && declared > 0 ? declared : 0;
     const target = Math.max(1, t.targetBytes);
     const parts = Math.min(MAX_PARTS, Math.max(2, Math.ceil(size / target)));
     const base = { source_size_bytes: size, target_bytes: t.targetBytes, max_bytes: t.maxBytes, reason: 'public_object_too_large' };
