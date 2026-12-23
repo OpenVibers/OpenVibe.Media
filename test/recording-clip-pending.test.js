@@ -150,6 +150,34 @@ const express = require('express');
     assert.strictEqual((await db.getClipById(r.body.id)).status, 'failed');
     console.log('✅ an unverified part is still 409; a part whose cut failed fails the clip');
 
+    // ── a re-cut keeps a recording clip in recording time ──
+    // The failed clip (38-42 s of the recording, over parts 2 and 3) is retried as a recording clip: pending again on
+    // its parts, its window unchanged, never a cut of its first part's file at recording times.
+    const failedId = r.body.id;
+    await db.run("DELETE FROM media_jobs WHERE job_type = 'object.cmaf' AND object_id = ?", [p3.objectId]);
+    r = await call('POST', `/api/v1/live/clips/${failedId}/recut`, {});
+    assert.deepStrictEqual([r.status, r.body.pending, r.body.code, r.body.recovering], [202, true, 'media.recording.pending', [p3.id]], JSON.stringify(r.body));
+    const recutJob = await db.get('SELECT params FROM media_jobs WHERE id = ?', [r.body.job_id]);
+    assert.strictEqual(JSON.parse(recutJob.params).reason, 'recording', 'the re-cut waits for the parts, it does not cut part 1');
+    clip = await db.getClipById(failedId);
+    assert.deepStrictEqual([clip.status, Number(clip.start_time), Number(clip.end_time)], ['processing', 38, 42]);
+    // A virtual recording clip re-cut keeps its whole window (8-13 s across the join), not part 1's share of it.
+    r = await call('POST', `/api/v1/live/clips/${clipId}/recut`, {});
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    clip = await db.getClipById(clipId);
+    assert.deepStrictEqual([clip.status, clip.storage_provider, Number(clip.start_time), Number(clip.end_time)], ['ready', 'timeline', 8, 13]);
+    console.log('✅ a re-cut of a recording clip stays in recording time');
+
+    // ── a restart: a pending clip whose job still waits stays pending; one whose job is gone is failed ──
+    r = await call('POST', '/api/v1/live/clips', { vod_id: p2.id, start_s: 28, end_s: 50, recording_time: true });
+    assert.strictEqual(r.status, 202, JSON.stringify(r.body));
+    const orphanId = r.body.id;
+    await require('../server/jobs/queue').cancel(r.body.job_id, { by: 'test' });
+    await require('../server/vod/clip-jobs').start();
+    assert.strictEqual((await db.getClipById(failedId)).status, 'processing', 'its job still waits for the parts');
+    assert.strictEqual((await db.getClipById(orphanId)).status, 'failed', 'nothing waits for it any more: it is not pending forever');
+    console.log('✅ a restart keeps a waiting recording clip pending and fails one whose job was cancelled');
+
     server.close();
     console.log('recording-clip-pending: all passed');
     process.exit(0);

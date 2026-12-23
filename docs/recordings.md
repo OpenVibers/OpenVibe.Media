@@ -155,7 +155,9 @@ A clip is a window over a recording: `{ recording, start_ms, end_ms }`. Every wa
   recovering }`. Only the parts the window touches are cut, each from its verified copy; the `clip.cut` job (reason
   `recording`) waits for them and then makes the clip virtual over those parts, so a part outside the window is never
   needed. A touched part with no verified copy is still 409 `media.recording.not_ready`, and one whose cut fails fails
-  the clip (`clip.failed`). The clip is never more visible than the recording.
+  the clip (`clip.failed`). The clip is never more visible than the recording. A re-cut (`POST …/clips/:id/recut`) of a
+  clip over a recording stays in recording time: virtual over the parts its window touches, or pending again on them,
+  never cut from its first part alone. A restart keeps a pending clip whose job still waits; one whose job is gone fails.
 - **Exact when it matters.** A clip that is downloaded, shared outside, or watched past a threshold is materialized:
   only its two edge segments are re-encoded, frame-accurate ([materialized-clips.md](materialized-clips.md)).
 - **Named by AI when nobody named it.** The form says so ("Leave empty: AI names it").

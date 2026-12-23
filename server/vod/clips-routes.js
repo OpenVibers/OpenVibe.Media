@@ -385,19 +385,55 @@ async function _createRecordingClip(req, res, vod, startTime, endTime, body) {
     const clipId = result.lastInsertRowid;
     await registerClip(req, clipId, visibility);
     if (recover) {
-        // Pending: only the touched parts are cut (each from its verified copy), and the clip.cut job makes the clip
-        // virtual once they play. The caller follows the job (GET /api/v2/:app/jobs/:id).
-        const queueCmaf = require('../objects/timeline-queue').queueCmaf;
-        for (const p of recover) await queueCmaf(req.appId, p.object_id).catch((err) => console.warn(`[Clips] queueing part ${p.vod_id}'s cut failed: ${err.message} — the clip's job queues it again`));
-        const { job } = await require('./clip-jobs').enqueueCut(req.appId, clipId, {
-            reason: 'recording', maxAttempts: 10, ownerUserId: userId ?? null,
-            createdBy: req.authType === 'user' ? `app:${req.appId}:user:${req.userId}` : `app:${req.appId}`,
-        });
+        const job = await _queueRecovery(req, clipId, recover, userId ?? null);
         return res.status(202).json({ id: clipId, status: 'processing', pending: true, code: 'media.recording.pending', job_id: job.id,
             recovering: recover.map((p) => p.vod_id) });
     }
     await require('./clip-jobs').makeVirtual(clipId, { objectId: rec.id, endTime: startTime + Number(last.end_ms) / 1000 });
     return res.status(201).json(require('../views/real').privateAnswer(res, { ...await clipPublic(await db.getClipById(clipId, req.appId), { readiness: true, realFor: require('../views/real').tenantRealFor(req) }) }));
+}
+
+/**
+ * Pending: only the touched parts are cut (each from its verified copy), and the clip.cut job (reason 'recording') makes
+ * the clip virtual once they play. The caller follows the job (GET /api/v2/:app/jobs/:id). → the job.
+ */
+async function _queueRecovery(req, clipId, recover, ownerUserId) {
+    const queueCmaf = require('../objects/timeline-queue').queueCmaf;
+    for (const p of recover) await queueCmaf(req.appId, p.object_id).catch((err) => console.warn(`[Clips] queueing part ${p.vod_id}'s cut failed: ${err.message} — the clip's job queues it again`));
+    const { job } = await require('./clip-jobs').enqueueCut(req.appId, clipId, {
+        reason: 'recording', maxAttempts: 10, ownerUserId,
+        createdBy: req.authType === 'user' ? `app:${req.appId}:user:${req.userId}` : `app:${req.appId}`,
+    });
+    return job;
+}
+
+/**
+ * The re-cut of a clip over a recording without a file of its own (failed, or virtual): its window is recording time,
+ * so it is never cut from, nor made virtual over, its first part alone. It turns virtual over the recording when the
+ * parts its window touches play (200, the clip), is pending again while they are recovered (202, as at its creation),
+ * and is 409 media.recording.not_ready when a touched part has no verified copy to recover from.
+ */
+async function _recutRecordingClip(req, res, clip) {
+    const clipJobs = require('./clip-jobs');
+    const recordings = require('./recordings');
+    const recObj = await objects.getObject(clip.recording_object_id);
+    const startTime = Number(clip.start_time) || 0;
+    const [startMs, endMs] = [Math.round(startTime * 1000), Math.round((Number(clip.end_time) || 0) * 1000)];
+    const ok = config.hls.enabled && recObj && recObj.app_id === req.appId;
+    const rows = ok ? await recordings.windowRows(recObj, startMs, endMs, { derive: false }) : [];
+    if (rows.some((r) => Number(r.seq) > 0)) {
+        await clipJobs.makeVirtual(clip.id, { objectId: recObj.id, endTime: startTime + Number(rows[rows.length - 1].end_ms) / 1000 });
+        return res.json(require('../views/real').privateAnswer(res, { ...await clipPublic(await db.getClipById(clip.id, req.appId), { readiness: true, realFor: require('../views/real').tenantRealFor(req) }) }));
+    }
+    const recover = ok ? await _recoverableParts(recObj, startMs, endMs) : null;
+    if (!recover) return res.status(409).json({ error: 'This recording is still being prepared; a clip across its parts works in a few minutes.', code: 'media.recording.not_ready' });
+    // A failed clip is pending again (row and object together, as a re-cut's start is); a virtual one keeps playing.
+    const virtual = clipJobs.isVirtual(clip);
+    if (virtual) await db.run('UPDATE clips SET cut_attempts = 0 WHERE id = ?', [clip.id]);
+    else await objects.withObject('clip', clip.id, async () => await db.run("UPDATE clips SET status = 'processing', cut_attempts = 0, cut_error = NULL, cut_next_at = NULL WHERE id = ?", [clip.id]));
+    const job = await _queueRecovery(req, clip.id, recover, clip.user_id ?? null);
+    return res.status(202).json({ id: clip.id, status: virtual ? 'ready' : 'processing', pending: true, code: 'media.recording.pending', job_id: job.id,
+        recovering: recover.map((p) => p.vod_id) });
 }
 
 /**
@@ -577,6 +613,9 @@ router.post('/:id/recut', tenantAuth({ verb: 'write' }), async (req, res) => {
         if (!clip.vod_id) return res.status(422).json({ error: 'Clip has no source VOD to re-cut from' });
         const clipJobs = require('./clip-jobs');
         const materialize = flag((req.body || {}).materialize ?? req.query.materialize) === 1;
+        // A clip over a recording is in recording time: a failed one, or a virtual one not asked to materialize, is
+        // re-made over the recording's parts, never over its first part alone.
+        if (clip.recording_object_id && !clip.file_path && !(materialize && clipJobs.isVirtual(clip))) return await _recutRecordingClip(req, res, clip);
         // A clip that has a file of its own keeps it: only a file-less one (failed, or already virtual) turns virtual.
         if (!materialize && !clip.file_path) {
             const vod = await db.getVodById(clip.vod_id, req.appId);

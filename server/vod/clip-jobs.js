@@ -274,8 +274,11 @@ async function start() {
     // and their objects (uploading -> failed) in one transaction.
     try {
         await objects().withObject('clip', (ids) => ids, async () => {
-            // A pending clip over a recording is not a cut a restart broke: its job goes on waiting for the parts.
-            const ids = (await db.all("SELECT id FROM clips WHERE status = 'processing' AND NOT utc_clip AND recording_object_id IS NULL")).map(r => r.id);
+            // A pending clip over a recording is not a cut a restart broke while its job goes on waiting for the parts;
+            // one whose job is gone (cancelled, failed without a run) is, or it would be pending forever.
+            const ids = (await db.all(`SELECT id FROM clips WHERE status = 'processing' AND NOT utc_clip AND (recording_object_id IS NULL
+                OR NOT EXISTS (SELECT 1 FROM media_jobs j WHERE j.job_type = 'clip.cut' AND j.app_id = clips.app_id AND j.status IN ('proposed', 'queued', 'running')
+                    AND CAST(json_extract(j.params, '$.clip_id') AS INTEGER) = clips.id))`)).map(r => r.id);
             if (ids.length) await db.run(`UPDATE clips SET status = 'failed', cut_error = COALESCE(cut_error, 'interrupted by a restart') WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
             return ids;
         });
