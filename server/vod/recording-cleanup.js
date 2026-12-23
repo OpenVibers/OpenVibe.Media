@@ -70,7 +70,11 @@ async function run({ dryRun = false, graceDays = GRACE_DAYS, now = Date.now() } 
         if (v.storage_key) named.add(v.storage_key);
         if (v.file_path) named.add('vods/' + path.basename(v.file_path));
     }
-    for (const r of await db.all("SELECT key FROM media_locations WHERE provider IN ('b2', 'r2')")) named.add(r.key);
+    // A location names its key while its object may still want it. A deleted VOD's object keeps its location rows
+    // (the row-delete trigger only marks it deleted, and a legacy object is never restored or purged), so counting
+    // those would keep forever the very copy a failed delete left (orphans-report.js locationWanted, the same rule).
+    for (const r of await db.all(`SELECT l.key FROM media_locations l LEFT JOIN media_objects o ON o.id = l.object_id
+                                  WHERE l.provider IN ('b2', 'r2') AND (o.id IS NULL OR o.lifecycle_status != 'deleted' OR o.legacy_ref IS NULL)`)) named.add(r.key);
     const localNamed = new Set();
     for (const v of vods.values()) for (const f of [v.file_path, v.master_file_path]) if (f) localNamed.add(path.basename(f));
 
