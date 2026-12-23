@@ -74,22 +74,188 @@ const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
 
 /** `service:kind:id` — one key across the store, the API and a feed's counts lookup. */
 function keyOf(ref) { return `${ref.service}:${ref.kind}:${ref.id}`; }
+/** Chat whole-server audience events are a separate rollup, never site totals or milestone items. */
+function isAudienceRef(ref) { return !!ref && ref.service === 'chat' && (ref.kind === 'server' || ref.kind === 'channel'); }
+function countTableFor(service, kind) { return isAudienceRef({ service, kind }) ? 'content_view_audience_counts' : 'content_view_counts'; }
+function actorTableFor(ref) { return isAudienceRef(ref) ? 'content_view_audience_actors' : 'content_view_actors'; }
+const CHAT_OWNER_KINDS = new Set(['server', 'channel', 'room']);
+const CHAT_LEGACY_TABLES = ['content_view_counts', 'content_view_days', 'content_view_site_days', 'content_view_hours', 'content_view_bot_days', 'content_view_audience_counts'];
+const CHAT_JOIN = (alias = 't') => `LEFT JOIN content_view_chat_owners co ON ${alias}.service = 'chat' AND co.service = ${alias}.service AND co.kind = ${alias}.kind AND co.item_id = ${alias}.item_id`;
+const CHAT_READS_ACTIVE_SQL = "COALESCE((SELECT reads_active FROM content_view_chat_owner_stage WHERE id = 1), false)";
+/** The trusted creator of a stored row: a Network profile keyed by its immutable subject is that subject; Chat reads
+ * the trusted owner table once staged active; everything else the stored attribution. */
+const effectiveCreator = (alias = 't') => `CASE WHEN ${alias}.service = 'network' AND ${alias}.kind = 'profile' AND ${alias}.item_id ~ '^usr_[0-9A-HJKMNP-TV-Z]{26}$' THEN ${alias}.item_id WHEN ${alias}.service = 'chat' AND (co.item_id IS NOT NULL OR ${CHAT_READS_ACTIVE_SQL}) THEN co.owner_subject ELSE ${alias}.creator_subject END`;
+const NON_AUDIENCE_SQL = (alias = 't') => `NOT (${alias}.service = 'chat' AND ${alias}.kind IN ('server', 'channel'))`;
+const NON_AUDIENCE_PLAIN = "NOT (service = 'chat' AND kind IN ('server', 'channel'))";
+
+/** Whether Chat's trusted ownership table is the reader of record (activated by Chat after its full backfill). */
+async function chatOwnerReadsActive() {
+    try {
+        const row = await db.get('SELECT reads_active FROM content_view_chat_owner_stage WHERE id = 1');
+        return !!(row && row.reads_active);
+    } catch { return false; }
+}
+
+/** Chat's binding row for a ref: { owner } (owner null once cleared, a tombstone) or null when never bound. */
+async function chatBinding(kind, id) {
+    const k = String(kind || ''), v = String(id || '');
+    if (!CHAT_OWNER_KINDS.has(k) || !v) return null;
+    const row = await db.get('SELECT owner_subject FROM content_view_chat_owners WHERE service = ? AND kind = ? AND item_id = ?', ['chat', k, v]);
+    return row ? { owner: row.owner_subject ? String(row.owner_subject) : null } : null;
+}
+
+/** The owner Chat's trusted service bound for a chat ref, or null. */
+async function trustedChatOwner(kind, id) {
+    try {
+        const bound = await chatBinding(kind, id);
+        return bound ? bound.owner : null;
+    } catch { return null; }
+}
+
+/** The Chat owner for a read: a binding (or its clearing) always wins; unbound refs keep their legacy attribution
+ * only until Chat activates the trusted reader. */
+async function chatCreatorForRead(kind, id, legacyCreator) {
+    try {
+        const bound = await chatBinding(kind, id);
+        if (bound) return bound.owner;
+    } catch { return null; }
+    if (await chatOwnerReadsActive()) return null;
+    return legacyCreator ? String(legacyCreator) : null;
+}
+
+// Chat ownership changes (bind, transfer, clear, activation, erasure) hold this advisory key exclusively; every Chat
+// view write holds it shared from its first statement to its commit and reads the owner inside that transaction. A
+// view therefore never stores an owner read before a clearing that commits ahead of it (which would restore cleared
+// attribution in the legacy columns a rollback reads). Taken before any row lock (a writer may hold only its
+// per-item+actor advisory key first); the exclusive holders take no per-actor key, so the order never inverts.
+const CHAT_OWNER_LOCK = 'media.views.chat-owner';
+async function lockChatOwners({ exclusive = false } = {}) {
+    await db.get(`SELECT ${exclusive ? 'pg_advisory_xact_lock' : 'pg_advisory_xact_lock_shared'}(hashtext(?)) AS locked`, [CHAT_OWNER_LOCK]);
+}
+
+/**
+ * In a Chat view write transaction: the creator to store. Never event data. A binding (or its clearing) wins; before
+ * Chat activates the trusted reader, an unbound ref keeps the attribution its own stored history already carries (so
+ * deploying Media ahead of Chat loses no reads); after activation an unbound ref has none.
+ */
+async function chatCreatorForWrite(ref) {
+    await lockChatOwners();
+    // This transaction resolved its owner here: the migration's guard trigger (for old instances) need not again.
+    await db.run("SELECT set_config('ov.views_chat_owner', '1', true)");
+    const bound = await chatBinding(ref.kind, ref.id);
+    if (bound) return bound.owner;
+    if (!CHAT_OWNER_KINDS.has(ref.kind) || await chatOwnerReadsActive()) return null;
+    const row = await db.get('SELECT creator_subject FROM content_view_counts WHERE service = ? AND kind = ? AND item_id = ?', [ref.service, ref.kind, ref.id]);
+    return row && row.creator_subject ? String(row.creator_subject) : null;
+}
+
+/** Mirror one Chat ref's trusted owner into the legacy creator columns so a rollback keeps attribution or revocation. */
+async function mirrorChatOwnerLegacy(kind, id, owner) {
+    const value = owner == null || owner === '' ? null : String(owner);
+    for (const table of CHAT_LEGACY_TABLES) {
+        await db.run(`UPDATE ${table} SET creator_subject = ? WHERE service = 'chat' AND kind = ? AND item_id = ? AND creator_subject IS DISTINCT FROM ?`,
+            [value, kind, id, value]);
+    }
+}
+
+/** Bind (or clear, with owner null) a chat ref's owner. Only Media's Chat-service route calls this. */
+async function setChatOwner(kind, id, owner) {
+    return (await setChatOwners([{ kind, id, owner }])) === 1;
+}
+
+/**
+ * Bind or clear many refs ({ kind, id, owner|null }) in one transaction under the exclusive ownership lock. A clear
+ * keeps a tombstone (owner null), so neither stored history nor a later event can bring the attribution back.
+ * → the number of refs applied.
+ */
+async function setChatOwners(refs) {
+    const list = [];
+    for (const r of refs || []) {
+        const k = String((r && r.kind) || ''), v = String((r && r.id) || '');
+        if (!CHAT_OWNER_KINDS.has(k) || !v || v.length > 200) continue;
+        list.push({ k, v, value: r.owner == null || r.owner === '' ? null : String(r.owner) });
+    }
+    if (!list.length) return 0;
+    await db.getDb().tx(async () => {
+        await lockChatOwners({ exclusive: true });
+        // Skip the old-table mirror triggers while updating legacy attribution; this is not a views change.
+        await db.run("SELECT set_config('ov.views_audience_skip', '1', true)");
+        for (const { k, v, value } of list) {
+            await db.run(`INSERT INTO content_view_chat_owners (service, kind, item_id, owner_subject, updated_at)
+                    VALUES ('chat', ?, ?, ?, ov_now())
+                    ON CONFLICT(service, kind, item_id) DO UPDATE SET owner_subject = excluded.owner_subject, updated_at = ov_now()`,
+            [k, v, value]);
+            await mirrorChatOwnerLegacy(k, v, value);
+        }
+    });
+    return list.length;
+}
+
+/**
+ * Account erasure: every Chat binding to these subjects becomes a tombstone and their legacy Chat creator attribution
+ * is cleared, in one transaction under the exclusive ownership lock (an in-flight view cannot write them back).
+ * → the number of bindings cleared.
+ */
+async function eraseChatOwners(subjects) {
+    const list = [...new Set((subjects || []).map(String).filter(Boolean))];
+    if (!list.length) return 0;
+    let cleared = 0;
+    await db.getDb().tx(async () => {
+        await lockChatOwners({ exclusive: true });
+        await db.run("SELECT set_config('ov.views_audience_skip', '1', true)");
+        for (const subject of list) {
+            const res = await db.run(`UPDATE content_view_chat_owners SET owner_subject = NULL, updated_at = ov_now()
+                WHERE service = 'chat' AND owner_subject = ?`, [subject]);
+            cleared += Number((res && res.changes) || 0);
+            for (const table of CHAT_LEGACY_TABLES) {
+                await db.run(`UPDATE ${table} SET creator_subject = NULL WHERE service = 'chat' AND creator_subject = ?`, [subject]);
+            }
+        }
+    });
+    return cleared;
+}
+
+/** Switch readers to the trusted owner table after Chat's complete backfill, aligning legacy columns for rollback. */
+async function activateChatOwnerReads() {
+    await db.getDb().tx(async () => {
+        await lockChatOwners({ exclusive: true });
+        await db.run(`UPDATE content_view_chat_owner_stage SET reads_active = true,
+                activated_at = COALESCE(activated_at, ov_now()), updated_at = ov_now() WHERE id = 1`);
+        await db.run("SELECT set_config('ov.views_audience_skip', '1', true)");
+        for (const table of CHAT_LEGACY_TABLES) {
+            await db.run(`UPDATE ${table} t SET creator_subject = (
+                    SELECT co.owner_subject FROM content_view_chat_owners co
+                    WHERE co.service = 'chat' AND co.kind = t.kind AND co.item_id = t.item_id)
+                WHERE t.service = 'chat' AND t.creator_subject IS DISTINCT FROM (
+                    SELECT co.owner_subject FROM content_view_chat_owners co
+                    WHERE co.service = 'chat' AND co.kind = t.kind AND co.item_id = t.item_id)`);
+        }
+    });
+    return true;
+}
 const PROFILE_SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const isNetworkProfile = (ref) => !!ref && ref.service === 'network' && ref.kind === 'profile';
 const stableProfileSubject = (id) => PROFILE_SUBJECT_RE.test(String(id || '')) ? String(id) : null;
-/** Network profiles whose item key is the immutable subject carry that subject as their trusted creator. */
-const effectiveViewCreator = (alias = 't') => `CASE WHEN ${alias}.service = 'network' AND ${alias}.kind = 'profile' AND ${alias}.item_id ~ '^usr_[0-9A-HJKMNP-TV-Z]{26}$' THEN ${alias}.item_id ELSE ${alias}.creator_subject END`;
 /**
- * The filter "this row's effective creator is `subject`" (the same rule as effectiveViewCreator), written so the
- * creator_subject index and the item-key primary key still serve it: a CASE expression in WHERE reads every row of
- * the rollup, which makes a creator's Report slow as the tables grow. Returns { sql, params }.
+ * The filter "this row's effective creator is `subject`": the same rule as effectiveCreator (a stable-subject Network
+ * profile is its subject; a Chat ref Chat bound, or any Chat ref once its owner reads are active, is its trusted owner;
+ * everything else its stored creator), written so the creator_subject index, the item-key primary key and the Chat
+ * owner table still serve it. effectiveCreator(alias) = ? in WHERE reads every row of the rollup, which makes a
+ * creator's Report slow as the tables grow. The query must join CHAT_JOIN(alias) (`co`). Returns { sql, params }.
  */
 function creatorIs(alias, subject) {
     const s = String(subject);
     const profile = `${alias}.service = 'network' AND ${alias}.kind = 'profile'`;
-    const stored = `(${alias}.creator_subject = ? AND NOT (${profile} AND ${alias}.item_id ~ '^usr_[0-9A-HJKMNP-TV-Z]{26}$'))`;
-    if (!stableProfileSubject(s)) return { sql: stored, params: [s] };
-    return { sql: `(${stored} OR (${profile} AND ${alias}.item_id = ?))`, params: [s, s] };
+    const chatOwned = `${alias}.service = 'chat' AND (co.item_id IS NOT NULL OR ${CHAT_READS_ACTIVE_SQL})`;
+    const stored = `(${alias}.creator_subject = ? AND NOT (${profile} AND ${alias}.item_id ~ '^usr_[0-9A-HJKMNP-TV-Z]{26}$') AND NOT (${chatOwned}))`;
+    // The two arrays only narrow the primary-key lookup to the refs Chat bound to this subject; co decides.
+    const owned = (col) => `ARRAY(SELECT o.${col} FROM content_view_chat_owners o WHERE o.service = 'chat' AND o.owner_subject = ?)`;
+    const chat = `(${alias}.service = 'chat' AND ${alias}.kind = ANY(${owned('kind')}) AND ${alias}.item_id = ANY(${owned('item_id')}) AND co.owner_subject = ?)`;
+    const parts = [stored];
+    const params = [s];
+    if (stableProfileSubject(s)) { parts.push(`(${profile} AND ${alias}.item_id = ?)`); params.push(s); }
+    parts.push(chat); params.push(s, s, s);
+    return { sql: `(${parts.join(' OR ')})`, params };
 }
 
 /** Validate a ref. Returns { ok, ref, error }. */
@@ -191,8 +357,11 @@ function overBudget(map, key, limit, now) {
 
 async function creatorOf(ref) {
     // Wiki's item ownership lives in Wiki, not in client-supplied event data: never store a browser-provided creator
-    // attribution for wiki refs. Real Wiki numbers are read only through Media's trusted Wiki-service gate.
+    // attribution for wiki refs. Chat ownership never comes from event data either: only Chat's own bindings, read in
+    // the write transaction (chatCreatorForWrite).
     if (ref.service === 'wiki') return null;
+    // Chat's owner is resolved inside the write transaction, under the ownership lock (chatCreatorForWrite).
+    if (ref.service === 'chat') return null;
     // Network profiles use the immutable Network subject as their stable item key; the creator is that key,
     // verified server-side (never a client-supplied creator, and handle reuse cannot retain an old owner).
     if (isNetworkProfile(ref)) return stableProfileSubject(ref.id);
@@ -271,6 +440,25 @@ async function bumpAll(ref, d, { creator = null, livePeak = null } = {}, ms = Da
 
 // The per-address cap's key: the address under a salt made from the secret and the UTC day, so the same address on
 // another day (or in another item) can never be matched, and the salt itself is never stored.
+/** Add an audience-only rollup row (chat server channel audience; never site totals, days, milestones or events). */
+async function bumpAudience(ref, d, { creator = null, livePeak = null } = {}) {
+    const vals = COUNTERS.map((c) => Number(d[c]) || 0);
+    if (!vals.some(Boolean) && livePeak == null) return;
+    const site = ref.site || ref.service;
+    const cols = COUNTERS.join(', ');
+    const qs = COUNTERS.map(() => '?').join(', ');
+    const add = COUNTERS.map((c) => `${c} = content_view_audience_counts.${c} + excluded.${c}`).join(', ');
+    await db.run(`INSERT INTO content_view_audience_counts (service, kind, item_id, site, creator_subject, ${cols}, live_peak)
+            VALUES (?, ?, ?, ?, ?, ${qs}, ?)
+            ON CONFLICT(service, kind, item_id) DO UPDATE SET ${add},
+                site = COALESCE(content_view_audience_counts.site, excluded.site),
+                creator_subject = COALESCE(content_view_audience_counts.creator_subject, excluded.creator_subject),
+                live_peak = CASE WHEN excluded.live_peak IS NULL THEN content_view_audience_counts.live_peak
+                                 ELSE GREATEST(COALESCE(content_view_audience_counts.live_peak, 0), excluded.live_peak) END,
+                updated_at = ov_now()`,
+    [ref.service, ref.kind, ref.id, site, creator, ...vals, livePeak]);
+}
+
 async function addrKey(ip, day) {
     const secret = await legacy.hashSecret();
     const salt = crypto.createHmac('sha256', String(secret || '')).update(`addr-day:${day}`).digest();
@@ -285,10 +473,26 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
     const ref = event.ref;
     const how = event.how;
     const seconds = event.seconds;
-    const creator = await creatorOf(ref);
+    const isChat = ref.service === 'chat';
+    const knownCreator = isChat ? null : await creatorOf(ref);
+    const audience = isAudienceRef(ref);
+    const actorTable = actorTableFor(ref);
     const day = dayOf(now);
+    // One address cap per item for every writer version: an old instance keys a Chat server by keyOf(ref) too.
     const itemKey = keyOf(ref);
     return await db.getDb().tx(async () => {
+        // New-version audience writes dual-write the old tables for coexistence/rollback and skip the old-table
+        // mirror triggers because the audience rollup is written directly below.
+        if (audience) await db.run("SELECT set_config('ov.views_audience_skip', '1', true)");
+        // Serialise one item+actor's events: two concurrent opens otherwise both read no prior row and both count.
+        // Lock order, every writer version: this advisory key, then (Chat) the shared ownership lock, then rows (old
+        // actor row before the audience actor row). An old instance takes the same key in the migration's BEFORE
+        // INSERT actor trigger, ahead of its row lock, and the ownership lock in its creator guard after it, so a
+        // mixed old/new pair never deadlocks; the window it read is checked in that trigger too.
+        await db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`media.views:${keyOf(ref)}:${actor}`]);
+        // Chat: the owner as committed now, under the ownership lock (never one read before a clearing).
+        const creator = isChat ? await chatCreatorForWrite(ref) : knownCreator;
+        // Audience refs read the old actor table: every writer version writes it, so it holds the latest window.
         const prior = await db.get(
             `SELECT last_view_ms, last_public_ms, people_ms, completed_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms
              FROM content_view_actors WHERE service = ? AND kind = ? AND item_id = ? AND actor = ?`,
@@ -341,26 +545,30 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
         }
         const movedBucket = bucket !== prevBucket;
 
-        await db.run(`INSERT INTO content_view_actors (service, kind, item_id, actor, first_ms, last_view_ms, last_public_ms, people_ms,
-                    completed_ms, last_seen_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(service, kind, item_id, actor) DO UPDATE SET
-                    last_view_ms = COALESCE(excluded.last_view_ms, content_view_actors.last_view_ms),
-                    last_public_ms = COALESCE(excluded.last_public_ms, content_view_actors.last_public_ms),
-                    people_ms = COALESCE(content_view_actors.people_ms, excluded.people_ms),
-                    completed_ms = COALESCE(content_view_actors.completed_ms, excluded.completed_ms),
-                    last_seen_ms = excluded.last_seen_ms,
-                    watched_seconds = GREATEST(content_view_actors.watched_seconds, excluded.watched_seconds),
-                    engaged_ms = COALESCE(content_view_actors.engaged_ms, excluded.engaged_ms),
-                    chat_ms = CASE WHEN ? THEN excluded.chat_ms ELSE content_view_actors.chat_ms END,
-                    live = CASE WHEN ? THEN true ELSE content_view_actors.live END,
-                    furthest_bucket = CASE
-                        WHEN excluded.furthest_bucket IS NULL THEN content_view_actors.furthest_bucket
-                        WHEN content_view_actors.furthest_bucket IS NULL OR excluded.furthest_bucket > content_view_actors.furthest_bucket
-                            THEN excluded.furthest_bucket
-                        ELSE content_view_actors.furthest_bucket END`,
-        [ref.service, ref.kind, ref.id, actor, now, real ? now : null, pub ? now : null, newPerson ? now : null,
-            completed ? now : null, now, watched, engaged ? now : null, how === 'live', bucket, how === 'chat' ? now : null, how === 'chat', how === 'live']);
+        // Same order as the old-write trigger: old actor row first, then the audience actor row.
+        const actorTables = audience ? ['content_view_actors', actorTable] : [actorTable];
+        for (const table of actorTables) {
+            await db.run(`INSERT INTO ${table} (service, kind, item_id, actor, first_ms, last_view_ms, last_public_ms, people_ms,
+                        completed_ms, last_seen_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(service, kind, item_id, actor) DO UPDATE SET
+                        last_view_ms = COALESCE(excluded.last_view_ms, ${table}.last_view_ms),
+                        last_public_ms = COALESCE(excluded.last_public_ms, ${table}.last_public_ms),
+                        people_ms = COALESCE(${table}.people_ms, excluded.people_ms),
+                        completed_ms = COALESCE(${table}.completed_ms, excluded.completed_ms),
+                        last_seen_ms = excluded.last_seen_ms,
+                        watched_seconds = GREATEST(${table}.watched_seconds, excluded.watched_seconds),
+                        engaged_ms = COALESCE(${table}.engaged_ms, excluded.engaged_ms),
+                        chat_ms = CASE WHEN ? THEN excluded.chat_ms ELSE ${table}.chat_ms END,
+                        live = CASE WHEN ? THEN true ELSE ${table}.live END,
+                        furthest_bucket = CASE
+                            WHEN excluded.furthest_bucket IS NULL THEN ${table}.furthest_bucket
+                            WHEN ${table}.furthest_bucket IS NULL OR excluded.furthest_bucket > ${table}.furthest_bucket
+                                THEN excluded.furthest_bucket
+                            ELSE ${table}.furthest_bucket END`,
+            [ref.service, ref.kind, ref.id, actor, now, real ? now : null, pub ? now : null, newPerson ? now : null,
+                completed ? now : null, now, watched, engaged ? now : null, how === 'live', bucket, how === 'chat' ? now : null, how === 'chat', how === 'live']);
+        }
 
         if (movedBucket) {
             if (prevBucket != null) {
@@ -375,12 +583,12 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
         let livePeak = null;
         if (how === 'live') {
             const seen = await db.get(
-                'SELECT COUNT(*) AS n FROM content_view_actors WHERE service = ? AND kind = ? AND item_id = ? AND live = true AND last_seen_ms >= ?',
+                `SELECT COUNT(*) AS n FROM ${actorTable} WHERE service = ? AND kind = ? AND item_id = ? AND live = true AND last_seen_ms >= ?`,
                 [ref.service, ref.kind, ref.id, now - LIVE_WINDOW_MS]);
             livePeak = Math.max(1, n(seen && seen.n));
         }
 
-        await bumpAll(ref, {
+        const delta = {
             views: pub ? 1 : 0,
             impressions: pub && how === 'impression' ? 1 : 0,
             previews: pub && how === 'preview' ? 1 : 0,
@@ -392,14 +600,18 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
             completed: completed ? 1 : 0,
             watch_seconds: spent,
             chats: chattedToday ? 1 : 0,
-        }, { creator, livePeak }, now);
+        };
+        if (audience) {
+            await bumpAll(ref, delta, { creator, livePeak }, now);
+            await bumpAudience(ref, delta, { creator, livePeak }, now);
+        } else await bumpAll(ref, delta, { creator, livePeak }, now);
 
         const subject = { type: ref.kind, id: ref.id };
 
         // Milestones (Task 9, 12-16): the new person who makes the item's real people total reach 10, 100, 1,000 or
         // 10,000. content_view_milestones is insert-once (primary key) and the views.milestone event is queued in this
         // same transaction, only when the item has a creator. No viewer is named in it.
-        if (newPerson && creator) {
+        if (newPerson && creator && !audience) {
             const total = await db.get('SELECT people FROM content_view_counts WHERE service = ? AND kind = ? AND item_id = ?', [ref.service, ref.kind, ref.id]);
             const people = n(total && total.people);
             const before = people - 1;
@@ -418,7 +630,7 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
             }
         }
 
-        if (real) {
+        if (real && !audience) {
             await events.recordView('media.viewed', subject, {
                 ref: { ...ref, site: ref.site || ref.service, creator },
                 how: how === 'open' ? 'watch' : how,
@@ -428,7 +640,7 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
                 concurrent: livePeak,
             });
         }
-        if (engaged) {
+        if (engaged && !audience) {
             await events.recordView('media.engaged', subject, {
                 ref: { ...ref, site: ref.site || ref.service, creator },
                 how: how === 'open' ? 'watch' : how,
@@ -453,12 +665,19 @@ async function recordBot(ref, agent, now = Date.now()) {
     // Hold the slot before awaiting anything: a concurrent request for the same crawler and item must not count.
     _bots.set(k, now);
     if (_bots.size > 20000) for (const [key, t] of _bots) if (now - t >= BOT_GAP_MS) _bots.delete(key);
-    const creator = await creatorOf(ref);
+    const isChat = ref.service === 'chat';
+    const knownCreator = isChat ? null : await creatorOf(ref);
+    const audience = isAudienceRef(ref);
     try {
         // All count rows commit together: a later statement failure rolls the earlier item count back, and the slot
         // is released so a retry stores exactly one view instead of counting the committed prefix twice.
         await db.getDb().tx(async () => {
-            await bumpAll(ref, { views: 1, bot_views: 1 }, { creator }, now);
+            const creator = isChat ? await chatCreatorForWrite(ref) : knownCreator;
+            if (audience) await db.run("SELECT set_config('ov.views_audience_skip', '1', true)");
+            if (audience) {
+                await bumpAll(ref, { views: 1, bot_views: 1 }, { creator }, now);
+                await bumpAudience(ref, { views: 1, bot_views: 1 }, { creator }, now);
+            } else await bumpAll(ref, { views: 1, bot_views: 1 }, { creator }, now);
         });
     } catch (err) {
         if (_bots.get(k) === now) _bots.delete(k);
@@ -467,12 +686,15 @@ async function recordBot(ref, agent, now = Date.now()) {
     // The same count under the crawler's name, for "which crawlers looked" (0036; real answers only).
     const name = String(agent || 'bot').trim().slice(0, 40) || 'bot';
     try {
-        await db.run(`INSERT INTO content_view_bot_days (service, kind, item_id, day, agent, creator_subject, views) VALUES (?, ?, ?, ?, ?, ?, 1)
-                ON CONFLICT (service, kind, item_id, day, agent) DO UPDATE SET views = content_view_bot_days.views + 1,
-                    creator_subject = CASE WHEN excluded.service = 'network' AND excluded.kind = 'profile'
-                        THEN COALESCE(excluded.creator_subject, content_view_bot_days.creator_subject)
-                        ELSE COALESCE(content_view_bot_days.creator_subject, excluded.creator_subject) END`,
-        [ref.service, ref.kind, ref.id, dayOf(now), name, creator]);
+        await db.getDb().tx(async () => {
+            const creator = isChat ? await chatCreatorForWrite(ref) : knownCreator;
+            await db.run(`INSERT INTO content_view_bot_days (service, kind, item_id, day, agent, creator_subject, views) VALUES (?, ?, ?, ?, ?, ?, 1)
+                    ON CONFLICT (service, kind, item_id, day, agent) DO UPDATE SET views = content_view_bot_days.views + 1,
+                        creator_subject = CASE WHEN excluded.service = 'network' AND excluded.kind = 'profile'
+                            THEN COALESCE(excluded.creator_subject, content_view_bot_days.creator_subject)
+                            ELSE COALESCE(content_view_bot_days.creator_subject, excluded.creator_subject) END`,
+            [ref.service, ref.kind, ref.id, dayOf(now), name, creator]);
+        });
     } catch { /* the total above is the count; the name is a detail */ }
     return { counted: false, engaged: false, public: true, reason: 'bot' };
 }
@@ -553,6 +775,7 @@ function realOfRow(row) {
 
 /** The watch-time curve: 20 buckets (furthest 5 % of the item's length reached), each real viewer in one bucket. */
 async function retention(ref) {
+    if (isAudienceRef(ref)) return new Array(20).fill(0);
     const rows = await db.all('SELECT bucket, people FROM content_view_retention WHERE service = ? AND kind = ? AND item_id = ?', [ref.service, ref.kind, ref.id]);
     const buckets = new Array(20).fill(0);
     for (const r of rows) {
@@ -582,16 +805,21 @@ async function creatorOfStored(ref) {
         const stable = stableProfileSubject(ref.id);
         if (stable) return stable;
     }
-    const row = await db.get('SELECT creator_subject FROM content_view_counts WHERE service = ? AND kind = ? AND item_id = ?', [ref.service, ref.kind, ref.id]);
+    const table = countTableFor(ref.service, ref.kind);
+    const row = await db.get(`SELECT creator_subject FROM ${table} WHERE service = ? AND kind = ? AND item_id = ?`, [ref.service, ref.kind, ref.id]);
+    if (ref.service === 'chat') return await chatCreatorForRead(ref.kind, ref.id, row && row.creator_subject);
     return row && row.creator_subject ? String(row.creator_subject) : null;
 }
 
 async function countsFor(ref, { realFor = () => false } = {}) {
-    const row = await db.get(`SELECT ${ROW_COLS} FROM content_view_counts WHERE service = ? AND kind = ? AND item_id = ?`, [ref.service, ref.kind, ref.id]);
-    const creator = isNetworkProfile(ref) && stableProfileSubject(ref.id) ? stableProfileSubject(ref.id) : (row ? row.creator_subject : null);
+    const table = countTableFor(ref.service, ref.kind);
+    const row = await db.get(`SELECT ${ROW_COLS} FROM ${table} WHERE service = ? AND kind = ? AND item_id = ?`, [ref.service, ref.kind, ref.id]);
+    const creator = ref.service === 'chat'
+        ? await chatCreatorForRead(ref.kind, ref.id, row && row.creator_subject)
+        : (isNetworkProfile(ref) && stableProfileSubject(ref.id) ? stableProfileSubject(ref.id) : (row ? row.creator_subject : null));
     const real = !!realFor(creator, ref);
     const out = countsOfRow(row, { real });
-    if (real) {
+    if (real && !isAudienceRef(ref)) {
         const sites = await db.all(
             `SELECT site, ${COUNTERS.map((c) => `SUM(${c}) AS ${c}`).join(', ')} FROM content_view_site_days
              WHERE service = ? AND kind = ? AND item_id = ? GROUP BY site ORDER BY SUM(views) DESC, site ASC LIMIT 50`,
@@ -617,27 +845,40 @@ async function countsMany(refs, { realFor = () => false } = {}) {
     for (const [k, list] of groups) {
         const [service, kind] = k.split('\u0000');
         const ids = [...new Set(list.map((r) => r.id))];
+        const table = countTableFor(service, kind);
+        const audience = isAudienceRef({ service, kind });
+        const chatActive = service === 'chat' ? await chatOwnerReadsActive() : false;
         for (let i = 0; i < ids.length; i += 200) {
             const chunk = ids.slice(i, i + 200);
             const rows = await db.all(
-                `SELECT item_id, ${ROW_COLS} FROM content_view_counts
+                `SELECT item_id, ${ROW_COLS} FROM ${table}
                  WHERE service = ? AND kind = ? AND item_id IN (${chunk.map(() => '?').join(',')})`,
                 [service, kind, ...chunk]);
             const found = new Map(rows.map((r) => [String(r.item_id), r]));
+            const owners = new Map();
+            if (service === 'chat') {
+                const ownerRows = await db.all(
+                    `SELECT item_id, owner_subject FROM content_view_chat_owners
+                     WHERE service = 'chat' AND kind = ? AND item_id IN (${chunk.map(() => '?').join(',')})`, [kind, ...chunk]);
+                for (const o of ownerRows) owners.set(String(o.item_id), o.owner_subject ? String(o.owner_subject) : null);
+            }
             const creatorFor = (id) => {
                 const r = found.get(String(id));
+                const legacy = r ? r.creator_subject : null;
                 if (service === 'network' && kind === 'profile') {
                     const stable = stableProfileSubject(id);
                     if (stable) return stable;
                 }
-                return r ? r.creator_subject : null;
+                // A binding (or its clearing) wins; an unbound ref keeps legacy attribution only until activation.
+                if (service === 'chat') return owners.has(String(id)) ? owners.get(String(id)) : (chatActive ? null : (legacy || null));
+                return legacy;
             };
             for (const id of chunk) {
                 const row = found.get(String(id));
                 out[`${service}:${kind}:${id}`] = countsOfRow(row, { real: !!realFor(creatorFor(id), { service, kind, id: String(id) }) });
             }
             // A real answer names the crawlers that fetched each item too (countsFor does the same for one item).
-            const realIds = chunk.filter((id) => { const r = found.get(String(id)); return r && realFor(creatorFor(id), { service, kind, id: String(id) }); });
+            const realIds = audience ? [] : chunk.filter((id) => { const r = found.get(String(id)); return r && realFor(creatorFor(id), { service, kind, id: String(id) }); });
             if (realIds.length) {
                 const botRows = await db.all(
                     `SELECT item_id, agent, SUM(views) AS views FROM content_view_bot_days
@@ -678,7 +919,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     const shift = Math.max(0, Math.min(3650, parseInt(offset_days, 10) || 0));
     const to = dayOf(Date.now() - shift * 86_400_000);
     const from = dayOf(Date.now() - (shift + d - 1) * 86_400_000);
-    const where = ['t.day >= ?', 't.day <= ?'];
+    const where = ['t.day >= ?', 't.day <= ?', NON_AUDIENCE_SQL('t')];
     const params = [from, to];
     const owner = creator == null || creator === '' ? null : String(creator);
     // A site's numbers come from the site-day rows (the site that delivered each view, with the creator); the rest
@@ -708,7 +949,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     const excludeWikiLive = !wiki_allowed;
     const publicWhere = excludeWikiCreator ? [...where, "t.service <> 'wiki'"] : where;
     const restrictReal = real && excludeWikiReal && !excludeWikiCreator;
-    const creatorCol = effectiveViewCreator('t');
+    const creatorCol = effectiveCreator('t');
     const group = scope === 'item' ? 't.service, t.kind, t.item_id' : scope === 'creator' ? creatorCol : 't.site';
     const creatorExpr = wiki_allowed ? `MAX(${creatorCol})` : `MAX(CASE WHEN t.service <> 'wiki' THEN ${creatorCol} END)`;
     const select = scope === 'item'
@@ -729,7 +970,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     };
     const rows = await db.all(
         `SELECT ${select}, ${sumCols}, ${peakCol}${restrictedCols}
-         FROM ${table} t WHERE ${publicWhere.join(' AND ')}
+         FROM ${table} t ${CHAT_JOIN('t')} WHERE ${publicWhere.join(' AND ')}
          GROUP BY ${group} ORDER BY views DESC, ${group} ASC LIMIT ?`,
         [...params, Math.max(1, Math.min(500, parseInt(limit, 10) || 100))]);
     const out = rows.map((r) => {
@@ -748,7 +989,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         return base;
     });
     const totalsRow = await db.get(
-        `SELECT ${sumCols}, ${peakCol}${restrictedCols} FROM ${table} t WHERE ${publicWhere.join(' AND ')}`,
+        `SELECT ${sumCols}, ${peakCol}${restrictedCols} FROM ${table} t ${CHAT_JOIN('t')} WHERE ${publicWhere.join(' AND ')}`,
         params);
     const realTotalsRow = restrictReal ? (restrictedRow(totalsRow) || {}) : totalsRow;
     const totals = { views: n(totalsRow && totalsRow.views), peak_concurrent: totalsRow && totalsRow.live_peak != null ? n(totalsRow.live_peak) : null,
@@ -758,7 +999,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     if (by_kind) {
         const kindPeak = table === 'content_view_days' ? 'MAX(t.live_peak) AS live_peak' : 'NULL AS live_peak';
         const kindRows = await db.all(
-            `SELECT t.service, t.kind, ${sumCols}, ${kindPeak}${restrictedCols} FROM ${table} t WHERE ${publicWhere.join(' AND ')}
+            `SELECT t.service, t.kind, ${sumCols}, ${kindPeak}${restrictedCols} FROM ${table} t ${CHAT_JOIN('t')} WHERE ${publicWhere.join(' AND ')}
              GROUP BY t.service, t.kind ORDER BY views DESC, t.service ASC, t.kind ASC LIMIT 50`,
             params);
         const showReal = by_kind_real != null ? !!by_kind_real && !!real : !!real;
@@ -778,7 +1019,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     }
     if (by_day) {
         const dayRows = await db.all(
-            `SELECT t.day, ${sumCols}, ${peakCol}${restrictedCols} FROM ${table} t WHERE ${publicWhere.join(' AND ')} GROUP BY t.day ORDER BY t.day ASC`,
+            `SELECT t.day, ${sumCols}, ${peakCol}${restrictedCols} FROM ${table} t ${CHAT_JOIN('t')} WHERE ${publicWhere.join(' AND ')} GROUP BY t.day ORDER BY t.day ASC`,
             params);
         answer.daily = dayRows.map((r) => {
             const row = {
@@ -797,13 +1038,13 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     const oneItem = scope === 'item' && !owner;
     const oneCreator = scope === 'creator' && id != null && id !== '';
     if (by_agent && real && (oneItem || oneCreator)) {
-        const bw = ['b.day >= ?', 'b.day <= ?'];
+        const bw = ['b.day >= ?', 'b.day <= ?', NON_AUDIENCE_SQL('b')];
         const bp = [from, to];
         if (oneItem) { bw.push('b.service = ?', 'b.kind = ?', 'b.item_id = ?'); bp.push(String(service || ''), String(kind || ''), String(id || '')); }
         else { const c = creatorIs('b', id); bw.push(c.sql); bp.push(...c.params); }
         if (excludeWikiBreakdown) bw.push("b.service <> 'wiki'");
         const botRows = await db.all(
-            `SELECT b.agent, SUM(b.views) AS views FROM content_view_bot_days b WHERE ${bw.join(' AND ')} GROUP BY b.agent ORDER BY SUM(b.views) DESC, b.agent ASC LIMIT 20`,
+            `SELECT b.agent, SUM(b.views) AS views FROM content_view_bot_days b ${CHAT_JOIN('b')} WHERE ${bw.join(' AND ')} GROUP BY b.agent ORDER BY SUM(b.views) DESC, b.agent ASC LIMIT 20`,
             bp);
         answer.bots = botRows.map((r) => ({ agent: r.agent, views: n(r.views) }));
     }
@@ -812,7 +1053,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         const HOUR_MS = 3_600_000;
         const endMs = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
         const startMs = endMs - 47 * HOUR_MS;
-        const hw = ['h.hour >= ?', 'h.hour <= ?'];
+        const hw = ['h.hour >= ?', 'h.hour <= ?', NON_AUDIENCE_SQL('h')];
         const hp = [hourOf(startMs), hourOf(endMs)];
         if (oneItem) {
             hw.push('h.service = ?', 'h.kind = ?', 'h.item_id = ?');
@@ -820,7 +1061,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         } else { const c = creatorIs('h', id); hw.push(c.sql); hp.push(...c.params); }
         if (excludeWikiBreakdown) hw.push("h.service <> 'wiki'");
         const hourRows = await db.all(
-            `SELECT h.hour, SUM(h.views) AS views, SUM(h.engaged) AS engaged FROM content_view_hours h WHERE ${hw.join(' AND ')} GROUP BY h.hour`,
+            `SELECT h.hour, SUM(h.views) AS views, SUM(h.engaged) AS engaged FROM content_view_hours h ${CHAT_JOIN('h')} WHERE ${hw.join(' AND ')} GROUP BY h.hour`,
             hp);
         const byHour = new Map(hourRows.map((r) => [String(r.hour), r]));
         answer.hours = [];
@@ -845,7 +1086,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
                         SUM(CASE WHEN first_ms >= ? AND first_ms < ? THEN 1 ELSE 0 END) AS new_people,
                         SUM(CASE WHEN chat_ms >= ? AND chat_ms < ? THEN 1 ELSE 0 END) AS chatters
                  FROM content_view_actors
-                 WHERE service = ? AND kind = ? AND item_id = ? AND last_view_ms >= ? AND last_view_ms < ?${excludeWikiBreakdown ? " AND service <> 'wiki'" : ''}`,
+                 WHERE service = ? AND kind = ? AND item_id = ? AND last_view_ms >= ? AND last_view_ms < ? AND ${NON_AUDIENCE_PLAIN}${excludeWikiBreakdown ? " AND service <> 'wiki'" : ''}`,
                 [fromMs, toMs, fromMs, toMs, String(service || ''), String(kind || ''), String(id || ''), fromMs, toMs]);
         } else if (networkCreator) {
             const aw = ['1 = 1'];
@@ -853,6 +1094,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
             if (service) { aw.push('a.service = ?'); ap.push(String(service)); }
             if (kind) { aw.push('a.kind = ?'); ap.push(String(kind)); }
             if (item_id != null && item_id !== '') { aw.push('a.item_id = ?'); ap.push(String(item_id)); }
+            aw.push("NOT (a.service = 'chat' AND a.kind IN ('server', 'channel'))");
             if (excludeWikiBreakdown) aw.push("a.service <> 'wiki'");
             row = await db.get(
                 `WITH actors AS (
@@ -872,8 +1114,8 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
             const c = creatorIs('d', id);
             row = await db.get(
                 `WITH creator_items AS (
-                     SELECT DISTINCT d.service, d.kind, d.item_id FROM content_view_days d
-                     WHERE ${c.sql}${excludeWikiBreakdown ? " AND d.service <> 'wiki'" : ''}
+                     SELECT DISTINCT d.service, d.kind, d.item_id FROM content_view_days d ${CHAT_JOIN('d')}
+                     WHERE ${c.sql} AND ${NON_AUDIENCE_SQL('d')}${excludeWikiBreakdown ? " AND d.service <> 'wiki'" : ''}
                  ), actors AS (
                      SELECT a.actor, MIN(a.first_ms) AS first_ms,
                             MAX(CASE WHEN a.last_view_ms >= ? AND a.last_view_ms < ? THEN 1 ELSE 0 END) AS seen,
@@ -909,8 +1151,8 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         let join = '';
         if (oneCreator || owner) {
             const c = creatorIs('d', oneCreator ? id : owner);
-            join = `JOIN (SELECT DISTINCT d.service, d.kind, d.item_id FROM content_view_days d
-                    WHERE ${c.sql}${excludeWikiLive ? " AND d.service <> 'wiki'" : ''}) ci
+            join = `JOIN (SELECT DISTINCT d.service, d.kind, d.item_id FROM content_view_days d ${CHAT_JOIN('d')}
+                    WHERE ${c.sql} AND ${NON_AUDIENCE_SQL('d')}${excludeWikiLive ? " AND d.service <> 'wiki'" : ''}) ci
                     ON ci.service = a.service AND ci.kind = a.kind AND ci.item_id = a.item_id`;
             ap.push(...c.params);
         }
@@ -957,12 +1199,16 @@ async function prune(days = 30) {
     try { await db.run('DELETE FROM content_view_bot_days WHERE day < ?', [dayOf(Date.now() - 120 * 86_400_000)]); } catch { /* */ }
     try { await db.run('DELETE FROM content_view_hours WHERE hour < ?', [hourOf(Date.now() - 14 * 86_400_000)]); } catch { /* */ }
     try {
-        return (await db.run('DELETE FROM content_view_actors WHERE first_ms < ?', [Date.now() - days * 86_400_000])).changes;
+        const before = Date.now() - days * 86_400_000;
+        const actors = (await db.run('DELETE FROM content_view_actors WHERE first_ms < ?', [before])).changes;
+        const audience = (await db.run('DELETE FROM content_view_audience_actors WHERE first_ms < ?', [before])).changes;
+        return Number(actors || 0) + Number(audience || 0);
     } catch { return 0; }
 }
 
 module.exports = {
     record, normalizeEvent, normalizeRef, countsFor, countsMany, countsOfRow, realOfRow, creatorOfStored, aggregate, retention, addLegacyView, prune,
+    setChatOwner, setChatOwners, eraseChatOwners, trustedChatOwner, chatOwnerReadsActive, activateChatOwnerReads,
     thresholdFor, keyOf, botName, MAX_BATCH, WINDOW_MS, LIVE_WINDOW_MS, PUBLIC_GAP_MS, REAL_SECONDS, ADDR_PEOPLE,
     _internals: { actorHash, overBudget, _hits },
 };

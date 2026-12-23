@@ -4,7 +4,7 @@
 // in WHERE, that rule read every row of content_view_days, _site_days, _hours and _bot_days for each creator query
 // (about 0.9 s for one Report at a million day rows, against 0.02 s through the index). This test seeds enough rows
 // for the planner to prefer an index, runs a creator's Report and checks two things: no rollup is read by a
-// sequential scan, and the numbers still follow the #764 rule.
+// sequential scan, and the numbers still follow the #764 rule and Chat's trusted owner rule (#763).
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -50,7 +50,21 @@ const path = require('path');
     await db.run(`INSERT INTO content_view_days (service, kind, item_id, day, site, creator_subject, views)
         VALUES ('network', 'profile', ?, ?, 'network', ?, 50), ('network', 'profile', ?, ?, 'network', ?, 70)`,
     [A, today, STALE, B, today, A]);
-    for (const t of ['content_view_days', 'content_view_site_days', 'content_view_bot_days', 'content_view_hours']) await db.run(`ANALYZE ${t}`);
+    // #763's rule: a Chat ref Chat bound counts for its bound owner whatever creator_subject a row stored; a cleared
+    // binding counts for nobody; an unbound ref keeps its stored owner until Chat activates the trusted reader. The
+    // rows are seeded with the stale owners an old writer could have left (the insert guard would correct them).
+    await db.run("SELECT set_config('ov.views_chat_owner', '1', false)");
+    const chatRows = [['roomA', STALE, 30], ['roomB', A, 40], ['roomLegacy', A, 5], ['roomCleared', A, 9]];
+    for (const [room, stored, v] of chatRows) {
+        await db.run(`INSERT INTO content_view_days (service, kind, item_id, day, site, creator_subject, views)
+            VALUES ('chat', 'room', ?, ?, 'chat', ?, ?)`, [room, today, stored, v]);
+        await db.run(`INSERT INTO content_view_bot_days (service, kind, item_id, day, agent, creator_subject, views)
+            VALUES ('chat', 'room', ?, ?, 'Googlebot', ?, 1)`, [room, today, stored]);
+    }
+    await db.run("SELECT set_config('ov.views_chat_owner', '', false)");
+    await db.run(`INSERT INTO content_view_chat_owners (service, kind, item_id, owner_subject)
+        VALUES ('chat', 'room', 'roomA', ?), ('chat', 'room', 'roomB', ?), ('chat', 'room', 'roomCleared', NULL)`, [A, B]);
+    for (const t of ['content_view_days', 'content_view_site_days', 'content_view_bot_days', 'content_view_hours', 'content_view_chat_owners']) await db.run(`ANALYZE ${t}`);
 
     // Every query the Report sends, so each can be planned on its own.
     const seen = [];
@@ -61,12 +75,25 @@ const path = require('path');
     const bySite = await views.aggregate({ scope: 'site', creator: A, real: true });
     Object.assign(db, original);
 
-    assert.strictEqual(report.totals.views, 20 + 50, 'A has two items over 10 days plus their own profile; B\'s profile is not theirs');
-    assert.strictEqual(topItems.totals.views, 20 + 50, 'the same rule for a creator\'s top items');
-    assert.ok(topItems.rows.some((r) => r.id === `network:profile:${A}`), 'A\'s profile is among A\'s items');
-    assert.ok(!topItems.rows.some((r) => r.id === `network:profile:${B}`), 'B\'s profile is not among A\'s items');
+    // A: two media items over 10 days (20), their own profile (50), the room Chat bound to them (30), their unbound
+    // legacy room (5). Not B's profile, the room bound to B, nor the cleared room.
+    assert.strictEqual(report.totals.views, 20 + 50 + 30 + 5, 'A\'s items, profile, bound room and unbound legacy room');
+    assert.strictEqual(topItems.totals.views, 20 + 50 + 30 + 5, 'the same rule for a creator\'s top items');
+    const itemIds = topItems.rows.map((r) => r.id);
+    assert.ok(itemIds.includes(`network:profile:${A}`), 'A\'s profile is among A\'s items');
+    assert.ok(!itemIds.includes(`network:profile:${B}`), 'B\'s profile is not among A\'s items');
+    assert.ok(itemIds.includes('chat:room:roomA'), 'the room Chat bound to A is A\'s, whatever owner its rows stored');
+    assert.ok(!itemIds.includes('chat:room:roomB'), 'a room bound to B is not A\'s, even with A stored on its rows');
+    assert.ok(!itemIds.includes('chat:room:roomCleared'), 'a cleared binding gives the room to nobody');
     assert.strictEqual(bySite.totals.views, 20, 'site days: A\'s two items over 10 days');
-    assert.strictEqual(report.bots.reduce((s, b) => s + b.views, 0), 20, 'crawlers on A\'s items');
+    assert.strictEqual(report.bots.reduce((s, b) => s + b.views, 0), 20 + 1 + 1, 'crawlers on A\'s items and rooms');
+    // Once Chat activates the trusted reader, an unbound room has no owner: A keeps only the room Chat bound.
+    await db.run('UPDATE content_view_chat_owner_stage SET reads_active = true WHERE id = 1');
+    const active = await views.aggregate({ scope: 'creator', id: A, real: true, by_agent: true });
+    assert.strictEqual(active.totals.views, 20 + 50 + 30, 'after activation the unbound legacy room is no longer A\'s');
+    assert.strictEqual(active.bots.reduce((s, b) => s + b.views, 0), 20 + 1, 'and neither are its crawlers');
+    assert.strictEqual((await views.aggregate({ scope: 'item', creator: B, real: true })).totals.views, 20 + 70 + 40, 'B: their two items, their profile and the room bound to them');
+    await db.run('UPDATE content_view_chat_owner_stage SET reads_active = false WHERE id = 1');
 
     const rollup = /content_view_(days|site_days|hours|bot_days)\b/;
     const planned = seen.filter((q) => rollup.test(q.sql));
@@ -77,6 +104,6 @@ const path = require('path');
             `a creator query reads a whole rollup instead of its index:\n${q.sql}\n${plan}`);
     }
 
-    console.log(`views creator index: ${planned.length} creator queries use their indexes, #764 ownership kept`);
+    console.log(`views creator index: ${planned.length} creator queries use their indexes, #764 and #763 ownership kept`);
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });
