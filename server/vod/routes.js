@@ -515,6 +515,8 @@ function deletionMessage({ state, copies }) {
     const copiesWord = (k) => `${k} stored ${k === 1 ? 'copy' : 'copies'}`;
     if (state === 'retrying') return `VOD deleted; ${copiesWord(n('retrying'))} still being deleted (retrying)`;
     if (state === 'in_progress') return 'VOD deleted; its stored copies are still being deleted';
+    const unconfigured = copies.filter((c) => c.reason === 'not_configured').map((c) => c.where);
+    if (state === 'incomplete' && unconfigured.length) return `VOD deleted; ${copiesWord(n('failed'))} not deleted (${unconfigured.join(', ')} is not configured here)`;
     if (state === 'incomplete') return `VOD deleted; ${n('failed') ? copiesWord(n('failed')) : 'some stored copies'} not deleted yet (the daily clean-up removes them)`;
     return 'VOD deleted';
 }

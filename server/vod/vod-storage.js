@@ -828,13 +828,14 @@ async function _demoteFromR2(vodId) {
 
 /**
  * Delete a VOD's (or clip's — same columns) media everywhere (local + B2 + R2), and say what really happened:
- *   { state, copies: [{ where, primary, result, retry_in_s? }] }
+ *   { state, copies: [{ where, primary, result, retry_in_s?, reason? }] }
  * where is 'local' or a remote ('b2', 'r2'); primary marks the copy playback came from (storage_provider); result is
  * 'deleted', 'not_there' (local only: there was no file), 'retrying' (a remote delete failed and is tried again,
- * retry_in_s says when) or 'failed' (a local file would not go; the daily recording clean-up removes it). state is
- * 'deleted' when every copy is gone, 'retrying' while a remote one is still being tried, 'incomplete' when a local
- * file stayed, 'held' when a retention hold kept every byte, and 'nothing_stored' when the row named no file. A remote that is not configured is
- * not listed: there is nothing there to delete.
+ * retry_in_s says when) or 'failed' (a local file would not go, and the daily recording clean-up removes it; or the
+ * remote playback came from is not configured here, reason 'not_configured', and nothing here can remove it). state is
+ * 'deleted' when every copy is gone, 'retrying' while a remote one is still being tried, 'incomplete' when a copy
+ * stayed, 'held' when a retention hold kept every byte, and 'nothing_stored' when the row named no file. Any other
+ * remote that is not configured is not listed.
  */
 async function deleteVodObjects(vod) {
     if (!vod?.file_path) return { state: 'nothing_stored', copies: [] };
@@ -853,12 +854,17 @@ async function deleteVodObjects(vod) {
     copies.push({ where: 'local', primary: primary === 'local', result: !hadLocal ? 'not_there' : paths.some((f) => fs.existsSync(f)) ? 'failed' : 'deleted' });
     const key = keyForVod(vod);
     for (const p of REMOTE_PROVIDERS) {
-        if (!providerConfigured(p)) continue;
+        if (!providerConfigured(p)) {
+            // The row says playback came from this remote, so its copy is there and stays: never report that as gone.
+            if (primary === p) copies.push({ where: p, primary: true, result: 'failed', reason: 'not_configured' });
+            continue;
+        }
         if (await deleteObject(p, key)) { copies.push({ where: p, primary: primary === p, result: 'deleted' }); continue; }
         retryDeleteLater(p, key);
         copies.push({ where: p, primary: primary === p, result: 'retrying', retry_in_s: Math.ceil(DELETE_RETRY_MS[0] / 1000) });
     }
-    const state = copies.some((c) => c.result === 'retrying') ? 'retrying' : copies.some((c) => c.result === 'failed') ? 'incomplete' : 'deleted';
+    const stuck = copies.some((c) => c.reason === 'not_configured');   // no retry or clean-up here will ever remove it
+    const state = stuck ? 'incomplete' : copies.some((c) => c.result === 'retrying') ? 'retrying' : copies.some((c) => c.result === 'failed') ? 'incomplete' : 'deleted';
     return { state, copies };
 }
 
