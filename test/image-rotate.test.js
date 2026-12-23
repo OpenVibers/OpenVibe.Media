@@ -208,100 +208,146 @@ const sharp = require('sharp');
         }
         console.log('image rotate: If-Match tells a retry from a new click');
 
-        // A PNG turned right and back left is the same bytes again: the next right click is a new click, not a retry
-        // of the first one, so it turns the picture (and its own retry is still answered once).
-        {
-            const png = await sharp(Buffer.from(Array.from({ length: 30 * 20 * 3 }, (_, i) => (i * 37) % 251)), { raw: { width: 30, height: 20, channels: 3 } }).png().toBuffer();
+        const pngOf = async (width, height, varied, seed = 0) => {
+            const png = varied
+                ? await sharp(Buffer.from(Array.from({ length: width * height * 3 }, (_, i) => (i * 37 + seed) % 251)), { raw: { width, height, channels: 3 } }).png().toBuffer()
+                : await sharp({ create: { width, height, channels: 3, background: '#3a6' } }).png().toBuffer();
             let res = await call('POST', '/api/v2/media-hub/objects', { headers: { 'X-OV-Subject': SUBJECT }, body: { kind: 'file', mime_type: 'image/png', size_bytes: png.length, filename: 'p.png', visibility: 'public', content_hash: sha(png) } });
             assert.strictEqual(res.status, 201, res.text);
             const pid = res.body.id;
-            res = await call('PUT', `${base}/api/v2/media-hub/objects/${pid}/content`, { bearer: 'mh-key', headers: { 'Content-Type': 'application/octet-stream' }, raw: png });
+            res = await call('PUT', `${base}/api/v2/media-hub/objects/${pid}/content`, { headers: { 'Content-Type': 'application/octet-stream' }, raw: png });
             assert.strictEqual(res.status, 200, res.text);
             res = await call('POST', `/api/v2/media-hub/objects/${pid}/complete`, { headers: { 'X-OV-Subject': SUBJECT }, body: {} });
             assert.strictEqual(res.status, 200, res.text);
-            res = await turn(pid, { 'If-Match': (await rowOf(pid)).o.content_hash }, { degrees: 90 });
+            return pid;
+        };
+        const tagOf = async (pid) => (await call('GET', `/api/v2/media-hub/objects/${pid}`)).body.turn_tag;
+        const stateOf = async (pid) => { const { md } = await rowOf(pid); return [Number(md.rotation) || 0, (md.rotation_audit || []).length]; };
+
+        // A PNG turned right and back left is the same bytes again. A click names the generation it was made on (the
+        // object's turn_tag): the next right click is a new click and turns the picture, and its retry is answered
+        // once, while a late retry of the first right click (made on the first generation) is answered from its
+        // receipt and never undoes the left.
+        {
+            const pid = await pngOf(30, 20, true, 0);
+            const t0 = await tagOf(pid);
+            assert.match(String(t0), /^[0-9a-f]{64}\.[0-9a-f]{16}$/, 'a picture carries its turn tag');
+            const h0 = t0.split('.')[0];
+            assert.strictEqual(h0, (await rowOf(pid)).o.content_hash);
+            let res = await turn(pid, { 'If-Match': `"${t0}"` }, { degrees: 90 });
+            assert.deepStrictEqual([res.status, res.body.rotation], [200, 90], res.text);
+            const t1 = res.body.turn_tag;
+            res = await turn(pid, { 'If-Match': `"${t1}"` }, { degrees: 270 });
+            assert.deepStrictEqual([res.status, res.body.rotation], [200, 0], res.text);
+            const t2 = res.body.turn_tag;
+            assert.strictEqual(t2.split('.')[0], h0, 'right then left is the same bytes again');
+            assert.notStrictEqual(t2, t0, 'but another generation');
+
+            // The late retry of the first right click: answered from its receipt, the left stays.
+            res = await turn(pid, { 'If-Match': `"${t0}"` }, { degrees: 90 });
+            assert.deepStrictEqual([res.status, res.body.rotation, res.body.metadata.rotation_audit.length], [200, 0, 2], `a late retry does not undo the left: ${res.text}`);
+            assert.deepStrictEqual(await pixelsOf(pid), [30, 20]);
+
+            // The new right click on the picture as it is now turns it, once.
+            res = await turn(pid, { 'If-Match': `"${t2}"` }, { degrees: 90 });
+            assert.deepStrictEqual([res.status, res.body.rotation, res.body.metadata.rotation_audit.length], [200, 90, 3], `a new click on bytes seen before turns the picture: ${res.text}`);
+            assert.deepStrictEqual(await pixelsOf(pid), [20, 30], 'the stored pixels are turned');
+            res = await turn(pid, { 'If-Match': `"${t2}"` }, { degrees: 90 });
+            assert.deepStrictEqual([res.status, res.body.rotation, res.body.metadata.rotation_audit.length], [200, 90, 3], 'its retry is answered once');
+            // A new click on an older generation with the same bytes is stale, not a turn.
+            assert.strictEqual(res.body.turn_tag.split('.')[0], t1.split('.')[0]);
+            res = await turn(pid, { 'If-Match': `"${t1}"` }, { degrees: 180 });
+            assert.deepStrictEqual([res.status, res.body.code], [412, 'media.rotate.stale'], res.text);
+            assert.deepStrictEqual(await stateOf(pid), [90, 3]);
+        }
+        console.log('image rotate: a turn tag tells a new right-left-right click from a late retry');
+
+        // A client that names only the bytes: after right and left, the late retry of the first right click and a new
+        // right click are the same request. It is refused, never guessed either way (a guess undoes the left, or
+        // answers a new click as done with nothing turned).
+        {
+            const pid = await pngOf(30, 20, true, 1);
+            const h0 = (await rowOf(pid)).o.content_hash;
+            let res = await turn(pid, { 'If-Match': h0 }, { degrees: 90 });
             assert.deepStrictEqual([res.status, res.body.rotation], [200, 90], res.text);
             res = await turn(pid, { 'If-Match': res.body.content_hash }, { degrees: 270 });
-            assert.deepStrictEqual([res.status, res.body.rotation], [200, 0], res.text);
-            const back = res.body.content_hash;
-            res = await turn(pid, { 'If-Match': back }, { degrees: 90 });
-            assert.strictEqual(res.status, 200, res.text);
-            assert.deepStrictEqual([res.body.rotation, res.body.metadata.rotation_audit.length], [90, 3], 'a new click on bytes seen before turns the picture');
-            assert.deepStrictEqual(await pixelsOf(pid), [20, 30], 'the stored pixels are turned');
-            res = await turn(pid, { 'If-Match': back }, { degrees: 90 });
-            assert.deepStrictEqual([res.status, res.body.rotation, res.body.metadata.rotation_audit.length], [200, 90, 3], 'its retry is answered once');
-            assert.deepStrictEqual(await pixelsOf(pid), [20, 30]);
+            assert.deepStrictEqual([res.status, res.body.rotation, res.body.content_hash], [200, 0, h0], res.text);
+            res = await turn(pid, { 'If-Match': h0 }, { degrees: 90 });
+            assert.deepStrictEqual([res.status, res.body.code], [428, 'media.rotate.tag_required'], `the late retry does not undo the left: ${res.text}`);
+            res = await turn(pid, {}, { degrees: 90, expected_content_hash: h0 });
+            assert.deepStrictEqual([res.status, res.body.code], [428, 'media.rotate.tag_required'], res.text);
+            assert.deepStrictEqual(await stateOf(pid), [0, 2]);
+            assert.deepStrictEqual(await pixelsOf(pid), [30, 20]);
         }
-        console.log('image rotate: a right-left-right click on a PNG turns it three times');
+        console.log('image rotate: the bytes alone never turn a right-left picture again');
 
-        // Telling that new click from a retry must not read a failure as "a retry": a failed location lookup is a
-        // failed turn, and a picture whose local copy is gone is refused like any other turn, never answered 200
-        // with nothing turned. A turn whose stored copy is still the one it made stays a retry, file or not.
+        // A square of one colour is the same bytes after every turn. Right, left, right and an immediate retry
+        // naming only the bytes once turned it four times (90, 0, 90, 180): now a click whose bytes have had a receipt
+        // is refused until it names its generation, and with the tag the third click turns once.
         {
-            const pngOf = async (width, height, raw) => {
-                const png = raw
-                    ? await sharp(Buffer.from(Array.from({ length: width * height * 3 }, (_, i) => (i * 37) % 251)), { raw: { width, height, channels: 3 } }).png().toBuffer()
-                    : await sharp({ create: { width, height, channels: 3, background: '#3a6' } }).png().toBuffer();
-                let res = await call('POST', '/api/v2/media-hub/objects', { headers: { 'X-OV-Subject': SUBJECT }, body: { kind: 'file', mime_type: 'image/png', size_bytes: png.length, filename: 'p.png', visibility: 'public', content_hash: sha(png) } });
-                assert.strictEqual(res.status, 201, res.text);
-                const pid = res.body.id;
-                res = await call('PUT', `${base}/api/v2/media-hub/objects/${pid}/content`, { headers: { 'Content-Type': 'application/octet-stream' }, raw: png });
-                assert.strictEqual(res.status, 200, res.text);
-                res = await call('POST', `/api/v2/media-hub/objects/${pid}/complete`, { headers: { 'X-OV-Subject': SUBJECT }, body: {} });
-                assert.strictEqual(res.status, 200, res.text);
-                return pid;
-            };
-            const pid = await pngOf(30, 20, true);
-            let res = await turn(pid, { 'If-Match': (await rowOf(pid)).o.content_hash }, { degrees: 90 });
-            assert.strictEqual(res.status, 200, res.text);
-            res = await turn(pid, { 'If-Match': res.body.content_hash }, { degrees: 270 });
+            const square = await pngOf(16, 16, false);
+            const s0 = (await rowOf(square)).o.content_hash;
+            let res = await turn(square, { 'If-Match': s0 }, { degrees: 90 });
+            assert.deepStrictEqual([res.status, res.body.rotation, res.body.content_hash], [200, 90, s0], res.text);
+            res = await turn(square, { 'If-Match': s0 }, { degrees: 270 });
             assert.deepStrictEqual([res.status, res.body.rotation], [200, 0], res.text);
-            const back = res.body.content_hash;
+            const seen = [];
+            for (let n = 0; n < 2; n++) {
+                res = await turn(square, { 'If-Match': s0 }, { degrees: 90 });
+                seen.push(res.status === 200 ? res.body.rotation : res.body.code);
+            }
+            assert.deepStrictEqual(seen, ['media.rotate.tag_required', 'media.rotate.tag_required'], 'the bytes alone never turn it twice');
+            assert.deepStrictEqual(await stateOf(square), [0, 2]);
+            const tag = await tagOf(square);
+            for (let n = 0; n < 2; n++) {
+                res = await turn(square, { 'If-Match': `"${tag}"` }, { degrees: 90 });
+                assert.strictEqual(res.status, 200, res.text);
+                seen.push(res.body.rotation);
+            }
+            assert.deepStrictEqual(seen.slice(2), [90, 90], 'the third click turns once and its retry is answered');
+            assert.deepStrictEqual(await stateOf(square), [90, 3]);
+        }
+        console.log('image rotate: a square turned right, left, right and retried turns three times');
 
-            // The location lookup fails once: the click is not answered as done.
+        // Telling a new click from a retry never reads a failure as "a retry": a failed location lookup is a failed
+        // turn, and a picture whose local copy is gone is refused like any other turn, never answered 200 with nothing
+        // turned. A click whose receipt exists stays a retry, file or not.
+        {
+            const pid = await pngOf(30, 20, true, 2);
+            const t0 = await tagOf(pid);
             const realList = model.listLocations;
             let failOnce = true;
             model.listLocations = async (oid) => {
                 if (oid === pid && failOnce) { failOnce = false; throw new Error('synthetic location lookup failure'); }
                 return realList(oid);
             };
+            let res;
             try {
-                res = await turn(pid, { 'If-Match': back }, { degrees: 90 });
+                res = await turn(pid, { 'If-Match': `"${t0}"` }, { degrees: 90 });
             } finally {
                 model.listLocations = realList;
             }
-            assert.notStrictEqual(res.status, 200, `a failed lookup is not a done turn: ${res.text}`);
-            assert.deepStrictEqual([res.status, res.body.code], [422, 'media.rotate.failed']);
-            assert.deepStrictEqual([(await rowOf(pid)).md.rotation, (await rowOf(pid)).md.rotation_audit.length], [0, 2]);
+            assert.deepStrictEqual([res.status, res.body.code], [422, 'media.rotate.failed'], `a failed lookup is not a done turn: ${res.text}`);
+            assert.deepStrictEqual(await stateOf(pid), [0, 0]);
 
-            // The local copy is gone: refused as any turn is, not 200 with nothing turned.
             const stored = await localKeyOf(pid);
             fs.renameSync(stored, `${stored}.away`);
             try {
-                res = await turn(pid, { 'If-Match': back }, { degrees: 90 });
+                res = await turn(pid, { 'If-Match': `"${t0}"` }, { degrees: 90 });
             } finally {
                 fs.renameSync(`${stored}.away`, stored);
             }
             assert.deepStrictEqual([res.status, res.body.code], [409, 'media.rotate.no_local_copy'], `a new click without a local copy is refused: ${res.text}`);
-            assert.deepStrictEqual([(await rowOf(pid)).md.rotation, (await rowOf(pid)).md.rotation_audit.length], [0, 2]);
-            // With the copy back, the same click turns the picture once, and its retry is answered once.
-            res = await turn(pid, { 'If-Match': back }, { degrees: 90 });
-            assert.deepStrictEqual([res.status, res.body.rotation, res.body.metadata.rotation_audit.length], [200, 90, 3], res.text);
-            res = await turn(pid, { 'If-Match': back }, { degrees: 90 });
-            assert.deepStrictEqual([res.status, res.body.rotation, res.body.metadata.rotation_audit.length], [200, 90, 3], res.text);
+            assert.deepStrictEqual(await stateOf(pid), [0, 0]);
 
-            // A solid square turned is the same bytes, and the stored copy is the one that turn made: its retry is
-            // answered from the receipt even when the local file is not there.
-            const square = await pngOf(16, 16, false);
-            const s0 = (await rowOf(square)).o.content_hash;
-            res = await turn(square, { 'If-Match': s0 }, { degrees: 90 });
-            assert.deepStrictEqual([res.status, res.body.rotation, res.body.content_hash], [200, 90, s0], res.text);
-            const squareKey = await localKeyOf(square);
-            fs.renameSync(squareKey, `${squareKey}.away`);
+            res = await turn(pid, { 'If-Match': `"${t0}"` }, { degrees: 90 });
+            assert.deepStrictEqual([res.status, res.body.rotation, res.body.metadata.rotation_audit.length], [200, 90, 1], res.text);
+            const turnedKey = await localKeyOf(pid);
+            fs.renameSync(turnedKey, `${turnedKey}.away`);
             try {
-                res = await turn(square, { 'If-Match': s0 }, { degrees: 90 });
+                res = await turn(pid, { 'If-Match': `"${t0}"` }, { degrees: 90 });
             } finally {
-                fs.renameSync(`${squareKey}.away`, squareKey);
+                fs.renameSync(`${turnedKey}.away`, turnedKey);
             }
             assert.deepStrictEqual([res.status, res.body.rotation, res.body.metadata.rotation_audit.length], [200, 90, 1], `a retry is answered once: ${res.text}`);
         }
@@ -342,6 +388,14 @@ const sharp = require('sharp');
             assert.strictEqual(await localKeyOf(pid), keyBefore);
             res = await turn(pid, { 'Idempotency-Key': 'n-1-turn' }, { degrees: 180 });
             assert.deepStrictEqual([res.status, res.body.code], [409, 'media.rotate.idempotency_conflict'], 'the same key for another turn is still refused');
+            // The same caller's raw key used again for another picture is refused, as the previous release refused it,
+            // so a late retry for the first picture is still answered from its receipt and never meets a 409.
+            const other = await pngOf(30, 20, true, 3);
+            res = await turn(other, { 'Idempotency-Key': 'n-1-turn' });
+            assert.deepStrictEqual([res.status, res.body.code], [409, 'media.rotate.idempotency_conflict'], `the caller's own key on another picture: ${res.text}`);
+            assert.deepStrictEqual(await stateOf(other), [0, 0]);
+            res = await turn(pid, { 'Idempotency-Key': 'n-1-turn' });
+            assert.deepStrictEqual([res.status, res.body.rotation, res.body.metadata.rotation_audit.length], [200, 90, 1], `the first picture's retry: ${res.text}`);
 
             // OTHER's picture, turned by OTHER under the raw key the previous release stored.
             const theirs = await call('POST', '/api/v2/media-hub/objects', { headers: { 'X-OV-Subject': OTHER }, body: { kind: 'file', mime_type: 'image/jpeg', size_bytes: file.length, filename: 'p.jpg', visibility: 'public', content_hash: sha(file) } });

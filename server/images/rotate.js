@@ -97,17 +97,19 @@ async function reconcileLocalCopy(file, expectedHash) {
     return false;
 }
 
-const CONTENT_HASH_RE = /^[0-9a-f]{64}$/;
+const CLICK_RE = /^([0-9a-f]{64})(?:\.([0-9a-f]{16}))?$/;
 
 /**
- * The picture a click was made on, as its client saw it (the object's `content_hash`, from `If-Match` or
- * `expected_content_hash`), or null. A malformed value is refused rather than ignored.
+ * The picture a click was made on, as its client saw it, or null: from `If-Match` or `expected_content_hash`,
+ * either the object's `turn_tag` (`<content_hash>.<generation>`, one committed generation) or its bare
+ * `content_hash` (older clients: only the bytes). A malformed value is refused rather than ignored.
  */
-function fromHashOf(value) {
+function clickOf(value) {
     if (value == null || value === '') return null;
-    const hash = String(value).trim().replace(/^W\//, '').replace(/^"(.*)"$/, '$1').toLowerCase();
-    if (!CONTENT_HASH_RE.test(hash)) throw new RotateError('media.rotate.invalid', 400, 'If-Match / expected_content_hash must be the picture\'s 64-character content_hash');
-    return hash;
+    const tag = String(value).trim().replace(/^W\//, '').replace(/^"(.*)"$/, '$1').toLowerCase();
+    const m = CLICK_RE.exec(tag);
+    if (!m) throw new RotateError('media.rotate.invalid', 400, 'If-Match / expected_content_hash must be the picture\'s turn_tag or its 64-character content_hash');
+    return { hash: m[1], generation: m[2] || null };
 }
 
 /**
@@ -115,16 +117,18 @@ function fromHashOf(value) {
  * under the tenant and the actor that sent it: another tenant's or person's key can neither replay nor block this
  * turn. Otherwise a click that names the picture it was made on gets a stable id from that picture, the actor and
  * the turn: a retry after a lost reply repeats it and is answered from its receipt, while a new click is made on the
- * turned picture and so is a new turn. Without either, every request is a new turn (the compatible answer for older
- * clients).
+ * turned picture and so is a new turn. A click that names the generation (turn_tag) is told apart even when the
+ * bytes come back (a right then a left click): every committed turn is a new generation. Without either, every
+ * request is a new turn (the compatible answer for older clients).
  */
 function operationIdOf(options = {}, objectId = null, degrees = null, appId = null) {
     const given = options.operationId;
     const by = String(options.by || 'unknown').slice(0, 200);
     if (given == null) {
         if (options.fromHash) {
-            const key = [objectId, by, degrees, options.fromHash].join('\n');
-            return `turn:${crypto.createHash('sha256').update(key).digest('hex')}`;
+            const parts = [objectId, by, degrees, options.fromHash];
+            if (options.fromGeneration) parts.push(options.fromGeneration);
+            return `turn:${crypto.createHash('sha256').update(parts.join('\n')).digest('hex')}`;
         }
         return crypto.randomUUID();
     }
@@ -251,7 +255,7 @@ async function rotateObject(obj, degrees, options = {}) {
         // Standalone/manual calls own the transaction; a model commit passes its outer stage.
         return await rotationTransaction(raw, (register) => rotateObject(obj, degrees, { ...options, stage: register }));
     }
-    let operationId = operationIdOf(options, obj.id, degrees, obj.app_id);
+    const operationId = operationIdOf(options, obj.id, degrees, obj.app_id);
     const staged = createTurnStage();
     staged.operationId = operationId;
     stage(staged);
@@ -260,41 +264,43 @@ async function rotateObject(obj, degrees, options = {}) {
     if (!IMAGE_TYPES.includes(String(current.mime_type || '').toLowerCase())) throw new RotateError('media.rotate.not_image', 415, 'Only a JPEG, PNG or WebP picture can be turned');
     if (current.lifecycle_status !== 'ready') throw new RotateError('media.rotate.not_ready', 409, 'The picture is not ready');
     if (current.legacy_ref) throw new RotateError('media.rotate.legacy', 409, 'A legacy picture is turned through its own product');
+    const actor = String(by).slice(0, 200);
     // Idempotent replay: an operation id with a durable receipt already committed, even if later turns/edits came after.
-    const receiptOf = (id) => raw.prepare(`SELECT operation_id, object_id, actor, degrees, rotation, content_hash, new_key
-        FROM media_image_turn_receipts WHERE operation_id = ?`).get(id);
+    const receiptOf = (id) => raw.prepare(`SELECT r.operation_id, r.object_id, r.actor, r.degrees, o.app_id
+        FROM media_image_turn_receipts r LEFT JOIN media_objects o ON o.id = r.object_id WHERE r.operation_id = ?`).get(id);
     let prior = await receiptOf(operationId);
     if (!prior && options.operationId != null) {
-        // The previous release stored an Idempotency-Key as sent: a retry of a turn it committed (its reply lost in
-        // the restart) is answered from that receipt. Only the caller's own receipt on this very picture counts, so
-        // someone else's use of the same key still neither answers nor blocks this turn.
+        // The previous release stored an Idempotency-Key as sent. The same caller's receipt under it, in this tenant,
+        // is that caller's key whatever picture it turned: a retry of that turn is answered from it, and the key
+        // used again for another picture or turn is refused, as it was before. Someone else's use of the same key
+        // still neither answers nor blocks this turn.
         const legacy = await receiptOf(String(options.operationId));
-        if (legacy && legacy.object_id === current.id && legacy.actor === String(by).slice(0, 200)) prior = legacy;
+        if (legacy && legacy.actor === actor && legacy.app_id === current.app_id) prior = legacy;
     }
     if (prior) {
         if (prior.object_id !== current.id || Number(prior.degrees) !== Number(degrees)) {
             throw new RotateError('media.rotate.idempotency_conflict', 409, 'This operation id was already used for a different turn');
         }
-        // A click id comes from the picture it was made on. Turned right and back left, a PNG is the same bytes
-        // again, so a new click there repeats an old id: it is a retry only when that turn made the stored copy
-        // now; otherwise it is a new click and turns the picture, under an id of its own. The stored copy is the
-        // database's local location (one per object), whatever its file looks like: a failed lookup fails the turn,
-        // and a new click on a picture whose local copy is gone is refused below like any other turn, never
-        // answered as done with nothing turned.
-        const storedKey = async () => {
-            const local = (await model.listLocations(current.id)).find((l) => l.provider === 'local');
-            return local ? local.key : null;
-        };
-        const freshClick = options.operationId == null && options.fromHash
-            && String(current.content_hash || '') === options.fromHash
-            && prior.new_key !== await storedKey();
-        if (!freshClick) return await model.getObject(current.id);
-        operationId = `${operationId}:${crypto.randomUUID()}`;
-        staged.operationId = operationId;
+        // A click that names only the bytes cannot be told from a new click on the same bytes once they come back
+        // (turned right and back left, or a picture a turn does not change): a late retry would undo the turns
+        // since, and a new click would be answered as done with nothing turned. Neither is guessed: the client is
+        // asked for the generation (turn_tag) it saw. A click that named its generation is always this click.
+        if (options.operationId == null && !options.fromGeneration && String(current.content_hash || '') === options.fromHash) {
+            throw new RotateError('media.rotate.tag_required', 428, 'This picture has had these bytes before, so this click cannot be told from a retry; send its turn_tag as If-Match');
+        }
+        return await model.getObject(current.id);
     }
     // Not a replay: a click made on an older picture than the committed one is stale, not a second turn.
     if (options.fromHash && String(current.content_hash || '') !== options.fromHash) {
         throw new RotateError('media.rotate.stale', 412, 'The picture changed since this turn was asked for; load it again and turn it from there');
+    }
+    if (options.fromHash && options.fromGeneration) {
+        // The generation is the database's local location (one per object); a failed lookup fails the turn, and a
+        // picture without one is refused below like any other turn.
+        const stored = (await model.listLocations(current.id)).find((l) => l.provider === 'local');
+        if (stored && generations.turnTagOf(current.id, current.content_hash, stored.key) !== `${options.fromHash}.${options.fromGeneration}`) {
+            throw new RotateError('media.rotate.stale', 412, 'The picture changed since this turn was asked for; load it again and turn it from there');
+        }
     }
     const local = await localCopy(current);
     const expectedHash = current.content_hash || local.checksum || null;
@@ -371,4 +377,4 @@ async function rotateObject(obj, degrees, options = {}) {
     }
 }
 
-module.exports = { rotateObject, rotationTransaction, reconcileLocalCopy, degreesOf, fromHashOf, RotateError, IMAGE_TYPES };
+module.exports = { rotateObject, rotationTransaction, reconcileLocalCopy, degreesOf, clickOf, RotateError, IMAGE_TYPES };
