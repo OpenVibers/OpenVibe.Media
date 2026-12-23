@@ -6,7 +6,10 @@
   downloaded as its playlist remuxed by ffmpeg as it is sent. ffmpeg skips a segment it cannot read with only a
   warning and still exits 0, and a remux that failed or was stopped after its first bytes ended the answer normally,
   so the browser saved a clip with a hole or a missing end as a whole file. Now such a remux cuts the connection, and
-  the browser marks the download failed; one that fails before its first bytes stays a 502.
+  the browser marks the download failed; one that fails before its first bytes stays a 502. A segment whose answer
+  breaks off part way counts as unread too: ffmpeg says only "Stream ends prematurely" of it, and nothing at all when
+  the connection is reset, so the remux's own reads of a B2 copy now come through Media whole and checked (failing
+  over to the next copy, or a 404 the remux stops on) instead of a redirect. Players keep the redirect.
 
 - **MPEG-TS (JSMPEG) streams can be recorded (2026-12-22).** A JSMPEG stream had no VOD, no clips and no transcript,
   because Media had no MPEG-TS ingest. `POST /api/v1/:app/vods/:id/ingest/mpegts { url, audio_url? }` answers 202 like

@@ -484,6 +484,8 @@ presigned URL asking the store for it (`ResponseContentDisposition`, never the s
 remuxed by ffmpeg (stream copy, fragmented MP4) as it is sent, two at once at most (503 with `Retry-After` beyond). A
 remux that fails before its first bytes is a 502; one that fails after them (a segment it could not read, which ffmpeg
 would otherwise skip, or a remux stopped as stuck) cuts the connection, so the browser shows the download as failed.
+A segment answer that breaks off part way counts as unread; the remux's own reads (an `X-OV-Remux` value good only
+while it runs) get a B2 copy through Media, whole and checked like an R2 one, never a redirect.
 Private items need the usual owner credentials or a signed URL (Live's `GET /api/vods/:id/download-url` hands one out).
 OpenVibe.Video's Download menu links here.
 

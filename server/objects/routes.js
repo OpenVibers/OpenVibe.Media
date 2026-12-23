@@ -1190,9 +1190,11 @@ async function sendSegmentRow(req, res, { obj, closed }, row, rendition) {
         // R2 answers without Access-Control-Allow-Origin, so a browser in CORS mode (native HLS and hls.js both)
         // cannot read a cross-origin redirect to it; an init segment would fail and the page falls back to the file.
         // Stream an unpacked opening row through Media like a packed slice, which carries Media's CORS headers.
-        if (loc.provider === 'r2') {
+        // A clip download's own remux (public/routes.js) reads every cloud copy this way too: a copy that breaks off
+        // mid-answer then fails over or is a 404 the remux stops on, where a redirect gave ffmpeg a short segment.
+        if (loc.provider === 'r2' || require('../public/routes').isRemuxRead(req)) {
             const size = Number(row.byte_length)
-                || Number((await require('../vod/vod-storage').headObject('r2', loc.key).catch(() => null) || {}).size);
+                || Number((await require('../vod/vod-storage').headObject(loc.provider, loc.key).catch(() => null) || {}).size);
             if (!(size > 0)) continue;
             if (await sendSlice(req, res, { url, offset: 0, length: size, headers }) !== false) return;
             continue;

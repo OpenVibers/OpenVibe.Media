@@ -6,8 +6,10 @@
 // - A copy in B2/R2: the store's own presigned URL, asked with that disposition (never the shield).
 // - A virtual clip (no file of its own): its playlist remuxed into one MP4 as it is sent, with real ffmpeg over loopback;
 //   a playlist that cannot be read is a 502 with nothing sent; one with a segment that cannot be read (ffmpeg skips it
-//   and exits 0) is never a whole-looking file: the answer is cut, so the browser marks the download failed;
-//   more than two at once wait (503).
+//   and exits 0) is never a whole-looking file: the answer is cut, so the browser marks the download failed; the same
+//   for a segment whose answer breaks off before its Content-Length (ffmpeg says only "Stream ends prematurely");
+//   the remux's own reads carry an X-OV-Remux value that is good only while that remux runs; more than two at once
+//   wait (503).
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -46,7 +48,8 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     ffmpeg('-f', 'lavfi', '-i', 'testsrc=duration=24:size=160x90:rate=10', '-f', 'lavfi', '-i', 'sine=duration=24', '-c:v', 'mpeg4', '-g', '10', '-c:a', 'aac',
         '-f', 'hls', '-hls_time', '2', '-hls_playlist_type', 'vod', '-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', 'init.mp4',
         '-hls_segment_filename', path.join(gapHls, '%06d.m4s'), path.join(gapHls, 'index.m3u8'));
-    fs.unlinkSync(path.join(gapHls, '000008.m4s'));
+    const cutHls = dir('cut-hls');
+    fs.renameSync(path.join(gapHls, '000008.m4s'), path.join(cutHls, '000008.m4s'));
 
     const config = require('../server/config');
     assert.strictEqual(config.port, port);
@@ -57,7 +60,7 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
                   VALUES (7, 'live', 5, 'Seven', ?, 1, 'public', 0)`, [vodFile]);
     await db.run(`INSERT INTO vods (id, app_id, user_id, title, file_path, is_public, visibility, is_recording, storage_provider, storage_key) OVERRIDING SYSTEM VALUE
                   VALUES (8, 'live', 5, 'In the cloud', 'vod-live-8-1.mp4', 1, 'public', 0, 'b2', 'vods/vod-live-8-1.mp4')`);
-    for (const [id, obj] of [[60, 'med_virtual_ok'], [61, 'med_virtual_bad'], [62, 'med_virtual_gap']]) {
+    for (const [id, obj] of [[60, 'med_virtual_ok'], [61, 'med_virtual_bad'], [62, 'med_virtual_gap'], [63, 'med_virtual_cut']]) {
         await db.run(`INSERT INTO clips (id, app_id, user_id, vod_id, title, status, visibility, is_public, storage_provider, object_id) OVERRIDING SYSTEM VALUE
                       VALUES (?, 'live', 5, 7, 'Virtual', 'ready', 'public', 1, 'timeline', ?)`, [id, obj]);
     }
@@ -71,7 +74,10 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     const app = express();
     // The clip's playlist and segments, as Media's /o/:id/source/ routes would answer them (only the good object).
     let held = null;
+    const publicRoutes = require('../server/public/routes');
+    const remuxReads = [];   // [the X-OV-Remux value, whether it was a running remux's] for each read of the good clip
     app.get('/o/med_virtual_ok/source/:name', (req, res, next) => (held ? held.push(next) : next()), (req, res) => {
+        remuxReads.push([req.headers['x-ov-remux'], publicRoutes.isRemuxRead(req)]);
         const f = path.join(hls, path.basename(req.params.name));
         if (!fs.existsSync(f)) return res.status(404).end();
         res.sendFile(f);
@@ -82,7 +88,16 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
         if (!fs.existsSync(f)) return res.status(404).end();
         res.sendFile(f);
     });
-    app.use('/', require('../server/public/routes'));
+    // The longer clip again, whole on disk, but the ninth segment's answer breaks off halfway through its Content-Length
+    // (a cloud copy whose transfer was cut, or a local file that failed while it was read).
+    app.get('/o/med_virtual_cut/source/:name', (req, res) => {
+        const name = path.basename(req.params.name);
+        const bytes = fs.readFileSync(path.join(name === '000008.m4s' ? cutHls : gapHls, name));
+        res.writeHead(200, { 'Content-Type': 'video/iso.segment', 'Content-Length': bytes.length });
+        if (name !== '000008.m4s') return res.end(bytes);
+        res.write(bytes.subarray(0, bytes.length >> 1), () => res.destroy());
+    });
+    app.use('/', publicRoutes);
     const server = http.createServer(app);
     await new Promise((r) => server.listen(port, '127.0.0.1', r));
     const base = `http://127.0.0.1:${port}`;
@@ -123,6 +138,12 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     assert.ok(/codec_type=video/.test(probe) && /codec_type=audio/.test(probe), probe);
     const dur = Number((/duration=([\d.]+)/.exec(probe) || [])[1]);
     assert.ok(Math.abs(dur - 6) < 0.5, `the whole clip (${dur} s)`);
+    // Every read the remux made named it, and only while it ran: the same value afterwards, or a made-up one, is nobody's.
+    assert.ok(remuxReads.length >= 4 && remuxReads.every(([value, ok]) => /^[0-9a-f]{32}$/.test(String(value)) && ok), JSON.stringify(remuxReads));
+    assert.strictEqual(new Set(remuxReads.map(([value]) => value)).size, 1, 'one value per remux');
+    assert.strictEqual(publicRoutes.isRemuxRead({ headers: { 'x-ov-remux': remuxReads[0][0] } }), false, 'not once the remux ended');
+    assert.strictEqual(publicRoutes.isRemuxRead({ headers: { 'x-ov-remux': 'f'.repeat(32) } }), false);
+    assert.strictEqual(publicRoutes.isRemuxRead({ headers: {} }), false);
     const bad = await get('/c/61?download=1', raw);
     assert.strictEqual(bad.status, 502, 'a playlist that cannot be read');
     assert.deepStrictEqual(JSON.parse(bad.body.toString()), { error: 'The clip could not be prepared for download' });
@@ -135,7 +156,14 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     const cut = await gap.arrayBuffer().then((b) => `ended cleanly after ${b.byteLength} bytes`, (err) => err);
     assert.ok(cut instanceof Error, `a clip with a missing segment must not be saved as whole: ${cut}`);
 
-    // Two at once at most: a third waits (and the failed remux above gave its place back).
+    // A segment whose answer breaks off before its Content-Length: ffmpeg reads it as far as it came, says only "Stream
+    // ends prematurely" and exits 0. The download is cut too, never saved as whole with the rest of that segment gone.
+    const short = await fetch(`${base}/c/63?download=1&name=Cut`, { headers: raw, redirect: 'manual' });
+    assert.strictEqual(short.status, 200, 'the first bytes went out before the broken segment');
+    const shortCut = await short.arrayBuffer().then((b) => `ended cleanly after ${b.byteLength} bytes`, (err) => err);
+    assert.ok(shortCut instanceof Error, `a clip with a segment cut short must not be saved as whole: ${shortCut}`);
+
+    // Two at once at most: a third waits (and the failed remuxes above gave their places back).
     held = [];
     const first = [get('/c/60?download=1', raw), get('/c/60?download=1', raw)];
     while (held.length < 2) await new Promise((r) => setTimeout(r, 20));

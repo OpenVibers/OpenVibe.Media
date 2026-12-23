@@ -32,9 +32,9 @@ function listen(app) {
     }));
 }
 
-function get(url, range, { hash = false } = {}) {
+function get(url, range, { hash = false, headers = {} } = {}) {
     return new Promise((resolve, reject) => {
-        const req = http.get(url, { headers: range ? { Range: range } : {}, agent: false }, (res) => {
+        const req = http.get(url, { headers: { ...headers, ...(range ? { Range: range } : {}) }, agent: false }, (res) => {
             const data = hash ? crypto.createHash('sha256') : [];
             let size = 0;
             res.on('data', bytes => { size += bytes.length; if (hash) data.update(bytes); else data.push(bytes); });
@@ -123,6 +123,11 @@ async function main() {
                     provider: id === 'b2-init' ? 'b2' : 'r2', key: id === 'r2-init-wrong' ? 'opening-wrong' : 'opening',
                 }] };
             }
+            // An unpacked B2 copy whose answer breaks off halfway, alone or before a whole one.
+            if (id === 'b2-cut' || id === 'b2-cut-then-whole') {
+                return { seq: 0, byte_length: opening.length, copies: [{ provider: 'b2', key: 'opening-cut' },
+                    ...(id === 'b2-cut-then-whole' ? [{ provider: 'b2', key: 'opening' }] : [])] };
+            }
             if (id === 'local-large') return { seq: 1, copies: [{ provider: 'local', key: file }] };
             return rows[name] && remoteVariants[id] && { ...rows[name], name, packed_object_id: 'fixture-chunk', copies: remoteVariants[id] };
         };
@@ -136,6 +141,10 @@ async function main() {
             let [, start, end] = m.map(Number);
             requested.push([copy, start, end]);
             if (copy === 'whole') return res.send(bytes);
+            if (copy === 'opening-cut') {
+                res.writeHead(206, { 'Content-Range': `bytes ${start}-${end}/${bytes.length}`, 'Content-Length': end - start + 1 });
+                return res.write(bytes.subarray(start, start + ((end - start + 1) >> 1)), () => res.destroy());
+            }
             if (copy === 'shifted') { start++; end++; }
             const total = copy === 'small-total' ? end + 1 : copy === 'opening-wrong' ? bytes.length + 1 : bytes.length;
             res.status(206).set('Content-Range', `bytes ${start}-${end}/${total}`)
@@ -147,6 +156,8 @@ async function main() {
         const app = express();
         app.use(require('../server/public/routes'));
         app.use('/o', objects.publicRouter);
+        // A clip download's remux (public/routes.js) names its own reads; the value itself is that module's to check.
+        require('../server/public/routes').isRemuxRead = req => req.headers['x-ov-remux'] === 'running-remux';
         const media = await listen(app);
         servers.push(media.server);
 
@@ -231,6 +242,25 @@ async function main() {
         const redirect = await get(media.url + '/o/b2-init/source/init.mp4', 'bytes=2-');
         assert.equal(redirect.status, 302);
         assert.equal(redirect.headers.location, upstream.url + '/opening');
+        // A download remux reads a B2 copy through Media, whole and checked: never a redirect, and a copy that breaks off
+        // mid-answer fails over to the next or is a 404, which the remux stops on (a redirect handed ffmpeg the short
+        // answer, read without a word as a whole segment). Players keep the redirect.
+        const remux = { headers: { 'x-ov-remux': 'running-remux' } };
+        const throughMedia = await get(media.url + '/o/b2-init/source/init.mp4', 'bytes=0-', remux);
+        assert.equal(throughMedia.status, 206);
+        assert.equal(throughMedia.headers['x-ov-media-provider'], 'b2');
+        assert.equal(throughMedia.body, opening.toString('ascii'));
+        assert.equal((await get(media.url + '/o/b2-init/source/init.mp4', null, remux)).body, opening.toString('ascii'), 'no Range: the whole copy');
+        const cutOnly = await get(media.url + '/o/b2-cut/source/init.mp4', 'bytes=0-', remux);
+        assert.equal(cutOnly.status, 404, 'a copy that broke off is no segment');
+        assert.equal(cutOnly.headers.location, undefined);
+        const failedOver = await get(media.url + '/o/b2-cut-then-whole/source/init.mp4', 'bytes=0-', remux);
+        assert.equal(failedOver.status, 206);
+        assert.equal(failedOver.body, opening.toString('ascii'), 'the next copy, whole');
+        for (const headers of [{}, { 'x-ov-remux': 'ended-remux' }]) {
+            const player = await get(media.url + '/o/b2-cut/source/init.mp4', 'bytes=0-', { headers });
+            assert.equal(player.status, 302, 'a player, or a value no running remux sent, keeps the redirect');
+        }
         const localLarge = await get(media.url + '/o/local-large/source/000001.m4s', 'bytes=1-', { hash: true });
         checkBytes(localLarge, 1, CAP, large, 'unpacked HLS playback stays capped');
         console.log('range cap: file resume/seek boundary matrix, local/B2/R2 packed slices, failover and unpacked redirect passed');
