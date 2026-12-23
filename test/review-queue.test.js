@@ -3,7 +3,9 @@
 // person, for Network's review inbox.
 //   - staff.content.moderate only: signed out 401, a person, a service token or a token for another site refused;
 //   - pending and hidden images, oldest wait first, in the inbox's item shape, with the reason in words;
-//   - never a quarantine, a cleared, deleted or non-reviewed object; never a URL, file name, owner or note;
+//   - never a quarantine, a cleared, deleted or non-reviewed object, nor an upload that never finished (still
+//     uploading, or failed when its reservation expired: no image is stored to review); never a URL, file name,
+//     owner or note;
 //   - read-only: each item names Vision's operator route as the decider, and that decision clears the item.
 const assert = require('assert');
 const fs = require('fs');
@@ -27,6 +29,7 @@ const path = require('path');
     const model = require('../server/objects/model');
     const review = require('../server/objects/review');
     const reviewQueue = require('../server/objects/review-queue');
+    const namespaces = require('../server/objects/namespaces');
 
     await db.initDb();
     await db.upsertApp({ app_id: 'live', name: 'OpenVibe.Live', api_key: 'live-key' });
@@ -51,6 +54,17 @@ const path = require('path');
     const gone = await make({ lifecycle_status: 'deleted' });
     await mark(gone, 'hidden', 'sex_acts', '2026-12-09T08:00:00Z', '2026-12-09 07:00:00');
     const plain = await make({ visibility: 'private', mime_type: 'text/plain' });
+    // A visible upload is marked pending at init (objects/routes.js), before any byte is stored. One that is never
+    // completed is failed by the hourly sweep, its bytes deleted, and stays pending: there is no image to review.
+    const expired = await make({ lifecycle_status: 'uploading' });
+    await mark(expired, 'pending', null, null, '2026-11-01 07:00:00');
+    await namespaces.reserve(await model.getObject(expired), 10, { hours: -1 });
+    await namespaces.expireReservations();
+    const expiredRow = await model.getObject(expired);
+    assert.deepStrictEqual([expiredRow.lifecycle_status, expiredRow.review_status], ['failed', 'pending'], 'the sweep fails the upload and leaves it pending');
+    // A video still uploading is pending too until its complete clears it (only images are reviewed).
+    const inflight = await make({ lifecycle_status: 'uploading', mime_type: 'video/mp4' });
+    await mark(inflight, 'pending', null, null, '2026-11-02 07:00:00');
 
     const AUD = ['openvibe.media', 'openvibe.network'];
     const CLAIMS = {
@@ -98,6 +112,7 @@ const path = require('path');
         assert.strictEqual(h.title, `JPEG image ${hidden}`);
         assert.ok(h.reasons[0].code === 'review_hidden_sex_acts' && /made private/.test(h.reasons[0].text));
         assert.ok(p.reasons[0].code === 'review_pending' && /not answered/.test(p.reasons[0].text));
+        for (const id of [expired, inflight]) assert.ok(!r.text.includes(id), `${id}: an upload that never finished holds no image for a person`);
         for (const id of [quarantined, clear, gone, plain]) assert.ok(!r.text.includes(id), `${id} is not waiting for a person here`);
         for (const secret of ['SECRET-FILENAME', OWNER, 'https://', '/o/']) assert.ok(!r.text.includes(secret), `no ${secret}`);
         assert.ok(r.json.items.every((i) => i.url === null && i.editUrl === null), 'no link to the image');

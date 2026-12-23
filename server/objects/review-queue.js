@@ -27,9 +27,11 @@ const { limits } = require('../actor-limits');
 const CAPABILITY = 'staff.content.moderate';
 const MAX_ITEMS = 500;
 // Waiting for a person: pending or hidden, never a quarantine (category 3 is Vision's operator report), still stored.
+// A visible upload is pending from init, before any byte arrives: one still uploading, or failed when its
+// reservation expired (its bytes deleted), holds no image to review, so only a finished upload is listed.
 const WAITING = `o.review_status IN ('pending', 'hidden')
     AND (o.review_category IS NULL OR o.review_category <> 'minor_sexual')
-    AND o.lifecycle_status <> 'deleted' AND o.deleted_at IS NULL`;
+    AND o.lifecycle_status IN ('ready', 'archived') AND o.deleted_at IS NULL`;
 const REASONS = Object.freeze({
     pending: { code: 'review_pending', text: 'The image check has not answered yet, so nobody is shown the image.' },
     hidden: { code: 'review_hidden_sex_acts', text: 'The image check found sexual content, so the image was made private. An operator can confirm or overrule it.' },
