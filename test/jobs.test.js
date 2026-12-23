@@ -240,6 +240,18 @@ const http = require('http');
         r = await call('GET', `/api/v2/live/jobs?status=bogus`);
         assert.strictEqual(r.status, 400);
         await queue.cancel(scanId, { by: 'test' });
+        // preview.make's selected VOD's canonical object is authorized before queueing (not just an optional body object_id).
+        const model = require('../server/objects/model');
+        const unlistedObj = await model.createObject({ app_id: 'live', kind: 'asset', visibility: 'unlisted', lifecycle_status: 'ready',
+            mime_type: 'video/mp4', size_bytes: 4096, content_hash: 'c'.repeat(64), canonical_provider: 'local', canonical_key: '/tmp/preview-auth.mp4', owner_user_id: 8 });
+        const unlistedVod = Number((await db.run("INSERT INTO vods (app_id, user_id, title, visibility, is_public, duration_seconds, object_id) VALUES ('live', 8, 'unlisted preview', 'unlisted', 0, 8, ?) RETURNING id", [unlistedObj])).lastInsertRowid);
+        const beforePreview = Number((await db.get("SELECT COUNT(*) AS n FROM media_jobs WHERE app_id = 'live' AND job_type = 'preview.make' AND params::jsonb ->> 'id' = ?", [String(unlistedVod)])).n);
+        r = await call('POST', '/api/v2/live/jobs', { body: { type: 'preview.make', params: { kind: 'vod', id: unlistedVod } }, headers: { 'x-ov-user-id': '7' } });
+        assert.deepStrictEqual([r.status, r.body.code], [403, 'media.object.forbidden'], 'a user cannot queue preview of another user unlisted recording');
+        assert.strictEqual(Number((await db.get("SELECT COUNT(*) AS n FROM media_jobs WHERE app_id = 'live' AND job_type = 'preview.make' AND params::jsonb ->> 'id' = ?", [String(unlistedVod)])).n), beforePreview, 'no job created');
+        r = await call('POST', '/api/v2/live/jobs', { body: { type: 'preview.make', params: { kind: 'vod', id: unlistedVod } }, headers: { 'x-ov-user-id': '8' } });
+        assert.strictEqual(r.status, 202, 'the owner may queue it');
+        await queue.cancel(r.body.job.id, { by: 'test' });
         console.log('✅ jobs API: create (Idempotency-Key replay), get, list, approve only proposals, tenant isolation');
 
         // ── 8. The v1 thumbnail route runs as a thumbnail.regenerate job ──
