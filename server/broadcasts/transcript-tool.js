@@ -42,8 +42,9 @@ function translationToolError(err, owned = false) {
 // The tool is advertised as owner-only: an ordinary reader of a public object (or share) is not its owner. The
 // requested object's current owner is checked before and after the read; the transcript service still enforces the
 // requested object's own access and every clip/recording source ACL, plus its post-read source-plan recheck.
+// Answers true only when the ownership was actually confirmed; false means no object model was wired to check it.
 async function requireObjectOwner(objects, context, objectId) {
-    if (!objects || typeof objects.getObject !== 'function') return;
+    if (!objects || typeof objects.getObject !== 'function') return false;
     let obj;
     try { obj = await objects.getObject(objectId); } catch (err) {
         // Only a confirmed missing/not-owned object is 404; an operational lookup failure is retryable (503 below).
@@ -55,6 +56,7 @@ async function requireObjectOwner(objects, context, objectId) {
         || (obj.lifecycle_status && obj.lifecycle_status !== 'ready')
         || ['pending', 'hidden', 'quarantined', 'rejected'].includes(obj.review_status)
         || ['minor_sexual', 'sex_acts'].includes(obj.review_category)) throw notFoundError();
+    return true;
 }
 
 function createTranscriptTranslateTool({ transcript, objects } = {}) {
@@ -81,7 +83,7 @@ function createTranscriptTranslateTool({ transcript, objects } = {}) {
                 });
             } catch (err) {
                 // Still the caller's own media after the failed read: a missing track is not a missing object.
-                if (err?.status === 404) { await requireObjectOwner(objects, context, args.object_id); owned = true; }
+                if (err?.status === 404) owned = await requireObjectOwner(objects, context, args.object_id);
                 throw err;
             }
             await requireObjectOwner(objects, context, args.object_id);
@@ -93,4 +95,4 @@ function createTranscriptTranslateTool({ transcript, objects } = {}) {
         inputSchema, annotations, run };
 }
 
-module.exports = { createTranscriptTranslateTool, inputSchema };
+module.exports = { createTranscriptTranslateTool, inputSchema, requireObjectOwner, NO_TRACK };

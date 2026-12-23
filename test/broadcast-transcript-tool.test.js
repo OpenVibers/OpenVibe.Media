@@ -119,6 +119,12 @@ const translated = () => ({
     });
     await assert.rejects(() => movedTool.run({ object_id: OBJECT_ID, language: 'es' }, { actor: OWNER }),
         (err) => err.status === 404 && err.mcpMessage === 'Media object not found');
+    // Built without an object model nothing confirms ownership, so a 404 read is never called the caller's missing track.
+    const unchecked = createTranscriptTranslateTool({
+        transcript: { translation: async () => { throw Object.assign(new Error('none'), { status: 404 }); } },
+    });
+    await assert.rejects(() => unchecked.run({ object_id: OBJECT_ID, language: 'es' }, { actor: OTHER }),
+        (err) => err.status === 404 && err.mcpMessage === 'Media object not found');
     // The owner recheck after a 404 read failing operationally stays retryable.
     let lookups = 0;
     const recheckDown = createTranscriptTranslateTool({

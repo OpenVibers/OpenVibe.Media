@@ -8,6 +8,8 @@
  * and delegated paths, so an MCP caller is served exactly what the HTTP translation route
  * would serve them — no wider.
  */
+const { requireObjectOwner, NO_TRACK } = require('../broadcasts/transcript-tool');
+
 const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const inputSchema = { type: 'object', additionalProperties: false, required: ['object_id', 'lang'], properties: {
@@ -22,7 +24,7 @@ function toolError(status, mcpMessage) {
     return err;
 }
 
-function createTranscriptTranslationTool({ transcript } = {}) {
+function createTranscriptTranslationTool({ transcript, objects } = {}) {
     async function run(args, context = {}) {
         if (!args || typeof args !== 'object' || Array.isArray(args)) throw toolError(400, 'Invalid tool arguments');
         // Advertised types are enforced here, before any service read: an array or number would otherwise
@@ -40,7 +42,16 @@ function createTranscriptTranslationTool({ transcript } = {}) {
             return await transcript.translation(objectId, lang, principal, { authorization: context.authorization || null });
         } catch (err) {
             const status = err?.status === 404 ? 404 : err?.status === 400 ? 400 : 503;
-            throw toolError(status, status === 404 ? 'Media object not found'
+            // A 404 on media the caller currently owns (ready, not hidden) is a missing track, as in
+            // media.transcript.translate: never tell the owner their own media does not exist. Anyone else, and an
+            // object that stopped being theirs, still gets "Media object not found"; a failed check stays a 503.
+            let owned = false;
+            if (status === 404) {
+                try { owned = await requireObjectOwner(objects, { actor }, objectId); } catch (checkErr) {
+                    if (checkErr?.status !== 404) throw toolError(503, 'Verified broadcast data is unavailable');
+                }
+            }
+            throw toolError(status, status === 404 ? (owned ? NO_TRACK : 'Media object not found')
                 : status === 400 ? 'Invalid tool arguments' : 'Verified broadcast data is unavailable');
         }
     }
