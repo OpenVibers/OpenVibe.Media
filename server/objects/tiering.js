@@ -67,7 +67,9 @@ const OUTCOMES = ['done', 'already', 'refused', 'failed', 'dry_run'];
 // Receipts (plan new 118): each decision row is one of these, so a held move, a proposal and an applied move never
 // share a count. held = refused with error 'held' (a hold froze placement); refused = every other refusal.
 const RECEIPTS = ['decided', 'applied', 'already', 'held', 'refused', 'failed'];
-const RECEIPT_OF = { dry_run: 'decided', done: 'applied', already: 'already', refused: 'refused', failed: 'failed' };
+// The one place a row's receipt is decided: receipts24h counts by it and listDecisions filters and labels by it.
+const RECEIPT_SQL = `(CASE WHEN outcome = 'refused' AND COALESCE(error, '') = 'held' THEN 'held'
+    WHEN outcome = 'dry_run' THEN 'decided' WHEN outcome = 'done' THEN 'applied' ELSE outcome END)`;
 const DAY_MS = 864e5;
 const MONTH_DAYS = 30;               // value.js prices a month
 const LATENCY_VALUE = 1;             // $ a request served from R2 is worth: no revisioned figure yet, so the score is requests per dollar
@@ -841,6 +843,7 @@ function decisionPublic(r) {
         id: r.id, decided_at: r.decided_at, object_id: r.object_id, app_id: r.app_id || null, action: r.action,
         from_provider: r.from_provider, to_provider: r.to_provider, outcome: r.outcome, trigger: r.trigger, reason: r.reason,
         inputs: parse(r.inputs), thresholds: parse(r.thresholds), error: r.error || null,
+        ...(r.receipt ? { receipt: r.receipt } : {}),
     };
 }
 
@@ -866,10 +869,9 @@ async function receipts24h({ appId = null, limit = 20 } = {}) {
     const empty = () => Object.fromEntries(RECEIPTS.map((k) => [k, 0]));
     const out = { promote: empty(), demote: empty(), backoff: { promote: 0, demote: 0, objects: [] } };
     const scope = appId ? ' AND app_id = ?' : '';
-    for (const r of await db.all(`SELECT action, outcome, (outcome = 'refused' AND COALESCE(error, '') = 'held') AS held, COUNT(*) AS n
-                            FROM media_object_tier_decisions WHERE decided_at >= ov_now_iso('-1 day')${scope} GROUP BY 1, 2, 3`, appId ? [appId] : [])) {
-        const k = r.held ? 'held' : RECEIPT_OF[r.outcome];
-        if (out[r.action] && k) out[r.action][k] += Number(r.n) || 0;
+    for (const r of await db.all(`SELECT action, ${RECEIPT_SQL} AS receipt, COUNT(*) AS n
+                            FROM media_object_tier_decisions WHERE decided_at >= ov_now_iso('-1 day')${scope} GROUP BY 1, 2`, appId ? [appId] : [])) {
+        if (out[r.action] && RECEIPTS.includes(r.receipt)) out[r.action][r.receipt] += Number(r.n) || 0;
     }
     // Only a move still open waits: a promotion of a ready native object with no R2 copy yet, a demotion of an R2
     // copy still on record. A deleted object, or a move made since (manually or by the next try), retries nothing.
@@ -893,16 +895,24 @@ async function receipts24h({ appId = null, limit = 20 } = {}) {
     return out;
 }
 
-/** A page of decisions, newest first: { decisions, next_before_id }. */
-async function listDecisions({ appId = null, objectId = null, action = null, outcome = null, beforeId = null, limit = 50 } = {}) {
+/**
+ * A page of decisions, newest first, each with its receipt: { decisions, next_before_id }. `receipt` (one of RECEIPTS)
+ * narrows them as receipts24h counts them, so receipt 'held' lists the refusals a hold made and not the others.
+ */
+async function listDecisions({ appId = null, objectId = null, action = null, outcome = null, receipt = null, beforeId = null, limit = 50 } = {}) {
     const conds = ['1 = 1'], params = [];
     if (appId) { conds.push('app_id = ?'); params.push(appId); }
     if (objectId) { conds.push('object_id = ?'); params.push(objectId); }
     if (action) { conds.push('action = ?'); params.push(action); }
     if (outcome) { conds.push('outcome = ?'); params.push(outcome); }
+    if (receipt) {
+        // An unknown receipt is an error, never "no filter": the caller would read every decision as held.
+        if (!RECEIPTS.includes(receipt)) throw Object.assign(new Error(`receipt must be one of ${RECEIPTS.join(', ')}`), { status: 400 });
+        conds.push(`${RECEIPT_SQL} = ?`); params.push(receipt);
+    }
     if (beforeId != null) { conds.push('id < ?'); params.push(Number(beforeId) || 0); }
     const n = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 200);
-    const rows = await db.all(`SELECT * FROM media_object_tier_decisions WHERE ${conds.join(' AND ')} ORDER BY id DESC LIMIT ?`, [...params, n + 1]);
+    const rows = await db.all(`SELECT *, ${RECEIPT_SQL} AS receipt FROM media_object_tier_decisions WHERE ${conds.join(' AND ')} ORDER BY id DESC LIMIT ?`, [...params, n + 1]);
     const page = rows.slice(0, n);
     return { decisions: page.map(decisionPublic), next_before_id: rows.length > n ? page[page.length - 1].id : null, limit: n };
 }

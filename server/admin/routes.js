@@ -25,7 +25,8 @@
  *                           threshold with its source, the rules, this app's promotion candidates (and what
  *                           would refuse each), and its decisions (media_object_tier_decisions) with 24-hour counts
  * GET    /tiers/objects/decisions  this app's native object decisions, newest first
- *                           (?object_id&action&outcome=done|already|refused|failed|dry_run&limit≤200&before_id)
+ *                           (?object_id&action&outcome=done|already|refused|failed|dry_run
+ *                           &receipt=decided|applied|already|held|refused|failed&limit≤200&before_id)
  * GET    /config…          the revisioned policies media.storage_tier and media.object_tier (openvibe-shared/config)
  * GET    /holds            this app's retention holds, newest first (?all=1 includes released;
  *                           ?object_id|vod_id|clip_id; ?limit≤200&before_id)
@@ -455,8 +456,9 @@ router.get('/tiers/objects/decisions', async (req, res) => {
         const q = req.query;
         if (q.action && !['promote', 'demote'].includes(String(q.action))) return res.status(400).json({ error: 'action must be promote or demote' });
         if (q.outcome && !objectTiers().OUTCOMES.includes(String(q.outcome))) return res.status(400).json({ error: `outcome must be one of ${objectTiers().OUTCOMES.join(', ')}` });
+        if (q.receipt && !objectTiers().RECEIPTS.includes(String(q.receipt))) return res.status(400).json({ error: `receipt must be one of ${objectTiers().RECEIPTS.join(', ')}` });
         res.json(await objectTiers().listDecisions({ appId: req.appId, objectId: q.object_id ? String(q.object_id) : null, action: q.action ? String(q.action) : null,
-            outcome: q.outcome ? String(q.outcome) : null, beforeId: q.before_id != null ? parseInt(q.before_id, 10) || 0 : null, limit: q.limit }));
+            outcome: q.outcome ? String(q.outcome) : null, receipt: q.receipt ? String(q.receipt) : null, beforeId: q.before_id != null ? parseInt(q.before_id, 10) || 0 : null, limit: q.limit }));
     } catch (err) {
         console.error('[Admin] Object tier decisions error:', err.message);
         res.status(500).json({ error: 'Failed to list object tier decisions' });
