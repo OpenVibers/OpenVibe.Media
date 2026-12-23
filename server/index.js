@@ -210,15 +210,14 @@ const ready = (async () => {
 
     // CORS preflight for tenant API routes (per-app allow-list; auth-less OPTIONS). The frame search, frame read and
     // canonical timeline routes below are not tenant routes: their route-scoped preflight must answer on the /api/v1
-    // alias too. Frame reads (the frame at a time, /image, /strip, /assets/:leaf) pass only for a canonical Media ID and
-    // a GET preflight, so tenant overlap paths and other methods keep the tenant preflight.
+    // alias too. Frame reads (server/frames/preflight.js) pass only for a canonical Media ID and a GET preflight, so tenant
+    // overlap paths and other methods keep the tenant preflight.
     const FRAME_SEARCH_OPTIONS = /^\/api\/v1\/frames\/[^/]+\/search\/?$/;
-    const FRAME_READ_OPTIONS = /^\/api\/v1\/frames\/med_[0-9A-HJKMNP-TV-Z]{26}(?:\/(?:image|strip|assets\/[^/]+))?\/?$/;
+    const { isFrameReadPreflight } = require('./frames/preflight');
     const { isTimelinePreflight } = require('./timelines/preflight');
     app.options(['/api/v1/:app/*', '/api/v2/:app/*'], async (req, res, next) => {
-        const requested = req.get('Access-Control-Request-Method');
-        if (FRAME_SEARCH_OPTIONS.test(req.path) || (FRAME_READ_OPTIONS.test(req.path) && String(requested || '').toUpperCase() === 'GET')
-            || isTimelinePreflight(req.path, requested)) return next();
+        if (FRAME_SEARCH_OPTIONS.test(req.path) || isFrameReadPreflight(req.path, req.get('Access-Control-Request-Method'))
+            || isTimelinePreflight(req.path, req.get('Access-Control-Request-Method'))) return next();
         const origin = req.headers.origin;
         const appRow = await db.getApp(String(req.params.app || ''));
         if (origin && appRow && db.appAllowedOrigins(appRow).includes(origin)) {

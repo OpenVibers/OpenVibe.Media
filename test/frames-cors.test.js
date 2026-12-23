@@ -5,6 +5,7 @@ const assert = require('assert');
 const http = require('http');
 const express = require('express');
 const { createRoutes } = require('../server/frames/routes');
+const { isFrameReadPreflight } = require('../server/frames/preflight');
 
 (async () => {
     const OBJECT = 'med_' + 'A'.repeat(26);
@@ -80,6 +81,18 @@ const { createRoutes } = require('../server/frames/routes');
         assert.deepStrictEqual((await at.json()).frame, { id: 'f1', at_ms: 2000 });
         assert.strictEqual(authCalls, 1);
         assert.strictEqual(frameCalls, 1);
+
+        // The /api/v1 tenant preflight lets through only GET preflights on the four frame reads of a canonical Media ID.
+        for (const p of readPaths.filter((x) => x.startsWith('/api/v1/'))) {
+            assert.strictEqual(isFrameReadPreflight(p, 'GET'), true, `${p} GET bypasses the tenant preflight`);
+            assert.strictEqual(isFrameReadPreflight(p + '/', 'get'), true, `${p}/ GET bypasses the tenant preflight`);
+            for (const m of ['POST', 'PUT', 'DELETE', '', undefined]) assert.strictEqual(isFrameReadPreflight(p, m), false, `${p} ${m} stays tenant-owned`);
+            assert.strictEqual(isFrameReadPreflight(p.replace('/api/v1/', '/v1/'), 'GET'), false, 'only the /api/v1 alias needs the bypass');
+        }
+        for (const p of ['/api/v1/frames/stats', `/api/v1/frames/${OBJECT}/unknown`, `/api/v1/frames/${OBJECT}/search`,
+            `/api/v1/frames/${OBJECT}/assets`, `/api/v1/frames/${OBJECT}/assets/a/b`, '/api/v1/frames/med_short/image', `/api/v2/frames/${OBJECT}`]) {
+            assert.strictEqual(isFrameReadPreflight(p, 'GET'), false, `${p} keeps the tenant preflight`);
+        }
         console.log('frames cors: browser preflight for read routes, search unchanged, public read CORS');
     } finally {
         await new Promise((resolve) => server.close(resolve));
