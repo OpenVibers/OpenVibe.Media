@@ -141,6 +141,8 @@ function streamFileWithRange(req, res, filePath, extraHeaders = {}, { completeOp
 const REMUX_MAX = 2;               // virtual clips remuxed at once; more wait (503, Retry-After)
 const REMUX_KILL_MS = 120000;      // a clip is at most a minute or two: a remux that runs longer is stuck
 let _remuxing = 0;
+// ffmpeg's HLS reader on a segment it could not read: it skips the segment and still exits 0, so the file has a hole.
+const REMUX_SKIPPED = /Failed to open segment|failed too many times, skipping/;
 
 /** The file name ?name asks for: no control, quote or path characters, at most 150 characters. '' when none. */
 function downloadBase(name) {
@@ -159,7 +161,9 @@ function downloadDisposition(req, kind, record, ext) {
 /**
  * A virtual clip as one MP4: ffmpeg copies its own playlist (/o/<object>/source/index.m3u8 over loopback, signed when
  * the clip is closed) into a fragmented MP4 piped to the reader, so it starts at once and no file is kept. The headers
- * go out with the first bytes: a remux that fails before them is a 502 the caller can show.
+ * go out with the first bytes: a remux that fails before them is a 502 the caller can show. One that fails after them
+ * (a segment it could not read, ffmpeg's own error, the stuck-remux kill) cuts the connection instead of ending the
+ * answer, so the browser marks the download failed rather than saving a clip with a hole or a missing end as whole.
  */
 function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly = false) {
     if (_remuxing >= REMUX_MAX) {
@@ -175,14 +179,25 @@ function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly 
     _remuxing++;
     let released = false;
     const release = () => { if (!released) { released = true; _remuxing--; } };
-    const ff = require('child_process').spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', src,
+    // 'warning', not 'error': ffmpeg's HLS reader skips a segment it cannot open with only a warning and exits 0.
+    const ff = require('child_process').spawn('ffmpeg', ['-hide_banner', '-loglevel', 'warning', '-i', src,
         '-map', '0:v:0?', '-map', '0:a:0?', '-c', 'copy', '-movflags', '+frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1'],
     { stdio: ['ignore', 'pipe', 'pipe'] });
     let started = false;
     let lastErr = '';
+    let broken = false;
     const timer = setTimeout(() => { try { ff.kill('SIGKILL'); } catch { /* */ } }, REMUX_KILL_MS);
-    ff.stderr.on('data', (d) => { lastErr = String(d).trim().split('\n').pop().slice(0, 200) || lastErr; });
+    ff.stderr.on('data', (d) => {
+        const text = String(d);
+        lastErr = text.trim().split('\n').pop().slice(0, 200) || lastErr;
+        if (!broken && REMUX_SKIPPED.test(text)) {
+            broken = true;
+            lastErr = text.trim().split('\n').find((l) => REMUX_SKIPPED.test(l)).slice(0, 200);
+            try { ff.kill('SIGKILL'); } catch { /* */ }
+        }
+    });
     ff.stdout.on('data', (chunk) => {
+        if (broken) return;
         if (!started) {
             started = true;
             res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Disposition': disposition, 'Cache-Control': closed || membersOnly ? 'private, no-store' : 'private, max-age=0',
@@ -193,8 +208,11 @@ function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly 
     const end = (code) => {
         clearTimeout(timer);
         release();
-        if (started) return res.end();
-        if (code !== 0) console.warn(`[Public] clip ${record.id} download remux failed: ${lastErr || `exit ${code}`}`);
+        const ok = code === 0 && !broken;
+        if (started && ok) return res.end();
+        if (!ok) console.warn(`[Public] clip ${record.id} download remux failed${started ? ' after it started' : ''}: ${lastErr || `exit ${code}`}`);
+        // The headers (and some bytes) are out: only a cut connection tells the browser the file is not whole.
+        if (started) return res.destroy();
         if (!res.headersSent) res.status(502).json({ error: 'The clip could not be prepared for download' });
     };
     ff.on('close', end);

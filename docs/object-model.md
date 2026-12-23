@@ -481,7 +481,9 @@ requests, `/o/:id`) are unchanged: Live's DVR player reads a recording while it 
 instead of playing them; `?name` names the file (control, quote and path characters dropped, at most 150 characters,
 the real extension added; `vod-<id>`/`clip-<id>` without it). A file on disk carries the header; a copy in B2/R2 is a
 presigned URL asking the store for it (`ResponseContentDisposition`, never the shield); a virtual clip is its playlist
-remuxed by ffmpeg (stream copy, fragmented MP4) as it is sent, two at once at most (503 with `Retry-After` beyond).
+remuxed by ffmpeg (stream copy, fragmented MP4) as it is sent, two at once at most (503 with `Retry-After` beyond). A
+remux that fails before its first bytes is a 502; one that fails after them (a segment it could not read, which ffmpeg
+would otherwise skip, or a remux stopped as stuck) cuts the connection, so the browser shows the download as failed.
 Private items need the usual owner credentials or a signed URL (Live's `GET /api/vods/:id/download-url` hands one out).
 OpenVibe.Video's Download menu links here.
 

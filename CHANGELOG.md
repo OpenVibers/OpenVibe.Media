@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A clip download with a missing piece fails instead of saving a broken file (2026-12-23).** A virtual clip is
+  downloaded as its playlist remuxed by ffmpeg as it is sent. ffmpeg skips a segment it cannot read with only a
+  warning and still exits 0, and a remux that failed or was stopped after its first bytes ended the answer normally,
+  so the browser saved a clip with a hole or a missing end as a whole file. Now such a remux cuts the connection, and
+  the browser marks the download failed; one that fails before its first bytes stays a 502.
+
 - **MPEG-TS (JSMPEG) streams can be recorded (2026-12-22).** A JSMPEG stream had no VOD, no clips and no transcript,
   because Media had no MPEG-TS ingest. `POST /api/v1/:app/vods/:id/ingest/mpegts { url, audio_url? }` answers 202 like
   `/ingest/rtmp`. Media GETs the allow-listed `http://` source itself (`MEDIA_MPEGTS_PULL_ALLOW`, default
