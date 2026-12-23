@@ -4,7 +4,9 @@
  * Runs media_jobs in-process, in two lanes so a long split never holds up a thumbnail:
  *   light  thumbnail.regenerate, invariant.scan      MEDIA_JOBS_LIGHT_CONCURRENCY (2)
  *   heavy  object.split, object.remux, object.cmaf, object.pack, rendition.create    MEDIA_JOBS_HEAVY_CONCURRENCY (1); waits while a
- *                                                     recording runs unless MEDIA_JOBS_HEAVY_WHILE_RECORDING=1
+ *                                                     recording runs unless MEDIA_JOBS_HEAVY_WHILE_RECORDING=1 (at
+ *                                                     most MEDIA_JOBS_HEAVY_MAX_WAIT_MIN each, 60; then one at a time),
+ *                                                     and while the host's headroom says defer (MEDIA_HEADROOM_CMD, off)
  *   finalize  vod.finalize                            MEDIA_JOBS_FINALIZE_CONCURRENCY (1); runs while recording
  *                                                     (it is the work the recorder does when a stream ends)
  *   clips  clip.cut                                   MEDIA_JOBS_CLIPS_CONCURRENCY (2); runs while recording (people
@@ -33,6 +35,7 @@
 const config = require('../config');
 const db = require('../db/database');
 const queue = require('./queue');
+const headroom = require('./headroom');
 
 const cfg = () => config.jobs;
 const running = new Map();        // job id -> { ac, lane }
@@ -208,11 +211,17 @@ async function tick() {
                 try { const n = await queue.prune({ days: cfg().retentionDays }); if (n) console.log(`[Jobs] pruned ${n} finished thumbnail/hash job(s)`); } catch { /* next time */ }
             }
             for (const lane of lanes()) {
-                if (lane.name === 'heavy' && !cfg().heavyWhileRecording && recordingActive()) continue;
+                // While somebody records, only a heavy job that has waited its hour goes, and one at a time.
+                const held = lane.name === 'heavy' && !cfg().heavyWhileRecording && recordingActive();
+                if (held && !cfg().heavyMaxWaitMin) continue;
+                const max = held ? 1 : lane.max;
+                const waited = held ? { waitedS: cfg().heavyMaxWaitMin * 60 } : {};
+                // Batch work asks the host first (headroom.js; off unless MEDIA_HEADROOM_CMD): the other lanes never wait.
+                if (lane.name === 'heavy' && inLane('heavy') < max && (await headroom.ask()).batch === 'defer') continue;
                 // A stopped worker claims nothing more (11-18: a tick already under way when stop() ran claimed a job
                 // queued after it, so runNow found it taken; at a deploy's stop it left a job leased until expiry).
-                while (started && inLane(lane.name) < lane.max) {
-                    const row = await queue.claim(lane.types, { leaseS: cfg().leaseS });
+                while (started && inLane(lane.name) < max) {
+                    const row = await queue.claim(lane.types, { leaseS: cfg().leaseS, ...waited });
                     if (!row) break;
                     execute(row, lane.name).catch((err) => console.warn(`[Jobs] ${row.id}: ${err.message}`));   // runs in its lane; the loop claims the next
                 }
@@ -265,7 +274,7 @@ function stop() {
 }
 
 async function status() {
-    return { enabled: cfg().enabled, started, running: [...running.entries()].map(([id, r]) => ({ id, lane: r.lane })), counts: await queue.counts(), stale_refused: queue.staleStats() };
+    return { enabled: cfg().enabled, started, running: [...running.entries()].map(([id, r]) => ({ id, lane: r.lane })), counts: await queue.counts(), stale_refused: queue.staleStats(), headroom: headroom.last() };
 }
 
 module.exports = { start, stop, kick, tick, abort, runNow, execute, status, scheduleInvariantScans, isStarted: () => started, _running: running };

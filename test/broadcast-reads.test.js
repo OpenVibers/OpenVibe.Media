@@ -285,11 +285,11 @@ async function main() {
         // Without the stable cursor secret the verified events stay dark (and are not advertised as an MCP tool).
         assert.equal((await get('/nosecret/v1/broadcasts/' + first + '/events', 'owner')).status, 503);
         const noSecretTools = await (await rpc({ method: 'tools/list' }, 'owner', {}, '/nosecret')).json();
-        assert.deepEqual(noSecretTools.result.tools.map((t) => t.name), ['media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts', 'media.broadcast.health', 'media.broadcast.position']);
+        assert.deepEqual(noSecretTools.result.tools.map((t) => t.name), ['media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts', 'media.broadcast.health', 'media.broadcast.position', 'media.broadcast.merge_dry_run']);
         // A too-short cursor secret is refused the same way (dark events, no events tool); only a valid >=32-byte secret works.
         assert.equal((await get('/shortsecret/v1/broadcasts/' + first + '/events', 'owner')).status, 503);
         const shortSecretTools = await (await rpc({ method: 'tools/list' }, 'owner', {}, '/shortsecret')).json();
-        assert.deepEqual(shortSecretTools.result.tools.map((t) => t.name), ['media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts', 'media.broadcast.health', 'media.broadcast.position']);
+        assert.deepEqual(shortSecretTools.result.tools.map((t) => t.name), ['media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts', 'media.broadcast.health', 'media.broadcast.position', 'media.broadcast.merge_dry_run']);
         // With the secret, the owner reads the durable part-boundary and gap event page.
         const eventsRes = await get(path + '/events', 'owner');
         assert.equal(eventsRes.status, 200);
@@ -336,7 +336,7 @@ async function main() {
         assert.equal(legacy.result.capabilities.tools !== undefined, true);
         const listing = await (await rpc({ method: 'tools/list' }, null)).json();
         assert.deepEqual(listing.result.tools.map((t) => t.name), [
-            'media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts', 'media.broadcast.health', 'media.broadcast.position',
+            'media.broadcast.list', 'media.broadcast.get', 'media.broadcast.parts', 'media.broadcast.health', 'media.broadcast.position', 'media.broadcast.merge_dry_run',
             'media.broadcast.events',
         ]);
         assert.ok(listing.result.tools.every((t) => t.annotations.readOnlyHint === true));

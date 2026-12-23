@@ -11,6 +11,10 @@
  *                               only records what it would do (outcome dry_run)
  *   promoteMinUniqueViewers7d   unique viewers over the last 7 UTC days (server/objects/popularity.js) to promote
  *   promoteRecentAccessDays     …and viewed within this many days (today included)
+ *   promoteMinDaysViewed        …on at least this many distinct UTC days of those 7 (sustained demand: above 1, a
+ *                               one-day burst, a single referrer spike, never qualifies alone, and an hour of
+ *                               Valkey reads promotes only with the same days on record). 1, the default, adds
+ *                               nothing to the other thresholds
  *   promoteMinSizeMb / MaxSizeMb  size bounds: small objects are cheap to serve locally; the upper bound caps
  *                               the bytes one promotion reads back from R2 to verify its sha256
  *   maxPromotionsPerSweep       moves (and would-be moves) per sweep
@@ -28,6 +32,7 @@ const DEFAULTS = {
     active: false,
     promoteMinUniqueViewers7d: 500,
     promoteRecentAccessDays: 3,
+    promoteMinDaysViewed: 1,
     promoteMinSizeMb: 16,
     promoteMaxSizeMb: 4096,
     maxPromotionsPerSweep: 3,
@@ -37,6 +42,8 @@ const DEFAULTS = {
 
 // Daily counts are kept 30 days (popularity.KEEP_DAYS): a longer look-back would see nothing.
 const MAX_LOOKBACK_DAYS = 30;
+// Viewed days are counted in the 7-day popularity window (popularity.WINDOW_DAYS).
+const WINDOW_DAYS = 7;
 
 const SCHEMA = {
     type: 'object',
@@ -45,6 +52,7 @@ const SCHEMA = {
         active: { type: 'boolean' },
         promoteMinUniqueViewers7d: { type: 'integer', minimum: 1, maximum: 1e9 },
         promoteRecentAccessDays: { type: 'integer', minimum: 1, maximum: MAX_LOOKBACK_DAYS },
+        promoteMinDaysViewed: { type: 'integer', minimum: 1, maximum: WINDOW_DAYS },
         promoteMinSizeMb: { type: 'number', minimum: 0, maximum: 1048576 },
         promoteMaxSizeMb: { type: 'number', minimum: 1, maximum: 1048576 },
         maxPromotionsPerSweep: { type: 'integer', minimum: 0, maximum: 100 },
@@ -121,7 +129,8 @@ function describe(v = settings()) {
     return {
         gate: v.active ? 'active: the sweep moves objects' : 'off (active = false): the sweep moves nothing and records what it would do as dry_run decisions',
         promote: `a ready native (v2) object of a non-sandbox tenant with at least promoteMinUniqueViewers7d (${v.promoteMinUniqueViewers7d}) unique viewers over the last 7 UTC days, `
-            + `viewed within promoteRecentAccessDays (${v.promoteRecentAccessDays} days), between promoteMinSizeMb (${v.promoteMinSizeMb}) and promoteMaxSizeMb (${v.promoteMaxSizeMb}) MB, `
+            + `viewed within promoteRecentAccessDays (${v.promoteRecentAccessDays} days), on at least promoteMinDaysViewed (${v.promoteMinDaysViewed}) of those 7 days`
+            + `${v.promoteMinDaysViewed > 1 ? ' (an hour of Valkey reads also needs these viewed days on record: a one-day burst never promotes alone)' : ''}, between promoteMinSizeMb (${v.promoteMinSizeMb}) and promoteMaxSizeMb (${v.promoteMaxSizeMb}) MB, `
             + 'whose canonical copy is verified (present, checked, sha256 on record) and not under a hold; the canonical copy is hashed again, copied to R2, and the R2 copy '
             + `checked (size and sha256) before it becomes the playback source; at most maxPromotionsPerSweep (${v.maxPromotionsPerSweep}) per sweep`,
         demote: `an R2 copy of a native object that is no longer ready (deleted, failed, archived), or whose object has had no viewer for demoteIdleDays (${v.demoteIdleDays} days) `

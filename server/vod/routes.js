@@ -3,6 +3,7 @@
  *
  * POST   /                       create VOD               → { id }
  * POST   /:id/ingest/rtmp        { rtmp_url }             → 202 (ffmpeg pulls it)
+ * POST   /:id/ingest/mpegts      { url, audio_url? }      → 202 (Media pulls the MPEG-TS, ffmpeg encodes H.264/AAC)
  * POST   /:id/ingest/rtp/start   { video, audio }         → { videoPort, audioPort }
  * POST   /:id/ingest/rtp/stop    finalize RTP recording   → 200
  * GET    /:id/ingest             is this process recording it now → { recording, row_recording, kind, … }
@@ -146,6 +147,20 @@ router.post('/:id/ingest/rtmp', tenantAuth({ verb: 'write' }), async (req, res) 
     } catch (err) {
         console.error('[VOD] RTMP ingest error:', err.message);
         res.status(500).json({ error: 'Failed to start RTMP ingest' });
+    }
+});
+
+// ── MPEG-TS ingest (JSMPEG) ──────────────────────────────────
+router.post('/:id/ingest/mpegts', tenantAuth({ verb: 'write' }), async (req, res) => {
+    try {
+        const vod = await _getVodForWrite(req, res);
+        if (!vod) return;
+        const result = await recorder.startMpegts(vod, req.body?.url, req.body?.audio_url);
+        if (!result.ok) return res.status(result.status || 409).json({ error: result.error });
+        res.status(202).json({ id: vod.id, status: 'recording' });
+    } catch (err) {
+        console.error('[VOD] MPEG-TS ingest error:', err.message);
+        res.status(500).json({ error: 'Failed to start MPEG-TS ingest' });
     }
 });
 

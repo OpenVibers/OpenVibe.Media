@@ -34,7 +34,45 @@ async function abortedTransfer(send) {
     return stream;
 }
 
+/** The viewer leaves while the server still looks the recording up: 'close' fires before pipeFile is reached. */
+async function goneBeforeTheFile(send) {
+    let stream; let reached;
+    const done = new Promise((ok) => { reached = ok; });
+    const server = http.createServer((req, res) => {
+        res.once('close', () => setImmediate(() => { stream = send(res); reached(); }));
+    });
+    await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+    const req = http.get({ host: '127.0.0.1', port: server.address().port, path: '/' });
+    req.on('error', () => {});
+    req.once('socket', (s) => s.once('connect', () => setTimeout(() => req.destroy(), 30)));
+    await done;
+    await settle(150);
+    server.close();
+    return stream;
+}
+// What every place here did until 12-22: listen for an end that has already happened.
+const listensTooLate = (res) => {
+    const s = fs.createReadStream(file);
+    const end = () => s.destroy();
+    res.on('close', end); res.on('finish', end); res.on('error', end);
+    s.pipe(res);
+    return s;
+};
+
 (async () => {
+    const kept = await goneBeforeTheFile(listensTooLate);
+    assert.strictEqual(kept.destroyed, false, 'control: listening after the viewer has gone leaves the file open');
+    kept.destroy();
+    await settle(50);
+    assert.strictEqual(await goneBeforeTheFile((res) => pipeFile(res, file)), null, 'nothing is opened for a viewer who has already gone');
+    const opened = openOnFile();
+    if (opened !== null) assert.strictEqual(opened, 0, `no descriptor left on the file (${opened})`);
+
+    // One copy of this: a second one is how the hole came to be in four places.
+    const code = path.join(__dirname, '..', 'server');
+    const own = fs.readdirSync(code, { recursive: true }).filter((f) => f.endsWith('.js') && /\.pipe\(res\)/.test(fs.readFileSync(path.join(code, f), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')));
+    assert.deepStrictEqual(own.map((f) => f.replace(/\\/g, '/')), ['objects/pipe-file.js'], 'files reach a response through pipeFile only');
+
     // The control: a source piped and never destroyed stays open after the viewer has gone.
     const leaked = await abortedTransfer((res) => { const s = fs.createReadStream(file); s.pipe(res); return s; });
     assert.strictEqual(leaked.destroyed, false, 'control: plain pipe leaves the file open (the leak this guards)');
@@ -54,5 +92,5 @@ async function abortedTransfer(send) {
     assert.strictEqual(got.length, 1024);
     assert.ok(got.every((b) => b === 7));
     fs.rmSync(dir, { recursive: true, force: true });
-    console.log('pipe-file: a file is closed when the viewer leaves mid-transfer (plain pipe is not), and a whole range arrives');
+    console.log('pipe-file: a file is closed when the viewer leaves mid-transfer, never opened for one already gone, and a whole range arrives');
 })().catch((e) => { console.error(e); process.exit(1); });
