@@ -42,6 +42,7 @@ const https = require('https');
         'server/s3/routes.js': 'a ranged GET on a presigned B2/R2 URL (operator-configured buckets) for an S3 GetObject whose bytes are not on local disk',
         'server/jobs/previews.js': 'a (ranged) GET on a presigned B2/R2 URL (operator-configured buckets) for a timeline segment, to cut a sprite frame',
         'server/vod/mp4-layout.js': 'ranged GETs of a VOD\'s first box headers on a presigned B2/R2 URL (operator-configured buckets; health-job\'s layout sweep passes only storage.presignGet\'s answer), https only',
+        'server/vod/recorder.js': 'a GET on an app-supplied MPEG-TS source: checkMpegtsUrl admits only the literal host:port pairs in MEDIA_MPEGTS_PULL_ALLOW (default: Live\'s relay ports on this host), no redirects; tested below',
         'server/drill.js': 'restore drill: only this server itself',
         'server/me/client.js': 'browser script, same-origin',
     };
@@ -112,7 +113,7 @@ const https = require('https');
     }
 
     const ingest = require('../server/avatars/ingest');
-    const { checkRtmpUrl } = require('../server/vod/recorder');
+    const { checkRtmpUrl, checkMpegtsUrl } = require('../server/vod/recorder');
 
     const INTERNAL_IPS = ['127.0.0.1', '127.8.9.10', '10.0.0.1', '172.16.0.1', '172.31.255.255', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '255.255.255.255', '224.0.0.1',
         '::', '::1', '0:0:0:0:0:0:0:1', '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:10.0.0.1', '::ffff:a9fe:a9fe', '::127.0.0.1', '::7f00:1',
@@ -220,6 +221,16 @@ const https = require('https');
         }
         assert.strictEqual(checkRtmpUrl('rtmp://127.0.0.1:1935/live/k').ok, true, 'Live\'s RTMP server on this host (control)');
         console.log('✅ RTMP pull: encoded, IPv6-mapped and look-alike hosts are not the allow-listed one');
+
+        // ── MPEG-TS pull: the same rule ──
+        for (const u of ['http://2130706433:9710/k', 'http://0177.0.0.1:9710/k', 'http://0x7f000001:9710/k', 'http://127.1:9710/k', 'http://0.0.0.0:9710/k',
+            'http://[::ffff:127.0.0.1]:9710/k', 'http://[::ffff:7f00:1]:9710/k', 'http://[::1]:9710/k', 'http://[fe80::1]:9710/k', 'http://169.254.169.254:9710/latest/meta-data', 'http://10.0.0.5:9710/k',
+            'http://localhost.:9710/k', 'http://127.0.0.1.nip.io:9710/k', 'http://localhost.evil.example:9710/k', 'http://127.0.0.1:4400/internal', 'http://127.0.0.1/k', 'http://127.0.0.1:9710@evil.example/k',
+            'https://127.0.0.1:9710/k', 'rtmp://127.0.0.1:9710/k', 'file:///etc/passwd']) {
+            assert.strictEqual(checkMpegtsUrl(u).ok, false, `MPEG-TS pull refused: ${u}`);
+        }
+        assert.strictEqual(checkMpegtsUrl('http://127.0.0.1:9710/k').ok, true, 'Live\'s JSMPEG relay on this host (control)');
+        console.log('✅ MPEG-TS pull: encoded, IPv6-mapped and look-alike hosts are not the allow-listed one');
 
         fs.rmSync(tmp, { recursive: true, force: true });
         console.log('security-ssrf: all checks passed');

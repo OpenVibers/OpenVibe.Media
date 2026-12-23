@@ -1,5 +1,5 @@
 /**
- * OpenVibe.Media — Stream Recorder (RTMP pull + RTP ingest)
+ * OpenVibe.Media — Stream Recorder (RTMP pull + MPEG-TS pull + RTP ingest)
  *
  * Adapted from the predecessor's ffmpeg recorder, keyed by vodId (tenant apps
  * own their stream state and point ingest at a VOD they created):
@@ -8,6 +8,9 @@
  *          only: MEDIA_RTMP_PULL_ALLOW, default Live's and OpenRestream's on this host), lossless
  *          stream-copy into a fragmented MP4 (H.264/AAC passthrough — near-zero
  *          CPU, live-seekable, kill-tolerant, and IS its own lossless master).
+ *   MPEG-TS: POST ingest/mpegts { url, audio_url? } → Media GETs the http:// URL(s) (allow-listed only:
+ *          MEDIA_MPEGTS_PULL_ALLOW, default Live's JSMPEG relay ports) and pipes the bytes into ffmpeg, which
+ *          encodes the MPEG-1/MP2 (not playable in a browser) to H.264 + AAC in the same fragmented MP4.
  *   RTP:   POST ingest/rtp/start { video, audio } → allocates a UDP port pair
  *          from the pool (RTP_PORT_MIN..MAX on 127.0.0.1), writes an SDP and
  *          starts ffmpeg listening. Codec passthrough (no decode → no re-encode):
@@ -25,6 +28,7 @@
 const { wantsTimeline, fmp4MuxArgs } = require('./recorder-mux');
 
 const { spawn } = require('child_process');
+const http = require('http');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -64,6 +68,55 @@ function checkRtmpUrl(url, allow = config.rtmpPull.allow) {
     if (!allows(allow, host, port)) return { ok: false, error: `rtmp_url host ${host}:${port} is not an allowed RTMP ingest (MEDIA_RTMP_PULL_ALLOW)` };
     // ffmpeg matches protocol names case-sensitively: hand it the scheme in lower case.
     return { ok: true, host, port, url: `${m[1].toLowerCase()}${u.slice(m[1].length)}` };
+}
+
+/**
+ * Is this an MPEG-TS URL Media may pull? Only http:// with a plain host, an optional port (default 80) and a plain
+ * path: no user info, query, fragment, backslash or whitespace. The host:port must be in `allow`
+ * (config.mpegtsPull.allow, MEDIA_MPEGTS_PULL_ALLOW). `field` names the body field in the answer.
+ * Returns { ok, host, port, path } or { ok: false, error }. The path holds the stream key: never log it.
+ */
+function checkMpegtsUrl(url, allow = config.mpegtsPull.allow, field = 'url') {
+    const u = String(url == null ? '' : url);
+    const m = u.length <= 2048 && /^http:\/\/([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::(\d{1,5}))?(\/[A-Za-z0-9._~\/=+%-]*)?$/i.exec(u);
+    if (!m) return { ok: false, error: `${field} must be an http:// URL with a plain host, port and path` };
+    const host = m[1].toLowerCase();
+    const port = m[2] ? Number(m[2]) : 80;
+    if (!(port > 0 && port < 65536)) return { ok: false, error: `${field} has an invalid port` };
+    if (!allows(allow, host, port)) return { ok: false, error: `${field} host ${host}:${port} is not an allowed MPEG-TS source (MEDIA_MPEGTS_PULL_ALLOW)` };
+    return { ok: true, host, port, path: m[3] || '/' };
+}
+
+// A pull that gets no byte for this long ends (the source is gone): ffmpeg sees the end of its input and finalizes.
+const MPEGTS_IDLE_MS = parseInt(process.env.MEDIA_MPEGTS_IDLE_MS, 10) || 15000;
+
+/**
+ * GET an MPEG-TS source and write its body into `sink` (an ffmpeg input pipe). Media makes the request itself so
+ * nothing can redirect it: anything but a 200 ends the input. The sink is ended when the source ends, fails or
+ * stalls. Logs name host:port only. → { stop() }, and onEnd() once when this input is over.
+ */
+function _pullMpegts(target, sink, label, onEnd) {
+    let done = false;
+    const finish = (why) => {
+        if (done) return;
+        done = true;
+        if (why) console.warn(`[VOD] ${label}: MPEG-TS source ${target.host}:${target.port} ${why}`);
+        try { sink.end(); } catch { /* ffmpeg is gone */ }
+        if (onEnd) onEnd();
+    };
+    sink.on('error', () => finish(null));   // EPIPE when ffmpeg exits first
+    const req = http.request({ host: target.host.replace(/^\[|\]$/g, ''), port: target.port, path: target.path, method: 'GET', agent: false,
+        headers: { Accept: 'video/mp2t', 'User-Agent': 'OpenVibe.Media recorder' } }, (res) => {
+        if (res.statusCode !== 200) { res.resume(); req.destroy(); return finish(`answered ${res.statusCode} (not followed)`); }
+        res.pipe(sink, { end: false });
+        res.on('end', () => finish('ended'));
+        res.on('error', () => finish('broke off'));
+        res.on('close', () => finish(res.complete ? 'ended' : 'broke off'));
+    });
+    req.setTimeout(MPEGTS_IDLE_MS, () => { req.destroy(); finish(`sent nothing for ${Math.round(MPEGTS_IDLE_MS / 1000)} s`); });
+    req.on('error', (err) => finish(`failed (${err.code || 'error'})`));
+    req.end();
+    return { stop: () => { req.destroy(); finish(null); } };
 }
 
 // Disk guardian thresholds (free bytes on the VOD volume).
@@ -335,6 +388,7 @@ class StreamRecorder {
         if (rec.sdpPath) { try { fs.unlinkSync(rec.sdpPath); } catch { /* */ } }
         if (rec.rtpVideoPort) releasePortPair(rec.rtpVideoPort);
         if (rec.rtpAudioPort) releasePortPair(rec.rtpAudioPort);
+        for (const pull of rec.pulls || []) pull.stop();
         this.activeRecordings.delete(vodId);
     }
 
@@ -407,6 +461,63 @@ class StreamRecorder {
         await persisted;
 
         console.log(`[VOD] Recording started: vod ${vod.id} to ${filename} (rtmp pull)`);
+        return { ok: true, filePath };
+    }
+
+    // ── MPEG-TS pull (JSMPEG) ────────────────────────────────
+
+    /**
+     * Pull an MPEG-TS stream (Live's JSMPEG relay: MPEG-1 video + MP2 audio) into a fragmented MP4. MPEG-1 cannot be
+     * copied into anything a browser plays, so the picture is encoded to H.264 and the sound to AAC. `audioUrl` is a
+     * second source carrying the sound alone; without it the sound comes from `url`. A source with no picture
+     * records sound alone (finalize's probe marks it audio_only). The recording ends when `url` ends.
+     */
+    async startMpegts(vod, url, audioUrl) {
+        const guard = this._guardCanRecord(vod);
+        if (!guard.ok) return guard;
+        const target = checkMpegtsUrl(url);
+        if (!target.ok) return { ok: false, error: target.error, status: 400 };
+        const audioTarget = audioUrl != null && audioUrl !== '' ? checkMpegtsUrl(audioUrl, undefined, 'audio_url') : null;
+        if (audioTarget && !audioTarget.ok) return { ok: false, error: audioTarget.error, status: 400 };
+
+        const filename = `vod-${vod.app_id}-${vod.id}-${Date.now()}.mp4`;
+        const filePath = path.resolve(config.vod.path, filename);
+        // ffmpeg reads pipes only: it never sees the URL (or the stream key in its path) and cannot open another.
+        const input = (fd) => ['-thread_queue_size', '1024', '-fflags', '+genpts+discardcorrupt', '-protocol_whitelist', 'pipe', '-f', 'mpegts', '-i', `pipe:${fd}`];
+        const ffmpegArgs = [
+            '-y', '-nostdin',
+            ...input(0),
+            ...(audioTarget ? input(3) : []),
+            '-map', '0:v:0?', '-map', audioTarget ? '1:a:0?' : '0:a:0?',
+            // Even dimensions for yuv420p, a keyframe every 2 s (a source that joins mid-GOP starts at its next keyframe).
+            '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p',
+            '-force_key_frames', 'expr:gte(t,n_forced*2)',
+            '-c:a', 'aac', '-b:a', '128k',
+            '-max_muxing_queue_size', '1024',
+            ...fmp4MuxArgs(wantsTimeline(vod)),
+            filePath,
+        ];
+
+        let proc;
+        try {
+            proc = spawn('ffmpeg', ffmpegArgs, { stdio: audioTarget ? ['pipe', 'ignore', 'pipe', 'pipe'] : ['pipe', 'ignore', 'pipe'] });
+        } catch (err) {
+            return { ok: false, error: `ffmpeg spawn failed: ${err.message}` };
+        }
+
+        const persisted = this._registerCommon(vod, proc, filePath, null, { protocol: 'mpegts', pulls: [] });
+        const rec = this.activeRecordings.get(vod.id);
+        this._wireProcess(rec, 'mpegts');   // before the row write (see startRtmp)
+        const label = `vod ${vod.id}`;
+        if (proc.stdin) {
+            // The picture's source ending ends the recording: the sound's source is stopped with it.
+            rec.pulls.push(_pullMpegts(target, proc.stdin, label, () => { for (const p of rec.pulls) p.stop(); }));
+            if (audioTarget && proc.stdio && proc.stdio[3]) rec.pulls.push(_pullMpegts(audioTarget, proc.stdio[3], `${label} (audio)`));
+        }
+        await persisted;
+
+        console.log(`[VOD] Recording started: vod ${vod.id} to ${filename} (mpeg-ts pull from ${target.host}:${target.port}${audioTarget ? `, audio from ${audioTarget.host}:${audioTarget.port}` : ''})`);
         return { ok: true, filePath };
     }
 
@@ -598,6 +709,10 @@ class StreamRecorder {
             return true;
         }
 
+        // An MPEG-TS pull's sources close when ffmpeg exits (_teardown). Should a stalled source keep ffmpeg waiting
+        // on its pipe, they are closed after a few seconds: the end of its input lets it finish. (Closing them at once
+        // cuts the last frame in half.)
+        if (recording.pulls) setTimeout(() => { for (const pull of recording.pulls) pull.stop(); }, 5000).unref();
         try {
             // SIGINT lets FFmpeg write cues/trailer for seekability
             recording.process.kill('SIGINT');
@@ -684,3 +799,4 @@ class StreamRecorder {
 module.exports = new StreamRecorder();
 module.exports.buildRtpSdp = buildRtpSdp;
 module.exports.checkRtmpUrl = checkRtmpUrl;
+module.exports.checkMpegtsUrl = checkMpegtsUrl;
