@@ -153,6 +153,9 @@ const config = {
         playbackConcurrency: Math.max(1, intEnv('MEDIA_JOBS_PLAYBACK_CONCURRENCY', 1)),   // attachment.playback (the composer's web copy)
         // Heavy jobs wait while a recording is running (as the health job does), unless this is on.
         heavyWhileRecording: ['1', 'true', 'on'].includes(String(process.env.MEDIA_JOBS_HEAVY_WHILE_RECORDING || '').toLowerCase()),
+        // … but no longer than this many minutes each (0 = as long as recordings run). Somebody streams nearly all day, so
+        // new recordings had no timeline for hours, and at the per-tenant cap the next requests were refused.
+        heavyMaxWaitMin: Math.max(0, intEnv('MEDIA_JOBS_HEAVY_MAX_WAIT_MIN', 60)),
         // Ask the host before batch work (server/jobs/headroom.js): e.g. `ovhost headroom --json`. Empty (default) = never
         // ask, batch work runs as before. On, the heavy lane and the tiering sweep's R2 promotions wait while it says defer.
         headroomCmd: String(process.env.MEDIA_HEADROOM_CMD || '').trim(),
@@ -195,6 +198,14 @@ const config = {
     // its recordings are pulled from there. A URL without a port means 1935 (rtmp) / 443 (rtmps).
     rtmpPull: {
         allow: String(process.env.MEDIA_RTMP_PULL_ALLOW || '127.0.0.1:1935,localhost:1935,[::1]:1935,127.0.0.1:19360-19399')
+            .split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
+    },
+
+    // Where POST /vods/:id/ingest/mpegts may pull an MPEG-TS stream over plain HTTP (the same SSRF guard, same
+    // entry shapes). By default the loopback ports Live's JSMPEG relay listens on (9710-9899). Media itself makes
+    // the request, follows no redirect and hands ffmpeg only the bytes. A URL without a port means 80.
+    mpegtsPull: {
+        allow: String(process.env.MEDIA_MPEGTS_PULL_ALLOW || '127.0.0.1:9710-9899')
             .split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
     },
 

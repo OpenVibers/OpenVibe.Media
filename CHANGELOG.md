@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **MPEG-TS (JSMPEG) streams can be recorded (2026-12-22).** A JSMPEG stream had no VOD, no clips and no transcript,
+  because Media had no MPEG-TS ingest. `POST /api/v1/:app/vods/:id/ingest/mpegts { url, audio_url? }` answers 202 like
+  `/ingest/rtmp`. Media GETs the allow-listed `http://` source itself (`MEDIA_MPEGTS_PULL_ALLOW`, default
+  `127.0.0.1:9710-9899`, Live's JSMPEG relay), follows no redirect and pipes the bytes into ffmpeg. MPEG-1 cannot be
+  copied into anything a browser plays, so ffmpeg encodes H.264 + AAC into the same fragmented MP4 as RTMP. A source
+  that joins mid-GOP starts at its next keyframe; sound alone records as audio only; the recording ends when the
+  source ends or goes quiet for 15 s. ffmpeg never sees the URL, so the stream key in its path is in no log line and
+  in no process list. Live starts it in a second PR.
+
 - **Every video plays (2026-11-13, the owner's refused `7224.mp4` in a comment).** A video attachment is served
   as it was uploaded, so an MKV, an AVI, a WMV, a 3GP, an HEVC MOV or an MP4 whose index is at the end showed a
   black box. Media now sniffs every video container with its real type (`server/objects/content-type.js`: MP4,
