@@ -127,8 +127,8 @@ async function _scanOne(vod, { deep }) {
         // Healthy (or duration just repaired) — record the clean scan.
         try { await db.updateVodHealth(vod.id, { status: 'ok', issues: scan.issues || [] }); } catch { /* */ }
         // The lossless .master.mkv is the crash-repair copy. This VOD probed healthy and is finished: reclaim a
-        // lingering master only when the served file is as long as the measured master and no hold applies
-        // (server/vod/master-retention.js). A failed lookup or probe keeps it for the next scan.
+        // lingering master only when the served file is as long as the measured master, decodes, and no hold applies
+        // (server/vod/master-retention.js). A failed lookup, probe or decode check keeps it for the next scan.
         try {
             // Only WebM recordings have a separate .master.mkv. Guard the extension:
             // for an MP4 the regex wouldn't match and `master` would resolve to the
@@ -139,8 +139,22 @@ async function _scanOne(vod, { deep }) {
                 const mi = await scanner.probeMediaInfo(master).catch(() => null);
                 // An offloaded VOD is not probed here: its length is the one finalize measured on this host.
                 const served = scan.probe && scan.probe.ok ? scan.probe.duration : (Number(vod.probe_duration_seconds) || 0);
-                const v = await require('./master-retention').verdict((await db.getVodById(vod.id)) || vod,
-                    { masterPath: master, masterSeconds: mi && mi.ok ? mi.duration : 0, servedSeconds: served });
+                const retention = require('./master-retention');
+                const ask = async (decodeOk) => await retention.verdict((await db.getVodById(vod.id)) || vod,
+                    { masterPath: master, masterSeconds: mi && mi.ok ? mi.duration : 0, servedSeconds: served, decodeOk });
+                let v = await ask(true);
+                if (v.remove && v.reason === 'verified') {
+                    // This scan only probes, and finalize keeps a master whose decode check could not run or did not
+                    // pass: decode the served file's opening seconds before the master goes. A file that is not on this
+                    // host (offloaded) cannot be decoded here, so its master stays. Asked again after the decode, so a
+                    // hold placed meanwhile still keeps it.
+                    let decodeOk = false;
+                    if (vod.file_path && vod.file_path !== master && fs.existsSync(vod.file_path)) {
+                        try { decodeOk = !!(await require('./decode-check').scan(vod.file_path)).ok; }
+                        catch (e) { console.warn(`[VOD-Health] vod ${vod.id}: decode check could not run (${e.message})`); }
+                    }
+                    v = await ask(decodeOk);
+                }
                 if (v.remove) {
                     const freedMb = (fs.statSync(master).size / 1024 / 1024).toFixed(0);
                     fs.unlinkSync(master);

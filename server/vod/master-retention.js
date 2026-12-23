@@ -12,7 +12,8 @@
  *   master_unreadable  the master's size could not be read
  *   master_unmeasured  the master's own length could not be measured (a failed probe is not "nothing to keep")
  *   finalize_issues    finalize noted a failed merge or remux, or a doubtful duration
- *   decode_unverified  the served file's decode check did not pass (it timed out, could not run, or found errors)
+ *   decode_unverified  the served file's decode check did not pass (it timed out, could not run, or found errors); the
+ *                      health job's clean scan runs that check itself before a master goes, and cannot on an offloaded file
  *   served_short       the served file is more than SLACK_S shorter than the master
  *
  * → { remove: true, reason: 'verified' | 'empty' } or { remove: false, reason }. A master under EMPTY_BYTES is a

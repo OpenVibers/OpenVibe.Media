@@ -8,8 +8,9 @@
   comparing lengths, and the master sweep removed the master of a healthy VOD, or of a removed VOD that was still
   held, and did the same when it could not read the VOD rows at all. All three now ask one rule
   (`server/vod/master-retention.js`): a measured master, a served file as long (8 s slack), a passed decode, no
-  finalize issue, no hold or broadcast-part protection. Otherwise the master stays and the log says why. The sweep
-  only takes masters of removed, unheld VODs.
+  finalize issue, no hold or broadcast-part protection. Otherwise the master stays and the log says why. The health
+  job's clean scan only probes, so it decodes the served file's opening seconds itself before it reclaims a master (an
+  offloaded file cannot be decoded here and keeps it). The sweep only takes masters of removed, unheld VODs.
 
 - **MPEG-TS (JSMPEG) streams can be recorded (2026-12-22).** A JSMPEG stream had no VOD, no clips and no transcript,
   because Media had no MPEG-TS ingest. `POST /api/v1/:app/vods/:id/ingest/mpegts { url, audio_url? }` answers 202 like

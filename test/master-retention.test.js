@@ -107,7 +107,10 @@ const path = require('path');
     console.log('✅ finalize: an empty master goes');
 
     // ── The health job's clean scan ──
-    scanner.scanVod = async (v) => ({ vodId: v.id, filePath: v.file_path, status: 'ok', issues: [], probe: { ok: true, duration: 60 } });
+    // An offloaded VOD (no local file) is not probed: the real scan answers 'offloaded' and the length finalize measured counts.
+    scanner.scanVod = async (v) => (fs.existsSync(v.file_path)
+        ? { vodId: v.id, filePath: v.file_path, status: 'ok', issues: [], probe: { ok: true, duration: 60 } }
+        : { vodId: v.id, filePath: v.file_path, status: 'offloaded', issues: [], probe: null });
     f = await recording(11, { recordingNow: 0, health: 'ok' });
     await health._scanOne(await vod(11), { deep: false });
     assert.ok(!fs.existsSync(f.master), 'a finished, healthy VOD with a matching master: reclaimed');
@@ -122,6 +125,38 @@ const path = require('path');
     await health._scanOne(await vod(14), { deep: false });
     assert.ok(fs.existsSync(f.master), 'a served file shorter than its master keeps the master');
     console.log('✅ health scan: only a measured, matching, unheld master is reclaimed');
+
+    // The routine scan only probes. A master finalize kept because its decode check could not run is not reclaimed by
+    // the next scan on the same evidence: the scan decodes the served file first.
+    f = await recording(15);
+    decodeThrows = true;
+    await finalize.finalizeVod(15);
+    assert.ok(fs.existsSync(f.master), 'finalize kept it: the decode check could not run');
+    await health._scanOne(await vod(15), { deep: false });
+    decodeThrows = false;
+    assert.ok(fs.existsSync(f.master), 'the next scan cannot decode either: the master stays');
+    const realScan = decodeCheck.scan;
+    decodeCheck.scan = async () => ({ ok: false, fault: false, timedOut: true, seconds: 10, errors: [] });
+    await health._scanOne(await vod(15), { deep: false });
+    assert.ok(fs.existsSync(f.master), 'a decode that timed out proves nothing: the master stays');
+    decodeCheck.scan = async () => ({ ok: false, fault: true, code: 183, seconds: 10, errors: ['error while decoding MB 3 4'] });
+    await health._scanOne(await vod(15), { deep: false });
+    assert.ok(fs.existsSync(f.master), 'a served file that does not decode keeps its repair copy');
+    decodeCheck.scan = async () => { await hold(15); return { ok: true, fault: false, seconds: 10, errors: [] }; };
+    await health._scanOne(await vod(15), { deep: false });
+    assert.ok(fs.existsSync(f.master), 'a hold placed while the decode ran keeps the master');
+    decodeCheck.scan = realScan;
+    f = await recording(16, { recordingNow: 0, health: 'ok' });
+    fs.unlinkSync(f.webm);                                             // offloaded: the served file is not on this host
+    await health._scanOne(await vod(16), { deep: false });
+    assert.ok(fs.existsSync(f.master), 'a served file this host cannot decode keeps its master');
+    f = await recording(17);
+    decodeThrows = true;
+    await finalize.finalizeVod(17);
+    decodeThrows = false;
+    await health._scanOne(await vod(17), { deep: false });
+    assert.ok(!fs.existsSync(f.master), 'once the served file decodes, the kept master is reclaimed');
+    console.log('✅ health scan: a master is reclaimed only after the served file decodes, and a hold placed meanwhile keeps it');
 
     // ── The master sweep ──
     const old = (p) => { const t = new Date(Date.now() - 2 * 3600 * 1000); fs.utimesSync(p, t, t); return p; };
