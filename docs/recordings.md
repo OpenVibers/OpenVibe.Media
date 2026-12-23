@@ -150,6 +150,12 @@ A clip is a window over a recording: `{ recording, start_ms, end_ms }`. Every wa
   what Mux calls an instant clip and what MediaPackage's harvest does from a live window. It works while the stream is
   still live, because the open recording's timeline grows, and it can cross a part boundary: the window simply covers
   rows of two parts.
+- **Pending, not refused, while a part is not cut.** A window across a join whose parts have no timeline yet (an old
+  stream, a cold part) answers 202 `{ status: 'processing', pending: true, code: 'media.recording.pending', job_id,
+  recovering }`. Only the parts the window touches are cut, each from its verified copy; the `clip.cut` job (reason
+  `recording`) waits for them and then makes the clip virtual over those parts, so a part outside the window is never
+  needed. A touched part with no verified copy is still 409 `media.recording.not_ready`, and one whose cut fails fails
+  the clip (`clip.failed`). The clip is never more visible than the recording.
 - **Exact when it matters.** A clip that is downloaded, shared outside, or watched past a threshold is materialized:
   only its two edge segments are re-encoded, frame-accurate ([materialized-clips.md](materialized-clips.md)).
 - **Named by AI when nobody named it.** The form says so ("Leave empty: AI names it").

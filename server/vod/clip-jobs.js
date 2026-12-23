@@ -9,6 +9,8 @@
  *                                   cut and every re-cut run as a job, so they carry media.job.* events and a
  *                                   job id the UI can reattach to (GET /api/v2/:app/jobs/:id). The queue
  *                                   owns the retries (backoff 2, 10, 30 min; a hopeless source fails at once).
+ *   settleRecordingClip             a pending clip across a recording's parts (clip.cut reason 'recording'): virtual
+ *                                   once the parts its window touches are cut, failed if one cannot be.
  *   timelineWindow / makeVirtual    a clip over a source that has a CMAF timeline (F3.5) is virtual: no cut, no
  *                                   file; ready at once (storage_provider 'timeline') and played as its window of
  *                                   the source's segments. clip.cut is the materialized path (asked for, or no
@@ -272,7 +274,8 @@ async function start() {
     // and their objects (uploading -> failed) in one transaction.
     try {
         await objects().withObject('clip', (ids) => ids, async () => {
-            const ids = (await db.all("SELECT id FROM clips WHERE status = 'processing' AND NOT utc_clip")).map(r => r.id);
+            // A pending clip over a recording is not a cut a restart broke: its job goes on waiting for the parts.
+            const ids = (await db.all("SELECT id FROM clips WHERE status = 'processing' AND NOT utc_clip AND recording_object_id IS NULL")).map(r => r.id);
             if (ids.length) await db.run(`UPDATE clips SET status = 'failed', cut_error = COALESCE(cut_error, 'interrupted by a restart') WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
             return ids;
         });
@@ -296,13 +299,13 @@ async function clipObjectId(appId, clipId) {
  * trim) is the window the clip had before it was narrowed, { start_time, end_time, duration_seconds }: a trim whose cut
  * fails for good puts it back (restoreTrim), so the clip plays its previous cut again instead of turning failed.
  */
-async function enqueueCut(appId, clipId, { reason = 'cut', createdBy = null, ownerUserId = null, prev = null } = {}) {
+async function enqueueCut(appId, clipId, { reason = 'cut', createdBy = null, ownerUserId = null, prev = null, maxAttempts = null } = {}) {
     const queue = require('../jobs/queue');
     if ((await db.getClipById(clipId, appId))?.utc_clip) {
         throw new queue.JobError('timeline.immutable_clip', 'UTC clips cannot be re-cut by the legacy worker', { status: 409, permanent: true });
     }
     const params = { clip_id: Number(clipId), reason, ...(prev ? { prev } : {}) };
-    const out = await queue.enqueue({ appId, type: 'clip.cut', objectId: await clipObjectId(appId, clipId), params, dedupeActive: true, createdBy, ownerUserId });
+    const out = await queue.enqueue({ appId, type: 'clip.cut', objectId: await clipObjectId(appId, clipId), params, dedupeActive: true, createdBy, ownerUserId, maxAttempts });
     try { require('../jobs/worker').kick(); } catch { /* the poll picks it up */ }
     return out;
 }
@@ -340,6 +343,40 @@ async function restoreTrim(clipId, prev, error) {
     return true;
 }
 
+/**
+ * One step of a pending clip over a recording (clips-routes _createRecordingClip): virtual and ready once every part its
+ * window touches plays; else the touched parts' cuts are queued again (idempotent) and the job waits (retryable
+ * media.recording.pending, 2 min doubling to 30). A touched part whose cut failed, or the last attempt, fails the clip.
+ */
+async function settleRecordingClip(clip, job, ctx) {
+    const { JobError } = require('../jobs/queue');
+    const recordings = require('./recordings');
+    const startTime = Number(clip.start_time) || 0;
+    const [startMs, endMs] = [Math.round(startTime * 1000), Math.round((Number(clip.end_time) || 0) * 1000)];
+    const recObj = await objects().getObject(clip.recording_object_id);
+    const rows = recObj ? await recordings.windowRows(recObj, startMs, endMs, { derive: false }) : [];
+    if (rows.some((r) => Number(r.seq) > 0)) {
+        const r = await makeVirtual(clip.id, { objectId: recObj.id, endTime: startTime + Number(rows[rows.length - 1].end_ms) / 1000 });
+        return { clip_id: clip.id, status: 'ready', duration_seconds: r.duration_seconds ?? null };
+    }
+    const attempt = Number((ctx && ctx.attempt) ?? job.attempts) || 1;
+    const plan = recObj ? await recordings.windowPlan(recObj, startMs, endMs) : null;
+    let why = plan && plan.missing.length ? null : 'The recording no longer has these parts';
+    for (const p of (why ? [] : plan.missing)) {
+        const cut = await db.get(`SELECT status FROM media_jobs WHERE app_id = ? AND object_id = ? AND job_type = 'object.cmaf'
+            ORDER BY created_at DESC, id DESC LIMIT 1`, [clip.app_id, p.object_id]);
+        if (cut && ['failed', 'cancelled'].includes(cut.status)) { why = `Part ${p.vod_id} could not be recovered`; break; }
+        if (!cut || cut.status === 'succeeded') await require('../objects/timeline-queue').queueCmaf(clip.app_id, p.object_id).catch(() => null);
+    }
+    if (!why && attempt >= (Number(job.max_attempts) || MAX_ATTEMPTS)) why = 'The recording\'s parts were not recovered in time';
+    if (why) {
+        await fail(clip.id, clip, attempt, why, { viaJob: true, hopeless: true });
+        throw new JobError('media.recording.unavailable', why, { permanent: true });
+    }
+    throw new JobError('media.recording.pending', `Waiting for ${plan.missing.length} part(s) of the recording to be recovered`,
+        { retryAfterS: Math.min(1800, 60 * 2 ** attempt) });
+}
+
 const spec = {
     lane: 'clips',
     maxAttempts: MAX_ATTEMPTS,
@@ -355,6 +392,7 @@ const spec = {
         const { JobError } = require('../jobs/queue');
         const clip = await db.getClipById(job.params.clip_id);
         if (!clip || clip.app_id !== job.app_id) throw new JobError('not_found', 'The clip no longer exists', { permanent: true });
+        if (job.params.reason === 'recording' && clip.recording_object_id) return await settleRecordingClip(clip, job, ctx);
         const r = await recutClip(clip.id, { reason: job.params.reason || 'cut', viaJob: true, job, ctx });
         if (!r.ok) {
             // The last attempt of a trim (the worker retries only a non-permanent failure with attempts left): the

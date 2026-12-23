@@ -337,7 +337,10 @@ router.post('/', tenantAuth({ verb: 'write', allowUser: true }), clipUpload.sing
  * may cross a join between parts. vod_id is the recording's first part (the video's public face); the row carries the
  * recording's object, so its clip_of edge and playlists use the joined timeline. Before every part has a timeline, a
  * window that sits inside one part is that part's ordinary clip, in its own time ({ part }: the caller moves its window
- * there). Answers false when vod is in no recording (the caller goes on with its own times).
+ * there). A window across a join whose parts are not cut yet is pending (202 with a clip.cut job to follow): only the
+ * parts it touches are recovered, from their verified copies, and the job makes it virtual once they play. A part with
+ * no verified copy is still 409. Answers false when vod is in no recording (the caller goes on with its own times).
+ * The clip is never more visible than the recording.
  */
 async function _createRecordingClip(req, res, vod, startTime, endTime, body) {
     const recordings = require('./recordings');
@@ -349,20 +352,25 @@ async function _createRecordingClip(req, res, vod, startTime, endTime, body) {
     if (endTime > total) endTime = total;
     if (endTime - startTime < 1) return res.status(400).json({ error: 'Clip window is outside the video' });
     const userId = body.user_id != null ? body.user_id : (req.userId ?? null);
-    const visibility = VALID_VIS.has(body.visibility) ? body.visibility : 'public';
     const byApp = req.authType === 'app';
     const first = await db.getVodById(rec.vod_id, req.appId) || vod;
+    const visibility = capVisibility(VALID_VIS.has(body.visibility) ? body.visibility : 'public', _sourceVisibility(first));
     const recObj = await require('../objects/model').getObject(rec.id);
-    const timeline = require('../objects/timeline');
-    const rows = config.hls.enabled ? timeline.clipRows(await recordings.rowsOf(recObj), Math.round(startTime * 1000), Math.round(endTime * 1000)) : [];
+    const [startMs, endMs] = [Math.round(startTime * 1000), Math.round(endTime * 1000)];
+    const rows = config.hls.enabled ? await recordings.windowRows(recObj, startMs, endMs, { derive: false }) : [];
+    let recover = null;
     if (!rows.some((r) => Number(r.seq) > 0)) {
-        // The joined timeline is not ready (a part not cut yet): the part the window sits in, in its own time.
+        // The window's parts are not cut yet: one part alone is that part's clip, in its own time.
         const part = rec.parts.find((p) => startTime * 1000 >= p.start_ms && endTime * 1000 <= p.start_ms + p.duration_ms);
-        if (!part) return res.status(409).json({ error: 'This recording is still being prepared; a clip across its parts works in a few minutes.', code: 'media.recording.not_ready' });
-        return { part };
+        if (part) return { part };
+        recover = config.hls.enabled ? await _recoverableParts(recObj, startMs, endMs) : null;
+        if (!recover) return res.status(409).json({ error: 'This recording is still being prepared; a clip across its parts works in a few minutes.', code: 'media.recording.not_ready' });
     }
     const duplicate = await db.findDuplicateClip({ appId: req.appId, vodId: first.id, streamId: first.stream_id || null, startTime, endTime });
-    if (duplicate && duplicate.status !== 'failed') return res.status(200).json({ id: duplicate.id, status: duplicate.status, deduplicated: true });
+    if (duplicate && duplicate.status !== 'failed') {
+        const job = duplicate.status === 'processing' ? await require('./clip-jobs').activeCut(req.appId, duplicate.id) : null;
+        return res.status(200).json({ id: duplicate.id, status: duplicate.status, deduplicated: true, ...(job && { job_id: job.id }) });
+    }
     const last = rows[rows.length - 1];
     const result = await db.createClip({
         app_id: req.appId, vod_id: first.id, recording_object_id: rec.id,
@@ -376,8 +384,32 @@ async function _createRecordingClip(req, res, vod, startTime, endTime, body) {
     });
     const clipId = result.lastInsertRowid;
     await registerClip(req, clipId, visibility);
+    if (recover) {
+        // Pending: only the touched parts are cut (each from its verified copy), and the clip.cut job makes the clip
+        // virtual once they play. The caller follows the job (GET /api/v2/:app/jobs/:id).
+        const queueCmaf = require('../objects/timeline-queue').queueCmaf;
+        for (const p of recover) await queueCmaf(req.appId, p.object_id).catch((err) => console.warn(`[Clips] queueing part ${p.vod_id}'s cut failed: ${err.message} — the clip's job queues it again`));
+        const { job } = await require('./clip-jobs').enqueueCut(req.appId, clipId, {
+            reason: 'recording', maxAttempts: 10, ownerUserId: userId ?? null,
+            createdBy: req.authType === 'user' ? `app:${req.appId}:user:${req.userId}` : `app:${req.appId}`,
+        });
+        return res.status(202).json({ id: clipId, status: 'processing', pending: true, code: 'media.recording.pending', job_id: job.id,
+            recovering: recover.map((p) => p.vod_id) });
+    }
     await require('./clip-jobs').makeVirtual(clipId, { objectId: rec.id, endTime: startTime + Number(last.end_ms) / 1000 });
     return res.status(201).json(require('../views/real').privateAnswer(res, { ...await clipPublic(await db.getClipById(clipId, req.appId), { readiness: true, realFor: require('../views/real').tenantRealFor(req) }) }));
+}
+
+/**
+ * The parts a recording window still needs cut, when every one can be: a ready part object with a verified copy that is
+ * present (local, B2 or R2). → [{ vod_id, object_id }], or null (nothing to recover, or a part with no verified copy).
+ */
+async function _recoverableParts(recObj, startMs, endMs) {
+    const plan = await require('./recordings').windowPlan(recObj, startMs, endMs);
+    if (!plan || !plan.missing.length) return null;
+    const ok = await db.all(`SELECT o.id FROM media_objects o WHERE o.id = ANY(?) AND o.lifecycle_status = 'ready' AND EXISTS (
+        SELECT 1 FROM media_locations l WHERE l.object_id = o.id AND l.state = 'present' AND l.verified_at IS NOT NULL)`, [plan.missing.map((p) => p.object_id)]);
+    return ok.length === plan.missing.length ? plan.missing : null;
 }
 
 /**

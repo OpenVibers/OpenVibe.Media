@@ -1,0 +1,156 @@
+'use strict';
+// A clip across a recording's join before its parts are cut (docs/recordings.md §4; plan card 48 MEDIA-04):
+// - it is pending (202, status processing, a clip.cut job to follow), not a 409, and only the parts its window touches
+//   are queued for their cut: a part outside the window is left alone;
+// - it is never more visible than the recording;
+// - its job waits while a touched part is not cut, then makes the clip virtual over the parts it touches, and the clip
+//   plays both parts' bytes although a part outside its window still has no timeline;
+// - a touched part with no verified copy is still 409 (nothing to recover from), and a touched part whose cut failed
+//   fails the clip.
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+const express = require('express');
+
+(async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-recording-clip-pending-'));
+    const dir = (n) => { const d = path.join(tmp, n); fs.mkdirSync(d, { recursive: true }); return d; };
+    Object.assign(process.env, {
+        VOD_PATH: dir('vods'), CLIPS_PATH: dir('clips'), FILES_PATH: dir('files'), THUMBNAILS_PATH: dir('thumbnails'),
+        PASTES_PATH: dir('pastes'), OBJECTS_PATH: dir('objects'), MEDIA_PUBLIC_URL: 'https://media.test',
+        MEDIA_HLS_ENABLED: '1', MEDIA_INVARIANT_SCAN_HOURS: '0',
+    });
+    const db = require('../server/db/database');
+    const model = require('../server/objects/model');
+    const timeline = require('../server/objects/timeline');
+    const tools = require('../server/vod/media-tools');
+    const thumbService = require('../server/thumbnails/thumbnail-service');
+    const vodStorage = require('../server/vod/vod-storage');
+    const worker = require('../server/jobs/worker');
+    require('../server/jobs/types');
+    await vodStorage.tierConfig.init(vodStorage.DEFAULTS);
+    await require('../server/objects/tier-policy').init();
+    const { finalizeVod } = require('../server/vod/finalize');
+    await db.upsertApp({ app_id: 'live', api_key: 'live-key-rec-pending' });
+    thumbService.generateVodThumbnail = async () => null;
+    tools.remuxForSeekingDetailed = async () => ({ ok: true, seconds: 30, error: null });
+    tools.probeDuration = async () => ({ ok: true, seconds: 30, format: {}, streams: [], error: null });
+    tools.remuxForSeeking = async () => true;
+    tools.probeVodInfo = async () => ({ duration: 30 });
+
+    const app = express();
+    app.use(express.json());
+    app.use('/api/v1/:app/vods', require('../server/vod/routes'));
+    app.use('/api/v1/:app/clips', require('../server/vod/clips-routes'));
+    app.use('/api/v1/:app/recordings', require('../server/vod/recordings').router);
+    app.use('/o', require('../server/objects/routes').publicRouter);
+    const server = http.createServer(app);
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const api = `http://127.0.0.1:${server.address().port}`;
+    const call = async (method, p, body) => {
+        const headers = { authorization: 'Bearer live-key-rec-pending' };
+        if (body && !(body instanceof FormData)) headers['content-type'] = 'application/json';
+        const r = await fetch(api + p, { method, headers, body: body && !(body instanceof FormData) ? JSON.stringify(body) : body, redirect: 'manual' });
+        return { status: r.status, body: await r.json().catch(() => null) };
+    };
+    const get = async (p) => {
+        const r = await fetch(api + p, { redirect: 'manual' });
+        return { status: r.status, text: Buffer.from(await r.arrayBuffer()) };
+    };
+    const cmafJobs = async () => (await db.all("SELECT object_id, status FROM media_jobs WHERE job_type = 'object.cmaf'"));
+
+    const row = (seq, start, end) => ({ seq, name: timeline.segmentName(seq), start_ms: start, end_ms: end, keyframe_ms: seq > 0 ? start : null,
+        key: `x/source/${timeline.segmentName(seq)}`, local_path: null, durable_provider: null, packed_object_id: null, byte_offset: null,
+        byte_length: 1000, sha256: String(Math.abs(seq) % 10).repeat(64), durability: 'local', init_name: null });
+    const cut = async (part, rows) => {
+        const obj = await model.getObject(part.objectId);
+        await timeline.replace(obj.id, 'source', rows.map((s) => {
+            const p = timeline.localPathFor(obj, 'source', s.name, 'v1');
+            fs.mkdirSync(path.dirname(p), { recursive: true });
+            part.bytes[s.name] = Buffer.from(`${part.title}:${s.name}`);
+            fs.writeFileSync(p, part.bytes[s.name]);
+            return { ...s, local_path: p, byte_length: part.bytes[s.name].length };
+        }));
+    };
+
+    // Three finished 30 s parts of stream 4810, each with a verified local copy; only part 1 is cut (an old stream whose
+    // later parts were never cut, as a cold recording is).
+    const parts = [];
+    for (const title of ['RIVER WATCH (Part 1)', 'RIVER WATCH (Part 2)', 'RIVER WATCH (Part 3)']) {
+        const r = await call('POST', '/api/v1/live/vods', { title, user_id: 7, stream_id: 4810 });
+        assert.strictEqual(r.status, 201);
+        const f = new FormData();
+        f.append('chunk', new Blob([Buffer.alloc(40000, 1)], { type: 'video/webm' }), 'a.webm');
+        await call('POST', `/api/v1/live/vods/${r.body.id}/chunks`, f);
+        const objectId = (await finalizeVod(r.body.id)).object_id;
+        await db.run("UPDATE media_locations SET state = 'present', verified_at = ov_now() WHERE object_id = ?", [objectId]);
+        parts.push({ id: r.body.id, objectId, title, bytes: {} });
+    }
+    const [p1, p2, p3] = parts;
+    await cut(p1, [row(0, 0, 0), row(1, 0, 4000), row(2, 4000, 8000), row(3, 8000, 10000)]);
+    let r = await call('PUT', '/api/v1/live/recordings/stream:4810', { parts: [p1.id, p2.id, p3.id] });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    const rec = r.body;
+    assert.deepStrictEqual(rec.parts.map((x) => [x.vod_id, x.start_ms, x.duration_ms]), [[p1.id, 0, 10000], [p2.id, 10000, 30000], [p3.id, 40000, 30000]]);
+    // Finalize queued each part's cut; these parts were never cut (as an old stream's were not), so no job is left.
+    await db.run("DELETE FROM media_jobs WHERE job_type = 'object.cmaf'");
+    // An unlisted recording: its clip is unlisted at most.
+    assert.strictEqual((await call('PUT', `/api/v1/live/vods/${p1.id}`, { visibility: 'unlisted' })).status, 200);
+
+    // ── across the join of parts 1 and 2: pending, and only part 2 is recovered ──
+    r = await call('POST', '/api/v1/live/clips', { vod_id: p2.id, start_s: 8, end_s: 13, recording_time: true, title: 'Splash', visibility: 'public' });
+    assert.strictEqual(r.status, 202, JSON.stringify(r.body));
+    assert.deepStrictEqual([r.body.status, r.body.pending, r.body.code, r.body.recovering], ['processing', true, 'media.recording.pending', [p2.id]]);
+    assert.match(r.body.job_id, /^mjob_/);
+    const clipId = r.body.id, jobId = r.body.job_id;
+    const queued = (await cmafJobs()).map((j) => j.object_id);
+    assert.deepStrictEqual(queued, [p2.objectId], 'only the part the window touches is cut: not part 3, not part 1');
+    let clip = await db.getClipById(clipId);
+    assert.deepStrictEqual([clip.status, clip.vod_id, clip.recording_object_id, clip.visibility], ['processing', p1.id, rec.id, 'unlisted'],
+        'on the first part, over the recording, never more visible than it');
+    r = await call('POST', '/api/v1/live/clips', { vod_id: p2.id, start_s: 8, end_s: 13, recording_time: true });
+    assert.deepStrictEqual([r.status, r.body.id, r.body.deduplicated, r.body.job_id], [200, clipId, true, jobId], 'a repeat follows the same job');
+    console.log('✅ a clip across unready parts is pending with a job, and only its touched part is recovered');
+
+    // ── the job waits while part 2 is not cut, then makes the clip virtual ──
+    let job = await worker.runNow(jobId);
+    assert.deepStrictEqual([job.status, job.error_code], ['queued', 'media.recording.pending'], 'waiting, to be retried');
+    assert.strictEqual((await db.getClipById(clipId)).status, 'processing');
+    await cut(p2, [row(0, 0, 0), row(1, 0, 4000), row(2, 4000, 8000), row(3, 8000, 30000)]);   // as long as the part
+    job = await worker.runNow(jobId);
+    assert.strictEqual(job.status, 'succeeded', JSON.stringify(job));
+    clip = await db.getClipById(clipId);
+    assert.deepStrictEqual([clip.status, clip.storage_provider, Number(clip.end_time)], ['ready', 'timeline', 13]);
+    assert.ok(!(await timeline.has(p3.objectId)), 'part 3 still has no timeline');
+    const clipObj = clip.object_id;
+    await db.run("UPDATE media_objects SET visibility = 'public' WHERE id = ?", [clipObj]);   // to read its playlist unsigned
+    const media = (await get(`/o/${clipObj}/source/index.m3u8`)).text.toString();
+    assert.ok(media.includes('p1-000003.m4s') && media.includes('#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="p2-init.mp4"') && media.includes('p2-000001.m4s'), media);
+    assert.ok(!media.includes('p2-000002.m4s'), 'only its window');
+    assert.deepStrictEqual((await get(`/o/${clipObj}/source/p2-000001.m4s`)).text, p2.bytes['000001.m4s'], 'part 2\'s bytes as stored');
+    assert.deepStrictEqual((await get(`/o/${clipObj}/source/p1-init.mp4`)).text, p1.bytes['init.mp4']);
+    console.log('✅ the job waits for the part, then the clip plays across the join without the part outside it');
+
+    // ── a touched part with no verified copy: 409, nothing queued ──
+    await db.run('UPDATE media_locations SET verified_at = NULL WHERE object_id = ?', [p3.objectId]);
+    const n = (await cmafJobs()).length;
+    r = await call('POST', '/api/v1/live/clips', { vod_id: p2.id, start_s: 38, end_s: 42, recording_time: true });
+    assert.deepStrictEqual([r.status, r.body.code], [409, 'media.recording.not_ready'], JSON.stringify(r.body));
+    assert.strictEqual((await cmafJobs()).length, n, 'no cut of an unverified part');
+
+    // ── a touched part whose cut failed fails the clip ──
+    await db.run('UPDATE media_locations SET verified_at = ov_now() WHERE object_id = ?', [p3.objectId]);
+    r = await call('POST', '/api/v1/live/clips', { vod_id: p2.id, start_s: 38, end_s: 42, recording_time: true });
+    assert.deepStrictEqual([r.status, r.body.recovering], [202, [p3.id]], JSON.stringify(r.body));
+    await db.run("UPDATE media_jobs SET status = 'failed' WHERE object_id = ? AND job_type = 'object.cmaf'", [p3.objectId]);
+    job = await worker.runNow(r.body.job_id);
+    assert.deepStrictEqual([job.status, job.error_code], ['failed', 'media.recording.unavailable']);
+    assert.strictEqual((await db.getClipById(r.body.id)).status, 'failed');
+    console.log('✅ an unverified part is still 409; a part whose cut failed fails the clip');
+
+    server.close();
+    console.log('recording-clip-pending: all passed');
+    process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
