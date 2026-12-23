@@ -1,7 +1,8 @@
 'use strict';
 // Plan card 75 (OPS-02): batch work asks the host's headroom decision (`ovhost headroom --json`) first. Off by default
 // (nothing is run). On: while it says defer, the heavy lane claims nothing and the tiering sweep promotes nothing, but
-// the light lane (thumbnails) keeps running; a failed or unreadable answer defers too; one run is cached.
+// the light lane (thumbnails) keeps running; a failed or unreadable answer defers too; one run is cached. Each answer
+// and each held-back job is on /metrics, once per defer run, and how long the defer has lasted.
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -26,14 +27,23 @@ const host = (batch, reasons = [], code = batch === 'run' ? 0 : 1) => ({ code, s
 (async () => {
     const config = require('../server/config');
     const headroom = require('../server/jobs/headroom');
+    const registry = require('openvibe-shared/metrics').createRegistry();
+    require('../server/observability').domainMetrics(registry, { db: require('../server/db/database'), recorder: { activeCount: () => 0 }, events: { status: async () => ({ enabled: false }) } });
+    // One series' value in /metrics text, or undefined when the series is not there.
+    const metric = async (series) => {
+        const line = (await registry.metricsAsync()).split('\n').find((l) => l.startsWith(`${series} `));
+        return line === undefined ? undefined : Number(line.slice(series.length + 1));
+    };
+    const answers = (batch, storage, answered) => metric(`media_headroom_answers_total{batch="${batch}",storage="${storage}",answered="${answered}"}`);
+    const heldN = (work) => metric(`media_headroom_held_total{work="${work}"}`);
 
     // ── 1. The answer: run, defer with its reasons, and every unreadable answer defers ──
-    assert.deepStrictEqual(headroom.parse(host('run')), { gate: 'on', batch: 'run', storage: 'keep', reasons: [] });
+    assert.deepStrictEqual(headroom.parse(host('run')), { gate: 'on', batch: 'run', storage: 'keep', reasons: [], answered: true });
     const d = headroom.parse(host('defer', ['CPU 91.0% busy over 15 minutes, above 80.0%']));
     assert.deepStrictEqual([d.batch, d.reasons], ['defer', ['CPU 91.0% busy over 15 minutes, above 80.0%']]);
     for (const out of [{ code: 2, stdout: JSON.stringify({ ok: false, decision: { batch: { action: 'run' } } }) }, { code: 1, stdout: 'not json' },
         { code: 0, stdout: '{}' }, { code: null, stdout: '', error: 'spawn ovhost ENOENT' }]) {
-        assert.strictEqual(headroom.parse(out).batch, 'defer', JSON.stringify(out));
+        assert.deepStrictEqual([headroom.parse(out).batch, headroom.parse(out).answered], ['defer', false], JSON.stringify(out));
     }
     console.log('✅ parse: run, defer with reasons; no Prometheus, no JSON, no decision or no command all defer');
 
@@ -44,12 +54,16 @@ const host = (batch, reasons = [], code = batch === 'run' ? 0 : 1) => ({ code, s
     assert.strictEqual(config.jobs.headroomCmd, '');
     assert.deepStrictEqual((await headroom.ask()).batch, 'run');
     assert.strictEqual(calls, 0, 'no command runs while MEDIA_HEADROOM_CMD is empty');
+    assert.deepStrictEqual([await metric('media_headroom_batch{action="defer"}'), await metric('media_headroom_defer_seconds')], [undefined, undefined], 'gate off: no made-up gauge');
+    assert.deepStrictEqual([await heldN('heavy_job'), await heldN('r2_promotion')], [0, 0]);
     config.jobs.headroomCmd = 'ovhost headroom --json';
     const [a1, a2] = await Promise.all([headroom.ask(), headroom.ask()]);
     assert.ok(a1 === a2 && a1.batch === 'defer' && calls === 1, 'concurrent askers share one run');
     await headroom.ask();
     assert.strictEqual(calls, 1, 'the answer is cached');
-    console.log('✅ off by default (nothing run); on: one run, shared and cached');
+    assert.strictEqual(await answers('defer', 'keep', 'true'), 1, 'two askers at once, one cached re-ask: one answer counted');
+    assert.deepStrictEqual([await metric('media_headroom_batch{action="defer"}'), await metric('media_headroom_batch{action="run"}')], [1, 0]);
+    console.log('✅ off by default (nothing run, no gauge); on: one run, shared, cached and counted once');
 
     // ── 3. The worker: defer holds the heavy lane, never the light lane ──
     const stub = http.createServer((req, res) => {
@@ -73,6 +87,8 @@ const host = (batch, reasons = [], code = batch === 'run' ? 0 : 1) => ({ code, s
     assert.strictEqual((await queue.waitFor(light, 5000)).status, 'succeeded', 'a thumbnail-lane job runs while batch work waits');
     await sleep(400);
     assert.strictEqual((await queue.get(heavy)).status, 'queued', 'the heavy lane waits while the host says defer');
+    assert.strictEqual(await heldN('heavy_job'), 1, 'the held heavy job counts once, though the worker polled it every 50 ms');
+    assert.strictEqual(await heldN('r2_promotion'), 0);
     const st = await worker.status();
     assert.deepStrictEqual([st.headroom.batch, st.headroom.reasons], ['defer', ['disk free 12.0% is below 15.0%']]);
     answer = host('run');
@@ -108,13 +124,45 @@ const host = (batch, reasons = [], code = batch === 'run' ? 0 : 1) => ({ code, s
     headroom._setRunner(async () => answer);
     let s = await tiering.runSweep();
     assert.deepStrictEqual([s.would_promote, s.deferred_promotions, s.candidates.promote, s.headroom.batch], [0, 1, 1, 'defer'], JSON.stringify(s));
+    assert.strictEqual(await heldN('r2_promotion'), 1, 'the held promotion is on /metrics');
+    await tiering.runSweep();
+    assert.strictEqual(await heldN('r2_promotion'), 1, 'a second deferred sweep holds the same object: still one');
     assert.strictEqual((await db.all("SELECT 1 FROM media_object_tier_decisions WHERE action = 'promote'")).length, 0, 'no decision while deferred');
     assert.strictEqual((await tiering.report()).sweep.last_result.deferred_promotions, 1);
     answer = host('run');
     headroom._setRunner(async () => answer);
     s = await tiering.runSweep();
     assert.deepStrictEqual([s.would_promote, s.deferred_promotions, s.headroom.batch], [1, undefined, 'run'], JSON.stringify(s));
-    console.log('✅ tiering: defer holds the promotion (no decision recorded); run lets the sweep propose it');
+    console.log('✅ tiering: defer holds the promotion (no decision recorded, counted once); run lets the sweep propose it');
+
+    // ── 5. /metrics over a moved clock: a long defer grows, a run ends it, a failed command is counted as no answer ──
+    const t0 = Date.parse('2026-12-23T00:00:00Z');
+    const runs = [];
+    headroom._setRunner(async () => runs.shift());
+    runs.push(host('defer', ['disk free 9.0% is below 15.0%']));
+    await headroom.ask({ now: t0 });
+    assert.strictEqual(await metric('media_headroom_defer_seconds'), 0, 'the first defer answer starts the run');
+    runs.push({ code: null, stdout: '', error: 'spawn ovhost ETIMEDOUT' });
+    await headroom.ask({ now: t0 + 30 * 1000 });
+    assert.strictEqual(runs.length, 1, 'inside the cache window nothing is run');
+    await headroom.ask({ now: t0 + 2 * 3600 * 1000 });
+    assert.strictEqual(await metric('media_headroom_defer_seconds'), 7200, 'two hours of defer, the failed answer included');
+    assert.strictEqual(await answers('defer', 'unknown', 'false'), 1, 'the failed command is counted as no answer, not as a host decision');
+    assert.strictEqual(headroom.held('heavy_job', ['h1', 'h2']), 2);
+    assert.strictEqual(headroom.held('heavy_job', ['h2', 'h3']), 1, 'h2 already counted in this defer run');
+    runs.push(host('run'));
+    await headroom.ask({ now: t0 + 3 * 3600 * 1000 });
+    assert.deepStrictEqual([await metric('media_headroom_defer_seconds'), await metric('media_headroom_batch{action="run"}')], [0, 1], 'a run answer ends the defer');
+    assert.strictEqual(headroom.held('heavy_job', ['h4']), 0, 'nothing is held while the host says run');
+    runs.push(host('defer'));
+    await headroom.ask({ now: t0 + 4 * 3600 * 1000 });
+    assert.strictEqual(headroom.held('heavy_job', ['h2']), 1, 'a new defer run counts a job again');
+    const heavyNow = await heldN('heavy_job');
+    config.jobs.headroomCmd = '';
+    assert.deepStrictEqual([await metric('media_headroom_batch{action="defer"}'), await metric('media_headroom_defer_seconds'), headroom.held('heavy_job', ['h9'])],
+        [undefined, undefined, 0], 'gate turned off: no gauge, nothing counted');
+    assert.strictEqual(await heldN('heavy_job'), heavyNow);
+    console.log('✅ metrics: defer seconds follow the answers, a failed run is answered="false", held jobs count once per defer run');
 
     stub.close();
     process.exit(0);

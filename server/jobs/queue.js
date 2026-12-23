@@ -351,6 +351,13 @@ async function claim(types, { leaseS = 120, id = null } = {}) {
     return row;
 }
 
+/** The ids claim() would take next for these types (queued and due), oldest first; reads only. */
+async function dueIds(types, { limit = 100 } = {}) {
+    if (!types.length) return [];
+    return (await db.all(`SELECT id FROM media_jobs WHERE status = 'queued' AND job_type IN (${types.map(() => '?').join(', ')})
+                AND (run_after IS NULL OR run_after <= datetime('now')) ORDER BY id LIMIT ?`, [...types, Math.max(1, Math.floor(limit))])).map((r) => r.id);
+}
+
 /**
  * Extend a running job's lease, for the holder of `token` only. Returns { running, held, cancelRequested }:
  * held false = this claim lost the job (refused as stale; the worker aborts its handler).
@@ -506,5 +513,5 @@ module.exports = {
     register, typeSpec, typeNames, typesInLane, requestHash, parseJson,
     get, getForApp, jobPublic, jobEvent, list, counts,
     enqueue, approve, cancel,
-    claim, renew, saveCheckpoint, succeed, fail, markCancelled, recoverInterrupted, waitFor, prune, staleStats,
+    claim, dueIds, renew, saveCheckpoint, succeed, fail, markCancelled, recoverInterrupted, waitFor, prune, staleStats,
 };

@@ -212,7 +212,11 @@ async function tick() {
             for (const lane of lanes()) {
                 if (lane.name === 'heavy' && !cfg().heavyWhileRecording && recordingActive()) continue;
                 // Batch work asks the host first (headroom.js; off unless MEDIA_HEADROOM_CMD): the other lanes never wait.
-                if (lane.name === 'heavy' && inLane('heavy') < lane.max && (await headroom.ask()).batch === 'defer') continue;
+                if (lane.name === 'heavy' && inLane('heavy') < lane.max && (await headroom.ask()).batch === 'defer') {
+                    // Each job it leaves queued counts once per defer run: media_headroom_held_total{work="heavy_job"}.
+                    try { headroom.held('heavy_job', await queue.dueIds(lane.types)); } catch (err) { console.warn('[Jobs] headroom held count:', err.message); }
+                    continue;
+                }
                 // A stopped worker claims nothing more (11-18: a tick already under way when stop() ran claimed a job
                 // queued after it, so runNow found it taken; at a deploy's stop it left a job leased until expiry).
                 while (started && inLane(lane.name) < lane.max) {
