@@ -430,6 +430,7 @@ recomputes. The same report is in the admin routes for an app's own server (app 
 | GET | `/api/v2/me/ops`, `/me/ops` | `?app` narrows it to one tenant; `?limit` (≤200, 50) per list |
 | POST | `/api/v2/me/ops/recompute`, `/me/ops/recompute` | refresh every namespace's usage snapshot (or one tenant's) from the rows. With the cookie only from this site's own pages (`Sec-Fetch-Site: same-origin`, else `Origin`); the page form redirects back (303) |
 | GET / POST | `/api/v1/:app/admin/storage/ops`, `/ops/recompute` | the app key, not acting for a user |
+| GET | `/api/v2/me/ops/object`, `/api/v1/:app/admin/storage/ops/object` | one object's stored derivatives: `?object_id` (med_ id or legacy ref), `vod_id` or `clip_id`; `?app` narrows the staff route to one tenant |
 
 The report (`server/me/ops.js`) reads the database only: no provider, file or directory, so it stays
 cheap and renders in a drill.
@@ -439,6 +440,17 @@ cheap and renders in a drill.
 - `projection`: rows with no object yet; objects whose owner subject is unresolved; whether upload reservations were seeded.
 - `tiering`: providers and policy; VODs and clips per provider; objects per canonical copy (native or projected); VODs eligible to offload; R2 decisions of the last 24 h and recent refusals and failures; the sweep's state in this process; and `native_objects`: the [object tiering](#tiering-of-native-objects)'s activation gate and policy, native objects in R2, how many are eligible to promote now, its decisions of the last 24 h (dry runs included) and the most recent ones, and its last sweep.
 - `namespaces`: every namespace with quota and usage snapshot.
+
+The object report (`server/objects/derivative-state.js`) answers what one recording or clip really has stored, because a
+valid tier policy and an empty orphan list say nothing about it. It reads the rows and stats files on this disk; it
+writes, queues and repairs nothing and calls no provider:
+
+- `thumbnail`, `preview` (`mp4`, `webm`): `present`, `absent` (the URL's file is gone), `unknown` (a read failed: not
+  proof it is gone), `none` (no URL), or for the preview `not_expected` (private, audio only, under 1.5 s).
+- `cmaf`: the source timeline: `none`, `no_init`, `files_missing` (a local-only segment's file is gone), `unknown`,
+  `short` (the last segment ends more than 10 s, or 2% when that is longer, before the item's duration), `local_only`, or `durable` (every row
+  confirmed by its provider). Up to 2000 local files are checked.
+- `bytes`: the object's own [readiness](#readiness), reported apart; `stored` sums up the three derivatives.
 
 ## Readiness
 
