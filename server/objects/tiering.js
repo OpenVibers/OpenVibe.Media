@@ -33,6 +33,9 @@
  *   demote(id, ctx)         remove the R2 copy, after the canonical copy is confirmed good (hashed again)
  *   candidates({ appId })   what the policy would promote now, and what would refuse it (database only)
  *   report({ appId })       the operator views' part (database only)
+ *   receipts24h({ appId })  the last day's decisions as receipts: decided (a dry run) apart from applied (a move
+ *                           made), a hold apart from other refusals, and the objects waiting out a failed move's
+ *                           back-off with when the sweep may retry them (database only)
  *
  * The gate: while `active` is false nothing moves, here or through promote()/demote(); the sweep records what
  * it would do as dry_run decisions. A hold freezes placement: a held object is never promoted or demoted
@@ -40,7 +43,8 @@
  * is promoted, and a demotion never removes the last good copy: the canonical copy must check out first.
  * Every decision (done, already, refused, failed, dry_run) goes to media_object_tier_decisions with its
  * inputs and the policy in force, and counts in media_tier_decisions_24h{target="object"} on /metrics. A
- * refusal or dry run the sweep would repeat is logged once a day per object (a repeated dry run does not use
+ * refusal or dry run the sweep would repeat is logged once a day per object (a refusal per kind, a hold's or
+ * any other; a repeated dry run does not use
  * up the sweep's budget, so over a day the log shows what successive sweeps would move); an object whose move
  * failed waits FAILED_BACKOFF_H hours before the sweep tries it again.
  */
@@ -60,6 +64,10 @@ const popularity = require('./popularity');
 const MB = 1024 * 1024;
 const FAILED_BACKOFF_H = 6;
 const OUTCOMES = ['done', 'already', 'refused', 'failed', 'dry_run'];
+// Receipts (plan new 118): each decision row is one of these, so a held move, a proposal and an applied move never
+// share a count. held = refused with error 'held' (a hold froze placement); refused = every other refusal.
+const RECEIPTS = ['decided', 'applied', 'already', 'held', 'refused', 'failed'];
+const RECEIPT_OF = { dry_run: 'decided', done: 'applied', already: 'already', refused: 'refused', failed: 'failed' };
 const DAY_MS = 864e5;
 const MONTH_DAYS = 30;               // value.js prices a month
 const LATENCY_VALUE = 1;             // $ a request served from R2 is worth: no revisioned figure yet, so the score is requests per dollar
@@ -264,10 +272,15 @@ async function recordDecision({ obj, action, from, to, outcome, trigger, reason,
     }
 }
 
-/** The sweep logged the same outcome for this object and action within the last day. */
-async function loggedToday(objectId, action, outcome) {
+/**
+ * The sweep logged the same outcome for this object and action within the last day. A refusal repeats only one
+ * of its own kind, a hold's (error 'held') or any other: a hold placed after another refusal that day is logged,
+ * so the receipts count it as held, not among the refusals.
+ */
+async function loggedToday(objectId, action, outcome, held = false) {
+    const kind = outcome === 'refused' ? ` AND (COALESCE(error, '') = 'held') = ${held ? 'TRUE' : 'FALSE'}` : '';
     return !!await db.get(`SELECT 1 AS x FROM media_object_tier_decisions WHERE object_id = ? AND action = ? AND outcome = ? AND trigger = 'sweep'
-                     AND decided_at >= ov_now_iso('-1 day') LIMIT 1`, [objectId, action, outcome]);
+                     AND decided_at >= ov_now_iso('-1 day')${kind} LIMIT 1`, [objectId, action, outcome]);
 }
 
 /** A move of this object failed within the back-off window. */
@@ -301,7 +314,7 @@ async function frame(objectId, action, ctx) {
     const from = action === 'promote' ? (canon ? canon.provider : null) : 'r2';
     const to = action === 'promote' ? 'r2' : (canon ? canon.provider : null);
     const log = async (outcome, reason, extra = {}) => {
-        const repeat = trigger === 'sweep' && (outcome === 'refused' || outcome === 'dry_run') && await loggedToday(obj.id, action, outcome);
+        const repeat = trigger === 'sweep' && (outcome === 'refused' || outcome === 'dry_run') && await loggedToday(obj.id, action, outcome, !!extra.held);
         if (!repeat) await recordDecision({ obj, action, from, to, outcome, trigger, reason, inputs, settings, error: extra.error });
         return { ok: outcome === 'done' || outcome === 'already', outcome, object_id: obj.id, repeat, ...extra };
     };
@@ -367,8 +380,9 @@ async function promote(objectId, ctx = {}) {
     const now = await model().getObject(obj.id);
     if (!now || await model().isHeld(obj.id) || now.lifecycle_status !== 'ready') {
         await vs.deleteObject('r2', key).catch(() => {});
+        const heldNow = !!now && now.lifecycle_status === 'ready';
         return await log('refused', `${why}; refused: the object was ${!now ? 'removed' : now.lifecycle_status !== 'ready' ? now.lifecycle_status : 'put under a hold'} during the copy (the copy was removed)`,
-            { error: 'changed during the copy' });
+            heldNow ? { error: 'held', held: true } : { error: 'changed during the copy' });
     }
     await db.getDb().tx(async () => {
         // A fresh row: its created_at is when the object entered R2 (the demotion's "in R2 at least that long").
@@ -651,6 +665,7 @@ function tally(out, r) {
     else if (r.outcome === 'done') out[r.action === 'demote' ? 'demoted' : 'promoted']++;
     else if (r.outcome === 'dry_run') out[r.action === 'demote' ? 'would_demote' : 'would_promote']++;
     else out[r.outcome] = (out[r.outcome] || 0) + 1;
+    if (!r.repeat && r.outcome === 'refused' && r.held) out.held++;      // of the refusals, those a hold made
     if (r.outcome === 'failed') out.errors.push({ object_id: r.object_id, action: r.action, error: r.error });
 }
 
@@ -699,7 +714,8 @@ async function sweepCandidates(settings, now) {
 
 /**
  * One pass over native objects. → { gate, demand_source, demand_fallback?, constraints: { promote_gate, refused: { provider, budget },
- * hot_usd_per_month: { <class>: { spend, projected, ceiling } } }, promoted, demoted, would_promote, would_demote, already, refused, failed,
+ * hot_usd_per_month: { <class>: { spend, projected, ceiling } } }, promoted, demoted, would_promote, would_demote, already, refused, held (of
+ * the refusals, those a hold made), failed,
  * repeats, skipped_backoff, candidates: { promote, demote }, rotated, errors, headroom? (MEDIA_HEADROOM_CMD on), deferred_promotions? }
  */
 async function runSweep({ trigger = 'sweep', now = Date.now() } = {}) {
@@ -708,7 +724,7 @@ async function runSweep({ trigger = 'sweep', now = Date.now() } = {}) {
     sweepState.running = true;
     try {
         const settings = policy.settings();
-        const out = { gate: !!settings.active, promoted: 0, demoted: 0, would_promote: 0, would_demote: 0, already: 0, refused: 0, failed: 0,
+        const out = { gate: !!settings.active, promoted: 0, demoted: 0, would_promote: 0, would_demote: 0, already: 0, refused: 0, held: 0, failed: 0,
             repeats: 0, skipped_backoff: 0, candidates: { promote: 0, demote: 0 }, rotated: await popularity.rotate({ now }), errors: [] };
 
         const picked = await sweepCandidates(settings, now);
@@ -839,6 +855,44 @@ async function counts24h(appId = null) {
     return out;
 }
 
+/**
+ * The last day's decisions as receipts, by action (appId narrows them): { promote: { decided, applied, already, held,
+ * refused, failed }, demote: {…}, backoff: { promote, demote, objects: [{ object_id, app_id, action, failed_at,
+ * retry_after, error }] } }. backoff is now, not 24 hours: the objects whose move is still open (a ready object not
+ * yet in R2, an R2 copy still on record) and failed within FAILED_BACKOFF_H hours (as inBackoff reads it), so the
+ * sweep skips them, newest failure first, at most `limit` listed.
+ */
+async function receipts24h({ appId = null, limit = 20 } = {}) {
+    const empty = () => Object.fromEntries(RECEIPTS.map((k) => [k, 0]));
+    const out = { promote: empty(), demote: empty(), backoff: { promote: 0, demote: 0, objects: [] } };
+    const scope = appId ? ' AND app_id = ?' : '';
+    for (const r of await db.all(`SELECT action, outcome, (outcome = 'refused' AND COALESCE(error, '') = 'held') AS held, COUNT(*) AS n
+                            FROM media_object_tier_decisions WHERE decided_at >= ov_now_iso('-1 day')${scope} GROUP BY 1, 2, 3`, appId ? [appId] : [])) {
+        const k = r.held ? 'held' : RECEIPT_OF[r.outcome];
+        if (out[r.action] && k) out[r.action][k] += Number(r.n) || 0;
+    }
+    // Only a move still open waits: a promotion of a ready native object with no R2 copy yet, a demotion of an R2
+    // copy still on record. A deleted object, or a move made since (manually or by the next try), retries nothing.
+    const waiting = await db.all(`SELECT d.object_id, MAX(d.app_id) AS app_id, d.action, MAX(d.decided_at) AS failed_at, MAX(d.id) AS last_id
+                            FROM media_object_tier_decisions d JOIN media_objects o ON o.id = d.object_id
+                            WHERE d.outcome = 'failed' AND d.decided_at >= ov_now_iso(?)${appId ? ' AND d.app_id = ?' : ''}
+                              AND ((d.action = 'promote' AND o.lifecycle_status = 'ready' AND o.legacy_ref IS NULL
+                                    AND NOT EXISTS (SELECT 1 FROM media_locations l WHERE l.object_id = o.id AND l.provider = 'r2' AND l.state = 'present'))
+                                OR (d.action = 'demote' AND EXISTS (SELECT 1 FROM media_locations l WHERE l.object_id = o.id AND l.provider = 'r2')))
+                            GROUP BY d.object_id, d.action ORDER BY failed_at DESC, last_id DESC`, [`-${FAILED_BACKOFF_H} hours`, ...(appId ? [appId] : [])]);
+    const n = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 50);
+    for (const w of waiting) {
+        if (out.backoff[w.action] === undefined) continue;
+        out.backoff[w.action]++;
+        if (out.backoff.objects.length >= n) continue;
+        const e = await db.get('SELECT error FROM media_object_tier_decisions WHERE id = ?', [w.last_id]);
+        const at = msOf(w.failed_at);
+        out.backoff.objects.push({ object_id: w.object_id, app_id: w.app_id || null, action: w.action, failed_at: w.failed_at,
+            retry_after: Number.isFinite(at) ? new Date(at + FAILED_BACKOFF_H * 36e5).toISOString() : null, error: e && e.error ? String(e.error).slice(0, 300) : null });
+    }
+    return out;
+}
+
 /** A page of decisions, newest first: { decisions, next_before_id }. */
 async function listDecisions({ appId = null, objectId = null, action = null, outcome = null, beforeId = null, limit = 50 } = {}) {
     const conds = ['1 = 1'], params = [];
@@ -869,20 +923,21 @@ async function report({ appId = null, limit = 20 } = {}) {
         r2_copies: { count: r2.n, bytes: r2.b },
         eligible_to_promote: eligible,
         decisions_24h: await counts24h(appId),
+        receipts_24h: await receipts24h({ appId, limit: n }),
         recent: (await listDecisions({ appId, limit: n })).decisions.map((d) => ({ id: d.id, decided_at: d.decided_at, app_id: d.app_id, object_id: d.object_id,
             action: d.action, outcome: d.outcome, trigger: d.trigger, reason: String(d.reason || '').slice(0, 300), error: d.error ? String(d.error).slice(0, 300) : null })),
         sweep: {
             last_run_at: sweepState.lastRunAt ? new Date(sweepState.lastRunAt).toISOString() : null,
             last_result: last ? { gate: last.gate, promoted: last.promoted, demoted: last.demoted, would_promote: last.would_promote, would_demote: last.would_demote,
-                refused: last.refused, failed: last.failed, deferred_promotions: last.deferred_promotions || 0, headroom: last.headroom || null,
+                refused: last.refused, held: last.held || 0, skipped_backoff: last.skipped_backoff || 0, failed: last.failed, deferred_promotions: last.deferred_promotions || 0, headroom: last.headroom || null,
                 error: last.error || null } : null,
         },
     };
 }
 
 module.exports = {
-    FAILED_BACKOFF_H, OUTCOMES, hotSpend, hotUsdPerMonth,
+    FAILED_BACKOFF_H, OUTCOMES, RECEIPTS, hotSpend, hotUsdPerMonth,
     runSweep, promote, demote, candidates, promotionCandidates, demotionCandidates,
     canonicalUnverified, confirmCanonical, r2KeyFor,
-    counts24h, listDecisions, decisionPublic, report,
+    counts24h, receipts24h, listDecisions, decisionPublic, report,
 };
