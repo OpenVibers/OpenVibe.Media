@@ -111,6 +111,19 @@ const path = require('path');
     assert.deepStrictEqual(order, [hasSprite, newer, later], 'a request and a new object first, then the backfill');
     console.log('✅ the claim takes live and new work before the backfill, even work queued after it');
 
+    // ── While somebody records (main's heavy wait, waitedS): only a job that has waited its hour goes, and among
+    // those the backfill is still last; a fresh job is not taken at all, not even ahead of a waited backfill. ──
+    const sp = { frames: 100, columns: 10, tile_width: 160 };
+    const waitedBackfill = (await queue.enqueue({ appId: 'live', type: 'object.sprite', objectId: oldA, params: sp, createdBy: 'system:enrich-backfill' })).job.id;
+    const waitedUser = (await queue.enqueue({ appId: 'live', type: 'object.sprite', objectId: oldB, params: sp, createdBy: 'user:6' })).job.id;
+    const freshUser = (await queue.enqueue({ appId: 'live', type: 'object.sprite', objectId: fresh, params: sp, createdBy: 'user:7' })).job.id;
+    await db.run(`UPDATE media_jobs SET created_at = datetime('now', '-61 minutes') WHERE id IN (?, ?)`, [waitedBackfill, waitedUser]);
+    const held1 = [];
+    for (let job; (job = await queue.claim(['object.sprite'], { leaseS: 30, waitedS: 3600 }));) held1.push(job.id);
+    assert.deepStrictEqual(held1, [waitedUser, waitedBackfill], 'waited work first, then the waited backfill; the fresh job waits');
+    assert.strictEqual((await queue.get(freshUser)).status, 'queued');
+    console.log('✅ while recording, the hour wait still holds and the backfill still goes last');
+
     console.log('All enrichment backfill tests passed');
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });
