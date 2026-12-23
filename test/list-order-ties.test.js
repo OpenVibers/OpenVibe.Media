@@ -20,6 +20,9 @@ const assert = require('assert');
             assert.deepStrictEqual(seen, want, `${order}, ${limit} a page: every clip once, in one order`);
         }
     }
+    for (let i = 1; i <= 5; i++) await db.run(`INSERT INTO files (key, app_id, created_at) VALUES (?, 'live', '2026-12-23 11:20:05')`, [`file-${i}`]);
+    const files = [...await db.listFiles('live', { limit: 3, offset: 0 }), ...await db.listFiles('live', { limit: 3, offset: 3 })].map((f) => f.key);
+    assert.deepStrictEqual(files, ['file-5', 'file-4', 'file-3', 'file-2', 'file-1'], 'files have a key, not an id');
     console.log('list order ties: all checks passed');
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

@@ -149,7 +149,7 @@ async function fetchTab(tab, page) {
         };
         case 'files': return {
             total: (await db.get(`SELECT COUNT(*) c FROM files WHERE ${F_WHERE}`)).c,
-            cards: (await db.all(`SELECT * FROM files WHERE ${F_WHERE} ${L}`)).map(fileCard),
+            cards: (await db.all(`SELECT * FROM files WHERE ${F_WHERE} ORDER BY created_at DESC, key DESC LIMIT ${PAGE_SIZE} OFFSET ${off}`)).map(fileCard),
         };
         case 'emotes': return {
             total: (await db.get("SELECT COUNT(*) c FROM assets WHERE kind = 'emote'")).c,

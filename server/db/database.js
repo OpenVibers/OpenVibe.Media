@@ -289,7 +289,7 @@ async function getVodById(id, appId = null) {
 // Sort orders shared by the vod/clip lists (inherited query shapes). The
 // predecessor's 'peak_viewers' needed a streams join that lives in the owning
 // app now — view_count is the closest popularity proxy here.
-// Every order ends in the id: rows made in the same second have no order of their own, so two pages of one
+// Every order ends in the id (a file's key): rows made in the same second have no order of their own, so two pages of one
 // list could show a clip twice and leave another out.
 const LIST_ORDERS = {
     newest: 'created_at DESC, id DESC',
@@ -621,7 +621,7 @@ async function countAssets(appId, { kind = null } = {}) {
 async function deleteAsset(id) { return await run('DELETE FROM assets WHERE id = ?', [id]); }
 
 async function listFiles(appId, { limit = 100, offset = 0 } = {}) {
-    return await all('SELECT * FROM files WHERE app_id = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?', [appId, limit, offset]);
+    return await all('SELECT * FROM files WHERE app_id = ? ORDER BY created_at DESC, key DESC LIMIT ? OFFSET ?', [appId, limit, offset]);
 }
 
 // The object is marked deleted by trg_files_object_deleted in the same statement.
