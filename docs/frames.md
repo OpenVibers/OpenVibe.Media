@@ -62,7 +62,9 @@ token.invalid`, and anyone who is not the owner gets `404`, also on public objec
 `asset` object: private, in the source's tenant and namespace, owned like the source, with a `derived_from`
 relationship and a variant row, so it is deleted with its source (migration `0013`) and restored with it. It counts
 against the storage quota (`413 media.quota.exceeded`). Keeping the same time and shape again answers `200` with the
-object already kept; a new one answers `201`.
+object already kept; a new one answers `201`. The source is read again under its row lock in the transaction that
+writes the kept frame: a source deleted, hidden by review or given to another owner while the keep waited answers `404`
+and keeps nothing.
 
 ```json
 { "schema": "media.frame-kept@1", "object_id": "med_01JFB…", "source_id": "med_01JFA…", "at_ms": 812300,

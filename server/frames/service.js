@@ -1143,6 +1143,15 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                     const app = await database.getApp(current.app_id);
                     if (!app) throw frameError(503, 'frames.unavailable', 'There is no room to keep this frame now');
                     const over = await require('../objects/namespaces').checkQuota(app, current.namespace || database.rootNamespace(app), { bytes: cp.size, objects: 1 });
+                    // The source again, under its row lock (after the quota lock, the order uploads use): a delete, a
+                    // moderation decision or an ownership change that committed while this keep waited gets no kept
+                    // frame. The deletion trigger (0013) only follows deletes that come after the kept row exists, and
+                    // the row is written with the owner and namespace read before the wait.
+                    const row = await database.get('SELECT * FROM media_objects WHERE id = ? FOR UPDATE', [current.id]);
+                    if (!row || row.app_id !== current.app_id || row.namespace !== current.namespace
+                        || row.owner_subject !== current.owner_subject || row.owner_app !== current.owner_app
+                        || String(row.owner_user_id ?? '') !== String(current.owner_user_id ?? '')
+                        || !objectAccess.owns(row, principal) || !await objectAccess.allow({ object: row, principal })) throw notFound();
                     if (over) throw frameError(413, 'media.quota.exceeded', 'The storage quota would be exceeded');
                     const already = await keptNow();
                     if (already) throw Object.assign(new Error('Already kept'), { keptId: already.id });
