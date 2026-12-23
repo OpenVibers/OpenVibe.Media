@@ -17,9 +17,12 @@
  * proposes it twice and an owner's "no" stands (after a withdrawal, demand that comes back proposes it again, under
  * oversize:<object id>:<type>:<withdrawals>). An object with a split on record (proposed, queued, running, done,
  * failed or refused by the owner, from either scan or a person) gets none, nor a remux while one is on record; a
- * proposal the system withdrew does not count, and a remux done does not stop a split. An open proposal of this
- * scan whose object no longer qualifies (demand gone, shrunk, deleted, promoted) is withdrawn, unless the candidate
- * list was cut at the limit (MAX_PROPOSALS).
+ * proposal the system withdrew does not count, and a remux done does not stop a split. The check is made again under
+ * the tenant's enqueue lock (queue.enqueue `unless`), so this scan and the invariant scan running at once never both
+ * propose. An open proposal of this scan whose object no longer qualifies (demand gone, shrunk, deleted, promoted),
+ * or a remux whose object now has a known length (the split replaces it), is withdrawn, unless the candidate list
+ * was cut at the limit (MAX_PROPOSALS). A withdrawal takes back only a proposal still waiting: one the owner
+ * approved meanwhile stands (queue.withdraw).
  *
  * Not scheduled: an operator queues it (POST /api/v2/:app/jobs, or scripts/media-jobs.js oversize).
  *
@@ -88,15 +91,16 @@ async function scanTenant(appId, { dryRun = false, scanJobId = null, now = Date.
         { now, appId, limit, excludeSandbox: true });
     const out = { bound_bytes: bound, candidates: rows.length, proposed: 0, already_proposed: 0, has_work: 0, cannot_split: 0, withdrawn: 0,
         by_type: {}, truncated: rows.length >= limit, dry_run: dryRun, proposals: [] };
-    const qualifying = new Set();
+    const qualifying = new Map();          // object id -> the type planned for it now (null: no split under the bound)
     for (const r of rows) {
-        qualifying.add(r.id);
         const plan = planFor(r, bound, { unique_viewers_7d: Number(r.unique_viewers_7d) || 0, days_viewed_7d: r.days_viewed_7d, last_viewed_day: r.last_viewed_day });
+        qualifying.set(r.id, plan.type);
         if (!plan.type) { out.cannot_split++; continue; }
         out.by_type[plan.type] = (out.by_type[plan.type] || 0) + 1;
+        const mine = (prior) => prior.status === 'proposed' && String(prior.created_by || '').startsWith(SYSTEM);
         const prior = await existingWork(appId, r.id, plan.type);
         if (prior) {
-            if (prior.status === 'proposed' && String(prior.created_by || '').startsWith(SYSTEM)) out.already_proposed++; else out.has_work++;
+            if (mine(prior)) out.already_proposed++; else out.has_work++;
             continue;
         }
         // A proposal this scan withdrew keeps its key: demand that comes back gets a new one (oversize:<id>:<type>:<n>).
@@ -109,21 +113,30 @@ async function scanTenant(appId, { dryRun = false, scanJobId = null, now = Date.
             continue;
         }
         try {
+            // Checked again under the tenant's enqueue lock: work another scan or a person put on record since the check above.
             const q = await queue.enqueue({ appId, type: plan.type, objectId: r.id, params: plan.params, status: 'proposed',
-                idempotencyKey: key, createdBy: scanJobId ? `${SYSTEM}:${scanJobId}` : SYSTEM });
-            if (q.created) out.proposed++; else out.already_proposed++;
+                idempotencyKey: key, createdBy: scanJobId ? `${SYSTEM}:${scanJobId}` : SYSTEM,
+                unless: async () => await existingWork(appId, r.id, plan.type) });
+            if (q.created) out.proposed++;
+            else if (q.blocked && !mine(q.job)) out.has_work++;
+            else out.already_proposed++;
         } catch (err) {
             if (err.code !== 'media.job.idempotency_conflict') throw err;
             out.already_proposed++;            // proposed before with other numbers: that proposal (and the owner's decision on it) stands
         }
     }
     if (!out.truncated) {
-        const open = await db.all(`SELECT id, object_id FROM media_jobs WHERE app_id = ? AND status = 'proposed' AND created_by LIKE ?`, [appId, `${SYSTEM}%`]);
+        const open = await db.all(`SELECT id, object_id, job_type FROM media_jobs WHERE app_id = ? AND status = 'proposed' AND created_by LIKE ?`, [appId, `${SYSTEM}%`]);
         for (const p of open) {
-            if (qualifying.has(p.object_id)) continue;
+            const planned = qualifying.has(p.object_id) ? qualifying.get(p.object_id) : undefined;
+            // Kept: the object still qualifies and the plan is the same (or none can be made now).
+            const replaced = p.job_type === 'object.remux' && planned === 'object.split';
+            if (planned !== undefined && !replaced) continue;
             if (dryRun) { out.withdrawn++; continue; }
-            const c = await queue.cancel(p.id, { by: SYSTEM, reason: 'the object is no longer in demand over promoteMaxSizeMb' });
-            if (c && c.job && c.job.status === 'cancelled') out.withdrawn++;
+            // Only while it is still a proposal: an owner who approved it meanwhile keeps the work.
+            const w = await queue.withdraw(p.id, { by: SYSTEM, reason: replaced ? 'the length is known now: a split is proposed instead'
+                : 'the object is no longer in demand over promoteMaxSizeMb' });
+            if (w && w.status === 'cancelled') out.withdrawn++;
         }
     }
     if (!dryRun) delete out.proposals;

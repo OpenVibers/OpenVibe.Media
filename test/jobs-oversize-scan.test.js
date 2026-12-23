@@ -5,7 +5,8 @@
 // unknown). Proposals wait for the owner: nothing runs, nothing is promoted, the gate stays off. A second scan
 // proposes nothing twice, an owner's "no" stands, a moot proposal is withdrawn (and proposed again when demand comes
 // back), a cut list withdraws nothing, a policy that is not loaded is an error (never the defaults), and the
-// invariant scan does not propose the same split a second time.
+// invariant scan does not propose the same split a second time, not even when both scans run at once. A withdrawal
+// never takes back a proposal the owner approved meanwhile, and a remux gives way to the split once the length is known.
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -130,7 +131,57 @@ const path = require('path');
     assert.deepStrictEqual((await jobsOf(plain)).map((j) => [j.job_type, j.created_by]), [['object.split', 'system:invariant.scan']]);
     console.log('✅ the invariant scan proposes no second split for an object the oversize scan already proposed; others as before');
 
-    // ── 7. A policy that is not loaded is an error, never the defaults ──
+    // ── 7. Changed while it waited: an owner who approves while a scan withdraws keeps the work (both scans) ──
+    const approvedDuringWithdrawal = async (scan, jobId) => {
+        const all = db.all;
+        db.all = async (sql, args) => {            // the owner approves right after the scan read its open proposals
+            const rows = await all(sql, args);
+            if (/status = 'proposed' AND created_by I?LIKE/.test(sql) && rows.some((r) => r.id === jobId)) await queue.approve(jobId, { by: 'app:live' });
+            return rows;
+        };
+        try { await scan(); } finally { db.all = all; }
+        return await queue.get(jobId);
+    };
+    const fading = await add({ size: 3 * MB, duration: 60 }); await views(fading, steady);
+    await oversize.scanTenant('live');
+    const [fp] = await jobsOf(fading);
+    await db.run('DELETE FROM media_object_views_daily WHERE object_id = ?', [fading]);
+    const kept = await approvedDuringWithdrawal(() => oversize.scanTenant('live'), fp.id);
+    assert.deepStrictEqual([kept.status, kept.decided_by], ['queued', 'app:live'], 'the oversize scan does not take back an approved split');
+    const [ip] = await jobsOf(plain);
+    await model.updateObject(plain, { visibility: 'private' });
+    const keptInv = await approvedDuringWithdrawal(() => invariantScan.scanTenant('live'), ip.id);
+    assert.deepStrictEqual([keptInv.status, keptInv.decided_by], ['queued', 'app:live'], 'the invariant scan does not take back an approved split');
+    console.log('✅ a proposal the owner approves while a scan withdraws it stays approved (oversize and invariant scans)');
+
+    // ── 8. Both scans at once on an object that is public, too big and in demand: one split, not two ──
+    const both2 = await add({ size: 3 * MB, duration: 60, visibility: 'public' }); await views(both2, steady);
+    // Each scan has checked for work on record and found none before either writes: they meet here, then enqueue.
+    const enqueue = queue.enqueue;
+    let arrived = 0, release;
+    const met = new Promise((resolve) => { release = resolve; });
+    queue.enqueue = async (args) => {
+        if (args.objectId === both2) { if (++arrived === 2) release(); await met; }
+        return await enqueue(args);
+    };
+    const [ri, ro] = await Promise.all([invariantScan.scanTenant('live'), oversize.scanTenant('live')]).finally(() => { queue.enqueue = enqueue; });
+    assert.strictEqual(arrived, 2, 'both scans reached the write');
+    const splits = (await jobsOf(both2)).filter((j) => j.job_type === 'object.split' && j.status !== 'cancelled');
+    assert.strictEqual(splits.length, 1, `one split proposal: ${JSON.stringify(splits.map((j) => j.created_by))}`);
+    assert.strictEqual(ri.has_work + ro.has_work >= 1, true, JSON.stringify([ri, ro]));
+    console.log('✅ the invariant and oversize scans at once propose one split for an object both would split');
+
+    // ── 9. A remux proposed while the length was unknown is withdrawn when the split replaces it ──
+    const unknown = await add({ size: 3 * MB }); await views(unknown, steady);
+    await oversize.scanTenant('live');
+    assert.deepStrictEqual((await jobsOf(unknown)).map((j) => [j.job_type, j.status]), [['object.remux', 'proposed']]);
+    await model.updateObject(unknown, { metadata: { filename: 'x.mp4', duration_seconds: 60 } });
+    const r9 = await oversize.scanTenant('live');
+    assert.deepStrictEqual((await jobsOf(unknown)).map((j) => [j.job_type, j.status, j.decided_by]),
+        [['object.remux', 'cancelled', 'system:oversize.scan'], ['object.split', 'proposed', null]], JSON.stringify(r9));
+    console.log('✅ a remux proposal is withdrawn once the length is known and the split is proposed');
+
+    // ── 10. A policy that is not loaded is an error, never the defaults ──
     policy._reset();
     await assert.rejects(oversize.scanTenant('live'), /not loaded/);
     assert.ok(oversize.planFor({ kind: 'file', mime_type: 'application/pdf', size_bytes: 3 * MB }, MB).type === null);

@@ -14,8 +14,10 @@
  * is split, remuxed, re-encoded or made private automatically. Idempotency key
  * invariant:<object id>:<type>, so a later scan never proposes the same thing twice and an owner's
  * "no" (cancelled) stands. An object with the same work open or done from someone else (a person, or
- * ./oversize-scan.js's proposal for promotion) gets none (has_work). A proposal whose object stopped
- * violating (made private, deleted, shrunk) is withdrawn (cancelled by system:invariant.scan).
+ * ./oversize-scan.js's proposal for promotion) gets none (has_work), checked again under the tenant's enqueue
+ * lock so the two scans at once never both propose. A proposal whose object stopped violating (made private,
+ * deleted, shrunk) is withdrawn (cancelled by system:invariant.scan) while it still waits: one the owner approved
+ * meanwhile stands.
  *
  *   result { thresholds, counts, violations, proposed, already_proposed, has_work, withdrawn, by_type }
  */
@@ -69,8 +71,11 @@ async function scanTenant(appId, { dryRun = false, scanJobId = null } = {}) {
         out.by_type[plan.type] = (out.by_type[plan.type] || 0) + 1;
         const key = proposalKey(obj.id, plan.type);
         // The same work, open or done, from someone else (a person, or the oversize scan's promotion proposal): not twice.
-        const other = await require('./oversize-scan').existingWork(appId, obj.id, plan.type, { statuses: ['proposed', 'queued', 'running', 'succeeded'] });
-        if (other && !String(other.created_by || '').startsWith(SYSTEM)) { out.has_work++; continue; }
+        const otherWork = async () => {
+            const w = await require('./oversize-scan').existingWork(appId, obj.id, plan.type, { statuses: ['proposed', 'queued', 'running', 'succeeded'] });
+            return w && !String(w.created_by || '').startsWith(SYSTEM) ? w : null;
+        };
+        if (await otherWork()) { out.has_work++; continue; }
         if (dryRun) {
             const prior = await db.get('SELECT id, status FROM media_jobs WHERE app_id = ? AND idempotency_key = ?', [appId, key]);
             if (prior) out.already_proposed++; else out.proposed++;
@@ -81,8 +86,9 @@ async function scanTenant(appId, { dryRun = false, scanJobId = null } = {}) {
             const r = await queue.enqueue({
                 appId, type: plan.type, objectId: obj.id, params: plan.params, status: 'proposed',
                 idempotencyKey: key, createdBy: scanJobId ? `${SYSTEM}:${scanJobId}` : SYSTEM,
+                unless: otherWork,           // again under the tenant's enqueue lock: the oversize scan may be proposing it right now
             });
-            if (r.created) out.proposed++; else out.already_proposed++;
+            if (r.created) out.proposed++; else if (r.blocked) out.has_work++; else out.already_proposed++;
         } catch (err) {
             if (err.code !== 'media.job.idempotency_conflict') throw err;
             out.already_proposed++;             // proposed before with other numbers: the earlier proposal (and any decision on it) stands
@@ -93,8 +99,9 @@ async function scanTenant(appId, { dryRun = false, scanJobId = null } = {}) {
     for (const p of open) {
         if (violating.has(p.object_id)) continue;
         if (dryRun) { out.withdrawn++; continue; }
-        const r = await queue.cancel(p.id, { by: SYSTEM, reason: 'the object no longer breaks the public size policy' });
-        if (r && r.job && r.job.status === 'cancelled') out.withdrawn++;
+        // Only while it is still a proposal: an owner who approved it meanwhile keeps the work.
+        const w = await queue.withdraw(p.id, { by: SYSTEM, reason: 'the object no longer breaks the public size policy' });
+        if (w && w.status === 'cancelled') out.withdrawn++;
     }
     if (!dryRun) delete out.proposals;
     return out;

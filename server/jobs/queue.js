@@ -240,13 +240,16 @@ function holder(opts, action, id) {
 
 /**
  * enqueue({ appId, type, objectId, params, status: 'queued'|'proposed', idempotencyKey, dedupeActive,
- *           createdBy, ownerUserId, maxAttempts, runAfterS })
- *   -> { job, created, replayed, deduped }
+ *           createdBy, ownerUserId, maxAttempts, runAfterS, unless })
+ *   -> { job, created, replayed, deduped, blocked }
+ * `unless`: an async check run under the tenant's enqueue lock, after the key: a row it returns means the work is
+ * already on record, so nothing is written ({ job: that row, created: false, blocked: true }). A scan checks again
+ * there, so two scans at once cannot both find "nothing on record" and both propose.
  * Throws JobError: media.job.unknown_type, media.job.idempotency_conflict (409), media.job.too_many (429).
  * `params` must already be validated (routes.js / the validator do that through the type's validate()).
  */
 async function enqueue({ appId, type, objectId = null, params = {}, status = 'queued', idempotencyKey = null, dedupeActive = false,
-    createdBy = null, ownerUserId = null, maxAttempts = null, runAfterS = 0 }) {
+    createdBy = null, ownerUserId = null, maxAttempts = null, runAfterS = 0, unless = null }) {
     const spec = typeSpec(type);
     if (!spec) throw new JobError('media.job.unknown_type', `Unknown job type ${type}`, { status: 400, permanent: true });
     if (!['queued', 'proposed'].includes(status)) throw new Error(`a job starts queued or proposed, not ${status}`);
@@ -267,6 +270,10 @@ async function enqueue({ appId, type, objectId = null, params = {}, status = 'qu
                 out = { job: prior, created: false, replayed: true, deduped: false };
                 return;
             }
+        }
+        if (unless) {
+            const there = await unless();
+            if (there) { out = { job: there, created: false, replayed: false, deduped: false, blocked: true }; return; }
         }
         if (dedupeActive) {
             const same = await db.get(`SELECT * FROM media_jobs WHERE app_id = ? AND job_type = ? AND request_hash = ? AND status IN ('queued', 'running')
@@ -304,6 +311,17 @@ async function enqueue({ appId, type, objectId = null, params = {}, status = 'qu
 /** proposed -> queued. Returns the job, or null when it is not a proposal (any more). */
 async function approve(id, { by = null } = {}) {
     return await commit(id, 'queued', async () => await update(id, 'proposed', "status = 'queued', decided_by = ?, decided_at = ov_now(), run_after = NULL", [by]));
+}
+
+/**
+ * A proposal taken back by the system that made it: proposed -> cancelled, and only while it is still a proposal.
+ * Returns the job, or null when it is not a proposal any more (the owner approved it, it runs, it was decided): the
+ * owner's decision stands, where cancel() would take back an approved or running job too.
+ */
+async function withdraw(id, { by = null, reason = null } = {}) {
+    return await commit(id, 'cancelled', async () => await update(id, 'proposed',
+        `status = 'cancelled', finished_at = ov_now(), decided_by = ?, decided_at = ov_now(),
+         error = COALESCE(?::text, error), error_code = CASE WHEN ?::text IS NULL THEN error_code ELSE 'cancelled' END`, [by, reason, reason]));
 }
 
 /**
@@ -506,6 +524,6 @@ module.exports = {
     STATUSES, FINISHED, ACTIVE, MAX_ACTIVE_PER_TENANT, SYSTEM_APP, JobError, bus,
     register, typeSpec, typeNames, typesInLane, requestHash, parseJson,
     get, getForApp, jobPublic, jobEvent, list, counts,
-    enqueue, approve, cancel,
+    enqueue, approve, cancel, withdraw,
     claim, renew, saveCheckpoint, succeed, fail, markCancelled, recoverInterrupted, waitFor, prune, staleStats,
 };
