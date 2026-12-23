@@ -11,7 +11,8 @@
  *                            ?async=1 answers 202 { job } without waiting.
  *                            A finished item whose picture is on disk answers
  *                            it ({ url, current: true }) with no job; ?force=1
- *                            makes a new one anyway.
+ *                            makes a new one anyway. One whose file could not
+ *                            be read just now keeps it too ({ unverified: true }).
  *   kind = 'live'|'stream' → upload only; stored under a stable per-app/id
  *                            filename so the URL survives refreshes.
  *
@@ -102,7 +103,12 @@ router.post('/:kind/:id', tenantAuth({ verb: 'write', allowUser: true }), upload
         // and ?force=1 remakes one on purpose.
         const force = ['1', 'true'].includes(String(req.query.force || ''));
         const recording = kind === 'vod' && (row.is_recording === true || Number(row.is_recording) === 1);
-        if (!force && !recording && thumbService.hasPicture(row.thumbnail_url)) return res.json({ url: row.thumbnail_url, current: true });
+        // A picture whose file could not be read just now (an I/O error, not a missing file) is kept too: a failed read
+        // is no proof it is gone, and remaking it would delete the file every page still names.
+        const picture = row.thumbnail_url ? thumbService.pictureState(row.thumbnail_url) : 'absent';
+        if (!force && !recording && picture !== 'absent') {
+            return res.json(picture === 'present' ? { url: row.thumbnail_url, current: true } : { url: row.thumbnail_url, current: true, unverified: true });
+        }
         // Generate from the media file (local or presigned remote) as a thumbnail.regenerate job.
         const queue = require('../jobs/queue');
         const worker = require('../jobs/worker');

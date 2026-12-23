@@ -16,7 +16,7 @@ the same way. `GET /v1/audio-events/:objectId` uses the same access, source rech
 transcript document and returns only its `sound_events`. Translations read the stored caption track OpenVibe.AI holds
 for that canonical object and target language (AI's `/v1/audio/captions`); `:lang` is an Intl-canonical language tag
 such as `es`, `pt-BR` or `zh-Hant-TW` (an invalid tag is `400 input.invalid`), a missing track or inaccessible object
-is the same `404 resource.not_found`, and an unavailable or authorization-refusing AI source is `503 transcript.unavailable` (never a missing track). The
+is the same `404 resource.not_found`, and an unavailable or authorization-refusing AI source is `503 transcript.unavailable` (never a missing track). Operational database or sharing-store failures are retryable `503 transcript.unavailable`, never a fabricated 404; 404 is reserved for confirmed missing, withdrawn or stale content. The
 response is normalized to the transcript document's milliseconds and target-language `text` (with the original
 `source_text` when it differs). Access uses the same canonical object policy, current sharing decision, exact clip or
 recording source plan and post-read revalidation as `GET /v1/transcripts/:objectId`, and responses are
@@ -49,7 +49,8 @@ captions, never stored audio descriptions or another caller.
   `GET /v1/transcripts/:objectId` keeps that same verified viewer context on the private service path. AI uses the
   generic object-access decision for screenshots, frames and transcription alike.
 - **Unavailable source:** `503` with problem code `transcript.unavailable`; a missing or unreadable object is `404
-  resource.not_found`. Responses carry `Cache-Control: private, no-store`.
+  resource.not_found`. The stored translation answer is bounded at 4 MiB and 10000 segments, so an oversized AI response
+  is an unavailable source rather than a full read or segment iteration. Responses carry `Cache-Control: private, no-store`.
 - **Disable:** set `MEDIA_TRANSCRIPT_API_ENABLED=0`; restore-drill instances never mount the routes.
 
 ## Durable transcript indexing (media brain §4, item 169)

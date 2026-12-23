@@ -3,7 +3,8 @@
 // media.cost_tiers. A decimal GB-month price for exactly 1e9 bytes is exactly one GB-month.
 // The sweep's per-class cap compares exact aggregate tariff units (bytes × decimal price against
 // ceiling × GB), so an exact fit promotes instead of landing at $0.15000000000000002; below, at and
-// above the cap are checked through live promotions and a demotion, including a zero ceiling.
+// above the cap are checked through live promotions and a demotion, including a zero ceiling. An identical
+// rerun of the sweep changes neither the class spend nor the number of logged decisions.
 const assert = require('assert');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -159,6 +160,19 @@ const costTiers = require('../server/placement/cost-tiers');
         assert.deepStrictEqual([dAbove.action, dAbove.outcome], ['promote', 'refused']);
         assert.match(dAbove.reason, /maxHotUsdPerMonth \$0\.00015/);
         assert.strictEqual(s.constraints.hot_usd_per_month.download.spend, cap);
+
+        // An identical rerun with nothing changed: the class spend stays exactly the cap (the copies already in R2 are
+        // not counted twice), nothing moves, and the repeated refusal is not logged again.
+        const decisionCount = async () => Number((await db.get('SELECT COUNT(*) AS n FROM media_object_tier_decisions')).n);
+        const hotBefore = s.constraints.hot_usd_per_month.download;
+        const decisionsBefore = await decisionCount();
+        const rerun = await tiering.runSweep();
+        assert.deepStrictEqual(rerun.constraints.hot_usd_per_month.download, hotBefore, 'a rerun leaves the class spend, projection and ceiling as they were');
+        assert.strictEqual(rerun.constraints.hot_usd_per_month.download.spend, cap, 'a rerun does not double count the class spend');
+        assert.strictEqual(await decisionCount(), decisionsBefore, 'a rerun logs no new decision');
+        assert.deepStrictEqual([rerun.promoted, rerun.demoted, rerun.failed], [0, 0, 0], 'a rerun moves nothing');
+        assert.ok(!await r2Row(above.id), 'the copy above the cap is still refused on the rerun');
+        assert.strictEqual(bucket.size, 3, 'the rerun put nothing more in R2');
 
         // A demotion frees its exact bytes; a 20,000-byte copy then lands exactly at the cap again and promotes.
         await db.run('DELETE FROM media_object_views_daily WHERE object_id IN (?, ?)', [under.id, above.id]);
