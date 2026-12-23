@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **A recording whose chunk segment did not merge is retried, not published short (2026-12-22).** Finalize noted
+  `merge_failed` and still made the recording ready from the base file alone, so the tail was missing and no retry ran.
+  Now it stays `needs_review` and hidden at the duration measured from what merged (never the wall clock), the
+  segments stay on the disk, and `vod.finalize` merges again with backoff; once the merge works the recording is ready
+  at its full measured length and the quarantine lifts. An empty base file with a segment still waiting is no longer
+  deleted as zero-byte. A segment that merges on finalize's second try is no longer flagged.
+
 - **MPEG-TS (JSMPEG) streams can be recorded (2026-12-22).** A JSMPEG stream had no VOD, no clips and no transcript,
   because Media had no MPEG-TS ingest. `POST /api/v1/:app/vods/:id/ingest/mpegts { url, audio_url? }` answers 202 like
   `/ingest/rtmp`. Media GETs the allow-listed `http://` source itself (`MEDIA_MPEGTS_PULL_ALLOW`, default
