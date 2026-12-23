@@ -5,7 +5,7 @@ podcast". Media keeps the recipe, renders it on request and caches the file, so 
 and nothing is destroyed: the sources are only read.
 
 Code: `server/sounds/recipe.js` (validate, arithmetic, cache key), `server/sounds/render.js` (recipe → one ffmpeg
-graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/routes.js` (HTTP), `migrations/0049_sounds.sql`.
+graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/routes.js` (HTTP), `migrations/0050_sounds.sql`.
 
 ## The recipe (`media.sound-recipe@1`)
 
@@ -78,7 +78,7 @@ visible as each source, and lowering a source lowers every sound that quotes it 
 read of `/s/:snd/audio` each source is checked again for that viewer, and any failure answers 404, the same as a
 missing id. Sandbox tenants have no public URL (`url`/`audio_url` are null) and `/s/` answers 404.
 
-**Deletion.** Deleting any source deletes the renders (trigger 0013) and marks the sound `deleted` (trigger 0049).
+**Deletion.** Deleting any source deletes the renders (trigger 0013) and marks the sound `deleted` (trigger 0050).
 Restoring brings both back once every source of the sound is ready again.
 
 **Taking a sound back.** The owner of any moment in a sound can withdraw it (`/withdraw`): it stops playing at once,

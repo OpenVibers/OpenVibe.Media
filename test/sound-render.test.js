@@ -188,7 +188,7 @@ const { spawnSync } = require('child_process');
     const soundStatus = async (id) => (await db.get('SELECT status FROM media_sounds WHERE id = ?', [id])).status;
     await model.softDelete(await model.getObject(tone));
     assert.deepStrictEqual([await st(ready.media_id), await st(wavId)], ['deleted', 'deleted'], 'the renders follow the source (0013)');
-    assert.deepStrictEqual([await soundStatus(s1.id), await soundStatus(again.body.sound.id)], ['deleted', 'deleted'], 'the sounds follow it (0049)');
+    assert.deepStrictEqual([await soundStatus(s1.id), await soundStatus(again.body.sound.id)], ['deleted', 'deleted'], 'the sounds follow it (0050)');
     assert.strictEqual((await anon(`/s/${s1.id}/audio`)).status, 404);
     await sleep(1100);   // the second delete is a later second than the first
     await model.softDelete(await model.getObject(noise));
