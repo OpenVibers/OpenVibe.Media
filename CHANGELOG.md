@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **An enrichment backfill that puts live and new videos first (2026-12-23, off).** `MEDIA_ENRICH_BACKFILL_MIN`
+  (default `0`, never) runs `server/jobs/enrich-backfill.js`: it queues seek sprites (`object.sprite`) for ready videos
+  that have none, a stream that just ended first, then new objects, then older ones, newest first, at most
+  `MEDIA_ENRICH_BACKFILL_BATCH` (4) at a time. Each object gets one job ever, so running it twice queues nothing.
+  The worker takes an older object's job only when no other job of its lane is due, so a backlog never delays new
+  work. Audio, virtual clips, held, deleted and developer-project objects are skipped.
+
 - **MPEG-TS (JSMPEG) streams can be recorded (2026-12-22).** A JSMPEG stream had no VOD, no clips and no transcript,
   because Media had no MPEG-TS ingest. `POST /api/v1/:app/vods/:id/ingest/mpegts { url, audio_url? }` answers 202 like
   `/ingest/rtmp`. Media GETs the allow-listed `http://` source itself (`MEDIA_MPEGTS_PULL_ALLOW`, default

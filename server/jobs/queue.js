@@ -331,7 +331,9 @@ async function cancel(id, { by = null, reason = null } = {}) {
 
 /**
  * Take the oldest due queued job of these types (or exactly `id`): running, attempts + 1, leased, with
- * a fresh lease_token. Returns the row (its lease_token is the holder's fence) or null.
+ * a fresh lease_token. Returns the row (its lease_token is the holder's fence) or null. An enrichment
+ * backfill job of an older object (created_by system:enrich-backfill, enrich-backfill.js) waits while any
+ * other job of these types is due, so live and new work goes first even when it was queued later.
  */
 async function claim(types, { leaseS = 120, id = null } = {}) {
     if (!id && !types.length) return null;
@@ -340,7 +342,8 @@ async function claim(types, { leaseS = 120, id = null } = {}) {
         const next = id
             ? await db.get("SELECT id FROM media_jobs WHERE id = ? AND status = 'queued'", [id])
             : await db.get(`SELECT id FROM media_jobs WHERE status = 'queued' AND job_type IN (${types.map(() => '?').join(', ')})
-                        AND (run_after IS NULL OR run_after <= datetime('now')) ORDER BY id LIMIT 1`, types);
+                        AND (run_after IS NULL OR run_after <= datetime('now'))
+                        ORDER BY CASE WHEN created_by = 'system:enrich-backfill' THEN 1 ELSE 0 END, id LIMIT 1`, types);
         if (!next) return;
         if (!await update(next.id, 'queued', `status = 'running', attempts = attempts + 1, started_at = COALESCE(started_at, ov_now()),
                                           lease_until = datetime('now', '+${Math.round(leaseS)} seconds'), run_after = NULL, lease_token = ?`, [newLeaseToken()])) return;
