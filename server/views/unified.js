@@ -278,7 +278,7 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
     const itemKey = keyOf(ref);
     return await db.getDb().tx(async () => {
         const prior = await db.get(
-            `SELECT last_view_ms, last_public_ms, people_ms, completed_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms
+            `SELECT last_view_ms, last_public_ms, people_ms, completed_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms, live_seconds
              FROM content_view_actors WHERE service = ? AND kind = ? AND item_id = ? AND actor = ?`,
             [ref.service, ref.kind, ref.id, actor]);
         const since = (v) => (v == null ? Infinity : now - Number(v));
@@ -328,11 +328,16 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
             if (prevBucket == null || b > prevBucket) bucket = b;
         }
         const movedBucket = bucket !== prevBucket;
-        const renewSeen = how === 'live' && seconds > prevWatched;
+        // Watching-now follows progress within this page load, not the all-time maximum: a viewer who watched 20
+        // minutes before and reloads at 5 s is still watching. A real play/replay resets the page baseline; a
+        // heartbeat renews only while this page's playback advances.
+        const prevLiveSeconds = Number(prior && prior.live_seconds) || 0;
+        const liveStart = how === 'live' && event.start === true;
+        const renewSeen = how === 'live' && (liveStart || seconds > prevLiveSeconds);
 
         await db.run(`INSERT INTO content_view_actors (service, kind, item_id, actor, first_ms, last_view_ms, last_public_ms, people_ms,
-                    completed_ms, last_seen_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    completed_ms, last_seen_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms, live_seconds)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(service, kind, item_id, actor) DO UPDATE SET
                     last_view_ms = CASE WHEN excluded.last_view_ms IS NULL THEN content_view_actors.last_view_ms WHEN content_view_actors.last_view_ms IS NULL OR excluded.last_view_ms > content_view_actors.last_view_ms THEN excluded.last_view_ms ELSE content_view_actors.last_view_ms END,
                     last_public_ms = COALESCE(excluded.last_public_ms, content_view_actors.last_public_ms),
@@ -343,6 +348,7 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
                     engaged_ms = COALESCE(content_view_actors.engaged_ms, excluded.engaged_ms),
                     chat_ms = CASE WHEN ? THEN excluded.chat_ms ELSE content_view_actors.chat_ms END,
                     live = CASE WHEN ? THEN true ELSE content_view_actors.live END,
+                    live_seconds = CASE WHEN ? THEN excluded.live_seconds WHEN ? THEN GREATEST(content_view_actors.live_seconds, excluded.live_seconds) ELSE content_view_actors.live_seconds END,
                     furthest_bucket = CASE
                         WHEN excluded.furthest_bucket IS NULL THEN content_view_actors.furthest_bucket
                         WHEN content_view_actors.furthest_bucket IS NULL OR excluded.furthest_bucket > content_view_actors.furthest_bucket
@@ -350,7 +356,7 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
                         ELSE content_view_actors.furthest_bucket END`,
         [ref.service, ref.kind, ref.id, actor, now, real ? now : null, pub ? now : null, newPerson ? now : null,
             completed ? now : null, now, watched, engaged ? now : null, how === 'live', bucket, how === 'chat' ? now : null,
-            renewSeen, how === 'chat', how === 'live']);
+            how === 'live' ? seconds : 0, renewSeen, how === 'chat', how === 'live', liveStart, how === 'live']);
 
         if (movedBucket) {
             if (prevBucket != null) {

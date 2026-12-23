@@ -624,6 +624,22 @@ const http = require('http');
         assert.ok(site.live_busiest && site.live_busiest.live_now >= 2, 'and it names the busiest live item, never a person');
         assert.ok(!JSON.stringify(site.live_busiest).includes('now_session'), 'never actor ids, only counts');
 
+        // A viewer who watched for 20 minutes before and reloads starts at 5 s again: a real start renews
+        // watching-now even though 5 s is far below their all-time watched_seconds (600).
+        const restartedAt = Date.now();
+        await recordAt('test', 'stream', 'n_restart', 'live', 600, 'restart_session', { now: restartedAt - 120000, ip: '10.9.4.10', start: true });
+        await recordAt('test', 'stream', 'n_restart', 'live', 5, 'restart_session', { now: restartedAt, ip: '10.9.4.10', start: true });
+        const restarted = (await getAuthed('/aggregate?scope=item&service=test&kind=stream&id=n_restart&days=7&real=1&now=1', SERVICE)).json;
+        assert.strictEqual(restarted.totals.live_now, 1, 'a new play at 5 s renews a viewer with 600 s of past watch time');
+        // The baseline follows this page load: a later heartbeat at 20 s renews after an earlier start at 5 s,
+        // even when the stored all-time max is 600. Before the fix both the start and the beat were ignored.
+        const beatAt = restartedAt - 100000;
+        await recordAt('test', 'stream', 'n_renew', 'live', 600, 'renew_session', { now: restartedAt - 120000, ip: '10.9.4.11', start: true });
+        await recordAt('test', 'stream', 'n_renew', 'live', 5, 'renew_session', { now: beatAt, ip: '10.9.4.11', start: true });
+        await recordAt('test', 'stream', 'n_renew', 'live', 20, 'renew_session', { now: restartedAt - 70000, ip: '10.9.4.11' });
+        const renewed = (await getAuthed('/aggregate?scope=item&service=test&kind=stream&id=n_renew&days=7&real=1&now=1', SERVICE)).json;
+        assert.strictEqual(renewed.totals.live_now, 1, 'live heartbeat progress renews within the 90 s window');
+
         const ooo = Date.now();
         await recordAt('test', 'stream', 'n_ooo', 'live', 5, 'ooo_session', { now: ooo, ip: '10.9.4.6', start: true });
         await recordAt('test', 'stream', 'n_ooo', 'live', 6, 'ooo_session', { now: ooo - 5000, ip: '10.9.4.6', start: true });
