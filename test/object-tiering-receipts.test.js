@@ -1,0 +1,100 @@
+'use strict';
+// Tier decision receipts (plan new 118): media_object_tier_decisions read as receipts, so a held promotion and one
+// waiting out a failed move's back-off show apart from other refusals, and a decision (dry run) apart from an applied
+// move. Reporting only: the gate stays off, no row's outcome changes, and no byte is copied.
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+
+(async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-receipts-'));
+    const dir = (n) => { const d = path.join(tmp, n); fs.mkdirSync(d, { recursive: true }); return d; };
+    Object.assign(process.env, {
+        VOD_PATH: dir('vods'), CLIPS_PATH: dir('clips'), FILES_PATH: dir('files'),
+        THUMBNAILS_PATH: dir('thumbnails'), PASTES_PATH: dir('pastes'), OBJECTS_PATH: dir('objects'),
+        // A provider nobody answers on: with the gate off nothing is ever sent to it.
+        MEDIA_R2_ENDPOINT: 'http://127.0.0.1:9', MEDIA_R2_BUCKET: 'r2-bucket', MEDIA_R2_ACCESS_KEY_ID: 'k', MEDIA_R2_SECRET_ACCESS_KEY: 's',
+    });
+    const db = require('../server/db/database');
+    const model = require('../server/objects/model');
+    const storage = require('../server/vod/vod-storage');
+    await storage.tierConfig.init(storage.DEFAULTS);
+    await require('../server/objects/tier-policy').init();
+    await require('../server/placement/storage-policy').init();
+    const popularity = require('../server/objects/popularity');
+    const policy = require('../server/objects/tier-policy');
+    const tiering = require('../server/objects/tiering');
+    await db.upsertApp({ app_id: 'live', api_key: 'live-key-receipts' });
+    await db.upsertApp({ app_id: 'games', api_key: 'games-key-receipts' });
+    await storage.setSettings({ hotDiskPressurePct: 100, criticalDiskPct: 100, minFreeGb: 0 }, { reason: 'test: no pressure drain' });
+    await policy.set({ promoteMinSizeMb: 0.001, promoteMaxSizeMb: 1 }, { actor: { type: 'service', id: 'live' }, reason: 'test: small objects' });
+    assert.strictEqual(policy.settings().active, false, 'the gate stays off');
+
+    const today = popularity.dayOf(Date.now());
+    const addObject = async (app = 'live') => {
+        const bytes = crypto.randomBytes(4096);
+        const sum = crypto.createHash('sha256').update(bytes).digest('hex');
+        const id = await model.createObject({ app_id: app, namespace: app, kind: 'file', visibility: 'public', lifecycle_status: 'ready',
+            mime_type: 'application/octet-stream', size_bytes: bytes.length, content_hash: sum, canonical_provider: 'local', metadata: { filename: 'x.bin' } });
+        const file = path.join(process.env.OBJECTS_PATH, app, id);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, bytes);
+        await model.updateObject(id, { canonical_key: file });
+        await model.upsertLocation(id, { provider: 'local', key: file, state: 'present', size_bytes: bytes.length, checksum: sum, verified: true });
+        await db.run('INSERT INTO media_object_views_daily (object_id, day, unique_viewers, last_viewed_at) VALUES (?, ?, ?, ?)', [id, today, 900, `${today}T12:00:00.000Z`]);
+        return id;
+    };
+    const row = async (id, outcome, ago, error = null, app = 'live') => await db.run(`INSERT INTO media_object_tier_decisions
+            (decided_at, object_id, app_id, action, from_provider, to_provider, outcome, trigger, reason, error)
+            VALUES (ov_now_iso(?), ?, ?, 'promote', 'local', 'r2', ?, 'sweep', 'test', ?)`, [`-${ago} hours`, id, app, outcome, error]);
+
+    // ── 1. The sweep (gate off): one held, one backing off, one proposed ──
+    const held = await addObject();
+    await model.placeHold({ object_id: held, kind: 'admin', reason: 'test' });
+    const retrying = await addObject();
+    await row(retrying, 'failed', 1, 'the R2 copy read back does not match');
+    const proposed = await addObject();
+    const s = await tiering.runSweep();
+    assert.deepStrictEqual([s.gate, s.promoted, s.would_promote, s.refused, s.held, s.skipped_backoff], [false, 0, 1, 1, 1, 1], JSON.stringify(s));
+    const d = await db.get("SELECT outcome, error FROM media_object_tier_decisions WHERE object_id = ? AND action = 'promote'", [held]);
+    assert.deepStrictEqual([d.outcome, d.error], ['refused', 'held'], 'the row itself is unchanged: refused, error held');
+    assert.ok(!await db.get("SELECT 1 AS x FROM media_locations WHERE provider = 'r2'"), 'no R2 copy was made');
+    console.log('✅ sweep: a held refusal counts in held, a failed move in skipped_backoff, apart from the proposal');
+
+    // ── 2. Receipts: decided apart from applied, held apart from refused, backoff now ──
+    const applied = await addObject();
+    await row(applied, 'done', 2);
+    const other = await addObject();
+    await row(other, 'refused', 3, 'the object is deleting');
+    const settled = await addObject();
+    await row(settled, 'failed', 8, 'old failure');                  // failed 8 h ago: past the 6 h back-off
+    await row(await addObject('games'), 'failed', 1, 'another tenant', 'games');
+    const r = await tiering.receipts24h({ appId: 'live' });
+    assert.deepStrictEqual(r.promote, { decided: 1, applied: 1, already: 0, held: 1, refused: 1, failed: 2 }, JSON.stringify(r.promote));
+    assert.deepStrictEqual(r.demote, { decided: 0, applied: 0, already: 0, held: 0, refused: 0, failed: 0 });
+    assert.deepStrictEqual([r.backoff.promote, r.backoff.demote, r.backoff.objects.map((o) => o.object_id)], [1, 0, [retrying]], 'only the recent failure waits');
+    const w = r.backoff.objects[0];
+    assert.deepStrictEqual([w.app_id, w.action, w.error], ['live', 'promote', 'the R2 copy read back does not match']);
+    const failedAt = Date.parse(/[zZ]$/.test(w.failed_at) ? w.failed_at : `${w.failed_at.replace(' ', 'T')}Z`);
+    assert.strictEqual(Date.parse(w.retry_after) - failedAt, tiering.FAILED_BACKOFF_H * 36e5, 'retry after the back-off window');
+    const c = await tiering.counts24h('live');
+    assert.strictEqual(c.promote.refused, r.promote.held + r.promote.refused, 'counts by outcome stay as they were');
+    const all = await tiering.receipts24h();
+    assert.deepStrictEqual([all.promote.failed, all.backoff.promote], [3, 2], 'unscoped: every tenant');
+    console.log('✅ receipts: decided 1, applied 1, held 1, other refused 1; one move waits to retry, with when; tenant scoped');
+
+    // ── 3. The operator views: JSON and the /me/ops page ──
+    const rep = await tiering.report({ appId: 'live' });
+    assert.deepStrictEqual(rep.receipts_24h.promote, r.promote);
+    assert.deepStrictEqual([rep.sweep.last_result.held, rep.sweep.last_result.skipped_backoff], [1, 1]);
+    const ops = await require('../server/me/ops').report({ appId: 'live' });
+    const html = require('../server/me/pages').renderOps({ person: { subject: 'u1', display_name: 'Ops' }, report: ops, canRecompute: false });
+    assert.ok(html.includes('Receipts, 24 h') && html.includes('1 decided (dry run) · 1 applied · 1 held · 1 refused · 2 failed'), 'the receipts line');
+    assert.ok(html.includes('Moves waiting to retry') && html.includes(retrying) && html.includes('1 promotions, 0 demotions'), 'the back-off table');
+    console.log('✅ operator views: receipts_24h in the report, held and skipped_backoff in the last sweep, both on /me/ops');
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+    process.exit(0);
+})().catch((err) => { console.error(err); process.exit(1); });
