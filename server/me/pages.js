@@ -328,6 +328,21 @@ function renderDetail({ person, obj }) {
 
 // ── Operator views (/me/ops) ─────────────────────────────────
 
+/** Dollars as an operator reads them: cents from $0.01, else up to six decimals, and a tiny cost never shown as $0. */
+function fmtUsd(v) {
+    v = Number(v) || 0;
+    if (v >= 0.01) return `$${v.toFixed(2)}`;
+    if (v > 0 && v < 1e-6) return 'under $0.000001';
+    return `$${Number(v.toFixed(6))}`;
+}
+
+/** The 7-day origin reads in one line: unreadable and "none yet" are said apart, never as zero. */
+function originLine(o) {
+    if (!o || o.error) return '<strong>could not be read</strong>';
+    if (!o.totals.objects) return 'none counted yet';
+    return `${num(o.totals.objects)} object${o.totals.objects === 1 ? '' : 's'}, ${num(o.totals.misses)} reads, ${esc(fmtBytes(o.totals.bytes))} from the origin, ${esc(fmtUsd(o.totals.usd))}`;
+}
+
 function renderOps({ person, report, canRecompute, recomputed = null }) {
     const r = report;
     const opt = (v, label) => `<option value="${esc(v)}"${(r.scope === 'all' ? '' : r.scope) === v ? ' selected' : ''}>${esc(label)}</option>`;
@@ -428,7 +443,12 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
       <dt>Policy</dt><dd>promote at ${num(no.policy.promoteMinUniqueViewers7d)} unique viewers in 7 days, viewed within ${esc(no.policy.promoteRecentAccessDays)} d, ${Number(no.policy.promoteMinDaysViewed) > 1 ? `on ${esc(no.policy.promoteMinDaysViewed)} of 7 days, ` : ''}${Number(no.policy.promoteMinOriginMisses7d) > 0 ? `${num(no.policy.promoteMinOriginMisses7d)} reads without R2 in 7 days, ` : ''}${Number(no.policy.promoteMinOriginUsd7d) > 0 ? `$${esc(no.policy.promoteMinOriginUsd7d)} origin cost in 7 days, ` : ''}${esc(no.policy.promoteMinSizeMb)} to ${esc(no.policy.promoteMaxSizeMb)} MB · demote after ${esc(no.policy.demoteIdleDays)} idle days</dd>
       <dt>In R2</dt><dd>${num(no.r2_copies.count)} objects, ${esc(fmtBytes(no.r2_copies.bytes))} · eligible to promote now: ${num(no.eligible_to_promote)}</dd>
       <dt>Decisions, 24 h</dt><dd>promote: ${kv(no.decisions_24h.promote)} · demote: ${kv(no.decisions_24h.demote)}</dd>
+      <dt>Reads without R2, 7 days</dt><dd>${originLine(no.origin_7d)}</dd>
     </dl>
+    ${no.origin_7d && no.origin_7d.objects.length ? '<p class="hint">Reads a local or B2 copy served, and what they cost at list price. Pick the two origin thresholds from these figures before you turn them on.</p>' : ''}
+    ${no.origin_7d ? table('Objects read most without the R2 copy, last 7 days', ['Object', 'Tenant', 'Kind', 'Size', 'Reads', 'From origin', 'Cost'], no.origin_7d.objects.map(o => [
+        `<code class="id">${esc(o.object_id)}</code>`, esc(o.app_id), esc(KIND_LABEL[o.kind] || o.kind), esc(fmtBytes(o.size_bytes)), num(o.misses), esc(fmtBytes(o.bytes)), esc(fmtUsd(o.usd)),
+    ]), { numeric: [3, 4, 5, 6] }) : ''}
     ${table('Recent native object tier decisions', ['When', 'Tenant', 'Object', 'Action', 'Outcome', 'Why'], no.recent.map(d => [
         esc(fmtWhen(d.decided_at)), esc(d.app_id || ''), `<code class="id">${esc(d.object_id)}</code>`, esc(d.action), esc(d.outcome.replace('_', ' ')), esc(d.error || d.reason || ''),
     ])) || '<p class="empty">None.</p>'}` : ''}

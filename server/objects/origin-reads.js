@@ -9,6 +9,9 @@
  *                                          a time, a failed one keeps its counts for the next; at shutdown too
  *   stats({ ids, days, now })              per object over the last `days` UTC days (today included): Map(object_id →
  *                                          { misses, bytes, usd }), usd at list price (media.cost_tiers)
+ *   summary({ appId, limit, now })         the operator view (/me/ops, the tiering report): every object's 7-day misses,
+ *                                          bytes and cost added up, and the objects with the most misses first, so the
+ *                                          two promotion thresholds can be picked from real figures before either is on
  *   prune({ now })                         delete hourly rows older than KEEP_DAYS
  *
  * A row is (object, UTC hour, provider) → misses, bytes (media_object_origin_hourly). Nothing about who read is
@@ -140,9 +143,43 @@ async function stats({ ids, days = popularity.WINDOW_DAYS, now = Date.now() } = 
     return out;
 }
 
+/**
+ * The 7-day figures for the operator: { totals: { objects, misses, bytes, usd }, objects: [{ object_id, app_id, kind,
+ * size_bytes, misses, bytes, usd }] } with the most misses first (then the cost, then the id), at most `limit` of
+ * them; appId narrows both to one tenant. A query that fails throws: the caller says the figures are unreadable,
+ * never that there were no misses.
+ */
+async function summary({ appId = null, limit = 20, days = popularity.WINDOW_DAYS, now = Date.now() } = {}) {
+    const today = popularity.dayOf(now);
+    const rows = await db.all(`SELECT h.object_id, h.provider, o.app_id, o.kind, o.size_bytes, SUM(h.misses)::bigint AS misses, SUM(h.bytes)::bigint AS bytes
+        FROM media_object_origin_hourly h JOIN media_objects o ON o.id = h.object_id
+        WHERE h.hour >= ? AND h.hour <= ?${appId ? ' AND o.app_id = ?' : ''} GROUP BY h.object_id, h.provider, o.app_id, o.kind, o.size_bytes`,
+    [`${popularity.windowStart(today, days)}T00`, `${today}T23`, ...(appId ? [appId] : [])]);
+    const by = new Map();
+    for (const r of rows) {
+        const o = by.get(r.object_id) || { object_id: r.object_id, app_id: r.app_id, kind: r.kind, size_bytes: Number(r.size_bytes) || 0, misses: 0, bytes: 0, usd: 0 };
+        o.misses += Number(r.misses) || 0;
+        o.bytes += Number(r.bytes) || 0;
+        o.usd += usdOf(r.provider, r.misses, r.bytes);
+        by.set(r.object_id, o);
+    }
+    const all = [...by.values()];
+    const totals = { objects: all.length, misses: 0, bytes: 0, usd: 0 };
+    for (const o of all) {
+        o.usd = Math.round(o.usd * 1e9) / 1e9;
+        totals.misses += o.misses;
+        totals.bytes += o.bytes;
+        totals.usd += o.usd;
+    }
+    totals.usd = Math.round(totals.usd * 1e9) / 1e9;
+    const n = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 200);
+    all.sort((a, b) => b.misses - a.misses || b.usd - a.usd || (a.object_id < b.object_id ? -1 : a.object_id > b.object_id ? 1 : 0));
+    return { days, totals, objects: all.slice(0, n) };
+}
+
 async function prune({ now = Date.now() } = {}) {
     const from = `${popularity.addDays(popularity.dayOf(now), -(KEEP_DAYS - 1))}T00`;
     return (await db.run('DELETE FROM media_object_origin_hourly WHERE hour < ?', [from])).changes;
 }
 
-module.exports = { KEEP_DAYS, hourOf, bytesAsked, record, flush, stats, prune, usdOf, _reset: () => { buffer.clear(); if (timer) clearTimeout(timer); timer = null; writing = null; } };
+module.exports = { KEEP_DAYS, hourOf, bytesAsked, record, flush, stats, summary, prune, usdOf, _reset: () => { buffer.clear(); if (timer) clearTimeout(timer); timer = null; writing = null; } };
