@@ -10,7 +10,7 @@ const http = require('node:http');
 const express = require('express');
 const { createRoutes } = require('../server/timelines/routes');
 const { isTimelinePreflight } = require('../server/timelines/preflight');
-const { isClipPreflight } = require('../server/clip/preflight');
+const { isClipPreflight, setClipCors } = require('../server/clip/preflight');
 
 (async () => {
     const app = express();
@@ -19,7 +19,7 @@ const { isClipPreflight } = require('../server/clip/preflight');
     app.use((req, res, next) => {
         if (!isClipPreflight(req.path, req.method)) return next();
         res.set('Cache-Control', 'private, no-store');
-        if (req.get('Origin') && !req.get('Cookie')) res.set('Access-Control-Allow-Origin', '*');
+        setClipCors(req, res);
         next();
     });
     app.use(express.json({ limit: '4kb', type: (req) => !isClipPreflight(req.path, req.method) && Boolean(req.is('application/json')) }));
@@ -218,7 +218,7 @@ const { isClipPreflight } = require('../server/clip/preflight');
         const createdRes = await fetch(`${base}/v1/clips`, { method: 'POST', headers: { Origin: 'https://openvibe.live', Authorization: AUTH, 'Content-Type': 'application/json', ['Idempotency-Key']: IDEM }, body: JSON.stringify({ object_id: OBJECT, from_ms: 0, to_ms: 1000 }) });
         assert.strictEqual(createdRes.status, 202);
         assert.strictEqual(createdRes.headers.get('access-control-allow-origin'), '*', 'clip create is readable cross-origin');
-        assert.strictEqual(createdRes.headers.get('access-control-expose-headers'), 'Retry-After', 'clip create exposes the 429 back-off header');
+        assert.strictEqual(createdRes.headers.get('access-control-expose-headers'), 'Location, Retry-After, X-OpenVibe-Request-Id', 'clip create exposes main\'s clip response metadata: the 202 Location, the 429 back-off and the request id');
         assert.strictEqual(createdRes.headers.get('access-control-allow-credentials'), null, 'clip CORS never allows credentials');
         const withCookie = await fetch(`${base}/v1/clips`, { method: 'POST', headers: { Origin: 'https://openvibe.live', Cookie: 'session=x', Authorization: AUTH, 'Content-Type': 'application/json', ['Idempotency-Key']: IDEM }, body: JSON.stringify({ object_id: OBJECT, from_ms: 0, to_ms: 1000 }) });
         assert.strictEqual(withCookie.headers.get('access-control-allow-origin'), null, 'credentialed clip calls get no wildcard CORS');

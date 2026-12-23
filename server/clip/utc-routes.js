@@ -7,6 +7,8 @@ const { clipEndpointMethods, isClipPreflight, setClipCors } = require('./preflig
 
 const CREATE = 'media.timeline.clip.create';
 const READ = 'media.timeline.read';
+// The paths the tenant /api/v1/:app/* OPTIONS handler (server/index.js) also matches, with app "clips".
+const TENANT_OVERLAP = /^\/api\/v1\/clips\//;
 
 function createUtcClipRouter({ service, authenticate }) {
     if (!service || typeof authenticate !== 'function') throw new TypeError('UTC clips require an authenticated service');
@@ -16,8 +18,12 @@ function createUtcClipRouter({ service, authenticate }) {
     // tenant /api/v1/:app preflight keeps every other clips path (server/index.js excludes these pairs).
     router.options('*', (req, res, next) => {
         const path = `${req.baseUrl || ''}${req.path || ''}`;
-        if (!isClipPreflight(path, req.get('Access-Control-Request-Method'))) return next();
         const methods = clipEndpointMethods(path);
+        if (!methods) return next();
+        // A method this pair does not serve stays with the tenant /api/v1/:app/* preflight where that one
+        // matches (/api/v1/clips/<x>); the bare roots and /v1/clips/:id have no other preflight, so they
+        // answer naming only the methods they serve (main #753, test/clips-cors.test.js).
+        if (!isClipPreflight(path, req.get('Access-Control-Request-Method')) && TENANT_OVERLAP.test(String(req.originalUrl || '').split('?')[0])) return next();
         res.set('Cache-Control', 'private, no-store');
         res.set({
             Allow: [...methods, 'OPTIONS'].join(', '),
@@ -25,6 +31,8 @@ function createUtcClipRouter({ service, authenticate }) {
             'Access-Control-Allow-Methods': [...methods, 'OPTIONS'].join(', '),
             'Access-Control-Allow-Headers': 'Accept, Authorization, Content-Type, Idempotency-Key, X-OpenVibe-Request-Id, traceparent',
             'Access-Control-Max-Age': '600',
+            // main's #753 contract: the cached preflight answer depends on the requested method and headers.
+            Vary: 'Access-Control-Request-Method, Access-Control-Request-Headers',
         });
         return res.status(204).end();
     });
@@ -36,9 +44,9 @@ function createUtcClipRouter({ service, authenticate }) {
             // is not this route at all — fall through to the tenant routing behind us, with no wildcard.
             // (Tenant paths like /api/v1/clips/files keep their existing handlers.)
             if (capability === READ && !CLIP_OBJECT_ID.test(String(req.params.clipObjectId || ''))) return next();
-            // Browser SDK calls use bearer auth with credentials omitted; matched routes reflect CORS
-            // without cookies (mirrors timelines' withCors — fallthrough answers get no wildcard) and
-            // expose Retry-After so a 429's back-off is readable.
+            // Browser SDK calls use bearer auth with credentials omitted; matched routes answer CORS
+            // to cookie-less calls (fallthrough answers get no wildcard) and expose Location,
+            // Retry-After and the request id so a 202's link and a 429's back-off are readable.
             setClipCors(req, res);
             Promise.resolve().then(async () => {
                 // The authenticated principal and canonical object grant bind the tenant, never an input app hint.

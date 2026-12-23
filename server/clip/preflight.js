@@ -23,13 +23,15 @@ function isClipPreflight(pathname, method) {
 }
 
 // CORS on actual clip responses: browser SDK calls are bearer calls with credentials omitted, so the
-// wildcard goes only to an Origin without a Cookie, and never with Access-Control-Allow-Credentials.
+// wildcard goes only to a call without a Cookie, and never with Access-Control-Allow-Credentials. A call
+// without an Origin keeps main's wildcard (#753, test/clips-cors.test.js): it grants nothing without
+// credentials, and the answer is private, no-store so no cache can hand it to a cookie-bearing call.
 // Retry-After is not a CORS-safelisted response header: without exposing it a browser client cannot
 // read the back-off on a 429 (too many pending clip jobs).
 const EXPOSE = 'Location, Retry-After, X-OpenVibe-Request-Id';
 
 function setClipCors(req, res) {
-    if (!req.get('Origin') || req.get('Cookie')) return;
+    if (req.get('Cookie')) return;
     res.set('Access-Control-Allow-Origin', '*');
     res.set('Access-Control-Expose-Headers', EXPOSE);
 }
