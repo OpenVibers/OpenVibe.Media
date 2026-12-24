@@ -8,7 +8,8 @@
  *   - a virtual clip inside its VOD: the search stays inside the clip (a red scene outside it is never taken).
  * The one-time pass (sweepDarkRedo) asks for one black picture of the last 30 days at a time, never twice, then is done.
  * A picture someone uploads clears the mark, and wins over one being made meanwhile or a redo queued before it; a
- * picture the previous release writes (it knows no picture_dark) is not called dark.
+ * picture the previous release writes (it knows no picture_dark) is not called dark. A night frame one of the first
+ * points decoded is kept over the black one before it, and an item another job has keeps the pass open.
  *
  *   node --import ./test/helpers/pg-preload.mjs test/thumbnail-dark.test.js
  */
@@ -194,6 +195,28 @@ const { spawnSync } = require('child_process');
     assert.deepStrictEqual({ url: late.url, skipped: late.skipped, reason: late.reason }, { url: ownPick, skipped: true, reason: 'picture_changed' });
     assert.strictEqual((await db.getClipById(cLate)).thumbnail_url, ownPick, 'the owner\'s picture stays');
     server.close();
+
+    // ── 10. A night frame one of the first points decoded is kept, not the black one before it (24 s VOD: luma 12 only at
+    // 5.8–6.2 s, black elsewhere). The points are 3 s, 6 s, …: 6 s decodes the scene; none of the 16 later moments does. ──
+    const blip = makeVideo('night-blip.mp4', [['black', 5.8], ['0x0c0c0c', 0.4], ['black', 17.8]]);
+    const vBlip = await vod(blip, 24);
+    const urlBlip = await thumbs.generateVodThumbnail(vBlip, blip, { liveEdge: false });
+    assert.ok(thumbs.lumaFromName(urlBlip) >= thumbs.NEARLY_BLACK_LUMA, `the decoded night frame is the picture, not black: ${urlBlip}`);
+    assert.strictEqual(await darkOf('vods', vBlip), false, 'a video with a night frame is not marked dark');
+
+    // ── 11. The redo's last item has an ordinary backfill job active: the pass is not done, and when that job fails the
+    // redo asks for the item itself. ──
+    const queue = require('../server/jobs/queue');
+    await db.run(`UPDATE media_jobs SET status = 'succeeded' WHERE id = ?`, [queued.job.id]);   // 9's redo job, run by hand above
+    await db.run(`UPDATE clips SET picture_dark = false WHERE id = ?`, [bright]);                // 5's last one: only the item below is left
+    await db.run(`DELETE FROM media_settings WHERE key = 'thumbnail_dark_redo.done'`);         // the pass starts again
+    const cBusy = await clip({ file: like604, end: 24, thumb: blackName(7), created: daysAgo(0.5) });
+    const backfill = await queue.enqueue({ appId: 'live', type: 'thumbnail.regenerate', params: { kind: 'clip', id: cBusy }, dedupeActive: true, createdBy: 'system:thumbnail-backfill' });
+    assert.ok(backfill.created);
+    assert.deepStrictEqual(await jobs.sweepDarkRedo(), { done: false, queued: 0 }, 'not done while another job has the last black item');
+    await db.run(`UPDATE media_jobs SET status = 'failed', error_code = 'generate_failed' WHERE id = ?`, [backfill.job.id]);
+    assert.deepStrictEqual(await jobs.sweepDarkRedo(), { done: false, queued: 1 }, 'that job failed: the redo asks for the item');
+    assert.ok((await asked()).some((r) => JSON.parse(r.params).id === cBusy && r.status === 'queued'), 'the redo job is for that item');
 
     await db.close();
     fs.rmSync(tmp, { recursive: true, force: true });

@@ -47,6 +47,21 @@ async function validate({ appId, obj, params }) {
     return t;
 }
 
+/**
+ * The canonical object of the VOD or clip itself, for the jobs API to authorize before queueing (server/jobs/routes.js):
+ * a caller acting for a user may regenerate only the picture of an item they own, whether it names the object or only
+ * params { kind, id }. The row's own object (by its object_id, else its legacy ref), never its VOD's: a clip someone
+ * else made of a recording is not the recording owner's. null when there is none in this tenant (refused for a user).
+ */
+async function targetObject({ appId, params }) {
+    const t = targetOf(null, params || {});
+    const row = await rowOf(appId, t.kind, t.id);
+    if (!row) return null;
+    const model = require('../objects/model');
+    const obj = row.object_id ? await model.getObject(row.object_id) : await model.resolveObject(model.legacyRef(appId, t.kind, t.id), appId);
+    return obj && obj.app_id === appId ? obj : null;
+}
+
 function isRemoteRow(v) {
     return String((v && v.storage_provider) || 'local').toLowerCase() !== 'local' || Boolean(v && v.storage_key);
 }
@@ -507,7 +522,7 @@ async function darkRedoStep({ now = Date.now() } = {}) {
               AND ${notAsked('c', 'clip')}
         ORDER BY created_at DESC`, [since, since]);
     const thumbService = require('../thumbnails/thumbnail-service');
-    let unsure = false;   // a picture that could not be read now: the pass is not done while one is left
+    let unsure = false;   // a picture that could not be read now, or one another job has: not done while one is left
     for (const row of rows) {
         const luma = thumbService.lumaFromName(row.thumbnail_url);
         // A name with no colour cannot be judged from here, and a picture that is not on disk is the sweep above's.
@@ -521,11 +536,13 @@ async function darkRedoStep({ now = Date.now() } = {}) {
             appId: row.app_id, type: TYPE, params: { kind: row.kind, id: Number(row.id) },
             dedupeActive: true, createdBy: DARK_REDO_BY,
         });
-        // A job of another sweep already active for it does not carry this pass's mark: try the next one next time.
         if (out && out.created) {
             console.log(`[Thumbnails] dark redo: queued ${row.kind} ${row.id} (its picture is black)`);
             return { done: false, queued: 1 };
         }
+        // A job of another sweep already active for it does not carry this pass's mark, and it may fail: the item is
+        // still to be asked about, so the pass is not done while it is left (the next tick finds it again).
+        unsure = true;
     }
     if (unsure) return { done: false, queued: 0 };
     await db.setSetting(DARK_REDO_DONE, '1', 'boolean');
@@ -535,7 +552,7 @@ async function darkRedoStep({ now = Date.now() } = {}) {
 
 module.exports = {
     sweepDarkRedo,
-    spec: { lane: 'light', maxAttempts: 2, timeoutMs: 2 * 60 * 1000, needsObject: false, backoffS: () => 20, validate, run },
+    spec: { lane: 'light', maxAttempts: 2, timeoutMs: 2 * 60 * 1000, needsObject: false, backoffS: () => 20, validate, targetObject, run },
     targetOf,
     failedBefore,
     checkSource,

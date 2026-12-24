@@ -11,7 +11,10 @@
   (`MEDIA_THUMBNAIL_DARK_REDO`, off by default) redoes the black pictures of the last 30 days, one job at a time, each
   item once, then stops. A made picture is written only while the row still names the picture it replaces, so one the
   owner uploads during the search, or before a queued redo runs, stays; and `picture_dark` is said only while the
-  picture is still the judged black frame (a picture the previous release writes does not clear the mark).
+  picture is still the judged black frame (a picture the previous release writes does not clear the mark). Among the first seek points the brightest frame that
+  decoded is kept, not the first (a night frame at 6 s of a black 24 s VOD was dropped for the black 3 s one); the redo
+  is not done while another job has one of its items (that job may fail); and a jobs API call that names the item by
+  `params` alone is checked against the item's own object, so a user cannot replace another user's card.
 - **What is read from the paid store, by purpose (2026-12-23).** B2's daily download cap was reached on 12-23 and
   nobody could say from what: only reads through the shield were logged. Media now counts every read it makes of B2
   itself, by the bytes that came through the read's stream as they arrive, per UTC day and purpose

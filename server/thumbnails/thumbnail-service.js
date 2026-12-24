@@ -324,7 +324,10 @@ function generatePicture(videoPath, prefix, entityId, opts = {}) {
                 lastPts = await _probeLastPts(videoPath);
             }
             const candidates = frameSeekCandidates(duration, { liveEdge: !!opts.liveEdge, lastPts, seekSeconds: opts.seekSeconds });
-            let fallback = null;   // the first frame that decoded at all, kept when every candidate is black
+            // The brightest frame that decoded, kept when every candidate is black. Not the first one: a night scene a
+            // later point decoded (luma 12, under BLACK_LUMA but well above NEARLY_BLACK_LUMA) is a usable picture, and
+            // the search below may never land on it again.
+            let fallback = null;
             let picked = null, pickedLuma = null;
             for (let i = 0; i < candidates.length; i++) {
                 const tryPath = candidates.length > 1 ? path.join(THUMB_DIR, `${prefix}-${entityId}-${stamp}-try${i}.jpg`) : outPath;
@@ -332,6 +335,10 @@ function generatePicture(videoPath, prefix, entityId, opts = {}) {
                 if (!made) continue;
                 const luma = await frameLuma(tryPath);
                 if (!fallback) fallback = { file: tryPath, luma };
+                else if (luma != null && (fallback.luma == null || luma > fallback.luma)) {
+                    try { fs.unlinkSync(fallback.file); } catch { /* */ }
+                    fallback = { file: tryPath, luma };
+                }
                 if (luma == null || luma >= BLACK_LUMA) { picked = tryPath; pickedLuma = luma; break; }
                 // A black frame is kept only as the last resort; a later point may still show the scene.
                 if (tryPath !== fallback.file) { try { fs.unlinkSync(tryPath); } catch { /* */ } }
