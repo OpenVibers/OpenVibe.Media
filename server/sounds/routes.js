@@ -622,6 +622,7 @@ publicRouter.get('/s/:snd/audio', limits('media.sound.audio', { minute: 120, hou
 module.exports = router;
 module.exports.publicRouter = publicRouter;
 module.exports.view = view;
+module.exports.dropRenders = dropRenders;
 module.exports.renderRefused = renderRefused;
 module.exports.renderWithheld = renderWithheld;
 module.exports.renderLineage = renderLineage;

@@ -86,6 +86,11 @@ is shared again. Sandbox tenants have no public URL (`url`/`audio_url` are null)
 **Deletion.** Deleting any source deletes the renders (trigger 0013) and marks the sound `deleted` (trigger 0052).
 Restoring brings both back once every source of the sound is ready again.
 
+**A deleted account.** The account export carries `sounds.json`: the sounds the person made, each with every version's
+recipe. When the account is deleted, its sounds go with their renders (as a `DELETE` does), versions and moments; a held
+render stays and is counted as held media. Sounds by others that quote the person's objects are theirs: the deleted
+sources mark them `deleted`, as above.
+
 **Taking a sound back.** The owner of any moment in a sound can withdraw it (`/withdraw`): it stops playing at once,
 its renders are deleted (so an address signed before answers 410), and it cannot be edited or downloaded again. The
 maker sees `status: withdrawn` and the reason, never who took it back. It is for good: the first withdrawal is kept,

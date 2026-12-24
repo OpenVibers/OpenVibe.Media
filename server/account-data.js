@@ -8,13 +8,15 @@
  *   network.account.export_requested  Media's part (POST /internal/account-exports/:id/parts with a service token):
  *                                     objects.json (every media object the subject owns, with its public URL while
  *                                     it has one), vods.json and clips.json (their rows, stream keys and storage keys
- *                                     left out). The bytes are downloaded from the URLs.
+ *                                     left out), sounds.json (the sounds the subject made, each with every
+ *                                     version's recipe). The bytes are downloaded from the URLs.
  *   network.account.deleted           what the subject (and the accounts merged into it) own goes:
  *                                     - native objects are soft-deleted; their bytes are purged after the retention
  *                                       days, as for any deletion;
  *                                     - VODs, clips and files are removed like their delete routes do (the bytes
  *                                       everywhere, the row, and the object through the row-delete trigger);
- *                                     - the thumbnails of those VODs and clips are marked deleted.
+ *                                     - the thumbnails of those VODs and clips are marked deleted;
+ *                                     - the sounds the subject made go with their renders, versions and moments.
  *                                     Media under a retention hold (ADR-006) is kept and counted.
  *                                     Media then confirms with counts (POST /internal/account-deletions/:id/confirmations).
  */
@@ -61,7 +63,16 @@ async function exportPart(db, subjects) {
         FROM share_members m JOIN shares s ON s.service=m.service AND s.kind=m.kind AND s.resource_id=m.resource_id
         WHERE m.subject->>'id' IN ${inList(subjects)} ORDER BY m.added_at DESC LIMIT ${ROW_LIMIT}`).all(...subjects);
     if (memberships.length) files.push({ name: 'shared_with_me.json', content: memberships });
-    return { files, truncated: objs.length >= ROW_LIMIT ? ['objects.json'] : [], note: 'Download each file from its public_url; private ones from openvibe.media while signed in.' };
+    // The sounds the person made (docs/sounds.md), with every version's recipe; not one they deleted for good.
+    const sounds = await db.prepare(`SELECT id, app_id, title, visibility, status, head_version, parent_sound_id, allow_remix, created_at, updated_at
+        FROM media_sounds WHERE owner_subject IN ${inList(subjects)} AND NOT (status = 'deleted' AND deleted_by = 'owner')
+        ORDER BY created_at DESC LIMIT ${ROW_LIMIT}`).all(...subjects);
+    for (const snd of sounds) {
+        snd.versions = (await db.prepare('SELECT version, body, created_at FROM media_sound_versions WHERE sound_id = ? ORDER BY version DESC').all(snd.id))
+            .map((v) => ({ version: v.version, recipe: typeof v.body === 'string' ? JSON.parse(v.body) : v.body, created_at: v.created_at }));
+    }
+    if (sounds.length) files.push({ name: 'sounds.json', content: sounds });
+    return { files, truncated: [...(objs.length >= ROW_LIMIT ? ['objects.json'] : []), ...(sounds.length >= ROW_LIMIT ? ['sounds.json'] : [])], note: 'Download each file from its public_url; private ones from openvibe.media while signed in.' };
 }
 
 /** Erase what the subjects own → { erased, retained }. Each object in its own step: a hold stops only that one. */
@@ -80,6 +91,25 @@ async function erase(db, subjects) {
         try { fs.rmSync(path.join(path.resolve(config.attachments.path), a.id), { recursive: true, force: true }); } catch { /* gone */ }
         bump(erased, 'attachments');
     }
+    // The sounds the person made: their renders go as a deleted sound's do (a held render stays, and is counted with
+    // the objects below), then the sound with its versions and moments. Sounds by others that quote the person's
+    // objects are theirs: deleting those objects below marks them deleted (trigger 0052).
+    const sounds = await db.prepare(`SELECT * FROM media_sounds WHERE owner_subject IN ${inList(subjects)}`).all(...subjects);
+    if (sounds.length) {
+        const { dropRenders } = require('./sounds/routes');
+        for (const snd of sounds) {
+            // Stopped first, so no read or render in flight makes it again.
+            await db.prepare("UPDATE media_sounds SET status = 'deleted', deleted_by = 'owner', deleted_at = COALESCE(deleted_at, ov_now()), updated_at = ov_now() WHERE id = ?").run(snd.id);
+            await dropRenders(snd);
+            await db.tx(async () => {
+                await db.prepare('DELETE FROM media_sound_inputs WHERE sound_id = ?').run(snd.id);
+                await db.prepare('DELETE FROM media_sound_versions WHERE sound_id = ?').run(snd.id);
+                await db.prepare('DELETE FROM media_sounds WHERE id = ?').run(snd.id);
+            });
+            bump(erased, 'sounds');
+        }
+    }
+    await db.prepare(`DELETE FROM media_sound_renders WHERE owner_subject IN ${inList(subjects)}`).run(...subjects);
     const objs = await db.prepare(`SELECT * FROM media_objects WHERE owner_subject IN ${inList(subjects)} AND lifecycle_status != 'deleted' ORDER BY (kind = 'thumbnail'), created_at`).all(...subjects);
     for (const o of objs) {
         if (await model.isHeld(o.id)) { bump(retained, 'held_media'); continue; }
