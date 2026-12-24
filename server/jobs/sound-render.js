@@ -27,18 +27,44 @@ const access = require('../timelines/access');
 
 const TYPE = 'sound.render';
 
-/** The recipe's sources in this tenant, by id, with each one's generation. Missing, foreign or not-ready ones are listed apart. */
+/**
+ * The sound render this object is, or was copied from by a job (a remux, a split part, a waveform: adopt() writes
+ * `derived_from` in the copy's metadata, jobs/derive.js). → { render, sound } (`sound` null when missing), or null when
+ * the object owes nothing to a sound. A chain deeper than any job makes is { render: null }: a render nobody may read.
+ */
+async function renderLineage(obj) {
+    let cur = obj;
+    for (let hop = 0; cur && hop < 8; hop++) {
+        const md = model.parseJson(cur.metadata, {}) || {};
+        if (md.sound_id && md.render_key) {
+            return { render: cur, sound: await db.get('SELECT * FROM media_sounds WHERE id = ? AND app_id = ?', [String(md.sound_id), cur.app_id]) };
+        }
+        if (!md.derived_from) return null;
+        const parent = await model.getObject(String(md.derived_from));
+        if (!parent || parent.app_id !== cur.app_id) return null;
+        cur = parent;
+    }
+    return { render: null, sound: null };
+}
+
+/**
+ * The recipe's sources in this tenant, by id, with each one's generation. Missing, foreign or not-ready ones are listed
+ * apart (`unavailable`). So is a sound's render or a job's copy of one (`renders`: id → object, also unavailable): a sound
+ * quotes recordings, never another sound, whose own sources (someone's voice, made private since) it could not answer for.
+ */
 async function loadSources(appId, recipe) {
     const objects = {};
     const generations = {};
     const unavailable = [];
+    const renders = {};
     for (const id of new Set(recipe.parts.map((p) => p.src))) {
         const obj = await model.getObject(id);
         if (!obj || obj.app_id !== appId || obj.lifecycle_status !== 'ready' || !derive.isMediaObject(obj)) { unavailable.push(id); continue; }
+        if (await renderLineage(obj)) { renders[id] = obj; unavailable.push(id); continue; }
         objects[id] = obj;
         generations[id] = recipes.generation(obj, await derive.fileVersion(obj));
     }
-    return { objects, generations, unavailable };
+    return { objects, generations, unavailable, renders };
 }
 
 /**
@@ -68,7 +94,8 @@ function commentFor(recipe) {
 /**
  * The cached render of this key and format, or a job making it. Inside the caller's transaction.
  * `admit` (async) runs only when a new encode starts — a first render or a retry of a cache row whose render is gone
- * or whose job ended — and throws to refuse it (the day's allowance).
+ * or whose job ended — and throws to refuse it (the day's allowance); each encode it lets through is written to
+ * media_sound_encodes, the ledger that allowance is summed from.
  * → { row, job, deduped }: deduped when a finished render or a running job answers it (no second encode).
  */
 async function ensureRender({ appId, owner, ownerUserId, soundId, version, recipe, key, format, createdBy, admit = null }) {
@@ -86,6 +113,12 @@ async function ensureRender({ appId, owner, ownerUserId, soundId, version, recip
     if (admit) await admit();
     const made = await queue.enqueue({ appId, type: TYPE, params: { sound_id: soundId, version, format, render_key: key },
         dedupeActive: true, createdBy, ownerUserId: ownerUserId == null ? null : Number(ownerUserId) });
+    // Each new encode is one entry of the day's ledger (the allowance sums it): a cache row is rewritten by a retry, so it
+    // cannot be the count. A job that was already running answers it without a new encode.
+    if (!made.deduped) {
+        await db.run(`INSERT INTO media_sound_encodes (job_id, app_id, owner_subject, render_key, format, duration_ms) VALUES (?, ?, ?, ?, ?, ?)
+                      ON CONFLICT (job_id) DO NOTHING`, [made.job.id, appId, owner, key, format, durationMs]);
+    }
     await db.run(`INSERT INTO media_sound_renders (app_id, owner_subject, render_key, format, object_id, job_id, duration_ms, cuts)
                   VALUES (?, ?, ?, ?, NULL, ?, ?, ?)
                   ON CONFLICT (app_id, owner_subject, render_key, format) DO UPDATE SET object_id = NULL, job_id = excluded.job_id, created_at = ov_now()`,
@@ -105,7 +138,8 @@ async function run(job, ctx) {
     if (ctx.checkpoint && ctx.checkpoint.object_id) return { sound_id: soundId, version, format, ...ctx.checkpoint };
     const v = await db.get('SELECT body FROM media_sound_versions WHERE sound_id = ? AND version = ?', [soundId, version]);
     const recipe = typeof v.body === 'string' ? JSON.parse(v.body) : v.body;
-    const { objects, generations, unavailable } = await loadSources(job.app_id, recipe);
+    const { objects, generations, unavailable, renders } = await loadSources(job.app_id, recipe);
+    if (Object.keys(renders).length) throw new JobError('media.sound.source_is_sound', 'A sound quotes recordings, not another sound\'s render', { permanent: true });
     if (unavailable.length) throw new JobError('not_ready', `A source is no longer ready: ${unavailable.join(', ')}`, { permanent: true });
     if (recipes.renderKey(recipe, generations, format) !== key) throw new JobError('sound.source_changed', 'A source changed since the request: ask again', { permanent: true });
     // A source made private or hidden since the request: not encoded for the maker (the reads refuse it as well).
@@ -179,7 +213,7 @@ async function run(job, ctx) {
 }
 
 module.exports = {
-    TYPE, loadSources, ensureRender, commentFor, makerMayQuote,
+    TYPE, loadSources, renderLineage, ensureRender, commentFor, makerMayQuote,
     // Each ffmpeg run has its own budget (4× the output's length, at least 2 min); this bounds the whole job.
     spec: { lane: 'sound', maxAttempts: 3, timeoutMs: 2 * 3600 * 1000, needsObject: false, validate, run },
 };

@@ -29,6 +29,10 @@ graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/route
   under 250 ms (that is how words get spliced into sentences nobody said).
 - **Not yet** (422 `sound.not_yet`): `mute` (bleeps), `take`, `speed`, `bed`, `clean`.
 - Limits: 32 KB, 64 parts, 16 sources, 30 min per part, 1 h per sound (4 h when every source is the maker's own).
+- **Sources are recordings, not sounds** (422 `media.sound.source_is_sound`): a sound's render, or a job's copy of one,
+  is no source. Its checks would see only the maker's file, not the voices in it, so a source made private since would
+  still be heard through it; quote the moments it was made from instead. A sound made over one before is refused the
+  same way on every read: `failed` with that `error_code`, `/download` and `/s/` answer `404`, nothing is encoded.
 
 ## Rendering
 
@@ -95,7 +99,8 @@ sources mark them `deleted`, as above.
 its renders are deleted (so an address signed before answers 410), and it cannot be edited or downloaded again. The
 maker sees `status: withdrawn` and the reason, never who took it back. It is for good: the first withdrawal is kept,
 and restoring a source brings back neither the sound nor its renders (their variant rows are removed). The maker's
-own `DELETE` works the same way. A render that is running when its sound is deleted or withdrawn, or one of its
+own `DELETE` works the same way. Asking again (a retry after a lost reply) changes nothing: the files the sound shared
+with a twin went the first time, and what the twin made for itself since stays. A render that is running when its sound is deleted or withdrawn, or one of its
 sources is made private or hidden, checks again before it saves, and saves no file. A render under a legal hold stays,
 as every held object, but is handed out to nobody.
 
@@ -103,7 +108,9 @@ as every held object, but is handed out to nobody.
 `derived_from` chain), is read, downloaded and restored only while its sound is active, every source is ready and not
 hidden, and the caller may still quote each source; `GET /o/:id` (and its HLS paths) asks the same of the sound's own
 maker on every read, so an address signed before a withdrawal or a source made private stops at once, not at its
-expiry. Withdrawing or deleting the sound deletes the copies with the render, a restore of either answers `404`, and
+expiry. Nor does it redirect to a remote (B2/R2) copy of one, whose presigned storage address would keep serving the
+recording for its five minutes: those bytes pass through Media, a byte range forwarded. Withdrawing or deleting the
+sound deletes the copies with the render, a restore of either answers `404`, and
 the jobs API makes no job on a render (`400 media.job.invalid`): its formats come from `/download`.
 
 **A render made again on read.** The same edit by the same maker is one render, so two sounds can share it (and its
@@ -117,7 +124,7 @@ stays `failed` until an edit or a download asks again.
 
 | Thing | Limit | Past it |
 |---|---|---|
-| Rendered audio | 4 h per maker per day; 12 h when every source is their own, counted on every new encode (a retry of a render that is gone too) | `429 media.sound.daily_limit` with `Retry-After` to the next UTC midnight (`/s/` answers `503` with it) |
+| Rendered audio | 4 h per maker per day; 12 h when every source is their own, counted on every new encode (a retry of a render that is gone too, the same edit encoded again too): each one is a row of the `media_sound_encodes` ledger | `429 media.sound.daily_limit` with `Retry-After` to the next UTC midnight (`/s/` answers `503` with it) |
 | Requests | 10 a minute, 200 an hour (as the jobs API) | `429 rate_limited` |
 | Active `sound` jobs | 50 per tenant (the queue's cap) | `429 media.job.too_many` |
 | Storage | renders count in the namespace quota | the job fails `quota_exceeded` |

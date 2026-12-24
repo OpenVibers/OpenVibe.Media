@@ -1162,6 +1162,42 @@ async function sendSlice(req, res, { file, url, provider = null, offset, length,
 }
 
 /**
+ * A remote copy's bytes passed on through Media, the viewer's byte range forwarded, for an object whose every read is
+ * checked again (a sound's render): a redirect would hand out a storage address that outlives that check. Counted
+ * against B2's daily cap as the bytes pass. → false when the copy did not answer (try the next one).
+ */
+async function streamThrough(req, res, { url, provider, headers }) {
+    const range = /^bytes=\d*-\d*$/.test(String(req.headers.range || '')) ? String(req.headers.range) : null;
+    const ac = new AbortController();
+    const gone = () => ac.abort();
+    res.on('close', gone);
+    const slow = setTimeout(gone, SLICE_FETCH_MS);   // until the copy answers; the body itself runs as long as it takes
+    let up = null;
+    try {
+        up = await fetch(url, { headers: range ? { range } : {}, signal: ac.signal });
+    } catch {
+        up = null;
+    } finally {
+        clearTimeout(slow);
+    }
+    if (!up || ![200, 206, 416].includes(up.status) || (up.status !== 416 && !up.body)) {
+        await up?.body?.cancel().catch(() => {});
+        res.off('close', gone);
+        return res.destroyed ? undefined : false;
+    }
+    if (res.destroyed) { await up.body?.cancel().catch(() => {}); return undefined; }
+    const head = { ...headers, 'Accept-Ranges': 'bytes' };
+    if (up.headers.get('content-length')) head['Content-Length'] = up.headers.get('content-length');
+    if (up.headers.get('content-range')) head['Content-Range'] = up.headers.get('content-range');
+    res.writeHead(up.status, head);
+    if (up.status === 416) { await up.body?.cancel().catch(() => {}); return res.end(); }
+    const { Readable } = require('stream');
+    const body = require('../placement/b2-reads').meter(provider, 'playback', Readable.fromWeb(up.body));
+    await require('stream/promises').pipeline(body, res).catch(() => res.destroy());
+    return undefined;
+}
+
+/**
  * Send one timeline row's bytes: this node's file streamed, a remote unpacked segment 302'd to a short presigned URL,
  * a remote packed one read as a byte range of its chunk here (a redirect cannot carry the range). `rendition` keys the
  * router's sticky session and names the prefix the row's bytes live under.
@@ -1272,6 +1308,9 @@ publicRouter.get('/:id', async (req, res) => {
         // A sound's render, or a copy of one, asked again on every read: an address signed before its sound was taken back
         // or a source went private or hidden stops now, not at its expiry (server/sounds/routes.js).
         if (await require('../sounds/routes').renderWithheld(obj)) return res.status(404).json({ error: 'Not found' });
+        // Such a render is never a redirect to its remote copy either: a presigned storage address would keep serving the
+        // recording for its five minutes after the sound is taken back. Its bytes pass through here (streamThrough).
+        const soundRender = !!(await require('../sounds/routes').renderLineage(obj));
 
         // The uploader (or, for a clip, the owner of its source) turned off "Use my public posts for AI training": noai,
         // noimageai, from the answer already kept (server/ai-training.js), never a Network call of this request's own.
@@ -1334,6 +1373,13 @@ publicRouter.get('/:id', async (req, res) => {
             const provider = loc.provider;
             if (provider === 'local') {
                 if (fs.existsSync(loc.key)) return require('../public/routes').streamFileWithRange(req, res, loc.key, headers);
+                continue;
+            }
+            if (soundRender) {
+                const url = (provider === decision.provider && decision.url)
+                    || await require('../vod/vod-storage').presignGet(provider, loc.key, 300, { contentType: mime }).catch(() => null);
+                if (url && await streamThrough(req, res, { url, provider, headers }) !== false) return;
+                if (res.headersSent) return;
                 continue;
             }
             // The origin shield (placement/shield.js): a public copy on a shielded provider is served by nginx through its

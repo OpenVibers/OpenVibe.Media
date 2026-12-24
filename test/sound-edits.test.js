@@ -88,6 +88,29 @@ const { spawnSync } = require('child_process');
     assert.strictEqual(v1.status, 'ready', JSON.stringify(v1));
     assert.deepStrictEqual(await versionsOf(snd), [[1, true, 4000]]);
 
+    // ── A sound quotes recordings, never another sound's render: a check of that render would see only its maker's file,
+    //    not the voices in it, so one made private since would still be heard through it ──
+    const ofSound = { v: 1, parts: [{ src: v1.media_id, from_ms: 0, to_ms: 1000 }] };
+    const quoting = await call('POST', '/api/v2/live/sounds', { key: 'k-of-sound', body: { recipe: ofSound } });
+    assert.deepStrictEqual([quoting.status, quoting.body && quoting.body.code], [422, 'media.sound.source_is_sound'], `a render is not a source: ${JSON.stringify(quoting.body)}`);
+    assert.deepStrictEqual([(await call('POST', '/api/v2/live/sounds', { user: 7, key: 'k-of-sound-7', body: { recipe: ofSound } })).status,
+        (await call('PATCH', `/api/v2/live/sounds/${snd}`, { body: { recipe: ofSound } })).status], [404, 422], "to someone who may not see it, it is missing; nor is it an edit");
+    // One made before this was refused: neither downloaded, nor played, nor said to be rendering
+    const legacy = 'snd_01ARZ3NDEKTSV4RRFFQ69G5FAV';
+    const owner5 = (await db.get('SELECT owner_subject FROM media_sounds WHERE id = ?', [snd])).owner_subject;
+    const recipes = require('../server/sounds/recipe');
+    const legacyRecipe = recipes.validate(ofSound);
+    await db.run("INSERT INTO media_sounds (id, app_id, namespace, owner_subject, owner_user_id, visibility) VALUES (?, 'live', 'live', ?, '5', 'unlisted')", [legacy, owner5]);
+    await db.run('INSERT INTO media_sound_versions (sound_id, version, body, body_hash, created_by) VALUES (?, 1, ?, ?, ?)', [legacy, JSON.stringify(legacyRecipe), recipes.bodyHash(legacyRecipe), owner5]);
+    await db.run('INSERT INTO media_sound_inputs (sound_id, version, object_id, from_ms, to_ms) VALUES (?, 1, ?, 0, 1000)', [legacy, v1.media_id]);
+    const legacyDl = await call('GET', `/api/v2/live/sounds/${legacy}/download`);
+    assert.strictEqual(legacyDl.status, 404, `a sound over another sound's render is not handed out: ${JSON.stringify(legacyDl.body)}`);
+    assert.strictEqual((await anon(`/s/${legacy}/audio`)).status, 404, 'nor played');
+    const legacySeen = (await call('GET', `/api/v2/live/sounds/${legacy}`)).body.sound;
+    assert.deepStrictEqual([legacySeen.status, legacySeen.error_code], ['failed', 'media.sound.source_is_sound'], JSON.stringify(legacySeen));
+    assert.strictEqual(await db.get("SELECT id FROM media_jobs WHERE job_type = 'sound.render' AND params::text LIKE ?", [`%${legacy}%`]), undefined, 'and nothing encodes it');
+    require('../server/actor-limits').limits.reset();   // the checks above are not the edits' budget (10 a minute)
+
     // ── PATCH: the maker's only; the same recipe again is no new version; an edit from an old version is a conflict ──
     assert.strictEqual((await call('PATCH', `/api/v2/live/sounds/${snd}`, { user: 6, body: { title: 'Mine now' } })).status, 404, "someone else's sound is missing to them");
     assert.strictEqual((await call('PATCH', `/api/v2/live/sounds/${snd}`, { body: { colour: 'red' } })).status, 400);
@@ -139,6 +162,34 @@ const { spawnSync } = require('child_process');
     const dl = await call('GET', `/api/v2/live/sounds/${snd}/download`);
     assert.strictEqual(dl.status, 302);
     assert.strictEqual((await anon(before.location)).status, 200, 'the signed address works before');
+    // A render whose copy is remote passes through Media: no storage address to keep playing after it is taken back
+    const placement = require('../server/placement/router');
+    const realRoute = placement.route;
+    const bytes = fs.readFileSync((await model.getObject(head.media_id)).canonical_key);
+    const storageReads = [];
+    const storage = http.createServer((req, res) => {
+        storageReads.push(req.headers.range || null);
+        const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || '');
+        if (!m) { res.writeHead(200, { 'content-length': bytes.length }); return res.end(bytes); }
+        const a = Number(m[1]); const b = m[2] ? Number(m[2]) : bytes.length - 1;
+        res.writeHead(206, { 'content-length': b - a + 1, 'content-range': `bytes ${a}-${b}/${bytes.length}` });
+        res.end(bytes.subarray(a, b + 1));
+    });
+    await new Promise((r) => storage.listen(0, '127.0.0.1', r));
+    const storageUrl = `http://127.0.0.1:${storage.address().port}/bucket/render?X-Amz-Signature=1`;
+    placement.route = async (opts) => (opts.object && opts.object.id === head.media_id
+        ? { provider: 'b2', url: storageUrl, candidates: [{ provider: 'b2', key: 'objects/render', state: 'present' }] } : realRoute(opts));
+    try {
+        const viaMedia = await fetch(before.location.replace('https://media.test', api), { redirect: 'manual' });
+        assert.deepStrictEqual([viaMedia.status, viaMedia.headers.get('location')], [200, null], 'no redirect to the storage address');
+        assert.ok(Buffer.from(await viaMedia.arrayBuffer()).equals(bytes), 'the bytes come through Media');
+        const ranged = await fetch(before.location.replace('https://media.test', api), { redirect: 'manual', headers: { range: 'bytes=0-9' } });
+        assert.deepStrictEqual([ranged.status, ranged.headers.get('content-range'), (await ranged.arrayBuffer()).byteLength], [206, `bytes 0-9/${bytes.length}`, 10], 'a seek is passed on');
+        assert.deepStrictEqual(storageReads, [null, 'bytes=0-9']);
+    } finally {
+        placement.route = realRoute;
+        storage.close();
+    }
     // A copy a job made of the render before (a split part follows no variant row), and the jobs API makes no more of it
     const splitJob = (await queue.enqueue({ appId: 'live', type: 'object.split', objectId: head.media_id, params: { parts: 2 }, createdBy: 'test' })).job;
     worker.kick();
@@ -198,19 +249,30 @@ const { spawnSync } = require('child_process');
     assert.notStrictEqual(survivor.media_id, shared.media_id, 'from a new file');
     assert.ok(replayed.location.includes(`/o/${survivor.media_id}?`));
     assert.strictEqual((await model.getObject(shared.media_id)).lifecycle_status, 'deleted', 'the deleted sound\'s file stays deleted');
+    assert.strictEqual((await call('DELETE', `/api/v2/live/sounds/${twinA.id}`, { user: 7 })).status, 204, 'a repeated DELETE (a lost reply) is fine');
+    assert.strictEqual((await model.getObject(survivor.media_id)).lifecycle_status, 'ready', "and leaves the survivor's new file alone");
+    assert.strictEqual((await anon(`/s/${twinB.body.sound.id}/audio`)).status, 302, 'which still plays');
 
     // ── Every new encode counts against the day's allowance, a retry of a cache row whose render is gone too ──
     const owner7 = (await db.get('SELECT owner_subject FROM media_sounds WHERE id = ?', [survivor.id])).owner_subject;
     await model.softDelete(await model.getObject(survivor.media_id));
-    await db.run('INSERT INTO media_sound_renders (app_id, owner_subject, render_key, format, duration_ms) VALUES (?, ?, ?, ?, ?)', ['live', owner7, 'f'.repeat(64), 'm4a', 4 * 3600 * 1000]);
+    await db.run('INSERT INTO media_sound_encodes (job_id, app_id, owner_subject, render_key, format, duration_ms) VALUES (?, ?, ?, ?, ?, ?)', ['job_filler', 'live', owner7, 'f'.repeat(64), 'm4a', 4 * 3600 * 1000]);
     const over = await call('GET', `/api/v2/live/sounds/${survivor.id}/download`, { user: 7 });
     assert.deepStrictEqual([over.status, over.body && over.body.code], [429, 'media.sound.daily_limit'], `a retry past the day's allowance is refused: ${JSON.stringify(over.body)}`);
     const waiting = await fetch(`${api}/s/${survivor.id}/audio`, { redirect: 'manual' });
     assert.deepStrictEqual([waiting.status, (await waiting.json()).code, Number(waiting.headers.get('retry-after')) >= 1], [503, 'media.sound.daily_limit', true], 'a read waits for the allowance too');
-    await db.run('DELETE FROM media_sound_renders WHERE render_key = ?', ['f'.repeat(64)]);
+    // Room for one more encode of this edit (2.5 s), not two: the same edit encoded again counts again
+    const spent7 = Number((await db.get("SELECT COALESCE(SUM(duration_ms), 0) AS n FROM media_sound_encodes WHERE owner_subject = ? AND job_id != 'job_filler'", [owner7])).n);
+    assert.ok(spent7 >= 5000, `the encodes of the twins are in the ledger: ${spent7}`);
+    await db.run("UPDATE media_sound_encodes SET duration_ms = ? WHERE job_id = 'job_filler'", [4 * 3600 * 1000 - spent7 - 3750]);
     const within = await call('GET', `/api/v2/live/sounds/${survivor.id}/download`, { user: 7 });
     assert.strictEqual(within.status, 202, `within it, the retry starts: ${JSON.stringify(within.body)}`);
     assert.ok(await waitFor(async () => (await queue.get(within.body.job.id)).status === 'succeeded'), 'the retry renders');
+    await model.softDelete(await model.getObject((await call('GET', `/api/v2/live/sounds/${survivor.id}`, { user: 7 })).body.sound.media_id));
+    const twice = await call('GET', `/api/v2/live/sounds/${survivor.id}/download`, { user: 7 });
+    assert.deepStrictEqual([twice.status, twice.body && twice.body.code], [429, 'media.sound.daily_limit'], `the same edit encoded again counts again: ${JSON.stringify(twice.body)}`);
+    await db.run("DELETE FROM media_sound_encodes WHERE job_id = 'job_filler'");
+    assert.strictEqual((await ready(survivor.id, 7)).status, 'ready', 'within the allowance again, its read makes it again');
 
     // ── DELETE takes the delete verb (media.object.delete), not transform ──
     const transformOnly = await call('DELETE', `/api/v2/live/sounds/${survivor.id}`, { user: 7, bearer: svc(['media.derivative.create']) });
@@ -250,6 +312,8 @@ const { spawnSync } = require('child_process');
     const rejoined = await ready(second.body.sound.id);
     assert.strictEqual(rejoined.status, 'ready', `its read rendered it again: ${JSON.stringify(rejoined)}`);
     assert.notStrictEqual(rejoined.job_id, first.job_id);
+    assert.strictEqual((await call('POST', `/api/v2/live/sounds/${first.id}/withdraw`, { user: 6 })).status, 200, 'taking it back again is fine');
+    assert.strictEqual((await model.getObject(rejoined.media_id)).lifecycle_status, 'ready', "and leaves the other sound's new file alone");
 
     // ── A source made private while its render runs: the job saves no file ──
     const mid = await mk('mid.m4a', 6, 'public');

@@ -118,14 +118,16 @@ async function view(sound, { refused = null } = {}) {
 }
 
 /**
- * Audio rendered today (UTC) for this maker, against the day's allowance: throws 429 media.sound.daily_limit past it.
- * The render about to start (its key and format) is left out of the sum: a retry rewrites that cache row as today's.
+ * Audio encoded today (UTC) for this maker, against the day's allowance: throws 429 media.sound.daily_limit past it.
+ * Summed from the encode ledger (media_sound_encodes, one row per encode started), so the same edit encoded again
+ * counts again. In the caller's transaction, under a lock on the maker: two encodes at once are summed one after the other.
  */
-async function checkDaily(appId, owner, addMs, allOwn, { key, format }) {
+async function checkDaily(appId, owner, addMs, allOwn) {
+    await db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`media.sounds.daily:${appId}:${owner}`]);
     const now = new Date();
-    const used = Number((await db.get(`SELECT COALESCE(SUM(duration_ms), 0) AS n FROM media_sound_renders
-        WHERE app_id = ? AND owner_subject = ? AND created_at >= ? AND NOT (render_key = ? AND format = ?)`,
-    [appId, owner, `${now.toISOString().slice(0, 10)} 00:00:00`, key, format])).n);
+    const used = Number((await db.get(`SELECT COALESCE(SUM(duration_ms), 0) AS n FROM media_sound_encodes
+        WHERE app_id = ? AND owner_subject = ? AND created_at >= ?`,
+    [appId, owner, `${now.toISOString().slice(0, 10)} 00:00:00`])).n);
     const allowance = allOwn ? DAILY_OWN_MS : DAILY_MS;
     if (used + addMs <= allowance) return;
     const midnight = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
@@ -143,6 +145,7 @@ async function loadSound(req, res, maker) {
 }
 
 const missingSource = (id) => new recipes.SoundError(404, 'media.object.not_found', `No such object in this namespace: ${id}`);
+const quotesSound = () => new recipes.SoundError(422, 'media.sound.source_is_sound', 'A sound quotes recordings, not another sound\'s render: quote the moments it was made from');
 
 /**
  * May this maker quote these (ready) sources now? Throws the problem when not: a hidden source, one private to someone
@@ -157,9 +160,13 @@ async function mayQuote(req, maker, objects) {
     }
 }
 
-/** The problem that refuses the maker the head version's sources now (mayQuote), or null. Missing sources are not asked. */
+/**
+ * The problem that refuses the maker the head version's sources now (mayQuote, or a source that is another sound's
+ * render), or null. Missing sources are not asked.
+ */
 async function headRefusal(req, maker, sound) {
-    const { objects } = await jobs.loadSources(sound.app_id, await headRecipe(sound));
+    const { objects, renders } = await jobs.loadSources(sound.app_id, await headRecipe(sound));
+    if (Object.keys(renders).length) return quotesSound();
     try { await mayQuote(req, maker, objects); } catch (err) {
         if (err instanceof recipes.SoundError) return err;
         throw err;
@@ -167,30 +174,13 @@ async function headRefusal(req, maker, sound) {
     return null;
 }
 
-/**
- * The sound render this object is, or was copied from by a job (a remux, a split part, a waveform: adopt() writes
- * `derived_from` in the copy's metadata, jobs/derive.js). → { render, sound } (`sound` null when missing), or null when
- * the object owes nothing to a sound. A chain deeper than any job makes is { render: null }: a render nobody may read.
- */
-async function renderLineage(obj) {
-    let cur = obj;
-    for (let hop = 0; cur && hop < 8; hop++) {
-        const md = model.parseJson(cur.metadata, {}) || {};
-        if (md.sound_id && md.render_key) {
-            return { render: cur, sound: await db.get('SELECT * FROM media_sounds WHERE id = ? AND app_id = ?', [String(md.sound_id), cur.app_id]) };
-        }
-        if (!md.derived_from) return null;
-        const parent = await model.getObject(String(md.derived_from));
-        if (!parent || parent.app_id !== cur.app_id) return null;
-        cur = parent;
-    }
-    return { render: null, sound: null };
-}
+const renderLineage = jobs.renderLineage;
 
 /**
  * The render's sources while it may still be handed out by anyone, else null: its sound is active (not deleted, not
  * taken back), the render itself is ready (unless it is `self`, the object asked about: a restore asks of a deleted
- * one), and every source is ready, in its tenant and not hidden.
+ * one), and every source is ready, in its tenant, not hidden and not itself a sound's render (whose own sources a
+ * check of this render's would not see).
  */
 async function liveSources(lin, self) {
     if (!lin.render || !lin.sound || lin.sound.status !== 'active') return null;
@@ -199,6 +189,7 @@ async function liveSources(lin, self) {
     for (const r of await db.all("SELECT to_object_id FROM media_relationships WHERE from_object_id = ? AND relation = 'derived_from'", [lin.render.id])) {
         const src = await model.getObject(r.to_object_id);
         if (!src || src.app_id !== lin.render.app_id || src.lifecycle_status !== 'ready' || !access.safe(src)) return null;
+        if (await renderLineage(src)) return null;
         objects[src.id] = src;
     }
     return objects;
@@ -239,8 +230,14 @@ async function renderWithheld(obj) {
 
 /** May this maker quote these sources? → { objects, generations, allOwn, durationMs }, or throws the problem. */
 async function checkSources(req, maker, recipe) {
-    const { objects, generations, unavailable } = await jobs.loadSources(req.appId, recipe);
-    if (unavailable.length) throw missingSource(unavailable[0]);
+    const { objects, generations, unavailable, renders } = await jobs.loadSources(req.appId, recipe);
+    const missing = unavailable.find((id) => !renders[id]);
+    if (missing) throw missingSource(missing);
+    // Another sound's render: refused as that, once the caller could see it at all (else it is as missing as any).
+    if (Object.keys(renders).length) {
+        await mayQuote(req, maker, renders);
+        throw quotesSound();
+    }
     await mayQuote(req, maker, objects);
     const allOwn = Object.values(objects).every((o) => ownsObject(maker, o));
     const { duration_ms: durationMs } = recipes.timeline(recipe);
@@ -278,7 +275,7 @@ async function startPlayback(sound, version, recipe, chk, maker) {
     const key = recipes.renderKey(recipe, chk.generations, recipes.PLAYBACK_FORMAT);
     const format = recipes.PLAYBACK_FORMAT;
     return await jobs.ensureRender({ appId: sound.app_id, owner: sound.owner_subject, ownerUserId: sound.owner_user_id, soundId: sound.id, version, recipe,
-        key, format, createdBy: maker.owner, admit: () => checkDaily(sound.app_id, sound.owner_subject, chk.durationMs, chk.allOwn, { key, format }) });
+        key, format, createdBy: maker.owner, admit: () => checkDaily(sound.app_id, sound.owner_subject, chk.durationMs, chk.allOwn) });
 }
 
 /**
@@ -333,11 +330,13 @@ function quotesMine(req, maker) {
  * A sound that is deleted or taken back loses its renders: each one made for it, and the files its head version would
  * serve (a render shared with another sound of the same maker is made again for that one on its next read). The
  * variant rows go first, so restoring a source never brings a render back. A held render stays, as every held object.
+ * `shared` is false when this sound was already deleted or taken back (a replay of the request): its served files went
+ * then, so the cache row now names what a surviving twin made for itself since, and only files made for this sound go.
  */
-async function dropRenders(sound) {
+async function dropRenders(sound, { shared = true } = {}) {
     const recipe = await headRecipe(sound);
     const { generations, unavailable } = await jobs.loadSources(sound.app_id, recipe);
-    const keys = unavailable.length ? [] : Object.keys(recipes.FORMATS).map((f) => recipes.renderKey(recipe, generations, f));
+    const keys = !shared || unavailable.length ? [] : Object.keys(recipes.FORMATS).map((f) => recipes.renderKey(recipe, generations, f));
     const served = new Set(keys.length ? (await db.all(`SELECT object_id FROM media_sound_renders WHERE app_id = ? AND owner_subject = ? AND object_id IS NOT NULL
         AND render_key IN (${keys.map(() => '?').join(', ')})`, [sound.app_id, sound.owner_subject, ...keys])).map((r) => r.object_id) : []);
     const made = await db.all(`SELECT DISTINCT v.derived_object_id AS id FROM media_sound_inputs i JOIN media_variants v ON v.object_id = i.object_id
@@ -502,10 +501,13 @@ router.delete('/:snd', remove, limits('media.sound.update', QUEUE), async (req, 
         if (!maker) return problem(res, 400, 'media.sound.invalid', 'X-OV-Subject must be a user subject');
         const sound = await loadSound(req, res, maker);
         if (!sound) return;
-        // deleted_by 'owner': the source trigger brings back only what a source took with it, never this.
-        await db.run(`UPDATE media_sounds SET status = 'deleted', deleted_by = 'owner', deleted_at = COALESCE(deleted_at, ov_now()), updated_at = ov_now()
-                       WHERE id = ? AND NOT (status = 'deleted' AND deleted_by = 'owner')`, [sound.id]);
-        await dropRenders(sound);
+        // deleted_by 'owner': the source trigger brings back only what a source took with it, never this. One transaction:
+        // a delete cut short is done again whole, and a repeat (nothing changed) leaves a twin's new render alone.
+        await db.getDb().tx(async () => {
+            const changed = await db.run(`UPDATE media_sounds SET status = 'deleted', deleted_by = 'owner', deleted_at = COALESCE(deleted_at, ov_now()), updated_at = ov_now()
+                           WHERE id = ? AND NOT (status = 'deleted' AND deleted_by = 'owner')`, [sound.id]);
+            await dropRenders(sound, { shared: changed.changes > 0 });
+        });
         res.status(204).end();
     } catch (err) { sendError(res, err); }
 });
@@ -540,9 +542,12 @@ router.post('/:snd/withdraw', transform, limits('media.sound.withdraw', QUEUE), 
         if (!quoted) return problem(res, 404, 'media.sound.not_found', 'No such sound');
         // Taken back for good: nothing restores it (the source trigger only revives 'deleted' by a source), and a first
         // withdrawal is never overwritten. A sound its maker deleted stays deleted.
-        await db.run(`UPDATE media_sounds SET status = 'withdrawn', withdrawn_by = ?, withdrawn_reason = ?, updated_at = ov_now()
-                       WHERE id = ? AND status != 'withdrawn' AND NOT (status = 'deleted' AND deleted_by = 'owner')`, [maker.owner, reason, id]);
-        await dropRenders(quoted);
+        // As DELETE: one transaction, and a repeat leaves a twin's new render alone.
+        await db.getDb().tx(async () => {
+            const changed = await db.run(`UPDATE media_sounds SET status = 'withdrawn', withdrawn_by = ?, withdrawn_reason = ?, updated_at = ov_now()
+                           WHERE id = ? AND status != 'withdrawn' AND NOT (status = 'deleted' AND deleted_by = 'owner')`, [maker.owner, reason, id]);
+            await dropRenders(quoted, { shared: changed.changes > 0 });
+        });
         const now = await db.get('SELECT status FROM media_sounds WHERE id = ?', [id]);
         res.set('Cache-Control', 'private, no-store').json({ sound: { id, status: now.status } });
     } catch (err) { sendError(res, err); }
@@ -575,7 +580,7 @@ router.get('/:snd/download', transform, limits('media.sound.download', QUEUE), a
             }
             return await jobs.ensureRender({ appId: sound.app_id, owner: sound.owner_subject, ownerUserId: sound.owner_user_id, soundId: sound.id,
                 version: sound.head_version, recipe, key, format, createdBy: maker.owner,
-                admit: () => checkDaily(sound.app_id, sound.owner_subject, recipes.timeline(recipe).duration_ms, Object.values(objects).every((o) => ownsObject(maker, o)), { key, format }) });
+                admit: () => checkDaily(sound.app_id, sound.owner_subject, recipes.timeline(recipe).duration_ms, Object.values(objects).every((o) => ownsObject(maker, o))) });
         });
         if (out.object) return res.redirect(302, signing.signedDownloadUrl(out.object.id).url);
         require('../jobs/worker').kick();
@@ -601,6 +606,7 @@ publicRouter.get('/s/:snd/audio', limits('media.sound.audio', { minute: 120, hou
         for (const src of new Set(recipe.parts.map((p) => p.src))) {
             const obj = await model.getObject(src);
             if (!obj || obj.app_id !== sound.app_id || !await access.allow({ object: obj, principal })) return missing();
+            if (await renderLineage(obj)) return missing();   // another sound's render: no check here sees its sources
         }
         const again = await renderOnRead(sound);
         if (again.started) require('../jobs/worker').kick();

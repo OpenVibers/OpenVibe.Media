@@ -16,7 +16,8 @@
  *                                     - VODs, clips and files are removed like their delete routes do (the bytes
  *                                       everywhere, the row, and the object through the row-delete trigger);
  *                                     - the thumbnails of those VODs and clips are marked deleted;
- *                                     - the sounds the subject made go with their renders, versions and moments.
+ *                                     - the sounds the subject made go with their renders, versions and moments,
+ *                                       and the ledger of what they encoded.
  *                                     Media under a retention hold (ADR-006) is kept and counted.
  *                                     Media then confirms with counts (POST /internal/account-deletions/:id/confirmations).
  */
@@ -110,6 +111,7 @@ async function erase(db, subjects) {
         }
     }
     await db.prepare(`DELETE FROM media_sound_renders WHERE owner_subject IN ${inList(subjects)}`).run(...subjects);
+    await db.prepare(`DELETE FROM media_sound_encodes WHERE owner_subject IN ${inList(subjects)}`).run(...subjects);
     const objs = await db.prepare(`SELECT * FROM media_objects WHERE owner_subject IN ${inList(subjects)} AND lifecycle_status != 'deleted' ORDER BY (kind = 'thumbnail'), created_at`).all(...subjects);
     for (const o of objs) {
         if (await model.isHeld(o.id)) { bump(retained, 'held_media'); continue; }
