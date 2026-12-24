@@ -274,6 +274,77 @@ const crypto = require('crypto');
         assert.ok(!fs.existsSync(spoolFile));
         console.log('✅ CLI: a failed last write is kept on disk and added once by the service; lost only with exit 1');
 
+        // ── The spool file is written whole before it is named and the counts cleared ──
+        // The disk takes at most 16 bytes per write (a short write, as a full or slow disk can): the rest is written
+        // too, and the service's flush adds every count. A write that makes no progress is a failure: lost, exit 1,
+        // no file left behind.
+        const realWriteSync = fs.writeSync; const realOpenSync = fs.openSync;
+        const limitSpoolWrites = (max) => {
+            const spoolFds = new Set();
+            fs.openSync = (file, ...rest) => { const fd = realOpenSync(file, ...rest); if (String(file).startsWith(spoolDir + path.sep)) spoolFds.add(fd); return fd; };
+            fs.writeSync = (fd, data, a, b, c) => {
+                if (!spoolFds.has(fd)) return realWriteSync(fd, data, a, b, c);
+                let buf = data; let off = a || 0; let len = b; let pos = c;
+                if (typeof data === 'string') { buf = Buffer.from(data, 'utf8'); off = 0; len = buf.length; pos = typeof a === 'number' ? a : null; }
+                if (len === undefined) len = buf.length - off;
+                return max ? realWriteSync(fd, buf, off, Math.min(len, max), pos) : 0;
+            };
+        };
+        const restoreWrites = () => { fs.writeSync = realWriteSync; fs.openSync = realOpenSync; };
+        const spoolFiles = () => fs.readdirSync(spoolDir).sort();
+        reads._reset();
+        await db.run('DELETE FROM media_b2_read_days');
+        refuseCounts(); limitSpoolWrites(16);
+        let short;
+        try { short = await runCli(['--vod', '1', '--execute', '--no-http', '--out', path.join(tmp, 'short.json')]); } finally { db.run = realRun; restoreWrites(); }
+        assert.strictEqual(short.status, 0, short.stderr + short.stdout);
+        const shortArt = JSON.parse(fs.readFileSync(path.join(tmp, 'short.json'), 'utf8'));
+        assert.strictEqual(shortArt.b2_reads.lost, false);
+        assert.ok(fs.statSync(shortArt.b2_reads.spooled).size > 16, 'more than the first short write');
+        JSON.parse(fs.readFileSync(shortArt.b2_reads.spooled, 'utf8'));
+        reads._reset();
+        assert.strictEqual(await reads.flush({ spooled: true }), 2);
+        assert.deepStrictEqual(await allCounts(), drillCounts, 'a spool written in short pieces is recovered whole');
+        assert.deepStrictEqual(spoolFiles(), [], 'and removed, nothing set aside');
+
+        reads._reset();
+        await db.run('DELETE FROM media_b2_read_days');
+        refuseCounts(); limitSpoolWrites(0);
+        let stuck;
+        try { stuck = await runCli(['--vod', '1', '--execute', '--no-http', '--out', path.join(tmp, 'stuck.json')]); } finally { db.run = realRun; restoreWrites(); }
+        assert.strictEqual(stuck.status, 1, 'a spool write that makes no progress loses the counts: exit 1');
+        assert.match(stuck.stderr, /could not be kept on disk \(short write: 0 of \d+ bytes\).*"purpose":"drill"/);
+        assert.deepStrictEqual(spoolFiles(), [], 'no partial file, named or not');
+        assert.strictEqual(reads.held().reduce((t, b) => t + b.bytes, 0), 2 * 1024 * 1024 + bytes.length, 'the counts stay in memory');
+        console.log('✅ CLI: a short disk write is completed before the spool is named; no progress is a loss, said with exit 1');
+
+        // ── A filesystem error reading a spool keeps it for the next flush; only malformed content is set aside ──
+        reads._reset();
+        await db.run('DELETE FROM media_b2_read_days');
+        refuseCounts();
+        try { kept = await runCli(['--vod', '1', '--execute', '--no-http', '--out', path.join(tmp, 'kept2.json')]); } finally { db.run = realRun; }
+        const keptFile = JSON.parse(fs.readFileSync(path.join(tmp, 'kept2.json'), 'utf8')).b2_reads.spooled;
+        reads._reset();
+        const realReadFileSync = fs.readFileSync;
+        fs.readFileSync = (file, ...rest) => {
+            if (String(file) === keptFile) throw Object.assign(new Error(`EIO: i/o error, read '${file}'`), { code: 'EIO', errno: -5 });
+            return realReadFileSync(file, ...rest);
+        };
+        try { await reads.flush({ spooled: true }); } finally { fs.readFileSync = realReadFileSync; }
+        assert.deepStrictEqual(await allCounts(), {}, 'nothing added while the file cannot be read');
+        assert.deepStrictEqual(spoolFiles(), [path.basename(keptFile)], 'a read error leaves the spool where it is, not .bad');
+        assert.strictEqual(await reads.flush({ spooled: true }), 2, 'the next flush, I/O back, adds it');
+        assert.deepStrictEqual(await allCounts(), drillCounts);
+        assert.deepStrictEqual(spoolFiles(), []);
+        const junk = `${day}-1-aaaaaaaaaaaa.json`; const noBatch = `${day}-1-bbbbbbbbbbbb.json`;
+        fs.writeFileSync(path.join(spoolDir, junk), '{"version":1,"ba');
+        fs.writeFileSync(path.join(spoolDir, noBatch), '{"version":1}');
+        await reads.flush({ spooled: true });
+        assert.deepStrictEqual(spoolFiles(), [`${junk}.bad`, `${noBatch}.bad`], 'malformed content is set aside, never deleted');
+        assert.deepStrictEqual(await allCounts(), drillCounts, 'and never counted');
+        fs.unlinkSync(path.join(spoolDir, `${junk}.bad`)); fs.unlinkSync(path.join(spoolDir, `${noBatch}.bad`));
+        console.log('✅ flush: a spool it cannot read now is retried; only malformed content goes to .bad');
+
         media.close();
         s3.close();
         console.log('\nr2 eviction drill: all checks passed');

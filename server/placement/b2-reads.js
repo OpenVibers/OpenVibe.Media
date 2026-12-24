@@ -144,7 +144,9 @@ const count = (v) => (Number.isSafeInteger(Number(v)) && Number(v) >= 0 ? Number
 
 /**
  * Keep the counts in memory on disk, for a script about to exit whose write failed: the service's next flush adds
- * them under their own days. Returns the file (null when there was nothing); a failed write throws, the counts kept.
+ * them under their own days. Returns the file (null when there was nothing). The whole file is written and synced
+ * before it gets its name and the counts are cleared: a short write is continued, a write that makes no progress
+ * throws, and any failure removes the partial file and keeps the counts in memory.
  */
 function spool() {
     if (!pending.size) return null;
@@ -153,14 +155,31 @@ function spool() {
     fs.mkdirSync(dir, { recursive: true });
     const name = `${dayOf(Date.now())}-${process.pid}-${crypto.randomBytes(6).toString('hex')}.json`;
     const tmp = path.join(dir, `.${name}.tmp`);
-    const fd = fs.openSync(tmp, 'w', 0o600);
-    try { fs.writeSync(fd, JSON.stringify({ version: 1, batch })); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    fs.renameSync(tmp, path.join(dir, name));
+    const buf = Buffer.from(JSON.stringify({ version: 1, batch }), 'utf8');
+    try {
+        const fd = fs.openSync(tmp, 'w', 0o600);
+        try {
+            for (let off = 0; off < buf.length;) {
+                const n = fs.writeSync(fd, buf, off, buf.length - off, off);
+                if (!(n > 0)) throw new Error(`short write: ${off} of ${buf.length} bytes`);
+                off += n;
+            }
+            fs.fsyncSync(fd);
+        } finally { fs.closeSync(fd); }
+        fs.renameSync(tmp, path.join(dir, name));
+    } catch (err) {
+        try { fs.unlinkSync(tmp); } catch { /* not there, or left for a person: a dot file the flush never reads */ }
+        throw err;
+    }
     pending = new Map();
     return path.join(dir, name);
 }
 
-/** The spool files with their valid rows; an unreadable file is set aside as .bad (said, never counted). */
+/**
+ * The spool files with their valid rows. A file that cannot be read now (a filesystem error) stays where it is for
+ * the next flush; only content that is not a spool (not JSON, or no batch list) is set aside as .bad, said, never
+ * counted.
+ */
 function readSpool() {
     const dir = spoolDir();
     let names;
@@ -168,15 +187,20 @@ function readSpool() {
     const out = [];
     for (const name of names.filter((x) => SPOOL_NAME.test(x)).sort()) {
         const file = path.join(dir, name);
+        let text;
+        try { text = fs.readFileSync(file, 'utf8'); } catch (err) {
+            if (err.code !== 'ENOENT') console.warn(`[B2] read counts spool ${name} could not be read, kept for the next flush: ${err.message}`);
+            continue;
+        }
         let parsed;
-        try { parsed = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (err) {
-            if (err.code === 'ENOENT') continue;
-            console.warn(`[B2] read counts spool ${name} is unreadable, set aside: ${err.message}`);
+        try { parsed = JSON.parse(text); } catch { parsed = null; }
+        if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.batch)) {
+            console.warn(`[B2] read counts spool ${name} is not a spool file, set aside`);
             try { fs.renameSync(file, `${file}.bad`); } catch { /* left for a person */ }
             continue;
         }
         const batch = [];
-        for (const b of (parsed && Array.isArray(parsed.batch) ? parsed.batch : [])) {
+        for (const b of parsed.batch) {
             const reads = count(b && b.reads); const bytes = count(b && b.bytes);
             if (!b || !/^\d{4}-\d{2}-\d{2}$/.test(String(b.day)) || reads === null || bytes === null) continue;
             batch.push({ day: String(b.day), purpose: Object.prototype.hasOwnProperty.call(PURPOSES, b.purpose) ? b.purpose : 'other', reads, bytes });
