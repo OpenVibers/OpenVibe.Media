@@ -458,6 +458,25 @@ function watchIndexable(kind, record) {
     return visibility === 'public' && !pageElsewhere && !isAiClip(kind, record);
 }
 
+// The health states finalize, the recorder and the health job quarantine a recording with (crawl.js WATCH_WHERE).
+const UNPUBLISHED_HEALTH = new Set(['corrupt', 'zero_byte', 'missing_file', 'needs_review']);
+
+/**
+ * May this watch page send its title to Search as the "Elsewhere on OpenVibe" query? Only when the route enforced a
+ * public audience (`audience`, from the share row when there is one: a grouped VOD can keep a Specific-people share
+ * while a sibling's update marks its row public) and the row is published: public in the column and in is_public
+ * (a quarantine clears is_public and leaves visibility), not quarantined, not in a quarantined health state, titled.
+ * A caller that did not read the audience (null, or a failed share read) gets no query.
+ */
+function relatedQueryAllowed(kind, record, audience) {
+    if (audience !== 'public' || !record || !String(record.title || '').trim()) return false;
+    if ((record.visibility || (Number(record.is_public) ? 'public' : 'private')) !== 'public') return false;
+    // vods.is_public is the publication switch (WATCH_WHERE: = 1); a clip row with none is public (COALESCE 1).
+    if (kind === 'vod' ? Number(record.is_public) !== 1 : (record.is_public != null && Number(record.is_public) !== 1)) return false;
+    if (record.quarantined_at || UNPUBLISHED_HEALTH.has(String(record.health_status || ''))) return false;
+    return true;
+}
+
 /**
  * The source VOD link for an AI clip, or null. `record.source_vod` is read with the clip
  * (server/public/source-vod.js): it must be a row /v/:id answers 200 for — not private, not a
@@ -503,7 +522,8 @@ function unavailableText(kind, reason) {
  * (callers that vouch for the bytes themselves) the player is rendered.
  */
 /** opts.train: false when the uploader said no to AI training (robots meta noai, noimageai; server/ai-training.js). */
-function renderWatchPage(kind, record, readiness = null, captionLangs = null, { train = true } = {}) {
+/** opts.audience: the audience the route enforced (the share row's, else the column's); null when it was not read. */
+function renderWatchPage(kind, record, readiness = null, captionLangs = null, { train = true, audience = null } = {}) {
     const isVod = kind === 'vod';
     const id = record.id;
     const self = `${config.publicUrl}/${isVod ? 'v' : 'c'}/${id}`;
@@ -588,10 +608,10 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null, { 
     // identity in the URL; the kit keeps at most four and appends ?ov_from=media.
     // Elsewhere on OpenVibe (plan 10r(c)): Shared ov-related.js fills this place with relatives from the other
     // sites (the navbar loads it for the mark; at Media's current Shared pin the place simply stays empty and
-    // takes no room). Public, titled items only — the same gate as the sibling adoptions (Blog, Deals, Pics,
-    // Video, Community): a private or unlisted item's title never leaves this service as a search query.
+    // takes no room). Its data-q is sent to Search, so only an item everybody may see carries it
+    // (relatedQueryAllowed): never a private, unlisted, Specific-people or quarantined item's title.
     const mediaHost = (() => { try { return new URL(config.publicUrl).hostname; } catch { return 'openvibe.media'; } })();
-    const related = (record.visibility || (record.is_public ? 'public' : 'private')) === 'public' && record.title
+    const related = relatedQueryAllowed(kind, record, audience)
         ? `<section class="ovm-related" data-ov-related data-q="${esc(snip(record.title, 120))}" data-site="${esc(mediaHost)}" data-limit="6"></section>\n  `
         : '';
 
@@ -683,4 +703,4 @@ function renderShareGate(kind, id, { signedInAs = null, signInUrl = '/auth/login
     });
 }
 
-module.exports = { wantsHtmlPage, renderWatchPage, renderShareGate, sourcePage, canonicalPageUrl, watchIndexable, isAiClip };
+module.exports = { wantsHtmlPage, renderWatchPage, renderShareGate, sourcePage, canonicalPageUrl, watchIndexable, relatedQueryAllowed, isAiClip };
