@@ -41,6 +41,7 @@ function isFinalizing(vodId) {
 // `hls` selects the playlist fields: undefined = discover
 // them for this row (a single-item read), false = omit them (an event payload must never carry a signed
 // URL into the outbox), an object = the answer the list route already batched (objects/hls.discoveryMany).
+const pictureUrl = (...a) => require('../thumbnails/private-pictures').pictureUrl(...a);
 async function vodPublic(vod, { readiness = false, revision = false, hls, counts = false, realFor = null } = {}) {
     if (!vod) return null;
     // The distinct-visitor count (how many different people looked) is the creator's number as much as the real
@@ -73,12 +74,16 @@ async function vodPublic(vod, { readiness = false, revision = false, hls, counts
         // Absolute URLs — consumers on other origins (app SPAs) render these
         // directly; relative paths resolved against the app's origin and broke.
         playback_url: `${config.publicUrl}/v/${vod.id}`,
-        thumbnail_url: _absUrl(vod.thumbnail_url),
+        // A private row's pictures are signed for the item's own answer (its route refuses strangers), never an event's.
+        thumbnail_url: pictureUrl('vod', vod, _absUrl(vod.thumbnail_url), { hls }),
         // The hover preview (preview.make): 6 s muted MP4, with the WebM of the same moment beside it. Null until made.
-        preview_url: _absUrl(require('../thumbnails/preview-service').normalizePreviewUrl(vod.preview_url)),
-        preview_webm_url: _absUrl(require('../thumbnails/preview-service').normalizePreviewUrl(vod.preview_webm_url)),
+        preview_url: pictureUrl('vod', vod, _absUrl(require('../thumbnails/preview-service').normalizePreviewUrl(vod.preview_url)), { hls }),
+        preview_webm_url: pictureUrl('vod', vod, _absUrl(require('../thumbnails/preview-service').normalizePreviewUrl(vod.preview_webm_url)), { hls }),
         // No picture in the source (an audio-only browser broadcast, Media#240): one probe at finalize says so once.
         audio_only: !!vod.audio_only,
+        // The video is black all the way (its picture job looked over the whole length): the card can say so. Only
+        // while the picture is still that judged frame (thumbnail-service pictureDark).
+        picture_dark: require('../thumbnails/thumbnail-service').pictureDark(vod),
         storage_provider: vod.storage_provider || 'local',
         visibility: vod.visibility || 'public',
         // The share.v1 audience, when the caller looked it up: `people` has no visibility column of its own
