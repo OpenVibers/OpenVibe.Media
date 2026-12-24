@@ -121,6 +121,9 @@ const ready = (async () => {
     // carry their own parsers and service-token guards.
     const s3 = require('./s3/routes');
     app.use((req, res, next) => (s3.isS3Host(req) ? s3(req, res, next) : next()));
+    // Public streaming capability discovery (Streaming Core order step 8): anonymous metadata before the
+    // credentialed API and page routes; HLS/transcode follow Media's runtime flags.
+    require('./streaming-capabilities').mountPublicCapabilities(app, { config, contracts: require('openvibe-contracts') });
     app.use('/internal/zones', require('./s3/admin-routes').internalRouter());
     app.use('/api/v1/projects/:project/access-keys', require('./s3/admin-routes').keysRouter());
     app.use(express.json({ limit: '2mb' }));
@@ -180,6 +183,8 @@ const ready = (async () => {
         const retire = require('./objects/legacy-paste-retire');
         app.post(retire.PATH, require('./service-guard').guard(retire.CAPABILITY), ...retire.handlers());
     }
+    // ── Internal: trusted Chat ownership for view refs (OpenVibe.Chat only; see server/views/chat-ownership.js). ──
+    app.use('/internal/views/chat-ownership', express.json({ limit: '4mb' }), require('./views/chat-ownership'));
     // ── The owner's Setup reads every service's settings here (Network's /admin/setup and its guide), with a Network
     // service token for media.config.manage (2026-11-13: Media had no such route, so the guide said "OpenVibe.Media did
     // not answer"). Media's settings are its two storage policies (media.storage_tier, media.object_tier); it asks the
