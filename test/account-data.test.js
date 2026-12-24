@@ -22,7 +22,7 @@ const path = require('path');
     const db = require('../server/db/database').getDb();
     {
         const missing = await uncovered(db, {
-            taskKeyed: ['vods', 'clips', 'files', 'media_attachments'],
+            taskKeyed: ['vods', 'clips', 'files', 'media_attachments', 'media_sound_versions'],
             exempt: {
                 account_data_events: 'the ledger of requests itself: which export and deletion Media applied',
                 assets: 'legacy rows keyed by Live\'s numeric user id, not a Network subject',
@@ -57,6 +57,17 @@ const path = require('path');
     await obj.run('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D7', 'screenshot', DANA, 'legacy:live:paste:abc'); // legacy screenshot object: deleted
     await obj.run('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D8', 'file', XENA, null);                          // someone else's
     await db.prepare("INSERT INTO media_holds (object_id, kind, reason) VALUES ('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D3', 'moderation', 'report under review') RETURNING id").run();
+    // Sounds: Dana's recipe over her own file (exported, then erased with its versions, inputs and pending render), and
+    // Xena's over the same file (kept, but no longer naming Dana as the source's owner).
+    const sound = async (id, owner, version) => {
+        await db.prepare("INSERT INTO media_sounds (id, app_id, namespace, owner_subject, title) VALUES (?, 'live', 'live', ?, ?) RETURNING id").run(id, owner, `${owner} sound`);
+        await db.prepare("INSERT INTO media_sound_versions (sound_id, version, body, body_hash, created_by) VALUES (?, 1, ?, ?, ?) RETURNING sound_id").run(id, JSON.stringify(version), 'a'.repeat(64), owner);
+        await db.prepare("INSERT INTO media_sound_inputs (sound_id, version, object_id, source_owner_subject, from_ms, to_ms) VALUES (?, 1, 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D1', ?, 0, 1000) RETURNING sound_id").run(id, DANA);
+        await db.prepare("INSERT INTO media_sound_renders (app_id, owner_subject, render_key, format) VALUES ('live', ?, ?, 'm4a') RETURNING render_key").run(owner, (owner === DANA ? 'd' : 'x').repeat(64));
+    };
+    const recipe = { v: 1, parts: [{ src: 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D1', from_ms: 0, to_ms: 1000 }] };
+    await sound('snd_01J8Z3Q4R5S6T7V8W9X0Y1Z2H1', DANA, recipe);
+    await sound('snd_01J8Z3Q4R5S6T7V8W9X0Y1Z2H2', XENA, recipe);
     const vodFile = path.join(tmp, 'vod7.mp4'); fs.writeFileSync(vodFile, 'x');
     const clipFile = path.join(tmp, 'clip9.mp4'); fs.writeFileSync(clipFile, 'y');
     await db.prepare("INSERT INTO vods (id, app_id, user_id, title, stream_key, storage_key, file_path, object_id) OVERRIDING SYSTEM VALUE VALUES (7, 'live', 20, 'my stream', 'sk_secret', 'b2/secret/key', ?, 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D4') RETURNING id").run(vodFile);
@@ -79,6 +90,9 @@ const path = require('path');
             const files = Object.fromEntries(part.files.map((f) => [f.name, f.content]));
             assert.strictEqual(files['objects.json'].length, 6, "the subject's own objects only");
             assert.deepStrictEqual(files['vods.json'].map((v) => v.title), ['my stream']);
+            assert.deepStrictEqual(files['sounds.json'].map((x) => [x.id, x.title, x.versions.map((v) => [v.version, v.recipe])]),
+                [['snd_01J8Z3Q4R5S6T7V8W9X0Y1Z2H1', `${DANA} sound`, [[1, recipe]]]], "the subject's own sounds, with their recipes");
+            assert.ok(!JSON.stringify(files['sounds.json']).includes('a'.repeat(64)), 'no hashes or idempotency keys');
             assert.ok(!JSON.stringify(part).includes('sk_secret') && !JSON.stringify(part).includes('b2/secret/key'), 'no stream or storage keys');
             assert.strictEqual(await accountData.apply(exp, { send }), 'unchanged');
             assert.strictEqual(sent.length, 1);
@@ -95,7 +109,13 @@ const path = require('path');
             const conf = sent[1];
             assert.strictEqual(conf.path, '/internal/account-deletions/del_01J8Z3Q4R5S6T7V8W9X0Y1Z2G1/confirmations');
             assert.ok(validate('network.account-deletion-confirmation@1', conf.body).valid, JSON.stringify(validate('network.account-deletion-confirmation@1', conf.body).errors));
-            assert.deepStrictEqual(conf.body.erased, { objects: 3, vods: 1, clips: 1, thumbnails: 1 });
+            assert.deepStrictEqual(conf.body.erased, { objects: 3, vods: 1, clips: 1, thumbnails: 1, sounds: 1 });
+            const ids = async (sql) => (await db.prepare(sql).all()).map((r) => Object.values(r).join(' '));
+            assert.deepStrictEqual(await ids('SELECT id FROM media_sounds'), ['snd_01J8Z3Q4R5S6T7V8W9X0Y1Z2H2'], "Dana's sound is gone, Xena's stays");
+            assert.deepStrictEqual(await ids('SELECT sound_id FROM media_sound_versions'), ['snd_01J8Z3Q4R5S6T7V8W9X0Y1Z2H2'], 'with its versions');
+            assert.deepStrictEqual(await ids("SELECT sound_id, COALESCE(source_owner_subject, '-') FROM media_sound_inputs"), ['snd_01J8Z3Q4R5S6T7V8W9X0Y1Z2H2 -'],
+                'its inputs go, and no other sound names Dana as a source owner');
+            assert.deepStrictEqual(await ids('SELECT owner_subject FROM media_sound_renders'), [XENA], "Dana's render cache rows go");
             assert.deepStrictEqual(conf.body.retained, { held_media: 1 });
             assert.strictEqual(await accountData.apply(del, { send }), 'unchanged');
             assert.strictEqual(sent.length, 2);

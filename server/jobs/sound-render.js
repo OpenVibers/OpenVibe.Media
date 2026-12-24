@@ -121,6 +121,9 @@ async function run(job, ctx) {
         const cp = { object_id: id, size_bytes: size, duration_ms: measured, recipe_duration_ms: durationMs, cuts, loudness: made.loudness };
         try {
             await ctx.saveCheckpoint(cp, async () => {
+                // The sound may have gone while ffmpeg ran (its maker's account erased, a source deleted): keep no file then.
+                const still = await db.get('SELECT status FROM media_sounds WHERE id = ? AND app_id = ? FOR UPDATE', [soundId, job.app_id]);
+                if (!still || still.status !== 'active') throw new JobError('not_found', 'The sound no longer exists', { permanent: true });
                 await db.run(`INSERT INTO media_objects (id, app_id, namespace, kind, owner_subject, owner_app, owner_user_id, visibility, lifecycle_status,
                             mime_type, size_bytes, content_hash, canonical_provider, canonical_key, legacy_ref, metadata)
                         VALUES (?, ?, ?, 'asset', ?, ?, ?, 'private', 'ready', ?, ?, ?, 'local', ?, NULL, ?)`,

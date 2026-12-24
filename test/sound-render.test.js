@@ -188,7 +188,7 @@ const { spawnSync } = require('child_process');
     const soundStatus = async (id) => (await db.get('SELECT status FROM media_sounds WHERE id = ?', [id])).status;
     await model.softDelete(await model.getObject(tone));
     assert.deepStrictEqual([await st(ready.media_id), await st(wavId)], ['deleted', 'deleted'], 'the renders follow the source (0013)');
-    assert.deepStrictEqual([await soundStatus(s1.id), await soundStatus(again.body.sound.id)], ['deleted', 'deleted'], 'the sounds follow it (0049)');
+    assert.deepStrictEqual([await soundStatus(s1.id), await soundStatus(again.body.sound.id)], ['deleted', 'deleted'], 'the sounds follow it (0050)');
     assert.strictEqual((await anon(`/s/${s1.id}/audio`)).status, 404);
     await sleep(1100);   // the second delete is a later second than the first
     await model.softDelete(await model.getObject(noise));
@@ -211,6 +211,21 @@ const { spawnSync } = require('child_process');
     assert.ok(queue.typeSpec('sound.render').lane === 'sound');
 
     worker.stop();
+    // ── A sound erased while its render runs (its maker's account deleted) keeps no render object and no file ──
+    const gone = await call('POST', '/api/v2/live/sounds', { key: 'gone-1', body: { recipe: { v: 1, parts: [{ src: tone, from_ms: 0, to_ms: 1500 }] } } });
+    assert.strictEqual(gone.status, 202, JSON.stringify(gone.body));
+    const goneJob = queue.jobPublic(await queue.get(gone.body.sound.job_id));
+    const filesIn = (d) => (fs.existsSync(d) ? fs.readdirSync(d).length : 0);
+    const objectDir = path.join(process.env.OBJECTS_PATH, 'live');
+    const [assetsBefore, filesBefore] = [(await db.all("SELECT id FROM media_objects WHERE kind = 'asset'")).length, filesIn(objectDir)];
+    await assert.rejects(require('../server/jobs/sound-render').spec.run(goneJob, { signal: new AbortController().signal, checkpoint: null,
+        saveCheckpoint: async (cp, alsoInTx) => {
+            await db.run('DELETE FROM media_sounds WHERE id = ?', [gone.body.sound.id]);   // what account-data erase() does
+            await db.getDb().tx(alsoInTx);
+        } }), (e) => e.code === 'not_found' && e.permanent === true);
+    assert.deepStrictEqual([(await db.all("SELECT id FROM media_objects WHERE kind = 'asset'")).length, filesIn(objectDir)], [assetsBefore, filesBefore],
+        'the finished render is dropped, not kept for an erased sound');
+
     server.close();
     stub.close();
     fs.rmSync(tmp, { recursive: true, force: true });
