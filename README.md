@@ -48,8 +48,8 @@ without `DATABASE_URL`, development uses an embedded PGlite database in `data/pg
   export and deletion), OpenVibe.Live (`live.lineage.resolve`), OpenVibe.Events (the outbox relay and
   the account and revocation subscriptions)
 - Backblaze B2 and Cloudflare R2 (S3 API) when configured; `ffmpeg`/`ffprobe` on the host
-- `openvibe-contracts` v0.490.0, `openvibe-sdk` v0.239.0 (tokens, events outbox, usage readings, per-actor limits),
-  `openvibe-shared` v4.495.0, pinned by release tarball
+- `openvibe-contracts` v0.493.0, `openvibe-sdk` v0.240.0 (tokens, events outbox, usage readings, per-actor limits),
+  `openvibe-shared` v4.500.0, pinned by release tarball
 
 ## Capabilities
 
@@ -132,7 +132,7 @@ server/
                          storage.orphans.scan (monthly storage orphan report, service-wide, report only),
                          storage.move.cleanup (the alert for placement moves whose delete keeps failing, service-wide)
   client-ip.js           trust proxy = loopback; req.ip is the only client address
-(openvibe-shared v4.495.0, openvibe-contracts v0.490.0, openvibe-sdk v0.239.0: pinned release tarballs, installed by npm)
+(openvibe-shared v4.500.0, openvibe-contracts v0.493.0, openvibe-sdk v0.240.0: pinned release tarballs, installed by npm)
 scripts/smoke-test.sh    end-to-end smoke test (boots a temp instance)
 scripts/reconcile-objects.js / object-invariant.js / no-good-copy-report.js   object-model operator tools
 scripts/media-jobs.js     list jobs, run the size-invariant scan (dry run by default), approve/cancel proposals
@@ -573,7 +573,7 @@ aggregated and stay queued. The runbook is `docs/cutover-media-billing-readings.
 | `GET /p/:slug` | **301** to OpenVibe.Community, the canonical home for pastes since 2026-09-22 (every slug, found or not) |
 | `GET /p/:slug/raw` | **301** to Community's raw text |
 | `GET /p/:slug/screenshot` | 301 to a ready, nonprivate legacy screenshot or avatar object; otherwise 301 to Community |
-| `GET /t/:id` | thumbnail (id = filename), `noindex`. **`?w=` and/or `?fmt=`** answer a variant (Media Fabric F4, `server/thumbnails/variants.js`): the width snaps up to 64, 96, 160, 320, 480 or 640 (never wider than the source), the format is `webp` (the default), `avif` or `jpeg`, named in the URL and never negotiated (Cloudflare ignores `Vary`). Made on the first request and kept in a bounded cache (`THUMBNAIL_VARIANTS_PATH`, default `thumbnail-variants` beside the thumbnails; `MEDIA_THUMB_VARIANTS_MAX_BYTES` 512 MiB, least recently used dropped; `MEDIA_THUMB_VARIANTS_CONCURRENCY` 2). The key holds the source's modification time, so a rewritten live thumbnail gets a fresh variant. Same caching as the original; a busy cache answers the original with `max-age=60`; a bad `w` or `fmt` is a 400. A file that cannot be read just now (an I/O error, not a missing file) answers a `503` with `Retry-After: 30` and `no-store` instead of the blank pixel, and a regenerate request keeps the stored picture (`{ url, current: true, unverified: true }`) rather than replacing it. A 640 px VOD thumbnail of about 24 KB is about 13 KB as a 480 px WebP |
+| `GET /t/:id` | thumbnail (id = filename), `noindex`. **`?w=` and/or `?fmt=`** answer a variant (Media Fabric F4, `server/thumbnails/variants.js`): the width snaps up to 64, 96, 160, 320, 480 or 640 (never wider than the source), the format is `webp` (the default), `avif` or `jpeg`, named in the URL and never negotiated (Cloudflare ignores `Vary`). Made on the first request and kept in a bounded cache (`THUMBNAIL_VARIANTS_PATH`, default `thumbnail-variants` beside the thumbnails; `MEDIA_THUMB_VARIANTS_MAX_BYTES` 512 MiB, least recently used dropped; `MEDIA_THUMB_VARIANTS_CONCURRENCY` 2). The key holds the source's modification time, so a rewritten live thumbnail gets a fresh variant. Same caching as the original; a busy cache answers the original with `max-age=60`; a bad `w` or `fmt` is a 400. A file that cannot be read just now (an I/O error, not a missing file) answers a `503` with `Retry-After: 30` and `no-store` instead of the blank pixel, and a regenerate request keeps the stored picture (`{ url, current: true, unverified: true }`) rather than replacing it. A 640 px VOD thumbnail of about 24 KB is about 13 KB as a 480 px WebP. **A private item's pictures** (thumbnail and hover preview, any `vod-<id>-…`/`clip-<id>-…` name) answer only its owning app's key, its owner or staff signed in to Media, its share list, or the signed `?exp=&sig=` URL its own API answer and watch page carry (purpose `gett`, one file, 6 to 12 hours), always `private, no-store`; anybody else gets a `404`. A change to private (`PUT` of a VOD or clip, a recording's other parts, the share sheet, the retire script) gives `thumbnail_url`, `preview_url` and `preview_webm_url` new random names (hard link, row, unlink) and purges the old `/t/` and `/p/` addresses and their variants at Cloudflare when `MEDIA_CLOUDFLARE_PURGE_TOKEN` and `MEDIA_CLOUDFLARE_ZONE_ID` are set (`server/thumbnails/private-pictures.js`); a purge Cloudflare does not confirm stays in `media_picture_purges` and is sent again every 5 minutes (backing off to 6 hours) until it is, or until the old copy's 7-day max-age has passed |
 | `GET /f/:key` | file with stored Content-Type + Range, `noindex` |
 | `GET /live/:sel/transcript.json` | **transcript + AI timeline API** — full audio-transcription log and AI overview timeline. `:sel` = slot id / slot slug → slot-scoped sessions; **`@username`** → user-scoped (all their slots, works while offline). Returns `{ live, current, sessions[] (each: ai_overview, transcript, duration…), streamer (overview + stream memories), user }`. `?limit=1..50` sessions (default 10), `?app=`. Cached **30s** (that's the rate limit), CORS-open. |
 | `GET /live/:sel/chat-insight.json` | **chat insight API** — a user's chat-related AI insight/timeline (`:sel` = `@username` or numeric user id): today-vs-alltime chat overviews, condensed memory, event timeline, plus their streamer overview + stream memories when they stream. Proxied from the app's public chat-AI API over loopback; cached **30s**, CORS-open. |
@@ -814,7 +814,7 @@ Rollback: ovhost puts the previous sha back by itself when `/api/ready` does not
 restart; afterwards `sudo ovhost rollback media --to <sha>`.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.490.0
-- openvibe-sdk: v0.239.0
-- openvibe-shared: v4.495.0
+- openvibe-contracts: v0.493.0
+- openvibe-sdk: v0.240.0
+- openvibe-shared: v4.500.0
 <!-- versions:end -->
