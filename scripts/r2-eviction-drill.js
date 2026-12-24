@@ -26,6 +26,8 @@
  * Writes a JSON artifact (--out, default ./data/drills/r2-eviction-<vod>-<time>.json) with every step,
  * the copies' sizes and first-MiB sha256, media_locations before/after, and the verdict.
  * Exit 0 = pass (or a dry run whose checks passed), 1 = a step failed, 2 = refused (preconditions).
+ * What the drill read from B2 is written to media_b2_read_days before the exit; if that write fails it is kept in
+ * <dataDir>/b2-reads/ for the service to add on its next flush, and if that fails too the exit is 1.
  * Never run it against production without the owner's go-ahead.
  */
 const fs = require('fs');
@@ -132,10 +134,15 @@ async function runDrill(opts, deps) {
     if (vod.file_size && Number(vod.file_size) !== b2.size) return refuse(`the copies (${b2.size}) differ from the recorded size (${vod.file_size})`);
     const b2Loc = (art.locations.before || []).find(l => l.provider === 'b2');
     if (b2Loc && ['corrupt', 'missing'].includes(b2Loc.state)) return refuse(`media_locations marks the B2 copy ${b2Loc.state}`);
-    const [shaB2, shaR2] = await Promise.all([
-        firstMibSha(await storage.presignGet('b2', art.key, 600), fetchImpl, 'b2'),
-        firstMibSha(await storage.presignGet('r2', art.key, 600), fetchImpl, 'r2'),
+    // Both reads finish before an error is thrown: a B2 read still running when R2 fails would be counted after the
+    // CLI's last flush, and lost with the process.
+    const probes = await Promise.allSettled([
+        storage.presignGet('b2', art.key, 600).then((url) => firstMibSha(url, fetchImpl, 'b2')),
+        storage.presignGet('r2', art.key, 600).then((url) => firstMibSha(url, fetchImpl, 'r2')),
     ]);
+    const failed = probes.find((p) => p.status === 'rejected');
+    if (failed) throw failed.reason;
+    const [shaB2, shaR2] = probes.map((p) => p.value);
     art.checks.first_mib = { b2: shaB2.sha256, r2: shaR2.sha256 };
     if (shaB2.sha256 !== shaR2.sha256) return refuse('B2 and R2 differ in their first MiB: the canonical copy may be corrupt');
     const expectSha = shaR2.sha256;
@@ -205,6 +212,23 @@ async function runDrill(opts, deps) {
     return art;
 }
 
+/**
+ * Write this process's B2 read counts (server/placement/b2-reads.js) before it exits: flush, else spool them to disk
+ * for the service's next flush. → { written, spooled, lost, error, counts }; `lost` only when neither worked.
+ */
+async function keepReads(reads) {
+    try { await reads.flush(); return { written: true, spooled: null, lost: false }; } catch (err) {
+        const why = `the write failed (${err.message})`;
+        try {
+            const file = reads.spool();
+            return { written: false, spooled: file, lost: false, error: `${why}; kept in ${file} for the service to add` };
+        } catch (err2) {
+            const counts = reads.held();
+            return { written: false, spooled: null, lost: true, error: `${why} and could not be kept on disk (${err2.message}): ${JSON.stringify(counts)}`, counts };
+        }
+    }
+}
+
 function summarize(art) {
     const lines = [`R2 eviction drill (${art.mode}) vod ${art.vod_id ?? '-'} ${art.key || ''}: ${art.verdict}${art.reason ? ` — ${art.reason}` : ''}`];
     for (const s of art.steps) lines.push(`  ${s.ok ? 'ok  ' : 'FAIL'} ${s.name}`);
@@ -221,20 +245,24 @@ if (require.main === module) {
     (async () => {
         await db.initDb();   // PostgreSQL (DATABASE_URL), as the service
         await storage.tierConfig.init(storage.DEFAULTS, { log: { info() {}, warn: (m) => console.error(`[Tiers] ${m}`), error: (m) => console.error(`[Tiers] ${m}`) } });
-        // What the drill read from B2 (its first-MiB checks, the re-warm copy) is counted in this process: write it
-        // before the exit drops it, whatever the verdict, and a failed write is said, not fatal to the artifact.
+        // What the drill read from B2 (its first-MiB checks, the re-warm copy) is counted in this process: written
+        // before the exit, whatever the verdict. A failed write is kept on disk for the service to add (spool); only
+        // when that fails too are the counts lost, and then the exit is 1 whatever the verdict, the counts on stderr.
         const reads = require('../server/placement/b2-reads');
-        let art;
-        try { art = await runDrill(opts, { storage, db, model }); } finally {
-            await reads.flush().catch((err) => console.error(`[B2] read counts flush: ${err.message}`));
-        }
+        let art; let runErr = null;
+        try { art = await runDrill(opts, { storage, db, model }); } catch (err) { runErr = err; }
+        const kept = await keepReads(reads);
+        if (kept.error) console.error(`[B2] read counts: ${kept.error}`);
+        if (runErr) throw runErr;
+        art.b2_reads = kept;
         const out = opts.out || path.join(config.dataDir, 'drills', `r2-eviction-${art.vod_id ?? 'none'}-${art.started_at.replace(/[:.]/g, '-')}.json`);
         fs.mkdirSync(path.dirname(out), { recursive: true });
         fs.writeFileSync(out, JSON.stringify(art, null, 2));
         console.log(opts.json ? JSON.stringify(art, null, 2) : `${summarize(art)}\nartifact: ${out}`);
         await db.close();
+        if (kept.lost) process.exit(1);
         process.exit(art.verdict === 'pass' || art.verdict === 'dry-run' ? 0 : art.verdict === 'refused' ? 2 : 1);
     })().catch((err) => { console.error(err); process.exit(1); });
 }
 
-module.exports = { runDrill, providerOfUrl, summarize, parseArgs };
+module.exports = { runDrill, keepReads, providerOfUrl, summarize, parseArgs };

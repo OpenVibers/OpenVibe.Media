@@ -75,6 +75,7 @@ const crypto = require('crypto');
         Object.assign(process.env, {
             VOD_PATH: dir('vods'), CLIPS_PATH: dir('clips'), FILES_PATH: dir('files'),
             THUMBNAILS_PATH: dir('thumbnails'), PASTES_PATH: dir('pastes'), OBJECTS_PATH: dir('objects'),
+            MEDIA_DATA_DIR: dir('data'),   // the B2 read counts' spool (server/placement/b2-reads.js spoolDir())
             MEDIA_B2_ENDPOINT: endpoint, MEDIA_B2_BUCKET: 'b2-bucket', MEDIA_B2_KEY_ID: 'k', MEDIA_B2_APP_KEY: 's', MEDIA_B2_REGION: 'us-west-004',
             MEDIA_R2_ENDPOINT: endpoint, MEDIA_R2_BUCKET: 'r2-bucket', MEDIA_R2_ACCESS_KEY_ID: 'k', MEDIA_R2_SECRET_ACCESS_KEY: 's',
             AWS_REQUEST_CHECKSUM_CALCULATION: 'WHEN_REQUIRED', AWS_RESPONSE_CHECKSUM_VALIDATION: 'WHEN_REQUIRED',
@@ -196,6 +197,82 @@ const crypto = require('crypto');
         assert.deepStrictEqual(written, { drill: [2, 2 * 1024 * 1024], move: [1, bytes.length] },
             'the before check and the from-B2 check (1 MiB each) and the re-warm copy, written before the exit');
         console.log('✅ CLI: what the drill read from B2 is written before it exits');
+
+        // ── Both copy checks finish before the CLI writes its counts: R2 answers 503 while B2 is still sending ──
+        // B2's body comes only once R2's 503 has been answered and everything that followed it at once has run: a drill
+        // that gave up on R2 first and flushed would write one read of 0 bytes, and the 4,096 bytes come after the flush.
+        reads._reset();
+        await db.run('DELETE FROM media_b2_read_days');
+        const realFetch = globalThis.fetch;
+        let release;
+        const gate = new Promise((r) => { release = r; });
+        globalThis.fetch = async (url, init) => {
+            const u = String(url);
+            if (u.includes('/r2-bucket/')) { setImmediate(release); return new Response('unavailable', { status: 503 }); }
+            if (u.includes('/b2-bucket/')) {
+                return new Response(new ReadableStream({ async start(c) { await gate; c.enqueue(new Uint8Array(4096)); c.close(); } }), { status: 206 });
+            }
+            return realFetch(url, init);
+        };
+        let probe;
+        try { probe = await runCli(['--vod', '1', '--no-http', '--out', path.join(tmp, 'probe.json')]); } finally { globalThis.fetch = realFetch; }
+        assert.strictEqual(probe.status, 1, 'R2 failing its check fails the drill');
+        assert.match(probe.stderr, /HTTP 503/);
+        const probed = Object.fromEntries((await db.all('SELECT purpose, reads, bytes FROM media_b2_read_days')).map((r) => [r.purpose, [Number(r.reads), Number(r.bytes)]]));
+        assert.deepStrictEqual(probed, { drill: [1, 4096] }, 'the B2 check finished, and all 4,096 bytes were written, before the exit');
+        assert.deepStrictEqual(reads.held(), [], 'nothing came after the flush');
+        console.log('✅ CLI: a failed R2 check waits for the B2 check before the counts are written');
+
+        // ── A failed last write is kept on disk and added once by the service; lost only if that fails too ──
+        const realRun = db.run;
+        const refuseCounts = () => { db.run = async (sql, params) => { if (/media_b2_read_days/.test(sql)) throw new Error('database unavailable'); return realRun(sql, params); }; };
+        const spoolDir = reads.spoolDir();
+        assert.strictEqual(spoolDir, path.join(process.env.MEDIA_DATA_DIR, 'b2-reads'));
+        const allCounts = async () => Object.fromEntries((await db.all('SELECT day, purpose, reads, bytes FROM media_b2_read_days')).map((r) => [`${r.day}|${r.purpose}`, [Number(r.reads), Number(r.bytes)]]));
+        const day = reads.dayOf(Date.now());
+        const drillCounts = { [`${day}|drill`]: [2, 2 * 1024 * 1024], [`${day}|move`]: [1, bytes.length] };
+
+        // Neither the database nor the disk: a passing drill still exits 1 and says what was lost.
+        reads._reset();
+        await db.run('DELETE FROM media_b2_read_days');
+        fs.writeFileSync(spoolDir, 'not a directory');
+        refuseCounts();
+        let lost;
+        try { lost = await runCli(['--vod', '1', '--execute', '--no-http', '--out', path.join(tmp, 'lost.json')]); } finally { db.run = realRun; fs.unlinkSync(spoolDir); }
+        assert.strictEqual(lost.status, 1, 'counts that could not be kept anywhere fail the run whatever the verdict');
+        assert.strictEqual(JSON.parse(fs.readFileSync(path.join(tmp, 'lost.json'), 'utf8')).verdict, 'pass');
+        assert.match(lost.stderr, /could not be kept on disk.*"purpose":"drill".*"bytes":2097152/);
+
+        // The database refuses the last write: the counts go to the spool and the exit stays the verdict's.
+        reads._reset();
+        await db.run('DELETE FROM media_b2_read_days');
+        refuseCounts();
+        let kept;
+        try { kept = await runCli(['--vod', '1', '--execute', '--no-http', '--out', path.join(tmp, 'kept.json')]); } finally { db.run = realRun; }
+        assert.strictEqual(kept.status, 0, kept.stderr + kept.stdout);
+        assert.match(kept.stderr, /database unavailable.*kept in/);
+        const keptArt = JSON.parse(fs.readFileSync(path.join(tmp, 'kept.json'), 'utf8'));
+        assert.deepStrictEqual([keptArt.b2_reads.written, keptArt.b2_reads.lost, path.dirname(keptArt.b2_reads.spooled)], [false, false, spoolDir]);
+        const spoolFile = keptArt.b2_reads.spooled;
+        const spooled = fs.readFileSync(spoolFile, 'utf8');
+        reads._reset();   // the script's process is gone: only the file holds the counts
+        assert.deepStrictEqual(await allCounts(), {}, 'nothing written yet');
+        assert.strictEqual(await reads.flush(), 0, 'the stop flush leaves the spool alone');
+        assert.ok(fs.existsSync(spoolFile));
+        // The service's flush fails once: the file stays for the next.
+        refuseCounts();
+        await assert.rejects(reads.flush({ spooled: true }), /database unavailable/);
+        db.run = realRun;
+        assert.ok(fs.existsSync(spoolFile), 'a failed flush keeps the spool file');
+        assert.strictEqual(await reads.flush({ spooled: true }), 2);
+        assert.deepStrictEqual(await allCounts(), drillCounts, 'added under their own UTC day');
+        assert.ok(!fs.existsSync(spoolFile), 'and the file removed');
+        // A file that outlived its commit (a crash before the removal) is not added twice.
+        fs.writeFileSync(spoolFile, spooled);
+        await reads.flush({ spooled: true });
+        assert.deepStrictEqual(await allCounts(), drillCounts, 'once only');
+        assert.ok(!fs.existsSync(spoolFile));
+        console.log('✅ CLI: a failed last write is kept on disk and added once by the service; lost only with exit 1');
 
         media.close();
         s3.close();
