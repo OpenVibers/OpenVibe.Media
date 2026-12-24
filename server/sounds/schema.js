@@ -52,14 +52,28 @@ function peek() {
     return require('../drill').enabled ? known : FULL;
 }
 
+/** SQL true for a media_objects row `r` (its alias) that is a sound's render. */
+function isRenderSql(s, r) {
+    return s.renderColumn ? `${r}.render_of_sound IS NOT NULL` : `(${r}.kind = 'asset' AND ${marksSql(`${r}.id`, s.cache)})`;
+}
+
 /**
- * SQL true for a media_objects row (`alias`; the table itself without one) that is no sound's render. Without the
- * render_of_sound column a render is known by its marks (marksSql), never by the uploader's metadata.
+ * SQL true for a media_objects row (`alias`; the table itself without one) that is no sound's render, nor a job's copy
+ * of one: a remux (its MP4, GET …/download?format=mp4, also one the previous release made and a hold keeps after its
+ * sound was taken back), a split part or a waveform. adopt() (jobs/derive.js) writes such a copy with a derived_from
+ * link to the render and no render_of_sound of its own, and it is the render's audio: handed out only where
+ * renderLineage asks its sources again (sounds/routes.js), never by namespace alone (an S3 key, a list). The links are
+ * followed as renderLineage follows a copy, at most 8 hops. Without the render_of_sound column a render is known by its
+ * marks (marksSql), never by the uploader's metadata.
  */
 function notRenderSql(s, alias = '') {
-    const a = alias ? `${alias}.` : '';
-    if (s.renderColumn) return `${a}render_of_sound IS NULL`;
-    return `NOT (${a || 'media_objects.'}kind = 'asset' AND ${marksSql(`${a || 'media_objects.'}id`, s.cache)})`;
+    const o = alias || 'media_objects';
+    return `NOT (${isRenderSql(s, o)}
+        OR EXISTS (WITH RECURSIVE up(id, hop) AS (
+                SELECT ur.to_object_id, 1 FROM media_relationships ur WHERE ur.from_object_id = ${o}.id AND ur.relation = 'derived_from'
+                UNION SELECT ur.to_object_id, up.hop + 1 FROM up JOIN media_relationships ur ON ur.from_object_id = up.id AND ur.relation = 'derived_from'
+                 WHERE up.hop < 8)
+            SELECT 1 FROM up JOIN media_objects ua ON ua.id = up.id WHERE ${isRenderSql(s, 'ua')}))`;
 }
 
 /** Tests: forget the drill's kept answer. */

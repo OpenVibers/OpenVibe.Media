@@ -99,6 +99,22 @@ function commentFor(recipe) {
 }
 
 /**
+ * The object a render cache row names, as a cache hit counts it (it may be deleted: the caller asks its lifecycle), or
+ * null: none, or a render whose own sound (render_of_sound) is deleted or taken back. GET /o/:id refuses such a render
+ * for good (sounds/routes.js liveSources), also when a hold on it or its MP4 kept it ready, so the maker's other sound of
+ * the same edit, which the row answers too, renders its own instead of handing out a link that answers 404. dropRenders
+ * evicts the row then; this answers the rows the previous release left behind. A failed lookup throws.
+ */
+async function cachedObject(row) {
+    if (!row || !row.object_id) return null;
+    const obj = await model.getObject(row.object_id);
+    if (!obj || !derive.isSoundRender(obj)) return obj || null;
+    const own = obj.render_of_sound || (model.parseJson(obj.metadata, {}) || {}).sound_id;
+    const sound = own ? await db.get('SELECT status FROM media_sounds WHERE id = ? AND app_id = ?', [String(own), obj.app_id]) : null;
+    return sound && sound.status === 'active' ? obj : null;
+}
+
+/**
  * The cached render of this key and format, or a job making it. Inside the caller's transaction.
  * `admit` (async) runs only when a new encode starts — a first render or a retry of a cache row whose render is gone
  * or whose job ended — and throws to refuse it (the day's allowance); each encode it lets through is written to
@@ -109,7 +125,7 @@ async function ensureRender({ appId, owner, ownerUserId, soundId, version, recip
     const row = await db.get('SELECT * FROM media_sound_renders WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ? FOR UPDATE',
         [appId, owner, key, format]);
     if (row && row.object_id) {
-        const obj = await model.getObject(row.object_id);
+        const obj = await cachedObject(row);
         if (obj && obj.lifecycle_status === 'ready') return { row, job: row.job_id ? await queue.get(row.job_id) : null, deduped: true };
     }
     if (row && row.job_id && !row.object_id) {
@@ -223,7 +239,7 @@ async function run(job, ctx) {
 }
 
 module.exports = {
-    TYPE, loadSources, renderLineage, ensureRender, commentFor, makerMayQuote,
+    TYPE, loadSources, renderLineage, ensureRender, cachedObject, commentFor, makerMayQuote,
     // Each ffmpeg run has its own budget (4× the output's length, at least 2 min); this bounds the whole job.
     spec: { lane: 'sound', maxAttempts: 3, timeoutMs: 2 * 3600 * 1000, needsObject: false, validate, run },
 };

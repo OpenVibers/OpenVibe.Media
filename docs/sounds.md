@@ -58,8 +58,9 @@ graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/route
   with the render's id) and is checked as that listener of that sound: it also stops once the sound or any source is
   private, also when the maker made it so. The render cache answers a maker's sounds of the same edit with one render
   (an edit saved privately, then published), so the link is checked against the sound asked for, not the render's first. A copy of a render on B2/R2 is read by Media and passed
-  on, never handed out as a presigned remote URL that would outlive that check. The S3 surface never lists or
-  serves a render (an access key reads by namespace alone). Nothing is made from it: it is no source of an MP4 copy, a
+  on, never handed out as a presigned remote URL that would outlive that check. The S3 surface never lists, serves
+  or copies a render, nor a job's copy of one (its MP4, also one a hold keeps after the sound was taken back, followed
+  by its `derived_from` links; `sounds/schema.js` `notRenderSql`): an access key reads by namespace alone. Nothing is made from it: it is no source of an MP4 copy, a
   timeline, another job or another sound (`derive.isSoundRender`), so no copy outlives that check. Its other formats
   come from the sounds download.
 - A render and its job carry the maker's draft: its title, sound id and every cut (source ids and offsets). A caller
@@ -150,6 +151,8 @@ own `DELETE` works the same way. Asking again (a retry after a lost reply) chang
 with a twin went the first time, and what the twin made for itself since stays. A render that is running when its sound is deleted or withdrawn, or one of its
 sources is made private or hidden, checks again before it saves, and saves no file. A render under a legal hold stays,
 as every held object, and so does one whose MP4 is held (deleting it would delete the MP4 too), but is handed out to nobody.
+Its render cache rows go with its sound all the same, so a twin of the same edit renders its own on its next read; a
+cached render whose own sound is gone (a row an earlier release left) is no cache hit either (`cachedObject`).
 
 **The render through the objects API.** A render, and any copy a job made of one (a remux, a split part: adopt()'s
 `derived_from` chain), is read, downloaded and restored only while its sound is active, every source is ready and not

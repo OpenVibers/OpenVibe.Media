@@ -628,6 +628,7 @@ const { spawnSync } = require('child_process');
         const id = await model.createObject({ app_id: 'live', owner_subject: r.owner_subject, owner_user_id: r.owner_user_id, lifecycle_status: 'ready',
             kind: 'file', visibility: 'private', mime_type: 'video/mp4', size_bytes: 10, metadata: { derived_from: render } });
         await model.setVariant(render, 'remux', id, 'object.remux');
+        await model.setRelationship(id, 'derived_from', render, { job_id: null, method: 'remux' });   // as adopt() writes it (jobs/derive.js)
         return id;
     };
     const heldMp4 = await mp4Of(mp4Render);
@@ -683,6 +684,11 @@ const { spawnSync } = require('child_process');
         assert.deepStrictEqual([(await db.get('SELECT status FROM media_sounds WHERE id = ?', [snd.body.sound.id])).status, (await model.getObject(render)).lifecycle_status,
             (await model.getObject(mp4)).lifecycle_status, (await db.all("SELECT 1 FROM media_variants WHERE derived_object_id = ? AND variant_name LIKE 'snd-%'", [render])).length],
         [take === 'withdraw' ? 'withdrawn' : 'deleted', 'ready', 'ready', 0], `${take}: the sound goes, the render loses its variant and stays with its held MP4`);
+        // The held MP4 is the taken-back audio: listed to nobody but its maker, as its render is not (sounds/schema.js
+        // notRenderSql, also for S3: test/s3-zones.test.js). Above all not to the source's owner who took it back.
+        const listedTo6 = (await call('GET', '/api/v2/live/objects?limit=200', asSubject(SUBJECTS[6]))).body.objects.map((o) => o.id);
+        assert.deepStrictEqual([listedTo6.includes(render), listedTo6.includes(mp4)], [false, false], `${take}: another person lists neither the render nor its held MP4`);
+        assert.ok((await call('GET', '/api/v2/live/objects?limit=200', asSubject(SUBJECTS[9]))).body.objects.some((o) => o.id === mp4), `${take}: its maker still lists it`);
         const again = take === 'withdraw'
             ? await call('POST', `/api/v2/live/sounds/${snd.body.sound.id}/withdraw`, { user: 6, body: { reason: 'not_consented' } })
             : await call('DELETE', `/api/v2/live/sounds/${snd.body.sound.id}`, { user: 9 });
@@ -692,6 +698,54 @@ const { spawnSync } = require('child_process');
     for (const { render, hold } of twoHeld) {
         await model.releaseHold(hold.id);
         await model.softDelete(await model.getObject(render));
+    }
+    // Two sounds of one maker with the same edit share one render (the cache), whose own sound is the first. Deleting the
+    // first while the render's MP4 is held keeps the render ready, but /o/:id refuses it now (its sound is gone): the
+    // second sound renders its own instead of being sent there. dropRenders evicts the cache row; a row the previous
+    // release left naming such a render (it did not evict) is no cache hit either (jobs/sound-render.js cachedObject).
+    resetLimits();
+    const heldTwinSrc = await mk('twinheld.m4a', ['-f', 'lavfi', '-i', 'sine=frequency=900:duration=3', '-c:a', 'aac'], 'live', 'public', 6);
+    const heldTwinRecipe = { v: 1, parts: [{ src: heldTwinSrc, from_ms: 0, to_ms: 2000 }] };
+    const playable = async (sndId) => {
+        const heard = await anon(`/s/${sndId}/audio`);
+        if (heard.status !== 302) return heard.status;
+        const u = new URL(heard.location);
+        return (await fetch(`${api}${u.pathname}${u.search}`, { redirect: 'manual' })).status;
+    };
+    for (const [n, left] of [[1, 'evicted'], [2, 'left by the previous release']]) {
+        const first = await call('POST', '/api/v2/live/sounds', { user: 9, key: `twin-held-${n}a`, body: { visibility: 'public', title: `first ${n}`, recipe: heldTwinRecipe } });
+        assert.strictEqual(first.status, 202, JSON.stringify(first.body));
+        const shared = (await waitSound(first.body.sound.id, { user: 9 })).media_id;
+        const second = await call('POST', '/api/v2/live/sounds', { user: 9, key: `twin-held-${n}b`, body: { visibility: 'public', title: `second ${n}`, recipe: heldTwinRecipe } });
+        assert.deepStrictEqual([second.status, second.body.sound.media_id], [202, shared], 'the same edit is answered by the same render');
+        assert.strictEqual(await playable(second.body.sound.id), 200, 'the second sound plays the shared render');
+        const mp4 = await mp4Of(shared);
+        const hold = await model.placeHold({ object_id: mp4, kind: 'moderation', reason: 'report under review' });
+        const cacheRow = await db.get('SELECT * FROM media_sound_renders WHERE object_id = ?', [shared]);
+        assert.strictEqual((await call('DELETE', `/api/v2/live/sounds/${first.body.sound.id}`, { user: 9 })).status, 204);
+        assert.deepStrictEqual([(await model.getObject(shared)).lifecycle_status, (await model.getObject(mp4)).lifecycle_status], ['ready', 'ready'], 'the held MP4 keeps the render');
+        assert.deepStrictEqual(await db.all('SELECT render_key FROM media_sound_renders WHERE object_id = ?', [shared]), [], 'and the cache no longer names it');
+        if (n === 2) {
+            await db.run(`INSERT INTO media_sound_renders (app_id, owner_subject, render_key, format, object_id, job_id, duration_ms, cuts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                [cacheRow.app_id, cacheRow.owner_subject, cacheRow.render_key, cacheRow.format, cacheRow.object_id, cacheRow.job_id, cacheRow.duration_ms, cacheRow.cuts]);
+        }
+        const survivor = await waitSound(second.body.sound.id, { user: 9 });
+        assert.deepStrictEqual([survivor.status, survivor.media_id !== shared], ['ready', true], `${left}: the second sound has a render of its own: ${JSON.stringify(survivor)}`);
+        assert.strictEqual((await model.getObject(survivor.media_id)).render_of_sound, second.body.sound.id);
+        assert.strictEqual(await playable(second.body.sound.id), 200, `${left}: and it plays`);
+        resetLimits();
+        const survivorDl = await call('GET', `/api/v2/live/sounds/${second.body.sound.id}/download`, { user: 9 });
+        assert.strictEqual(survivorDl.status, 302, JSON.stringify(survivorDl.body));
+        const dlUrl = new URL(survivorDl.headers.get('location'));
+        assert.deepStrictEqual([dlUrl.pathname, (await fetch(`${api}${dlUrl.pathname}${dlUrl.search}`, { redirect: 'manual' })).status], [`/o/${survivor.media_id}`, 200], `${left}: and downloads`);
+        assert.strictEqual(await playable(first.body.sound.id), 404, 'the deleted sound plays nothing');
+        // The first delete sent again: the survivor's own render and its cache row stay.
+        assert.strictEqual((await call('DELETE', `/api/v2/live/sounds/${first.body.sound.id}`, { user: 9 })).status, 204);
+        assert.deepStrictEqual([(await model.getObject(survivor.media_id)).lifecycle_status, (await db.all('SELECT 1 FROM media_sound_renders WHERE object_id = ?', [survivor.media_id])).length,
+            await playable(second.body.sound.id)], ['ready', 1, 200], `${left}: a replayed delete of the first leaves the second's render`);
+        await model.releaseHold(hold.id);
+        await model.softDelete(await model.getObject(shared));
+        assert.strictEqual((await call('DELETE', `/api/v2/live/sounds/${second.body.sound.id}`, { user: 9 })).status, 204);
     }
 
     // ── Deleting any source deletes the renders and the sounds; restoring brings them back once every source is ready ──

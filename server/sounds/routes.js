@@ -161,7 +161,7 @@ async function playback(sound) {
     const key = recipes.renderKey(recipe, generations, recipes.PLAYBACK_FORMAT);
     const row = await db.get('SELECT * FROM media_sound_renders WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?',
         [sound.app_id, sound.owner_subject, key, recipes.PLAYBACK_FORMAT]);
-    const object = row && row.object_id ? await model.getObject(row.object_id) : null;
+    const object = await jobs.cachedObject(row);
     return { recipe, key, row, object: object && object.lifecycle_status === 'ready' ? object : null, stored: object, objects, generations };
 }
 
@@ -454,6 +454,9 @@ async function dropRenders(sound, { shared = true } = {}) {
         try { if (typeof obj.metadata === 'string') md = JSON.parse(obj.metadata) || {}; } catch { /* not a render */ }
         if (!served.has(id) && (obj.render_of_sound || md.sound_id) !== sound.id) continue;
         await db.run("DELETE FROM media_variants WHERE derived_object_id = ? AND variant_name LIKE 'snd-%'", [id]);
+        // Its cache rows go too, also when a hold keeps it (or its MP4) ready below: /o/:id refuses it once its sound is
+        // gone, so a surviving sound of the same edit renders its own on its next read instead of being sent there.
+        await db.run('DELETE FROM media_sound_renders WHERE app_id = ? AND object_id = ?', [sound.app_id, id]);
         await dropCopies(id);
         if (obj.lifecycle_status === 'deleted' || await model.isHeldBelow(id)) continue;
         try { await model.softDelete(obj, { by: 'sound.removed' }); } catch (err) {
@@ -710,7 +713,7 @@ router.get('/:snd/download', transform, limits('media.sound.download', QUEUE), a
         const key = recipes.renderKey(recipe, generations, format);
         const out = await db.getDb().tx(async () => {
             const row = await db.get('SELECT * FROM media_sound_renders WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?', [sound.app_id, sound.owner_subject, key, format]);
-            const obj = row && row.object_id ? await model.getObject(row.object_id) : null;
+            const obj = await jobs.cachedObject(row);
             if (obj && obj.lifecycle_status === 'ready') {
                 await db.run('UPDATE media_sound_renders SET last_read_at = ov_now() WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?', [sound.app_id, sound.owner_subject, key, format]);
                 return { object: obj };
