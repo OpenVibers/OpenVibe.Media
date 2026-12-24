@@ -848,6 +848,9 @@ router.post('/:id/restore', remove, limits('media.object.restore', { minute: 60,
     if (!obj) return;
     if (!canWrite(req, obj)) return problem(res, 403, 'media.object.forbidden', 'Not your object');
     if (obj.lifecycle_status !== 'deleted' || obj.legacy_ref) return problem(res, 409, 'media.object.not_deleted', 'Only soft-deleted native objects can be restored');
+    // A sound's render (or a job's copy of one) comes back only while it could be read: never after its sound was deleted or
+    // taken back, nor while a source is gone, hidden or no longer the caller's to quote (server/sounds/routes.js).
+    if (await require('../sounds/routes').renderRefused(req, obj, { restoring: true })) return problem(res, 404, 'media.object.not_found', 'No such object in this namespace');
     // A restored object counts again: it needs the room (in a developer project it never stopped counting).
     const md = model.parseJson(obj.metadata, {});
     const back = md.pre_delete_status !== 'uploading' && !md.purged_at
@@ -1065,6 +1068,7 @@ async function hlsObject(req, res, next) {
     if (closed && !signed) { res.status(404).json({ error: 'Not found' }); return null; }
     if (obj.lifecycle_status === 'deleted') { res.status(410).json({ error: 'Gone' }); return null; }
     if (obj.lifecycle_status !== 'ready') { res.status(404).json({ error: 'Not found' }); return null; }
+    if (await require('../sounds/routes').renderWithheld(obj)) { res.status(404).json({ error: 'Not found' }); return null; }   // as GET /o/:id
     res.set({
         'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': 'noindex',
         'Cache-Control': closed ? 'private, no-store' : 'public, max-age=300',
@@ -1260,6 +1264,9 @@ publicRouter.get('/:id', async (req, res) => {
         if ((obj.visibility === 'private' || sandbox) && !signed && !operator) return res.status(404).json({ error: 'Not found' });
         if (obj.lifecycle_status === 'deleted') return res.status(410).json({ error: 'Gone' });
         if (obj.lifecycle_status !== 'ready') return res.status(404).json({ error: 'Not found' });
+        // A sound's render, or a copy of one, asked again on every read: an address signed before its sound was taken back
+        // or a source went private or hidden stops now, not at its expiry (server/sounds/routes.js).
+        if (await require('../sounds/routes').renderWithheld(obj)) return res.status(404).json({ error: 'Not found' });
 
         const mime = obj.mime_type || 'application/octet-stream';
         const md = model.parseJson(obj.metadata, {});

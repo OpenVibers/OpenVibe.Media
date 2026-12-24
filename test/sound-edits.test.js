@@ -50,6 +50,7 @@ const { spawnSync } = require('child_process');
     app.options('/api/v2/:app/*', auth.tenantPreflight);   // as server/index.js
     app.use('/api/v2/:app/sounds', require('../server/sounds/routes'));
     app.use('/api/v2/:app/objects', require('../server/objects/routes'));
+    app.use('/api/v2/:app/jobs', require('../server/jobs/routes'));
     app.use('/o', require('../server/objects/routes').publicRouter);
     app.use(require('../server/sounds/routes').publicRouter);
     const server = http.createServer(app);
@@ -138,6 +139,15 @@ const { spawnSync } = require('child_process');
     const dl = await call('GET', `/api/v2/live/sounds/${snd}/download`);
     assert.strictEqual(dl.status, 302);
     assert.strictEqual((await anon(before.location)).status, 200, 'the signed address works before');
+    // A copy a job made of the render before (a split part follows no variant row), and the jobs API makes no more of it
+    const splitJob = (await queue.enqueue({ appId: 'live', type: 'object.split', objectId: head.media_id, params: { parts: 2 }, createdBy: 'test' })).job;
+    worker.kick();
+    const split = await queue.waitFor(splitJob.id);
+    assert.strictEqual(split && split.status, 'succeeded', JSON.stringify(split && queue.jobPublic(split)));
+    const parts = queue.parseJson(split.result, {}).parts.map((p) => p.object_id);
+    assert.strictEqual((await call('GET', `/api/v2/live/objects/${parts[0]}`)).status, 200, "a part is the maker's while the sound plays");
+    const copyJob = await call('POST', '/api/v2/live/jobs', { key: 'k-remux', body: { type: 'object.remux', object_id: head.media_id } });
+    assert.deepStrictEqual([copyJob.status, copyJob.body && copyJob.body.code], [400, 'media.job.invalid'], `the jobs API copies no render: ${JSON.stringify(copyJob.body)}`);
     assert.strictEqual((await call('POST', `/api/v2/live/sounds/${snd}/withdraw`, { user: 7 })).status, 404, 'a stranger may not take it back');
     assert.strictEqual((await call('POST', `/api/v2/live/sounds/${snd}/withdraw`, { user: 6, body: { reason: 'because' } })).status, 400);
     const w = await call('POST', `/api/v2/live/sounds/${snd}/withdraw`, { user: 6, body: { reason: 'not_consented' } });
@@ -146,6 +156,11 @@ const { spawnSync } = require('child_process');
     assert.strictEqual((await anon(before.location)).status, 410, 'an address signed before stops too (the file is gone)');
     assert.strictEqual((await anon(dl.headers.get('location'))).status, 410, 'and so does the download handed out before');
     assert.strictEqual((await model.getObject(head.media_id)).lifecycle_status, 'deleted', 'its render is deleted');
+    assert.deepStrictEqual(await Promise.all(parts.map(async (id) => (await model.getObject(id)).lifecycle_status)), ['deleted', 'deleted'], 'and the copies a job made of it');
+    const back = await call('POST', `/api/v2/live/objects/${head.media_id}/restore`);
+    assert.deepStrictEqual([back.status, (await model.getObject(head.media_id)).lifecycle_status], [404, 'deleted'], `its maker cannot restore the render: ${JSON.stringify(back.body)}`);
+    assert.strictEqual((await call('POST', `/api/v2/live/objects/${parts[0]}/restore`)).status, 404, 'nor a copy of it');
+    assert.strictEqual((await anon(before.location)).status, 410, 'so the address signed before stays dead');
     const seen = (await call('GET', `/api/v2/live/sounds/${snd}`)).body.sound;
     assert.deepStrictEqual([seen.status, seen.withdrawn_reason, seen.media_id], ['withdrawn', 'not_consented', null], 'the maker is told it was taken back');
     assert.ok(!JSON.stringify(seen).includes('user:6'), 'but not by whom');
@@ -235,6 +250,15 @@ const { spawnSync } = require('child_process');
     const rejoined = await ready(second.body.sound.id);
     assert.strictEqual(rejoined.status, 'ready', `its read rendered it again: ${JSON.stringify(rejoined)}`);
     assert.notStrictEqual(rejoined.job_id, first.job_id);
+
+    // ── A source made private while its render runs: the job saves no file ──
+    const mid = await mk('mid.m4a', 6, 'public');
+    withdrawDuring = async () => { await db.run("UPDATE media_objects SET visibility = 'private' WHERE id = ?", [mid]); };
+    const hush = (await call('POST', '/api/v2/live/sounds', { key: 'k-mid', body: { recipe: { v: 1, parts: [{ src: mid, from_ms: 0, to_ms: 2000 }] } } })).body.sound;
+    const hushJob = await queue.waitFor(hush.job_id);
+    assert.deepStrictEqual([hushJob && hushJob.status, hushJob && hushJob.error_code, withdrawDuring], ['failed', 'media.object.not_found', null],
+        `made private mid-render, it failed: ${JSON.stringify(hushJob && queue.jobPublic(hushJob))}`);
+    assert.strictEqual((await db.all("SELECT id FROM media_objects WHERE kind = 'asset' AND lifecycle_status = 'ready' AND metadata LIKE ?", [`%${hush.id}%`])).length, 0, 'and saved no file');
     render.render = original;
 
     // ── A source made private by its owner, or hidden, after the sound was made: the maker's download and read no longer
@@ -247,6 +271,14 @@ const { spawnSync } = require('child_process');
     assert.strictEqual((await call('GET', `/api/v2/live/sounds/${qa.id}/download`, { user: 8 })).status, 302, 'it downloads while she shares it');
     const qaFile = (await call('GET', `/api/v2/live/sounds/${qa.id}`, { user: 8 })).body.sound.media_id;
     assert.strictEqual((await call('GET', `/api/v2/live/objects/${qaFile}/download`, { user: 8 })).status, 200, 'its file is the maker\'s asset');
+    const remuxJob = (await queue.enqueue({ appId: 'live', type: 'object.remux', objectId: qaFile, params: {}, createdBy: 'test' })).job;
+    worker.kick();
+    const remuxed = await queue.waitFor(remuxJob.id);
+    assert.strictEqual(remuxed && remuxed.status, 'succeeded', JSON.stringify(remuxed && queue.jobPublic(remuxed)));
+    const qaCopy = queue.parseJson(remuxed.result, {}).object_id;
+    assert.strictEqual((await call('GET', `/api/v2/live/objects/${qaCopy}`, { user: 8 })).status, 200, 'a copy a job made of it is hers while she shares it');
+    const heldLink = (await call('GET', `/api/v2/live/objects/${qaFile}/download`, { user: 8 })).body.url;
+    assert.strictEqual((await anon(heldLink)).status, 200, 'and an address signed now plays');
     await db.run("UPDATE media_objects SET visibility = 'private' WHERE id = ?", [later]);
     const jobsOf = async (id) => (await db.all("SELECT id FROM media_jobs WHERE job_type = 'sound.render' AND params::text LIKE ?", [`%${id}%`])).length;
     const qaJobs = await jobsOf(qa.id);
@@ -255,6 +287,9 @@ const { spawnSync } = require('child_process');
     assert.strictEqual(await jobsOf(qa.id), qaJobs, 'no new encode of it');
     assert.deepStrictEqual([(await call('GET', `/api/v2/live/objects/${qaFile}/download`, { user: 8 })).status, (await call('GET', `/api/v2/live/objects/${qaFile}`, { user: 8 })).status],
         [404, 404], 'nor is the file handed out through the objects API');
+    assert.deepStrictEqual([(await call('GET', `/api/v2/live/objects/${qaCopy}`, { user: 8 })).status, (await call('GET', `/api/v2/live/objects/${qaCopy}/download`, { user: 8 })).status],
+        [404, 404], 'nor a copy a job made of it before');
+    assert.strictEqual((await anon(heldLink)).status, 404, 'and an address signed before stops now, not at its expiry');
     assert.strictEqual((await call('GET', `/api/v2/live/objects/${qaFile}`, { user: '' })).status, 200, 'the tenant itself (no user) still sees its asset');
     const shut = (await call('GET', `/api/v2/live/sounds/${qa.id}`, { user: 8 })).body.sound;
     assert.deepStrictEqual([shut.status, shut.media_id, shut.error_code], ['failed', null, 'media.object.not_found'], `the read says it will not play: ${JSON.stringify(shut)}`);

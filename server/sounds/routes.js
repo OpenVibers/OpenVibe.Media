@@ -168,26 +168,73 @@ async function headRefusal(req, maker, sound) {
 }
 
 /**
- * Is this object a sound's render whose sources the caller may no longer quote (mayQuote)? The objects API asks it on
- * a read, so a render of a source made private or hidden since is not handed out there either (the twin of /download).
+ * The sound render this object is, or was copied from by a job (a remux, a split part, a waveform: adopt() writes
+ * `derived_from` in the copy's metadata, jobs/derive.js). → { render, sound } (`sound` null when missing), or null when
+ * the object owes nothing to a sound. A chain deeper than any job makes is { render: null }: a render nobody may read.
  */
-async function renderRefused(req, obj) {
-    if (!obj || obj.kind !== 'asset' || obj.lifecycle_status === 'deleted') return false;   // a deleted one answers 410 as ever
-    const md = model.parseJson(obj.metadata, {});
-    if (!md || !md.sound_id || !md.render_key) return false;
-    const maker = makerOf(req);
-    if (!maker) return true;
+async function renderLineage(obj) {
+    let cur = obj;
+    for (let hop = 0; cur && hop < 8; hop++) {
+        const md = model.parseJson(cur.metadata, {}) || {};
+        if (md.sound_id && md.render_key) {
+            return { render: cur, sound: await db.get('SELECT * FROM media_sounds WHERE id = ? AND app_id = ?', [String(md.sound_id), cur.app_id]) };
+        }
+        if (!md.derived_from) return null;
+        const parent = await model.getObject(String(md.derived_from));
+        if (!parent || parent.app_id !== cur.app_id) return null;
+        cur = parent;
+    }
+    return { render: null, sound: null };
+}
+
+/**
+ * The render's sources while it may still be handed out by anyone, else null: its sound is active (not deleted, not
+ * taken back), the render itself is ready (unless it is `self`, the object asked about: a restore asks of a deleted
+ * one), and every source is ready, in its tenant and not hidden.
+ */
+async function liveSources(lin, self) {
+    if (!lin.render || !lin.sound || lin.sound.status !== 'active') return null;
+    if (lin.render.id !== self.id && lin.render.lifecycle_status !== 'ready') return null;
     const objects = {};
-    for (const r of await db.all("SELECT to_object_id FROM media_relationships WHERE from_object_id = ? AND relation = 'derived_from'", [obj.id])) {
+    for (const r of await db.all("SELECT to_object_id FROM media_relationships WHERE from_object_id = ? AND relation = 'derived_from'", [lin.render.id])) {
         const src = await model.getObject(r.to_object_id);
-        if (!src || src.app_id !== obj.app_id) return true;
+        if (!src || src.app_id !== lin.render.app_id || src.lifecycle_status !== 'ready' || !access.safe(src)) return null;
         objects[src.id] = src;
     }
+    return objects;
+}
+
+/**
+ * Is this object a sound's render, or a job's copy of one, that the caller may not have now: its sound deleted or taken
+ * back, a source gone or hidden, or one the caller may no longer quote (mayQuote)? The objects API asks it on a read
+ * and before a restore (`restoring`: of a deleted object), so a render of a source made private or hidden since, or of
+ * a sound taken back, is handed out there neither directly, nor as a copy, nor brought back (the twin of /download).
+ */
+async function renderRefused(req, obj, { restoring = false } = {}) {
+    if (!obj || (!restoring && obj.lifecycle_status === 'deleted')) return false;   // a deleted one answers 410 as ever
+    const lin = await renderLineage(obj);
+    if (!lin) return false;
+    const objects = await liveSources(lin, obj);
+    if (!objects) return true;
+    const maker = makerOf(req);
+    if (!maker) return true;
     try { await mayQuote(req, maker, objects); } catch (err) {
         if (err instanceof recipes.SoundError) return true;
         throw err;
     }
     return false;
+}
+
+/**
+ * The same, asked by GET /o/:id and its HLS paths, where a signed address names no caller: the sound's own maker must
+ * still be allowed to quote every source (jobs.makerMayQuote). So an address signed before a source went private,
+ * hidden or the sound was taken back stops at once, not at its expiry.
+ */
+async function renderWithheld(obj) {
+    const lin = await renderLineage(obj);
+    if (!lin) return false;
+    const objects = await liveSources(lin, obj);
+    return !objects || !jobs.makerMayQuote(lin.sound, objects);
 }
 
 /** May this maker quote these sources? → { objects, generations, allOwn, durationMs }, or throws the problem. */
@@ -302,8 +349,23 @@ async function dropRenders(sound) {
         try { if (typeof obj.metadata === 'string') md = JSON.parse(obj.metadata) || {}; } catch { /* not a render */ }
         if (!served.has(id) && md.sound_id !== sound.id) continue;
         await db.run("DELETE FROM media_variants WHERE derived_object_id = ? AND variant_name LIKE 'snd-%'", [id]);
+        await dropCopies(id);
         if (obj.lifecycle_status === 'deleted') continue;
         try { await model.softDelete(obj, { by: 'sound.removed' }); } catch (err) {
+            if (!(err instanceof model.HeldError)) throw err;
+        }
+    }
+}
+
+/** The copies jobs made of a render (and of those copies) go with it: a split part has no variant row to follow it. */
+async function dropCopies(id, depth = 0) {
+    if (depth >= 8) return;
+    for (const r of await db.all("SELECT from_object_id FROM media_relationships WHERE to_object_id = ? AND relation = 'derived_from'", [id])) {
+        const copy = await model.getObject(r.from_object_id);
+        if (!copy || (model.parseJson(copy.metadata, {}) || {}).derived_from !== id) continue;
+        await dropCopies(copy.id, depth + 1);
+        if (copy.lifecycle_status === 'deleted') continue;
+        try { await model.softDelete(copy, { by: 'sound.removed' }); } catch (err) {
             if (!(err instanceof model.HeldError)) throw err;
         }
     }
@@ -561,3 +623,5 @@ module.exports = router;
 module.exports.publicRouter = publicRouter;
 module.exports.view = view;
 module.exports.renderRefused = renderRefused;
+module.exports.renderWithheld = renderWithheld;
+module.exports.renderLineage = renderLineage;

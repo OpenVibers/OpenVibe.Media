@@ -23,6 +23,7 @@ const queue = require('./queue');
 const { JobError } = queue;
 const recipes = require('../sounds/recipe');
 const render = require('../sounds/render');
+const access = require('../timelines/access');
 
 const TYPE = 'sound.render';
 
@@ -38,6 +39,23 @@ async function loadSources(appId, recipe) {
         generations[id] = recipes.generation(obj, await derive.fileVersion(obj));
     }
     return { objects, generations, unavailable };
+}
+
+/**
+ * May the sound's own maker quote these sources now, asked without a request (the render job, a signed /o/ read)? As
+ * the sounds API's mayQuote: nothing hidden, and a person (a user subject, or an app's user) nothing private to someone
+ * else; the tenant or a service itself quotes its namespace.
+ */
+function makerMayQuote(sound, objects) {
+    const owner = String(sound.owner_subject || '');
+    const person = sound.owner_user_id != null || ids.isSubjectId('user', owner) || /^app:[^:]+:user:/.test(owner);
+    for (const obj of Object.values(objects)) {
+        if (!obj || !access.safe(obj)) return false;
+        const owns = (!!obj.owner_subject && obj.owner_subject === owner)
+            || (sound.owner_user_id != null && obj.owner_user_id != null && Number(obj.owner_user_id) === Number(sound.owner_user_id));
+        if (person && obj.visibility === 'private' && !owns) return false;
+    }
+    return true;
 }
 
 /** The moment links a download names in its comment tag. */
@@ -90,6 +108,8 @@ async function run(job, ctx) {
     const { objects, generations, unavailable } = await loadSources(job.app_id, recipe);
     if (unavailable.length) throw new JobError('not_ready', `A source is no longer ready: ${unavailable.join(', ')}`, { permanent: true });
     if (recipes.renderKey(recipe, generations, format) !== key) throw new JobError('sound.source_changed', 'A source changed since the request: ask again', { permanent: true });
+    // A source made private or hidden since the request: not encoded for the maker (the reads refuse it as well).
+    if (!makerMayQuote(sound, objects)) throw new JobError('media.object.not_found', 'A source is no longer the maker\'s to quote', { permanent: true });
 
     const inputs = {};
     for (const [id, obj] of Object.entries(objects)) {
@@ -127,6 +147,12 @@ async function run(job, ctx) {
                 // Asked again at the write: a sound deleted or taken back while this ran gets no file.
                 const now = await db.get('SELECT status FROM media_sounds WHERE id = ? FOR SHARE', [soundId]);
                 if (!now || now.status !== 'active') throw new JobError('not_found', 'The sound was deleted or taken back while it rendered', { permanent: true });
+                // And its sources, locked: one made private or hidden while this ran gets no file either.
+                const fresh = {};
+                for (const src of Object.keys(objects)) fresh[src] = await db.get('SELECT * FROM media_objects WHERE id = ? FOR SHARE', [src]);
+                if (Object.values(fresh).some((o) => !o || o.lifecycle_status !== 'ready') || !makerMayQuote(sound, fresh)) {
+                    throw new JobError('media.object.not_found', 'A source was made private or hidden while it rendered', { permanent: true });
+                }
                 await db.run(`INSERT INTO media_objects (id, app_id, namespace, kind, owner_subject, owner_app, owner_user_id, visibility, lifecycle_status,
                             mime_type, size_bytes, content_hash, canonical_provider, canonical_key, legacy_ref, metadata)
                         VALUES (?, ?, ?, 'asset', ?, ?, ?, 'private', 'ready', ?, ?, ?, 'local', ?, NULL, ?)`,
@@ -153,7 +179,7 @@ async function run(job, ctx) {
 }
 
 module.exports = {
-    TYPE, loadSources, ensureRender, commentFor,
+    TYPE, loadSources, ensureRender, commentFor, makerMayQuote,
     // Each ffmpeg run has its own budget (4× the output's length, at least 2 min); this bounds the whole job.
     spec: { lane: 'sound', maxAttempts: 3, timeoutMs: 2 * 3600 * 1000, needsObject: false, validate, run },
 };

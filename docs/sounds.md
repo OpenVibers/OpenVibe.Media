@@ -90,8 +90,16 @@ Restoring brings both back once every source of the sound is ready again.
 its renders are deleted (so an address signed before answers 410), and it cannot be edited or downloaded again. The
 maker sees `status: withdrawn` and the reason, never who took it back. It is for good: the first withdrawal is kept,
 and restoring a source brings back neither the sound nor its renders (their variant rows are removed). The maker's
-own `DELETE` works the same way. A render that is running when its sound is deleted or withdrawn checks again before
-it saves, and saves no file. A render under a legal hold stays, as every held object.
+own `DELETE` works the same way. A render that is running when its sound is deleted or withdrawn, or one of its
+sources is made private or hidden, checks again before it saves, and saves no file. A render under a legal hold stays,
+as every held object, but is handed out to nobody.
+
+**The render through the objects API.** A render, and any copy a job made of one (a remux, a split part: adopt()'s
+`derived_from` chain), is read, downloaded and restored only while its sound is active, every source is ready and not
+hidden, and the caller may still quote each source; `GET /o/:id` (and its HLS paths) asks the same of the sound's own
+maker on every read, so an address signed before a withdrawal or a source made private stops at once, not at its
+expiry. Withdrawing or deleting the sound deletes the copies with the render, a restore of either answers `404`, and
+the jobs API makes no job on a render (`400 media.job.invalid`): its formats come from `/download`.
 
 **A render made again on read.** The same edit by the same maker is one render, so two sounds can share it (and its
 job). Deleting or withdrawing one of them deletes that file too, so no address signed for it keeps working; the
