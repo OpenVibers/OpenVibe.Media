@@ -5,7 +5,7 @@ podcast". Media keeps the recipe, renders it on request and caches the file, so 
 and nothing is destroyed: the sources are only read.
 
 Code: `server/sounds/recipe.js` (validate, arithmetic, cache key), `server/sounds/render.js` (recipe → one ffmpeg
-graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/routes.js` (HTTP), `migrations/0054_sounds.sql`, `migrations/0055_sound_render_mark.sql`.
+graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/routes.js` (HTTP), `migrations/0055_sounds.sql`, `migrations/0056_sound_render_mark.sql`.
 
 ## The recipe (`media.sound-recipe@1`)
 
@@ -58,6 +58,10 @@ graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/route
   serves a render (an access key reads by namespace alone). Nothing is made from it: it is no source of an MP4 copy, a
   timeline, another job or another sound (`derive.isSoundRender`), so no copy outlives that check. Its other formats
   come from the sounds download.
+- A render and its job carry the maker's draft: its title, sound id and every cut (source ids and offsets). A caller
+  acting for a person (an app's user by `X-OV-User-Id`, or anyone named in `X-OV-Subject`) sees them only when the
+  sound is theirs: `GET /api/v2/:app/objects/:id` and `/jobs/:id` answer 404, and `GET /objects` and `/jobs` leave
+  them out, for anyone else (`sounds/routes.js` `personOf`). The app or a service acting for nobody sees its namespace.
 - The job runs in its own `sound` lane (`MEDIA_JOBS_SOUND_CONCURRENCY`, default 1), which keeps running while a
   stream records.
 
@@ -101,7 +105,7 @@ private, hidden or deleted meanwhile is seen, or its change waits and then lower
 read of `/s/:snd/audio` each source is checked again for that viewer, and any failure answers 404, the same as a
 missing id. Sandbox tenants have no public URL (`url`/`audio_url` are null) and `/s/` answers 404.
 
-**Deletion.** Deleting any source deletes the renders (trigger 0013) and marks the sound `deleted` (trigger 0054).
+**Deletion.** Deleting any source deletes the renders (trigger 0013) and marks the sound `deleted` (trigger 0055).
 Restoring brings both back once every source of the sound is ready again.
 
 **Account data.** A person's export carries `sounds.json` (their sounds, each with its versions' recipes; the renders

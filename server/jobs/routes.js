@@ -14,8 +14,9 @@
  * cancel: media.derivative.create, or media.object.upload as before) for the namespace of the job's
  * object (the root for a job with none); a developer project's app tokens on its own tenant. With
  * X-OV-User-Id (app key) the caller acts for one of the app's users: it sees and decides only jobs
- * it created or jobs on objects it owns, and creates jobs on its own objects only. Errors are RFC
- * 9457 problems.
+ * it created or jobs on objects it owns, and creates jobs on its own objects only. A sound's render
+ * job is seen by a caller acting for a person (X-OV-User-Id or X-OV-Subject) only when the sound is
+ * theirs (docs/sounds.md). Errors are RFC 9457 problems.
  */
 'use strict';
 
@@ -44,6 +45,14 @@ function who(req) {
 }
 
 async function ownsJob(req, job) {
+    // A sound's render job carries the maker's draft (its sound id and every cut): a caller acting for a person, also
+    // one named only in X-OV-Subject, sees it only when that sound is theirs (sounds/routes.js personOf).
+    const person = require('../sounds/routes').personOf(req);
+    if (person && job.job_type === 'sound.render') {
+        const soundId = queue.parseJson(job.params, {}).sound_id;
+        const sound = soundId ? await db.get('SELECT owner_subject, owner_user_id FROM media_sounds WHERE id = ? AND app_id = ?', [String(soundId), job.app_id]) : null;
+        return !!sound && require('../sounds/routes').ownedBy(person, sound);
+    }
     if (req.authType !== 'user') return true;
     if (job.owner_user_id != null && job.owner_user_id === req.userId) return true;
     const obj = job.object_id ? await model.getObject(job.object_id) : null;
@@ -83,6 +92,7 @@ router.get('/', list, limits('media.job.list'), async (req, res) => {
         const out = await queue.list(req.appId, {
             status: q.status, type: q.type, objectId: q.object_id, cursor: q.cursor, limit: q.limit,
             actingUserId: req.authType === 'user' ? req.userId : null,
+            soundOwner: require('../sounds/routes').personOf(req),
         });
         res.json({ jobs: out.jobs.map(queue.jobPublic), next_cursor: out.next_cursor, limit: out.limit });
     } catch (err) { sendJobError(res, err); }

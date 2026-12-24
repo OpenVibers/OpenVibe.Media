@@ -123,6 +123,23 @@ function ownerRefused(sound, objects) {
 const ownsSound = (req, maker, sound) => (req.authType !== 'user' && !req.headers['x-ov-subject']) || sound.owner_subject === maker.owner
     || (maker.userId != null && sound.owner_user_id != null && String(sound.owner_user_id) === String(maker.userId));
 
+/**
+ * The person a generic read (the objects and jobs APIs) acts for, as ownsSound reads the request: null for the app or a
+ * service acting for nobody (it sees its namespace, a sound's renders and render jobs too), else { subject, userId } for
+ * an app's user (X-OV-User-Id) or the person named in X-OV-Subject (subject null when malformed: it owns nothing by it).
+ * A render and its job carry the maker's private draft (its title, sound id and every cut: source ids and offsets), so
+ * such a caller sees them only when the sound is theirs (ownedBy).
+ */
+function personOf(req) {
+    const named = req.headers['x-ov-subject'] != null && req.headers['x-ov-subject'] !== '';
+    if (req.authType !== 'user' && !named) return null;
+    const maker = named ? makerOf(req) : null;
+    return { subject: maker ? maker.owner : null, userId: req.authType === 'user' ? req.userId : null };
+}
+/** Is this sound, or a render of it (owned as its sound is), the person's own? */
+const ownedBy = (person, row) => (!!person.subject && row.owner_subject === person.subject)
+    || (person.userId != null && row.owner_user_id != null && String(row.owner_user_id) === String(person.userId));
+
 async function headRecipe(sound) {
     const v = await db.get('SELECT body FROM media_sound_versions WHERE sound_id = ? AND version = ?', [sound.id, sound.head_version]);
     return typeof v.body === 'string' ? JSON.parse(v.body) : v.body;
@@ -222,7 +239,7 @@ async function sourcesRefused(req, maker, objects) {
  * (a missing or refused source, or a sound too long for someone else's sources). Asked before the create's transaction
  * for a quick answer, and again inside it with the source rows locked (FOR SHARE) before anything is stored: a source
  * made private, hidden or deleted in between is seen there, or its change waits for the sound's inputs to commit and
- * then lowers or deletes the sound through trigger 0054.
+ * then lowers or deletes the sound through trigger 0055.
  */
 async function quote(req, maker, recipe, visibility, { lock = false } = {}) {
     if (lock) {
@@ -582,3 +599,5 @@ module.exports.publicRouter = publicRouter;
 module.exports.view = view;
 module.exports.renderRefused = renderRefused;
 module.exports.renderServable = renderServable;
+module.exports.personOf = personOf;
+module.exports.ownedBy = ownedBy;

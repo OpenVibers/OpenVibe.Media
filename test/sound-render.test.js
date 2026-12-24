@@ -117,6 +117,7 @@ const { spawnSync } = require('child_process');
     app.use(express.json());
     app.use('/api/v2/:app/sounds', require('../server/sounds/routes'));
     app.use('/api/v2/:app/objects', require('../server/objects/routes'));
+    app.use('/api/v2/:app/jobs', require('../server/jobs/routes'));
     app.use('/o', require('../server/objects/routes').publicRouter);
     app.use(require('../server/sounds/routes').publicRouter);
     const server = http.createServer(app);
@@ -395,6 +396,31 @@ const { spawnSync } = require('child_process');
     assert.strictEqual((await call('GET', `/api/v2/live/objects/${twinRender}/download`, asSubject(SUBJECTS[5]))).status, 200, 'its maker downloads it');
     assert.strictEqual((await call('GET', `/api/v2/live/objects/${twinRender}/download`, { user: 5 })).status, 200, 'so does the app for its user');
     assert.strictEqual((await call('GET', `/api/v2/live/objects/${twinRender}/download`, { user: 6 })).status, 404, 'not for another user');
+    // Nor is its metadata (the draft's sound id and its cuts: source ids and offsets) read through the generic objects
+    // and jobs APIs: by id, in a list, or as the render job's params and result.
+    const draftJob = (await waitSound(draft.body.sound.id)).job_id;
+    const foreignRead = await call('GET', `/api/v2/live/objects/${twinRender}`, asSubject(SUBJECTS[6]));
+    assert.deepStrictEqual([foreignRead.status, foreignRead.body && foreignRead.body.metadata], [404, undefined], "another person does not read the private draft's render");
+    const foreignList = await call('GET', '/api/v2/live/objects?limit=200', asSubject(SUBJECTS[6]));
+    assert.strictEqual(foreignList.status, 200);
+    const renderIds = new Set((await db.all('SELECT id FROM media_objects WHERE render_of_sound IS NOT NULL')).map((r) => r.id));
+    assert.ok(renderIds.has(twinRender) && foreignList.body.objects.length >= 1, 'the list answers (the lookalike upload above is an ordinary object)');
+    assert.deepStrictEqual(foreignList.body.objects.filter((o) => renderIds.has(o.id)).map((o) => o.id), [], 'nor lists any render of another person');
+    const foreignJob = await call('GET', `/api/v2/live/jobs/${draftJob}`, asSubject(SUBJECTS[6]));
+    assert.deepStrictEqual([foreignJob.status, foreignJob.body && foreignJob.body.job], [404, undefined], 'nor reads its render job');
+    const foreignJobs = await call('GET', '/api/v2/live/jobs?type=sound.render&limit=200', asSubject(SUBJECTS[6]));
+    assert.deepStrictEqual([foreignJobs.status, foreignJobs.body.jobs.map((j) => j.id)], [200, []], 'nor lists the render jobs of another person');
+    assert.strictEqual((await call('GET', `/api/v2/live/objects/${twinRender}`, { user: null, headers: { 'x-ov-subject': 'nobody' } })).status, 404, 'a malformed subject owns nothing');
+    const makerRead = await call('GET', `/api/v2/live/objects/${twinRender}`, asSubject(SUBJECTS[5]));
+    assert.deepStrictEqual([makerRead.status, makerRead.body.metadata.sound_id], [200, draft.body.sound.id], 'its maker reads it');
+    assert.strictEqual((await call('GET', `/api/v2/live/objects/${twinRender}`, { user: 5 })).status, 200, 'so does the app for its user');
+    assert.strictEqual((await call('GET', `/api/v2/live/objects/${twinRender}`, { user: null })).status, 200, 'and the app acting for nobody');
+    assert.ok((await call('GET', '/api/v2/live/objects?limit=200', asSubject(SUBJECTS[5]))).body.objects.some((o) => o.id === twinRender), 'its maker lists it');
+    assert.ok((await call('GET', '/api/v2/live/objects?limit=200', { user: null })).body.objects.some((o) => o.id === twinRender), 'so does the app');
+    assert.strictEqual((await call('GET', `/api/v2/live/jobs/${draftJob}`, asSubject(SUBJECTS[5]))).status, 200, 'its maker reads the render job');
+    assert.ok((await call('GET', '/api/v2/live/jobs?type=sound.render&limit=200', asSubject(SUBJECTS[5]))).body.jobs.some((j) => j.id === draftJob), 'and lists it');
+    assert.ok((await call('GET', '/api/v2/live/jobs?type=sound.render&limit=200', { user: 5 })).body.jobs.some((j) => j.id === draftJob), 'so does the app for its user');
+    assert.strictEqual((await call('GET', `/api/v2/live/jobs/${draftJob}`, { user: null })).status, 200, 'and the app acting for nobody');
     const published = await call('POST', '/api/v2/live/sounds', { key: 'twin-public', body: { visibility: 'public', title: 'Published', recipe: twinRecipe } });
     assert.deepStrictEqual([published.status, published.body.deduped, published.body.sound.media_id, published.body.sound.visibility], [202, true, twinRender, 'public'],
         'the published sound is answered by the draft\'s render');
@@ -463,7 +489,7 @@ const { spawnSync } = require('child_process');
     (e) => e.code === 'sound.source_unavailable' && e.permanent === true, 'a queued render of a since-quarantined source fails for good, before ffmpeg');
     await db.run('UPDATE media_objects SET review_status = NULL WHERE id = ?', [ownPub]);
 
-    // ── Upgrading a database that ran 0054 alone: a render whose variant a second maker's identical edit overwrote (the
+    // ── Upgrading a database that ran 0055 alone: a render whose variant a second maker's identical edit overwrote (the
     // old variant name was the key's) is still marked, given its variant back, and deleted with a source already deleted ──
     const oldRender = listenedRender;
     await db.run('UPDATE media_objects SET render_of_sound = NULL WHERE id = ?', [oldRender]);
@@ -471,7 +497,7 @@ const { spawnSync } = require('child_process');
     await db.run('UPDATE media_sound_renders SET object_id = NULL WHERE object_id = ?', [oldRender]);
     await model.softDelete(await model.getObject(ownPub));
     assert.strictEqual((await model.getObject(oldRender)).lifecycle_status, 'ready', 'with no variant, the source delete left the old render');
-    const markSql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0055_sound_render_mark.sql'), 'utf8')
+    const markSql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0056_sound_render_mark.sql'), 'utf8')
         .split('\n').filter((l) => !l.startsWith('--')).join('\n').split(/;\s*(?:\n|$)/).map((q) => q.trim()).filter(Boolean);
     assert.ok(markSql.length === 4 && /^ALTER TABLE media_objects ADD COLUMN IF NOT EXISTS render_of_sound\b/.test(markSql[0]), 'the column, then the three backfills');
     // ADD COLUMN IF NOT EXISTS is a no-op here (the column is there, only its value was cleared). Only on PGlite: under
@@ -491,7 +517,7 @@ const { spawnSync } = require('child_process');
     const soundStatus = async (id) => (await db.get('SELECT status FROM media_sounds WHERE id = ?', [id])).status;
     await model.softDelete(await model.getObject(tone));
     assert.deepStrictEqual([await st(ready.media_id), await st(wavId)], ['deleted', 'deleted'], 'the renders follow the source (0013)');
-    assert.deepStrictEqual([await soundStatus(s1.id), await soundStatus(again.body.sound.id)], ['deleted', 'deleted'], 'the sounds follow it (0054)');
+    assert.deepStrictEqual([await soundStatus(s1.id), await soundStatus(again.body.sound.id)], ['deleted', 'deleted'], 'the sounds follow it (0055)');
     assert.strictEqual((await anon(`/s/${s1.id}/audio`)).status, 404);
     await sleep(1100);   // the second delete is a later second than the first
     await model.softDelete(await model.getObject(noise));

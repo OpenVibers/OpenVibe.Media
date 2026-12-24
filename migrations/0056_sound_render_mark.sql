@@ -4,7 +4,7 @@
 -- render_key was taken for a render and refused to its own owner; the column cannot be written through any API.
 ALTER TABLE media_objects ADD COLUMN IF NOT EXISTS render_of_sound text COLLATE "C";
 
--- Renders made before this column (a database that ran 0054 alone). A render is known by any of the marks the render job
+-- Renders made before this column (a database that ran 0055 alone). A render is known by any of the marks the render job
 -- left: a sound.render variant naming it, a derived_from link the job wrote (method sound.render), or a render cache row
 -- naming it. The variant alone is not enough: before renders were named by their own id, a second maker's identical edit
 -- overwrote the source's variant, and the first render kept only its links. One without a sound id in its metadata is

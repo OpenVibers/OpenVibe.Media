@@ -111,7 +111,13 @@ function subjectFrom(req) {
 
 // An app acting for one of its users (X-OV-User-Id) sees public/unlisted objects
 // plus that user's own; the app itself and service principals see the namespace.
+// A sound's render holds its maker's private draft (title, sound id, cuts): a caller acting for a person, also one
+// named only in X-OV-Subject, sees it only when the sound is theirs, as the sounds API asks (sounds/routes.js personOf).
 function canSee(req, obj) {
+    if (require('../jobs/derive').isSoundRender(obj)) {
+        const person = require('../sounds/routes').personOf(req);
+        if (person && !require('../sounds/routes').ownedBy(person, obj)) return false;
+    }
     return req.authType !== 'user' || obj.visibility !== 'private' || (obj.owner_user_id != null && obj.owner_user_id === req.userId);
 }
 function canWrite(req, obj) {
@@ -789,6 +795,12 @@ router.get('/', list, (() => { const normal = limits('media.object.list'); const
         if (q.owner) { conds.push('owner_subject = ?'); params.push(String(q.owner).replace(/^user:/, '')); }
         if (q.user_id != null) { conds.push('owner_user_id = ?'); params.push(Number(q.user_id)); }
         if (req.authType === 'user') { conds.push("(visibility != 'private' OR owner_user_id = ?)"); params.push(req.userId); }
+        // A sound's renders are listed to a person only when the sound is theirs (canSee).
+        const person = require('../sounds/routes').personOf(req);
+        if (person) {
+            conds.push('(render_of_sound IS NULL OR owner_subject = ? OR owner_user_id = ?)');
+            params.push(person.subject, person.userId == null ? null : Number(person.userId));
+        }
         const rows = await db.all(`SELECT * FROM media_objects WHERE ${conds.join(' AND ')} ORDER BY id DESC LIMIT ?`, [...params, limit + 1]);
         const page = rows.slice(0, limit);
         res.json({ objects: (await Promise.all(page.map(async o => await model.objectPublic(o, { locations: false })))), next_cursor: rows.length > limit ? page[page.length - 1].id : null, limit });
