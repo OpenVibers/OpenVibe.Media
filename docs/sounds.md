@@ -70,8 +70,9 @@ graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/route
   maker's `user_id` and its hash would otherwise hand out the draft. A listener's file is named for the sound they
   hear (`<snd>.m4a`), never the render's own name (the first sound's id and version, maybe a private draft's).
 - A restore drill (`MEDIA_DRILL`) opens its copy without migrations: over one from before sounds (no `media_sounds`,
-  no `render_of_sound`; `sounds/schema.js`) the object, job and S3 reads still answer, and a render is known by its
-  metadata there.
+  no `render_of_sound`; `sounds/schema.js`) the object, job and S3 reads still answer, and a render is known there by
+  the marks the render job left (its `sound.render` variant, `derived_from` link or render cache row, as migration 0057
+  reads them), never by its metadata: an ordinary asset naming a `render_key` is listed and served as ever.
 - The job runs in its own `sound` lane (`MEDIA_JOBS_SOUND_CONCURRENCY`, default 1), which keeps running while a
   stream records.
 
@@ -98,7 +99,11 @@ their account's export and erasure name. Without `X-OV-Subject`, the `X-OV-User-
 (`identity.subject.resolve`, the legacy id map) before anything is stored: an app whose user ids Network does not map
 (only Live's are) must send `X-OV-Subject` (`400 media.sound.subject_required`), a user with no account cannot make a
 sound (`422 media.sound.subject_unknown`), and a lookup that fails is `503 media.sound.identity_unavailable` with
-`Retry-After`, never a sound under an app-local owner that no erasure would find.
+`Retry-After`, never a sound under an app-local owner that no erasure would find. A sound the previous release stored
+under the app-local owner (`app:<app>:user:<id>`) still answers its own `Idempotency-Key` for that user: replayed, or
+`409` for another body, never made a second time. Every later check of that maker's sources (the status, a download, an
+edit, the render's object) asks as the subject the sound is stored under, so their own objects that name them by that
+subject alone stay theirs to quote.
 
 | Route | What |
 |---|---|

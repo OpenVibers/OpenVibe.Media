@@ -183,21 +183,26 @@ const { Readable } = require('stream');
         await assert.rejects(s3.send(new S3.CopyObjectCommand({ Bucket: 'assets', Key: 'copied-render', CopySource: `default/avatars/${renderId}` })), /NoSuchKey/, 'nor copied');
         await db.run("UPDATE media_objects SET lifecycle_status = 'deleted' WHERE id = ?", [renderId]);
         // A restore drill (MEDIA_DRILL) opens its copy without migrations: one from before sounds has no media_sounds table
-        // and no render_of_sound column (sounds/schema.js), and S3 still lists and finds there.
+        // and no render_of_sound column (sounds/schema.js), and S3 still lists and finds there. There an ordinary asset whose
+        // metadata names a "render_key" is no render (the uploader writes metadata): it is listed and found as ever.
         const drillMod = require('../server/drill');
         const soundSchema = require('../server/sounds/schema');
+        const legacyRow = await db.get('SELECT kind, metadata FROM media_objects WHERE id = ?', [legacyId]);
+        await db.run('UPDATE media_objects SET kind = ?, metadata = ? WHERE id = ?', ['asset', JSON.stringify({ sound_id: 'snd_01JG0000000000000000000000', render_key: 'f'.repeat(64) }), legacyId]);
         await db.run('ALTER TABLE media_objects RENAME COLUMN render_of_sound TO render_of_sound_later');
         await db.run('ALTER TABLE media_sounds RENAME TO media_sounds_later');
         drillMod.enabled = true;
         soundSchema.forget();
         try {
+            await soundSchema.schema();   // as server/index.js asks before a drill serves
             out = await s3.send(new S3.ListObjectsV2Command({ Bucket: 'default' }));
-            assert.deepStrictEqual((out.Contents || []).map((c) => c.Key), [`avatars/${legacyId}`], 'a drill over a pre-sounds copy lists');
+            assert.deepStrictEqual((out.Contents || []).map((c) => c.Key), [`avatars/${legacyId}`], 'a drill over a pre-sounds copy lists, also an asset naming a render_key');
             out = await s3.send(new S3.HeadObjectCommand({ Bucket: 'default', Key: `avatars/${legacyId}` }));
-            assert.strictEqual(Number(out.ContentLength), 3, 'and finds an object by its key');
+            assert.strictEqual(Number(out.ContentLength), 3, 'and finds it by its key');
         } finally {
             await db.run('ALTER TABLE media_sounds_later RENAME TO media_sounds');
             await db.run('ALTER TABLE media_objects RENAME COLUMN render_of_sound_later TO render_of_sound');
+            await db.run('UPDATE media_objects SET kind = ?, metadata = ? WHERE id = ?', [legacyRow.kind, legacyRow.metadata, legacyId]);
             drillMod.enabled = false;
             soundSchema.forget();
         }

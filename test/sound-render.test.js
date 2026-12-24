@@ -295,6 +295,48 @@ const { spawnSync } = require('child_process');
     const ofRender = await call('POST', '/api/v2/live/sounds', { key: 'of-render', body: { recipe: { v: 1, parts: [{ src: quotedRender, from_ms: 0, to_ms: 2000 }] } } });
     assert.deepStrictEqual([ofRender.status, ofRender.body.code], [422, 'media.sound.source_is_sound'], "a sound quotes recordings, not another sound's render");
 
+    // ── A sound the previous release stored for an app's user under their app-local owner (app:live:user:9: it did not yet
+    // resolve the Network subject) answers the same request after the upgrade: replayed, never a second sound and encode ──
+    resetLimits();
+    const legacyBody = { title: 'Before the upgrade', visibility: 'unlisted', recipe: { v: 1, parts: [{ src: tone, from_ms: 0, to_ms: 1200 }] } };
+    const legacyRecipe = recipes.validate(legacyBody.recipe);
+    const legacySound = 'snd_01JG9999999999999999999999';
+    await db.run(`INSERT INTO media_sounds (id, app_id, namespace, owner_subject, owner_user_id, title, visibility, idempotency_key, request_hash)
+                  VALUES (?, 'live', ?, 'app:live:user:9', '9', ?, 'unlisted', 'legacy-1', ?)`,
+    [legacySound, (await db.get('SELECT namespace FROM media_sounds WHERE id = ?', [s1.id])).namespace, legacyBody.title,
+        recipes.bodyHash({ title: legacyBody.title, visibility: legacyBody.visibility, recipe: legacyRecipe })]);
+    await db.run('INSERT INTO media_sound_versions (sound_id, version, body, body_hash, created_by) VALUES (?, 1, ?, ?, ?)',
+        [legacySound, JSON.stringify(legacyRecipe), recipes.bodyHash(legacyRecipe), 'app:live:user:9']);
+    const legacyCounts = async () => [(await db.all('SELECT id FROM media_sounds')).length, (await db.all("SELECT id FROM media_jobs WHERE job_type = 'sound.render'")).length];
+    const legacyBefore = await legacyCounts();
+    const legacyReplay = await call('POST', '/api/v2/live/sounds', { user: 9, key: 'legacy-1', body: legacyBody });
+    assert.deepStrictEqual([legacyReplay.status, legacyReplay.headers.get('idempotent-replayed'), legacyReplay.body.sound && legacyReplay.body.sound.id], [200, 'true', legacySound],
+        `the same user and key replay the sound stored before the upgrade: ${JSON.stringify(legacyReplay.body)}`);
+    const legacyConflict = await call('POST', '/api/v2/live/sounds', { user: 9, key: 'legacy-1', body: { ...legacyBody, title: 'Another' } });
+    assert.deepStrictEqual([legacyConflict.status, legacyConflict.body.code], [409, 'media.sound.idempotency_conflict'], 'and another body under that key is a conflict');
+    assert.deepStrictEqual(await legacyCounts(), legacyBefore, 'no second sound and no encode');
+    await db.run('DELETE FROM media_sound_versions WHERE sound_id = ?', [legacySound]);
+    await db.run('DELETE FROM media_sounds WHERE id = ?', [legacySound]);
+
+    // ── A maker named by X-OV-User-Id quotes their own private recording that names them by their subject alone: create
+    // resolves the subject, and so does every read that asks again (the status, a download, an edit, the render object) ──
+    resetLimits();
+    const subjFile = path.join(process.env.VOD_PATH, 'subject-only.m4a');
+    assert.strictEqual(spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=510:duration=4', '-c:a', 'aac', subjFile]).status, 0);
+    const subjOnly = await model.createObject({ app_id: 'live', owner_subject: SUBJECTS[5], lifecycle_status: 'ready', kind: 'file', visibility: 'private',
+        mime_type: 'audio/mp4', size_bytes: fs.statSync(subjFile).size });
+    await model.upsertLocation(subjOnly, { provider: 'local', key: subjFile, state: 'present', size_bytes: fs.statSync(subjFile).size, verified: true });
+    const subjMade = await call('POST', '/api/v2/live/sounds', { key: 'subject-only', body: { recipe: { v: 1, parts: [{ src: subjOnly, from_ms: 0, to_ms: 2000 }] } } });
+    assert.strictEqual(subjMade.status, 202, JSON.stringify(subjMade.body));
+    const subjReady = await waitSound(subjMade.body.sound.id);
+    assert.deepStrictEqual([subjReady.status, subjReady.error_code], ['ready', undefined], `its maker reads it ready, not failed: ${JSON.stringify(subjReady)}`);
+    assert.strictEqual((await call('GET', `/api/v2/live/sounds/${subjMade.body.sound.id}/download`)).status, 302, 'downloads it');
+    assert.strictEqual((await call('GET', `/api/v2/live/objects/${subjReady.media_id}/download`)).status, 200, 'and its render object');
+    const subjEdit = await call('PATCH', `/api/v2/live/sounds/${subjMade.body.sound.id}`, { body: { version: 1, recipe: { v: 1, parts: [{ src: subjOnly, from_ms: 0, to_ms: 2500 }] } } });
+    assert.deepStrictEqual([subjEdit.status, subjEdit.body.sound && subjEdit.body.sound.version], [200, 2], `and edits it over the same source: ${JSON.stringify(subjEdit.body)}`);
+    assert.strictEqual((await call('GET', `/api/v2/live/sounds/${subjMade.body.sound.id}`, { user: 6 })).status, 404, 'another user still finds no such sound');
+    assert.strictEqual((await call('GET', `/api/v2/live/objects/${subjReady.media_id}/download`, { user: 6 })).status, 404, 'nor its render');
+
     // ── An ordinary upload whose metadata names a sound_id and a render_key is no render: only the render job marks one ──
     const lookFile = path.join(process.env.VOD_PATH, 'lookalike.m4a');
     assert.strictEqual(spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=770:duration=3', '-c:a', 'aac', lookFile]).status, 0);
@@ -436,30 +478,40 @@ const { spawnSync } = require('child_process');
         await db.run('DELETE FROM media_objects WHERE id = ?', [dup.body.id]);
     }
     // A restore drill (MEDIA_DRILL) opens its copy without migrations. Over one from before sounds (no media_sounds table,
-    // no render_of_sound column; sounds/schema.js) the object and job lists of a person still answer, and still hide
-    // another person's renders (known by their metadata there) and every render job.
+    // no render_of_sound column; sounds/schema.js), and over one from between 0055 and 0057 (the table, no column), the
+    // object and job lists of a person still answer, and still hide another person's renders (known there by the marks
+    // the render job left, as migration 0057 reads them) and every render job. An ordinary asset whose metadata names a
+    // render_key is no render there either: it is listed and read as ever.
     const drillMod = require('../server/drill');
     const soundSchema = require('../server/sounds/schema');
-    await db.run('ALTER TABLE media_objects RENAME COLUMN render_of_sound TO render_of_sound_later');
-    await db.run('ALTER TABLE media_sounds RENAME TO media_sounds_later');
-    drillMod.enabled = true;
-    soundSchema.forget();
-    try {
-        const drillObjects = await call('GET', '/api/v2/live/objects?limit=200', asSubject(SUBJECTS[6]));
-        assert.strictEqual(drillObjects.status, 200, `a person's object list in a drill: ${JSON.stringify(drillObjects.body)}`);
-        assert.ok(drillObjects.body.objects.length >= 1, 'it lists the ordinary objects');
-        assert.deepStrictEqual(drillObjects.body.objects.filter((o) => renderIds.has(o.id)).map((o) => o.id), [], 'and no render of another person');
-        assert.strictEqual((await call('GET', '/api/v2/live/objects?limit=200', { user: 5 })).status, 200, "an app's user's list too");
-        const drillJobs = await call('GET', '/api/v2/live/jobs?limit=200', asSubject(SUBJECTS[6]));
-        assert.strictEqual(drillJobs.status, 200, `a person's job list in a drill: ${JSON.stringify(drillJobs.body)}`);
-        assert.deepStrictEqual(drillJobs.body.jobs.filter((j) => j.type === 'sound.render'), [], 'with no render job');
-        assert.strictEqual((await call('GET', '/api/v2/live/jobs?limit=200', { user: 5 })).status, 200, "an app's user's job list too");
-        assert.strictEqual((await call('GET', `/api/v2/live/jobs/${draftJob}`, asSubject(SUBJECTS[5]))).status, 404, 'a render job is read by no person there');
-    } finally {
-        await db.run('ALTER TABLE media_sounds_later RENAME TO media_sounds');
-        await db.run('ALTER TABLE media_objects RENAME COLUMN render_of_sound_later TO render_of_sound');
-        drillMod.enabled = false;
+    const plainTwin = await model.createObject({ app_id: 'live', owner_user_id: 5, lifecycle_status: 'ready', kind: 'asset', visibility: 'public',
+        mime_type: 'audio/mp4', size_bytes: 10, metadata: { sound_id: draft.body.sound.id, render_key: 'e'.repeat(64), notes: { render_key: 'mine' } } });
+    for (const copy of ['from before sounds', 'from between 0055 and 0057']) {
+        await db.run('ALTER TABLE media_objects RENAME COLUMN render_of_sound TO render_of_sound_later');
+        if (copy === 'from before sounds') await db.run('ALTER TABLE media_sounds RENAME TO media_sounds_later');
+        drillMod.enabled = true;
         soundSchema.forget();
+        try {
+            await soundSchema.schema();   // as server/index.js asks before a drill serves
+            const drillObjects = await call('GET', '/api/v2/live/objects?limit=200', asSubject(SUBJECTS[6]));
+            assert.strictEqual(drillObjects.status, 200, `a person's object list in a drill ${copy}: ${JSON.stringify(drillObjects.body)}`);
+            assert.ok(drillObjects.body.objects.length >= 1, `${copy}: it lists the ordinary objects`);
+            assert.deepStrictEqual(drillObjects.body.objects.filter((o) => renderIds.has(o.id)).map((o) => o.id), [], `${copy}: and no render of another person`);
+            assert.ok(drillObjects.body.objects.some((o) => o.id === plainTwin), `${copy}: another person's ordinary asset naming a render_key is listed`);
+            assert.strictEqual((await call('GET', `/api/v2/live/objects/${plainTwin}`, asSubject(SUBJECTS[6]))).status, 200, `${copy}: and read`);
+            assert.strictEqual((await call('GET', `/api/v2/live/objects/${twinRender}`, asSubject(SUBJECTS[6]))).status, 404, `${copy}: a render of another person is not`);
+            assert.strictEqual((await call('GET', '/api/v2/live/objects?limit=200', { user: 5 })).status, 200, `${copy}: an app's user's list too`);
+            const drillJobs = await call('GET', '/api/v2/live/jobs?limit=200', asSubject(SUBJECTS[6]));
+            assert.strictEqual(drillJobs.status, 200, `a person's job list in a drill ${copy}: ${JSON.stringify(drillJobs.body)}`);
+            assert.deepStrictEqual(drillJobs.body.jobs.filter((j) => j.type === 'sound.render'), [], `${copy}: with no render job of another person`);
+            assert.strictEqual((await call('GET', '/api/v2/live/jobs?limit=200', { user: 5 })).status, 200, `${copy}: an app's user's job list too`);
+            if (copy === 'from before sounds') assert.strictEqual((await call('GET', `/api/v2/live/jobs/${draftJob}`, asSubject(SUBJECTS[5]))).status, 404, 'a render job is read by no person there');
+        } finally {
+            if (copy === 'from before sounds') await db.run('ALTER TABLE media_sounds_later RENAME TO media_sounds');
+            await db.run('ALTER TABLE media_objects RENAME COLUMN render_of_sound_later TO render_of_sound');
+            drillMod.enabled = false;
+            soundSchema.forget();
+        }
     }
     const published = await call('POST', '/api/v2/live/sounds', { key: 'twin-public', body: { visibility: 'public', title: 'Published', recipe: twinRecipe } });
     assert.deepStrictEqual([published.status, published.body.deduped, published.body.sound.media_id, published.body.sound.visibility], [202, true, twinRender, 'public'],

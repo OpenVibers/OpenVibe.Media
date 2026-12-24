@@ -112,6 +112,20 @@ async function storedMakerOf(req) {
     return { ...maker, owner: await userSubject(req.appId, maker.userId) };
 }
 
+/** The app-local owner (app:<app>:user:<id>) makerOf names an app's user by when no X-OV-Subject is sent, else null. */
+const appLocalOwner = (req, maker) => (maker && maker.userId != null && maker.owner === `app:${req.appId}:user:${maker.userId}` ? maker.owner : null);
+
+/**
+ * The maker as the sound stores them, for a caller loadSound found to be the sound's own maker: an app's user (no
+ * X-OV-Subject) is named app-locally by makerOf, but the sound was stored under the Network subject create resolved for
+ * that same user id (storedMakerOf), whose own objects may carry that subject alone. Quoting is asked as that subject
+ * then, as at create, never as the app-local name (which owns none of them). Any other caller is asked as they are.
+ */
+function soundMakerOf(req, maker, sound) {
+    if (!appLocalOwner(req, maker) || !sound || sound.owner_user_id == null || String(sound.owner_user_id) !== String(maker.userId)) return maker;
+    return ownerSubjects.isUserSubject(sound.owner_subject) ? { ...maker, owner: sound.owner_subject } : maker;
+}
+
 /**
  * The person a generic read (the objects and jobs APIs) acts for, as ownsSound reads the request: null for the app or a
  * service acting for nobody (it sees its namespace, a sound's renders and render jobs too), else { subject, userId } for
@@ -264,7 +278,7 @@ async function renderRefused(req, obj, { restoring = false } = {}) {
     if (!objects) return true;
     const maker = makerOf(req);
     if (!maker) return true;
-    try { await mayQuote(req, maker, objects); } catch (err) {
+    try { await mayQuote(req, soundMakerOf(req, maker, lin.sound), objects); } catch (err) {
         if (err instanceof recipes.SoundError) return true;
         throw err;
     }
@@ -468,21 +482,38 @@ router.post('/', transform, limits('media.sound.create', QUEUE), async (req, res
         if (!makerOf(req)) return problem(res, 400, 'media.sound.invalid', 'X-OV-Subject must be a user subject');
         const key = req.headers['idempotency-key'];
         if (!key || !/^[\x21-\x7e]{1,200}$/.test(String(key))) return problem(res, 400, 'media.sound.idempotency_key_required', 'Send an Idempotency-Key of 1-200 visible ASCII characters');
-        const maker = await storedMakerOf(req);
         const b = req.body || {};
         const title = b.title == null ? '' : String(b.title).trim().slice(0, 200);
         const visibility = b.visibility == null ? 'private' : String(b.visibility);
         if (!(visibility in VISIBILITY_RANK)) return problem(res, 400, 'media.sound.invalid', 'visibility is public, unlisted or private');
         const recipe = recipes.validate(b.recipe);
-        const chk = await checkSources(req, maker, recipe);
         const hash = recipes.bodyHash({ title, visibility, recipe });
+        // A sound the previous release stored for this app's user under their app-local owner (it did not resolve the
+        // Network subject) is the same request's answer: replayed (or 409) as it was, with no lookup, encode or second sound.
+        const local = makerOf(req);
+        const legacy = appLocalOwner(req, local);
+        const legacyPrior = () => (legacy ? db.get('SELECT * FROM media_sounds WHERE app_id = ? AND owner_subject = ? AND owner_user_id = ? AND idempotency_key = ?',
+            [req.appId, legacy, String(local.userId), String(key)]) : null);
+        const replayOf = (prior) => {
+            if (prior.request_hash !== hash) throw new recipes.SoundError(409, 'media.sound.idempotency_conflict', 'This Idempotency-Key was used for a different sound');
+            return { sound: prior, replayed: true };
+        };
+        const early = await legacyPrior();
+        if (early) {
+            const out = replayOf(early);
+            await checkSources(req, local, recipe);   // as any replay: may the maker (as that sound names them) still quote it
+            return res.set('Idempotent-Replayed', 'true').status(200).json({ sound: await view(out.sound) });
+        }
+        const maker = await storedMakerOf(req);
+        const chk = await checkSources(req, maker, recipe);
         const out = await db.getDb().tx(async () => {
             await db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`media.sounds:${req.appId}:${maker.owner}`]);
-            const prior = await db.get('SELECT * FROM media_sounds WHERE app_id = ? AND owner_subject = ? AND idempotency_key = ?', [req.appId, maker.owner, String(key)]);
-            if (prior) {
-                if (prior.request_hash !== hash) throw new recipes.SoundError(409, 'media.sound.idempotency_conflict', 'This Idempotency-Key was used for a different sound');
-                return { sound: prior, replayed: true };
-            }
+            // The previous release's lock on the app-local owner too (taken after this one, as by every caller here): a sound
+            // it is storing for this key meanwhile is found below, not made twice.
+            if (legacy && legacy !== maker.owner) await db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`media.sounds:${req.appId}:${legacy}`]);
+            const prior = await db.get('SELECT * FROM media_sounds WHERE app_id = ? AND owner_subject = ? AND idempotency_key = ?', [req.appId, maker.owner, String(key)])
+                || await legacyPrior();
+            if (prior) return replayOf(prior);
             const id = `snd_${ids.ulid()}`;
             const effective = await capVisibility(Object.keys(chk.objects), visibility);
             // The sources again, now that capVisibility holds their rows (FOR SHARE) until the inputs below are stored: one
@@ -512,7 +543,8 @@ router.get('/:snd', read, limits('media.sound.read'), async (req, res) => {
         const sound = await loadSound(req, res, maker);
         if (!sound) return;
         // A source made private or hidden since: no file and no new encode for the maker (as /s/ refuses them too).
-        const refused = sound.status === 'active' ? await headRefusal(req, maker, sound) : null;
+        // Asked as the sound stores its maker (soundMakerOf): an app's user is the subject create resolved for them.
+        const refused = sound.status === 'active' ? await headRefusal(req, soundMakerOf(req, maker, sound), sound) : null;
         if (!refused && (await renderOnRead(sound)).started) require('../jobs/worker').kick();
         res.json({ sound: await view(sound, { refused }) });
     } catch (err) { sendError(res, err); }
@@ -566,7 +598,8 @@ router.patch('/:snd', transform, limits('media.sound.update', QUEUE), async (req
         if (b.version !== undefined && !Number.isInteger(b.version)) return problem(res, 400, 'media.sound.invalid', 'version is the whole number of the version you edited');
         if (b.visibility !== undefined && !(String(b.visibility) in VISIBILITY_RANK)) return problem(res, 400, 'media.sound.invalid', 'visibility is public, unlisted or private');
         const edited = b.recipe === undefined ? null : recipes.validate(b.recipe);
-        const chk = edited ? await checkSources(req, maker, edited) : null;   // may the maker quote the new recipe's sources now
+        const asMaker = soundMakerOf(req, maker, sound);   // the maker as the sound stores them, as at create
+        const chk = edited ? await checkSources(req, asMaker, edited) : null;   // may the maker quote the new recipe's sources now
         const out = await db.getDb().tx(async () => {
             const cur = await db.get('SELECT * FROM media_sounds WHERE id = ? AND app_id = ? FOR UPDATE', [sound.id, req.appId]);
             if (!cur || cur.status === 'deleted') throw new recipes.SoundError(404, 'media.sound.not_found', 'No such sound');
@@ -582,10 +615,10 @@ router.patch('/:snd', transform, limits('media.sound.update', QUEUE), async (req
             // Capped by the sources of the recipe that will be the head, read in this transaction (not the one loaded before it).
             const visibility = recipe || b.visibility !== undefined ? await capVisibility([...new Set((recipe || head).parts.map((p) => p.src))], wanted) : wanted;
             if (!recipe && title === cur.title && visibility === cur.visibility) return { sound: cur, changed: false };
-            if (recipe) await addVersion(cur.id, version, recipe, chk.objects, maker.owner);
+            if (recipe) await addVersion(cur.id, version, recipe, chk.objects, asMaker.owner);
             await db.run('UPDATE media_sounds SET title = ?, visibility = ?, head_version = ?, updated_at = ov_now() WHERE id = ?', [title, visibility, version, cur.id]);
             const next = await db.get('SELECT * FROM media_sounds WHERE id = ?', [cur.id]);
-            if (recipe) await startPlayback(next, version, recipe, chk, maker);
+            if (recipe) await startPlayback(next, version, recipe, chk, asMaker);
             return { sound: next, changed: true, rendering: !!recipe };
         });
         if (out.rendering) require('../jobs/worker').kick();
@@ -664,7 +697,9 @@ router.get('/:snd/download', transform, limits('media.sound.download', QUEUE), a
         const { objects, generations, unavailable } = await jobs.loadSources(sound.app_id, recipe);
         if (unavailable.length) return problem(res, 404, 'media.sound.not_found', 'No such sound');
         // Asked again now: a source made private or hidden since the sound was made is neither handed out nor encoded.
-        try { await mayQuote(req, maker, objects); } catch (err) {
+        // As the sound stores its maker (soundMakerOf): an app's user is the subject create resolved for them.
+        const asMaker = soundMakerOf(req, maker, sound);
+        try { await mayQuote(req, asMaker, objects); } catch (err) {
             if (err instanceof recipes.SoundError) return problem(res, 404, 'media.sound.not_found', 'No such sound');
             throw err;
         }
@@ -679,8 +714,8 @@ router.get('/:snd/download', transform, limits('media.sound.download', QUEUE), a
                 return { object: obj };
             }
             return await jobs.ensureRender({ appId: sound.app_id, owner: sound.owner_subject, ownerUserId: sound.owner_user_id, soundId: sound.id,
-                version: sound.head_version, recipe, key, format, createdBy: maker.owner,
-                admit: () => checkDaily(sound.app_id, sound.owner_subject, recipes.timeline(recipe).duration_ms, Object.values(objects).every((o) => ownsObject(maker, o))) });
+                version: sound.head_version, recipe, key, format, createdBy: asMaker.owner,
+                admit: () => checkDaily(sound.app_id, sound.owner_subject, recipes.timeline(recipe).duration_ms, Object.values(objects).every((o) => ownsObject(asMaker, o))) });
         });
         if (out.object) return res.redirect(302, signing.signedDownloadUrl(out.object.id).url);
         require('../jobs/worker').kick();
