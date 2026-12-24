@@ -437,7 +437,7 @@ cheap and renders in a drill.
 - `jobs`: counts by status; failed jobs of the last 7 days by type and error code; the most recent failures with their error text.
 - `missing`: ready objects with no good copy; copies recorded missing or corrupt; copies by provider and state; quarantined VODs; the last verification run.
 - `projection`: rows with no object yet; objects whose owner subject is unresolved; whether upload reservations were seeded.
-- `tiering`: providers and policy; VODs and clips per provider; objects per canonical copy (native or projected); VODs eligible to offload; R2 decisions of the last 24 h and recent refusals and failures; the sweep's state in this process; and `native_objects`: the [object tiering](#tiering-of-native-objects)'s activation gate and policy, native objects in R2, how many are eligible to promote now, its decisions of the last 24 h (dry runs included), the same as `receipts_24h` (decided apart from applied, held apart from refused, and the recent failed moves still in their cooldown) and the most recent ones, and its last sweep (with `held` and `skipped_backoff`).
+- `tiering`: providers and policy; VODs and clips per provider; objects per canonical copy (native or projected); VODs eligible to offload; R2 decisions of the last 24 h and recent refusals and failures; the sweep's state in this process; and `native_objects`: the [object tiering](#tiering-of-native-objects)'s activation gate and policy, native objects in R2, how many are eligible to promote now, its decisions of the last 24 h (dry runs included), the same as `receipts_24h` (decided apart from applied, held apart from refused, and the recent failed moves still in their back-off) and the most recent ones, and its last sweep (with `held` and `skipped_backoff`).
 - `namespaces`: every namespace with quota and usage snapshot.
 
 ## Readiness
@@ -978,13 +978,17 @@ never lost among refusals: per action, `decided` (a dry run: what the sweep woul
 `already`, `held` (refused because a hold froze placement, including a hold placed during the copy; the row's
 `error` is `held`), `refused` (every other refusal) and `failed`. A sweep's refusal is logged once a day per kind,
 a hold's or any other, so a hold placed after another refusal that day is still logged and counted as held.
-`cooldown` is now, not 24 hours: the recent failed moves still within their 6-hour cooldown, per action, whose
-move is still open (a ready object not yet in R2, an R2 copy still on record; a deleted object or a move made since
-is not listed), and each one's `failed_at`, `cooldown_until` and error. It is not a retry queue: the sweep checks the
-back-off only for the objects it selects, demand first, so a failed promotion whose demand has fallen is never tried
-again. What the sweep actually held back is its result's `skipped_backoff`, which the page shows beside the list. The
-sweep's result also counts `held` (of its refusals). A hold placed while a demotion checks the canonical copy refuses
-the demotion as held and keeps the R2 copy. No other outcome or move changes.
+`backoff` is now, not 24 hours: the recent failed moves still within their 6-hour back-off (`hours`), per action,
+whose move is still open (a ready object not yet in R2, an R2 copy still on record; a deleted object or a move made
+since is not listed), and each one's `failed_at`, `retry_after` (when its back-off ends) and error. It is not a retry
+queue: the sweep checks the back-off only for the objects it selects, demand first, so a failed promotion whose demand
+has fallen is never tried again. What the sweep actually held back is its result's `skipped_backoff`, which `/me/ops`
+shows beside the list ("Failed, in cooldown"). The sweep's result also counts `held` (of its refusals). A hold placed
+while a demotion checks the canonical copy refuses the demotion as held and keeps the R2 copy. No other outcome or
+move changes. On `/metrics`, for every tenant: `media_tier_object_receipts_24h{action,receipt}` (the six receipts) and
+`media_tier_object_moves_waiting_retry{action}` (the `backoff` count), so an alert can watch held and recently failed
+moves on their own. Every series is there from the start at 0; a read that fails leaves both out of the scrape
+(unknown, never 0), so alert on `absent()` as well.
 
 **Too big to promote.** Each sweep also counts the objects that pass the promotion's demand rules on the
 demand source it used (hourly Valkey reads, or the daily counts) but are over `promoteMaxSizeMb`, so no

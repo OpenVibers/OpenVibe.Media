@@ -35,7 +35,7 @@
  *   report({ appId })       the operator views' part (database only)
  *   receipts24h({ appId })  the last day's decisions as receipts: decided (a dry run) apart from applied (a move
  *                           made), a hold apart from other refusals, and the recent failed moves still within their
- *                           cooldown, with when it ends (database only; not a retry queue)
+ *                           back-off, with when it ends (database only; not a retry queue)
  *   oversizeBlockedCount(settings, { demand })  how many objects have the demand to promote but are over
  *                           promoteMaxSizeMb; each sweep records it (oversize_blocked) for /metrics
  *
@@ -889,16 +889,17 @@ async function counts24h(appId = null) {
 
 /**
  * The last day's decisions as receipts, by action (appId narrows them): { promote: { decided, applied, already, held,
- * refused, failed }, demote: {…}, cooldown: { hours, promote, demote, objects: [{ object_id, app_id, action, failed_at,
- * cooldown_until, error }] } }. cooldown is now, not 24 hours: the recent failures still within FAILED_BACKOFF_H hours
+ * refused, failed }, demote: {…}, backoff: { hours, promote, demote, objects: [{ object_id, app_id, action, failed_at,
+ * retry_after, error }] } }. backoff is now, not 24 hours: the recent failures still within FAILED_BACKOFF_H hours
  * (as inBackoff reads it) whose move is still open (a ready object not yet in R2, an R2 copy still on record), newest
- * failure first, at most `limit` listed. It is not a retry queue: the sweep checks the back-off only for the objects it
+ * failure first, at most `limit` listed (none with list false: the counts alone, as /metrics reads them). It is not a
+ * retry queue: retry_after is when the back-off ends, and the sweep checks the back-off only for the objects it
  * selects (demand first), so one whose demand has fallen is never tried again. What the sweep actually held back is
  * its result's skipped_backoff.
  */
-async function receipts24h({ appId = null, limit = 20 } = {}) {
+async function receipts24h({ appId = null, limit = 20, list = true } = {}) {
     const empty = () => Object.fromEntries(RECEIPTS.map((k) => [k, 0]));
-    const out = { promote: empty(), demote: empty(), cooldown: { hours: FAILED_BACKOFF_H, promote: 0, demote: 0, objects: [] } };
+    const out = { promote: empty(), demote: empty(), backoff: { hours: FAILED_BACKOFF_H, promote: 0, demote: 0, objects: [] } };
     const scope = appId ? ' AND app_id = ?' : '';
     for (const r of await db.all(`SELECT action, outcome, (outcome = 'refused' AND COALESCE(error, '') = 'held') AS held, COUNT(*) AS n
                             FROM media_object_tier_decisions WHERE decided_at >= ov_now_iso('-1 day')${scope} GROUP BY 1, 2, 3`, appId ? [appId] : [])) {
@@ -916,13 +917,13 @@ async function receipts24h({ appId = null, limit = 20 } = {}) {
                             GROUP BY d.object_id, d.action ORDER BY failed_at DESC, last_id DESC`, [`-${FAILED_BACKOFF_H} hours`, ...(appId ? [appId] : [])]);
     const n = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 50);
     for (const w of waiting) {
-        if (out.cooldown[w.action] === undefined) continue;
-        out.cooldown[w.action]++;
-        if (out.cooldown.objects.length >= n) continue;
+        if (out.backoff[w.action] === undefined) continue;
+        out.backoff[w.action]++;
+        if (!list || out.backoff.objects.length >= n) continue;
         const e = await db.get('SELECT error FROM media_object_tier_decisions WHERE id = ?', [w.last_id]);
         const at = msOf(w.failed_at);
-        out.cooldown.objects.push({ object_id: w.object_id, app_id: w.app_id || null, action: w.action, failed_at: w.failed_at,
-            cooldown_until: Number.isFinite(at) ? new Date(at + FAILED_BACKOFF_H * 36e5).toISOString() : null, error: e && e.error ? String(e.error).slice(0, 300) : null });
+        out.backoff.objects.push({ object_id: w.object_id, app_id: w.app_id || null, action: w.action, failed_at: w.failed_at,
+            retry_after: Number.isFinite(at) ? new Date(at + FAILED_BACKOFF_H * 36e5).toISOString() : null, error: e && e.error ? String(e.error).slice(0, 300) : null });
     }
     return out;
 }

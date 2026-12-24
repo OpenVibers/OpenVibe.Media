@@ -494,11 +494,11 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
       <dt>In R2</dt><dd>${num(no.r2_copies.count)} objects, ${esc(fmtBytes(no.r2_copies.bytes))} · eligible to promote now: ${num(no.eligible_to_promote)}</dd>
       <dt>Decisions, 24 h</dt><dd>promote: ${kv(no.decisions_24h.promote)} · demote: ${kv(no.decisions_24h.demote)}</dd>
       ${rc ? `<dt>Receipts, 24 h</dt><dd>promote: ${receipt(rc.promote)} · demote: ${receipt(rc.demote)}</dd>
-      <dt>Failed, in cooldown</dt><dd>${rc.cooldown.promote + rc.cooldown.demote ? `${num(rc.cooldown.promote)} promotions, ${num(rc.cooldown.demote)} demotions failed within ${num(rc.cooldown.hours)} h` : 'none'}${no.sweep.last_result ? ` · the last sweep held back ${num(no.sweep.last_result.skipped_backoff)} it had selected` : ''}</dd>` : ''}
+      <dt>Failed, in cooldown</dt><dd>${rc.backoff.promote + rc.backoff.demote ? `${num(rc.backoff.promote)} promotions, ${num(rc.backoff.demote)} demotions failed within ${num(rc.backoff.hours)} h` : 'none'}${no.sweep.last_result ? ` · the last sweep held back ${num(no.sweep.last_result.skipped_backoff)} it had selected` : ''}</dd>` : ''}
     </dl>
-    ${rc && rc.cooldown.objects.length ? `<p class="hint">Recent failed moves still in their cooldown. The sweep retries one after that only if it still selects it.</p>
-    ${table('Recent failed moves in cooldown', ['Tenant', 'Object', 'Action', 'Failed', 'Cooldown ends', 'Why'], rc.cooldown.objects.map(o => [
-        esc(o.app_id || ''), `<code class="id">${esc(o.object_id)}</code>`, esc(o.action), esc(fmtWhen(o.failed_at)), esc(fmtWhen(o.cooldown_until) || ''), esc(o.error || ''),
+    ${rc && rc.backoff.objects.length ? `<p class="hint">Recent failed moves still in their cooldown. The sweep retries one after that only if it still selects it.</p>
+    ${table('Recent failed moves in cooldown', ['Tenant', 'Object', 'Action', 'Failed', 'Cooldown ends', 'Why'], rc.backoff.objects.map(o => [
+        esc(o.app_id || ''), `<code class="id">${esc(o.object_id)}</code>`, esc(o.action), esc(fmtWhen(o.failed_at)), esc(fmtWhen(o.retry_after) || ''), esc(o.error || ''),
     ]))}` : ''}
     ${table('Recent native object tier decisions', ['When', 'Tenant', 'Object', 'Action', 'Outcome', 'Why'], no.recent.map(d => [
         esc(fmtWhen(d.decided_at)), esc(d.app_id || ''), `<code class="id">${esc(d.object_id)}</code>`, esc(d.action), esc(d.outcome.replace('_', ' ')), esc(d.error || d.reason || ''),

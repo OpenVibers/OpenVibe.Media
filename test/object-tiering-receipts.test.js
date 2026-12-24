@@ -74,16 +74,15 @@ const crypto = require('crypto');
     const r = await tiering.receipts24h({ appId: 'live' });
     assert.deepStrictEqual(r.promote, { decided: 1, applied: 1, already: 0, held: 1, refused: 1, failed: 2 }, JSON.stringify(r.promote));
     assert.deepStrictEqual(r.demote, { decided: 0, applied: 0, already: 0, held: 0, refused: 0, failed: 0 });
-    assert.deepStrictEqual([r.cooldown.hours, r.cooldown.promote, r.cooldown.demote, r.cooldown.objects.map((o) => o.object_id)], [tiering.FAILED_BACKOFF_H, 1, 0, [retrying]], 'only the recent failure is in cooldown');
-    assert.ok(!('backoff' in r) && !('retry_after' in r.cooldown.objects[0]), 'nothing names it a retry');
-    const w = r.cooldown.objects[0];
+    assert.deepStrictEqual([r.backoff.hours, r.backoff.promote, r.backoff.demote, r.backoff.objects.map((o) => o.object_id)], [tiering.FAILED_BACKOFF_H, 1, 0, [retrying]], 'only the recent failure is in cooldown');
+    const w = r.backoff.objects[0];
     assert.deepStrictEqual([w.app_id, w.action, w.error], ['live', 'promote', 'the R2 copy read back does not match']);
     const failedAt = Date.parse(/[zZ]$/.test(w.failed_at) ? w.failed_at : `${w.failed_at.replace(' ', 'T')}Z`);
-    assert.strictEqual(Date.parse(w.cooldown_until) - failedAt, tiering.FAILED_BACKOFF_H * 36e5, 'the cooldown ends after the back-off window');
+    assert.strictEqual(Date.parse(w.retry_after) - failedAt, tiering.FAILED_BACKOFF_H * 36e5, 'retry_after is when the back-off ends');
     const c = await tiering.counts24h('live');
     assert.strictEqual(c.promote.refused, r.promote.held + r.promote.refused, 'counts by outcome stay as they were');
     const all = await tiering.receipts24h();
-    assert.deepStrictEqual([all.promote.failed, all.cooldown.promote], [3, 2], 'unscoped: every tenant');
+    assert.deepStrictEqual([all.promote.failed, all.backoff.promote], [3, 2], 'unscoped: every tenant');
     console.log('✅ receipts: decided 1, applied 1, held 1, other refused 1; one failed move in cooldown, with when it ends; tenant scoped');
 
     // ── 3. The operator views: JSON and the /me/ops page ──
@@ -121,7 +120,7 @@ const crypto = require('crypto');
     await row(moved, 'failed', 2, 'failed, then promoted by hand');
     await row(moved, 'done', 1);
     await model.upsertLocation(moved, { provider: 'r2', key: `objects/live/${moved}`, state: 'present', size_bytes: 4096, verified: true });
-    const b = (await tiering.receipts24h({ appId: 'live' })).cooldown;
+    const b = (await tiering.receipts24h({ appId: 'live' })).backoff;
     assert.deepStrictEqual([b.promote, b.objects.map((o) => o.object_id)], [1, [retrying]], 'only the open move is listed');
     console.log('✅ cooldown: a deleted object and a move made since are not listed');
 
