@@ -1052,6 +1052,19 @@ const HLS_TYPE = 'application/vnd.apple.mpegurl';
 const SEGMENT_NAME = /^(p\d{1,4}-)?(init\.mp4|init-head\.mp4|init-tail\.mp4|init-\d{1,4}\.mp4|\d{6,9}\.m4s)$/;
 const RENDITION_NAME = /^[a-z0-9_-]{1,32}$/;
 const SLICE_FETCH_MS = 15000;   // a ranged read of one packed segment from B2/R2
+const STORAGE_RETRY_S = 30;     // Retry-After of a read whose stored copies could not be served just now
+
+/**
+ * The answer to a read that was allowed and whose bytes are stored, but no copy could be served just now (every
+ * provider holding one is down, refused the read, or has not passed its probe yet): 503 + Retry-After, so a site's
+ * proxy and a browser try again instead of drawing a missing picture. Reached only after the signature, review and
+ * lifecycle checks, so it says nothing a 404 hides. A read with no stored copy at all is still the 404.
+ */
+function storageBusy(res, decision, missing) {
+    if (!(decision && decision.stored > 0)) return res.status(404).json({ error: missing });
+    res.set({ 'Retry-After': String(STORAGE_RETRY_S), 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' });
+    return res.status(503).json({ error: 'Media storage is unavailable right now: try again shortly', code: 'media.storage_unavailable', retry_after_seconds: STORAGE_RETRY_S });
+}
 // clipWindow/timelineOf (a clip's window over its source, and the rows its playlists are written from) live in
 // objects/hls.js, shared with the v1 VOD/clip discovery.
 
@@ -1249,7 +1262,7 @@ async function sendSegmentRow(req, res, { obj, closed }, row, rendition) {
         res.set('X-OV-Media-Provider', loc.provider);
         return res.redirect(302, url);
     }
-    res.status(404).json({ error: 'Segment bytes unavailable' });
+    return storageBusy(res, decision, 'Segment bytes unavailable');
 }
 
 publicRouter.get('/:id/source/:name', hlsRoute(async (req, res, h) => {
@@ -1399,7 +1412,7 @@ publicRouter.get('/:id', async (req, res) => {
             const url = (provider === decision.provider && decision.url) || await require('../vod/vod-storage').presignGet(provider, loc.key, 300, { contentType: mime, contentDisposition: headers['Content-Disposition'] }).catch(() => null);
             if (url) { res.set('Cache-Control', 'private, max-age=0'); res.set('X-Robots-Tag', robots); return res.redirect(302, url); }
         }
-        res.status(404).json({ error: 'Object bytes unavailable' });
+        return storageBusy(res, decision, 'Object bytes unavailable');
     } catch (err) {
         console.error('[Objects] /o error:', err.message);
         if (!res.headersSent) res.status(500).json({ error: 'Failed to serve object' });
