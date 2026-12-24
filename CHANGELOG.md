@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **What each store costs a month (2026-12-23, the owner: use our own disk before paying a store).** `/me/ops`
+  (Tiering) and `GET /api/v1/:app/admin/storage/tiers` (`storeCosts`, service-wide) show each store's storage bill for
+  the copies the database records (our server, R2, B2), the total, and what every item would cost in one store only
+  (each item once). The prices are one table in `media.cost_tiers` with the day each was read and its page
+  (`sources`); `/admin/storage/buckets` carries the same table as `costs.prices`. A size that is not known shows
+  "unknown", never $0: an item's size of 0 is the placeholder a remote-only clip is born with, so until verification
+  measures its copy the store and the one-store totals say "unknown" and how many copies or items are not measured yet,
+  and a measured copy's size counts for its store and its item. `/admin/storage/buckets` no longer sums only the
+  buckets it could scan: when a scan fails, `costs.totalStorageMonthly` is null and `costs.unknown` names the bucket.
+  Prices are unchanged; R2's page says Standard storage goes to $0.0185/GB-month on 2027-03-15.
 - **S3 conditional writes (2026-12-23).** `PutObject`, `CompleteMultipartUpload` and the `CopyObject` target now honour
   `If-None-Match: *` (write only a new key) and `If-Match: <etag>` (write only over that object), as S3 does: 412
   `PreconditionFailed`, or 404 `NoSuchKey` for `If-Match` on a missing key. The check is made in the one commit path
