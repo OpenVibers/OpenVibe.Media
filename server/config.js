@@ -19,6 +19,12 @@ const config = {
     host: process.env.HOST || '0.0.0.0',
     nodeEnv: process.env.NODE_ENV || 'development',
     publicUrl: (process.env.MEDIA_PUBLIC_URL || 'https://openvibe.media').replace(/\/$/, ''),
+    // A recording or clip made private: its old picture addresses are purged from Cloudflare's cache
+    // (server/thumbnails/private-pictures.js). A Cache Purge-only token and openvibe.media's zone id; unset = off.
+    cloudflare: {
+        purgeToken: process.env.MEDIA_CLOUDFLARE_PURGE_TOKEN || '',
+        zoneId: process.env.MEDIA_CLOUDFLARE_ZONE_ID || '',
+    },
 
     // PostgreSQL (ADR-035): DATABASE_URL serves (PgBouncer), DATABASE_DIRECT_URL migrates (owner). Without them,
     // development uses an embedded PGlite database in data/pglite (MEDIA_PGLITE_DIR overrides it).
