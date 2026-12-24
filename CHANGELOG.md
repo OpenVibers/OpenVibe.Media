@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- **What each store costs a month (2026-12-23, the owner: use our own disk before paying a store).** `/me/ops`
+  (Tiering) and `GET /api/v1/:app/admin/storage/tiers` (`storeCosts`, service-wide) show each store's storage bill for
+  the copies the database records (our server, R2, B2), the total, and what every item would cost in one store only
+  (each item once). The prices are one table in `media.cost_tiers` with the day each was read and its page
+  (`sources`); `/admin/storage/buckets` carries the same table as `costs.prices`. A size that is not known shows
+  "unknown", never $0: an item's size of 0 is the placeholder a remote-only clip is born with, so until verification
+  measures its copy the store and the one-store totals say "unknown" and how many copies or items are not measured yet,
+  and a measured copy's size counts for its store and its item. `/admin/storage/buckets` no longer sums only the
+  buckets it could scan: when a scan fails, `costs.totalStorageMonthly` is null and `costs.unknown` names the bucket.
+  Prices are unchanged; R2's page says Standard storage goes to $0.0185/GB-month on 2027-03-15.
+- **A recording or clip that becomes private takes its pictures with it (2026-12-23, the owner's card).** `/t/<name>`
+  of a thumbnail or hover preview answered anyone who had saved the address, and Cloudflare kept a public copy for a
+  week (1,031 files were renamed by hand on 12-23). A change to private (a VOD's or clip's `PUT`, so Live's single and
+  bulk changes, a recording's other parts, the share sheet and the retire script) now gives `thumbnail_url`,
+  `preview_url` and `preview_webm_url` new random names (a hard link, the row only while it is still private and still
+  names the old files, then the old file unlinked) and purges the old `/t/` and `/p/` addresses and their `?w=&fmt=`
+  variants at Cloudflare (`MEDIA_CLOUDFLARE_PURGE_TOKEN`, `MEDIA_CLOUDFLARE_ZONE_ID`; unset = no purge). The old names
+  are written down first (`media_picture_purges`), and a purge Cloudflare does not confirm (a 5xx, a timeout, a 200
+  that is not a success, a restart) is sent again every 5 minutes, backing off to 6 hours, until it is confirmed or the
+  old copy's 7-day max-age has run out at the edge. A missing file keeps its column and never fails the change. `/t/` of a private item's picture answers only its owning app,
+  its owner or staff signed in to Media, its share list or the signed URL its own API answer and watch page carry,
+  always `private, no-store`; anybody else gets a 404, and a lookup that fails answers 503, never the file.
+
+- **Recordings cost less to send (2026-12-23).** The paid store hit its daily download cap and refused every read until
+  midnight UTC. The cache on our own disk grows from 5 GB to 60 GB (it gives way below 40 GB free) and keeps a slice
+  30 days; a download goes through it like playback; replacing a file refreshes only the slices the cache holds, not
+  the whole file. A public recording read from B2 moves to R2, where downloads are free, and a private one leaves R2.
+  Each crawler gets a daily share of B2 (`MEDIA_CRAWLER_DAILY_GB` 10, all together `MEDIA_CRAWLERS_DAILY_GB` 40) and a
+  429 with the time to come back past it; pages, pictures, files on our disk and in R2 have no share.
+- **A list keeps one order (2026-12-23).** Clips made in the same second changed places between two pages: one was shown
+  twice and another left out. Every vod, clip and asset list ends in the id.
 - **MPEG-TS (JSMPEG) streams can be recorded (2026-12-22).** A JSMPEG stream had no VOD, no clips and no transcript,
   because Media had no MPEG-TS ingest. `POST /api/v1/:app/vods/:id/ingest/mpegts { url, audio_url? }` answers 202 like
   `/ingest/rtmp`. Media GETs the allow-listed `http://` source itself (`MEDIA_MPEGTS_PULL_ALLOW`, default

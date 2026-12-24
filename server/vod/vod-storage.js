@@ -166,8 +166,8 @@ function r2Policy(settings = getSettings()) {
     for (const k of R2_THRESHOLDS) t[k] = { value: settings[k], default: DEFAULTS[k], source: settingSource(k) };
     return {
         thresholds: t,
-        promote: `a local or B2 VOD that is not recording, with view_count >= r2MinViews (${settings.r2MinViews}) and last accessed within r2RecentAccessDays (${settings.r2RecentAccessDays} days); at most r2MaxPerSweep (${settings.r2MaxPerSweep}) per sweep`,
-        demote: `an R2 VOD not accessed for r2MaxIdleDays (${settings.r2MaxIdleDays} days), or never; at most ${R2_DEMOTE_PER_SWEEP} per sweep; the B2 canonical copy is checked (or copied back) first, and a held VOD is never moved`,
+        promote: `a local or B2 VOD that is not recording and not private, with view_count >= r2MinViews (${settings.r2MinViews}) or public and read from B2, and last accessed within r2RecentAccessDays (${settings.r2RecentAccessDays} days); at most r2MaxPerSweep (${settings.r2MaxPerSweep}) per sweep`,
+        demote: `an R2 VOD not accessed for r2MaxIdleDays (${settings.r2MaxIdleDays} days), or never, or private; at most ${R2_DEMOTE_PER_SWEEP} per sweep; the B2 canonical copy is checked (or copied back) first, and a held VOD is never moved`,
         demote_per_sweep: R2_DEMOTE_PER_SWEEP,
     };
 }
@@ -1203,32 +1203,34 @@ async function runSweep() {
         // 2) R2 promotion for popular VODs
         if (settings.r2Enabled && providerAvailable('r2')) {
             const popular = await db.all(`
-                SELECT id, view_count, last_accessed_at FROM vods
+                SELECT id, view_count, last_accessed_at, storage_provider FROM vods
                 WHERE COALESCE(storage_provider, 'local') IN ('local', 'b2')
                   AND COALESCE(is_recording, 0) = 0
-                  AND COALESCE(view_count, 0) >= ?
+                  AND COALESCE(visibility, 'public') <> 'private'
+                  AND (COALESCE(view_count, 0) >= ? OR (storage_provider = 'b2' AND visibility = 'public'))
                   AND last_accessed_at IS NOT NULL
                   AND last_accessed_at >= datetime('now', ?)
+                ORDER BY last_accessed_at DESC, id DESC
                 LIMIT ?
             `, [settings.r2MinViews, `-${settings.r2RecentAccessDays} days`, settings.r2MaxPerSweep]);
             for (const vod of popular) {
                 const result = await promoteToR2(vod.id, { trigger: 'sweep',
-                    reason: `view_count ${vod.view_count || 0} >= r2MinViews ${settings.r2MinViews} and last accessed ${vod.last_accessed_at} (within r2RecentAccessDays ${settings.r2RecentAccessDays})` });
+                    reason: `${(vod.view_count || 0) >= settings.r2MinViews ? `view_count ${vod.view_count || 0} >= r2MinViews ${settings.r2MinViews}` : 'public and read from B2, which charges per download,'} and last accessed ${vod.last_accessed_at} (within r2RecentAccessDays ${settings.r2RecentAccessDays})` });
                 if (result.ok && !result.already) { promoted++; bytesFreed += result.bytes || 0; }
                 else if (result.held) skippedHeld++;
                 else if (!result.ok) errors.push({ id: vod.id, error: result.error });
             }
 
-            // 3) R2 demotion for stale VODs
+            // 3) R2 demotion for stale VODs, and at once for private ones: R2's price buys free downloads for everybody
             const stale = await db.all(`
-                SELECT id, last_accessed_at FROM vods
+                SELECT id, last_accessed_at, visibility FROM vods
                 WHERE storage_provider = 'r2'
-                  AND (last_accessed_at IS NULL OR last_accessed_at <= datetime('now', ?))
+                  AND (last_accessed_at IS NULL OR last_accessed_at <= datetime('now', ?) OR visibility = 'private')
                 LIMIT ${R2_DEMOTE_PER_SWEEP}
             `, [`-${settings.r2MaxIdleDays} days`]);
             for (const vod of stale) {
                 const result = await demoteFromR2(vod.id, { trigger: 'sweep',
-                    reason: `last accessed ${vod.last_accessed_at || 'never'} (idle longer than r2MaxIdleDays ${settings.r2MaxIdleDays})` });
+                    reason: vod.visibility === 'private' ? 'private: nobody but its owner downloads it' : `last accessed ${vod.last_accessed_at || 'never'} (idle longer than r2MaxIdleDays ${settings.r2MaxIdleDays})` });
                 if (result.ok && !result.already) demoted++;
             }
         }
@@ -1415,15 +1417,21 @@ async function getBucketUsage(force = false) {
     return out;
 }
 
-/** Estimate monthly storage cost from bucket usage using list prices. */
+/**
+ * Estimate monthly storage cost from bucket usage using list prices. A bucket that is not configured costs nothing;
+ * one whose scan failed (or has no usage) is not known, so neither is the total: totalStorageMonthly is null and
+ * `unknown` names those buckets, never a partial sum shown as the month.
+ */
 function estimateCloudCosts(usage) {
     const pricing = _readPricing();
     const costs = { pricing };
     let totalStorage = 0;
+    const unknown = [];
     for (const provider of REMOTE_PROVIDERS) {
         const u = usage?.[provider];
         const price = pricing[provider];
-        if (!u || !u.configured || u.error) { costs[provider] = null; continue; }
+        if (u && u.configured === false) { costs[provider] = null; continue; }
+        if (!u || u.error || typeof u.bytes !== 'number' || !Number.isFinite(u.bytes) || u.bytes < 0) { costs[provider] = null; unknown.push(provider); continue; }
         const gb = u.bytes / 1e9;
         const billableGb = Math.max(0, gb - price.freeGb);
         const storageMonthly = billableGb * price.storagePerGbMonth;
@@ -1437,7 +1445,8 @@ function estimateCloudCosts(usage) {
             egressNote: price.egressNote,
         };
     }
-    costs.totalStorageMonthly = totalStorage;
+    costs.totalStorageMonthly = unknown.length ? null : totalStorage;
+    costs.unknown = unknown;
     return costs;
 }
 
