@@ -39,7 +39,7 @@ const MEDIA_KINDS = ['vod', 'clip'];
  * formats come from the sounds API, which checks every source again first, so no copy, timeline or sound made from it
  * outlives that check. A render is marked by its render_of_sound column, which only the render job writes: metadata is
  * the uploader's, so an ordinary asset whose metadata names a sound_id and a render_key is no render. A row read
- * without that column (a restore drill over a copy from before 0057) is judged by the render marks that copy holds
+ * without that column (a restore drill over a copy from before 0058) is judged by the render marks that copy holds
  * (sounds/schema.js renderIds): a copy from before sounds has none. Only when that answer was never asked (or the row
  * was built in memory) is it judged by the render's metadata marks, so it is never taken for an ordinary object.
  */

@@ -2,13 +2,13 @@
  * OpenVibe.Media — is the sounds schema in this database (docs/sounds.md)?
  *
  * A serving process ran every migration at boot (db/database.js openDb), so it has media_sounds (0055) and
- * media_objects.render_of_sound (0057). A restore drill (MEDIA_DRILL) opens a restored copy as it is, without
+ * media_objects.render_of_sound (0058). A restore drill (MEDIA_DRILL) opens a restored copy as it is, without
  * migrations: a backup taken before 0055 has neither, and the generic object, job and S3 reads that keep a sound's
  * renders and render jobs from other people must still answer there instead of failing on a missing table or column.
  * The drill's copy never changes under it (it writes nothing), so its answer is kept. A failed lookup throws: it is
  * never read as "no sounds here".
  *
- * Without the column a render is known by the marks the render job left, as migration 0057 reads them: a sound.render
+ * Without the column a render is known by the marks the render job left, as migration 0058 reads them: a sound.render
  * variant naming it, a derived_from link it wrote (method sound.render), or a render cache row naming it. Never by its
  * metadata, which is the uploader's: an ordinary asset whose metadata names a render_key is no render, and a copy from
  * before sounds has no render at all.

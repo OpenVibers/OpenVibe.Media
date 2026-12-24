@@ -5,7 +5,7 @@ podcast". Media keeps the recipe, renders it on request and caches the file, so 
 and nothing is destroyed: the sources are only read.
 
 Code: `server/sounds/recipe.js` (validate, arithmetic, cache key), `server/sounds/render.js` (recipe → one ffmpeg
-graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/routes.js` (HTTP), `migrations/0055_sounds.sql`, `migrations/0056_sound_encodes.sql`, `migrations/0057_sound_render_mark.sql`.
+graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/routes.js` (HTTP), `migrations/0055_sounds.sql`, `migrations/0056_sound_encodes.sql`, `migrations/0058_sound_render_mark.sql`.
 
 ## The recipe (`media.sound-recipe@1`)
 
@@ -71,9 +71,9 @@ graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/route
   hear (`<snd>.m4a`), never the render's own name (the first sound's id and version, maybe a private draft's).
 - A restore drill (`MEDIA_DRILL`) opens its copy without migrations: over one from before sounds (no `media_sounds`,
   no `render_of_sound`; `sounds/schema.js`) the object, job and S3 reads still answer, and a render is known there by
-  the marks the render job left (its `sound.render` variant, `derived_from` link or render cache row, as migration 0057
+  the marks the render job left (its `sound.render` variant, `derived_from` link or render cache row, as migration 0058
   reads them), never by its metadata: an ordinary asset naming a `render_key` is listed and served as ever.
-- Migration 0057 gives a render back its variant only while its sound is active or deleted with a source (a withdrawn,
+- Migration 0058 gives a render back its variant only while its sound is active or deleted with a source (a withdrawn,
   maker-deleted or erased sound's renders lost theirs on purpose), and never deletes a held render, nor one whose
   derivative is held (its MP4, which 0013 would delete with it): a hold placed before a withdrawal and a source delete
   leaves the render as it was, and Media boots.

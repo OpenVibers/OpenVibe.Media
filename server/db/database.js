@@ -107,7 +107,7 @@ function heldSql(ref) {
 /**
  * SQL: would deleting the object named by `ref` meet a hold? Its own (heldSql), or one of a derivative that is not
  * deleted yet, all the way down (media_variants: a render's MP4, that one's thumbnail): migration 0013's trigger deletes
- * those with it, and 0001's guard raises for a held one. Migration 0057 asks the same before it deletes a render.
+ * those with it, and 0001's guard raises for a held one. Migration 0058 asks the same before it deletes a render.
  */
 function heldTreeSql(ref) {
     return `EXISTS (WITH RECURSIVE tree(id) AS (SELECT CAST(${ref} AS text) COLLATE "C"

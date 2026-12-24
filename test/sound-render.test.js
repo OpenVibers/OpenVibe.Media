@@ -478,9 +478,9 @@ const { spawnSync } = require('child_process');
         await db.run('DELETE FROM media_objects WHERE id = ?', [dup.body.id]);
     }
     // A restore drill (MEDIA_DRILL) opens its copy without migrations. Over one from before sounds (no media_sounds table,
-    // no render_of_sound column; sounds/schema.js), and over one from between 0055 and 0057 (the table, no column), the
+    // no render_of_sound column; sounds/schema.js), and over one from between 0055 and 0058 (the table, no column), the
     // object and job lists of a person still answer, and still hide another person's renders (known there by the marks
-    // the render job left, as migration 0057 reads them) and every render job. An ordinary asset whose metadata names a
+    // the render job left, as migration 0058 reads them) and every render job. An ordinary asset whose metadata names a
     // render_key is no render there either: it is listed and read as ever.
     const drillMod = require('../server/drill');
     const soundSchema = require('../server/sounds/schema');
@@ -488,7 +488,7 @@ const { spawnSync } = require('child_process');
     const asOwner = globalThis.__ovMediaTestDbAsOwner;
     const plainTwin = await model.createObject({ app_id: 'live', owner_user_id: 5, lifecycle_status: 'ready', kind: 'asset', visibility: 'public',
         mime_type: 'audio/mp4', size_bytes: 10, metadata: { sound_id: draft.body.sound.id, render_key: 'e'.repeat(64), notes: { render_key: 'mine' } } });
-    for (const copy of ['from before sounds', 'from between 0055 and 0057']) {
+    for (const copy of ['from before sounds', 'from between 0055 and 0058']) {
         await asOwner('ALTER TABLE media_objects RENAME COLUMN render_of_sound TO render_of_sound_later');
         if (copy === 'from before sounds') await asOwner('ALTER TABLE media_sounds RENAME TO media_sounds_later');
         drillMod.enabled = true;
@@ -637,7 +637,7 @@ const { spawnSync } = require('child_process');
     await model.softDelete(await model.getObject(mp4Src));
     assert.deepStrictEqual([(await model.getObject(mp4Render)).lifecycle_status, (await model.getObject(heldMp4)).lifecycle_status], ['ready', 'ready'],
         'with no variant, the source delete left the render and its held MP4');
-    const markSql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0057_sound_render_mark.sql'), 'utf8')
+    const markSql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0058_sound_render_mark.sql'), 'utf8')
         .split('\n').filter((l) => !l.startsWith('--')).join('\n').split(/;\s*(?:\n|$)/).map((q) => q.trim()).filter(Boolean);
     assert.ok(markSql.length === 4 && /^ALTER TABLE media_objects ADD COLUMN IF NOT EXISTS render_of_sound\b/.test(markSql[0]), 'the column, then the three backfills');
     // ADD COLUMN IF NOT EXISTS is a no-op here (the column is there, only its value was cleared). Only on PGlite: under
