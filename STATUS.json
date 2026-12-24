@@ -6,7 +6,7 @@
   "runtime": "node 22, express, PostgreSQL 18 (openvibe-sdk/db, async) + Valkey 9, ffmpeg",
   "port": 4100,
   "domain": "openvibe.media",
-  "contracts": "openvibe-contracts v0.493.0",
+  "contracts": "openvibe-contracts v0.494.0",
   "sdk": "openvibe-sdk v0.242.0",
   "shared": "openvibe-shared v4.500.0",
   "capabilities": [
