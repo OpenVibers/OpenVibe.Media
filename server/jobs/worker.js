@@ -13,6 +13,8 @@
  *                                                     clip live streams and wait for the result)
  *   playback attachment.playback                        MEDIA_JOBS_PLAYBACK_CONCURRENCY (1); the composer's web copy of a
  *                                                     video (one ffmpeg run; it must not hold the heavy lane)
+ *   sound  sound.render                               MEDIA_JOBS_SOUND_CONCURRENCY (1); runs while recording (an audio-only
+ *                                                     decode is small, and a moment is cut while the stream goes on)
  *
  * A running job holds a lease (MEDIA_JOBS_LEASE_S) that a heartbeat renews; the heartbeat also notices
  * an owner's cancel request. Every write about the job carries the claim's lease_token (queue.js,
@@ -66,6 +68,7 @@ function lanes() {
         { name: 'finalize', types: by('finalize'), max: cfg().finalizeConcurrency },
         { name: 'clips', types: by('clips'), max: cfg().clipsConcurrency || 2 },
         { name: 'playback', types: by('playback'), max: cfg().playbackConcurrency || 1 },
+        { name: 'sound', types: by('sound'), max: cfg().soundConcurrency || 1 },
     ];
 }
 

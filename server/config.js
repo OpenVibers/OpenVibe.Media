@@ -157,6 +157,7 @@ const config = {
         finalizeConcurrency: Math.max(1, intEnv('MEDIA_JOBS_FINALIZE_CONCURRENCY', 1)),   // vod.finalize retries
         clipsConcurrency: Math.max(1, intEnv('MEDIA_JOBS_CLIPS_CONCURRENCY', 2)),   // clip.cut (runs while recording)
         playbackConcurrency: Math.max(1, intEnv('MEDIA_JOBS_PLAYBACK_CONCURRENCY', 1)),   // attachment.playback (the composer's web copy)
+        soundConcurrency: Math.max(1, intEnv('MEDIA_JOBS_SOUND_CONCURRENCY', 1)),   // sound.render (runs while recording)
         // Heavy jobs wait while a recording is running (as the health job does), unless this is on.
         heavyWhileRecording: ['1', 'true', 'on'].includes(String(process.env.MEDIA_JOBS_HEAVY_WHILE_RECORDING || '').toLowerCase()),
         // … but no longer than this many minutes each (0 = as long as recordings run). Somebody streams nearly all day, so
