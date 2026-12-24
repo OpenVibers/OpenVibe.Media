@@ -123,6 +123,8 @@ async function load(req, res, verb = 'read') {
     if (!obj || !canSee(req, obj)) { problem(res, 404, 'media.object.not_found', 'No such object in this namespace'); return null; }
     const g = await namespaceGrant(req, verb, obj.namespace);
     if (!g.allowed) { problem(res, 403, g.code, g.reason); return null; }
+    // A sound's render is read only while its maker may still quote every source (server/sounds/routes.js).
+    if (verb === 'read' && await require('../sounds/routes').renderRefused(req, obj)) { problem(res, 404, 'media.object.not_found', 'No such object in this namespace'); return null; }
     return obj;
 }
 

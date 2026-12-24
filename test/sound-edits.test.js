@@ -49,6 +49,7 @@ const { spawnSync } = require('child_process');
     app.use(express.json());
     app.options('/api/v2/:app/*', auth.tenantPreflight);   // as server/index.js
     app.use('/api/v2/:app/sounds', require('../server/sounds/routes'));
+    app.use('/api/v2/:app/objects', require('../server/objects/routes'));
     app.use('/o', require('../server/objects/routes').publicRouter);
     app.use(require('../server/sounds/routes').publicRouter);
     const server = http.createServer(app);
@@ -235,6 +236,36 @@ const { spawnSync } = require('child_process');
     assert.strictEqual(rejoined.status, 'ready', `its read rendered it again: ${JSON.stringify(rejoined)}`);
     assert.notStrictEqual(rejoined.job_id, first.job_id);
     render.render = original;
+
+    // ── A source made private by its owner, or hidden, after the sound was made: the maker's download and read no longer
+    //    hand out her audio or encode it again (as /s/ already refuses), and the read says why it will not play ──
+    const later = await mk('later.m4a', 6, 'public');
+    const quote = { v: 1, parts: [{ src: later, from_ms: 0, to_ms: 2000 }] };
+    const qa = (await call('POST', '/api/v2/live/sounds', { user: 8, key: 'k-later-a', body: { visibility: 'unlisted', recipe: quote } })).body.sound;
+    assert.strictEqual((await ready(qa.id, 8)).status, 'ready');
+    const qb = (await call('POST', '/api/v2/live/sounds', { user: 8, key: 'k-later-b', body: { visibility: 'unlisted', recipe: quote } })).body.sound;
+    assert.strictEqual((await call('GET', `/api/v2/live/sounds/${qa.id}/download`, { user: 8 })).status, 302, 'it downloads while she shares it');
+    const qaFile = (await call('GET', `/api/v2/live/sounds/${qa.id}`, { user: 8 })).body.sound.media_id;
+    assert.strictEqual((await call('GET', `/api/v2/live/objects/${qaFile}/download`, { user: 8 })).status, 200, 'its file is the maker\'s asset');
+    await db.run("UPDATE media_objects SET visibility = 'private' WHERE id = ?", [later]);
+    const jobsOf = async (id) => (await db.all("SELECT id FROM media_jobs WHERE job_type = 'sound.render' AND params::text LIKE ?", [`%${id}%`])).length;
+    const qaJobs = await jobsOf(qa.id);
+    const closed = [await call('GET', `/api/v2/live/sounds/${qa.id}/download`, { user: 8 }), await call('GET', `/api/v2/live/sounds/${qa.id}/download?format=wav`, { user: 8 })];
+    assert.deepStrictEqual(closed.map((r) => r.status), [404, 404], `her now private audio is not handed out, nor encoded again: ${JSON.stringify(closed.map((r) => r.body))}`);
+    assert.strictEqual(await jobsOf(qa.id), qaJobs, 'no new encode of it');
+    assert.deepStrictEqual([(await call('GET', `/api/v2/live/objects/${qaFile}/download`, { user: 8 })).status, (await call('GET', `/api/v2/live/objects/${qaFile}`, { user: 8 })).status],
+        [404, 404], 'nor is the file handed out through the objects API');
+    assert.strictEqual((await call('GET', `/api/v2/live/objects/${qaFile}`, { user: '' })).status, 200, 'the tenant itself (no user) still sees its asset');
+    const shut = (await call('GET', `/api/v2/live/sounds/${qa.id}`, { user: 8 })).body.sound;
+    assert.deepStrictEqual([shut.status, shut.media_id, shut.error_code], ['failed', null, 'media.object.not_found'], `the read says it will not play: ${JSON.stringify(shut)}`);
+    assert.strictEqual((await call('DELETE', `/api/v2/live/sounds/${qa.id}`, { user: 8 })).status, 204);   // takes the shared render
+    const qbJobs = await jobsOf(qb.id);
+    const qbSeen = (await call('GET', `/api/v2/live/sounds/${qb.id}`, { user: 8 })).body.sound;
+    assert.deepStrictEqual([await jobsOf(qb.id), qbSeen.status], [qbJobs, 'failed'], 'the twin is not made again from her private audio on its read');
+    await db.run("UPDATE media_objects SET visibility = 'public', review_status = 'hidden' WHERE id = ?", [later]);
+    assert.strictEqual((await call('GET', `/api/v2/live/sounds/${qb.id}/download?format=mp3`, { user: 8 })).status, 404, 'nor from a hidden source');
+    await db.run("UPDATE media_objects SET review_status = 'clear' WHERE id = ?", [later]);
+    assert.strictEqual((await ready(qb.id, 8)).status, 'ready', 'once she shares it again, its read makes it again');
 
     worker.stop();
     server.close();

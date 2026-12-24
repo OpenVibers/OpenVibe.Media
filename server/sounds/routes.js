@@ -96,16 +96,19 @@ async function playback(sound) {
     return { recipe, key, row, object: object && object.lifecycle_status === 'ready' ? object : null, stored: object, objects, generations };
 }
 
-async function view(sound) {
-    const { recipe, row, object } = await playback(sound);
+/** The sound as its maker sees it. `refused` (headRefusal): a source the maker may no longer quote, so it is `failed`, no file. */
+async function view(sound, { refused = null } = {}) {
+    const pb = await playback(sound);
+    const { recipe, row } = pb;
+    const object = refused ? null : pb.object;
     const { duration_ms: durationMs, cuts, moments } = recipes.timeline(recipe);
     const job = row && row.job_id ? await queue.get(row.job_id) : null;
-    const status = sound.status !== 'active' ? sound.status : object ? 'ready' : job && ['failed', 'cancelled'].includes(job.status) ? 'failed' : 'rendering';
+    const status = sound.status !== 'active' ? sound.status : refused ? 'failed' : object ? 'ready' : job && ['failed', 'cancelled'].includes(job.status) ? 'failed' : 'rendering';
     const sandbox = await db.isSandboxTenant(sound.app_id);
     return {
         id: sound.id, version: sound.head_version, title: sound.title, visibility: sound.visibility, status,
         duration_ms: durationMs, cuts, moments, job_id: row ? row.job_id : null,
-        ...(status === 'failed' && job ? { error_code: job.error_code || null } : {}),
+        ...(status === 'failed' && refused ? { error_code: refused.code } : status === 'failed' && job ? { error_code: job.error_code || null } : {}),
         ...(status === 'withdrawn' ? { withdrawn_reason: sound.withdrawn_reason || null } : {}),
         url: sandbox ? null : `${config.publicUrl}/s/${sound.id}`,
         audio_url: sandbox ? null : `${config.publicUrl}/s/${sound.id}/audio`,
@@ -139,16 +142,59 @@ async function loadSound(req, res, maker) {
     return sound;
 }
 
-/** May this maker quote these sources? → { objects, generations, allOwn, durationMs }, or throws the problem. */
-async function checkSources(req, maker, recipe) {
-    const { objects, generations, unavailable } = await jobs.loadSources(req.appId, recipe);
-    const missing = (id) => new recipes.SoundError(404, 'media.object.not_found', `No such object in this namespace: ${id}`);
-    if (unavailable.length) throw missing(unavailable[0]);
+const missingSource = (id) => new recipes.SoundError(404, 'media.object.not_found', `No such object in this namespace: ${id}`);
+
+/**
+ * May this maker quote these (ready) sources now? Throws the problem when not: a hidden source, one private to someone
+ * else, or a namespace the caller may not read. Asked when a sound is made or edited, and again on each download and
+ * read of it, so a source made private or hidden afterwards is neither handed out nor encoded again.
+ */
+async function mayQuote(req, maker, objects) {
     for (const obj of Object.values(objects)) {
-        if (!access.safe(obj) || (obj.visibility === 'private' && (req.authType === 'user' || req.headers['x-ov-subject']) && !ownsObject(maker, obj))) throw missing(obj.id);
+        if (!access.safe(obj) || (obj.visibility === 'private' && (req.authType === 'user' || req.headers['x-ov-subject']) && !ownsObject(maker, obj))) throw missingSource(obj.id);
         const g = await namespaceGrant(req, 'read', obj.namespace);
         if (!g.allowed) throw new recipes.SoundError(403, g.code, g.reason);
     }
+}
+
+/** The problem that refuses the maker the head version's sources now (mayQuote), or null. Missing sources are not asked. */
+async function headRefusal(req, maker, sound) {
+    const { objects } = await jobs.loadSources(sound.app_id, await headRecipe(sound));
+    try { await mayQuote(req, maker, objects); } catch (err) {
+        if (err instanceof recipes.SoundError) return err;
+        throw err;
+    }
+    return null;
+}
+
+/**
+ * Is this object a sound's render whose sources the caller may no longer quote (mayQuote)? The objects API asks it on
+ * a read, so a render of a source made private or hidden since is not handed out there either (the twin of /download).
+ */
+async function renderRefused(req, obj) {
+    if (!obj || obj.kind !== 'asset' || obj.lifecycle_status === 'deleted') return false;   // a deleted one answers 410 as ever
+    const md = model.parseJson(obj.metadata, {});
+    if (!md || !md.sound_id || !md.render_key) return false;
+    const maker = makerOf(req);
+    if (!maker) return true;
+    const objects = {};
+    for (const r of await db.all("SELECT to_object_id FROM media_relationships WHERE from_object_id = ? AND relation = 'derived_from'", [obj.id])) {
+        const src = await model.getObject(r.to_object_id);
+        if (!src || src.app_id !== obj.app_id) return true;
+        objects[src.id] = src;
+    }
+    try { await mayQuote(req, maker, objects); } catch (err) {
+        if (err instanceof recipes.SoundError) return true;
+        throw err;
+    }
+    return false;
+}
+
+/** May this maker quote these sources? → { objects, generations, allOwn, durationMs }, or throws the problem. */
+async function checkSources(req, maker, recipe) {
+    const { objects, generations, unavailable } = await jobs.loadSources(req.appId, recipe);
+    if (unavailable.length) throw missingSource(unavailable[0]);
+    await mayQuote(req, maker, objects);
     const allOwn = Object.values(objects).every((o) => ownsObject(maker, o));
     const { duration_ms: durationMs } = recipes.timeline(recipe);
     if (durationMs > recipes.MAX_OUTPUT_MS && !allOwn) {
@@ -308,8 +354,10 @@ router.get('/:snd', read, limits('media.sound.read'), async (req, res) => {
         if (!maker) return problem(res, 400, 'media.sound.invalid', 'X-OV-Subject must be a user subject');
         const sound = await loadSound(req, res, maker);
         if (!sound) return;
-        if ((await renderOnRead(sound)).started) require('../jobs/worker').kick();
-        res.json({ sound: await view(sound) });
+        // A source made private or hidden since: no file and no new encode for the maker (as /s/ refuses them too).
+        const refused = sound.status === 'active' ? await headRefusal(req, maker, sound) : null;
+        if (!refused && (await renderOnRead(sound)).started) require('../jobs/worker').kick();
+        res.json({ sound: await view(sound, { refused }) });
     } catch (err) { sendError(res, err); }
 });
 
@@ -450,6 +498,11 @@ router.get('/:snd/download', transform, limits('media.sound.download', QUEUE), a
         const recipe = await headRecipe(sound);
         const { objects, generations, unavailable } = await jobs.loadSources(sound.app_id, recipe);
         if (unavailable.length) return problem(res, 404, 'media.sound.not_found', 'No such sound');
+        // Asked again now: a source made private or hidden since the sound was made is neither handed out nor encoded.
+        try { await mayQuote(req, maker, objects); } catch (err) {
+            if (err instanceof recipes.SoundError) return problem(res, 404, 'media.sound.not_found', 'No such sound');
+            throw err;
+        }
         const key = recipes.renderKey(recipe, generations, format);
         const out = await db.getDb().tx(async () => {
             const row = await db.get('SELECT * FROM media_sound_renders WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?', [sound.app_id, sound.owner_subject, key, format]);
@@ -507,3 +560,4 @@ publicRouter.get('/s/:snd/audio', limits('media.sound.audio', { minute: 120, hou
 module.exports = router;
 module.exports.publicRouter = publicRouter;
 module.exports.view = view;
+module.exports.renderRefused = renderRefused;
