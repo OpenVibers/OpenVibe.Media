@@ -124,6 +124,56 @@ const path = require('path');
     assert.strictEqual((await queue.get(freshUser)).status, 'queued');
     console.log('✅ while recording, the hour wait still holds and the backfill still goes last');
 
+    // ── Review of 12-23: five inputs the first version got wrong ──
+    await db.run("UPDATE media_jobs SET status = 'succeeded', finished_at = ov_now() WHERE status IN ('queued', 'running')");
+    // An audio-only recording or clip keeps a video/webm file: its row says audio_only, and it gets no sprite job.
+    const audioVod = await mk('audio-only recording', { hoursAgo: 0.5, mime: 'video/webm' });
+    const vodRow = await db.createVod({ app_id: 'live', title: 'radio', file_path: '/x/radio.webm', audio_only: true });
+    await db.run('UPDATE vods SET object_id = ? WHERE id = ?', [audioVod, vodRow.lastInsertRowid]);
+    // (a clip row gets its object when it is made)
+    const clipRow = await db.createClip({ app_id: 'live', vod_id: vodRow.lastInsertRowid, title: 'radio clip', file_path: '/x/radio-clip.webm', audio_only: true });
+    const audioClip = (await db.get('SELECT object_id FROM clips WHERE id = ?', [clipRow.lastInsertRowid])).object_id;
+    assert.ok(audioClip && (await model.getObject(audioClip)).lifecycle_status === 'ready');
+    const videoVod = await mk('a video recording', { hoursAgo: 0.6, mime: 'video/webm' });
+    const videoRow = await db.createVod({ app_id: 'live', title: 'tv', file_path: '/x/tv.webm' });
+    await db.run('UPDATE vods SET object_id = ? WHERE id = ?', [videoVod, videoRow.lastInsertRowid]);
+    // The tenant asked for this one's sprite itself; its job still waits.
+    const asked = await mk('sprite asked for', { hoursAgo: 0.7 });
+    await queue.enqueue({ appId: 'live', type: 'object.sprite', objectId: asked, params: sp, createdBy: 'user:8' });
+    // A 30 hour stream that ended a minute ago.
+    const longStream = await mk('a 30 hour stream', { hoursAgo: 30, metadata: { managed_stream_id: 11, duration_seconds: 30 * 3600 - 60 } });
+    assert.strictEqual(enrich.laneOf({ created_at: at(30), metadata: JSON.stringify({ managed_stream_id: 11, duration_seconds: 30 * 3600 - 60 }) }, { now: NOW, newHours: 24 }), 'live');
+    assert.strictEqual(enrich.laneOf({ created_at: at(30), metadata: JSON.stringify({ duration_seconds: 30 * 3600 - 60 }) }, { now: NOW, newHours: 24 }), 'backfill', 'an upload counts from its upload');
+    const planned2 = await enrich.plan({ limit: 20, now: NOW });
+    assert.deepStrictEqual(planned2.map((p) => [p.id, p.lane]), [[longStream, 'live'], [videoVod, 'new']],
+        'no audio-only recording or clip, nothing already waiting for a sprite, and a long stream that just ended is live');
+    console.log('✅ audio-only recordings and clips, and objects whose sprite job already waits, are skipped; a long stream counts from its end');
+
+    // The backfill's jobs take none of a tenant's room: 48 jobs of its own, 2 backfill jobs, and its next job is still taken.
+    await db.upsertApp({ app_id: 'busy', api_key: 'busy-key' });
+    await db.run("UPDATE media_jobs SET status = 'succeeded', finished_at = ov_now() WHERE status IN ('queued', 'running')");
+    for (let i = 0; i < queue.MAX_ACTIVE_PER_TENANT - 2; i++) await queue.enqueue({ appId: 'busy', type: 'object.waveform', params: { n: i }, createdBy: 'user:9' });
+    const busy = [];
+    for (let i = 0; i < 2; i++) busy.push(await model.createObject({ app_id: 'busy', kind: 'vod', mime_type: 'video/mp4', lifecycle_status: 'ready', size_bytes: 1000, metadata: { title: `busy ${i}` }, created_at: at(0.1 + i / 100) }));
+    const rbusy = await enrich.sweep({ now: NOW, batch: 4 });
+    assert.deepStrictEqual(rbusy.queued.filter((q) => q.app_id === 'busy').map((q) => q.id).sort(), [...busy].sort());
+    const next = await queue.enqueue({ appId: 'busy', type: 'object.waveform', params: { n: 'next' }, createdBy: 'user:9' });
+    assert.strictEqual(next.created, true, "the tenant's own job is not refused because of the backfill's");
+    console.log("✅ the backfill's jobs never take a tenant's room");
+
+    // At run time a backfill job checks again: held since, or a sprite made another way since, ends it skipped.
+    const previews = require('../server/jobs/previews');
+    const runAs = async (objectId, createdBy) => await previews.sprite.run({ id: `mjob_t${Math.random().toString(36).slice(2)}`, app_id: 'busy', object_id: objectId,
+        type: 'object.sprite', params: sp, created_by: createdBy }, { checkpoint: null, signal: new AbortController().signal, saveCheckpoint: async () => {} });
+    await model.placeHold({ object_id: busy[0], kind: 'moderation', reason: 'test', created_by: 'test' });
+    assert.deepStrictEqual(await runAs(busy[0], 'system:enrich-new'), { source_id: busy[0], method: 'sprite', skipped: true, reason: 'held' });
+    const lateSprite = await model.createObject({ app_id: 'busy', kind: 'asset', mime_type: 'image/jpeg', lifecycle_status: 'ready', size_bytes: 10, metadata: {} });
+    await model.setVariant(busy[1], 'sprite', lateSprite);
+    assert.deepStrictEqual(await runAs(busy[1], 'system:enrich-backfill'), { source_id: busy[1], method: 'sprite', skipped: true, reason: 'has_sprite' });
+    // A tenant's own request is not the backfill's to skip: it goes on (here to the missing bytes).
+    await assert.rejects(runAs(busy[0], 'user:9'), (err) => err.code === 'media_unavailable');
+    console.log('✅ a backfill job whose object was held or got its sprite since it was queued ends skipped at run time');
+
     console.log('All enrichment backfill tests passed');
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

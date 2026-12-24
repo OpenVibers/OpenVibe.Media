@@ -275,8 +275,9 @@ async function enqueue({ appId, type, objectId = null, params = {}, status = 'qu
         }
         if (status === 'queued') {
             const lane = typesInLane(spec.lane);
+            // The enrichment backfill's jobs (enrich-backfill.js, at most its batch across all tenants) take none of the tenant's room.
             const active = (await db.get(`SELECT COUNT(*) AS n FROM media_jobs WHERE app_id = ? AND status IN ('queued', 'running')
-                                          AND job_type IN (${lane.map(() => '?').join(', ')})`, [appId, ...lane])).n;
+                                          AND job_type IN (${lane.map(() => '?').join(', ')}) AND COALESCE(created_by, '') NOT LIKE 'system:enrich-%'`, [appId, ...lane])).n;
             if (active >= MAX_ACTIVE_PER_TENANT) {
                 throw new JobError('media.job.too_many', `At most ${MAX_ACTIVE_PER_TENANT} ${spec.lane} jobs may be queued or running per tenant`, { status: 429, retryAfterS: 60 });
             }
