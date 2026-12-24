@@ -94,7 +94,7 @@ async function erase(db, subjects) {
     }
     // The sounds the person made: their renders go as a deleted sound's do (a held render stays, and is counted with
     // the objects below), then the sound with its versions and moments. Sounds by others that quote the person's
-    // objects are theirs: deleting those objects below marks them deleted (trigger 0054).
+    // objects are theirs: deleting those objects below marks them deleted (trigger 0055).
     const sounds = await db.prepare(`SELECT * FROM media_sounds WHERE owner_subject IN ${inList(subjects)}`).all(...subjects);
     if (sounds.length) {
         const { dropRenders } = require('./sounds/routes');
