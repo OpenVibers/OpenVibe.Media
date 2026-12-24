@@ -18,6 +18,7 @@ const crypto = require('crypto');
 
     const buckets = { 'b2-bucket': new Map(), 'r2-bucket': new Map() };
     let refusePutTo = null;
+    let onHead = null;                 // (key) => Promise: runs once, while the next HEAD of an object is answered
     function decodeAwsChunked(buf) {
         const out = [];
         let i = 0;
@@ -40,22 +41,30 @@ const crypto = require('crypto');
             const store = buckets[bucket];
             if (!store) { res.writeHead(404); return res.end(); }
             if (!key && req.method === 'HEAD') { res.writeHead(200); return res.end(); }
-            const obj = store.get(key);
-            if (req.method === 'HEAD' || req.method === 'GET') {
-                if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
-                res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/webm' });
-                return res.end(req.method === 'GET' ? obj : undefined);
+            if (req.method === 'HEAD' && onHead) {
+                const hook = onHead;
+                onHead = null;
+                return hook(key).then(() => answer(), (err) => { res.writeHead(500); res.end(String(err)); });
             }
-            if (req.method === 'PUT') {
-                if (refusePutTo === bucket) { res.writeHead(500, { 'Content-Type': 'application/xml' }); return res.end('<Error><Code>InternalError</Code></Error>'); }
-                let body = Buffer.concat(chunks);
-                if (req.headers['x-amz-decoded-content-length'] || /aws-chunked/.test(req.headers['content-encoding'] || '')) body = decodeAwsChunked(body);
-                store.set(key, body);
-                res.writeHead(200, { ETag: '"e"' });
-                return res.end();
+            return answer();
+            function answer() {
+                const obj = store.get(key);
+                if (req.method === 'HEAD' || req.method === 'GET') {
+                    if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
+                    res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/webm' });
+                    return res.end(req.method === 'GET' ? obj : undefined);
+                }
+                if (req.method === 'PUT') {
+                    if (refusePutTo === bucket) { res.writeHead(500, { 'Content-Type': 'application/xml' }); return res.end('<Error><Code>InternalError</Code></Error>'); }
+                    let body = Buffer.concat(chunks);
+                    if (req.headers['x-amz-decoded-content-length'] || /aws-chunked/.test(req.headers['content-encoding'] || '')) body = decodeAwsChunked(body);
+                    store.set(key, body);
+                    res.writeHead(200, { ETag: '"e"' });
+                    return res.end();
+                }
+                if (req.method === 'DELETE') { store.delete(key); res.writeHead(204); return res.end(); }
+                res.writeHead(405); res.end();
             }
-            if (req.method === 'DELETE') { store.delete(key); res.writeHead(204); return res.end(); }
-            res.writeHead(405); res.end();
         });
     });
 
@@ -213,6 +222,33 @@ const crypto = require('crypto');
         assert.strictEqual((await call('GET', '/api/v1/games/admin/storage/tiers/decisions', null, 'games-key-tierlog')).body.decisions.length, 1);
         assert.strictEqual((await call('GET', '/api/v1/live/admin/storage/tiers/policy', null, 'wrong-key')).status >= 401, true, 'staff only (the app key)');
         console.log('✅ GET /tiers/policy: thresholds with their source, the rules, 24 h counts and recent decisions; /tiers/decisions filters and pages');
+
+        // ── 4. A hold placed while a demotion checks the B2 canonical copy keeps the R2 copy ──
+        const heldKey = await addVod(80, { provider: 'r2', views: 3, accessed: '-30 days' });
+        onHead = async (key) => {
+            if (key === heldKey) await model.placeHold({ object_id: (await db.get('SELECT object_id FROM vods WHERE id = 80')).object_id, kind: 'creator_pin', reason: 'test: during the B2 check' });
+        };
+        const h = await storage.demoteFromR2(80, { trigger: 'admin', reason: 'test' });
+        assert.ok(!onHead, 'the demotion checked the B2 copy');
+        assert.deepStrictEqual([h.ok, h.held], [false, true], JSON.stringify(h));
+        assert.deepStrictEqual([buckets['r2-bucket'].has(heldKey), (await db.get('SELECT storage_provider FROM vods WHERE id = 80')).storage_provider], [true, 'r2'],
+            'the R2 copy is not deleted and the row still says r2');
+        assert.deepStrictEqual((await decisions(80)).map((x) => [x.action, x.outcome]), [['demote', 'refused']]);
+        console.log('✅ a hold placed while a VOD demotion checks B2: refused as held, the R2 copy kept');
+        // The restore to local drops the R2 copy too: a hold placed during the download keeps it, and no local copy is left.
+        const hotKey = await addVod(81, { provider: 'r2', views: 3 });
+        onHead = async (key) => {
+            if (key === hotKey) await model.placeHold({ object_id: (await db.get('SELECT object_id FROM vods WHERE id = 81')).object_id, kind: 'creator_pin', reason: 'test: during the download' });
+        };
+        fs.promises.statfs = async () => ({ bsize: 1, bavail: 300 * GB, blocks: 400 * GB });
+        const hh = await storage.moveToHot(81, { trigger: 'admin', reason: 'test' });
+        fs.promises.statfs = realStatfs;
+        assert.ok(!onHead, 'the restore checked the remote copy');
+        const local81 = path.join(process.env.VOD_PATH, path.basename(hotKey));
+        assert.deepStrictEqual([hh.ok, hh.held, buckets['r2-bucket'].has(hotKey), (await db.get('SELECT storage_provider FROM vods WHERE id = 81')).storage_provider,
+            fs.existsSync(local81), fs.existsSync(local81 + '.download')], [false, true, true, 'r2', false, false], JSON.stringify(hh));
+        assert.deepStrictEqual((await decisions(81)).map((x) => [x.action, x.outcome]), [['demote', 'refused']]);
+        console.log('✅ a hold placed while a VOD is restored to local: refused as held, the R2 copy and the row kept, no local file left');
 
         server.close();
         s3.close();

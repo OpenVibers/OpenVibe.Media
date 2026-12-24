@@ -437,7 +437,7 @@ cheap and renders in a drill.
 - `jobs`: counts by status; failed jobs of the last 7 days by type and error code; the most recent failures with their error text.
 - `missing`: ready objects with no good copy; copies recorded missing or corrupt; copies by provider and state; quarantined VODs; the last verification run.
 - `projection`: rows with no object yet; objects whose owner subject is unresolved; whether upload reservations were seeded.
-- `tiering`: providers and policy; VODs and clips per provider; objects per canonical copy (native or projected); VODs eligible to offload; R2 decisions of the last 24 h and recent refusals and failures; the sweep's state in this process; and `native_objects`: the [object tiering](#tiering-of-native-objects)'s activation gate and policy, native objects in R2, how many are eligible to promote now, its decisions of the last 24 h (dry runs included), the same as `receipts_24h` (decided apart from applied, held apart from refused, and the moves waiting out a failed move's back-off) and the most recent ones, and its last sweep (with `held` and `skipped_backoff`).
+- `tiering`: providers and policy; VODs and clips per provider; objects per canonical copy (native or projected); VODs eligible to offload; R2 decisions of the last 24 h and recent refusals and failures; the sweep's state in this process; and `native_objects`: the [object tiering](#tiering-of-native-objects)'s activation gate and policy, native objects in R2, how many are eligible to promote now, its decisions of the last 24 h (dry runs included), the same as `receipts_24h` (decided apart from applied, held apart from refused, and the recent failed moves still in their cooldown) and the most recent ones, and its last sweep (with `held` and `skipped_backoff`).
 - `namespaces`: every namespace with quota and usage snapshot.
 
 ## Readiness
@@ -507,7 +507,7 @@ While any hold applies:
   - Finalize never deletes a held recording that turned out empty (no file, or zero bytes): it keeps the row and the file and settles it as failed (`missing_file` / `zero_byte`, quarantined, `vod.failed`).
   - `deleteVodObjects` keeps the bytes.
   - A `BEFORE DELETE` trigger on each projected table, plus a trigger on `media_objects.lifecycle_status`, refuses the change, so paths nobody has hooked are still covered. The triggers are the `_v2` ones (clip-aware); an older database has its first-version guards replaced at start.
-- **No tier move.** `moveToCold`, `moveToHot`, `promoteToR2` and `demoteFromR2` return `{ ok: false, held: true }` (the admin moves answer it, R2 moves are logged as `refused`), and the sweep counts these as `skippedHeld` instead of errors. A held native object is never promoted to or demoted from the R2 cache either (logged as `refused`; a hold placed while its bytes were being copied wins, and the unrecorded copy is removed). A hold freezes an object's placement: `moveToHot` is refused too, because restoring flips the row to local and drops an R2 copy. A clip cut from a held VOD in B2/R2 is cut from the cloud copy instead of fetching the VOD home. Row updates that only record where the bytes already are (the sweep finding a local file gone while B2 has the copy, the legacy-tier migration) still happen: they move nothing.
+- **No tier move.** `moveToCold`, `moveToHot`, `promoteToR2` and `demoteFromR2` return `{ ok: false, held: true }` (the admin moves answer it, R2 moves are logged as `refused`), and the sweep counts these as `skippedHeld` instead of errors. A held native object is never promoted to or demoted from the R2 cache either (logged as `refused`; a hold placed while its bytes were being copied wins, and the unrecorded copy is removed; a hold placed while a demotion checks the canonical copy wins too, and the R2 copy is kept). A hold placed while `demoteFromR2` checks (or copies back) the B2 copy, or while `moveToHot` downloads, wins the same way: nothing moves, the R2 copy and the row stay, and no downloaded file is left. A hold freezes an object's placement: `moveToHot` is refused too, because restoring flips the row to local and drops an R2 copy. A clip cut from a held VOD in B2/R2 is cut from the cloud copy instead of fetching the VOD home. Row updates that only record where the bytes already are (the sweep finding a local file gone while B2 has the copy, the legacy-tier migration) still happen: they move nothing.
 
 **Staff routes** (`/api/v1/:app/admin/storage/holds`, the app key like every admin route; a call acting
 for one of the app's users, `X-OV-User-Id`, gets 403):
@@ -978,10 +978,13 @@ never lost among refusals: per action, `decided` (a dry run: what the sweep woul
 `already`, `held` (refused because a hold froze placement, including a hold placed during the copy; the row's
 `error` is `held`), `refused` (every other refusal) and `failed`. A sweep's refusal is logged once a day per kind,
 a hold's or any other, so a hold placed after another refusal that day is still logged and counted as held.
-`backoff` is now, not 24 hours: how many objects per action the sweep skips because a move of theirs failed within
-6 hours and is still open (a ready object not yet in R2, an R2 copy still on record; a deleted object or a move
-made since waits for nothing), and each one's `failed_at`, `retry_after` and error. The sweep's result also counts
-`held` (of its refusals) and `skipped_backoff`. No outcome or move changes.
+`cooldown` is now, not 24 hours: the recent failed moves still within their 6-hour cooldown, per action, whose
+move is still open (a ready object not yet in R2, an R2 copy still on record; a deleted object or a move made since
+is not listed), and each one's `failed_at`, `cooldown_until` and error. It is not a retry queue: the sweep checks the
+back-off only for the objects it selects, demand first, so a failed promotion whose demand has fallen is never tried
+again. What the sweep actually held back is its result's `skipped_backoff`, which the page shows beside the list. The
+sweep's result also counts `held` (of its refusals). A hold placed while a demotion checks the canonical copy refuses
+the demotion as held and keeps the R2 copy. No other outcome or move changes.
 
 **Admin API** (`/api/v1/:app/admin/storage`, the app key, this app's objects only):
 

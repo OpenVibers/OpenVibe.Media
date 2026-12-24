@@ -773,6 +773,12 @@ async function _moveToHot(vodId, { copies = null } = {}) {
             await tools().removeFile(tmp);
             return { ok: false, error: 'Download verification failed' };
         }
+        // A hold placed (or a delete made) during the download wins: nothing moves, the R2 copy and the row stay.
+        const again = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
+        if (!again || await _held(again)) {
+            await tools().removeFile(tmp);
+            return again ? { ok: false, held: true, error: 'VOD is under a retention hold' } : { ok: false, error: 'VOD not found' };
+        }
         await fs.promises.rename(tmp, local);
 
         // Restoring to local keeps the B2 canonical copy; drop any R2 copy.
@@ -873,6 +879,10 @@ async function _demoteFromR2(vodId) {
             const copied = await copyBetweenProviders('r2', 'b2', key).catch(() => null);
             if (!copied) return { ok: false, error: 'No B2 canonical and copy-back failed' };
         }
+        // A hold placed while the B2 copy was checked (or copied back) wins: the R2 copy and the row stay as they are.
+        const again = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
+        if (!again) return { ok: false, error: 'VOD not found' };
+        if (await _held(again)) return { ok: false, held: true, error: 'VOD is under a retention hold' };
         await deleteObject('r2', key);
         await _moved(vodId, ['b2'], async () => await db.run("UPDATE vods SET storage_provider = 'b2' WHERE id = ?", [vodId]));
         console.log(`[VodStorage] VOD ${vodId} demoted from R2 to B2`);
