@@ -3,7 +3,9 @@
 // of playing them (OpenVibe.Video's Download menu, through Live's download-url).
 // - A file on disk: Content-Disposition attachment, named after ?name with the file's extension (path, quote and
 //   control characters dropped; the UTF-8 name too); without ?download nothing changes; a Range still works.
-// - A copy in B2/R2: the store's own presigned URL, asked with that disposition (never the shield).
+// - A copy in B2/R2: the store's own presigned URL, asked with that disposition; behind the origin shield a public
+//   copy goes through its cache as playback does, and nginx is handed the disposition.
+// - A crawler past its daily share of the store that charges for downloads gets a 429 with the hour to come back.
 // - A virtual clip (no file of its own): its playlist remuxed into one MP4 as it is sent, with real ffmpeg over loopback;
 //   a playlist that cannot be read is a 502 with nothing sent; one with a segment that cannot be read (ffmpeg skips it
 //   and exits 0) is never a whole-looking file: the answer is cut, so the browser marks the download failed; the same
@@ -126,6 +128,31 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     assert.deepStrictEqual(presigned.pop(), { provider: 'b2', key: 'vods/vod-live-8-1.mp4', ttl: 900, contentDisposition: 'attachment; filename="Cloud.mp4"; filename*=UTF-8\'\'Cloud.mp4' });
     const play = await get('/v/8', raw);
     assert.strictEqual(play.headers.get('location'), 'https://b2.test/plain', 'playback keeps its own URL');
+
+    // The same copy behind the origin shield: to the edge host, and there nginx gets the bytes from its cache.
+    process.env.MEDIA_SHIELD = 'b2'; process.env.MEDIA_SHIELD_HOST = 'edge.media.test';
+    const real = vodStorage.presignGet;
+    vodStorage.presignGet = async () => 'https://s3.us-west-004.backblazeb2.com/ov/vods/vod-live-8-1.mp4?X-Amz-Signature=1';
+    const onEdge = { ...raw, 'x-media-shield-host': 'edge.media.test' };
+    const toEdge = await get('/v/8?download=1&name=Cloud', raw);
+    assert.deepStrictEqual([toEdge.status, toEdge.headers.get('location')], [302, 'https://edge.media.test/v/8?download=1&name=Cloud'], 'a download uses the cache too');
+    const cached = await get('/v/8?download=1&name=Cloud', onEdge);
+    assert.strictEqual(cached.headers.get('x-accel-redirect'), '/_media_shield/b2/ov/vods/vod-live-8-1.mp4?X-Amz-Signature=1');
+    assert.strictEqual(cached.headers.get('content-disposition'), 'attachment; filename="Cloud.mp4"; filename*=UTF-8\'\'Cloud.mp4');
+    assert.strictEqual((await get('/v/8', onEdge)).headers.get('content-disposition'), null, 'playback carries no disposition');
+
+    // Crawlers: a daily share each of B2, counted where the bytes are sent, never on the hop to the edge.
+    await db.run('UPDATE vods SET file_size = 6000000000 WHERE id = 8');
+    const bot = { ...onEdge, 'user-agent': 'Mozilla/5.0 (compatible; ExampleBot/1.0; +https://example.test/bot)' };
+    const hop = { ...raw, 'user-agent': bot['user-agent'] };
+    assert.deepStrictEqual([(await get('/v/8', hop)).status, (await get('/v/8', hop)).status, (await get('/v/8', hop)).status], [302, 302, 302], 'the hop to the edge costs nothing');
+    assert.deepStrictEqual([(await get('/v/8', bot)).status, (await get('/v/8', bot)).status], [200, 200]);
+    const spent = await get('/v/8', bot);
+    assert.strictEqual(spent.status, 429);
+    assert.ok(Number(spent.headers.get('retry-after')) >= 60, 'says when to come back');
+    assert.strictEqual((await get('/v/8', onEdge)).status, 200, 'people have no share');
+    assert.strictEqual((await get('/v/7', hop)).status, 200, 'a file on our own disk is free for crawlers');
+    vodStorage.presignGet = real; delete process.env.MEDIA_SHIELD; delete process.env.MEDIA_SHIELD_HOST;
 
     // A virtual clip: one MP4 remuxed from its playlist.
     const clip = await get('/c/60?download=1&name=Virtual', raw);

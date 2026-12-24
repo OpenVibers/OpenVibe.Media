@@ -121,6 +121,16 @@ async function erase(db, subjects) {
             throw e;
         }
     }
+    // Chat ownership bindings and legacy Chat creator attribution go with the erased person: Releases/ownership
+    // transfers in Chat also clear through the internal route, this is the defense-in-depth Media-side erase. One
+    // transaction under the ownership lock (a view in flight cannot write the person back), and a failure is thrown
+    // so the deletion is redelivered instead of confirmed; only an old restore copy without the views tables skips.
+    try {
+        const cleared = await require('./views/unified').eraseChatOwners(subjects);
+        if (cleared) erased.chat_view_owners = cleared;
+    } catch (e) {
+        if ((e?.cause?.code || e?.code) !== '42P01') throw e;
+    }
     // The recording's share.v1 row goes with the recording: ownership, memberships, requests and transfers.
     // share_log is the append-only audit trail and stays (ids only, no titles or content).
     for (const subject of subjects) {
