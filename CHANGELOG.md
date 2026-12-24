@@ -2,6 +2,52 @@
 
 ## Unreleased
 
+- **What is read from the paid store, by purpose (2026-12-23).** B2's daily download cap was reached on 12-23 and
+  nobody could say from what: only reads through the shield were logged. Media now counts every read it makes of B2
+  itself, by the bytes that came through the read's stream as they arrive, per UTC day and purpose
+  (`media_b2_read_days`, migration `0052`): moves between stores, restores to the disk for a rebuild or a clip, copy
+  checks, the shield's cache refresh, S3 reads and copies Media fetches to pass on, packed playback read through Media,
+  packing, previews and the R2 eviction drill (which waits for both of its copy checks, writes its counts before it
+  exits, and keeps them in `<dataDir>/b2-reads/` when that write fails, for the service to add once: migration `0053`). `GET
+  /api/v1/:app/admin/storage/b2-reads` and `/me/ops` show today against the cap (`b2DailyReadCapGb`, 200 GB), by
+  purpose, and the last 14 days. Viewers and crawlers through the shield and presigned reads by ffmpeg are not counted
+  yet, and the page says so. Nothing pauses yet.
+- **What each store costs a month (2026-12-23, the owner: use our own disk before paying a store).** `/me/ops`
+  (Tiering) and `GET /api/v1/:app/admin/storage/tiers` (`storeCosts`, service-wide) show each store's storage bill for
+  the copies the database records (our server, R2, B2), the total, and what every item would cost in one store only
+  (each item once). The prices are one table in `media.cost_tiers` with the day each was read and its page
+  (`sources`); `/admin/storage/buckets` carries the same table as `costs.prices`. A size that is not known shows
+  "unknown", never $0: an item's size of 0 is the placeholder a remote-only clip is born with, so until verification
+  measures its copy the store and the one-store totals say "unknown" and how many copies or items are not measured yet,
+  and a measured copy's size counts for its store and its item. `/admin/storage/buckets` no longer sums only the
+  buckets it could scan: when a scan fails, `costs.totalStorageMonthly` is null and `costs.unknown` names the bucket.
+  Prices are unchanged; R2's page says Standard storage goes to $0.0185/GB-month on 2027-03-15.
+- **A recording or clip that becomes private takes its pictures with it (2026-12-23, the owner's card).** `/t/<name>`
+  of a thumbnail or hover preview answered anyone who had saved the address, and Cloudflare kept a public copy for a
+  week (1,031 files were renamed by hand on 12-23). A change to private (a VOD's or clip's `PUT`, so Live's single and
+  bulk changes, a recording's other parts, the share sheet and the retire script) now gives `thumbnail_url`,
+  `preview_url` and `preview_webm_url` new random names (a hard link, the row only while it is still private and still
+  names the old files, then the old file unlinked) and purges the old `/t/` and `/p/` addresses and their `?w=&fmt=`
+  variants at Cloudflare (`MEDIA_CLOUDFLARE_PURGE_TOKEN`, `MEDIA_CLOUDFLARE_ZONE_ID`; unset = no purge). The old names
+  are written down first (`media_picture_purges`), and a purge Cloudflare does not confirm (a 5xx, a timeout, a 200
+  that is not a success, a restart) is sent again every 5 minutes, backing off to 6 hours, until it is confirmed or the
+  old copy's 7-day max-age has run out at the edge. A missing file keeps its column and never fails the change. `/t/` of a private item's picture answers only its owning app,
+  its owner or staff signed in to Media, its share list or the signed URL its own API answer and watch page carry,
+  always `private, no-store`; anybody else gets a 404, and a lookup that fails answers 503, never the file.
+
+- **A recording is rebuilt for seeking before it goes to B2, and a rebuild that fails is not tried every hour
+  (2026-12-23).** Five fragmented recordings were moved to B2, fetched back, rebuilt and uploaded again (29.6 GB each
+  way), and 7263, 7260 and 6436 were fetched and rebuilt four or five times that day with the same result, because
+  the outcome lived in memory and each restart forgot it. Now the tier move checks a local MP4's layout first and
+  rebuilds a fragmented one there (not while something records: without disk pressure it waits; under pressure, or
+  critical, it goes up as it is). A rebuild that does not check out is kept on the row for that file version
+  (migration `0051`): two tries, then the recording is left as it is and listed on `/me/ops` under "Not rebuilt for
+  seeking". The check now measures the rebuilt copy against its source, stream by stream; it compared one container
+  length with the row's, and refused those three as "141 s for 148 s" while their sound ends 5 to 7 s before the
+  picture. A tier move and the rebuild never work on one file at once. Only a real verdict counts as a try: a rebuild
+  killed at its time budget or by a restart, or one whose probe timed out, is asked again later, and a recording
+  deleted while it is rebuilt is not brought back by the rebuilt copy.
+
 - **Recordings cost less to send (2026-12-23).** The paid store hit its daily download cap and refused every read until
   midnight UTC. The cache on our own disk grows from 5 GB to 60 GB (it gives way below 40 GB free) and keeps a slice
   30 days; a download goes through it like playback; replacing a file refreshes only the slices the cache holds, not

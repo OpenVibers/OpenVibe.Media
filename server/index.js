@@ -508,12 +508,23 @@ const ready = (async () => {
         // minute, and every closed hour sent as media.usage.recorded (server/s3/usage.js).
         const s3usage = require('./s3/usage');
         every(30 * 1000, async () => { try { await s3usage.flush(); } catch (err) { console.warn('[S3] usage flush:', err.message); } });
+        // Bytes read out of B2 by purpose, against its daily cap (server/placement/b2-reads.js; the admin storage page),
+        // and what a script kept on disk because its own last write failed (scripts/r2-eviction-drill.js).
+        every(30 * 1000, async () => { try { await require('./placement/b2-reads').flush({ spooled: true }); } catch (err) { console.warn('[B2] read counts flush:', err.message); } });
         every(60 * 1000, async () => { try { await s3usage.sample(); } catch (err) { console.warn('[S3] usage sample:', err.message); } });
         every(5 * 60 * 1000, async () => {
             try { const n = await s3usage.emit(); if (n) console.log(`[S3] ${n} usage rollup(s) sent`); } catch (err) { console.warn('[S3] usage rollups:', err.message); }
             try { await s3usage.prune(); } catch (err) { console.warn('[S3] usage prune:', err.message); }
         });
         every(60 * 60 * 1000, () => thumbService.cleanupOldThumbnails());  // stale live thumbs
+        // A private item's old picture addresses whose Cloudflare purge has not been confirmed: sent again until it is
+        // (server/thumbnails/private-pictures.js; nothing is written down while the purge is not configured).
+        every(5 * 60 * 1000, async () => {
+            try {
+                const r = await require('./thumbnails/private-pictures').sweepPurges();
+                if (r.sent || r.failed || r.expired) console.log(`[Pictures] purge retry: ${r.sent} sent, ${r.failed} still failing, ${r.expired} past the edge's max-age`);
+            } catch (err) { console.warn('[Pictures] purge retry:', err.message); }
+        });
         // On-demand frames of deleted or missing objects: their cached files, variants and retained index are erased.
         // One sweep at a time; an object whose removal failed keeps its folder and is retried by the next sweep.
         every(10 * 60 * 1000, async () => {
@@ -642,6 +653,7 @@ const ready = (async () => {
             () => { const v = require('./actor-limits').valkey(); if (v) v.close().catch(() => {}); },
             () => { for (const t of timers) clearInterval(t); },
             () => require('./s3/usage').flush().catch((err) => console.warn('[S3] usage flush at stop:', err.message)),
+            () => require('./placement/b2-reads').flush().catch((err) => console.warn('[B2] read counts flush at stop:', err.message)),
         ],
         close: [async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); }, () => db.close()],
         deadlineMs: 70000,

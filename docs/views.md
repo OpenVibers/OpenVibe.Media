@@ -71,6 +71,10 @@ GET /api/v1/views/aggregate?scope=item|creator|site&id=&days=30&real=1
 GET /api/v1/views/aggregate?…&creator=<subject>&by_day=1&item_id=&offset_days=
 ```
 
+- **When it was computed:** every aggregate answer carries `computed_at`, the ISO time Media computed it from. The
+  window's `from`/`to`, the 48 hours of `by_hour=1` and the 90 s of `now=1` all come from that one clock, so an answer
+  never mixes two days. A public answer may come from a cache (up to 60 s), so a reader that shows how fresh the
+  numbers are (Report's "Updated …") should show `computed_at`, not the time it read the answer.
 - **Aggregate filters:** `creator=<subject>` narrows to one creator's items — `scope=item&creator=…` is their top items
   (`limit`, default 20 by Report), `scope=site&creator=…` their views by site (the site-day rows carry the creator
   too). `scope=creator` without `id` lists every creator (a service or an admin only). `service`, `kind` and `item_id`
