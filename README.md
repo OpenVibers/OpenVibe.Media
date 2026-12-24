@@ -616,12 +616,16 @@ counts its viewer for the day, identifying no one (see Storage tiering).
 
 **No AI training, per person** (`MEDIA_AI_TRAINING_SIGNALS=1`, off by default; `server/ai-training.js`): when the uploader
 (the object's `owner_subject`) turned off "Use my public posts for AI training" on OpenVibe.Network, the watch page
-and its Markdown twin, `/o/:id` and its HLS paths, and `/v`, `/c` bytes and DVR answer `X-Robots-Tag: noai, noimageai`
-(beside `noindex` on bytes), the page's robots meta says so too, and `/llms-full.txt` leaves the item out. The item stays
+and its Markdown twin, `/o/:id` and its HLS paths, `/v`, `/c` bytes and DVR, the `captions.vtt` and `descriptions.vtt`
+tracks and the `transcript.json` answers (`/v/:id`, `/live/:sel`) say `X-Robots-Tag: noai, noimageai` (beside
+`noindex` on bytes), the page's robots meta says so too, and `/llms-full.txt` leaves the item out. A clip is also its
+source's: an AI clip or another person's clip of that uploader's VOD or recording says no as well. The item stays
 public and indexable. Read with `openvibe-sdk/ai-training`: a page may wait for one check per person (kept 5 minutes);
 bytes use only the answer already kept, so a file request never makes its own Network call (a person not known yet is
 no for that answer while one check runs). `network.ai_training.changed` comes through `/internal/events`. A failed
-read is no; an item with no Network person as owner (`/f/:key` files, app and AI items) is unchanged.
+read is no, and so is an owner Media cannot name yet: a row with no object, an object that is gone, or one whose person
+is still only an app's user id (the owner-subject job has not resolved them). An item with nobody as owner (`/f/:key`
+files, app items, AI clips of app videos) is unchanged.
 
 ## Unsafe-image review (VIS-6)
 

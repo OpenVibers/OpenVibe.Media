@@ -1064,7 +1064,8 @@ async function hlsObject(req, res, next) {
     if (closed && !signed) { res.status(404).json({ error: 'Not found' }); return null; }
     if (obj.lifecycle_status === 'deleted') { res.status(410).json({ error: 'Gone' }); return null; }
     if (obj.lifecycle_status !== 'ready') { res.status(404).json({ error: 'Not found' }); return null; }
-    const train = await aiTraining.mayTrain(obj.owner_subject || null, { wait: false });   // kept answer only, as GET /o/:id
+    // The object's owner and, for a clip, its source's (server/ai-training.js); the kept answer only, as GET /o/:id.
+    const train = await aiTraining.mayTrain(await aiTraining.ownersOfObject(obj.id), { wait: false });
     res.set({
         'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': aiTraining.robots('noindex', train),
         'Cache-Control': closed ? 'private, no-store' : 'public, max-age=300',
@@ -1261,9 +1262,9 @@ publicRouter.get('/:id', async (req, res) => {
         if (obj.lifecycle_status === 'deleted') return res.status(410).json({ error: 'Gone' });
         if (obj.lifecycle_status !== 'ready') return res.status(404).json({ error: 'Not found' });
 
-        // The uploader turned off "Use my public posts for AI training": noai, noimageai, from the answer already kept
-        // (server/ai-training.js), never a Network call of this request's own.
-        const robots = aiTraining.robots('noindex', await aiTraining.mayTrain(obj.owner_subject || null, { wait: false }));
+        // The uploader (or, for a clip, the owner of its source) turned off "Use my public posts for AI training": noai,
+        // noimageai, from the answer already kept (server/ai-training.js), never a Network call of this request's own.
+        const robots = aiTraining.robots('noindex', await aiTraining.mayTrain(await aiTraining.ownersOfObject(obj.id), { wait: false }));
         const mime = obj.mime_type || 'application/octet-stream';
         const md = model.parseJson(obj.metadata, {});
         const headers = {

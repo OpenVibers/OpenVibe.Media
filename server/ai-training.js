@@ -7,8 +7,12 @@
  * /llms-full.txt. Nothing is hidden or noindexed: the item stays public and searchable.
  *
  * The reader is openvibe-sdk/ai-training (one kept answer per person, the newest revision, fails closed). The uploader
- * is the media object's owner_subject; an item with no Network person as its owner (an app's, an AI clip's, a legacy
- * row's) has nobody's switch and is unchanged. An owner that could not be read is off.
+ * is the media object's owner_subject. A clip is also its source's: the owner of the VOD or recording it was cut from
+ * (its clip_of object, or its vods row) is asked too, and both must allow it, so an AI clip or somebody else's clip of
+ * an uploader who said no says no as well. An item with no person as its owner (an app's, an AI clip of an app's
+ * video) has nobody's switch and is unchanged. An owner that could not be read is off: the lookup failed, the object is
+ * gone, the row was never projected to an object, or the object names its person only by Live's own user id
+ * (owner_user_id) and the owner-subject job has not learned their Network subject yet.
  *
  *   page    mayTrain(owner): may wait for one Network check (at most one per person in flight, kept for 5 minutes)
  *   bytes   mayTrain(owner, { wait: false }): only the answer already kept; while a check is on its way (a person not
@@ -69,10 +73,20 @@ const NOT_YET = Symbol('not yet');
 const nextTurn = () => new Promise((resolve) => setImmediate(resolve, NOT_YET));
 
 /**
- * May this owner's item be used for AI training? owner: a subject, null (no owner), or undefined (the lookup failed).
- * True whenever the switch is off here or nobody's switch applies.
+ * May this owner's item be used for AI training? owner: a subject, null (no owner), undefined (the lookup failed), or
+ * an array of them (every one must allow it: a clip and its source). True whenever the switch is off here or nobody's
+ * switch applies.
  */
-async function mayTrain(owner, { wait = true } = {}) {
+async function mayTrain(owner, opts = {}) {
+    if (Array.isArray(owner)) {
+        if (!current()) return true;
+        const each = await Promise.all(owner.map((o) => mayTrainOne(o, opts)));
+        return each.every((yes) => yes === true);
+    }
+    return mayTrainOne(owner, opts);
+}
+
+async function mayTrainOne(owner, { wait = true } = {}) {
     const r = current();
     if (!r) return true;
     if (owner === undefined) return false;
@@ -83,33 +97,112 @@ async function mayTrain(owner, { wait = true } = {}) {
     return got === NOT_YET ? lastSaid.get(owner) === true : got === true;
 }
 
-/** The uploader of a vods/clips row: its media object's owner_subject; null without one, undefined when unreadable. */
-async function ownerOfRecord(record) {
-    if (!current()) return null;
-    if (!record || !record.object_id) return null;
+/**
+ * Is this app-local user id a Network person whose subject Media has not learned yet? Only the tenants whose user ids
+ * the owner-subject job resolves through Network (server/objects/owner-subject.js SOURCE_SYSTEMS: Live) name people;
+ * another app's own user id names nobody on Network.
+ */
+function unresolvedPerson(app, userId) {
+    const systems = require('./objects/owner-subject').SOURCE_SYSTEMS;
+    return userId != null && Object.prototype.hasOwnProperty.call(systems, String(app || ''));
+}
+
+/** A media_objects row's owner as mayTrain takes it: its subject, undefined while its person is named only by an app's
+ *  own user id (not resolved to a Network subject yet), null when nobody is named. */
+function ownerOfObjectRow(o) {
+    if (o.owner_subject) return o.owner_subject;
+    return unresolvedPerson(o.owner_app || o.app_id, o.owner_user_id) ? undefined : null;
+}
+
+/**
+ * The owners that decide for each media object: its own, and the owner of every object it is a clip_of (the VOD or
+ * recording it was cut from). → Map(id → [owner…]); an object that is not there is missing from the map. Null when the
+ * lookup failed.
+ */
+async function ownersOfObjects(ids) {
+    const list = [...new Set((ids || []).filter((id) => typeof id === 'string' && id))];
+    const out = new Map();
+    if (!list.length) return out;
     try {
-        const obj = await require('./db/database').get('SELECT owner_subject FROM media_objects WHERE id = ?', [record.object_id]);
-        return obj ? obj.owner_subject || null : null;
+        const db = require('./db/database');
+        const marks = list.map(() => '?').join(',');
+        const own = await db.all(`SELECT id, app_id, owner_app, owner_subject, owner_user_id FROM media_objects WHERE id IN (${marks})`, list);
+        for (const o of own) out.set(o.id, [ownerOfObjectRow(o)]);
+        const sources = await db.all(`SELECT r.from_object_id AS id, s.id AS source_id, s.app_id, s.owner_app, s.owner_subject, s.owner_user_id
+            FROM media_relationships r LEFT JOIN media_objects s ON s.id = r.to_object_id
+            WHERE r.relation = 'clip_of' AND r.from_object_id IN (${marks})`, list);
+        // A source that is not there any more could not be read: off.
+        for (const s of sources) if (out.has(s.id)) out.get(s.id).push(s.source_id ? ownerOfObjectRow(s) : undefined);
+        return out;
     } catch {
-        return undefined;
+        return null;
     }
 }
 
 /**
- * The rows whose uploader may be used for training, for a dataset-like build (/llms-full.txt): asked fresh, in batches.
- * ownerOf(row) → the owner as mayTrain takes it.
+ * The owners of vods/clips rows ({ kind, row }), as mayTrain takes them, in order: the row's object's (and its clip_of
+ * source's), and for a clip the source VOD row's too. A row with no object yet (never projected) is its user_id's: a
+ * person not known yet (off) in a tenant whose user ids are Network people, else nobody. Null when the lookup failed (every row is then off).
+ */
+async function ownersOfRows(items) {
+    if (!current()) return items.map(() => [null]);
+    try {
+        const db = require('./db/database');
+        const sourceIds = [...new Set(items.filter(({ kind, row }) => kind === 'clip' && row && row.vod_id != null).map(({ row }) => Number(row.vod_id)))];
+        const sources = new Map();
+        if (sourceIds.length) {
+            const found = await db.all(`SELECT id, app_id, object_id, user_id FROM vods WHERE id IN (${sourceIds.map(() => '?').join(',')})`, sourceIds);
+            for (const v of found) sources.set(Number(v.id), v);
+        }
+        const objects = await ownersOfObjects([...items.map(({ row }) => row && row.object_id), ...[...sources.values()].map((v) => v.object_id)]);
+        if (!objects) return null;
+        const ofRow = (row) => {
+            if (!row.object_id) return [unresolvedPerson(row.app_id, row.user_id) ? undefined : null];
+            return [...(objects.get(row.object_id) || [undefined])];
+        };
+        return items.map(({ kind, row }) => {
+            if (!row) return [undefined];
+            const owners = ofRow(row);
+            if (kind === 'clip' && row.vod_id != null) {
+                const source = sources.get(Number(row.vod_id));
+                owners.push(...(source ? ofRow(source) : [undefined]));
+            }
+            return owners;
+        });
+    } catch {
+        return null;
+    }
+}
+
+/** The owners of one vods/clips row (see ownersOfRows); [undefined] when unreadable. */
+async function ownersOfRecord(kind, record) {
+    if (!current()) return null;
+    if (!record) return null;
+    const got = await ownersOfRows([{ kind, row: record }]);
+    return got ? got[0] : [undefined];
+}
+
+/** The owners of one media object (see ownersOfObjects); [undefined] when it or the lookup is missing. */
+async function ownersOfObject(id) {
+    if (!current()) return null;
+    const got = await ownersOfObjects([id]);
+    return (got && got.get(id)) || [undefined];
+}
+
+/**
+ * The rows whose owners may all be used for training, for a dataset-like build (/llms-full.txt): asked fresh, in
+ * batches. ownerOf(row, i) → the owner (or owners) as mayTrain takes them.
  */
 async function keepTrainable(rows, ownerOf) {
     const r = current();
     if (!r) return rows;
-    const owners = rows.map(ownerOf);
-    const people = owners.filter((o) => typeof o === 'string' && USER.test(o));
+    const owners = rows.map((row, i) => [].concat(ownerOf(row, i)));
+    const people = [...new Set(owners.flat().filter((o) => typeof o === 'string' && USER.test(o)))];
     const yes = new Set(people.length ? await r.filter(people, { refresh: true }) : []);
-    return rows.filter((_, i) => {
-        const o = owners[i];
+    return rows.filter((_, i) => owners[i].every((o) => {
         if (o === undefined) return false;
         return typeof o === 'string' && USER.test(o) ? yes.has(o) : true;
-    });
+    }));
 }
 
 /** Apply a verified Events delivery. → 'applied' | 'stale' | 'invalid' | 'off'. */
@@ -129,6 +222,9 @@ function onChange(fn) { listeners.add(fn); }
 /** An X-Robots-Tag value: the route's own (noindex on bytes), with noai, noimageai added when the uploader said no. */
 const robots = (base, train) => (train ? base : require('openvibe-shared/seo').noAi(base));
 
+/** A text track or transcript of the item (no robots header of its own): noai, noimageai when an owner said no. */
+function markText(res, train) { if (!train) res.set('X-Robots-Tag', robots('', false)); }
+
 function _reset() { reader = null; inflight.clear(); lastSaid.clear(); }
 
-module.exports = { EVENT_TYPE, enabled, mayTrain, ownerOfRecord, keepTrainable, applyEvent, onChange, robots, _reset };
+module.exports = { EVENT_TYPE, enabled, mayTrain, ownersOfRecord, ownersOfRows, ownersOfObject, keepTrainable, applyEvent, onChange, robots, markText, _reset };

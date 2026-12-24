@@ -177,8 +177,9 @@ function llmsTxt() {
 async function indexableWatchRows(limit = MAX_URLS) {
     const sandbox = await sandboxApps();
     const out = [];
-    // object_id: the uploader (its owner_subject) decides whether /llms-full.txt may carry the page (server/ai-training.js).
-    const base = ['id', 'app_id', 'visibility', 'is_public', 'title', 'description', 'ai_overview', 'thumbnail_url', 'file_path', 'duration_seconds', 'view_count', 'created_at', 'object_id'];
+    // object_id, user_id (and a clip's vod_id): the uploader, and a clip's source's, decide whether /llms-full.txt may
+    // carry the page (server/ai-training.js).
+    const base = ['id', 'app_id', 'visibility', 'is_public', 'title', 'description', 'ai_overview', 'thumbnail_url', 'file_path', 'duration_seconds', 'view_count', 'created_at', 'object_id', 'user_id'];
     // Qualify the clip columns: its LEFT JOIN adds the source VOD's own id, app_id and visibility.
     const cols = (alias, extra = []) => [...base, ...extra].map((c) => `${alias}.${c}`).join(', ');
     for (const kind of ['vod', 'clip']) {
@@ -186,7 +187,7 @@ async function indexableWatchRows(limit = MAX_URLS) {
         // vods has no auto_generated column (only clips do); pages.watchIndexable reads it for clips.
         // The clip page's source VOD comes from the same read, so rendering a list stays one query.
         const select = kind === 'clip'
-            ? `${cols('clips', ['auto_generated'])}, ${sourceVod.COLUMNS}`
+            ? `${cols('clips', ['auto_generated', 'vod_id'])}, ${sourceVod.COLUMNS}`
             : cols('vods');
         const from = kind === 'clip' ? 'clips LEFT JOIN vods sv ON sv.id = clips.vod_id' : table;
         const rows = await db.all(`SELECT ${select} FROM ${from} WHERE ${WATCH_WHERE[kind]} ORDER BY ${table}.created_at DESC LIMIT ?`, [limit]);
@@ -217,26 +218,16 @@ let _llmsFull = { at: 0, body: null };
 let _llmsFullGen = 0;
 require('../ai-training').onChange(() => { _llmsFullGen++; _llmsFull = { at: 0, body: null }; });
 
-/** The uploaders of rows, by media object (null when the lookup failed: every row is then read as off). */
-async function ownersOf(rows) {
-    const ids = [...new Set(rows.map(({ row }) => row.object_id).filter(Boolean))];
-    if (!ids.length || !require('../ai-training').enabled()) return new Map();
-    try {
-        const found = await db.all(`SELECT id, owner_subject FROM media_objects WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
-        return new Map(found.map((o) => [o.id, o.owner_subject || null]));
-    } catch {
-        return null;
-    }
-}
-
 async function llmsFullTxt() {
     if (_llmsFull.body != null && Date.now() - _llmsFull.at < LLMS_FULL_TTL_MS) return _llmsFull.body;
     const gen = _llmsFullGen;
     const base = config.publicUrl;
     const all = await indexableWatchRows(MAX_FULL_PAGES);
-    const owners = await ownersOf(all);
-    // A row whose object could not be read (the lookup failed, or the object went) is off: left out.
-    const rows = await require('../ai-training').keepTrainable(all, ({ row }) => (owners && owners.has(row.object_id) ? owners.get(row.object_id) : undefined));
+    const aiTraining = require('../ai-training');
+    // Each row's uploader and, for a clip, its source's. A row whose owners could not be read (the lookup failed, the
+    // object went, a person not resolved yet) is off: left out.
+    const owners = aiTraining.enabled() ? await aiTraining.ownersOfRows(all) : null;
+    const rows = await aiTraining.keepTrainable(all, (_, i) => (owners ? owners[i] : undefined));
     const watchPages = [];
     let bytes = 0;
     for (const { kind, row } of rows) {

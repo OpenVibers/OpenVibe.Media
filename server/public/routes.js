@@ -244,9 +244,10 @@ async function serveMediaRecord(kind, record, req, res) {
         return notFound(req, res);
     }
 
-    // The uploader turned off "Use my public posts for AI training" (server/ai-training.js): noai, noimageai. The page
-    // may wait for the check; bytes take only the answer already kept, never a Network call of their own.
-    const train = await aiTraining.mayTrain(await aiTraining.ownerOfRecord(record), { wait: pages.wantsHtmlPage(req) });
+    // The uploader (for a clip, also the owner of its source VOD) turned off "Use my public posts for AI training"
+    // (server/ai-training.js): noai, noimageai. The page may wait for the check; bytes take only the answer already
+    // kept, never a Network call of their own.
+    const train = await aiTraining.mayTrain(await aiTraining.ownersOfRecord(kind, record), { wait: pages.wantsHtmlPage(req) });
     const noindex = { 'X-Robots-Tag': aiTraining.robots('noindex', train) };
 
     // A virtual clip (F3.5) has no file: its bytes are its HLS playlist over the source's timeline. Every reader allowed
@@ -415,7 +416,7 @@ async function dvrSource(req, res) {
     if (!filePath) { notFoundBytes(res); return null; }
     const index = await require('../vod/fmp4-index').refresh(filePath);
     if (index.broken || !index.initEnd) { notFoundBytes(res); return null; }
-    const train = await aiTraining.mayTrain(await aiTraining.ownerOfRecord(vod), { wait: false });   // kept answer only
+    const train = await aiTraining.mayTrain(await aiTraining.ownersOfRecord('vod', vod), { wait: false });   // kept answer only
     res.set({ 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin', 'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': aiTraining.robots('noindex', train) });
     return { vod, filePath, index };
 }
@@ -689,7 +690,7 @@ function _devDataRoute(handler) {
     return async (req, res) => {
         try {
             res.set('Access-Control-Allow-Origin', '*');
-            const { status, body } = await handler(req);
+            const { status, body } = await handler(req, res);
             res.status(status).set('Cache-Control', status >= 500 ? 'no-store' : 'public, max-age=15').json(body);
         } catch (err) {
             console.error('[Public] dev-data error:', err.message);
@@ -698,19 +699,40 @@ function _devDataRoute(handler) {
     };
 }
 
+/**
+ * A transcript answer names recordings (vod_id, current, sessions): their words say noai, noimageai when any of their
+ * uploaders said no to AI training (server/ai-training.js; the kept answer only, as the bytes; an unreadable owner is
+ * off). The body is unchanged. → the answer.
+ */
+async function markTranscripts(res, out) {
+    if (!out || out.status !== 200 || !out.body || !aiTraining.enabled()) return out;
+    const b = out.body;
+    const ids = [...new Set([b.vod_id, b.current && b.current.vod_id, ...(Array.isArray(b.sessions) ? b.sessions.map((v) => v && v.vod_id) : [])]
+        .filter((v) => v != null).map(Number).filter((v) => Number.isSafeInteger(v) && v > 0))];
+    if (!ids.length) return out;
+    let train = false;
+    try {
+        const rows = await db.all(`SELECT id, app_id, object_id, user_id FROM vods WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
+        const owners = rows.length === ids.length ? await aiTraining.ownersOfRows(rows.map((row) => ({ kind: 'vod', row }))) : null;
+        train = owners ? await aiTraining.mayTrain(owners.flat(), { wait: false }) : false;
+    } catch { train = false; }
+    aiTraining.markText(res, train);
+    return out;
+}
+
 // Full transcript log + AI overview timeline for a slot (id/slug) or streamer (@username).
-router.get('/live/:sel/transcript.json', _devDataRoute((req) =>
-    require('./dev-data').getTranscriptTimeline(String(req.query.app || 'live'), req.params.sel, req.query.limit)));
+router.get('/live/:sel/transcript.json', _devDataRoute(async (req, res) =>
+    await markTranscripts(res, await require('./dev-data').getTranscriptTimeline(String(req.query.app || 'live'), req.params.sel, req.query.limit))));
 
 // A user's chat-related AI insight + timeline (@username or numeric user id).
 router.get('/live/:sel/chat-insight.json', _devDataRoute((req) =>
     require('./dev-data').getChatInsight(String(req.query.app || 'live'), req.params.sel)));
 
 // Transcript + AI overview for one existing VOD id.
-router.get('/v/:id/transcript.json', _devDataRoute((req) => {
+router.get('/v/:id/transcript.json', _devDataRoute(async (req, res) => {
     const id = parseInt(req.params.id, 10);
     if (!Number.isFinite(id)) return { status: 400, body: { error: 'Bad VOD id' } };
-    return require('./dev-data').getVodTranscript(id);
+    return await markTranscripts(res, await require('./dev-data').getVodTranscript(id));
 }));
 
 // ── Files ────────────────────────────────────────────────────
