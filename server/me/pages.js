@@ -76,6 +76,7 @@ const CSS = `
   .grid thead th { color: var(--muted); font-weight: 600; font-size: .8rem; }
   .grid td.n, .grid th.n { text-align: right; white-space: nowrap; }
   .grid tr.total td, .grid tr.total th { font-weight: 600; }
+  .grid a.src { display: inline-flex; align-items: center; min-height: 44px; }
   .id { font: 12px/1.4 ui-monospace, Menlo, monospace; color: var(--muted); display: block; }
   .sub { color: var(--muted); font-size: .8rem; display: block; }
   .tag { display: inline-block; font-size: .74rem; line-height: 1.5; padding: 0 .45rem; border-radius: 999px; border: 1px solid var(--line); margin: 0 .25rem .25rem 0; white-space: nowrap; }
@@ -328,6 +329,31 @@ function renderDetail({ person, obj }) {
 
 // ── Operator views (/me/ops) ─────────────────────────────────
 
+const usd = (v) => (v === null || v === undefined ? 'unknown' : v > 0 && v < 0.005 ? 'under $0.01' : `$${Number(v).toFixed(2)}`);
+
+/** Each store's month for what it holds, the month if every item stood in one store, and the prices with their day and page. */
+function storeCostsHtml(sc) {
+    const unmeasured = (n) => (n > 0 ? `<span class="sub">${esc(num(n))} ${n === 1 ? 'copy' : 'copies'} not measured yet</span>` : '');
+    const holds = (b, n = 0) => (b === null ? `unknown${unmeasured(n)}` : esc(fmtBytes(b)));
+    const held = sc.stores.every(x => x.bytes !== null) ? sc.stores.reduce((a, x) => a + x.bytes, 0) : null;
+    return `<h3>Cost a month by store</h3>
+    <p class="hint">${esc(sc.note)}</p>
+    ${table('Cost a month by store', ['Store', 'Holds', 'A month'], [
+        ...sc.stores.map(x => [esc(x.name), holds(x.bytes, x.unsized_copies), esc(usd(x.usd))]),
+    ], { numeric: [1, 2] }).replace('</tbody>', `<tr class="total"><td data-label="Store">All stores</td><td data-label="Holds" class="n">${holds(held)}</td><td data-label="A month" class="n">${esc(usd(sc.total_usd))}</td></tr></tbody>`)}
+    <h3>If every item stood in one store</h3>
+    <p class="hint">${sc.all_bytes === null ? `The size of all items is unknown${sc.unsized_items > 0 ? `: ${esc(num(sc.unsized_items))} ${sc.unsized_items === 1 ? 'item is' : 'items are'} not measured yet` : ''}.` : `${esc(fmtBytes(sc.all_bytes))} in all, each item once.`}</p>
+    ${table('If every item stood in one store', ['Store', 'A month'], sc.if_all_in.map(x => [esc(x.name), esc(usd(x.usd))]), { numeric: [1] })}
+    <h3>Prices</h3>
+    ${table('Storage prices', ['Store', 'Per GB a month', 'Free', 'Read on', 'Source'], sc.prices.map(p => [
+        esc(p.name),
+        p.store === 'local' ? 'already paid' : esc(`$${p.usd_per_gb_month}`),
+        p.free_gb ? `${esc(p.free_gb)} GB` : 'none',
+        p.checked_on ? esc(p.checked_on) : '',
+        p.source_url ? `<span><a class="src" href="${esc(p.source_url)}" rel="noopener noreferrer">price page</a>${p.note ? `<span class="sub">${esc(p.note)}</span>` : ''}</span>` : '',
+    ]), { numeric: [1, 2] })}`;
+}
+
 function renderOps({ person, report, canRecompute, recomputed = null }) {
     const r = report;
     const opt = (v, label) => `<option value="${esc(v)}"${(r.scope === 'all' ? '' : r.scope) === v ? ' selected' : ''}>${esc(label)}</option>`;
@@ -396,6 +422,11 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     ${table('Copies recorded missing or corrupt', ['Object', 'Tenant', 'Kind', 'Provider', 'State', 'Checked'], m.locations.missing_or_corrupt.map(l => [
         `<code class="id">${esc(l.object_id)}</code>${l.legacy_ref ? `<span class="sub">${esc(l.legacy_ref)}</span>` : ''}`, esc(l.app_id), esc(l.kind), esc(l.provider), esc(l.state), esc(fmtWhen(l.verified_at)),
     ])) || '<p class="empty">None.</p>'}
+    <h3>Not rebuilt for seeking</h3>
+    <p class="hint">Two rebuilds did not check out, so the file stays as it is. It plays, but seeking waits.</p>
+    ${!m.layout_left ? '<p class="empty">Not known.</p>' : table('Recordings not rebuilt for seeking', ['VOD', 'Tenant', 'Size', 'Tries', 'Why'], m.layout_left.vods.map(v => [
+        `<code class="id">${esc(v.id)}</code>`, esc(v.app_id), esc(fmtBytes(v.file_size)), num(v.tries), v.error ? `<pre class="err">${esc(v.error)}</pre>` : '',
+    ]), { numeric: [2, 3] }) || '<p class="empty">None.</p>'}
     <h3>Copies by provider and state</h3>
     ${table('Copies by provider and state', ['Provider', 'State', 'Copies'], m.locations.by_provider_state.map(x => [esc(x.provider), esc(x.state), num(x.count)]), { numeric: [2] }) || '<p class="empty">None.</p>'}
   </section>
@@ -422,6 +453,7 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     </dl>
     ${table('VODs by provider', ['Provider', 'VODs', 'Bytes'], Object.entries(t.vods).map(([p, v]) => [esc(p), num(v.count), esc(fmtBytes(v.bytes))]), { numeric: [1, 2] })}
     ${table('Objects by canonical copy', ['Origin', 'Canonical copy', 'Objects', 'Bytes'], t.objects.map(o => [esc(o.origin), esc(o.canonical_provider), num(o.count), esc(fmtBytes(o.bytes))]), { numeric: [2, 3] })}
+    ${t.store_costs ? storeCostsHtml(t.store_costs) : ''}
     <h3>Recent refused or failed moves</h3>
     ${table('Recent refused or failed tier moves', ['When', 'Tenant', 'VOD', 'Move', 'Outcome', 'Why'], t.recent_problems.map(d => [
         esc(fmtWhen(d.decided_at)), esc(d.app_id || ''), esc(d.vod_id), `${esc(d.action)} ${esc(d.from_provider || '')} to ${esc(d.to_provider || '')}`, esc(d.outcome), esc(d.error || d.reason || ''),
