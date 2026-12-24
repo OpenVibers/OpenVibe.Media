@@ -24,10 +24,17 @@ function notFoundError() {
     return out;
 }
 
+// The transcript service marks a 404 `trackMissing` only when it decided it after authorizing the caller to this exact
+// object and its current source plan (owner-only here, rechecked after the read): the media is theirs and has no
+// current stored track in that language (never built, or built from an older transcript). Say so, rather than tell
+// the owner their own media does not exist. Every other 404 (an absent id, a sandbox, private or hidden object, a
+// denied source) stays "Media object not found", so the answer never shows that an object they may not read exists.
+const NO_TRACK = 'No translated captions are stored for this media in that language yet';
+
 function translationToolError(err) {
     const status = err?.status === 400 ? 400 : err?.status === 404 ? 404 : 503;
     const message = status === 400 ? 'Invalid tool arguments'
-        : status === 404 ? 'Media object not found' : 'Translated captions are unavailable';
+        : status === 404 ? (err.trackMissing === true ? NO_TRACK : 'Media object not found') : 'Translated captions are unavailable';
     const out = new Error(message);
     out.status = status;
     out.mcpMessage = message;
@@ -68,9 +75,17 @@ function createTranscriptTranslateTool({ transcript, objects } = {}) {
         const principal = { type: 'user', subject: context.actor, key: context.actor, staff: false };
         try {
             await requireObjectOwner(objects, context, args.object_id);
-            const out = await transcript.translation(args.object_id, language, principal, {
-                authorization: context.authorization || null, viewer: null, ownerOnly: true,
-            });
+            let out;
+            try {
+                out = await transcript.translation(args.object_id, language, principal, {
+                    authorization: context.authorization || null, viewer: null, ownerOnly: true,
+                });
+            } catch (err) {
+                // A track miss gets the same after-read ownership check as a served track: an object that stopped
+                // being the caller's meanwhile is "not found" (or 503 when the check fails), never "missing track".
+                if (err?.status === 404 && err.trackMissing === true) await requireObjectOwner(objects, context, args.object_id);
+                throw err;
+            }
             await requireObjectOwner(objects, context, args.object_id);
             return out;
         } catch (err) { throw translationToolError(err); }
@@ -80,4 +95,4 @@ function createTranscriptTranslateTool({ transcript, objects } = {}) {
         inputSchema, annotations, run };
 }
 
-module.exports = { createTranscriptTranslateTool, inputSchema };
+module.exports = { createTranscriptTranslateTool, inputSchema, NO_TRACK };
