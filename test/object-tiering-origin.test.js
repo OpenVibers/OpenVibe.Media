@@ -19,6 +19,8 @@ const crypto = require('crypto');
         THUMBNAILS_PATH: dir('thumbnails'), PASTES_PATH: dir('pastes'), OBJECTS_PATH: dir('objects'),
         // A provider nobody answers on: with the gate off nothing is ever sent to it.
         MEDIA_R2_ENDPOINT: 'http://127.0.0.1:9', MEDIA_R2_BUCKET: 'r2-bucket', MEDIA_R2_ACCESS_KEY_ID: 'k', MEDIA_R2_SECRET_ACCESS_KEY: 's',
+        // B2 likewise: GET /o/:id of a B2-only copy only signs a URL (offline) and redirects to it.
+        MEDIA_B2_ENDPOINT: 'http://127.0.0.1:9', MEDIA_B2_BUCKET: 'b2-bucket', MEDIA_B2_KEY_ID: 'k', MEDIA_B2_APP_KEY: 's',
     });
     const db = require('../server/db/database');
     const model = require('../server/objects/model');
@@ -96,7 +98,7 @@ const crypto = require('crypto');
     const server = await new Promise((ok) => { const x = app.listen(0, '127.0.0.1', () => ok(x)); });
     const get = (url, headers = {}, method = 'GET') => new Promise((resolve, reject) => {
         http.request(url, { method, headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) Chrome/130.0 Safari/537.36', ...headers } }, (res) => {
-            const c = []; res.on('data', (d) => c.push(d)); res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(c) }));
+            const c = []; res.on('data', (d) => c.push(d)); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(c) }));
         }).on('error', reject).end();
     });
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -107,8 +109,29 @@ const crypto = require('crypto');
     await origin.flush();
     assert.deepStrictEqual(await db.all('SELECT provider, misses, bytes FROM media_object_origin_hourly WHERE object_id = ?', [served.id]),
         [{ provider: 'local', misses: 2, bytes: 4096 + 100 }], 'two GETs; a HEAD sends no bytes and is not counted');
-    server.close();
     console.log('✅ GET /o/:id served from the local copy: 2 misses, 4196 bytes asked; HEAD not counted');
+
+    // A copy on B2 only: the signed redirect is a B2 miss with the bytes asked, and it keeps the uploader's no-AI-training
+    // signal (server/ai-training.js, main #863) beside the count. No answer kept for the owner yet counts as off.
+    const b2Key = 'objects/live/b2-only.bin';
+    const onB2 = await model.createObject({ app_id: 'live', namespace: 'live', kind: 'file', visibility: 'public', lifecycle_status: 'ready',
+        mime_type: 'application/octet-stream', size_bytes: 4096, canonical_provider: 'b2', canonical_key: b2Key, metadata: { filename: 'b.bin' } });
+    await model.upsertLocation(onB2, { provider: 'b2', bucket: 'b2-bucket', key: b2Key, state: 'present', size_bytes: 4096, verified: true });
+    await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', ['usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2A9', onB2]);
+    let r = await get(`${base}/o/${onB2}`);
+    assert.strictEqual(r.status, 302, 'a B2-only copy is a signed redirect');
+    assert.strictEqual(r.headers['x-robots-tag'], 'noindex', 'MEDIA_AI_TRAINING_SIGNALS unset: unchanged');
+    process.env.MEDIA_AI_TRAINING_SIGNALS = '1';
+    try {
+        r = await get(`${base}/o/${onB2}`, { Range: 'bytes=0-999' });
+    } finally { delete process.env.MEDIA_AI_TRAINING_SIGNALS; require('../server/ai-training')._reset(); }
+    assert.strictEqual(r.status, 302);
+    assert.strictEqual(r.headers['x-robots-tag'], 'noindex, noai, noimageai', 'the redirect says no to AI training');
+    await origin.flush();
+    assert.deepStrictEqual(await db.all('SELECT provider, misses, bytes FROM media_object_origin_hourly WHERE object_id = ?', [onB2]),
+        [{ provider: 'b2', misses: 2, bytes: 4096 + 1000 }], 'both redirects counted as B2 misses');
+    server.close();
+    console.log('✅ GET /o/:id redirected to B2: 2 B2 misses, 5096 bytes asked, and noai, noimageai when the owner said no');
 
     // ── 4. Candidates: viewers alone by default; with the rule on, also measured misses and origin cost ──
     const fromB2 = await addObject();          // B2 origin reads
