@@ -276,8 +276,13 @@ async function syncPart(vodId, { visibility, title } = {}) {
     if (!p) return;
     if (visibility !== undefined) {
         const vis = ['public', 'unlisted', 'private'].includes(visibility) ? visibility : 'public';
-        const others = await db.all('SELECT vod_id FROM media_recording_parts WHERE recording_object_id = ? AND vod_id <> ?', [p.recording_object_id, Number(vodId)]);
-        for (const o of others) await db.setVodVisibility(o.vod_id, vis);   // the row and its object together
+        const others = await db.all(`SELECT p.vod_id, v.visibility, v.is_public FROM media_recording_parts p LEFT JOIN vods v ON v.id = p.vod_id
+            WHERE p.recording_object_id = ? AND p.vod_id <> ?`, [p.recording_object_id, Number(vodId)]);
+        for (const o of others) {
+            await db.setVodVisibility(o.vod_id, vis);   // the row and its object together
+            // Made private: the part's pictures get new names (thumbnails/private-pictures.js).
+            if ((o.visibility || (Number(o.is_public) ? 'public' : 'private')) !== 'private') await require('../thumbnails/private-pictures').rename('vod', o.vod_id).catch((err) => console.warn('[Recordings] pictures not renamed:', err.message));
+        }
         await model.updateObject(p.recording_object_id, { visibility: vis });
     }
     if (title !== undefined && Number(p.seq) === 1) {

@@ -93,7 +93,7 @@ async function missing(appId, limit) {
         }
     }
     // Recordings two rebuilds for seeking did not check out for (the health job's layout sweep): left as they are, for a
-    // person to look at. null: not known (a database from before migration 0050, a failed read), never "none".
+    // person to look at. null: not known (a database from before migration 0051, a failed read), never "none".
     let layoutLeft = null;
     try {
         const where = `layout_checked_at IS NULL AND COALESCE(layout_tries, 0) >= ? AND layout_tried_size = file_size${vs.sql}`;

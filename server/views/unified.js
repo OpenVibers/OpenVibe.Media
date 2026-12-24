@@ -236,6 +236,27 @@ async function activateChatOwnerReads() {
 const PROFILE_SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const isNetworkProfile = (ref) => !!ref && ref.service === 'network' && ref.kind === 'profile';
 const stableProfileSubject = (id) => PROFILE_SUBJECT_RE.test(String(id || '')) ? String(id) : null;
+/**
+ * The filter "this row's effective creator is `subject`": the same rule as effectiveCreator (a stable-subject Network
+ * profile is its subject; a Chat ref Chat bound, or any Chat ref once its owner reads are active, is its trusted owner;
+ * everything else its stored creator), written so the creator_subject index, the item-key primary key and the Chat
+ * owner table still serve it. effectiveCreator(alias) = ? in WHERE reads every row of the rollup, which makes a
+ * creator's Report slow as the tables grow. The query must join CHAT_JOIN(alias) (`co`). Returns { sql, params }.
+ */
+function creatorIs(alias, subject) {
+    const s = String(subject);
+    const profile = `${alias}.service = 'network' AND ${alias}.kind = 'profile'`;
+    const chatOwned = `${alias}.service = 'chat' AND (co.item_id IS NOT NULL OR ${CHAT_READS_ACTIVE_SQL})`;
+    const stored = `(${alias}.creator_subject = ? AND NOT (${profile} AND ${alias}.item_id ~ '^usr_[0-9A-HJKMNP-TV-Z]{26}$') AND NOT (${chatOwned}))`;
+    // The two arrays only narrow the primary-key lookup to the refs Chat bound to this subject; co decides.
+    const owned = (col) => `ARRAY(SELECT o.${col} FROM content_view_chat_owners o WHERE o.service = 'chat' AND o.owner_subject = ?)`;
+    const chat = `(${alias}.service = 'chat' AND ${alias}.kind = ANY(${owned('kind')}) AND ${alias}.item_id = ANY(${owned('item_id')}) AND co.owner_subject = ?)`;
+    const parts = [stored];
+    const params = [s];
+    if (stableProfileSubject(s)) { parts.push(`(${profile} AND ${alias}.item_id = ?)`); params.push(s); }
+    parts.push(chat); params.push(s, s, s);
+    return { sql: `(${parts.join(' OR ')})`, params };
+}
 
 /** Validate a ref. Returns { ok, ref, error }. */
 function normalizeRef(input) {
@@ -905,7 +926,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     // from the item days. Chat creator attribution is always read through Chat's trusted owner table, never the
     // browser-supplied creator_subject stored by legacy rows.
     const table = scope === 'site' ? 'content_view_site_days' : 'content_view_days';
-    if (scope === 'creator' && id != null && id !== '') { where.push(`${effectiveCreator('t')} = ?`); params.push(String(id)); }
+    if (scope === 'creator' && id != null && id !== '') { const c = creatorIs('t', id); where.push(c.sql); params.push(...c.params); }
     if (scope === 'site' && id) { where.push('t.site = ?'); params.push(String(id)); }
     if (scope === 'item' && !owner) {
         where.push('t.service = ?', 't.kind = ?', 't.item_id = ?');
@@ -915,7 +936,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         if (kind) { where.push('t.kind = ?'); params.push(String(kind)); }
         if (item_id != null && item_id !== '') { where.push('t.item_id = ?'); params.push(String(item_id)); }
     }
-    if (owner) { where.push(`${effectiveCreator('t')} = ?`); params.push(owner); }
+    if (owner) { const c = creatorIs('t', owner); where.push(c.sql); params.push(...c.params); }
     // Restricted Wiki rows: block historical/untrusted Wiki attribution from creator grouping/filters everywhere, block
     // restricted real breakdowns unless the caller is the trusted Wiki service or an admin, and gate live actor counts
     // independently of `real`. Public views use one public row set (including ordinary Wiki views) at every grouping
@@ -1020,7 +1041,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         const bw = ['b.day >= ?', 'b.day <= ?', NON_AUDIENCE_SQL('b')];
         const bp = [from, to];
         if (oneItem) { bw.push('b.service = ?', 'b.kind = ?', 'b.item_id = ?'); bp.push(String(service || ''), String(kind || ''), String(id || '')); }
-        else { bw.push(`${effectiveCreator('b')} = ?`); bp.push(String(id)); }
+        else { const c = creatorIs('b', id); bw.push(c.sql); bp.push(...c.params); }
         if (excludeWikiBreakdown) bw.push("b.service <> 'wiki'");
         const botRows = await db.all(
             `SELECT b.agent, SUM(b.views) AS views FROM content_view_bot_days b ${CHAT_JOIN('b')} WHERE ${bw.join(' AND ')} GROUP BY b.agent ORDER BY SUM(b.views) DESC, b.agent ASC LIMIT 20`,
@@ -1037,7 +1058,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         if (oneItem) {
             hw.push('h.service = ?', 'h.kind = ?', 'h.item_id = ?');
             hp.push(String(service || ''), String(kind || ''), String(id || ''));
-        } else { hw.push(`${effectiveCreator('h')} = ?`); hp.push(String(id)); }
+        } else { const c = creatorIs('h', id); hw.push(c.sql); hp.push(...c.params); }
         if (excludeWikiBreakdown) hw.push("h.service <> 'wiki'");
         const hourRows = await db.all(
             `SELECT h.hour, SUM(h.views) AS views, SUM(h.engaged) AS engaged FROM content_view_hours h ${CHAT_JOIN('h')} WHERE ${hw.join(' AND ')} GROUP BY h.hour`,
@@ -1090,10 +1111,11 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
                  FROM actors WHERE seen = 1`,
                 [fromMs, toMs, fromMs, toMs, ...ap, fromMs, toMs]);
         } else {
+            const c = creatorIs('d', id);
             row = await db.get(
                 `WITH creator_items AS (
                      SELECT DISTINCT d.service, d.kind, d.item_id FROM content_view_days d ${CHAT_JOIN('d')}
-                     WHERE ${effectiveCreator('d')} = ? AND ${NON_AUDIENCE_SQL('d')}${excludeWikiBreakdown ? " AND d.service <> 'wiki'" : ''}
+                     WHERE ${c.sql} AND ${NON_AUDIENCE_SQL('d')}${excludeWikiBreakdown ? " AND d.service <> 'wiki'" : ''}
                  ), actors AS (
                      SELECT a.actor, MIN(a.first_ms) AS first_ms,
                             MAX(CASE WHEN a.last_view_ms >= ? AND a.last_view_ms < ? THEN 1 ELSE 0 END) AS seen,
@@ -1106,7 +1128,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
                         SUM(CASE WHEN first_ms >= ? AND first_ms < ? THEN 1 ELSE 0 END) AS new_people,
                         SUM(CASE WHEN chatted = 1 THEN 1 ELSE 0 END) AS chatters
                  FROM actors WHERE seen = 1`,
-                [String(id), fromMs, toMs, fromMs, toMs, fromMs, toMs]);
+                [...c.params, fromMs, toMs, fromMs, toMs, fromMs, toMs]);
         }
         const total = n(row && row.total);
         const fresh = n(row && row.new_people);
@@ -1128,10 +1150,11 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         const ap = [];
         let join = '';
         if (oneCreator || owner) {
+            const c = creatorIs('d', oneCreator ? id : owner);
             join = `JOIN (SELECT DISTINCT d.service, d.kind, d.item_id FROM content_view_days d ${CHAT_JOIN('d')}
-                    WHERE ${effectiveCreator('d')} = ? AND ${NON_AUDIENCE_SQL('d')}${excludeWikiLive ? " AND d.service <> 'wiki'" : ''}) ci
+                    WHERE ${c.sql} AND ${NON_AUDIENCE_SQL('d')}${excludeWikiLive ? " AND d.service <> 'wiki'" : ''}) ci
                     ON ci.service = a.service AND ci.kind = a.kind AND ci.item_id = a.item_id`;
-            ap.push(oneCreator ? String(id) : owner);
+            ap.push(...c.params);
         }
         if (excludeWikiLive) aw.push("a.service <> 'wiki'");
         ap.push(Date.now() - LIVE_WINDOW_MS);

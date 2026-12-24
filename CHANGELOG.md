@@ -2,13 +2,26 @@
 
 ## Unreleased
 
+- **A recording or clip that becomes private takes its pictures with it (2026-12-23, the owner's card).** `/t/<name>`
+  of a thumbnail or hover preview answered anyone who had saved the address, and Cloudflare kept a public copy for a
+  week (1,031 files were renamed by hand on 12-23). A change to private (a VOD's or clip's `PUT`, so Live's single and
+  bulk changes, a recording's other parts, the share sheet and the retire script) now gives `thumbnail_url`,
+  `preview_url` and `preview_webm_url` new random names (a hard link, the row only while it is still private and still
+  names the old files, then the old file unlinked) and purges the old `/t/` and `/p/` addresses and their `?w=&fmt=`
+  variants at Cloudflare (`MEDIA_CLOUDFLARE_PURGE_TOKEN`, `MEDIA_CLOUDFLARE_ZONE_ID`; unset = no purge). The old names
+  are written down first (`media_picture_purges`), and a purge Cloudflare does not confirm (a 5xx, a timeout, a 200
+  that is not a success, a restart) is sent again every 5 minutes, backing off to 6 hours, until it is confirmed or the
+  old copy's 7-day max-age has run out at the edge. A missing file keeps its column and never fails the change. `/t/` of a private item's picture answers only its owning app,
+  its owner or staff signed in to Media, its share list or the signed URL its own API answer and watch page carry,
+  always `private, no-store`; anybody else gets a 404, and a lookup that fails answers 503, never the file.
+
 - **A recording is rebuilt for seeking before it goes to B2, and a rebuild that fails is not tried every hour
   (2026-12-23).** Five fragmented recordings were moved to B2, fetched back, rebuilt and uploaded again (29.6 GB each
   way), and 7263, 7260 and 6436 were fetched and rebuilt four or five times that day with the same result, because
   the outcome lived in memory and each restart forgot it. Now the tier move checks a local MP4's layout first and
   rebuilds a fragmented one there (not while something records: without disk pressure it waits; under pressure, or
   critical, it goes up as it is). A rebuild that does not check out is kept on the row for that file version
-  (migration `0050`): two tries, then the recording is left as it is and listed on `/me/ops` under "Not rebuilt for
+  (migration `0051`): two tries, then the recording is left as it is and listed on `/me/ops` under "Not rebuilt for
   seeking". The check now measures the rebuilt copy against its source, stream by stream; it compared one container
   length with the row's, and refused those three as "141 s for 148 s" while their sound ends 5 to 7 s before the
   picture. A tier move and the rebuild never work on one file at once.
