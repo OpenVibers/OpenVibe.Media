@@ -100,10 +100,29 @@ const http = require('http');
         const r = await shield.purge({ provider: 'b2', key: 'vods/a.webm', size: 25 * 1024 * 1024,
             presign: async () => `https://${shield.B2_UPSTREAM_HOST}/b2-bucket/vods/a.webm?X-Amz-Signature=x`,
             fetchImpl: async () => new Response(Buffer.alloc(4000)) });
-        delete process.env.MEDIA_SHIELD; delete process.env.MEDIA_SHIELD_HOST;
         assert.strictEqual(r.purged, 3);
         assert.deepStrictEqual((await today()).cache_refresh, [3, 12000], 'three slices, their bytes');
-        console.log('✅ the shield\'s cache refresh counts each slice it fetched again');
+        // A slice the cache does not hold is not fetched again, so nothing is counted for it; one that came in while
+        // the object changed is refreshed by the later pass and counted then. The question itself reads no B2 byte.
+        const asked = new Map();
+        const some = await shield.purge({ provider: 'b2', key: 'vods/b.webm', size: 25 * 1024 * 1024, settleMs: 1,
+            presign: async () => `https://${shield.B2_UPSTREAM_HOST}/b2-bucket/vods/b.webm?X-Amz-Signature=x`,
+            fetchImpl: async (u, opts) => {
+                const slice = Math.floor(Number(/bytes=(\d+)-/.exec(opts.headers.Range)[1]) / shield.SLICE_BYTES);
+                if (opts.method === 'HEAD') {
+                    asked.set(slice, (asked.get(slice) || 0) + 1);
+                    // slice 1 is cached, slice 0 never; slice 2 was on its way in and is cached when asked again
+                    const h = slice === 1 || (slice === 2 && asked.get(2) > 1) ? 'HIT' : 'MISS';
+                    return new Response(null, { headers: { 'X-Shield-Held': h } });
+                }
+                return new Response(Buffer.alloc(4000));
+            } });
+        assert.deepStrictEqual([some.purged, some.absent], [1, 2]);
+        assert.deepStrictEqual((await today()).cache_refresh, [4, 16000], 'only the held slice was fetched again');
+        assert.strictEqual(await some.settled, 1);
+        assert.deepStrictEqual((await today()).cache_refresh, [5, 20000], 'the slice refreshed later counts too');
+        delete process.env.MEDIA_SHIELD; delete process.env.MEDIA_SHIELD_HOST;
+        console.log('✅ the shield\'s cache refresh counts each slice it fetched again, and none it did not');
 
         // ── 3. Written once, kept on failure, on the day it was read ──
         const before = await today();
