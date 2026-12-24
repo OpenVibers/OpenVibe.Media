@@ -23,7 +23,7 @@ const translated = () => ({
     const transcript = {
         translation: async (objectId, language, principal, options) => {
             calls.push({ objectId, language, principal, options });
-            if (noTrack) throw Object.assign(new Error('Transcript not found'), { status: 404, code: 'resource.not_found' });
+            if (noTrack) throw Object.assign(new Error('Transcript not found'), { status: 404, code: 'resource.not_found', trackMissing: true });
             return translated();
         },
     };
@@ -99,13 +99,18 @@ const translated = () => ({
     await assert.rejects(() => unavailable.run({ object_id: OBJECT_ID, language: 'es' }, { actor: OWNER }),
         (err) => err.status === 503 && err.mcpMessage === 'Translated captions are unavailable');
 
-    for (const [status, expectedStatus, message] of [
-        // The caller owns the object, so the read's 404 is a missing track, never "Media object not found".
-        [400, 400, 'Invalid tool arguments'], [404, 404, 'No translated captions are stored for this media in that language yet'],
-        [503, 503, 'Translated captions are unavailable'], [418, 503, 'Translated captions are unavailable'],
+    const NO_TRACK = 'No translated captions are stored for this media in that language yet';
+    for (const [thrown, expectedStatus, message] of [
+        [{ status: 400 }, 400, 'Invalid tool arguments'],
+        // Only the service's own authorized track miss is a missing track. A plain 404 is the service refusing the
+        // object (sandbox, private, hidden, a denied source) even though the raw row names this caller as its owner:
+        // that must read exactly like an absent id.
+        [{ status: 404, trackMissing: true }, 404, NO_TRACK],
+        [{ status: 404 }, 404, 'Media object not found'], [{ status: 404, trackMissing: 'yes' }, 404, 'Media object not found'],
+        [{ status: 503 }, 503, 'Translated captions are unavailable'], [{ status: 418 }, 503, 'Translated captions are unavailable'],
     ]) {
         const failing = createTranscriptTranslateTool({ transcript: { translation: async () => {
-            throw Object.assign(new Error('upstream'), { status });
+            throw Object.assign(new Error('upstream'), thrown);
         } }, objects });
         await assert.rejects(() => failing.run({ object_id: OBJECT_ID, language: 'es' }, { actor: OWNER }),
             (err) => err.status === expectedStatus && err.mcpMessage === message);
@@ -114,21 +119,21 @@ const translated = () => ({
     // The object stopped being the caller's while the read answered 404: that is still a missing object.
     let movedAway = false;
     const movedTool = createTranscriptTranslateTool({
-        transcript: { translation: async () => { movedAway = true; throw Object.assign(new Error('gone'), { status: 404 }); } },
+        transcript: { translation: async () => { movedAway = true; throw Object.assign(new Error('gone'), { status: 404, trackMissing: true }); } },
         objects: { getObject: async () => ({ id: OBJECT_ID, owner_subject: movedAway ? OTHER : OWNER, lifecycle_status: 'ready' }) },
     });
     await assert.rejects(() => movedTool.run({ object_id: OBJECT_ID, language: 'es' }, { actor: OWNER }),
         (err) => err.status === 404 && err.mcpMessage === 'Media object not found');
-    // Built without an object model nothing confirms ownership, so a 404 read is never called the caller's missing track.
+    // Built without an object model, a plain 404 read is never called the caller's missing track.
     const unchecked = createTranscriptTranslateTool({
         transcript: { translation: async () => { throw Object.assign(new Error('none'), { status: 404 }); } },
     });
     await assert.rejects(() => unchecked.run({ object_id: OBJECT_ID, language: 'es' }, { actor: OTHER }),
         (err) => err.status === 404 && err.mcpMessage === 'Media object not found');
-    // The owner recheck after a 404 read failing operationally stays retryable.
+    // The owner recheck after a track miss failing operationally stays retryable.
     let lookups = 0;
     const recheckDown = createTranscriptTranslateTool({
-        transcript: { translation: async () => { throw Object.assign(new Error('none'), { status: 404 }); } },
+        transcript: { translation: async () => { throw Object.assign(new Error('none'), { status: 404, trackMissing: true }); } },
         objects: { getObject: async () => {
             if (++lookups > 1) throw new Error('database unavailable');
             return { id: OBJECT_ID, owner_subject: OWNER, lifecycle_status: 'ready' };

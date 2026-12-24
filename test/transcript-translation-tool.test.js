@@ -60,33 +60,25 @@ const doc = {
     await assert.rejects(
         failing(withStatus(404)).run({ object_id: OBJECT_ID, lang: 'es' }, { actor: OWNER }),
         (err) => err.status === 404 && err.mcpMessage === 'Media object not found');
-    // The twin of media.transcript.translate: a 404 on media the caller currently owns is a missing track, never
-    // "Media object not found"; a stranger, an object that left the caller, and a hidden one stay "not found", and a
-    // failed ownership check stays a retryable 503.
+    // The twin of media.transcript.translate: only the service's own track-miss result (decided after it authorized
+    // the caller to the object and its source plan) is a missing track. A plain service 404 stays "Media object not
+    // found" even when the raw row is a ready object naming the caller as owner (a sandbox object, a denied source),
+    // so the answer never shows that an object the caller may not read exists.
     {
-        const OTHER = 'usr_01ARZ3NDEKTSV4RRFFQ69G5FAW';
-        let row = { id: OBJECT_ID, owner_subject: OWNER, lifecycle_status: 'ready' };
-        const owned = (objects) => createTranscriptTranslationTool({
-            transcript: { translation: async () => { throw withStatus(404); } }, objects,
-        });
-        const live = { getObject: async (id) => (id === OBJECT_ID ? row : null) };
         const NO_TRACK = 'No translated captions are stored for this media in that language yet';
-        await assert.rejects(owned(live).run({ object_id: OBJECT_ID, lang: 'es' }, { actor: OWNER }),
+        const trackMiss = Object.assign(withStatus(404), { trackMissing: true });
+        await assert.rejects(failing(trackMiss).run({ object_id: OBJECT_ID, lang: 'es' }, { actor: OWNER }),
             (err) => err.status === 404 && err.mcpMessage === NO_TRACK,
-            'the owner of a media object with no stored track is told the track is missing, not the media');
-        await assert.rejects(owned(live).run({ object_id: OBJECT_ID, lang: 'es' }, { actor: OTHER }),
+            'an authorized caller whose media has no stored track is told the track is missing, not the media');
+        const rawOwner = { getObject: async () => ({ id: OBJECT_ID, owner_subject: OWNER, lifecycle_status: 'ready' }) };
+        const refused = createTranscriptTranslationTool({
+            transcript: { translation: async () => { throw withStatus(404); } }, objects: rawOwner,
+        });
+        await assert.rejects(refused.run({ object_id: OBJECT_ID, lang: 'es' }, { actor: OWNER }),
+            (err) => err.status === 404 && err.mcpMessage === 'Media object not found',
+            'a service refusal is never reinterpreted through a raw owner lookup');
+        await assert.rejects(failing(Object.assign(withStatus(404), { trackMissing: 1 })).run({ object_id: OBJECT_ID, lang: 'es' }, { actor: OWNER }),
             (err) => err.status === 404 && err.mcpMessage === 'Media object not found');
-        for (const changed of [{ owner_subject: OTHER }, { lifecycle_status: 'deleted' }, { review_status: 'hidden' }]) {
-            row = { id: OBJECT_ID, owner_subject: OWNER, lifecycle_status: 'ready', ...changed };
-            await assert.rejects(owned(live).run({ object_id: OBJECT_ID, lang: 'es' }, { actor: OWNER }),
-                (err) => err.status === 404 && err.mcpMessage === 'Media object not found');
-        }
-        row = null;
-        await assert.rejects(owned(live).run({ object_id: OBJECT_ID, lang: 'es' }, { actor: OWNER }),
-            (err) => err.status === 404 && err.mcpMessage === 'Media object not found');
-        await assert.rejects(owned({ getObject: async () => { throw new Error('database unavailable'); } })
-            .run({ object_id: OBJECT_ID, lang: 'es' }, { actor: OWNER }),
-        (err) => err.status === 503 && err.mcpMessage === 'Verified broadcast data is unavailable');
     }
     await assert.rejects(
         failing(withStatus(400)).run({ object_id: OBJECT_ID, lang: 'es' }, { actor: OWNER }),
