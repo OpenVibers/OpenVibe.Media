@@ -502,7 +502,8 @@ function unavailableText(kind, reason) {
  * available), offers no player or download, carries no video metadata and is noindex. Without it
  * (callers that vouch for the bytes themselves) the player is rendered.
  */
-function renderWatchPage(kind, record, readiness = null, captionLangs = null) {
+/** opts.train: false when the uploader said no to AI training (robots meta noai, noimageai; server/ai-training.js). */
+function renderWatchPage(kind, record, readiness = null, captionLangs = null, { train = true } = {}) {
     const isVod = kind === 'vod';
     const id = record.id;
     const self = `${config.publicUrl}/${isVod ? 'v' : 'c'}/${id}`;
@@ -623,6 +624,7 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null) {
     // Structured data and the AI summary describe public items only; unlisted and private pages carry none.
     const described = playable && (record.visibility || (record.is_public ? 'public' : 'private')) === 'public' && (ai || !!ownerUrl);
     return pageFrame.page({
+        ...(train === false ? { train: false } : {}),
         seo: {
             title: `${title} — ${SITE_NAME}`, description, canonical, robots,
             image: thumb || undefined, ogType: playable ? 'video.other' : 'website',
