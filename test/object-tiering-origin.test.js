@@ -107,8 +107,38 @@ const crypto = require('crypto');
     await origin.flush();
     assert.deepStrictEqual(await db.all('SELECT provider, misses, bytes FROM media_object_origin_hourly WHERE object_id = ?', [served.id]),
         [{ provider: 'local', misses: 2, bytes: 4096 + 100 }], 'two GETs; a HEAD sends no bytes and is not counted');
-    server.close();
     console.log('✅ GET /o/:id served from the local copy: 2 misses, 4196 bytes asked; HEAD not counted');
+
+    // The presigned redirect to a B2 copy is a miss too, and keeps main's AI-training header (server/ai-training.js):
+    // an uploader who said no gets noai, noimageai on the 302 as on the bytes.
+    const router = require('../server/placement/router');
+    const aiTraining = require('../server/ai-training');
+    const real = { route: router.route, mayTrain: aiTraining.mayTrain, ownersOfObject: aiTraining.ownersOfObject };
+    const remote = await addObject();
+    const signedUrl = 'https://b2.invalid/bucket/obj?X-Amz-Signature=test';
+    router.route = async () => ({ provider: 'b2', url: signedUrl, candidates: [{ provider: 'b2', key: `live/${remote.id}` }] });
+    aiTraining.ownersOfObject = async () => ['usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2A1'];
+    aiTraining.mayTrain = async () => false;
+    const redirected = await new Promise((resolve, reject) => {
+        http.get(`${base}/o/${remote.id}`, { headers: { Range: 'bytes=0-99' } }, (res) => { res.resume(); resolve(res); }).on('error', reject);
+    });
+    Object.assign(router, { route: real.route });
+    Object.assign(aiTraining, { mayTrain: real.mayTrain, ownersOfObject: real.ownersOfObject });
+    assert.strictEqual(redirected.statusCode, 302);
+    assert.strictEqual(redirected.headers.location, signedUrl);
+    assert.strictEqual(redirected.headers['x-robots-tag'], aiTraining.robots('noindex', false), 'the redirect says no to AI training');
+    assert.match(redirected.headers['x-robots-tag'], /noai/);
+    await origin.flush();
+    assert.deepStrictEqual(await db.all('SELECT provider, misses, bytes FROM media_object_origin_hourly WHERE object_id = ?', [remote.id]),
+        [{ provider: 'b2', misses: 1, bytes: 100 }], 'the B2 redirect is one miss of the 100 bytes asked');
+    server.close();
+    console.log('✅ GET /o/:id redirected to B2: 1 miss, 100 bytes asked, with the uploader\'s noai header');
+
+    // The origin table is a migration of its own number: main took 0049 to 0053 (the SDK refuses two with one number).
+    const numbers = fs.readdirSync(path.join(__dirname, '../migrations')).filter((f) => /^\d{4}_.*\.sql$/.test(f)).map((f) => f.slice(0, 4));
+    assert.deepStrictEqual(numbers.filter((n, i) => numbers.indexOf(n) !== i), [], 'no two migrations share a number');
+    assert.ok(fs.existsSync(path.join(__dirname, '../migrations/0054_object_origin_hourly.sql')), 'the origin counts are migration 0054');
+    console.log('✅ media_object_origin_hourly is migration 0054, no number shared');
 
     // ── 4. Candidates: viewers alone by default; with the rule on, also measured misses and origin cost ──
     const fromB2 = await addObject();          // B2 origin reads
