@@ -3,12 +3,15 @@
 // again is none; an edit from an old version is a conflict), GET /versions, DELETE (for good, renders too), the list of
 // sounds made from my own moments (?made_from=me, without who made them), and /withdraw by the owner of a quoted moment:
 // the sound stops playing at once, a signed address handed out before stops too, a restored source brings nothing back,
-// and a render that was running when it was taken back saves no file. Skipped without ffmpeg.
+// and a render that was running when it was taken back saves no file. Two sounds of the same edit share one render: when
+// one is deleted or taken back the other renders again on its next read; every new encode counts against the day's
+// allowance; DELETE takes the delete verb; a browser's preflight allows PATCH. Skipped without ffmpeg.
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const http = require('http');
+const crypto = require('crypto');
 const { spawnSync } = require('child_process');
 
 (async () => {
@@ -29,6 +32,13 @@ const { spawnSync } = require('child_process');
 
     const db = require('../server/db/database');
     await db.upsertApp({ app_id: 'live', api_key: 'live-key' });
+    await db.run('UPDATE apps SET allowed_origins = ? WHERE app_id = ?', [JSON.stringify(['https://openvibe.live']), 'live']);
+    const auth = require('../server/auth');
+    const { serviceAuth } = require('openvibe-contracts');
+    const keys = crypto.generateKeyPairSync('rsa', { modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+    auth._setNetworkPublicKeyForTests(keys.publicKey);
+    const svc = (cap) => serviceAuth.signServiceToken({ iss: 'https://openvibe.network', sub: 'svc:live', actor_type: 'service', aud: ['openvibe.media'], cap, ns: ['live'],
+        iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 300, jti: `tok_${crypto.randomBytes(6).toString('hex')}` }, keys.privateKey);
     require('../server/events').init({ eventsUrl: stubUrl, clientSecret: 's', networkUrl: stubUrl, intervalMs: 60000 });
     const model = require('../server/objects/model');
     const queue = require('../server/jobs/queue');
@@ -37,15 +47,16 @@ const { spawnSync } = require('child_process');
     const express = require('express');
     const app = express();
     app.use(express.json());
+    app.options('/api/v2/:app/*', auth.tenantPreflight);   // as server/index.js
     app.use('/api/v2/:app/sounds', require('../server/sounds/routes'));
     app.use('/o', require('../server/objects/routes').publicRouter);
     app.use(require('../server/sounds/routes').publicRouter);
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const api = `http://127.0.0.1:${server.address().port}`;
-    const call = async (method, p, { body, key, user = 5 } = {}) => {
+    const call = async (method, p, { body, key, user = 5, bearer = 'live-key' } = {}) => {
         const res = await fetch(api + p, { method, redirect: 'manual', body: body === undefined ? undefined : JSON.stringify(body),
-            headers: { authorization: 'Bearer live-key', 'content-type': 'application/json', 'x-ov-user-id': String(user), ...(key && { 'idempotency-key': key }) } });
+            headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/json', 'x-ov-user-id': String(user), ...(key && { 'idempotency-key': key }) } });
         return { status: res.status, headers: res.headers, body: await res.json().catch(() => null) };
     };
     const anon = async (url) => { const res = await fetch(url.startsWith('http') ? url.replace('https://media.test', api) : api + url, { redirect: 'manual' }); return { status: res.status, location: res.headers.get('location') }; };
@@ -61,9 +72,9 @@ const { spawnSync } = require('child_process');
     const mine = await mk('mine.m4a', 5, 'unlisted');     // the maker's own recording
     const hers = await mk('hers.m4a', 6, 'public');       // user 6's, quoted by the maker
     const recipe = (to) => ({ v: 1, parts: [{ src: mine, from_ms: 0, to_ms: 2000 }, { src: hers, from_ms: 1000, to_ms: to }] });
-    const ready = async (id) => {
+    const ready = async (id, user = 5) => {
         let s = null;
-        assert.ok(await waitFor(async () => { s = (await call('GET', `/api/v2/live/sounds/${id}`)).body.sound; return s.status !== 'rendering'; }), 'the render finishes');
+        assert.ok(await waitFor(async () => { s = (await call('GET', `/api/v2/live/sounds/${id}`, { user })).body.sound; return s.status !== 'rendering'; }), 'the render finishes');
         return s;
     };
     const versionsOf = async (id) => (await call('GET', `/api/v2/live/sounds/${id}/versions`)).body.versions.map((v) => [v.version, v.head, v.duration_ms]);
@@ -150,6 +161,54 @@ const { spawnSync } = require('child_process');
     'a restored source brings back neither the sounds nor their renders');
     assert.strictEqual((await anon(`/s/${quiet.body.sound.id}/audio`)).status, 404, 'private stays private');
 
+    // ── The same edit twice is one render; deleting one sound takes that file, and the other renders again when it is next
+    //    played, with nobody editing or downloading it ──
+    const twin = { v: 1, parts: [{ src: hers, from_ms: 500, to_ms: 3000 }] };
+    const twinA = (await call('POST', '/api/v2/live/sounds', { user: 7, key: 'k-twin-a', body: { visibility: 'unlisted', recipe: twin } })).body.sound;
+    const shared = await ready(twinA.id, 7);
+    const twinB = await call('POST', '/api/v2/live/sounds', { user: 7, key: 'k-twin-b', body: { visibility: 'unlisted', recipe: twin } });
+    assert.deepStrictEqual([twinB.body.deduped, twinB.body.sound.media_id], [true, shared.media_id], 'one render for both');
+    assert.strictEqual((await call('DELETE', `/api/v2/live/sounds/${twinA.id}`, { user: 7 })).status, 204);
+    assert.strictEqual((await model.getObject(shared.media_id)).lifecycle_status, 'deleted', 'the shared file goes with the deleted sound');
+    const replayA = await anon(`/s/${twinB.body.sound.id}/audio`);
+    assert.strictEqual(replayA.status, 503, 'the survivor is being made again');
+    const again = await db.get("SELECT id FROM media_jobs WHERE job_type = 'sound.render' AND params::text LIKE ?", [`%${twinB.body.sound.id}%`]);
+    assert.ok(again, 'its public read alone started the render again');
+    assert.ok(await waitFor(async () => (await queue.get(again.id)).status === 'succeeded'), JSON.stringify(queue.jobPublic(await queue.get(again.id))));
+    const replayed = await anon(`/s/${twinB.body.sound.id}/audio`);
+    assert.strictEqual(replayed.status, 302, 'and then it plays');
+    const survivor = (await call('GET', `/api/v2/live/sounds/${twinB.body.sound.id}`, { user: 7 })).body.sound;
+    assert.strictEqual(survivor.status, 'ready');
+    assert.notStrictEqual(survivor.media_id, shared.media_id, 'from a new file');
+    assert.ok(replayed.location.includes(`/o/${survivor.media_id}?`));
+    assert.strictEqual((await model.getObject(shared.media_id)).lifecycle_status, 'deleted', 'the deleted sound\'s file stays deleted');
+
+    // ── Every new encode counts against the day's allowance, a retry of a cache row whose render is gone too ──
+    const owner7 = (await db.get('SELECT owner_subject FROM media_sounds WHERE id = ?', [survivor.id])).owner_subject;
+    await model.softDelete(await model.getObject(survivor.media_id));
+    await db.run('INSERT INTO media_sound_renders (app_id, owner_subject, render_key, format, duration_ms) VALUES (?, ?, ?, ?, ?)', ['live', owner7, 'f'.repeat(64), 'm4a', 4 * 3600 * 1000]);
+    const over = await call('GET', `/api/v2/live/sounds/${survivor.id}/download`, { user: 7 });
+    assert.deepStrictEqual([over.status, over.body && over.body.code], [429, 'media.sound.daily_limit'], `a retry past the day's allowance is refused: ${JSON.stringify(over.body)}`);
+    const waiting = await fetch(`${api}/s/${survivor.id}/audio`, { redirect: 'manual' });
+    assert.deepStrictEqual([waiting.status, (await waiting.json()).code, Number(waiting.headers.get('retry-after')) >= 1], [503, 'media.sound.daily_limit', true], 'a read waits for the allowance too');
+    await db.run('DELETE FROM media_sound_renders WHERE render_key = ?', ['f'.repeat(64)]);
+    const within = await call('GET', `/api/v2/live/sounds/${survivor.id}/download`, { user: 7 });
+    assert.strictEqual(within.status, 202, `within it, the retry starts: ${JSON.stringify(within.body)}`);
+    assert.ok(await waitFor(async () => (await queue.get(within.body.job.id)).status === 'succeeded'), 'the retry renders');
+
+    // ── DELETE takes the delete verb (media.object.delete), not transform ──
+    const transformOnly = await call('DELETE', `/api/v2/live/sounds/${survivor.id}`, { user: 7, bearer: svc(['media.derivative.create']) });
+    assert.deepStrictEqual([transformOnly.status, transformOnly.body && transformOnly.body.code], [403, 'capability.denied'], 'transform alone may not delete');
+    assert.strictEqual((await call('GET', `/api/v2/live/sounds/${survivor.id}`, { user: 7, bearer: svc(['media.object.read']) })).body.sound.status, 'ready', 'and nothing was deleted');
+    assert.strictEqual((await call('DELETE', `/api/v2/live/sounds/${survivor.id}`, { user: 7, bearer: svc(['media.object.delete']) })).status, 204, 'the delete verb deletes');
+
+    // ── A browser from an allowed origin may PATCH: the tenant preflight names it ──
+    const pre = await fetch(`${api}/api/v2/live/sounds/${snd}`, { method: 'OPTIONS', headers: { origin: 'https://openvibe.live', 'access-control-request-method': 'PATCH' } });
+    assert.strictEqual(pre.status, 204);
+    assert.strictEqual(pre.headers.get('access-control-allow-origin'), 'https://openvibe.live');
+    assert.ok((pre.headers.get('access-control-allow-methods') || '').split(/,\s*/).includes('PATCH'), pre.headers.get('access-control-allow-methods'));
+    assert.strictEqual(auth.TENANT_CORS_METHODS, 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+
     // ── Taken back while its render runs: the job saves no file ──
     const original = render.render;
     let withdrawDuring = null;
@@ -161,6 +220,20 @@ const { spawnSync } = require('child_process');
     const lateJob = await queue.get(late.body.sound.job_id);
     assert.deepStrictEqual([lateJob.status, withdrawDuring], ['failed', null], `it was taken back mid-render and failed: ${lateJob.status}`);
     assert.strictEqual((await db.all("SELECT id FROM media_objects WHERE kind = 'asset' AND lifecycle_status = 'ready' AND metadata LIKE ?", [`%${lateId}%`])).length, 0, 'and saved no file');
+
+    // ── A job two sounds share fails when one is taken back mid-render; the other renders again on its next read ──
+    const pair = { v: 1, parts: [{ src: hers, from_ms: 200, to_ms: 2600 }] };
+    const first = (await call('POST', '/api/v2/live/sounds', { key: 'k-pair-a', body: { recipe: pair } })).body.sound;
+    let second = null;
+    withdrawDuring = async () => {
+        second = await call('POST', '/api/v2/live/sounds', { key: 'k-pair-b', body: { recipe: pair } });
+        assert.strictEqual((await call('POST', `/api/v2/live/sounds/${first.id}/withdraw`, { user: 6 })).status, 200);
+    };
+    assert.ok(await waitFor(async () => ['failed', 'succeeded'].includes((await queue.get(first.job_id)).status)), 'the shared job ends');
+    assert.deepStrictEqual([second.body.deduped, second.body.sound.job_id, (await queue.get(first.job_id)).status], [true, first.job_id, 'failed'], 'the second sound joined the job that failed');
+    const rejoined = await ready(second.body.sound.id);
+    assert.strictEqual(rejoined.status, 'ready', `its read rendered it again: ${JSON.stringify(rejoined)}`);
+    assert.notStrictEqual(rejoined.job_id, first.job_id);
     render.render = original;
 
     worker.stop();

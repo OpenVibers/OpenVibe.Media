@@ -47,6 +47,7 @@ const QUEUE = { minute: 10, hour: 200 };      // the jobs API's own limit: a ren
 
 const transform = tenantAuth({ verb: 'transform', project: true });
 const read = tenantAuth({ verb: 'read', project: true });
+const remove = tenantAuth({ verb: 'delete', project: true });
 
 function problem(res, status, code, detail, extra) {
     return http.sendProblem(res, status, code, { detail, extra });
@@ -86,13 +87,13 @@ async function headRecipe(sound) {
 /** The playback render of the sound's head version as its sources are now: { recipe, key, row, object } (row/object may be null). */
 async function playback(sound) {
     const recipe = await headRecipe(sound);
-    const { generations, unavailable } = await jobs.loadSources(sound.app_id, recipe);
+    const { objects, generations, unavailable } = await jobs.loadSources(sound.app_id, recipe);
     if (unavailable.length) return { recipe, key: null, row: null, object: null };
     const key = recipes.renderKey(recipe, generations, recipes.PLAYBACK_FORMAT);
     const row = await db.get('SELECT * FROM media_sound_renders WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?',
         [sound.app_id, sound.owner_subject, key, recipes.PLAYBACK_FORMAT]);
     const object = row && row.object_id ? await model.getObject(row.object_id) : null;
-    return { recipe, key, row, object: object && object.lifecycle_status === 'ready' ? object : null };
+    return { recipe, key, row, object: object && object.lifecycle_status === 'ready' ? object : null, stored: object, objects, generations };
 }
 
 async function view(sound) {
@@ -113,11 +114,15 @@ async function view(sound) {
     };
 }
 
-/** Audio rendered today (UTC) for this maker, against the day's allowance: throws 429 media.sound.daily_limit past it. */
-async function checkDaily(appId, owner, addMs, allOwn) {
+/**
+ * Audio rendered today (UTC) for this maker, against the day's allowance: throws 429 media.sound.daily_limit past it.
+ * The render about to start (its key and format) is left out of the sum: a retry rewrites that cache row as today's.
+ */
+async function checkDaily(appId, owner, addMs, allOwn, { key, format }) {
     const now = new Date();
-    const used = Number((await db.get('SELECT COALESCE(SUM(duration_ms), 0) AS n FROM media_sound_renders WHERE app_id = ? AND owner_subject = ? AND created_at >= ?',
-        [appId, owner, `${now.toISOString().slice(0, 10)} 00:00:00`])).n);
+    const used = Number((await db.get(`SELECT COALESCE(SUM(duration_ms), 0) AS n FROM media_sound_renders
+        WHERE app_id = ? AND owner_subject = ? AND created_at >= ? AND NOT (render_key = ? AND format = ?)`,
+    [appId, owner, `${now.toISOString().slice(0, 10)} 00:00:00`, key, format])).n);
     const allowance = allOwn ? DAILY_OWN_MS : DAILY_MS;
     if (used + addMs <= allowance) return;
     const midnight = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
@@ -172,14 +177,57 @@ async function addVersion(soundId, version, recipe, objects, createdBy) {
     }
 }
 
-/** The m4a playback render of a recipe for this maker: from the cache, or a job (within the day's allowance). In a transaction. */
+/**
+ * The m4a playback render of a recipe for this maker: from the cache, or a job. Every new encode (a first render, or a
+ * retry of a cache row whose render is gone) is within the day's allowance. In a transaction.
+ */
 async function startPlayback(sound, version, recipe, chk, maker) {
     const key = recipes.renderKey(recipe, chk.generations, recipes.PLAYBACK_FORMAT);
-    const cached = await db.get('SELECT 1 AS hit FROM media_sound_renders WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?',
-        [sound.app_id, sound.owner_subject, key, recipes.PLAYBACK_FORMAT]);
-    if (!cached) await checkDaily(sound.app_id, sound.owner_subject, chk.durationMs, chk.allOwn);
+    const format = recipes.PLAYBACK_FORMAT;
     return await jobs.ensureRender({ appId: sound.app_id, owner: sound.owner_subject, ownerUserId: sound.owner_user_id, soundId: sound.id, version, recipe,
-        key, format: recipes.PLAYBACK_FORMAT, createdBy: maker.owner });
+        key, format, createdBy: maker.owner, admit: () => checkDaily(sound.app_id, sound.owner_subject, chk.durationMs, chk.allOwn, { key, format }) });
+}
+
+/**
+ * Is the playback render of an active sound gone for good, with nothing making it? A render shared with another sound of
+ * the same maker (the same edit is one render) goes when that sound is deleted or taken back, and a job shared with it
+ * fails when that sound goes mid-render; a source's new generation has no render yet. A job that failed for this very
+ * sound stays failed (an edit or a download asks again), and a render being restored is left to come back.
+ */
+async function playbackLost(sound, pb) {
+    if (!pb.key || pb.object) return false;
+    if (!pb.row) return true;
+    if (pb.row.object_id) return !pb.stored || pb.stored.lifecycle_status === 'deleted';
+    const job = pb.row.job_id ? await queue.get(pb.row.job_id) : null;
+    if (!job) return true;
+    if (queue.ACTIVE.includes(job.status)) return false;
+    return queue.jobPublic(job).params.sound_id !== sound.id;
+}
+
+/**
+ * A read of an active sound makes its playback render again when it is lost (playbackLost), within the maker's day's
+ * allowance, so a sound nobody edits or downloads still plays. Never in a restore drill (it writes nothing).
+ * → { started } or { limited: the 429 problem } or {}.
+ */
+async function renderOnRead(sound) {
+    if (sound.status !== 'active' || require('../drill').enabled) return {};
+    if (!await playbackLost(sound, await playback(sound))) return {};
+    const maker = { owner: sound.owner_subject, userId: sound.owner_user_id };
+    try {
+        return await db.getDb().tx(async () => {
+            const cur = await db.get('SELECT * FROM media_sounds WHERE id = ? AND app_id = ? FOR SHARE', [sound.id, sound.app_id]);
+            if (!cur || cur.status !== 'active') return {};
+            const pb = await playback(cur);
+            if (!await playbackLost(cur, pb)) return {};
+            const { duration_ms: durationMs } = recipes.timeline(pb.recipe);
+            const allOwn = Object.values(pb.objects).every((o) => ownsObject(maker, o));
+            await startPlayback(cur, cur.head_version, pb.recipe, { generations: pb.generations, durationMs, allOwn }, maker);
+            return { started: true };
+        });
+    } catch (err) {
+        if (err instanceof recipes.SoundError && err.code === 'media.sound.daily_limit') return { limited: err };
+        throw err;
+    }
 }
 
 /** The caller's own objects quoted by sounds (any version), as SQL over inputs `i` joined to objects `o`. */
@@ -259,7 +307,9 @@ router.get('/:snd', read, limits('media.sound.read'), async (req, res) => {
         const maker = makerOf(req);
         if (!maker) return problem(res, 400, 'media.sound.invalid', 'X-OV-Subject must be a user subject');
         const sound = await loadSound(req, res, maker);
-        if (sound) res.json({ sound: await view(sound) });
+        if (!sound) return;
+        if ((await renderOnRead(sound)).started) require('../jobs/worker').kick();
+        res.json({ sound: await view(sound) });
     } catch (err) { sendError(res, err); }
 });
 
@@ -336,7 +386,7 @@ router.patch('/:snd', transform, limits('media.sound.update', QUEUE), async (req
     } catch (err) { sendError(res, err); }
 });
 
-router.delete('/:snd', transform, limits('media.sound.update', QUEUE), async (req, res) => {
+router.delete('/:snd', remove, limits('media.sound.update', QUEUE), async (req, res) => {
     try {
         const maker = makerOf(req);
         if (!maker) return problem(res, 400, 'media.sound.invalid', 'X-OV-Subject must be a user subject');
@@ -408,9 +458,9 @@ router.get('/:snd/download', transform, limits('media.sound.download', QUEUE), a
                 await db.run('UPDATE media_sound_renders SET last_read_at = ov_now() WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?', [sound.app_id, sound.owner_subject, key, format]);
                 return { object: obj };
             }
-            if (!row) await checkDaily(sound.app_id, sound.owner_subject, recipes.timeline(recipe).duration_ms, Object.values(objects).every((o) => ownsObject(maker, o)));
             return await jobs.ensureRender({ appId: sound.app_id, owner: sound.owner_subject, ownerUserId: sound.owner_user_id, soundId: sound.id,
-                version: sound.head_version, recipe, key, format, createdBy: maker.owner });
+                version: sound.head_version, recipe, key, format, createdBy: maker.owner,
+                admit: () => checkDaily(sound.app_id, sound.owner_subject, recipes.timeline(recipe).duration_ms, Object.values(objects).every((o) => ownsObject(maker, o)), { key, format }) });
         });
         if (out.object) return res.redirect(302, signing.signedDownloadUrl(out.object.id).url);
         require('../jobs/worker').kick();
@@ -436,6 +486,12 @@ publicRouter.get('/s/:snd/audio', limits('media.sound.audio', { minute: 120, hou
         for (const src of new Set(recipe.parts.map((p) => p.src))) {
             const obj = await model.getObject(src);
             if (!obj || obj.app_id !== sound.app_id || !await access.allow({ object: obj, principal })) return missing();
+        }
+        const again = await renderOnRead(sound);
+        if (again.started) require('../jobs/worker').kick();
+        if (again.limited) {
+            return res.status(503).set('Retry-After', String(again.limited.retryAfterS)).set('Cache-Control', 'no-store')
+                .json({ error: 'The sound is waiting for its maker\'s daily allowance', code: 'media.sound.daily_limit' });
         }
         const { key, object } = await playback(sound);
         if (!object) return res.status(503).set('Retry-After', '5').set('Cache-Control', 'no-store').json({ error: 'The sound is still being made', code: 'media.sound.rendering' });

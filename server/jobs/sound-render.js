@@ -49,9 +49,11 @@ function commentFor(recipe) {
 
 /**
  * The cached render of this key and format, or a job making it. Inside the caller's transaction.
+ * `admit` (async) runs only when a new encode starts — a first render or a retry of a cache row whose render is gone
+ * or whose job ended — and throws to refuse it (the day's allowance).
  * → { row, job, deduped }: deduped when a finished render or a running job answers it (no second encode).
  */
-async function ensureRender({ appId, owner, ownerUserId, soundId, version, recipe, key, format, createdBy }) {
+async function ensureRender({ appId, owner, ownerUserId, soundId, version, recipe, key, format, createdBy, admit = null }) {
     const row = await db.get('SELECT * FROM media_sound_renders WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ? FOR UPDATE',
         [appId, owner, key, format]);
     if (row && row.object_id) {
@@ -63,6 +65,7 @@ async function ensureRender({ appId, owner, ownerUserId, soundId, version, recip
         if (job && queue.ACTIVE.includes(job.status)) return { row, job, deduped: true };
     }
     const { duration_ms: durationMs, cuts } = recipes.timeline(recipe);
+    if (admit) await admit();
     const made = await queue.enqueue({ appId, type: TYPE, params: { sound_id: soundId, version, format, render_key: key },
         dedupeActive: true, createdBy, ownerUserId: ownerUserId == null ? null : Number(ownerUserId) });
     await db.run(`INSERT INTO media_sound_renders (app_id, owner_subject, render_key, format, object_id, job_id, duration_ms, cuts)
