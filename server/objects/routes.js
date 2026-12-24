@@ -1248,18 +1248,45 @@ publicRouter.get('/:id/:rendition/:name', hlsRoute(async (req, res, h) => {
     if (!row) return res.status(404).json({ error: 'Not found' });
     return sendSegmentRow(req, res, h, row, rendition);
 }));
+/**
+ * Pass a remote copy's bytes on through Media (the client's Range forwarded), counted against B2's daily cap as they
+ * pass. → true once an answer is under way, false when this copy did not answer (try the next one).
+ */
+async function proxyRemote(req, res, provider, key, headers) {
+    const url = await require('../vod/vod-storage').presignGet(provider, key, 300, {}).catch(() => null);
+    if (!url) return false;
+    const range = /^bytes=\d*-\d*$/.test(String(req.headers.range || '')) ? String(req.headers.range) : null;
+    // 30 s for the copy to answer; the body then runs as long as the listener stays (a 4-hour WAV takes a while).
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 30_000);
+    res.on('close', () => ac.abort());
+    let up = null;
+    try { up = await fetch(url, { headers: range ? { Range: range } : {}, signal: ac.signal }); } catch { up = null; } finally { clearTimeout(timer); }
+    if (!up || !(up.status === 200 || up.status === 206) || !up.body) { await up?.body?.cancel().catch(() => {}); return false; }
+    const out = { ...headers, 'Cache-Control': 'private, no-store', 'Accept-Ranges': 'bytes' };
+    for (const h of ['content-length', 'content-range']) { const v = up.headers.get(h); if (v) out[h] = v; }
+    res.writeHead(up.status, out);
+    if (req.method === 'HEAD') { await up.body.cancel().catch(() => {}); res.end(); return true; }
+    const { Readable, pipeline } = require('stream');
+    pipeline(require('../placement/b2-reads').meter(provider, 'playback', Readable.fromWeb(up.body)), res, () => {});
+    return true;
+}
+
 publicRouter.get('/:id', async (req, res) => {
     // A restore drill (MEDIA_DRILL) serves no stored bytes, local or by a B2/R2 redirect.
     if (require('../drill').refuseBytes(res)) return;
     try {
         const obj = await model.getObject(String(req.params.id || ''));
         if (!obj) return res.status(404).json({ error: 'Not found' });
-        const signed = !!req.query.sig && signing.verifyDownload(obj.id, req.query.exp, req.query.sig);
+        const soundRender = require('../jobs/derive').isSoundRender(obj);
+        // A listener's link to a sound's render (/s/:snd/audio, purpose 'hear') opens that render and nothing else.
+        const listener = soundRender && !!req.query.sig && signing.verifyHear(obj.id, req.query.exp, req.query.sig);
+        const signed = (!!req.query.sig && signing.verifyDownload(obj.id, req.query.exp, req.query.sig)) || listener;
         const operator = !!req.query.sig && signing.verifyOperator(obj.id, req.query.exp, req.query.sig);
         // A pending review, a quarantine and a hidden sex-act object are indistinguishable from missing,
         // exactly like a private object. A signed read opens a sex-act object for its owner; a separate,
         // 60-second operator signature opens either hidden category for the review page (and is logged).
-        if (review.publicBlocked(obj, signed, operator)) return res.status(404).json({ error: 'Not found' });
+        if (review.publicBlocked(obj, signed && !listener, operator)) return res.status(404).json({ error: 'Not found' });
         // Private objects (and every developer-project sandbox object) are indistinguishable from
         // missing ones without a valid signature — checked before the lifecycle answers, or a 410
         // for a deleted private object would still say it existed.
@@ -1268,8 +1295,9 @@ publicRouter.get('/:id', async (req, res) => {
         if (obj.lifecycle_status === 'deleted') return res.status(410).json({ error: 'Gone' });
         if (obj.lifecycle_status !== 'ready') return res.status(404).json({ error: 'Not found' });
         // A sound's render is served only while its sources may still be quoted, checked on every read: a link signed
-        // before a source was made private, hidden, quarantined or deleted stops now, not when it expires.
-        if (!await require('../sounds/routes').renderServable(obj)) return res.status(404).json({ error: 'Not found' });
+        // before a source was made private, hidden, quarantined or deleted stops now, not when it expires. A listener's
+        // link is checked as a listener: it stops once the sound or a source is private, also by the maker.
+        if (soundRender && !await require('../sounds/routes').renderServable(obj, { listener })) return res.status(404).json({ error: 'Not found' });
 
         const mime = obj.mime_type || 'application/octet-stream';
         const md = model.parseJson(obj.metadata, {});
@@ -1329,6 +1357,13 @@ publicRouter.get('/:id', async (req, res) => {
             const provider = loc.provider;
             if (provider === 'local') {
                 if (fs.existsSync(loc.key)) return require('../public/routes').streamFileWithRange(req, res, loc.key, headers);
+                continue;
+            }
+            // A sound's render is rechecked on every read (above), so it is never handed out as a presigned remote URL,
+            // which would keep serving for its 5 minutes after a source is quarantined, hidden or made private: Media
+            // reads the remote copy itself and passes it on.
+            if (soundRender) {
+                if (await proxyRemote(req, res, provider, loc.key, headers)) return undefined;
                 continue;
             }
             // The origin shield (placement/shield.js): a public copy on a shielded provider is served by nginx through its

@@ -96,6 +96,9 @@ async function run(job, ctx) {
     const recipe = typeof v.body === 'string' ? JSON.parse(v.body) : v.body;
     const { objects, generations, unavailable } = await loadSources(job.app_id, recipe);
     if (unavailable.length) throw new JobError('not_ready', `A source is no longer ready: ${unavailable.join(', ')}`, { permanent: true });
+    // A source hidden, quarantined or held for review since the request is heard by nobody: no audio is made of it.
+    const unsafe = Object.values(objects).filter((o) => !require('../timelines/access').safe(o)).map((o) => o.id);
+    if (unsafe.length) throw new JobError('sound.source_unavailable', `A source may not be heard now: ${unsafe.join(', ')}`, { permanent: true });
     if (recipes.renderKey(recipe, generations, format) !== key) throw new JobError('sound.source_changed', 'A source changed since the request: ask again', { permanent: true });
 
     const inputs = {};

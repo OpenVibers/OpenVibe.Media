@@ -5,7 +5,7 @@ podcast". Media keeps the recipe, renders it on request and caches the file, so 
 and nothing is destroyed: the sources are only read.
 
 Code: `server/sounds/recipe.js` (validate, arithmetic, cache key), `server/sounds/render.js` (recipe → one ffmpeg
-graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/routes.js` (HTTP), `migrations/0052_sounds.sql`, `migrations/0053_sound_render_mark.sql`.
+graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/routes.js` (HTTP), `migrations/0054_sounds.sql`, `migrations/0055_sound_render_mark.sql`.
 
 ## The recipe (`media.sound-recipe@1`)
 
@@ -48,7 +48,10 @@ graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/route
 - A render is handed out only while its sources may still be quoted, on every path and every read: the objects API
   (`GET /api/v2/:app/objects/:id/download` answers 404 as the sounds download does) and the signed link itself
   (`GET /o/:id` answers 404 once its sound is gone or a source is not ready, hidden, quarantined, held for review or
-  made private to someone else than a person's sound's maker, before the link expires). The S3 surface never lists or
+  made private to someone else than a person's sound's maker, before the link expires). A listener's link (signed by
+  `/s/:snd/audio` for anyone but the maker, its own purpose `hear`) is checked as that listener: it also stops once the
+  sound or any source is private, also when the maker made it so. A copy of a render on B2/R2 is read by Media and passed
+  on, never handed out as a presigned remote URL that would outlive that check. The S3 surface never lists or
   serves a render (an access key reads by namespace alone). Nothing is made from it: it is no source of an MP4 copy, a
   timeline, another job or another sound (`derive.isSoundRender`), so no copy outlives that check. Its other formats
   come from the sounds download.
@@ -84,9 +87,9 @@ sound (`422 media.sound.subject_unknown`), and a lookup that fails is `503 media
 | Route | What |
 |---|---|
 | `POST /api/v2/:app/sounds` | `{ title?, visibility?, recipe }`, `Idempotency-Key` required → `202 { sound, deduped }`. The same key and body → `200` + `Idempotent-Replayed: true`; another body → `409 media.sound.idempotency_conflict`. |
-| `GET /api/v2/:app/sounds/:snd` | `{ sound }`: `status` is `rendering`, `ready`, `failed` or `deleted`; `media_id` is the m4a render once ready. A source re-cut or given new bytes since is a new render key: this read starts its render (charged to the maker), so `rendering` names the job that makes it; when it cannot start (the day used up, a full queue) the status is `failed` with that `error_code`. |
+| `GET /api/v2/:app/sounds/:snd` | `{ sound }`: `status` is `rendering`, `ready`, `failed` or `deleted`; `media_id` is the m4a render once ready. A source re-cut or given new bytes since is a new render key: this read starts its render (charged to the maker), so `rendering` names the job that makes it; when it cannot start (the day used up, a full queue) the status is `failed` with that `error_code`. A source hidden, quarantined or held for review starts nothing (nobody could hear it): `failed`, `media.sound.source_unavailable`. A queued render whose source is quarantined before it runs fails with the same code. |
 | `GET /api/v2/:app/sounds/:snd/download?format=` | `302` to a signed URL when that format is rendered, otherwise `202 { job }`. Every source is checked again first, as at create: one made private to someone else, hidden or quarantined since answers `404 media.sound.not_found`, cached or not. |
-| `GET /s/:snd` | The sound's page (the `url` of the answer): its player, length and cuts, for anyone who may hear it; `404` otherwise. |
+| `GET /s/:snd` | The sound's page (the `url` of the answer): its player, length and cuts, for anyone who may hear it; `404` otherwise. The person signed in to openvibe.media (the `ov_token` cookie) is that person here and on `/s/:snd/audio`, so a maker opens their private sound; a cookie that does not verify is anonymous. |
 | `GET /s/:snd/audio` | `302` to a short signed URL of the playback render, rechecked on every read; `404` for anyone who may not hear it. With no render of the sound as it is now (a source re-cut since) it starts one, charged to the maker, and answers `503` + `Retry-After` while it is made; a render that failed is not started again from here (`503 media.sound.failed`, no `Retry-After`). |
 
 **Who may hear a sound.** A sound is never more visible than its least visible source: it is created at most as
@@ -95,7 +98,7 @@ private, hidden or deleted meanwhile is seen, or its change waits and then lower
 read of `/s/:snd/audio` each source is checked again for that viewer, and any failure answers 404, the same as a
 missing id. Sandbox tenants have no public URL (`url`/`audio_url` are null) and `/s/` answers 404.
 
-**Deletion.** Deleting any source deletes the renders (trigger 0013) and marks the sound `deleted` (trigger 0052).
+**Deletion.** Deleting any source deletes the renders (trigger 0013) and marks the sound `deleted` (trigger 0054).
 Restoring brings both back once every source of the sound is ready again.
 
 **Account data.** A person's export carries `sounds.json` (their sounds, each with its versions' recipes; the renders

@@ -10,6 +10,7 @@
  *                                               → 302 to a signed URL when that format is rendered, else 202 { job };
  *                                               every source is rechecked as at create (404 once one is not quotable)
  *   GET  /s/:snd                                → the sound's page (its player, length and cuts), for anyone who may hear it
+ *                                               (a bearer credential, else the person the ov_token cookie signs in)
  *   GET  /s/:snd/audio                          → 302 to the playback render, rechecked on every read; 404 for anyone who
  *                                               may not hear it (the sound or any source private to someone else, a hidden or
  *                                               deleted source, a sandbox tenant). A sound whose source was re-cut or given new
@@ -221,7 +222,7 @@ async function sourcesRefused(req, maker, objects) {
  * (a missing or refused source, or a sound too long for someone else's sources). Asked before the create's transaction
  * for a quick answer, and again inside it with the source rows locked (FOR SHARE) before anything is stored: a source
  * made private, hidden or deleted in between is seen there, or its change waits for the sound's inputs to commit and
- * then lowers or deletes the sound through trigger 0052.
+ * then lowers or deletes the sound through trigger 0054.
  */
 async function quote(req, maker, recipe, visibility, { lock = false } = {}) {
     if (lock) {
@@ -259,9 +260,11 @@ async function renderRefused(req, obj) {
 /**
  * A render's sound and sources, when its bytes may still be handed to anyone: its sound is active, and every source it
  * was rendered from is ready, in its tenant, not hidden, quarantined or held for review, and not taken from the sound's
- * owner since (ownerRefused). → { sound, objects } or null. A failed lookup throws (never read as allowed).
+ * owner since (ownerRefused). For a listener (a link /s/:snd/audio signed for someone else than the maker) also what
+ * hearer() asks: the sound and every source are not private, so a listener's saved link stops once the maker makes the
+ * sound or their own source private. → { sound, objects } or null. A failed lookup throws (never read as allowed).
  */
-async function renderSources(obj) {
+async function renderSources(obj, { listener = false } = {}) {
     const soundId = obj.render_of_sound || model.parseJson(obj.metadata, {}).sound_id;
     const sound = soundId ? await db.get('SELECT * FROM media_sounds WHERE id = ? AND app_id = ?', [String(soundId), obj.app_id]) : null;
     if (!sound || sound.status !== 'active') return null;
@@ -273,17 +276,21 @@ async function renderSources(obj) {
         if (!src || src.app_id !== obj.app_id || src.lifecycle_status !== 'ready' || !access.safe(src)) return null;
         objects[src.id] = src;
     }
-    return ownerRefused(sound, objects) ? null : { sound, objects };
+    if (ownerRefused(sound, objects)) return null;
+    if (listener && (sound.visibility === 'private' || Object.values(objects).some((o) => o.visibility === 'private')
+        || await db.isSandboxTenant(sound.app_id))) return null;
+    return { sound, objects };
 }
 
 /**
  * May this object's bytes be served to the holder of a signed link (GET /o/:id)? Every object but a sound's render may;
  * a render only while renderSources allows it, so a link handed out before a source was made private, hidden,
- * quarantined or deleted stops at once, not when it expires.
+ * quarantined or deleted stops at once, not when it expires. `listener`: the link is a listener's ('hear' signature),
+ * checked as a listener, not as the maker.
  */
-async function renderServable(obj) {
+async function renderServable(obj, { listener = false } = {}) {
     if (!require('../jobs/derive').isSoundRender(obj)) return true;
-    return !!await renderSources(obj);
+    return !!await renderSources(obj, { listener });
 }
 
 /**
@@ -297,7 +304,12 @@ async function ensurePlayback(sound) {
     if (sound.status !== 'active') return { started: false, refusal: null };
     const recipe = await headRecipe(sound);
     const { objects, generations, unavailable } = await jobs.loadSources(sound.app_id, recipe);
-    if (unavailable.length || ownerRefused(sound, objects)) return { started: false, refusal: null };
+    if (unavailable.length) return { started: false, refusal: null };
+    // A source hidden, quarantined or held for review (or taken from the maker since) is served to nobody: a render of
+    // it would be charged to the maker's day and never played. Nothing is started; the status says why.
+    if (ownerRefused(sound, objects) || !Object.values(objects).every((o) => access.safe(o))) {
+        return { started: false, refusal: new recipes.SoundError(404, 'media.sound.source_unavailable', 'A source of this sound may not be heard now') };
+    }
     const key = recipes.renderKey(recipe, generations, recipes.PLAYBACK_FORMAT);
     const allOwn = Object.values(objects).every((o) => ownsObject(ownerOf(sound), o));
     try {
@@ -431,15 +443,38 @@ router.get('/:snd/download', transform, limits('media.sound.download', QUEUE), a
 
 const publicRouter = express.Router();
 
+/** The ov_token cookie of the visitor signed in to this site (index.js parses cookies; read here too when it did not). */
+function cookieToken(req) {
+    if (req.cookies) return req.cookies.ov_token || null;
+    for (const part of String(req.headers.cookie || '').split(';')) {
+        const i = part.indexOf('=');
+        if (i > 0 && part.slice(0, i).trim() === 'ov_token') { try { return decodeURIComponent(part.slice(i + 1).trim()); } catch { return null; } }
+    }
+    return null;
+}
+
+/**
+ * The caller of a public sound route: a bearer credential (access.authenticate), else the person signed in to this site
+ * by the ov_token cookie (a browser opening the page and its player sends no bearer), else anonymous. A cookie that does
+ * not verify is a visitor who is not signed in: anonymous, never refused, never anyone.
+ */
+async function publicPrincipal(req) {
+    if (req.get('Authorization')) return await access.authenticate(req);
+    const token = cookieToken(req);
+    if (!token) return { type: 'anonymous' };
+    const user = await require('../auth').viewerOf(token).catch(() => null);
+    return user && ownerSubjects.isUserSubject(user.subject) ? { type: 'user', subject: user.subject, key: user.subject } : { type: 'anonymous' };
+}
+
 /**
  * Who hears this sound now: the principal (anonymous, a person, a service) when the sound is active, not in a sandbox,
  * not private to someone else, and every source of its head may be read by them (access.allow: ready, not hidden or
- * held, not private to someone else) → principal, or null for the same 404 as a missing id.
+ * held, not private to someone else) → { principal, maker }, or null for the same 404 as a missing id.
  */
 async function hearer(req, sound) {
     if (!sound || sound.status !== 'active' || await db.isSandboxTenant(sound.app_id)) return null;
     let principal;
-    try { principal = await access.authenticate(req); } catch { return null; }
+    try { principal = await publicPrincipal(req); } catch { return null; }
     const maker = principal.type === 'user' && principal.subject === sound.owner_subject;
     if (sound.visibility === 'private' && !maker) return null;
     const recipe = await headRecipe(sound);
@@ -447,7 +482,7 @@ async function hearer(req, sound) {
         const obj = await model.getObject(src);
         if (!obj || obj.app_id !== sound.app_id || !await access.allow({ object: obj, principal })) return null;
     }
-    return principal;
+    return { principal, maker };
 }
 const publicSound = async (req) => {
     const id = String(req.params.snd || '');
@@ -459,7 +494,8 @@ publicRouter.get('/s/:snd/audio', limits('media.sound.audio', { minute: 120, hou
     const missing = () => res.status(404).set('Cache-Control', 'private, no-store').json({ error: 'Not found' });
     try {
         const sound = await publicSound(req);
-        if (!await hearer(req, sound)) return missing();
+        const who = await hearer(req, sound);
+        if (!who) return missing();
         let { key, object } = await playback(sound);
         if (!object) {
             // No render of the sound as it is now: start it (a source re-cut since), or say why it cannot be.
@@ -482,7 +518,10 @@ publicRouter.get('/s/:snd/audio', limits('media.sound.audio', { minute: 120, hou
         }
         await db.run('UPDATE media_sound_renders SET last_read_at = ov_now() WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?',
             [sound.app_id, sound.owner_subject, key, recipes.PLAYBACK_FORMAT]);
-        res.set('Cache-Control', 'private, no-store').redirect(302, signing.signedDownloadUrl(object.id, 300).url);
+        // The maker's link is theirs (a 'get' signature); anyone else's is a listener's, served by /o/:id only while a
+        // listener may still hear the sound.
+        const link = who.maker ? signing.signedDownloadUrl(object.id, 300) : signing.signedHearUrl(object.id, 300);
+        res.set('Cache-Control', 'private, no-store').redirect(302, link.url);
     } catch (err) {
         console.error('[Sounds] audio:', err.message);
         missing();

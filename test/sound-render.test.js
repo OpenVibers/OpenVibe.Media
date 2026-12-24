@@ -19,6 +19,24 @@ const { spawnSync } = require('child_process');
     process.env.MEDIA_INVARIANT_SCAN_HOURS = '0';
     process.env.MEDIA_UPLOAD_MIN_FREE_MB = '0';
     process.env.MEDIA_PUBLIC_URL = 'https://media.test';
+    // Network's keys, before any server module loads them: the person signed in to openvibe.media (the ov_token cookie) is
+    // a real RS256 JWT verified offline against this JWKS.
+    const crypto = require('crypto');
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const jwksDoc = { keys: [{ ...publicKey.export({ format: 'jwk' }), kid: 'sounds-test-1', alg: 'RS256', use: 'sig' }] };
+    const jwks = http.createServer((req, res) => {
+        if (String(req.url).includes('/.well-known/jwks')) { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify(jwksDoc)); }
+        res.writeHead(404); res.end();
+    });
+    await new Promise((r) => jwks.listen(0, '127.0.0.1', r));
+    const NETWORK_ORIGIN = `http://127.0.0.1:${jwks.address().port}`;
+    process.env.OV_NETWORK_URL = NETWORK_ORIGIN;
+    const mintSession = (subjectId) => {
+        const now = Math.floor(Date.now() / 1000);
+        const b64u = (x) => Buffer.from(x).toString('base64url');
+        const data = `${b64u(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: 'sounds-test-1' }))}.${b64u(JSON.stringify({ sub: subjectId, subject_id: subjectId, aud: 'openvibe.media', iss: NETWORK_ORIGIN, iat: now, exp: now + 3600 }))}`;
+        return `${data}.${crypto.sign(null, Buffer.from(data), privateKey).toString('base64url')}`;
+    };
     const recipes = require('../server/sounds/recipe');
     const render = require('../server/sounds/render');
 
@@ -56,7 +74,7 @@ const { spawnSync } = require('child_process');
     assert.match(render.graph(tuesday), /afade=t=out:st=7\.520:d=0\.080/);
 
     const hasFfmpeg = spawnSync('ffmpeg', ['-version']).status === 0 && spawnSync('ffprobe', ['-version']).status === 0;
-    if (!hasFfmpeg) { console.log('sound render: skipped (ffmpeg not found)'); fs.rmSync(tmp, { recursive: true, force: true }); return; }
+    if (!hasFfmpeg) { console.log('sound render: skipped (ffmpeg not found)'); jwks.close(); fs.rmSync(tmp, { recursive: true, force: true }); return; }
 
     // The Network stand-in: tokens, and identity_legacy_map for Live's users 5, 6, 7 and 9 (8 has no account). `network.down`
     // makes resolve-batch fail; `network.asked` counts its calls.
@@ -111,6 +129,7 @@ const { spawnSync } = require('child_process');
     };
     const anon = async (p) => { const res = await fetch(api + p, { redirect: 'manual' }); return { status: res.status, location: res.headers.get('location') }; };
     await worker.start();
+    await require('../server/auth').networkKeys().start();
 
     // Two recordings of user 5: a 20 s tone and a 10 s noise, quiet and unequal, so making them even has work to do.
     const mk = (name, args, appId = 'live', visibility = 'unlisted', owner = 5) => {
@@ -194,6 +213,19 @@ const { spawnSync } = require('child_process');
     assert.strictEqual((await anon(`/s/${s1.id}/audio`)).status, 404, 'and nobody else may hear it');
     await db.run("UPDATE media_objects SET visibility = 'unlisted' WHERE id = ?", [noise]);
     assert.strictEqual((await db.get('SELECT visibility FROM media_sounds WHERE id = ?', [s1.id])).visibility, 'private', 'raising it again never raises the sound');
+    // The maker signed in to openvibe.media opens their private sound's page and hears it: the browser sends the ov_token
+    // cookie, no bearer. Someone else signed in, and a cookie that does not verify, are anonymous: 404.
+    const page = async (p, cookie) => (await fetch(api + p, { redirect: 'manual', headers: cookie ? { cookie } : {} }));
+    const makerCookie = `ov_token=${mintSession(SUBJECTS[5])}`;
+    assert.strictEqual((await page(`/s/${s1.id}`, makerCookie)).status, 200, 'the signed-in maker opens the page of their private sound');
+    const makerAudio = await page(`/s/${s1.id}/audio`, makerCookie);
+    assert.strictEqual(makerAudio.status, 302, 'and its player plays for them');
+    const makerHeard = new URL(makerAudio.headers.get('location'));
+    assert.strictEqual((await fetch(`${api}${makerHeard.pathname}${makerHeard.search}`, { redirect: 'manual' })).status, 200, "the maker's link serves the render");
+    assert.strictEqual((await page(`/s/${s1.id}`, `ov_token=${mintSession(SUBJECTS[6])}`)).status, 404, 'another person signed in: missing');
+    assert.strictEqual((await page(`/s/${s1.id}/audio`, `ov_token=${mintSession(SUBJECTS[6])}`)).status, 404);
+    assert.strictEqual((await page(`/s/${s1.id}`, 'ov_token=not-a-token')).status, 404, 'a cookie that does not verify is nobody');
+    assert.strictEqual((await page(`/s/${s1.id}`)).status, 404, 'and no cookie: missing');
 
     // ── A download in another format: made on request, then cached ──
     const dl = await call('GET', `/api/v2/live/sounds/${s1.id}/download?format=wav`);
@@ -327,12 +359,96 @@ const { spawnSync } = require('child_process');
     assert.strictEqual((await call('GET', `/api/v2/live/sounds/${failedSound.id}`)).body.sound.status, 'failed');
     assert.strictEqual(await failedJobs(), 1, 'neither the listener nor the status read started it again');
 
+    // ── A listener's saved link is checked as that listener: it stops once the maker makes their own source private ──
+    resetLimits();
+    const ownPub = await mk('ownpub.m4a', ['-f', 'lavfi', '-i', 'sine=frequency=500:duration=4', '-c:a', 'aac'], 'live', 'public', 5);
+    await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [SUBJECTS[5], ownPub]);
+    const listened = await call('POST', '/api/v2/live/sounds', { key: 'listen-1', body: { visibility: 'public', recipe: { v: 1, parts: [{ src: ownPub, from_ms: 0, to_ms: 2000 }] } } });
+    assert.strictEqual(listened.status, 202, JSON.stringify(listened.body));
+    const listenedRender = (await waitSound(listened.body.sound.id)).media_id;
+    const listenerLink = new URL((await anon(`/s/${listened.body.sound.id}/audio`)).location);
+    const makerLink = new URL((await call('GET', `/api/v2/live/sounds/${listened.body.sound.id}/download`)).headers.get('location'));
+    assert.deepStrictEqual([await viaLink(listenerLink), await viaLink(makerLink)], [200, 200], 'both links serve while the sound is public');
+    await db.run("UPDATE media_objects SET visibility = 'private' WHERE id = ?", [ownPub]);
+    assert.strictEqual((await db.get('SELECT visibility FROM media_sounds WHERE id = ?', [listened.body.sound.id])).visibility, 'private');
+    assert.strictEqual(await viaLink(listenerLink), 404, "a listener's saved link stops once the maker makes their own source private");
+    assert.strictEqual(await viaLink(makerLink), 200, "the maker's own link still serves them");
+    const signing = require('../server/objects/signing');
+    const hearOf = (id) => new URL(signing.signedHearUrl(id).url);
+    assert.strictEqual(await viaLink(hearOf(privateSrc)), 404, "a listener's signature opens a render and nothing else");
+
+    // ── A render's copy on B2/R2 is passed on by Media, never handed out as a presigned URL that outlives a quarantine ──
+    const remoteFile = await fileOf(listenedRender);
+    const remote = { hits: 0 };
+    const remoteServer = http.createServer((req, res) => {
+        remote.hits++;
+        const bytes = fs.readFileSync(remoteFile);
+        const m = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range || ''));
+        if (!m) { res.writeHead(200, { 'content-length': bytes.length }); return res.end(bytes); }
+        const end = m[2] ? Math.min(Number(m[2]), bytes.length - 1) : bytes.length - 1;
+        res.writeHead(206, { 'content-length': end - Number(m[1]) + 1, 'content-range': `bytes ${m[1]}-${end}/${bytes.length}` });
+        res.end(bytes.subarray(Number(m[1]), end + 1));
+    });
+    await new Promise((r) => remoteServer.listen(0, '127.0.0.1', r));
+    const remoteUrl = `http://127.0.0.1:${remoteServer.address().port}/b2/${listenedRender}?X-Amz-Signature=x`;
+    const placement = require('../server/placement/router');
+    const storage = require('../server/vod/vod-storage');
+    const [realRoute, realPresign] = [placement.route, storage.presignGet];
+    placement.route = async () => ({ provider: 'b2', url: remoteUrl, candidates: [{ provider: 'b2', key: `live/${listenedRender}` }] });
+    storage.presignGet = async () => remoteUrl;
+    let viaRemote, rangeRemote, quarantinedRemote;
+    try {
+        viaRemote = await fetch(`${api}${makerLink.pathname}${makerLink.search}`, { redirect: 'manual' });
+        rangeRemote = await fetch(`${api}${makerLink.pathname}${makerLink.search}`, { redirect: 'manual', headers: { range: 'bytes=0-99' } });
+        await db.run("UPDATE media_objects SET review_status = 'quarantined' WHERE id = ?", [ownPub]);
+        remote.hits = 0;
+        quarantinedRemote = await fetch(`${api}${makerLink.pathname}${makerLink.search}`, { redirect: 'manual' });
+    } finally { placement.route = realRoute; storage.presignGet = realPresign; remoteServer.close(); }
+    assert.deepStrictEqual([viaRemote.status, viaRemote.headers.get('location')], [200, null], 'a remote copy is read by Media, not redirected to');
+    assert.ok(Buffer.from(await viaRemote.arrayBuffer()).equals(fs.readFileSync(remoteFile)), 'its bytes are passed on whole');
+    assert.deepStrictEqual([rangeRemote.status, (await rangeRemote.arrayBuffer()).byteLength], [206, 100], 'a range is passed on');
+    assert.deepStrictEqual([quarantinedRemote.status, remote.hits], [404, 0], 'once the source is quarantined the next read gets nothing, and B2 is not asked');
+
+    // ── A status read after a quarantined source is re-cut starts no render (it would spend the maker's day on audio
+    // nobody may hear), and a render queued before the quarantine makes no audio of it ──
+    const listenedJobs = async () => (await db.all("SELECT id FROM media_jobs WHERE job_type = 'sound.render' AND params::jsonb ->> 'sound_id' = ?", [listened.body.sound.id])).length;
+    const jobsQuarantined = await listenedJobs();
+    await db.run("UPDATE media_objects SET content_hash = ? WHERE id = ?", ['d'.repeat(64), ownPub]);
+    const quarantinedStatus = (await call('GET', `/api/v2/live/sounds/${listened.body.sound.id}`)).body.sound;
+    assert.deepStrictEqual([quarantinedStatus.status, quarantinedStatus.error_code], ['failed', 'media.sound.source_unavailable'], JSON.stringify(quarantinedStatus));
+    const quarantinedReplay = await call('POST', '/api/v2/live/sounds', { key: 'listen-1', body: { visibility: 'public', recipe: { v: 1, parts: [{ src: ownPub, from_ms: 0, to_ms: 2000 }] } } });
+    assert.deepStrictEqual([quarantinedReplay.status, quarantinedReplay.body.code], [404, 'media.object.not_found'], 'a replay quotes its sources again first');
+    assert.strictEqual(await listenedJobs(), jobsQuarantined, 'neither the status read nor a replay started a render of the quarantined source');
+    await assert.rejects(require('../server/jobs/sound-render').spec.run({ id: 'mjob_01JG0000000000000000000000', app_id: 'live',
+        params: { sound_id: listened.body.sound.id, version: 1, format: 'm4a', render_key: 'e'.repeat(64) } }, { signal: new AbortController().signal, checkpoint: null }),
+    (e) => e.code === 'sound.source_unavailable' && e.permanent === true, 'a queued render of a since-quarantined source fails for good, before ffmpeg');
+    await db.run('UPDATE media_objects SET review_status = NULL WHERE id = ?', [ownPub]);
+
+    // ── Upgrading a database that ran 0054 alone: a render whose variant a second maker's identical edit overwrote (the
+    // old variant name was the key's) is still marked, given its variant back, and deleted with a source already deleted ──
+    const oldRender = listenedRender;
+    await db.run('UPDATE media_objects SET render_of_sound = NULL WHERE id = ?', [oldRender]);
+    await db.run('DELETE FROM media_variants WHERE derived_object_id = ?', [oldRender]);
+    await db.run('UPDATE media_sound_renders SET object_id = NULL WHERE object_id = ?', [oldRender]);
+    await model.softDelete(await model.getObject(ownPub));
+    assert.strictEqual((await model.getObject(oldRender)).lifecycle_status, 'ready', 'with no variant, the source delete left the old render');
+    const markSql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0055_sound_render_mark.sql'), 'utf8')
+        .split('\n').filter((l) => !l.startsWith('--')).join('\n').split(/;\s*(?:\n|$)/).map((q) => q.trim()).filter(Boolean);
+    for (const q of markSql) await db.getDb().query(q);
+    const upgraded = await model.getObject(oldRender);
+    assert.deepStrictEqual([upgraded.render_of_sound, upgraded.lifecycle_status], [listened.body.sound.id, 'deleted'], 'marked by its links, and deleted with its source');
+    assert.deepStrictEqual((await db.all('SELECT object_id, variant_name FROM media_variants WHERE derived_object_id = ?', [oldRender])).map((v) => [v.object_id, v.variant_name]),
+        [[ownPub, `snd-${oldRender}-m4a`]], 'its variant is back, named by the render');
+    assert.notStrictEqual(await viaLink(makerLink), 200, 'and its signed link serves nothing');
+    const lookalikeAfter = await model.getObject(lookalike);
+    assert.strictEqual(lookalikeAfter.render_of_sound, null, 'an ordinary upload with sound metadata is still no render');
+
     // ── Deleting any source deletes the renders and the sounds; restoring brings them back once every source is ready ──
     const st = async (id) => (await model.getObject(id)).lifecycle_status;
     const soundStatus = async (id) => (await db.get('SELECT status FROM media_sounds WHERE id = ?', [id])).status;
     await model.softDelete(await model.getObject(tone));
     assert.deepStrictEqual([await st(ready.media_id), await st(wavId)], ['deleted', 'deleted'], 'the renders follow the source (0013)');
-    assert.deepStrictEqual([await soundStatus(s1.id), await soundStatus(again.body.sound.id)], ['deleted', 'deleted'], 'the sounds follow it (0052)');
+    assert.deepStrictEqual([await soundStatus(s1.id), await soundStatus(again.body.sound.id)], ['deleted', 'deleted'], 'the sounds follow it (0054)');
     assert.strictEqual((await anon(`/s/${s1.id}/audio`)).status, 404);
     await sleep(1100);   // the second delete is a later second than the first
     await model.softDelete(await model.getObject(noise));
@@ -479,6 +595,7 @@ const { spawnSync } = require('child_process');
 
     server.close();
     stub.close();
+    jwks.close();
     fs.rmSync(tmp, { recursive: true, force: true });
     console.log('sound render: all checks passed');
     process.exit(0);
