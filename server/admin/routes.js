@@ -446,7 +446,7 @@ router.get('/tiers/objects/policy', async (req, res) => {
             rules: policy.describe(settings),
             provider: { r2: { configured: vodStorage.providerConfigured('r2'), available: vodStorage.providerAvailable('r2') } },
             candidates: await objectTiers().candidates({ appId: req.appId, limit: req.query.limit, settings }),
-            decisions: { last_24h: await objectTiers().counts24h(req.appId), recent: (await objectTiers().listDecisions({ appId: req.appId, limit: 20 })).decisions },
+            decisions: { last_24h: await objectTiers().counts24h(req.appId), receipts_24h: await objectTiers().receipts24h({ appId: req.appId }), recent: (await objectTiers().listDecisions({ appId: req.appId, limit: 20 })).decisions },
             note: 'Read-only. The policy (media.object_tier) changes through /config/media.object_tier; candidates and decisions are this app\'s only.',
         });
     } catch (err) {
