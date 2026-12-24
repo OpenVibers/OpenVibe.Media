@@ -323,29 +323,31 @@ async function serveMediaRecord(kind, record, req, res) {
         // The shield could not fetch this read (nginx handed it back): another copy, and no shield for this one.
         const shieldFailed = require('../placement/shield').failedOf(req);
         const plan = await vodStorage.resolvePlayback(record, { session: router.sessionFor(req, `${kind}:${record.id}`), exclude: shieldFailed ? [shieldFailed] : [] });
-        // A download: the store's own presigned URL, answered as an attachment (the shield's cache keeps no such header).
         const key = plan?.kind === 'redirect' ? (plan.key || vodStorage.keyForVod(record)) : null;
         const asFile = key && downloadDisposition(req, kind, record, path.extname(key) || path.extname(record.file_path || ''));
-        if (asFile) {
-            const url = await vodStorage.presignGet(plan.provider, key, 900, { contentDisposition: asFile }).catch(() => null);
-            if (url) { res.set({ 'Cache-Control': audience === 'people' ? 'private, no-store' : 'private, max-age=0', 'X-Robots-Tag': 'noindex' }); return res.redirect(302, url); }
+        // The origin shield (placement/shield.js): a public copy on a shielded provider is served by nginx through
+        // its slice cache with a long internal presign (only on the DNS-only edge host), a download too (nginx keeps
+        // this answer's Content-Disposition); everything else keeps the short-lived 302.
+        const shield = require('../placement/shield');
+        const shieldable = plan?.kind === 'redirect' && shield.enabled(plan.provider) && plan.provider !== shieldFailed && visibility !== 'private' && !record.is_recording;
+        const edge = shieldable && shield.toEdge(req, plan.provider);
+        if (plan?.kind === 'redirect') {
+            const crawlerShare = require('../placement/crawler-share');
+            const share = crawlerShare.take(req, { provider: plan.provider, size: record.file_size, count: !edge });
+            if (!share.ok) return crawlerShare.refuse(res, share);
         }
         if (plan?.kind === 'redirect') {
-            // The origin shield (placement/shield.js): a public copy on a shielded provider is served by nginx through
-            // its slice cache with a long internal presign (only on the DNS-only edge host); everything else keeps the
-            // short-lived 302.
-            const shield = require('../placement/shield');
-            const shieldable = shield.enabled(plan.provider) && plan.provider !== shieldFailed && visibility !== 'private' && !record.is_recording;
-            const edge = shieldable && shield.toEdge(req, plan.provider);
-            if (edge) { res.set('Cache-Control', audience === 'people' ? 'private, no-store' : 'private, max-age=0'); res.set('X-Robots-Tag', 'noindex'); return res.redirect(302, edge); }
+            const own = { 'Cache-Control': audience === 'people' ? 'private, no-store' : 'private, max-age=0', 'X-Robots-Tag': 'noindex' };
+            if (edge) { res.set(own); return res.redirect(302, edge); }
             if (shieldable && shield.onEdge(req)) {
-                const url = await vodStorage.presignGet(plan.provider, vodStorage.keyForVod(record), shield.SHIELD_TTL_SECONDS).catch(() => null);
+                const url = await vodStorage.presignGet(plan.provider, key, shield.SHIELD_TTL_SECONDS).catch(() => null);
                 const t = url && shield.target({ provider: plan.provider, url, visibility, edge: shield.edgeOf(req) });
-                if (t) return shield.send(res, t, { 'Cache-Control': audience === 'people' ? 'private, no-store' : visibility === 'public' ? 'public, max-age=300' : 'private, max-age=0', 'X-Robots-Tag': 'noindex' });
+                if (t) return shield.send(res, t, { ...own, ...(audience !== 'people' && visibility === 'public' ? { 'Cache-Control': 'public, max-age=300' } : {}), ...(asFile ? { 'Content-Disposition': asFile } : {}) });
             }
-            res.set('Cache-Control', audience === 'people' ? 'private, no-store' : 'private, max-age=0');
-            res.set('X-Robots-Tag', 'noindex');
-            return res.redirect(302, plan.url);
+            // Not through the shield: the store's own presigned URL, a download answered as an attachment.
+            const attached = asFile && await vodStorage.presignGet(plan.provider, key, 900, { contentDisposition: asFile }).catch(() => null);
+            res.set(own);
+            return res.redirect(302, attached || plan.url);
         }
         if (plan?.kind === 'file') filePath = plan.path;
     }
@@ -508,7 +510,7 @@ router.get('/og-image.png', (req, res) => {
 // ── Thumbnails and their hover previews ─────────────────────
 // A preview lives in the same directory and shares the thumbnail route (its file name is vod|clip-<id>-<time>.mp4|webm):
 // /p/ is Community's legacy paste namespace in production, so it cannot be this route's home.
-router.get('/t/:id', sharingLib.attachViewer, async (req, res) => {
+router.get('/t/:id', optionalIdentity, sharingLib.attachViewer, async (req, res) => {
     if (drill.refuseBytes(res)) return;
     // Open to every origin like the other public images: Live's player samples a stream thumbnail's colours on a
     // canvas (an anonymous CORS load), which failed with a console error on every offline channel page (2026-10-23).
@@ -516,12 +518,28 @@ router.get('/t/:id', sharingLib.attachViewer, async (req, res) => {
     res.set('Access-Control-Allow-Origin', '*');
     res.set('Cross-Origin-Resource-Policy', 'cross-origin');
     const previewName = path.basename(String(req.params.id || ''));
-    if (require('../thumbnails/preview-service').NAME_RE.test(previewName)) {
-        return require('../thumbnails/preview-service').servePreview(req, res);
+    // A private item's pictures (thumbnail and hover preview, under any name) answer only its owning app, its owner,
+    // staff, its share list or a signed picture URL, never into a shared cache; everybody else gets a missing file's
+    // answer. Asked on every request: a change to private must close the next one (server/thumbnails/private-pictures.js).
+    let gate = { private: false };
+    const item = /^(vod|clip)-(\d{1,15})-/.exec(previewName);
+    if (item) {
+        try { gate = await require('../thumbnails/private-pictures').gate(req, item[1], Number(item[2]), previewName); } catch (err) {
+            console.warn('[Public] picture access:', err.message);
+            res.set({ 'Cache-Control': 'no-store', 'Retry-After': '30' });
+            return res.status(503).end();
+        }
+        if (!gate.allowed) {
+            res.set('Cache-Control', 'private, no-store');
+            return res.status(404).end();
+        }
     }
+    if (require('../thumbnails/preview-service').NAME_RE.test(previewName)) {
+        return require('../thumbnails/preview-service').servePreview(req, res, { noStore: gate.private });
+    }
+    if (gate.private) return require('../thumbnails/thumbnail-service').serveThumbnail(req, res, { noStore: true });
     // A Specific-people recording's picture is part of it: only the owner and the people on its list may fetch
-    // it, by the same check the watch page and its bytes use. A private thumbnail keeps its old unguessable-URL
-    // behaviour (changing that is not this step).
+    // it, by the same check the watch page and its bytes use.
     try {
         const m = /^(vod|clip)-(\d+)-/i.exec(String(req.params.id || ''));
         const sharing = req.app && req.app.locals ? req.app.locals.sharing : null;

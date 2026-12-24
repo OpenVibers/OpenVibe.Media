@@ -39,6 +39,9 @@ const crypto = require('crypto');
         MEDIA_R2_ACCESS_KEY_ID: S('r2-access-key-id'),
         MEDIA_R2_SECRET_ACCESS_KEY: S('r2-secret-access-key'),
         MEDIA_S3_KEY_SECRET: S('s3-key-secret'),      // encrypts the S3 access keys' secrets (server/s3/keys.js)
+        // Cloudflare Cache Purge token (server/thumbnails/private-pictures.js). MEDIA_CLOUDFLARE_ZONE_ID stays unset,
+        // so purges are off and nothing here calls api.cloudflare.com; the token is still read and must never show.
+        MEDIA_CLOUDFLARE_PURGE_TOKEN: S('cloudflare-purge-token'),
     };
     const sentinels = new Map([
         ...Object.entries(SECRET_ENV),
@@ -95,7 +98,7 @@ const crypto = require('crypto');
             MEDIA_R2_ENDPOINT: CLOSED, MEDIA_R2_BUCKET: 'r2-bucket', MEDIA_R2_REGION: 'auto',
             MEDIA_JOBS_ENABLED: '0', MEDIA_VERIFY_ENABLED: '0', MEDIA_OWNER_SUBJECT_SYNC: '0', MEDIA_LINEAGE: 'off',
         });
-        for (const k of ['MEDIA_DRILL', 'PASTES_MOVED_TO', 'EVENTS_PUBLISH']) delete process.env[k];
+        for (const k of ['MEDIA_DRILL', 'PASTES_MOVED_TO', 'EVENTS_PUBLISH', 'MEDIA_CLOUDFLARE_ZONE_ID']) delete process.env[k];
 
         const { app, server } = await require('../server/index.js').ready;
         if (!server.listening) await new Promise((r) => server.once('listening', r));

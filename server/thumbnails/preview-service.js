@@ -80,13 +80,14 @@ function parseRange(header, size) {
     return { start, end: Math.min(end, size - 1) };
 }
 
-/** GET /p/:id — one stored preview. Range requests are answered (a <video> seeking asks for one). */
-async function servePreview(req, res) {
+/** GET /t/<name> — one stored preview. Range requests are answered (a <video> seeking asks for one). `noStore`: the
+ *  route let the owner (or staff) see a private item's preview: never kept by a shared cache. */
+async function servePreview(req, res, { noStore = false } = {}) {
     if (require('../drill').refuseBytes(res)) return;
     const name = path.basename(String(req.params.id || ''));
     const m = NAME_RE.exec(name);
     if (!m) return res.status(404).end();
-    if (!await itemServable(m[1], Number(m[2]))) return res.status(404).end();
+    if (!noStore && !await itemServable(m[1], Number(m[2]))) return res.status(404).end();
     const file = path.join(PREVIEW_DIR, name);
     let stat;
     try { stat = fs.statSync(file); if (!stat.isFile()) throw new Error('not a file'); } catch { return res.status(404).end(); }
@@ -94,7 +95,7 @@ async function servePreview(req, res) {
     res.set({
         'Content-Type': type,
         'Accept-Ranges': 'bytes',
-        'Cache-Control': 'public, max-age=604800, immutable',
+        'Cache-Control': noStore ? 'private, no-store' : 'public, max-age=604800, immutable',
         'Access-Control-Allow-Origin': '*',
         'Cross-Origin-Resource-Policy': 'cross-origin',
         'X-Content-Type-Options': 'nosniff',
