@@ -525,8 +525,11 @@ const findInputSchema = { type: 'object', additionalProperties: false, required:
     limit: { type: 'integer', minimum: 1, maximum: 50 },
 } };
 
+const FIND_TERMS_MAX = 12;
+// Every distinct term must match; a query with more than FIND_TERMS_MAX distinct terms is rejected rather than
+// silently matching on a prefix of it.
 function findTerms(q) {
-    return [...new Set(String(q).toLowerCase().split(/\s+/).filter(Boolean))].slice(0, 12);
+    return [...new Set(String(q).toLowerCase().split(/\s+/).filter(Boolean))];
 }
 function findSnippet(text, max = 200) {
     const s = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
@@ -569,6 +572,7 @@ function createTimelineFindTool({ timeline, transcript, reads } = {}) {
         if (!q || q.length > 120) throw invalid('Expected q of 1..120 characters');
         const terms = findTerms(q);
         if (!terms.length) throw invalid('Expected q of 1..120 characters');
+        if (terms.length > FIND_TERMS_MAX) throw invalid(`Expected at most ${FIND_TERMS_MAX} distinct words in q`);
         let kinds = FIND_KINDS;
         if (args.kinds != null) {
             if (!Array.isArray(args.kinds) || !args.kinds.length || args.kinds.some((k) => !FIND_KINDS.includes(k))) {
@@ -630,14 +634,12 @@ function createTimelineFindTool({ timeline, transcript, reads } = {}) {
             return list;
         };
         const inRange = (at) => at >= fromMs && at < toMs;
-        if (kinds.includes('markers')) {
-            for (const raw of boundedList(snap.markers)) {
-                const at = Number(raw && raw.at_ms);
-                if (!Number.isSafeInteger(at) || !inRange(at)) continue;
-                if (matchesAll(raw.kind)) addHit({ signal: 'markers', at_ms: at, kind: String(raw.kind || '') });
-            }
-        }
+        // Transcript hits are held aside until timeline access is confirmed again: a recording part made private
+        // during the transcript read must withhold everything read before it (parent ownership is not access to the
+        // source recording, and a 404 from the transcript may be the first sign of it).
+        const transcriptHits = [];
         let signals;
+        let finalSnap = snap;
         if (kinds.includes('speech') || kinds.includes('sound')) {
             if (!transcript || typeof transcript.get !== 'function') {
                 signals = { speech: 'disabled', sound: 'disabled' };
@@ -649,25 +651,44 @@ function createTimelineFindTool({ timeline, transcript, reads } = {}) {
                             const start = Number(seg?.start_ms), end = Number(seg?.end_ms);
                             if (!Number.isFinite(start) || !Number.isFinite(end) || !inRange(start)) continue;
                             const text = String(seg?.text ?? '');
-                            if (matchesAll(text)) addHit({ signal: 'speech', start_ms: start, end_ms: end, text: findSnippet(text) });
+                            if (matchesAll(text)) transcriptHits.push({ signal: 'speech', start_ms: start, end_ms: end, text: findSnippet(text) });
                         }
                     }
                     if (kinds.includes('sound')) {
-                        for (const ev of boundedList(doc?.events)) {
+                        // The transcript service names its sound labels `sound_events`.
+                        for (const ev of boundedList(doc?.sound_events)) {
                             const start = Number(ev?.start_ms), end = Number(ev?.end_ms);
                             if (!Number.isFinite(start) || !Number.isFinite(end) || !inRange(start)) continue;
                             const label = String(ev?.label ?? '');
-                            if (matchesAll(label)) addHit({ signal: 'sound', start_ms: start, end_ms: end, label: findSnippet(label) });
+                            if (matchesAll(label)) transcriptHits.push({ signal: 'sound', start_ms: start, end_ms: end, label: findSnippet(label) });
                         }
                     }
                     signals = { speech: kinds.includes('speech') ? 'ok' : 'disabled', sound: kinds.includes('sound') ? 'ok' : 'disabled' };
                 } catch (err) {
+                    transcriptHits.length = 0;
                     const state = err && err.status === 404 ? 'missing' : 'unavailable';
                     signals = { speech: kinds.includes('speech') ? state : 'disabled', sound: kinds.includes('sound') ? state : 'disabled' };
+                }
+                // Recheck timeline access after the transcript attempt; a failed fresh read withholds every result.
+                try {
+                    finalSnap = await timeline.snapshotReadOnly(objectId, principal);
+                } catch (err) {
+                    throw snapshotToolError(err);
+                }
+                if (!finalSnap || String(finalSnap.object_id || objectId) !== String(snap.object_id || objectId)) {
+                    throw snapshotToolError({ status: 503 });
                 }
             }
         } else {
             signals = { speech: 'disabled', sound: 'disabled' };
+        }
+        for (const hit of transcriptHits) addHit(hit);
+        if (kinds.includes('markers')) {
+            for (const raw of boundedList(finalSnap.markers)) {
+                const at = Number(raw && raw.at_ms);
+                if (!Number.isSafeInteger(at) || !inRange(at)) continue;
+                if (matchesAll(raw.kind)) addHit({ signal: 'markers', at_ms: at, kind: String(raw.kind || '') });
+            }
         }
         await requireOwner(context, objectId);
         return {

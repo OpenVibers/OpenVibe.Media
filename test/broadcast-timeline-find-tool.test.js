@@ -22,7 +22,7 @@ const transcriptOk = { get: async () => ({
         { start_ms: 200000, end_ms: 205000, text: 'the robot waves' },
         { start_ms: 260000, end_ms: 265000, text: 'unrelated cooking' },
     ],
-    events: [
+    sound_events: [
         { start_ms: 182000, end_ms: 183000, label: 'robot servo whirr' },
         { start_ms: 240000, end_ms: 241000, label: 'applause' },
     ],
@@ -89,7 +89,7 @@ const transcriptOk = { get: async () => ({
     const hugeTx = createTimelineFindTool({
         reads: allowReads,
         timeline: { snapshotReadOnly: async () => ({ ...snapshot(), markers: [] }) },
-        transcript: { get: async () => ({ language: 'en', segments: hugeSegments, events: [] }) },
+        transcript: { get: async () => ({ language: 'en', segments: hugeSegments, sound_events: [] }) },
     });
     const bounded = await hugeTx.run({ object_id: OBJECT_ID, q: 'robot', kinds: ['speech'], limit: 5 }, { actor: OWNER });
     assert.deepStrictEqual(bounded.hits.map((h) => h.start_ms), [120000, 120100, 120200, 120300, 120400], 'earliest 5 of the scanned prefix');
@@ -104,6 +104,43 @@ const transcriptOk = { get: async () => ({
     const boundedMarkers = await hugeMarkerTool.run({ object_id: OBJECT_ID, q: 'robot', kinds: ['markers'], limit: 5 }, { actor: OWNER });
     assert.deepStrictEqual(boundedMarkers.hits, [{ signal: 'markers', at_ms: 120000, kind: 'robot-first' }]);
     assert.strictEqual(boundedMarkers.truncated, true, 'marker scan cap reports it did not scan the tail');
+
+
+    // Sound search reads the transcript service's real field, `sound_events` (a bare `events` list is not it).
+    const soundOnly = await tool.run({ object_id: OBJECT_ID, q: 'servo', kinds: ['sound'] }, { actor: OWNER });
+    assert.deepStrictEqual(soundOnly.hits.map((h) => [h.signal, h.start_ms]), [['sound', 182000]]);
+    const legacyShape = createTimelineFindTool({ reads: allowReads, timeline, transcript: { get: async () => ({
+        segments: [], events: [{ start_ms: 182000, end_ms: 183000, label: 'robot servo whirr' }] }) } });
+    assert.deepStrictEqual((await legacyShape.run({ object_id: OBJECT_ID, q: 'servo', kinds: ['sound'] }, { actor: OWNER })).hits, []);
+
+    // Query terms are never silently dropped: 13 distinct words are rejected, 12 all must match.
+    const words = Array.from({ length: 13 }, (_, i) => `w${i}`);
+    const wordsTx = createTimelineFindTool({ reads: allowReads, timeline, transcript: { get: async () => ({
+        segments: [{ start_ms: 200000, end_ms: 201000, text: words.slice(0, 12).join(' ') }], sound_events: [] }) } });
+    await assert.rejects(() => wordsTx.run({ object_id: OBJECT_ID, q: words.join(' ') }, { actor: OWNER }), (e) => e.status === 400);
+    const twelve = await wordsTx.run({ object_id: OBJECT_ID, q: words.slice(0, 12).join(' '), kinds: ['speech'] }, { actor: OWNER });
+    assert.strictEqual(twelve.hits.length, 1);
+    const repeated = await wordsTx.run({ object_id: OBJECT_ID, q: words.slice(0, 12).join(' ') + ' w0 w1', kinds: ['speech'] }, { actor: OWNER });
+    assert.strictEqual(repeated.hits.length, 1, 'repeated words are one term');
+
+    // A recording part made private during the transcript read: the fresh timeline check is denied, so nothing
+    // read earlier (marker kinds and times included) is returned, whether the transcript said 404 or answered.
+    for (const txGet of [async () => { const e = new Error('gone'); e.status = 404; throw e; }, transcriptOk.get]) {
+        let snaps = 0;
+        const revoking = createTimelineFindTool({ reads: allowReads, transcript: { get: txGet },
+            timeline: { snapshotReadOnly: async () => { if (++snaps > 1) { const e = new Error('private'); e.status = 404; throw e; } return snapshot(); } } });
+        await assert.rejects(() => revoking.run({ object_id: OBJECT_ID, q: 'restart' }, { actor: OWNER }), (e) => e.status === 404);
+        assert.strictEqual(snaps, 2, 'timeline access rechecked after the transcript attempt');
+    }
+    let failSnaps = 0;
+    const flaky = createTimelineFindTool({ reads: allowReads, transcript: transcriptOk,
+        timeline: { snapshotReadOnly: async () => { if (++failSnaps > 1) throw new Error('db down'); return snapshot(); } } });
+    await assert.rejects(() => flaky.run({ object_id: OBJECT_ID, q: 'robot' }, { actor: OWNER }), (e) => e.status === 503);
+    // Markers come from the fresh snapshot, not the first one.
+    let freshSnaps = 0;
+    const moved = createTimelineFindTool({ reads: allowReads, transcript: transcriptOk,
+        timeline: { snapshotReadOnly: async () => (++freshSnaps === 1 ? snapshot() : { ...snapshot(), markers: [] }) } });
+    assert.deepStrictEqual((await moved.run({ object_id: OBJECT_ID, q: 'restart', kinds: ['markers', 'speech'] }, { actor: OWNER })).hits, []);
 
     // Validation.
     await assert.rejects(() => tool.run({ object_id: OBJECT_ID, q: '' }, { actor: OWNER }), (e) => e.status === 400);
