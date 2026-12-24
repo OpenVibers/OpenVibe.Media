@@ -861,9 +861,17 @@ function legacyPublicUrl(obj) {
     return p ? config.publicUrl + p : null;
 }
 
+/** The turn tag of a picture that can be turned by hand (images/rotate.js), or undefined for anything else. */
+function turnTagOf(obj, locs) {
+    if (!require('../images/rotate').IMAGE_TYPES.includes(String(obj.mime_type || '').toLowerCase())) return undefined;
+    const local = locs.find((l) => l.provider === 'local');
+    return local ? require('../images/generations').turnTagOf(obj.id, obj.content_hash, local.key) : null;
+}
+
 async function objectPublic(obj, { locations = true } = {}) {
     if (!obj) return null;
     const locs = await listLocations(obj.id);
+    const turnTag = turnTagOf(obj, locs);
     const out = {
         id: obj.id,
         media_ref: { media_id: obj.id },
@@ -877,6 +885,9 @@ async function objectPublic(obj, { locations = true } = {}) {
         mime_type: obj.mime_type,
         size_bytes: obj.size_bytes,
         content_hash: obj.content_hash || null,
+        // A picture's committed generation (images/generations.js): what a turn click names in If-Match, so a new
+        // click is told from a late retry even when a turn brought back the same bytes.
+        ...(turnTag !== undefined ? { turn_tag: turnTag } : {}),
         metadata: parseJson(obj.metadata, {}),
         held: await isHeld(obj.id),
         // metadata / bytes_verified / playable, from this row and its copies' recorded checks (objects/readiness.js).
