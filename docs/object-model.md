@@ -982,7 +982,10 @@ a hold's or any other, so a hold placed after another refusal that day is still 
 `backoff` is now, not 24 hours: how many objects per action the sweep skips because a move of theirs failed within
 6 hours and is still open (a ready object not yet in R2, an R2 copy still on record; a deleted object or a move
 made since waits for nothing), and each one's `failed_at`, `retry_after` and error. The sweep's result also counts
-`held` (of its refusals) and `skipped_backoff`. No outcome or move changes.
+`held` (of its refusals) and `skipped_backoff`. No outcome or move changes. On `/metrics`, for every tenant:
+`media_tier_object_receipts_24h{action,receipt}` (the six receipts) and `media_tier_object_moves_waiting_retry{action}`
+(the back-off count), so an alert can watch held and waiting moves on their own. Every series is there from the
+start at 0; a read that fails leaves both out of the scrape (unknown, never 0), so alert on `absent()` as well.
 
 **Too big to promote.** Each sweep also counts the objects that pass the promotion's demand rules on the
 demand source it used (hourly Valkey reads, or the daily counts) but are over `promoteMaxSizeMb`, so no
