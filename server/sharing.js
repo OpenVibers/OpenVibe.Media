@@ -130,6 +130,10 @@ function createSharing({ db = dbModule.getDb(), config = require('./config'), ev
                 } catch (err) { log.warn('[Sharing] object sync:', err.message); }
             }
             try { await require('./public/search-documents').syncOne(ref.kind, row.id); } catch (err) { log.warn('[Sharing] search sync:', err.message); }
+            // Made private (or Specific people) on the sheet: its pictures get new names (thumbnails/private-pictures.js).
+            if (changed && visibility === 'private') {
+                try { await require('./thumbnails/private-pictures').rename(ref.kind, row.id); } catch (err) { log.warn('[Sharing] pictures not renamed:', err.message); }
+            }
         });
     }
 
