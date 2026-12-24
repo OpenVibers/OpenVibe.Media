@@ -418,6 +418,11 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     ${table('Copies recorded missing or corrupt', ['Object', 'Tenant', 'Kind', 'Provider', 'State', 'Checked'], m.locations.missing_or_corrupt.map(l => [
         `<code class="id">${esc(l.object_id)}</code>${l.legacy_ref ? `<span class="sub">${esc(l.legacy_ref)}</span>` : ''}`, esc(l.app_id), esc(l.kind), esc(l.provider), esc(l.state), esc(fmtWhen(l.verified_at)),
     ])) || '<p class="empty">None.</p>'}
+    <h3>Not rebuilt for seeking</h3>
+    <p class="hint">Two rebuilds did not check out, so the file stays as it is. It plays, but seeking waits.</p>
+    ${!m.layout_left ? '<p class="empty">Not known.</p>' : table('Recordings not rebuilt for seeking', ['VOD', 'Tenant', 'Size', 'Tries', 'Why'], m.layout_left.vods.map(v => [
+        `<code class="id">${esc(v.id)}</code>`, esc(v.app_id), esc(fmtBytes(v.file_size)), num(v.tries), v.error ? `<pre class="err">${esc(v.error)}</pre>` : '',
+    ]), { numeric: [2, 3] }) || '<p class="empty">None.</p>'}
     <h3>Copies by provider and state</h3>
     ${table('Copies by provider and state', ['Provider', 'State', 'Copies'], m.locations.by_provider_state.map(x => [esc(x.provider), esc(x.state), num(x.count)]), { numeric: [2] }) || '<p class="empty">None.</p>'}
   </section>
