@@ -1417,15 +1417,21 @@ async function getBucketUsage(force = false) {
     return out;
 }
 
-/** Estimate monthly storage cost from bucket usage using list prices. */
+/**
+ * Estimate monthly storage cost from bucket usage using list prices. A bucket that is not configured costs nothing;
+ * one whose scan failed (or has no usage) is not known, so neither is the total: totalStorageMonthly is null and
+ * `unknown` names those buckets, never a partial sum shown as the month.
+ */
 function estimateCloudCosts(usage) {
     const pricing = _readPricing();
     const costs = { pricing };
     let totalStorage = 0;
+    const unknown = [];
     for (const provider of REMOTE_PROVIDERS) {
         const u = usage?.[provider];
         const price = pricing[provider];
-        if (!u || !u.configured || u.error) { costs[provider] = null; continue; }
+        if (u && u.configured === false) { costs[provider] = null; continue; }
+        if (!u || u.error || typeof u.bytes !== 'number' || !Number.isFinite(u.bytes) || u.bytes < 0) { costs[provider] = null; unknown.push(provider); continue; }
         const gb = u.bytes / 1e9;
         const billableGb = Math.max(0, gb - price.freeGb);
         const storageMonthly = billableGb * price.storagePerGbMonth;
@@ -1439,7 +1445,8 @@ function estimateCloudCosts(usage) {
             egressNote: price.egressNote,
         };
     }
-    costs.totalStorageMonthly = totalStorage;
+    costs.totalStorageMonthly = unknown.length ? null : totalStorage;
+    costs.unknown = unknown;
     return costs;
 }
 

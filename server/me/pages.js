@@ -333,15 +333,16 @@ const usd = (v) => (v === null || v === undefined ? 'unknown' : v > 0 && v < 0.0
 
 /** Each store's month for what it holds, the month if every item stood in one store, and the prices with their day and page. */
 function storeCostsHtml(sc) {
-    const holds = (b) => (b === null ? 'unknown' : esc(fmtBytes(b)));
+    const unmeasured = (n) => (n > 0 ? `<span class="sub">${esc(num(n))} ${n === 1 ? 'copy' : 'copies'} not measured yet</span>` : '');
+    const holds = (b, n = 0) => (b === null ? `unknown${unmeasured(n)}` : esc(fmtBytes(b)));
     const held = sc.stores.every(x => x.bytes !== null) ? sc.stores.reduce((a, x) => a + x.bytes, 0) : null;
     return `<h3>Cost a month by store</h3>
     <p class="hint">${esc(sc.note)}</p>
     ${table('Cost a month by store', ['Store', 'Holds', 'A month'], [
-        ...sc.stores.map(x => [esc(x.name), holds(x.bytes), esc(usd(x.usd))]),
+        ...sc.stores.map(x => [esc(x.name), holds(x.bytes, x.unsized_copies), esc(usd(x.usd))]),
     ], { numeric: [1, 2] }).replace('</tbody>', `<tr class="total"><td data-label="Store">All stores</td><td data-label="Holds" class="n">${holds(held)}</td><td data-label="A month" class="n">${esc(usd(sc.total_usd))}</td></tr></tbody>`)}
     <h3>If every item stood in one store</h3>
-    <p class="hint">${sc.all_bytes === null ? 'The size of all items is unknown.' : `${esc(fmtBytes(sc.all_bytes))} in all, each item once.`}</p>
+    <p class="hint">${sc.all_bytes === null ? `The size of all items is unknown${sc.unsized_items > 0 ? `: ${esc(num(sc.unsized_items))} ${sc.unsized_items === 1 ? 'item is' : 'items are'} not measured yet` : ''}.` : `${esc(fmtBytes(sc.all_bytes))} in all, each item once.`}</p>
     ${table('If every item stood in one store', ['Store', 'A month'], sc.if_all_in.map(x => [esc(x.name), esc(usd(x.usd))]), { numeric: [1] })}
     <h3>Prices</h3>
     ${table('Storage prices', ['Store', 'Per GB a month', 'Free', 'Read on', 'Source'], sc.prices.map(p => [

@@ -7,7 +7,11 @@
   the copies the database records (our server, R2, B2), the total, and what every item would cost in one store only
   (each item once). The prices are one table in `media.cost_tiers` with the day each was read and its page
   (`sources`); `/admin/storage/buckets` carries the same table as `costs.prices`. A size that is not known shows
-  "unknown", never $0. Prices are unchanged; R2's page says Standard storage goes to $0.0185/GB-month on 2027-03-15.
+  "unknown", never $0: an item's size of 0 is the placeholder a remote-only clip is born with, so until verification
+  measures its copy the store and the one-store totals say "unknown" and how many copies or items are not measured yet,
+  and a measured copy's size counts for its store and its item. `/admin/storage/buckets` no longer sums only the
+  buckets it could scan: when a scan fails, `costs.totalStorageMonthly` is null and `costs.unknown` names the bucket.
+  Prices are unchanged; R2's page says Standard storage goes to $0.0185/GB-month on 2027-03-15.
 - **A recording or clip that becomes private takes its pictures with it (2026-12-23, the owner's card).** `/t/<name>`
   of a thumbnail or hover preview answered anyone who had saved the address, and Cloudflare kept a public copy for a
   week (1,031 files were renamed by hand on 12-23). A change to private (a VOD's or clip's `PUT`, so Live's single and

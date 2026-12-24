@@ -78,16 +78,63 @@ const http = require('http');
     await make('live', 7e9, [['b2', 'missing']]);                           // recorded missing: holds nothing
     await make('tools', 3e9, [['local', 'pending']]);
     let rec = await storeCosts.recorded('live');
-    assert.deepStrictEqual(rec, { local: 40e9, r2: 20e9, b2: 60e9, all: 60e9 }, 'live: two copies of one item count once in all');
+    assert.deepStrictEqual(rec, { local: 40e9, r2: 20e9, b2: 60e9, all: 60e9, unsized: { local: 0, r2: 0, b2: 0, all: 0 } }, 'live: two copies of one item count once in all');
     rec = await storeCosts.recorded('tools');
-    assert.deepStrictEqual(rec, { local: 3e9, r2: 0, b2: 0, all: 3e9 }, 'tools sees only its own');
+    assert.deepStrictEqual(rec, { local: 3e9, r2: 0, b2: 0, all: 3e9, unsized: { local: 0, r2: 0, b2: 0, all: 0 } }, 'tools sees only its own');
     rec = await storeCosts.recorded(null);
-    assert.deepStrictEqual(rec, { local: 43e9, r2: 20e9, b2: 60e9, all: 63e9 }, 'every tenant');
+    assert.deepStrictEqual(rec, { local: 43e9, r2: 20e9, b2: 60e9, all: 63e9, unsized: { local: 0, r2: 0, b2: 0, all: 0 } }, 'every tenant');
     console.log('✅ recorded copies, per tenant, missing copies left out');
 
-    // ── /me/ops shows it, scoped like the page ──
+    // ── A copy sized apart from its item, measured later (the review on c0278003) ──
+    // A clip whose file is only in B2 is born as an object of size 0 with a pending B2 copy of no size
+    // (model.clipProjection): that zero is a placeholder, not a size. Until verification measures the copy, the
+    // store and every item in one store are unknown, never 0 bytes and $0; a failed verification changes nothing;
+    // once measured, the copy's size counts for the store and for the item.
+    await db.upsertApp({ app_id: 'wiki', name: 'OpenVibe.Wiki', api_key: 'wiki-key-costs' });
+    const clipId = Number((await db.run(`INSERT INTO clips (app_id, user_id, title, file_path, storage_provider, storage_key, status, is_public, visibility)
+        VALUES ('wiki', 5, 'remote clip', ?, 'b2', 'clips/remote-clip.mp4', 'ready', 1, 'public') RETURNING id`, [path.join(tmp, 'gone', 'remote-clip.mp4')])).lastInsertRowid);
+    await model.syncClip(clipId);
+    const clipObj = await db.get("SELECT o.id, o.size_bytes FROM media_objects o JOIN clips c ON c.object_id = o.id WHERE c.id = ?", [clipId]);
+    assert.strictEqual(Number(clipObj.size_bytes), 0, 'the clip is born with the placeholder size 0');
+    const clipLocs = await model.listLocations(clipObj.id);
+    assert.deepStrictEqual(clipLocs.map(l => [l.provider, l.state, l.size_bytes]), [['b2', 'pending', null]], 'and one pending B2 copy of no size');
+    const wikiCosts = async () => storeCosts.monthly(await storeCosts.recorded('wiki'));
+    const unknownWiki = async (what) => {
+        for (let i = 0; i < 2; i++) {                                          // read twice: still unknown
+            const w = await wikiCosts();
+            const b2 = w.stores.find(x => x.store === 'b2');
+            assert.ok(b2.bytes === null && b2.usd === null && b2.unsized_copies === 1, `${what}: B2 is unknown, not 0 bytes`);
+            assert.strictEqual(w.total_usd, null, `${what}: the total is unknown`);
+            assert.ok(w.all_bytes === null && w.unsized_items === 1, `${what}: all items are unknown`);
+            assert.deepStrictEqual(w.if_all_in.map(x => x.usd), [null, null, null], `${what}: no store's what-if is $0`);
+            const r = await ops.report({ appId: 'wiki' });                     // the page reads the same, scoped to wiki
+            assert.deepStrictEqual(r.tiering.store_costs, w, `${what}: /me/ops carries it`);
+            const h = pages.renderOps({ person: { subject: 'usr_x', username: 'staff' }, report: r, canRecompute: false });
+            assert.ok(h.includes('1 copy not measured yet') && h.includes('1 item is not measured yet'), `${what}: the page says why`);
+        }
+    };
     const ops = require('../server/me/ops');
     const pages = require('../server/me/pages');
+    const reconcile = require('../server/objects/reconcile');
+    await unknownWiki('before verification');
+    await reconcile.reconcile({ verify: true, appId: 'wiki', head: async () => { throw new Error('B2 timed out'); } });
+    await unknownWiki('after a failed verification');
+    await reconcile.reconcile({ verify: true, appId: 'wiki', head: async () => ({ size: 30e9 }) });
+    rec = await storeCosts.recorded('wiki');
+    assert.deepStrictEqual(rec, { local: 0, r2: 0, b2: 30e9, all: 30e9, unsized: { local: 0, r2: 0, b2: 0, all: 0 } }, 'the measured copy is the store and the item');
+    const w = await wikiCosts();
+    near(w.stores.find(x => x.store === 'b2').usd, 20 * 0.00695, 'B2 bills the measured 30 GB');
+    near(w.if_all_in.find(x => x.store === 'r2').usd, 20 * 0.015, 'every item in R2: 30 GB, not $0');
+    near(w.if_all_in.find(x => x.store === 'b2').usd, 20 * 0.00695, 'every item in B2: 30 GB, not $0');
+    // A known item size still counts once, and a copy measured apart from it (a short copy) bills what it holds.
+    const sized = await model.createObject({ app_id: 'wiki', kind: 'file', visibility: 'public', lifecycle_status: 'ready', mime_type: 'image/png', size_bytes: 12e9 });
+    await model.upsertLocation(sized, { provider: 'local', key: `k/${sized}/local`, state: 'present', size_bytes: 12e9 });
+    await model.upsertLocation(sized, { provider: 'r2', key: `k/${sized}/r2`, bucket: 'b', state: 'corrupt', size_bytes: 11e9 });
+    rec = await storeCosts.recorded('wiki');
+    assert.deepStrictEqual(rec, { local: 12e9, r2: 11e9, b2: 30e9, all: 42e9, unsized: { local: 0, r2: 0, b2: 0, all: 0 } }, 'each copy its own size, each item once');
+    console.log('✅ a placeholder size is unknown until measured; the measured copy counts');
+
+    // ── /me/ops shows it, scoped like the page ──
     const rep = await ops.report({ appId: 'live' });
     near(rep.tiering.store_costs.stores.find(x => x.store === 'r2').usd, 10 * 0.015, 'the report bills live\'s R2 copies');
     near(rep.tiering.store_costs.if_all_in.find(x => x.store === 'b2').usd, 50 * 0.00695, 'and live\'s items all in B2');
@@ -111,11 +158,31 @@ const http = require('http');
     });
     const t = await get('/api/v1/tools/admin/storage/tiers');
     assert.strictEqual(t.status, 200, JSON.stringify(t.json));
-    assert.strictEqual(t.json.storeCosts.all_bytes, 63e9, 'service-wide, like the bill');
-    near(t.json.storeCosts.total_usd, 10 * 0.015 + 50 * 0.00695, 'total of every store');
+    assert.strictEqual(t.json.storeCosts.all_bytes, 63e9 + 42e9, 'service-wide, like the bill');
+    near(t.json.storeCosts.total_usd, (31 - 10) * 0.015 + (90 - 10) * 0.00695, 'total of every store');
     assert.ok(t.json.storeCosts.prices.find(x => x.store === 'b2').source_url);
-    server.close();
     console.log('✅ admin /tiers carries the bills');
+
+    // ── /buckets: a bucket scan that failed makes the month unknown, never the other bucket's bill alone ──
+    const realUsage = storage.getBucketUsage, realStatus = storage.bucketStatus;
+    storage.bucketStatus = async () => ({});
+    storage.getBucketUsage = async () => ({ b2: { configured: true, bucket: 'b', error: 'ListObjectsV2 timed out' }, r2: { configured: true, bucket: 'r', objects: 3, bytes: 40e9, prefixes: {} } });
+    let bk = await get('/api/v1/tools/admin/storage/buckets');
+    assert.strictEqual(bk.status, 200, JSON.stringify(bk.json));
+    assert.strictEqual(bk.json.costs.b2, null, 'the failed bucket has no bill');
+    near(bk.json.costs.r2.storageMonthly, 30 * 0.015, 'the scanned bucket keeps its own');
+    assert.strictEqual(bk.json.costs.totalStorageMonthly, null, 'the month is unknown, not R2 alone');
+    assert.deepStrictEqual(bk.json.costs.unknown, ['b2'], 'and it names the bucket');
+    storage.getBucketUsage = async () => ({ b2: { configured: false }, r2: { configured: true, bucket: 'r', objects: 3, bytes: 40e9, prefixes: {} } });
+    bk = await get('/api/v1/tools/admin/storage/buckets');
+    near(bk.json.costs.totalStorageMonthly, 30 * 0.015, 'a bucket that is not configured costs nothing');
+    assert.deepStrictEqual(bk.json.costs.unknown, []);
+    storage.getBucketUsage = async () => ({ r2: { configured: true, bucket: 'r', objects: 3, bytes: 40e9, prefixes: {} } });
+    bk = await get('/api/v1/tools/admin/storage/buckets');
+    assert.strictEqual(bk.json.costs.totalStorageMonthly, null, 'a bucket with no usage at all is not free');
+    storage.getBucketUsage = realUsage; storage.bucketStatus = realStatus;
+    server.close();
+    console.log('✅ /buckets: a failed scan leaves the month unknown');
 
     // ── A revision made before the price pages were recorded still reads with them ──
     const old = JSON.parse(JSON.stringify(costTiers.DEFAULTS));
