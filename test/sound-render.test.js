@@ -616,6 +616,27 @@ const { spawnSync } = require('child_process');
     assert.deepStrictEqual([(await model.getObject(heldRender)).lifecycle_status, await heldVariants()], ['ready', 0], 'withdrawal keeps the held render, without its variant');
     await model.softDelete(await model.getObject(heldSrc));
     await db.run('UPDATE media_objects SET render_of_sound = NULL WHERE id = ?', [heldRender]);
+    // And a render not held itself whose MP4 (its remux variant, GET …/download?format=mp4) is: a second maker's identical
+    // edit had taken its variant, so its source's delete left it ready. The upgrade gives the variant back, but deleting
+    // the render would delete the held MP4 with it (0013) and raise in the hold guard: it stays, with its MP4.
+    const mp4Src = await mk('mp4src.m4a', ['-f', 'lavfi', '-i', 'sine=frequency=700:duration=3', '-c:a', 'aac'], 'live', 'public', 6);
+    const mp4Snd = await call('POST', '/api/v2/live/sounds', { user: 9, key: 'held-mp4-1', body: { visibility: 'public', recipe: { v: 1, parts: [{ src: mp4Src, from_ms: 0, to_ms: 2000 }] } } });
+    assert.strictEqual(mp4Snd.status, 202, JSON.stringify(mp4Snd.body));
+    const mp4Render = (await waitSound(mp4Snd.body.sound.id, { user: 9 })).media_id;
+    const mp4Of = async (render) => {
+        const r = await model.getObject(render);
+        const id = await model.createObject({ app_id: 'live', owner_subject: r.owner_subject, owner_user_id: r.owner_user_id, lifecycle_status: 'ready',
+            kind: 'file', visibility: 'private', mime_type: 'video/mp4', size_bytes: 10, metadata: { derived_from: render } });
+        await model.setVariant(render, 'remux', id, 'object.remux');
+        return id;
+    };
+    const heldMp4 = await mp4Of(mp4Render);
+    const mp4Hold = await model.placeHold({ object_id: heldMp4, kind: 'moderation', reason: 'report under review' });
+    await db.run("DELETE FROM media_variants WHERE derived_object_id = ? AND variant_name LIKE 'snd-%'", [mp4Render]);
+    await db.run('UPDATE media_objects SET render_of_sound = NULL WHERE id = ?', [mp4Render]);
+    await model.softDelete(await model.getObject(mp4Src));
+    assert.deepStrictEqual([(await model.getObject(mp4Render)).lifecycle_status, (await model.getObject(heldMp4)).lifecycle_status], ['ready', 'ready'],
+        'with no variant, the source delete left the render and its held MP4');
     const markSql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0057_sound_render_mark.sql'), 'utf8')
         .split('\n').filter((l) => !l.startsWith('--')).join('\n').split(/;\s*(?:\n|$)/).map((q) => q.trim()).filter(Boolean);
     assert.ok(markSql.length === 4 && /^ALTER TABLE media_objects ADD COLUMN IF NOT EXISTS render_of_sound\b/.test(markSql[0]), 'the column, then the three backfills');
@@ -639,6 +660,39 @@ const { spawnSync } = require('child_process');
         (await db.get('SELECT status FROM media_sounds WHERE id = ?', [heldSnd.body.sound.id])).status], ['deleted', 'ready', 'withdrawn'],
     'the restored source is deleted again by its owner, the held render stays, and the sound stays taken back');
     await model.releaseHold(renderHold.id);
+    const mp4After = await model.getObject(mp4Render);
+    assert.deepStrictEqual([mp4After.render_of_sound, mp4After.lifecycle_status, (await model.getObject(heldMp4)).lifecycle_status],
+        [mp4Snd.body.sound.id, 'ready', 'ready'], 'the render of a held MP4 is marked and kept, and so is the MP4: the upgrade went through');
+    await model.releaseHold(mp4Hold.id);
+    await model.softDelete(await model.getObject(mp4Render));
+    // The same at run time: taking back (or deleting) a sound whose render's MP4 is held answers, drops the variants and
+    // keeps the render with its MP4, as it keeps a held render. It raised in the hold guard and rolled the withdrawal back.
+    resetLimits();
+    const liveSrc = await mk('mp4live.m4a', ['-f', 'lavfi', '-i', 'sine=frequency=800:duration=3', '-c:a', 'aac'], 'live', 'public', 6);
+    const twoHeld = [];
+    for (const [key, take] of [['held-mp4-2', 'withdraw'], ['held-mp4-3', 'delete']]) {
+        const snd = await call('POST', '/api/v2/live/sounds', { user: 9, key, body: { visibility: 'public', title: key, recipe: { v: 1, parts: [{ src: liveSrc, from_ms: 0, to_ms: key === 'held-mp4-2' ? 2000 : 2500 }] } } });
+        assert.strictEqual(snd.status, 202, JSON.stringify(snd.body));
+        const render = (await waitSound(snd.body.sound.id, { user: 9 })).media_id;
+        const mp4 = await mp4Of(render);
+        const hold = await model.placeHold({ object_id: mp4, kind: 'moderation', reason: 'report under review' });
+        const done = take === 'withdraw'
+            ? await call('POST', `/api/v2/live/sounds/${snd.body.sound.id}/withdraw`, { user: 6, body: { reason: 'not_consented' } })
+            : await call('DELETE', `/api/v2/live/sounds/${snd.body.sound.id}`, { user: 9 });
+        assert.strictEqual(done.status, take === 'withdraw' ? 200 : 204, `${take} with a held MP4 of its render: ${JSON.stringify(done.body)}`);
+        assert.deepStrictEqual([(await db.get('SELECT status FROM media_sounds WHERE id = ?', [snd.body.sound.id])).status, (await model.getObject(render)).lifecycle_status,
+            (await model.getObject(mp4)).lifecycle_status, (await db.all("SELECT 1 FROM media_variants WHERE derived_object_id = ? AND variant_name LIKE 'snd-%'", [render])).length],
+        [take === 'withdraw' ? 'withdrawn' : 'deleted', 'ready', 'ready', 0], `${take}: the sound goes, the render loses its variant and stays with its held MP4`);
+        const again = take === 'withdraw'
+            ? await call('POST', `/api/v2/live/sounds/${snd.body.sound.id}/withdraw`, { user: 6, body: { reason: 'not_consented' } })
+            : await call('DELETE', `/api/v2/live/sounds/${snd.body.sound.id}`, { user: 9 });
+        assert.deepStrictEqual([again.status, (await model.getObject(mp4)).lifecycle_status], [done.status, 'ready'], `${take} sent again answers the same`);
+        twoHeld.push({ render, hold });
+    }
+    for (const { render, hold } of twoHeld) {
+        await model.releaseHold(hold.id);
+        await model.softDelete(await model.getObject(render));
+    }
 
     // ── Deleting any source deletes the renders and the sounds; restoring brings them back once every source is ready ──
     const st = async (id) => (await model.getObject(id)).lifecycle_status;

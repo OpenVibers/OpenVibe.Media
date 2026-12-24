@@ -74,8 +74,9 @@ graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/route
   the marks the render job left (its `sound.render` variant, `derived_from` link or render cache row, as migration 0057
   reads them), never by its metadata: an ordinary asset naming a `render_key` is listed and served as ever.
 - Migration 0057 gives a render back its variant only while its sound is active or deleted with a source (a withdrawn,
-  maker-deleted or erased sound's renders lost theirs on purpose), and never deletes a held render: a hold placed
-  before a withdrawal and a source delete leaves the render as it was, and Media boots.
+  maker-deleted or erased sound's renders lost theirs on purpose), and never deletes a held render, nor one whose
+  derivative is held (its MP4, which 0013 would delete with it): a hold placed before a withdrawal and a source delete
+  leaves the render as it was, and Media boots.
 - The job runs in its own `sound` lane (`MEDIA_JOBS_SOUND_CONCURRENCY`, default 1), which keeps running while a
   stream records.
 
@@ -148,7 +149,7 @@ and restoring a source brings back neither the sound nor its renders (their vari
 own `DELETE` works the same way. Asking again (a retry after a lost reply) changes nothing: the files the sound shared
 with a twin went the first time, and what the twin made for itself since stays. A render that is running when its sound is deleted or withdrawn, or one of its
 sources is made private or hidden, checks again before it saves, and saves no file. A render under a legal hold stays,
-as every held object, but is handed out to nobody.
+as every held object, and so does one whose MP4 is held (deleting it would delete the MP4 too), but is handed out to nobody.
 
 **The render through the objects API.** A render, and any copy a job made of one (a remux, a split part: adopt()'s
 `derived_from` chain), is read, downloaded and restored only while its sound is active, every source is ready and not

@@ -433,7 +433,9 @@ function quotesMine(req, maker) {
 /**
  * A sound that is deleted or taken back loses its renders: each one made for it, and the files its head version would
  * serve (a render shared with another sound of the same maker is made again for that one on its next read). The
- * variant rows go first, so restoring a source never brings a render back. A held render stays, as every held object.
+ * variant rows go first, so restoring a source never brings a render back. A held render stays, as every held object,
+ * and so does one whose derivative (its MP4) is held: deleting it would delete that too (0013) and raise in the hold
+ * guard, rolling back the delete, withdrawal or erasure it is part of.
  * `shared` is false when this sound was already deleted or taken back (a replay of the request): its served files went
  * then, so the cache row now names what a surviving twin made for itself since, and only files made for this sound go.
  */
@@ -453,7 +455,7 @@ async function dropRenders(sound, { shared = true } = {}) {
         if (!served.has(id) && (obj.render_of_sound || md.sound_id) !== sound.id) continue;
         await db.run("DELETE FROM media_variants WHERE derived_object_id = ? AND variant_name LIKE 'snd-%'", [id]);
         await dropCopies(id);
-        if (obj.lifecycle_status === 'deleted') continue;
+        if (obj.lifecycle_status === 'deleted' || await model.isHeldBelow(id)) continue;
         try { await model.softDelete(obj, { by: 'sound.removed' }); } catch (err) {
             if (!(err instanceof model.HeldError)) throw err;
         }
@@ -467,7 +469,7 @@ async function dropCopies(id, depth = 0) {
         const copy = await model.getObject(r.from_object_id);
         if (!copy || (model.parseJson(copy.metadata, {}) || {}).derived_from !== id) continue;
         await dropCopies(copy.id, depth + 1);
-        if (copy.lifecycle_status === 'deleted') continue;
+        if (copy.lifecycle_status === 'deleted' || await model.isHeldBelow(copy.id)) continue;
         try { await model.softDelete(copy, { by: 'sound.removed' }); } catch (err) {
             if (!(err instanceof model.HeldError)) throw err;
         }

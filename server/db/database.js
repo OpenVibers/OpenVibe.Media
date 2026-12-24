@@ -105,6 +105,18 @@ function heldSql(ref) {
 }
 
 /**
+ * SQL: would deleting the object named by `ref` meet a hold? Its own (heldSql), or one of a derivative that is not
+ * deleted yet, all the way down (media_variants: a render's MP4, that one's thumbnail): migration 0013's trigger deletes
+ * those with it, and 0001's guard raises for a held one. Migration 0057 asks the same before it deletes a render.
+ */
+function heldTreeSql(ref) {
+    return `EXISTS (WITH RECURSIVE tree(id) AS (SELECT CAST(${ref} AS text) COLLATE "C"
+            UNION SELECT v.derived_object_id FROM tree t JOIN media_variants v ON v.object_id = t.id
+                    JOIN media_objects x ON x.id = v.derived_object_id AND x.lifecycle_status != 'deleted')
+        SELECT 1 FROM tree WHERE ${heldSql('tree.id')})`;
+}
+
+/**
  * Object-first write (WS-G task 1, C-75 retired 2026-10-10): run write() — a change to a projected
  * vods/clips/files row — and re-project the row's media_object in the same transaction
  * (objects/model.js withObject). Throws, with nothing written, when either part fails.
@@ -637,7 +649,7 @@ async function appFilesBytes(appId) {
 
 
 module.exports = {
-    openDb, initDb, openReadOnly, getDb, setDb, MIGRATIONS, run, get, all, close, withObject, heldSql,
+    openDb, initDb, openReadOnly, getDb, setDb, MIGRATIONS, run, get, all, close, withObject, heldSql, heldTreeSql,
     getSetting, setSetting,
     // apps
     hashApiKey, getApp, listApps, upsertApp, appAllowedOrigins, projectTenantId, ensureProjectTenant, isSandboxTenant,
