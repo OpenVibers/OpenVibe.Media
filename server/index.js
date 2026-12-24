@@ -57,6 +57,9 @@ const ready = (async () => {
     // Demand rollups (F2.4, placement/demand.js): reads per object × region × 5-minute bucket on the same handle.
     require('./placement/demand').useValkey(valkey);
     if (!drill.enabled) await require('./revocations').load();
+    // A restore drill's copy may predate sounds: which of its objects are renders is read once, before it serves
+    // (derive.isSoundRender cannot wait for it; sounds/schema.js).
+    else await require('./sounds/schema').schema();
     await require('./vod/tier-config').init(require('./vod/vod-storage').DEFAULTS);
     await require('./objects/tier-policy').init();
     await require('./placement/cost-tiers').init();
