@@ -380,15 +380,44 @@ async function generateVodThumbnail(vodId, filePath, opts = {}) {
     const isRecording = opts.liveEdge != null ? !!opts.liveEdge : !!(row && row.is_recording);
     const pic = await generatePicture(filePath, 'vod', vodId,
         isRecording ? { liveEdge: true } : { seekPercent: 10 });
-    const thumbUrl = pic && pic.url;
-    if (thumbUrl) {
-        const old = row && row.thumbnail_url;
-        // The row and its objects (the VOD's, and the thumbnail object that follows the picture) together. picture_dark
-        // goes with the picture it judged (null: not judged, e.g. at the live edge).
-        await db.withObject('vod', vodId, async () => await db.run('UPDATE vods SET thumbnail_url = ?, picture_dark = ? WHERE id = ?', [thumbUrl, pic.dark, vodId]));
-        _removeOldThumb(old, thumbUrl);   // the previous picture goes once nothing names it
+    if (!pic || !pic.url) return null;
+    return await _storePicture('vod', vodId, row, pic, opts);
+}
+
+/**
+ * Write a picture just made onto its row, only while the row still names the picture it had when the making began
+ * (compare and set). The search over a nearly black item's length can take most of a minute (and the dark redo pass
+ * asks for items nobody is looking at): a picture the owner uploaded, a private rename or another release's picture
+ * that came in meanwhile wins, and the one made here is dropped (12-24: an upload during the search was overwritten by
+ * the black frame, marked picture_dark, and the uploaded file was left behind). → the URL the row names now, or null.
+ * The row and its objects (the item's, and the thumbnail object that follows the picture) are written together;
+ * picture_dark goes with the picture it judged (null: not judged, e.g. at the live edge). opts.replaces: the picture
+ * the caller read before it decided to redo it (the dark redo job), compared instead of the one read here.
+ */
+async function _storePicture(kind, id, row, pic, opts = {}) {
+    const table = kind === 'vod' ? 'vods' : 'clips';
+    const old = opts.replaces !== undefined ? opts.replaces ?? null : (row ? row.thumbnail_url ?? null : null);
+    const won = row && await db.withObject(kind, id, async () => await db.get(
+        `UPDATE ${table} SET thumbnail_url = ?, picture_dark = ? WHERE id = ? AND thumbnail_url IS NOT DISTINCT FROM ? RETURNING id`,
+        [pic.url, pic.dark, id, old]));
+    if (won) {
+        _removeOldThumb(old, pic.url);   // the previous picture goes once nothing names it
+        return pic.url;
     }
-    return thumbUrl;
+    _removeOldThumb(pic.url, null);   // nothing names the picture made here
+    const now = await db.get(`SELECT thumbnail_url FROM ${table} WHERE id = ?`, [id]);
+    return (now && now.thumbnail_url) || null;
+}
+
+/**
+ * picture_dark as the VOD and clip answers say it: the row's mark, only while its picture is still the nearly black
+ * frame that was judged (its name carries the colour). A picture written without clearing the mark (an upload taken by
+ * the previous release during the mixed-version window, which knows nothing of the column) is not called dark.
+ */
+function pictureDark(row) {
+    if (!row || row.picture_dark !== true) return false;
+    const luma = lumaFromName(row.thumbnail_url);
+    return luma != null && luma < NEARLY_BLACK_LUMA;
 }
 
 // An audio-only recording has no frame to take (Media#240): its picture is the streamer's avatar card, made once and
@@ -419,13 +448,8 @@ async function generateClipThumbnail(clipId, filePath, opts = {}) {
     // A clip's own file is searched whole; a seek into a file with no window is never searched beyond its clip.
     const window = opts.seekSeconds ? (opts.window || false) : undefined;
     const pic = await generatePicture(filePath, 'clip', clipId, { seekSeconds: opts.seekSeconds || 0.5, window });
-    const thumbUrl = pic && pic.url;
-    if (thumbUrl) {
-        const old = row && row.thumbnail_url;
-        await db.withObject('clip', clipId, async () => await db.run('UPDATE clips SET thumbnail_url = ?, picture_dark = ? WHERE id = ?', [thumbUrl, pic.dark, clipId]));
-        _removeOldThumb(old, thumbUrl);
-    }
-    return thumbUrl;
+    if (!pic || !pic.url) return null;
+    return await _storePicture('clip', clipId, row, pic, opts);
 }
 
 function _removeOldThumb(oldUrl, newUrl) {
@@ -694,6 +718,7 @@ module.exports = {
     generatePicture,
     wideSeekPoints,
     lumaFromName,
+    pictureDark,
     NEARLY_BLACK_LUMA,
     colourOf,
     colourFromName,

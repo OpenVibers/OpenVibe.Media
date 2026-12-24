@@ -173,6 +173,16 @@ async function runInner(job) {
     const row = await rowOf(job.app_id, kind, id);
     if (!row) throw new JobError('not_found', `${kind} ${id} not found`, { permanent: true });
     const thumbService = require('../thumbnails/thumbnail-service');
+    // A job of the dark redo pass redoes the black picture it was queued for, and nothing else: one the owner uploaded,
+    // or one judged, since it was queued stays (checked again here, before anything is read, and by the write below).
+    const redo = job.created_by === DARK_REDO_BY;
+    if (redo) {
+        const luma = thumbService.lumaFromName(row.thumbnail_url);
+        if (row.picture_dark != null || luma == null || luma >= thumbService.NEARLY_BLACK_LUMA) {
+            return { url: row.thumbnail_url || null, kind, id, skipped: true, reason: 'picture_changed' };
+        }
+    }
+    const replaces = redo ? { replaces: row.thumbnail_url } : {};
     let failedSourceId = row && row.id != null ? Number(row.id) : null;
     let failedSourceSig = await fingerprint(null, row);
     const unavailable = (message) => {
@@ -251,8 +261,8 @@ async function runInner(job) {
         return { url, kind, id, audio_only: true };
     }
     const url = kind === 'vod'
-        ? await thumbService.generateVodThumbnail(id, source.value)
-        : await thumbService.generateClipThumbnail(id, source.value, virtual ? { seekSeconds: (Number(row.start_time) || 0) + 0.5, window: clipWindow(row) } : {});
+        ? await thumbService.generateVodThumbnail(id, source.value, replaces)
+        : await thumbService.generateClipThumbnail(id, source.value, { ...replaces, ...(virtual ? { seekSeconds: (Number(row.start_time) || 0) + 0.5, window: clipWindow(row) } : {}) });
     // A recording the health scan flagged for review that gives no frame is damaged where the frame was taken (VOD 6013,
     // 2026-10-27: no duration, VP9 data ffmpeg cannot decode): that is not going to change by asking again.
     if (!url && recording && recording.health_status === 'needs_review') {

@@ -7,7 +7,8 @@
  *   - a dark night scene: its own dark frame stays (no search, not marked), even with a bright moment elsewhere;
  *   - a virtual clip inside its VOD: the search stays inside the clip (a red scene outside it is never taken).
  * The one-time pass (sweepDarkRedo) asks for one black picture of the last 30 days at a time, never twice, then is done.
- * A picture someone uploads clears the mark.
+ * A picture someone uploads clears the mark, and wins over one being made meanwhile or a redo queued before it; a
+ * picture the previous release writes (it knows no picture_dark) is not called dark.
  *
  *   node --import ./test/helpers/pg-preload.mjs test/thumbnail-dark.test.js
  */
@@ -144,6 +145,54 @@ const { spawnSync } = require('child_process');
     assert.strictEqual(res.status, 200, await res.text());
     assert.strictEqual(await darkOf('clips', cBlack), null, 'a chosen picture is not judged dark');
     assert.strictEqual((await clipPublic(await db.getClipById(cBlack), { hls: false })).picture_dark, false);
+    const uploadTo = async (id) => {
+        const r = await fetch(`http://127.0.0.1:${server.address().port}/api/v1/live/thumbnails/clip/${id}`, {
+            method: 'POST', headers: { authorization: 'Bearer live-key', 'content-type': 'application/json' },
+            body: JSON.stringify({ image: chosen.toString('base64') }),
+        });
+        assert.strictEqual(r.status, 200);
+        return (await r.json()).url;
+    };
+    const onDisk = (url) => fs.existsSync(path.join(thumbs.THUMB_DIR, path.basename(url)));
+
+    // ── 7. A picture uploaded while the search runs (between the row's read and its write) wins over the black frame. ──
+    const cRace = await clip({ file: allBlack });
+    const realWithObject = db.withObject;
+    let hooked = false, uploaded = null, made = null;
+    db.withObject = async (kind, id, write) => {
+        if (!hooked && kind === 'clip' && Number(id) === cRace) {
+            hooked = true;   // the upload's own write passes straight through
+            uploaded = await uploadTo(cRace);
+            made = fs.readdirSync(thumbs.THUMB_DIR).find((f) => f.startsWith(`clip-${cRace}-`) && `/t/${f}` !== uploaded);
+        }
+        return await realWithObject(kind, id, write);
+    };
+    let raced;
+    try { raced = await thumbs.generateClipThumbnail(cRace, allBlack); } finally { db.withObject = realWithObject; }
+    assert.ok(uploaded && made, 'the upload came in while the picture was being made');
+    assert.strictEqual(raced, uploaded, 'the answer is the picture the row names now');
+    const rowRace = await db.getClipById(cRace);
+    assert.strictEqual(rowRace.thumbnail_url, uploaded, 'the uploaded picture stays');
+    assert.strictEqual(rowRace.picture_dark, null, 'and it is not marked dark');
+    assert.ok(onDisk(uploaded), 'its file stays');
+    assert.ok(!onDisk(`/t/${made}`), 'the black frame made meanwhile is not left behind');
+
+    // ── 8. The previous release (mixed-version window) writes a picture without knowing picture_dark: not called dark. ──
+    const cOld = await clip({ file: allBlack });
+    await thumbs.generateClipThumbnail(cOld, allBlack);
+    assert.strictEqual((await clipPublic(await db.getClipById(cOld), { hls: false })).picture_dark, true);
+    await db.run('UPDATE clips SET thumbnail_url = ? WHERE id = ?', [`/t/clip-${cOld}-1796485436799.jpg`, cOld]);   // its upload's statement
+    assert.strictEqual((await clipPublic(await db.getClipById(cOld), { hls: false })).picture_dark, false, 'an upload is not a dark frame');
+    await db.run('UPDATE vods SET thumbnail_url = ? WHERE id = ?', [`/t/vod-${vBlack}-1796485436799-80a0c0.jpg`, vBlack]);   // a bright frame
+    assert.strictEqual((await vodPublic(await db.getVodById(vBlack), { hls: false })).picture_dark, false, 'a bright picture is not dark');
+
+    // ── 9. A redo job queued for a black picture leaves the picture the owner uploaded before it ran. ──
+    const cLate = await clip({ file: like604, end: 24, thumb: blackName(6) });
+    const queued = await require('../server/jobs/queue').enqueue({ appId: 'live', type: 'thumbnail.regenerate', params: { kind: 'clip', id: cLate }, createdBy: 'system:thumbnail-dark-redo' });
+    const ownPick = await uploadTo(cLate);
+    const late = await jobs.spec.run(require('../server/jobs/queue').jobPublic(await db.get('SELECT * FROM media_jobs WHERE id = ?', [queued.job.id])), {});
+    assert.deepStrictEqual({ url: late.url, skipped: late.skipped, reason: late.reason }, { url: ownPick, skipped: true, reason: 'picture_changed' });
+    assert.strictEqual((await db.getClipById(cLate)).thumbnail_url, ownPick, 'the owner\'s picture stays');
     server.close();
 
     await db.close();

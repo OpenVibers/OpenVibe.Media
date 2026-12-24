@@ -9,7 +9,9 @@
   its frame and is marked `picture_dark: true` in the VOD and clip answers (migration `0054`; older rows read false). A
   dark night scene is not searched or marked, and a recording still live is never searched. A one-time pass
   (`MEDIA_THUMBNAIL_DARK_REDO`, off by default) redoes the black pictures of the last 30 days, one job at a time, each
-  item once, then stops.
+  item once, then stops. A made picture is written only while the row still names the picture it replaces, so one the
+  owner uploads during the search, or before a queued redo runs, stays; and `picture_dark` is said only while the
+  picture is still the judged black frame (a picture the previous release writes does not clear the mark).
 - **What is read from the paid store, by purpose (2026-12-23).** B2's daily download cap was reached on 12-23 and
   nobody could say from what: only reads through the shield were logged. Media now counts every read it makes of B2
   itself, by the bytes that came through the read's stream as they arrive, per UTC day and purpose
