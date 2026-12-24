@@ -102,32 +102,50 @@ function send(res, targetPath, headers = {}) {
 }
 
 /**
- * Refresh every cached slice of an object after it was deleted or replaced on a shielded provider: one request per
- * 10 MB slice to nginx's loopback-only refresh listener (a few at a time), which bypasses the cache and stores the
- * provider's answer (new bytes for a replaced object; a 404 for a deleted one, cached for a minute). Never throws;
+ * Refresh the cached slices of an object after it was deleted or replaced on a shielded provider: one request per
+ * cached 10 MB slice to nginx's loopback-only refresh listener (a few at a time), which bypasses the cache and stores
+ * the provider's answer (new bytes for a replaced object; a 404 for a deleted one, cached for a minute). The listener
+ * is asked first, with a HEAD that never reaches the provider, whether it holds the slice at all: on 2026-12-23 five
+ * recordings nobody had watched were fetched back whole, 30 GB, to refresh slices that were not there. A slice on its
+ * way in while the object changed is not in the index yet, so the absent ones are asked about once more after
+ * `settleMs` (in the background: `settled` resolves to how many were refreshed then). Never throws;
  * returns what it did. The listener is the only server on its port, so no Host header is needed (fetch drops it).
  */
-async function purge({ provider, key, size, presign, fetchImpl = globalThis.fetch, base = process.env.MEDIA_SHIELD_REFRESH_URL || 'http://127.0.0.1:8479', concurrency = PURGE_CONCURRENCY }) {
+async function purge({ provider, key, size, presign, fetchImpl = globalThis.fetch, base = process.env.MEDIA_SHIELD_REFRESH_URL || 'http://127.0.0.1:8479', concurrency = PURGE_CONCURRENCY, settleMs = 15000 }) {
     if (!enabled(provider) || !key || !edgeHost()) return { purged: 0, skipped: true };
     let url; try { url = await presign(provider, key, 300); } catch (err) { return { purged: 0, error: err.message }; }
     const t = target({ provider, url, edge: edgeHost() });
     if (!t) return { purged: 0, skipped: true };
     const refresh = t.replace('/_media_shield/', '/_media_shield_refresh/');
+    const probe = `${base}${t.split('?')[0].replace('/_media_shield/', '/_media_shield_held/')}`;
+    /** False only when the listener says it holds nothing for this slice; no answer, or an older nginx: refresh it. */
+    const held = async (range) => {
+        try { const r = await fetchImpl(probe, { method: 'HEAD', headers: { Range: range }, signal: AbortSignal.timeout(5000) }); return (r.headers && r.headers.get('x-shield-held')) !== 'MISS'; }
+        catch { return true; }
+    };
     const slices = Math.max(1, Math.ceil((Number(size) || SLICE_BYTES) / SLICE_BYTES));
-    let purged = 0, failed = 0, next = 0;
-    async function worker() {
-        while (next < slices) {
-            const i = next++;
-            const range = `bytes=${i * SLICE_BYTES}-${(i + 1) * SLICE_BYTES - 1}`;
-            try {
-                const r = await fetchImpl(base + refresh, { headers: { Range: range }, signal: AbortSignal.timeout(15000) });
-                try { await r.arrayBuffer(); } catch { /* drained */ }
-                purged++;
-            } catch { failed++; }
+    async function pass(todo) {
+        const out = { purged: 0, failed: 0, absent: [] };
+        let next = 0;
+        async function worker() {
+            while (next < todo.length) {
+                const i = todo[next++];
+                const range = `bytes=${i * SLICE_BYTES}-${(i + 1) * SLICE_BYTES - 1}`;
+                if (!await held(range)) { out.absent.push(i); continue; }
+                try {
+                    const r = await fetchImpl(base + refresh, { headers: { Range: range }, signal: AbortSignal.timeout(15000) });
+                    try { await r.arrayBuffer(); } catch { /* drained */ }
+                    out.purged++;
+                } catch { out.failed++; }
+            }
         }
+        await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, todo.length)) }, worker));
+        return out;
     }
-    await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, slices)) }, worker));
-    return { purged, failed, slices };
+    const first = await pass(Array.from({ length: slices }, (_, i) => i));
+    const settled = !first.absent.length || !settleMs ? Promise.resolve(0)
+        : new Promise((resolve) => { setTimeout(() => pass(first.absent).then((r) => resolve(r.purged), () => resolve(0)), settleMs).unref?.(); });
+    return { purged: first.purged, failed: first.failed, absent: first.absent.length, slices, settled };
 }
 
 module.exports = { target, send, purge, enabled, providers, onEdge, edgeOf, toEdge, failedOf, SLICE_BYTES, SHIELD_TTL_SECONDS, B2_UPSTREAM_HOST, EDGE_HEADER, FAILED_HEADER };
