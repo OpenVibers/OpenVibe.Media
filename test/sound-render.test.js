@@ -434,7 +434,11 @@ const { spawnSync } = require('child_process');
     assert.strictEqual((await model.getObject(oldRender)).lifecycle_status, 'ready', 'with no variant, the source delete left the old render');
     const markSql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0055_sound_render_mark.sql'), 'utf8')
         .split('\n').filter((l) => !l.startsWith('--')).join('\n').split(/;\s*(?:\n|$)/).map((q) => q.trim()).filter(Boolean);
-    for (const q of markSql) await db.getDb().query(q);
+    assert.ok(markSql.length === 4 && /^ALTER TABLE media_objects ADD COLUMN IF NOT EXISTS render_of_sound\b/.test(markSql[0]), 'the column, then the three backfills');
+    // ADD COLUMN IF NOT EXISTS is a no-op here (the column is there, only its value was cleared). Only on PGlite: under
+    // test:pg the test runs as the service role, and PostgreSQL checks table ownership before IF NOT EXISTS (the migration
+    // runner applies migrations as the owner). The backfills are data changes the service role may make, so they run on both.
+    for (const q of markSql) if (!q.startsWith('ALTER TABLE') || process.env.MEDIA_TEST_STORE !== 'pg') await db.getDb().query(q);
     const upgraded = await model.getObject(oldRender);
     assert.deepStrictEqual([upgraded.render_of_sound, upgraded.lifecycle_status], [listened.body.sound.id, 'deleted'], 'marked by its links, and deleted with its source');
     assert.deepStrictEqual((await db.all('SELECT object_id, variant_name FROM media_variants WHERE derived_object_id = ?', [oldRender])).map((v) => [v.object_id, v.variant_name]),
