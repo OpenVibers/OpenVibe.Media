@@ -149,16 +149,23 @@ function keyOf(rest) {
     return bytes >= 1 && bytes <= MAX_KEY_BYTES ? k : null;
 }
 
-/** The ready object a key names in a zone (S3-written, or a native object's derived key in the default zone). */
+/**
+ * The ready object a key names in a zone (S3-written, or a native object's derived key in the default zone). A sound's
+ * render (render_of_sound) is never one: it is handed out only through the sounds and objects APIs, which check its
+ * sources on every read, and an access key reads by namespace alone (nor may CopyObject make a copy that outlives
+ * that check).
+ */
 async function findObject(zone, tenantId, key) {
-    const row = await db.get(`SELECT * FROM media_objects WHERE zone_id = ? AND object_key = ? AND lifecycle_status = 'ready'`, [zone.id, key]);
+    const notRender = require('../sounds/schema').notRenderSql(await require('../sounds/schema').schema());   // a drill's copy may predate it
+    const row = await db.get(`SELECT * FROM media_objects WHERE zone_id = ? AND object_key = ? AND lifecycle_status = 'ready'
+        AND ${notRender}`, [zone.id, key]);
     if (row) return row;
     if (!zone.is_default || !DERIVED_KEY.test(key)) return null;
     const parts = key.split('/');
     const id = parts.pop();
     const ns = parts.length ? `${zone.namespace}.${parts.join('.')}` : zone.namespace;
     return await db.get(`SELECT * FROM media_objects WHERE id = ? AND app_id = ? AND namespace = ? AND object_key IS NULL
-        AND lifecycle_status = 'ready'`, [id, tenantId, ns]) || null;
+        AND lifecycle_status = 'ready' AND ${notRender}`, [id, tenantId, ns]) || null;
 }
 
 /** SQL for the key every object of a zone lists under (its own, or the derived one in the default zone). */
@@ -703,8 +710,9 @@ async function listObjects(req, res, zone, { v2 }) {
     const ek = effectiveKeySql(zone);
     const named = zone.is_default ? '' : ' AND o.zone_id = ?';
     const like = `${prefix.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+    const notRender = require('../sounds/schema').notRenderSql(await require('../sounds/schema').schema(), 'o');   // a drill's copy may predate it
     const page = (cursor, limit) => db.all(`SELECT * FROM (SELECT o.*, ${ek} AS s3_key FROM media_objects o WHERE ${scope.where}${named}
-        AND o.lifecycle_status = 'ready') x WHERE x.s3_key > ? AND x.s3_key LIKE ? ESCAPE '\\' ORDER BY x.s3_key LIMIT ?`,
+        AND o.lifecycle_status = 'ready' AND ${notRender}) x WHERE x.s3_key > ? AND x.s3_key LIKE ? ESCAPE '\\' ORDER BY x.s3_key LIMIT ?`,
     [...scope.args, ...(zone.is_default ? [] : [zone.id]), cursor, like, limit]);
     // Keys come in byte order. A delimiter folds every key below a common prefix into that prefix, so the cursor jumps
     // past the whole prefix (its last possible key) once the prefix is listed. A marker that is a common prefix itself
