@@ -515,7 +515,8 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null) {
         ? `https://openvibe.video/@${encodeURIComponent(record.username)}`
         : `${appUrl(record.app_id)}/@${encodeURIComponent(record.username)}`) : null;
     const description = snip(record.description || record.ai_overview || `${isVod ? 'A recorded live stream' : ai ? 'An AI-picked clip from a live stream' : 'A clip'}${by ? ` by ${by}` : ''} on the OpenVibe network.`, 200);
-    const thumb = abs(record.thumbnail_url);
+    // A private item's page is its owner's: its picture is signed, or /t/ would refuse it (private-pictures.js).
+    const thumb = require('../thumbnails/private-pictures').pictureUrl(kind, record, abs(record.thumbnail_url));
     const ownedByLive = (record.app_id || 'live') === 'live';
     const canonical = ownedByLive ? sourcePage(kind, record) : self;
     const playable = !readiness || !!readiness.playable;

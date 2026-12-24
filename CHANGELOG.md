@@ -8,6 +8,19 @@
   (each item once). The prices are one table in `media.cost_tiers` with the day each was read and its page
   (`sources`); `/admin/storage/buckets` carries the same table as `costs.prices`. A size that is not known shows
   "unknown", never $0. Prices are unchanged; R2's page says Standard storage goes to $0.0185/GB-month on 2027-03-15.
+- **A recording or clip that becomes private takes its pictures with it (2026-12-23, the owner's card).** `/t/<name>`
+  of a thumbnail or hover preview answered anyone who had saved the address, and Cloudflare kept a public copy for a
+  week (1,031 files were renamed by hand on 12-23). A change to private (a VOD's or clip's `PUT`, so Live's single and
+  bulk changes, a recording's other parts, the share sheet and the retire script) now gives `thumbnail_url`,
+  `preview_url` and `preview_webm_url` new random names (a hard link, the row only while it is still private and still
+  names the old files, then the old file unlinked) and purges the old `/t/` and `/p/` addresses and their `?w=&fmt=`
+  variants at Cloudflare (`MEDIA_CLOUDFLARE_PURGE_TOKEN`, `MEDIA_CLOUDFLARE_ZONE_ID`; unset = no purge). The old names
+  are written down first (`media_picture_purges`), and a purge Cloudflare does not confirm (a 5xx, a timeout, a 200
+  that is not a success, a restart) is sent again every 5 minutes, backing off to 6 hours, until it is confirmed or the
+  old copy's 7-day max-age has run out at the edge. A missing file keeps its column and never fails the change. `/t/` of a private item's picture answers only its owning app,
+  its owner or staff signed in to Media, its share list or the signed URL its own API answer and watch page carry,
+  always `private, no-store`; anybody else gets a 404, and a lookup that fails answers 503, never the file.
+
 - **Recordings cost less to send (2026-12-23).** The paid store hit its daily download cap and refused every read until
   midnight UTC. The cache on our own disk grows from 5 GB to 60 GB (it gives way below 40 GB free) and keeps a slice
   30 days; a download goes through it like playback; replacing a file refreshes only the slices the cache holds, not
