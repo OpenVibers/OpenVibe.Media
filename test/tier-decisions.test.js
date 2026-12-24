@@ -105,6 +105,19 @@ const crypto = require('crypto');
         await addVod(3, { views: 5, accessed: '-1 hours' });                          // below the threshold: no decision
         const sweep = await storage.runSweep();
         assert.deepStrictEqual([sweep.promoted, sweep.demoted], [1, 1], JSON.stringify(sweep));
+        // B2 charges per download and R2 does not: a public recording read from B2 moves whatever its views, a private one
+        // never does, and one that went private leaves R2 without waiting to go idle.
+        const move = async (id) => (await decisions(id)).map((x) => [x.action, x.from_provider, x.to_provider, x.outcome]);
+        await addVod(71, { provider: 'b2', views: 1, accessed: '-1 hours' });
+        await addVod(72, { provider: 'b2', views: 90, accessed: '-1 hours' });
+        await addVod(73, { provider: 'r2', views: 90, accessed: '-1 hours' });
+        await addVod(74, { provider: 'b2', views: 1, accessed: '-9 days' });
+        await db.run("UPDATE vods SET visibility = 'private', is_public = 0 WHERE id IN (72, 73)");
+        await storage.runSweep();
+        assert.deepStrictEqual([await move(71), await move(72), await move(73), await move(74)], [[['promote', 'b2', 'r2', 'done']], [], [['demote', 'r2', 'b2', 'done']], []]);
+        assert.ok(/charges per download/.test((await decisions(71))[0].reason) && /^private/.test((await decisions(73))[0].reason));
+        await db.run('DELETE FROM media_tier_decisions WHERE vod_id IN (71, 72, 73, 74)');
+        await db.run('DELETE FROM vods WHERE id IN (71, 72, 73, 74)');
         const [p] = await decisions(1);
         assert.deepStrictEqual([p.action, p.from_provider, p.to_provider, p.outcome, p.trigger], ['promote', 'local', 'r2', 'done', 'sweep']);
         assert.ok(/view_count 25 >= r2MinViews 20/.test(p.reason) && /r2RecentAccessDays 3/.test(p.reason), p.reason);
