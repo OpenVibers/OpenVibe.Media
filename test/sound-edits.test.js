@@ -24,9 +24,26 @@ const { spawnSync } = require('child_process');
     process.env.MEDIA_UPLOAD_MIN_FREE_MB = '0';
     process.env.MEDIA_PUBLIC_URL = 'https://media.test';
 
-    const stub = http.createServer((req, res) => { req.resume(); req.on('end', () => { res.setHeader('Content-Type', 'application/json'); res.end(req.url === '/oauth/token' ? '{"access_token":"tok","token_type":"Bearer","expires_in":300}' : '{}'); }); });
+    // The Network stand-in: tokens, and identity_legacy_map for Live's users (a sound made for an app's user is owned by
+    // their usr_ subject, sounds/routes.js storedMakerOf).
+    const subjectOf = (id) => `usr_01JFS${String(id).padStart(21, '0')}`;
+    const stub = http.createServer((req, res) => {
+        let raw = '';
+        req.on('data', (c) => { raw += c; });
+        req.on('end', () => {
+            res.setHeader('Content-Type', 'application/json');
+            if (req.url === '/oauth/token') return res.end('{"access_token":"tok","token_type":"Bearer","expires_in":300}');
+            if (req.url === '/internal/identity/resolve-batch') {
+                const q = JSON.parse(raw);
+                return res.end(JSON.stringify({ results: Object.fromEntries(q.ids.map((id) => [id, q.system === 'live' ? { subject: { type: 'user', id: subjectOf(id) } } : null])) }));
+            }
+            res.end('{}');
+        });
+    });
     await new Promise((r) => stub.listen(0, '127.0.0.1', r));
     const stubUrl = `http://127.0.0.1:${stub.address().port}`;
+    require('../server/config').network.internalUrl = stubUrl;
+    process.env.OV_OAUTH_CLIENT_SECRET = 'test-client-secret';
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const waitFor = async (fn, ms = 60000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await fn()) return true; await sleep(50); } return false; };
 
@@ -190,10 +207,18 @@ const { spawnSync } = require('child_process');
         placement.route = realRoute;
         storage.close();
     }
-    // A copy a job made of the render before (a split part follows no variant row), and the jobs API makes no more of it
+    // A copy a job made of the render before (a split part follows no variant row), and the jobs API makes no more of it.
+    // Today no job copies a render (derive.isSoundRender), so its mark is lifted while that old split runs.
+    const mark = (await db.get('SELECT render_of_sound FROM media_objects WHERE id = ?', [head.media_id])).render_of_sound;
+    assert.ok(mark, 'the render job marks its render');
+    const refusedSplit = (await queue.enqueue({ appId: 'live', type: 'object.split', objectId: head.media_id, params: { parts: 2 }, createdBy: 'test' })).job;
+    worker.kick();
+    assert.strictEqual((await queue.waitFor(refusedSplit.id)).status, 'failed', 'a job asked to copy a render makes nothing of it');
+    await db.run('UPDATE media_objects SET render_of_sound = NULL WHERE id = ?', [head.media_id]);
     const splitJob = (await queue.enqueue({ appId: 'live', type: 'object.split', objectId: head.media_id, params: { parts: 2 }, createdBy: 'test' })).job;
     worker.kick();
     const split = await queue.waitFor(splitJob.id);
+    await db.run('UPDATE media_objects SET render_of_sound = ? WHERE id = ?', [mark, head.media_id]);
     assert.strictEqual(split && split.status, 'succeeded', JSON.stringify(split && queue.jobPublic(split)));
     const parts = queue.parseJson(split.result, {}).parts.map((p) => p.object_id);
     assert.strictEqual((await call('GET', `/api/v2/live/objects/${parts[0]}`)).status, 200, "a part is the maker's while the sound plays");
@@ -335,9 +360,13 @@ const { spawnSync } = require('child_process');
     assert.strictEqual((await call('GET', `/api/v2/live/sounds/${qa.id}/download`, { user: 8 })).status, 302, 'it downloads while she shares it');
     const qaFile = (await call('GET', `/api/v2/live/sounds/${qa.id}`, { user: 8 })).body.sound.media_id;
     assert.strictEqual((await call('GET', `/api/v2/live/objects/${qaFile}/download`, { user: 8 })).status, 200, 'its file is the maker\'s asset');
+    // A copy made before jobs refused to copy a render (derive.isSoundRender): its mark is lifted while that remux runs.
+    const qaMark = (await db.get('SELECT render_of_sound FROM media_objects WHERE id = ?', [qaFile])).render_of_sound;
+    await db.run('UPDATE media_objects SET render_of_sound = NULL WHERE id = ?', [qaFile]);
     const remuxJob = (await queue.enqueue({ appId: 'live', type: 'object.remux', objectId: qaFile, params: {}, createdBy: 'test' })).job;
     worker.kick();
     const remuxed = await queue.waitFor(remuxJob.id);
+    await db.run('UPDATE media_objects SET render_of_sound = ? WHERE id = ?', [qaMark, qaFile]);
     assert.strictEqual(remuxed && remuxed.status, 'succeeded', JSON.stringify(remuxed && queue.jobPublic(remuxed)));
     const qaCopy = queue.parseJson(remuxed.result, {}).object_id;
     assert.strictEqual((await call('GET', `/api/v2/live/objects/${qaCopy}`, { user: 8 })).status, 200, 'a copy a job made of it is hers while she shares it');
