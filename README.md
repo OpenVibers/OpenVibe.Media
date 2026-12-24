@@ -49,7 +49,7 @@ without `DATABASE_URL`, development uses an embedded PGlite database in `data/pg
   the account and revocation subscriptions)
 - Backblaze B2 and Cloudflare R2 (S3 API) when configured; `ffmpeg`/`ffprobe` on the host
 - `openvibe-contracts` v0.494.0, `openvibe-sdk` v0.244.0 (tokens, events outbox, usage readings, per-actor limits),
-  `openvibe-shared` v4.511.0, pinned by release tarball
+  `openvibe-shared` v4.514.0, pinned by release tarball
 
 ## Capabilities
 
@@ -133,7 +133,7 @@ server/
                          storage.orphans.scan (monthly storage orphan report, service-wide, report only),
                          storage.move.cleanup (the alert for placement moves whose delete keeps failing, service-wide)
   client-ip.js           trust proxy = loopback; req.ip is the only client address
-(openvibe-shared v4.511.0, openvibe-contracts v0.494.0, openvibe-sdk v0.244.0: pinned release tarballs, installed by npm)
+(openvibe-shared v4.514.0, openvibe-contracts v0.494.0, openvibe-sdk v0.244.0: pinned release tarballs, installed by npm)
 scripts/smoke-test.sh    end-to-end smoke test (boots a temp instance)
 scripts/reconcile-objects.js / object-invariant.js / no-good-copy-report.js   object-model operator tools
 scripts/media-jobs.js     list jobs, run the size-invariant scan (dry run by default), approve/cancel proposals
@@ -735,7 +735,9 @@ video and image, and an app may declare any class in the object's metadata (`met
 `placement_class`), so each class's budgets, hysteresis band and R2 storage ceiling act on that class alone.
 Decisions:
 `media_object_tier_decisions`, `/admin/storage/tiers/objects/*`, `/me/ops`, and
-`media_tier_decisions_24h{target="object"}` (`test/object-tiering.test.js`). Objects in demand but over
+`media_tier_decisions_24h{target="object"}` (`test/object-tiering.test.js`); held and waiting-to-retry moves on their own in
+`media_tier_object_receipts_24h{action,receipt}` and `media_tier_object_moves_waiting_retry{action}`
+(`test/object-tiering-receipts-metrics.test.js`). Objects in demand but over
 `promoteMaxSizeMb`: the sweep's `oversize_blocked` and `media_tier_oversize_blocked`
 (`test/object-tiering-oversize-sweep.test.js`).
 
@@ -833,5 +835,5 @@ restart; afterwards `sudo ovhost rollback media --to <sha>`.
 <!-- versions:start -->
 - openvibe-contracts: v0.494.0
 - openvibe-sdk: v0.244.0
-- openvibe-shared: v4.511.0
+- openvibe-shared: v4.514.0
 <!-- versions:end -->
