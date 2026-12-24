@@ -67,6 +67,7 @@ const clipUpload = multer({
 // the clip.ready / clip.failed payloads leave them out, as vodPublic's do. `hls` selects the playlist
 // fields: undefined = discover them for this row (a single-item read), false = omit them (an event payload
 // must never carry a signed URL into the outbox), an object = the answer a list route already batched.
+const pictureUrl = (...a) => require('../thumbnails/private-pictures').pictureUrl(...a);
 async function clipPublic(clip, { readiness = false, hls, counts = false, realFor = null } = {}) {
     if (!clip) return null;
     // The distinct-visitor count is the creator's number as much as the real counts are: it is published only to a
@@ -101,9 +102,10 @@ async function clipPublic(clip, { readiness = false, hls, counts = false, realFo
         file_path: clip.file_path ? path.basename(clip.file_path) : null,
         // Absolute URLs — cross-origin consumers render these directly.
         playback_url: `${config.publicUrl}/c/${clip.id}`,
-        thumbnail_url: require('./finalize')._absUrl(clip.thumbnail_url),
-        preview_url: require('./finalize')._absUrl(require('../thumbnails/preview-service').normalizePreviewUrl(clip.preview_url)),
-        preview_webm_url: require('./finalize')._absUrl(require('../thumbnails/preview-service').normalizePreviewUrl(clip.preview_webm_url)),
+        // A private clip's pictures are signed for its own answer (server/thumbnails/private-pictures.js), never an event's.
+        thumbnail_url: pictureUrl('clip', clip, require('./finalize')._absUrl(clip.thumbnail_url), { hls }),
+        preview_url: pictureUrl('clip', clip, require('./finalize')._absUrl(require('../thumbnails/preview-service').normalizePreviewUrl(clip.preview_url)), { hls }),
+        preview_webm_url: pictureUrl('clip', clip, require('./finalize')._absUrl(require('../thumbnails/preview-service').normalizePreviewUrl(clip.preview_webm_url)), { hls }),
         // No picture in the source (an audio-only recording's clip): the player shows the avatar card, not a black box.
         audio_only: !!clip.audio_only,
         visibility: clip.visibility || 'public',
@@ -680,6 +682,8 @@ router.put('/:id', tenantAuth({ verb: 'write' }), async (req, res) => {
             await db.setClipVisibility(clip.id, visibility);
             const sharing = sharingOf(req);
             if (sharing) await sharing.syncAudience('clip', clip.id, visibility).catch((err) => console.warn('[Clips] share row not synced:', err.message));
+            // Made private: its thumbnail and previews get new names and the old addresses leave Cloudflare's cache.
+            if ((clip.visibility || (clip.is_public ? 'public' : 'private')) !== 'private') await require('../thumbnails/private-pictures').rename('clip', clip.id).catch((err) => console.warn('[Clips] pictures not renamed:', err.message));
             // Made public (or already public): its watch page and the sitemap are indexable now.
             await require('../indexnow-notify').pingWatch('clip', await db.getClipById(clip.id));
         }
