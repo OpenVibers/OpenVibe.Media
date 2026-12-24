@@ -75,9 +75,12 @@ async function _scanOne(vod, { deep }) {
             // repair it; one with no copy in remote storage either is marked missing_file instead of retried forever.
             if (!r.ok && r.skipped === 'not_local') {
                 const storage = require('./vod-storage');
-                const back = await storage.moveToHot(vod.id, { trigger: 'health', reason: 'needs repair' });
+                const back = await storage.moveToHot(vod.id, { trigger: 'health', reason: 'needs repair', copies: 1 });
                 if (back && back.ok) {
                     r = await repair.repairVod((await db.get('SELECT * FROM vods WHERE id = ?', [vod.id])) || vod, opts);
+                    if (!r.ok) await storage.moveToCold(vod.id).catch(() => null);   // the next try brings it here again
+                } else if (back && back.noRoom) {
+                    r = { ok: false, error: back.error };
                 } else if (back && /missing from remote storage/i.test(String(back.error || ''))) {
                     await storage.quarantineMissing(vod.id, 'needs_repair, and no copy on this host or in remote storage');
                     console.warn(`[VOD-Health] vod ${vod.id} needs repair but has no copy anywhere: marked missing_file`);
@@ -296,6 +299,8 @@ async function _masterSweep() {
 // moov first, no moof, the same length to 2%) before it replaces the local copy. B2's canonical copy is untouched until
 // the storage tier moves the VOD out again, with the remuxed file. At most one remux a pass.
 const LAYOUT_BATCH = 25;   // checks a pass: each is three 16-byte range reads (4 took 11 h for production's 521 recordings); still one remux a pass
+const LAYOUT_ROOM_WAIT_MS = 60 * 60000;   // one there was no room for is asked again after this
+const _layoutWaiting = new Map();   // id -> when, for those
 const _layoutSkip = new Set();   // ids this process could not read, fetch or fix (tried again after a restart)
 const _objects = () => require('../objects/model');
 
@@ -305,7 +310,7 @@ async function _remuxVerified(filePath, expectSeconds) {
     const tools = require('./media-tools');
     const layout = require('./mp4-layout');
     const bytes = (await fs.promises.stat(filePath)).size;
-    if (!(await tools.hasRoomFor(path.dirname(filePath), bytes))) return { ok: false, error: 'no room for the remux copy' };
+    if (!(await tools.hasRoomFor(path.dirname(filePath), bytes))) return { ok: false, noRoom: true, error: 'no room for the remux copy' };
     const tmp = filePath + '.layout.mp4';
     const code = await new Promise((resolve) => {
         let p;
@@ -433,6 +438,12 @@ async function _publishRepairedBytes(vodId, { offload = true } = {}) {
     }
 }
 
+function _layoutNoRoom(id, error) {
+    _layoutWaiting.set(id, Date.now() + LAYOUT_ROOM_WAIT_MS);
+    console.warn(`[VOD-Health] layout: vod ${id} waits: ${error}`);
+    return { id, status: 'no_room' };
+}
+
 async function _checkLayout(vod) {
     const storage = require('./vod-storage');
     const layout = require('./mp4-layout');
@@ -455,7 +466,8 @@ async function _checkLayout(vod) {
     if (!l.fragmented && l.moovFirst) { await mark(); return { id: vod.id, status: 'ok' }; }
     const fetched = !local;
     if (!local) {
-        const back = await storage.moveToHot(vod.id, { trigger: 'health', reason: 'fragmented MP4: remux for playback' });
+        const back = await storage.moveToHot(vod.id, { trigger: 'health', reason: 'fragmented MP4: remux for playback', copies: 1 });
+        if (back && back.noRoom) return _layoutNoRoom(vod.id, back.error);
         if (!back || !back.ok) {
             _layoutSkip.add(vod.id);
             console.warn(`[VOD-Health] layout: vod ${vod.id} is fragmented but could not be brought here: ${(back && back.error) || 'no answer'}`);
@@ -467,6 +479,9 @@ async function _checkLayout(vod) {
     }
     const r = await _remuxVerified(local, Number(vod.duration_seconds) || 0);
     if (!r.ok) {
+        // Brought here for nothing: back where it was, its bytes untouched.
+        if (fetched) await storage.moveToCold(vod.id).catch((e) => console.warn(`[VOD-Health] layout: vod ${vod.id} not put back: ${e.message}`));
+        if (r.noRoom) return _layoutNoRoom(vod.id, r.error);
         _layoutSkip.add(vod.id);
         console.warn(`[VOD-Health] layout: vod ${vod.id} stays as it is: ${r.error}`);
         return { id: vod.id, status: 'remux_failed' };
@@ -557,11 +572,12 @@ async function _layoutSweep() {
     let vods = [];
     try {
         vods = await db.all(`SELECT * FROM vods WHERE COALESCE(is_recording, 0) = 0 AND layout_checked_at IS NULL AND COALESCE(file_size, 0) > 0
-            AND (file_path LIKE '%.mp4' OR storage_key LIKE '%.mp4') ORDER BY id DESC LIMIT ?`, [LAYOUT_BATCH + _layoutSkip.size]);
+            AND (file_path LIKE '%.mp4' OR storage_key LIKE '%.mp4') ORDER BY id DESC LIMIT ?`, [LAYOUT_BATCH + _layoutSkip.size + _layoutWaiting.size]);
     } catch { return []; }
+    for (const [id, until] of _layoutWaiting) if (until <= Date.now()) _layoutWaiting.delete(id);
     const out = [];
     for (const vod of vods) {
-        if (_layoutSkip.has(vod.id) || out.length >= LAYOUT_BATCH) continue;
+        if (_layoutSkip.has(vod.id) || _layoutWaiting.has(vod.id) || out.length >= LAYOUT_BATCH) continue;
         let r;
         try { r = await _checkLayout(vod); } catch (e) { _layoutSkip.add(vod.id); r = { id: vod.id, status: 'error' }; console.warn(`[VOD-Health] layout check error for vod ${vod.id}:`, e.message); }
         out.push(r);

@@ -143,7 +143,7 @@ async function thumbList() {
 
 async function fetchTab(tab, page) {
     const off = (page - 1) * PAGE_SIZE;
-    const L = `ORDER BY created_at DESC LIMIT ${PAGE_SIZE} OFFSET ${off}`;
+    const L = `ORDER BY created_at DESC, id DESC LIMIT ${PAGE_SIZE} OFFSET ${off}`;
     switch (tab) {
         case 'videos': return {
             total: (await db.get(`SELECT COUNT(*) c FROM vods WHERE ${V_WHERE}`)).c,
@@ -155,7 +155,7 @@ async function fetchTab(tab, page) {
         };
         case 'files': return {
             total: (await db.get(`SELECT COUNT(*) c FROM files WHERE ${F_WHERE}`)).c,
-            cards: (await db.all(`SELECT * FROM files WHERE ${F_WHERE} ${L}`)).map(fileCard),
+            cards: (await db.all(`SELECT * FROM files WHERE ${F_WHERE} ORDER BY created_at DESC, key DESC LIMIT ${PAGE_SIZE} OFFSET ${off}`)).map(fileCard),
         };
         case 'emotes': return {
             total: (await db.get("SELECT COUNT(*) c FROM assets WHERE kind = 'emote'")).c,
@@ -176,7 +176,7 @@ async function fetchTab(tab, page) {
                 SELECT 'clip', id, title, description, ai_overview, thumbnail_url, duration_seconds, created_at, app_id, NULL, NULL, NULL, NULL FROM clips WHERE ${C_WHERE}
                 UNION ALL
                 SELECT 'asset', id, name, username, channel_username, kind, duration_seconds, created_at, app_id, NULL, NULL, NULL, NULL FROM assets
-                ORDER BY created_at DESC LIMIT ${PAGE_SIZE} OFFSET ${off}`);
+                ORDER BY created_at DESC, k, ref DESC LIMIT ${PAGE_SIZE} OFFSET ${off}`);
             const total = (await db.get(`SELECT
                 (SELECT COUNT(*) FROM vods WHERE ${V_WHERE}) +
                 (SELECT COUNT(*) FROM clips WHERE ${C_WHERE}) +
