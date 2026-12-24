@@ -19,6 +19,7 @@
 const db = require('../db/database');
 const namespaces = require('../objects/namespaces');
 const copyReport = require('../objects/copy-report');
+const storeCosts = require('../placement/store-costs');
 
 const iso = require('./explorer').iso;
 const clip = (s, n) => (s == null ? null : String(s).slice(0, n));
@@ -92,8 +93,21 @@ async function missing(appId, limit) {
             verification.statuses[r.status] = r.n;
         }
     }
+    // Recordings two rebuilds for seeking did not check out for (the health job's layout sweep): left as they are, for a
+    // person to look at. null: not known (a database from before migration 0051, a failed read), never "none".
+    let layoutLeft = null;
+    try {
+        const where = `layout_checked_at IS NULL AND COALESCE(layout_tries, 0) >= ? AND layout_tried_size = file_size${vs.sql}`;
+        const tries = require('../vod/health-job').LAYOUT_MAX_TRIES;
+        layoutLeft = {
+            total: Number((await db.get(`SELECT COUNT(*) AS n FROM vods WHERE ${where}`, [tries, ...vs.params])).n) || 0,
+            vods: (await db.all(`SELECT id, app_id, file_size, layout_tries, layout_error FROM vods WHERE ${where} ORDER BY id DESC LIMIT ?`, [tries, ...vs.params, limit]))
+                .map(v => ({ id: v.id, app_id: v.app_id, file_size: Number(v.file_size) || 0, tries: v.layout_tries, error: clip(v.layout_error, 300) })),
+        };
+    } catch { layoutLeft = null; }
     return {
         no_good_copy: { total: noGood, objects: noGoodList },
+        layout_left: layoutLeft,
         locations: { by_provider_state: byState, missing_or_corrupt: bad },
         vods_quarantined: quarantined,
         verification,
@@ -182,6 +196,8 @@ async function tiering(appId, limit) {
             } : null,
         },
         native_objects: nativeObjects,
+        // What each store's copies cost a month at today's list prices, and the bill if every item stood in one.
+        store_costs: storeCosts.monthly(await storeCosts.recorded(appId)),
         note: 'VODs tier by the media.storage_tier policy; native v2 objects keep their canonical copy and are cached in R2 by the media.object_tier policy, only while its activation gate is on (dry runs otherwise). The sweep, the gate and the provider switches are service-wide; counts follow the scope.',
     };
 }
