@@ -252,7 +252,7 @@ async function runInner(job) {
     }
     const url = kind === 'vod'
         ? await thumbService.generateVodThumbnail(id, source.value)
-        : await thumbService.generateClipThumbnail(id, source.value, virtual ? { seekSeconds: (Number(row.start_time) || 0) + 0.5 } : {});
+        : await thumbService.generateClipThumbnail(id, source.value, virtual ? { seekSeconds: (Number(row.start_time) || 0) + 0.5, window: clipWindow(row) } : {});
     // A recording the health scan flagged for review that gives no frame is damaged where the frame was taken (VOD 6013,
     // 2026-10-27: no duration, VP9 data ffmpeg cannot decode): that is not going to change by asking again.
     if (!url && recording && recording.health_status === 'needs_review') {
@@ -260,6 +260,13 @@ async function runInner(job) {
     }
     if (!url) throw generationFailed('Failed to generate thumbnail');
     return { url, kind, id };
+}
+
+/** Where a virtual clip lies in its VOD's file, for the search over its length when its first frame is nearly black. */
+function clipWindow(row) {
+    const start = Math.max(0, Number(row.start_time) || 0);
+    const end = Number(row.end_time) > start ? Number(row.end_time) : start + (Number(row.duration_seconds) || 0);
+    return end > start ? { start, end } : false;
 }
 
 // Under 1 KB is a container header at most, with no frame in it: no picture to take.
@@ -312,10 +319,8 @@ function dbTimeMs(value) {
 /** The stored thumbnail's file is on disk: a URL whose file is gone is not a picture (it answers 1×1). */
 /** Whether a thumbnail's name says its average colour is near black (luminance under 14, as frameIsBlack). */
 function isBlackName(url) {
-    const hex = require('../thumbnails/thumbnail-service').colourFromName(path.basename(String(url || '').split('?')[0]));
-    if (!hex) return false;
-    const r = parseInt(hex.slice(1, 3), 16), g = parseInt(hex.slice(3, 5), 16), b = parseInt(hex.slice(5, 7), 16);
-    return (0.2126 * r + 0.7152 * g + 0.0722 * b) < 14;
+    const luma = require('../thumbnails/thumbnail-service').lumaFromName(url);
+    return luma != null && luma < 14;
 }
 
 function hasPicture(row) {
@@ -458,7 +463,68 @@ async function sweepKind(app, kind, { now, batch, minAgeMs }) {
     return { missing, queued };
 }
 
+// ── The one-time redo of black pictures (12-24) ─────────────
+// Pictures made before the search over the whole length (generatePicture) stayed black when the first frame was: clip
+// 604 had a succeeded job, so the sweep above never asked again. This pass asks once for each VOD and clip of the last
+// 30 days whose stored picture is nearly black and not yet judged (picture_dark NULL), newest first, one job at a time:
+// nothing while one of its jobs is queued or running. An item it asked about once is never asked again (its job, even a
+// failed one, is the mark), and when none is left the pass says it is done and stops. Off unless
+// MEDIA_THUMBNAIL_DARK_REDO is on.
+const DARK_REDO_BY = 'system:thumbnail-dark-redo';
+const DARK_REDO_DONE = 'thumbnail_dark_redo.done';
+const DARK_REDO_DAYS = 30;
+
+let _darkRedoBusy = false;
+/** One step of the pass; a second call while one runs waits for the next tick, so two never queue two jobs. */
+async function sweepDarkRedo(opts = {}) {
+    if (_darkRedoBusy) return { done: false, queued: 0, waiting: true };
+    _darkRedoBusy = true;
+    try { return await darkRedoStep(opts); } finally { _darkRedoBusy = false; }
+}
+
+async function darkRedoStep({ now = Date.now() } = {}) {
+    if (await db.getSetting(DARK_REDO_DONE) === true) return { done: true, queued: 0 };
+    const active = await db.get(`SELECT 1 AS x FROM media_jobs WHERE job_type = ? AND created_by = ? AND status IN ('queued', 'running') LIMIT 1`, [TYPE, DARK_REDO_BY]);
+    if (active) return { done: false, queued: 0, waiting: true };
+    const since = new Date(now - DARK_REDO_DAYS * 24 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 19);
+    const notAsked = (t, kind) => `NOT EXISTS (SELECT 1 FROM media_jobs j WHERE j.app_id = ${t}.app_id AND j.job_type = '${TYPE}'
+        AND j.created_by = '${DARK_REDO_BY}' AND j.params::jsonb ->> 'kind' = '${kind}' AND j.params::jsonb ->> 'id' = ${t}.id::text)`;
+    const rows = await db.all(`SELECT 'vod' AS kind, v.id, v.app_id, v.thumbnail_url, v.created_at FROM vods v
+            WHERE v.created_at > ? AND v.picture_dark IS NULL AND v.thumbnail_url IS NOT NULL AND v.audio_only IS NOT TRUE
+              AND COALESCE(v.is_recording, 0) = 0 AND ${notAsked('v', 'vod')}
+        UNION ALL SELECT 'clip', c.id, c.app_id, c.thumbnail_url, c.created_at FROM clips c
+            WHERE c.created_at > ? AND c.picture_dark IS NULL AND c.thumbnail_url IS NOT NULL AND c.audio_only IS NOT TRUE
+              AND ${notAsked('c', 'clip')}
+        ORDER BY created_at DESC`, [since, since]);
+    const thumbService = require('../thumbnails/thumbnail-service');
+    let unsure = false;   // a picture that could not be read now: the pass is not done while one is left
+    for (const row of rows) {
+        const luma = thumbService.lumaFromName(row.thumbnail_url);
+        // A name with no colour cannot be judged from here, and a picture that is not on disk is the sweep above's.
+        if (luma == null || luma >= thumbService.NEARLY_BLACK_LUMA) continue;
+        if (pictureUnreadable(row)) { unsure = true; continue; }
+        if (!hasPicture(row)) continue;
+        // Asked again right before the write: the row may have been judged, emptied or deleted since the list was read.
+        const fresh = await rowOf(row.app_id, row.kind, Number(row.id));
+        if (!fresh || fresh.picture_dark != null || fresh.thumbnail_url !== row.thumbnail_url) continue;
+        const out = await require('./queue').enqueue({
+            appId: row.app_id, type: TYPE, params: { kind: row.kind, id: Number(row.id) },
+            dedupeActive: true, createdBy: DARK_REDO_BY,
+        });
+        // A job of another sweep already active for it does not carry this pass's mark: try the next one next time.
+        if (out && out.created) {
+            console.log(`[Thumbnails] dark redo: queued ${row.kind} ${row.id} (its picture is black)`);
+            return { done: false, queued: 1 };
+        }
+    }
+    if (unsure) return { done: false, queued: 0 };
+    await db.setSetting(DARK_REDO_DONE, '1', 'boolean');
+    console.log('[Thumbnails] dark redo: no black picture of the last 30 days is left to redo; the pass is done');
+    return { done: true, queued: 0 };
+}
+
 module.exports = {
+    sweepDarkRedo,
     spec: { lane: 'light', maxAttempts: 2, timeoutMs: 2 * 60 * 1000, needsObject: false, backoffS: () => 20, validate, run },
     targetOf,
     failedBefore,

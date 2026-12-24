@@ -108,6 +108,8 @@ async function clipPublic(clip, { readiness = false, hls, counts = false, realFo
         preview_webm_url: pictureUrl('clip', clip, require('./finalize')._absUrl(require('../thumbnails/preview-service').normalizePreviewUrl(clip.preview_webm_url)), { hls }),
         // No picture in the source (an audio-only recording's clip): the player shows the avatar card, not a black box.
         audio_only: !!clip.audio_only,
+        // The video is black all the way (its picture job looked over the whole length): the card can say so.
+        picture_dark: clip.picture_dark === true,
         visibility: clip.visibility || 'public',
         audience: clip.audience || ({ public: 'public', unlisted: 'link', private: 'private' }[clip.visibility || (clip.is_public ? 'public' : 'private')] || 'private'),
         ...(clip.share_members ? { members: clip.share_members } : {}),

@@ -81,6 +81,8 @@ async function vodPublic(vod, { readiness = false, revision = false, hls, counts
         preview_webm_url: pictureUrl('vod', vod, _absUrl(require('../thumbnails/preview-service').normalizePreviewUrl(vod.preview_webm_url)), { hls }),
         // No picture in the source (an audio-only browser broadcast, Media#240): one probe at finalize says so once.
         audio_only: !!vod.audio_only,
+        // The video is black all the way (its picture job looked over the whole length): the card can say so.
+        picture_dark: vod.picture_dark === true,
         storage_provider: vod.storage_provider || 'local',
         visibility: vod.visibility || 'public',
         // The share.v1 audience, when the caller looked it up: `people` has no visibility column of its own
