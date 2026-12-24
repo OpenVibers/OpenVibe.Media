@@ -187,10 +187,12 @@ const { Readable } = require('stream');
         // metadata names a "render_key" is no render (the uploader writes metadata): it is listed and found as ever.
         const drillMod = require('../server/drill');
         const soundSchema = require('../server/sounds/schema');
+        // DDL as the schema's owner (test/helpers/pg-preload.mjs): under test:pg the test's own role may not alter a table.
+        const asOwner = globalThis.__ovMediaTestDbAsOwner;
         const legacyRow = await db.get('SELECT kind, metadata FROM media_objects WHERE id = ?', [legacyId]);
         await db.run('UPDATE media_objects SET kind = ?, metadata = ? WHERE id = ?', ['asset', JSON.stringify({ sound_id: 'snd_01JG0000000000000000000000', render_key: 'f'.repeat(64) }), legacyId]);
-        await db.run('ALTER TABLE media_objects RENAME COLUMN render_of_sound TO render_of_sound_later');
-        await db.run('ALTER TABLE media_sounds RENAME TO media_sounds_later');
+        await asOwner('ALTER TABLE media_objects RENAME COLUMN render_of_sound TO render_of_sound_later');
+        await asOwner('ALTER TABLE media_sounds RENAME TO media_sounds_later');
         drillMod.enabled = true;
         soundSchema.forget();
         try {
@@ -200,8 +202,8 @@ const { Readable } = require('stream');
             out = await s3.send(new S3.HeadObjectCommand({ Bucket: 'default', Key: `avatars/${legacyId}` }));
             assert.strictEqual(Number(out.ContentLength), 3, 'and finds it by its key');
         } finally {
-            await db.run('ALTER TABLE media_sounds_later RENAME TO media_sounds');
-            await db.run('ALTER TABLE media_objects RENAME COLUMN render_of_sound_later TO render_of_sound');
+            await asOwner('ALTER TABLE media_sounds_later RENAME TO media_sounds');
+            await asOwner('ALTER TABLE media_objects RENAME COLUMN render_of_sound_later TO render_of_sound');
             await db.run('UPDATE media_objects SET kind = ?, metadata = ? WHERE id = ?', [legacyRow.kind, legacyRow.metadata, legacyId]);
             drillMod.enabled = false;
             soundSchema.forget();

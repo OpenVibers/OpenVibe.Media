@@ -484,11 +484,13 @@ const { spawnSync } = require('child_process');
     // render_key is no render there either: it is listed and read as ever.
     const drillMod = require('../server/drill');
     const soundSchema = require('../server/sounds/schema');
+    // DDL as the schema's owner (test/helpers/pg-preload.mjs): under test:pg the test's own role may not alter a table.
+    const asOwner = globalThis.__ovMediaTestDbAsOwner;
     const plainTwin = await model.createObject({ app_id: 'live', owner_user_id: 5, lifecycle_status: 'ready', kind: 'asset', visibility: 'public',
         mime_type: 'audio/mp4', size_bytes: 10, metadata: { sound_id: draft.body.sound.id, render_key: 'e'.repeat(64), notes: { render_key: 'mine' } } });
     for (const copy of ['from before sounds', 'from between 0055 and 0057']) {
-        await db.run('ALTER TABLE media_objects RENAME COLUMN render_of_sound TO render_of_sound_later');
-        if (copy === 'from before sounds') await db.run('ALTER TABLE media_sounds RENAME TO media_sounds_later');
+        await asOwner('ALTER TABLE media_objects RENAME COLUMN render_of_sound TO render_of_sound_later');
+        if (copy === 'from before sounds') await asOwner('ALTER TABLE media_sounds RENAME TO media_sounds_later');
         drillMod.enabled = true;
         soundSchema.forget();
         try {
@@ -507,8 +509,8 @@ const { spawnSync } = require('child_process');
             assert.strictEqual((await call('GET', '/api/v2/live/jobs?limit=200', { user: 5 })).status, 200, `${copy}: an app's user's job list too`);
             if (copy === 'from before sounds') assert.strictEqual((await call('GET', `/api/v2/live/jobs/${draftJob}`, asSubject(SUBJECTS[5]))).status, 404, 'a render job is read by no person there');
         } finally {
-            if (copy === 'from before sounds') await db.run('ALTER TABLE media_sounds_later RENAME TO media_sounds');
-            await db.run('ALTER TABLE media_objects RENAME COLUMN render_of_sound_later TO render_of_sound');
+            if (copy === 'from before sounds') await asOwner('ALTER TABLE media_sounds_later RENAME TO media_sounds');
+            await asOwner('ALTER TABLE media_objects RENAME COLUMN render_of_sound_later TO render_of_sound');
             drillMod.enabled = false;
             soundSchema.forget();
         }
