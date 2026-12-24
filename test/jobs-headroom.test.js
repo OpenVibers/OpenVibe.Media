@@ -115,6 +115,26 @@ const host = (batch, reasons = [], code = batch === 'run' ? 0 : 1) => ({ code, s
     assert.deepStrictEqual([(await queue.get(young)).status, (await queue.get(aged)).status], ['queued', 'queued']);
     assert.strictEqual(await heldN('heavy_job') - heldBefore, 1, 'only the job past its hour is held by the host');
     recorder.activeCount = activeCount;
+
+    // ── 3c. A long defer holds more than 100 heavy jobs (50 per tenant): every one counts, also those queued later.
+    //        Held jobs stay queued, so a count of the 100 oldest due ids saw the same 100 on every poll ──
+    const heldMany = await heldN('heavy_job');
+    for (const app of ['community', 'tools', 'games']) await db.upsertApp({ app_id: app, api_key: `${app}-key-headroom` });
+    const round = async () => {   // two light jobs one after the other: the worker has been round the heavy lane since
+        for (let i = 0; i < 2; i++) {
+            const l = (await queue.enqueue({ appId: 'live', type: 'test.hr.light', params: { round: crypto.randomUUID() } })).job.id;
+            assert.strictEqual((await queue.waitFor(l, 5000)).status, 'succeeded');
+        }
+    };
+    for (const app of ['community', 'tools']) for (let i = 0; i < 50; i++) await queue.enqueue({ appId: app, type: 'test.hr.heavy', params: { i } });
+    await round();
+    // young is due now that nobody records: held by the host since, so it counts too.
+    assert.strictEqual(await heldN('heavy_job') - heldMany, 101, '100 more held jobs and the young one');
+    for (let i = 0; i < 20; i++) await queue.enqueue({ appId: 'games', type: 'test.hr.heavy', params: { i } });
+    await round();
+    assert.strictEqual(await heldN('heavy_job') - heldMany, 121, 'jobs queued later in the same defer run count too');
+    await round();
+    assert.strictEqual(await heldN('heavy_job') - heldMany, 121, 'still each once');
     worker.stop();
     console.log('✅ worker: defer keeps the heavy job queued, the light job runs; run lets it go');
 

@@ -102,6 +102,8 @@ function last() { return cached ? cached.answer : null; }
 /**
  * Count the jobs `work` leaves waiting because the latest answer defers: each id once per defer run, so a job the
  * worker passes over on every poll counts once. Nothing while the gate is off or the latest answer says run. → n new.
+ * A caller passes every held id (up to MAX_SEEN): held jobs stay queued, so a list cut shorter would keep returning
+ * the same oldest ids and never count a job queued after them.
  */
 function held(work, ids) {
     const seen = heldSeen[work];
@@ -142,4 +144,4 @@ function _setRunner(fn) {
     for (const seen of Object.values(heldSeen)) seen.clear();
 }
 
-module.exports = { ask, last, parse, held, bind, _setRunner };
+module.exports = { ask, last, parse, held, bind, MAX_SEEN, _setRunner };

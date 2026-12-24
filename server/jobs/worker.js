@@ -219,8 +219,9 @@ async function tick() {
                 // Batch work asks the host first (headroom.js; off unless MEDIA_HEADROOM_CMD): the other lanes never wait.
                 if (lane.name === 'heavy' && inLane('heavy') < max && (await headroom.ask()).batch === 'defer') {
                     // Each job it leaves queued counts once per defer run: media_headroom_held_total{work="heavy_job"}.
-                    // Only the jobs this tick could have claimed (while somebody records, those that waited their hour).
-                    try { headroom.held('heavy_job', await queue.dueIds(lane.types, waited)); } catch (err) { console.warn('[Jobs] headroom held count:', err.message); }
+                    // Only the jobs this tick could have claimed (while somebody records, those that waited their hour),
+                    // all of them: dueIds' default 100 kept returning the same oldest ids, so a job queued after them never counted.
+                    try { headroom.held('heavy_job', await queue.dueIds(lane.types, { ...waited, limit: headroom.MAX_SEEN })); } catch (err) { console.warn('[Jobs] headroom held count:', err.message); }
                     continue;
                 }
                 // A stopped worker claims nothing more (11-18: a tick already under way when stop() ran claimed a job
