@@ -177,7 +177,8 @@ function llmsTxt() {
 async function indexableWatchRows(limit = MAX_URLS) {
     const sandbox = await sandboxApps();
     const out = [];
-    const base = ['id', 'app_id', 'visibility', 'is_public', 'title', 'description', 'ai_overview', 'thumbnail_url', 'file_path', 'duration_seconds', 'view_count', 'created_at'];
+    // object_id: the uploader (its owner_subject) decides whether /llms-full.txt may carry the page (server/ai-training.js).
+    const base = ['id', 'app_id', 'visibility', 'is_public', 'title', 'description', 'ai_overview', 'thumbnail_url', 'file_path', 'duration_seconds', 'view_count', 'created_at', 'object_id'];
     // Qualify the clip columns: its LEFT JOIN adds the source VOD's own id, app_id and visibility.
     const cols = (alias, extra = []) => [...base, ...extra].map((c) => `${alias}.${c}`).join(', ');
     for (const kind of ['vod', 'clip']) {
@@ -211,11 +212,31 @@ async function indexableWatchRows(limit = MAX_URLS) {
  * than the estate changes.
  */
 let _llmsFull = { at: 0, body: null };
+// A person who turns off "Use my public posts for AI training" leaves this file at once (server/ai-training.js): their
+// pages are left out of each build, and a change drops the kept build and any build already under way.
+let _llmsFullGen = 0;
+require('../ai-training').onChange(() => { _llmsFullGen++; _llmsFull = { at: 0, body: null }; });
+
+/** The uploaders of rows, by media object (null when the lookup failed: every row is then read as off). */
+async function ownersOf(rows) {
+    const ids = [...new Set(rows.map(({ row }) => row.object_id).filter(Boolean))];
+    if (!ids.length || !require('../ai-training').enabled()) return new Map();
+    try {
+        const found = await db.all(`SELECT id, owner_subject FROM media_objects WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
+        return new Map(found.map((o) => [o.id, o.owner_subject || null]));
+    } catch {
+        return null;
+    }
+}
 
 async function llmsFullTxt() {
     if (_llmsFull.body != null && Date.now() - _llmsFull.at < LLMS_FULL_TTL_MS) return _llmsFull.body;
+    const gen = _llmsFullGen;
     const base = config.publicUrl;
-    const rows = await indexableWatchRows(MAX_FULL_PAGES);
+    const all = await indexableWatchRows(MAX_FULL_PAGES);
+    const owners = await ownersOf(all);
+    // A row whose object could not be read (the lookup failed, or the object went) is off: left out.
+    const rows = await require('../ai-training').keepTrainable(all, ({ row }) => (owners && owners.has(row.object_id) ? owners.get(row.object_id) : undefined));
     const watchPages = [];
     let bytes = 0;
     for (const { kind, row } of rows) {
@@ -246,7 +267,7 @@ async function llmsFullTxt() {
     });
     const firstSection = body.indexOf('\n## ');
     const withCli = firstSection >= 0 ? body.slice(0, firstSection + 1) + block + body.slice(firstSection + 1) : block + body;
-    _llmsFull = { at: Date.now(), body: withCli };
+    if (gen === _llmsFullGen) _llmsFull = { at: Date.now(), body: withCli };
     return withCli;
 }
 

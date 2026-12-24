@@ -37,6 +37,7 @@ const pages = require('./pages');
 const sharingLib = require('../sharing');
 const sourceVod = require('./source-vod');
 const notFoundPage = require('./not-found-page');
+const aiTraining = require('../ai-training');
 // A restore drill (MEDIA_DRILL) serves no stored bytes: every byte route answers 503 before it looks
 // at a file path (the database's paths are production's files). Watch pages still render.
 const drill = require('../drill');
@@ -161,7 +162,7 @@ function downloadDisposition(req, kind, record, ext) {
  * the clip is closed) into a fragmented MP4 piped to the reader, so it starts at once and no file is kept. The headers
  * go out with the first bytes: a remux that fails before them is a 502 the caller can show.
  */
-function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly = false) {
+function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly = false, robots = 'noindex') {
     if (_remuxing >= REMUX_MAX) {
         res.set('Retry-After', '5');
         return res.status(503).json({ error: 'Other downloads are being prepared: try again in a few seconds' });
@@ -186,7 +187,7 @@ function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly 
         if (!started) {
             started = true;
             res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Disposition': disposition, 'Cache-Control': closed || membersOnly ? 'private, no-store' : 'private, max-age=0',
-                'X-Robots-Tag': 'noindex', 'X-Content-Type-Options': 'nosniff' });
+                'X-Robots-Tag': robots, 'X-Content-Type-Options': 'nosniff' });
         }
         if (!res.write(chunk)) { ff.stdout.pause(); res.once('drain', () => ff.stdout.resume()); }
     });
@@ -208,7 +209,6 @@ function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly 
  */
 async function serveMediaRecord(kind, record, req, res) {
     const vodStorage = require('../vod/vod-storage');
-    const noindex = { 'X-Robots-Tag': 'noindex' };
 
     const visibility = recordVisibility(record);
     const sharing = req.app && req.app.locals ? req.app.locals.sharing : null;
@@ -244,6 +244,11 @@ async function serveMediaRecord(kind, record, req, res) {
         return notFound(req, res);
     }
 
+    // The uploader turned off "Use my public posts for AI training" (server/ai-training.js): noai, noimageai. The page
+    // may wait for the check; bytes take only the answer already kept, never a Network call of their own.
+    const train = await aiTraining.mayTrain(await aiTraining.ownerOfRecord(record), { wait: pages.wantsHtmlPage(req) });
+    const noindex = { 'X-Robots-Tag': aiTraining.robots('noindex', train) };
+
     // A virtual clip (F3.5) has no file: its bytes are its HLS playlist over the source's timeline. Every reader allowed
     // here (public, the owner, or a 'getc' URL from GET /api/clips/:id/signed-url) is sent to the master playlist,
     // signed for a closed clip with the clip's own 'hls' token, which reaches only the segments inside the clip's
@@ -260,7 +265,7 @@ async function serveMediaRecord(kind, record, req, res) {
         if (!closed && pages.wantsHtmlPage(req)) {
             const canonical = pages.canonicalPageUrl(kind, record);
             if (canonical) {
-                res.set({ 'Cache-Control': audience === 'people' ? 'private, no-store' : 'private, max-age=0', 'X-Robots-Tag': 'noindex' });
+                res.set({ 'Cache-Control': audience === 'people' ? 'private, no-store' : 'private, max-age=0', ...noindex });
                 return res.redirect(302, canonical);
             }
         }
@@ -268,8 +273,8 @@ async function serveMediaRecord(kind, record, req, res) {
         if (!config.hls.enabled || !record.object_id || record.status !== 'ready') return res.status(404).json({ error: 'Media file unavailable' });
         await trackUniqueView(kind, record.id, req, record.user_id);
         const asFile = downloadDisposition(req, kind, record, '.mp4');
-        if (asFile) return sendVirtualClipFile(req, res, record, closed, asFile, audience === 'people');
-        res.set({ 'Cache-Control': audience === 'people' ? 'private, no-store' : 'private, max-age=0', 'X-Robots-Tag': 'noindex' });
+        if (asFile) return sendVirtualClipFile(req, res, record, closed, asFile, audience === 'people', noindex['X-Robots-Tag']);
+        res.set({ 'Cache-Control': audience === 'people' ? 'private, no-store' : 'private, max-age=0', ...noindex });
         return res.redirect(302, closed ? require('../objects/signing').signedPlaylistUrl(record.object_id).url : `${config.publicUrl}/o/${record.object_id}/master.m3u8`);
     }
 
@@ -291,7 +296,8 @@ async function serveMediaRecord(kind, record, req, res) {
         record.counts = await require('../views/unified').countsFor({ service: 'media', kind, id: String(record.id) });
         res.set('Cache-Control', cache.htmlHeaders(visibility === 'public' ? { maxAge: 60, swr: 0 } : { private: true }));
         const captionLangs = await require('./captions').languagesForRecord(kind, record, req).catch(() => []);
-        return res.type('html').send(pages.renderWatchPage(kind, record, await require('../objects/readiness').forRow(record), captionLangs));
+        if (!train) require('openvibe-shared/agent-layer').noTraining(res);
+        return res.type('html').send(pages.renderWatchPage(kind, record, await require('../objects/readiness').forRow(record), captionLangs, { train }));
     }
     if (drill.refuseBytes(res)) return;
 
@@ -337,7 +343,7 @@ async function serveMediaRecord(kind, record, req, res) {
             if (!share.ok) return crawlerShare.refuse(res, share);
         }
         if (plan?.kind === 'redirect') {
-            const own = { 'Cache-Control': audience === 'people' ? 'private, no-store' : 'private, max-age=0', 'X-Robots-Tag': 'noindex' };
+            const own = { 'Cache-Control': audience === 'people' ? 'private, no-store' : 'private, max-age=0', ...noindex };
             if (edge) { res.set(own); return res.redirect(302, edge); }
             if (shieldable && shield.onEdge(req)) {
                 const url = await vodStorage.presignGet(plan.provider, key, shield.SHIELD_TTL_SECONDS).catch(() => null);
@@ -409,7 +415,8 @@ async function dvrSource(req, res) {
     if (!filePath) { notFoundBytes(res); return null; }
     const index = await require('../vod/fmp4-index').refresh(filePath);
     if (index.broken || !index.initEnd) { notFoundBytes(res); return null; }
-    res.set({ 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin', 'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': 'noindex' });
+    const train = await aiTraining.mayTrain(await aiTraining.ownerOfRecord(vod), { wait: false });   // kept answer only
+    res.set({ 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin', 'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': aiTraining.robots('noindex', train) });
     return { vod, filePath, index };
 }
 const dvrRoute = (fn) => async (req, res) => {
