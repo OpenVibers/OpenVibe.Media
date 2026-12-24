@@ -16,7 +16,7 @@
  * DELETE /:id                 soft delete (bytes kept MEDIA_DELETE_RETENTION_DAYS); 409 when held
  * POST   /:id/restore         undo a soft delete inside the retention period
  * POST   /:id/rotate          turn a ready JPEG/PNG/WebP picture 90/180/270 degrees (owner only; audited;
- *                              Idempotency-Key or If-Match: content_hash makes a retry answer once)
+ *                              Idempotency-Key or If-Match: turn_tag makes a retry answer once)
  * GET    /:id/download        302 to the public location, or a signed short-lived URL for private objects
  * GET    /:id/holds           retention holds (?all=1 includes released), and the holds a clip inherits from its VOD
  * POST   /:id/holds           place a hold  { kind, reason, note, placed_by | created_by }   (app key only)
@@ -66,6 +66,7 @@ const { tenantAuth, tenantCors, tenantPath, namespaceGrant } = require('../auth'
 const { announce } = require('../announce');
 const { limits } = require('../actor-limits');
 const review = require('./review');
+const aiTraining = require('../ai-training');
 
 const MB = 1024 * 1024;
 // Each route checks its verb for the namespace it works in (the object's, or the one init names).
@@ -869,11 +870,12 @@ router.post('/:id/rotate', upload, limits('media.object.rotate', { minute: 60, h
         const owner = (req.authType === 'user' && obj.owner_user_id != null && obj.owner_user_id === req.userId)
             || (Boolean(subject) && Boolean(obj.owner_subject) && subject === obj.owner_subject);
         if (!owner) return problem(res, 403, 'media.rotate.forbidden', 'Only the picture\'s owner can turn it');
-        const { rotateObject, degreesOf, fromHashOf } = require('../images/rotate');
+        const { rotateObject, degreesOf, clickOf } = require('../images/rotate');
         const degrees = degreesOf(req.body);
-        // The picture this click was made on (If-Match or expected_content_hash: the object's content_hash). It
-        // tells a retry of the same click from a new click without an Idempotency-Key (images/rotate.js).
-        const fromHash = fromHashOf(req.get('If-Match') || (req.body && req.body.expected_content_hash));
+        // The picture this click was made on (If-Match or expected_content_hash: the object's turn_tag, or its bare
+        // content_hash). It tells a retry of the same click from a new click without an Idempotency-Key
+        // (images/rotate.js).
+        const click = clickOf(req.get('If-Match') || (req.body && req.body.expected_content_hash));
         const by = subject ? `user:${subject}` : `user_id:${req.userId}`;
         const headerKey = req.get('Idempotency-Key');
         const bodyKey = req.body && (req.body.operation_id != null ? req.body.operation_id : req.body.operationId);
@@ -883,7 +885,7 @@ router.post('/:id/rotate', upload, limits('media.object.rotate', { minute: 60, h
             operationId = String(rawKey);
             if (!/^[\x21-\x7e]{1,200}$/.test(operationId)) return problem(res, 400, 'media.rotate.invalid', 'operation id must be 1-200 visible ASCII characters');
         }
-        const updated = await rotateObject(obj, degrees, { by, ...(operationId ? { operationId } : {}), ...(fromHash ? { fromHash } : {}) });
+        const updated = await rotateObject(obj, degrees, { by, ...(operationId ? { operationId } : {}), ...(click ? { fromHash: click.hash, fromGeneration: click.generation } : {}) });
         await namespaces.reconcileChain(req.appRow, obj.namespace);
         const out = await model.objectPublic(updated);
         return res.json({ ...out, rotation: Number(model.parseJson(updated.metadata, {}).rotation) || 0 });
@@ -1062,8 +1064,10 @@ async function hlsObject(req, res, next) {
     if (closed && !signed) { res.status(404).json({ error: 'Not found' }); return null; }
     if (obj.lifecycle_status === 'deleted') { res.status(410).json({ error: 'Gone' }); return null; }
     if (obj.lifecycle_status !== 'ready') { res.status(404).json({ error: 'Not found' }); return null; }
+    // The object's owner and, for a clip, its source's (server/ai-training.js); the kept answer only, as GET /o/:id.
+    const train = await aiTraining.mayTrain(await aiTraining.ownersOfObject(obj.id), { wait: false });
     res.set({
-        'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': 'noindex',
+        'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': aiTraining.robots('noindex', train),
         'Cache-Control': closed ? 'private, no-store' : 'public, max-age=300',
         ...(!closed && { 'Access-Control-Allow-Origin': '*' }),
     });
@@ -1103,7 +1107,7 @@ publicRouter.get('/:id/source/index.m3u8', hlsRoute(async (req, res, { obj, quer
  * A packed segment: bytes [offset, offset + length) of its chunk, from a local file or a ranged GET of a presigned URL,
  * answered as if the segment were its own file (Range over the segment, 206/416, Content-Length).
  */
-async function sendSlice(req, res, { file, url, offset, length, packed = false, headers }) {
+async function sendSlice(req, res, { file, url, provider = null, offset, length, packed = false, headers }) {
     const sliceEnd = offset + length;
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length)
         || length <= 0 || !Number.isSafeInteger(sliceEnd)) return false;
@@ -1133,7 +1137,9 @@ async function sendSlice(req, res, { file, url, offset, length, packed = false, 
         // the wrong bytes, and must fail over to the next copy instead.
         const limits = { minimumLength: sliceEnd, ...(packed ? {} : { exactLength: sliceEnd }) };
         if (up.status === 206 && matchesUpstreamRange(up.headers.get('content-range'), offset + start, offset + end, limits)) {
-            body = Buffer.from(await up.arrayBuffer());
+            // Media reads these bytes itself to pass them on: counted against B2's daily cap as they arrive, so a slice
+            // cut halfway (the viewer seeked away, a timeout) still counts what came.
+            body = await require('../placement/b2-reads').readResponse(provider, 'playback', up);
         } else {
             // Release a failed copy before trying the next one.
             await up.body?.cancel();
@@ -1184,7 +1190,7 @@ async function sendSegmentRow(req, res, { obj, closed }, row, rendition) {
             || await require('../vod/vod-storage').presignGet(loc.provider, loc.key, 300, packed ? {} : { contentType: mime }).catch(() => null);
         if (!url) continue;
         if (packed) {
-            if (await sendSlice(req, res, { url, ...slice }) !== false) return;
+            if (await sendSlice(req, res, { url, provider: loc.provider, ...slice }) !== false) return;
             continue;
         }
         // R2 answers without Access-Control-Allow-Origin, so a browser in CORS mode (native HLS and hls.js both)
@@ -1194,7 +1200,7 @@ async function sendSegmentRow(req, res, { obj, closed }, row, rendition) {
             const size = Number(row.byte_length)
                 || Number((await require('../vod/vod-storage').headObject('r2', loc.key).catch(() => null) || {}).size);
             if (!(size > 0)) continue;
-            if (await sendSlice(req, res, { url, offset: 0, length: size, headers }) !== false) return;
+            if (await sendSlice(req, res, { url, provider: loc.provider, offset: 0, length: size, headers }) !== false) return;
             continue;
         }
         res.set('Cache-Control', 'private, max-age=0');
@@ -1258,12 +1264,15 @@ publicRouter.get('/:id', async (req, res) => {
         if (obj.lifecycle_status === 'deleted') return res.status(410).json({ error: 'Gone' });
         if (obj.lifecycle_status !== 'ready') return res.status(404).json({ error: 'Not found' });
 
+        // The uploader (or, for a clip, the owner of its source) turned off "Use my public posts for AI training": noai,
+        // noimageai, from the answer already kept (server/ai-training.js), never a Network call of this request's own.
+        const robots = aiTraining.robots('noindex', await aiTraining.mayTrain(await aiTraining.ownersOfObject(obj.id), { wait: false }));
         const mime = obj.mime_type || 'application/octet-stream';
         const md = model.parseJson(obj.metadata, {});
         const headers = {
             'Content-Type': mime,
             'X-Content-Type-Options': 'nosniff',
-            'X-Robots-Tag': 'noindex',
+            'X-Robots-Tag': robots,
             'Cache-Control': obj.visibility === 'private' || sandbox ? 'private, no-store' : 'public, max-age=3600',
             'Content-Disposition': contentDisposition(md.filename || obj.id, { inline: INLINE.test(mime) }),
             ...(isSvg(mime) ? { 'Content-Security-Policy': SANDBOX_CSP } : {}),
@@ -1331,7 +1340,7 @@ publicRouter.get('/:id', async (req, res) => {
             const shielded = shield.enabled(provider) && provider !== shieldFailed;
             if (shielded && !sandbox && obj.visibility !== 'private' && !shield.onEdge(req)) {
                 const edge = shield.toEdge(req, provider);
-                if (edge) { res.set('Cache-Control', 'private, max-age=0'); res.set('X-Robots-Tag', 'noindex'); return res.redirect(302, edge); }
+                if (edge) { res.set('Cache-Control', 'private, max-age=0'); res.set('X-Robots-Tag', robots); return res.redirect(302, edge); }
             }
             if (shielded && shield.onEdge(req) && !sandbox && obj.visibility !== 'private') {
                 const inner = await require('../vod/vod-storage').presignGet(provider, loc.key, shield.SHIELD_TTL_SECONDS, { contentType: mime, contentDisposition: headers['Content-Disposition'] }).catch(() => null);
@@ -1341,7 +1350,7 @@ publicRouter.get('/:id', async (req, res) => {
             }
             // The router already signed its first choice; a fallback copy is signed here.
             const url = (provider === decision.provider && decision.url) || await require('../vod/vod-storage').presignGet(provider, loc.key, 300, { contentType: mime, contentDisposition: headers['Content-Disposition'] }).catch(() => null);
-            if (url) { missed(provider, asked()); res.set('Cache-Control', 'private, max-age=0'); res.set('X-Robots-Tag', 'noindex'); return res.redirect(302, url); }
+            if (url) { missed(provider, asked()); res.set('Cache-Control', 'private, max-age=0'); res.set('X-Robots-Tag', robots); return res.redirect(302, url); }
         }
         res.status(404).json({ error: 'Object bytes unavailable' });
     } catch (err) {

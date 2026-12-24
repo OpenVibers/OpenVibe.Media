@@ -121,6 +121,9 @@ const ready = (async () => {
     // carry their own parsers and service-token guards.
     const s3 = require('./s3/routes');
     app.use((req, res, next) => (s3.isS3Host(req) ? s3(req, res, next) : next()));
+    // Public streaming capability discovery (Streaming Core order step 8): anonymous metadata before the
+    // credentialed API and page routes; HLS/transcode follow Media's runtime flags.
+    require('./streaming-capabilities').mountPublicCapabilities(app, { config, contracts: require('openvibe-contracts') });
     app.use('/internal/zones', require('./s3/admin-routes').internalRouter());
     app.use('/api/v1/projects/:project/access-keys', require('./s3/admin-routes').keysRouter());
     app.use(express.json({ limit: '2mb' }));
@@ -180,6 +183,8 @@ const ready = (async () => {
         const retire = require('./objects/legacy-paste-retire');
         app.post(retire.PATH, require('./service-guard').guard(retire.CAPABILITY), ...retire.handlers());
     }
+    // ── Internal: trusted Chat ownership for view refs (OpenVibe.Chat only; see server/views/chat-ownership.js). ──
+    app.use('/internal/views/chat-ownership', express.json({ limit: '4mb' }), require('./views/chat-ownership'));
     // ── The owner's Setup reads every service's settings here (Network's /admin/setup and its guide), with a Network
     // service token for media.config.manage (2026-11-13: Media had no such route, so the guide said "OpenVibe.Media did
     // not answer"). Media's settings are its two storage policies (media.storage_tier, media.object_tier); it asks the
@@ -208,12 +213,16 @@ const ready = (async () => {
     app.use('/auth', userAuth.createAuthRoutes(userAuthConfig, userAuthClient));
     app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
-    // CORS preflight for tenant API routes (per-app allow-list; auth-less OPTIONS). The frame search and canonical
-    // timeline routes below are not tenant routes: their route-scoped preflight must answer on the /api/v1 alias too.
+    // CORS preflight for tenant API routes (per-app allow-list; auth-less OPTIONS). The frame search, frame read and
+    // canonical timeline routes below are not tenant routes: their route-scoped preflight must answer on the /api/v1
+    // alias too. Frame reads (server/frames/preflight.js) pass only for a canonical Media ID and a GET preflight, so tenant
+    // overlap paths and other methods keep the tenant preflight.
     const FRAME_SEARCH_OPTIONS = /^\/api\/v1\/frames\/[^/]+\/search\/?$/;
+    const { isFrameReadPreflight } = require('./frames/preflight');
     const { isTimelinePreflight } = require('./timelines/preflight');
     app.options(['/api/v1/:app/*', '/api/v2/:app/*'], async (req, res, next) => {
-        if (FRAME_SEARCH_OPTIONS.test(req.path) || isTimelinePreflight(req.path, req.get('Access-Control-Request-Method'))) return next();
+        if (FRAME_SEARCH_OPTIONS.test(req.path) || isFrameReadPreflight(req.path, req.get('Access-Control-Request-Method'))
+            || isTimelinePreflight(req.path, req.get('Access-Control-Request-Method'))) return next();
         const origin = req.headers.origin;
         const appRow = await db.getApp(String(req.params.app || ''));
         if (origin && appRow && db.appAllowedOrigins(appRow).includes(origin)) {
@@ -499,12 +508,23 @@ const ready = (async () => {
         // minute, and every closed hour sent as media.usage.recorded (server/s3/usage.js).
         const s3usage = require('./s3/usage');
         every(30 * 1000, async () => { try { await s3usage.flush(); } catch (err) { console.warn('[S3] usage flush:', err.message); } });
+        // Bytes read out of B2 by purpose, against its daily cap (server/placement/b2-reads.js; the admin storage page),
+        // and what a script kept on disk because its own last write failed (scripts/r2-eviction-drill.js).
+        every(30 * 1000, async () => { try { await require('./placement/b2-reads').flush({ spooled: true }); } catch (err) { console.warn('[B2] read counts flush:', err.message); } });
         every(60 * 1000, async () => { try { await s3usage.sample(); } catch (err) { console.warn('[S3] usage sample:', err.message); } });
         every(5 * 60 * 1000, async () => {
             try { const n = await s3usage.emit(); if (n) console.log(`[S3] ${n} usage rollup(s) sent`); } catch (err) { console.warn('[S3] usage rollups:', err.message); }
             try { await s3usage.prune(); } catch (err) { console.warn('[S3] usage prune:', err.message); }
         });
         every(60 * 60 * 1000, () => thumbService.cleanupOldThumbnails());  // stale live thumbs
+        // A private item's old picture addresses whose Cloudflare purge has not been confirmed: sent again until it is
+        // (server/thumbnails/private-pictures.js; nothing is written down while the purge is not configured).
+        every(5 * 60 * 1000, async () => {
+            try {
+                const r = await require('./thumbnails/private-pictures').sweepPurges();
+                if (r.sent || r.failed || r.expired) console.log(`[Pictures] purge retry: ${r.sent} sent, ${r.failed} still failing, ${r.expired} past the edge's max-age`);
+            } catch (err) { console.warn('[Pictures] purge retry:', err.message); }
+        });
         // On-demand frames of deleted or missing objects: their cached files, variants and retained index are erased.
         // One sweep at a time; an object whose removal failed keeps its folder and is retried by the next sweep.
         every(10 * 60 * 1000, async () => {
@@ -633,6 +653,7 @@ const ready = (async () => {
             () => { const v = require('./actor-limits').valkey(); if (v) v.close().catch(() => {}); },
             () => { for (const t of timers) clearInterval(t); },
             () => require('./s3/usage').flush().catch((err) => console.warn('[S3] usage flush at stop:', err.message)),
+            () => require('./placement/b2-reads').flush().catch((err) => console.warn('[B2] read counts flush at stop:', err.message)),
         ],
         // The origin reads GET /o/:id buffered (objects/origin-reads.js) are written after the drain, so the reads the
         // drain served count too, and before the database closes.

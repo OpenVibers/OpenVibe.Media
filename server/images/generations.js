@@ -48,4 +48,15 @@ function familyFiles(key) {
     return names.filter((n) => own.test(n) || staged.test(n)).map((n) => path.join(dir, n));
 }
 
-module.exports = { rootOf, nextKey, familyFiles };
+/**
+ * The tag of one committed generation of a picture (`<content_hash>.<16 hex>`), from its object id and the local
+ * key the database points at: every committed turn writes a new key, so the tag changes with every turn even when
+ * the bytes come back to what they were (right then left, or a square of one colour). It names no path.
+ */
+function turnTagOf(objectId, contentHash, key) {
+    if (!objectId || !contentHash || !key) return null;
+    const generation = crypto.createHash('sha256').update(`${objectId}\n${key}`).digest('hex').slice(0, 16);
+    return `${contentHash}.${generation}`;
+}
+
+module.exports = { rootOf, nextKey, familyFiles, turnTagOf };
