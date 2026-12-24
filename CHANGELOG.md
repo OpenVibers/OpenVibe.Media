@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **What is read from the paid store, by purpose (2026-12-23).** B2's daily download cap was reached on 12-23 and
+  nobody could say from what: only reads through the shield were logged. Media now counts every read it makes of B2
+  itself, by the bytes that came through the read's stream as they arrive, per UTC day and purpose
+  (`media_b2_read_days`, migration `0052`): moves between stores, restores to the disk for a rebuild or a clip, copy
+  checks, the shield's cache refresh, S3 reads and copies Media fetches to pass on, packed playback read through Media,
+  packing, previews and the R2 eviction drill (which waits for both of its copy checks, writes its counts before it
+  exits, and keeps them in `<dataDir>/b2-reads/` when that write fails, for the service to add once: migration `0053`). `GET
+  /api/v1/:app/admin/storage/b2-reads` and `/me/ops` show today against the cap (`b2DailyReadCapGb`, 200 GB), by
+  purpose, and the last 14 days. Viewers and crawlers through the shield and presigned reads by ffmpeg are not counted
+  yet, and the page says so. Nothing pauses yet.
 - **What each store costs a month (2026-12-23, the owner: use our own disk before paying a store).** `/me/ops`
   (Tiering) and `GET /api/v1/:app/admin/storage/tiers` (`storeCosts`, service-wide) show each store's storage bill for
   the copies the database records (our server, R2, B2), the total, and what every item would cost in one store only

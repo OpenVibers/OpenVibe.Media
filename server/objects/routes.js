@@ -1111,7 +1111,7 @@ publicRouter.get('/:id/source/index.m3u8', hlsRoute(async (req, res, { obj, quer
  * A packed segment: bytes [offset, offset + length) of its chunk, from a local file or a ranged GET of a presigned URL,
  * answered as if the segment were its own file (Range over the segment, 206/416, Content-Length).
  */
-async function sendSlice(req, res, { file, url, offset, length, packed = false, headers }) {
+async function sendSlice(req, res, { file, url, provider = null, offset, length, packed = false, headers }) {
     const sliceEnd = offset + length;
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length)
         || length <= 0 || !Number.isSafeInteger(sliceEnd)) return false;
@@ -1141,7 +1141,9 @@ async function sendSlice(req, res, { file, url, offset, length, packed = false, 
         // the wrong bytes, and must fail over to the next copy instead.
         const limits = { minimumLength: sliceEnd, ...(packed ? {} : { exactLength: sliceEnd }) };
         if (up.status === 206 && matchesUpstreamRange(up.headers.get('content-range'), offset + start, offset + end, limits)) {
-            body = Buffer.from(await up.arrayBuffer());
+            // Media reads these bytes itself to pass them on: counted against B2's daily cap as they arrive, so a slice
+            // cut halfway (the viewer seeked away, a timeout) still counts what came.
+            body = await require('../placement/b2-reads').readResponse(provider, 'playback', up);
         } else {
             // Release a failed copy before trying the next one.
             await up.body?.cancel();
@@ -1192,7 +1194,7 @@ async function sendSegmentRow(req, res, { obj, closed }, row, rendition) {
             || await require('../vod/vod-storage').presignGet(loc.provider, loc.key, 300, packed ? {} : { contentType: mime }).catch(() => null);
         if (!url) continue;
         if (packed) {
-            if (await sendSlice(req, res, { url, ...slice }) !== false) return;
+            if (await sendSlice(req, res, { url, provider: loc.provider, ...slice }) !== false) return;
             continue;
         }
         // R2 answers without Access-Control-Allow-Origin, so a browser in CORS mode (native HLS and hls.js both)
@@ -1202,7 +1204,7 @@ async function sendSegmentRow(req, res, { obj, closed }, row, rendition) {
             const size = Number(row.byte_length)
                 || Number((await require('../vod/vod-storage').headObject('r2', loc.key).catch(() => null) || {}).size);
             if (!(size > 0)) continue;
-            if (await sendSlice(req, res, { url, offset: 0, length: size, headers }) !== false) return;
+            if (await sendSlice(req, res, { url, provider: loc.provider, offset: 0, length: size, headers }) !== false) return;
             continue;
         }
         res.set('Cache-Control', 'private, max-age=0');
