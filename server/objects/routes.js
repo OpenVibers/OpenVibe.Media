@@ -124,6 +124,8 @@ async function load(req, res, verb = 'read') {
     if (!obj || !canSee(req, obj)) { problem(res, 404, 'media.object.not_found', 'No such object in this namespace'); return null; }
     const g = await namespaceGrant(req, verb, obj.namespace);
     if (!g.allowed) { problem(res, 403, g.code, g.reason); return null; }
+    // A sound's render is read only while its maker may still quote every source (server/sounds/routes.js).
+    if (verb === 'read' && await require('../sounds/routes').renderRefused(req, obj)) { problem(res, 404, 'media.object.not_found', 'No such object in this namespace'); return null; }
     return obj;
 }
 
@@ -847,6 +849,9 @@ router.post('/:id/restore', remove, limits('media.object.restore', { minute: 60,
     if (!obj) return;
     if (!canWrite(req, obj)) return problem(res, 403, 'media.object.forbidden', 'Not your object');
     if (obj.lifecycle_status !== 'deleted' || obj.legacy_ref) return problem(res, 409, 'media.object.not_deleted', 'Only soft-deleted native objects can be restored');
+    // A sound's render (or a job's copy of one) comes back only while it could be read: never after its sound was deleted or
+    // taken back, nor while a source is gone, hidden or no longer the caller's to quote (server/sounds/routes.js).
+    if (await require('../sounds/routes').renderRefused(req, obj, { restoring: true })) return problem(res, 404, 'media.object.not_found', 'No such object in this namespace');
     // A restored object counts again: it needs the room (in a developer project it never stopped counting).
     const md = model.parseJson(obj.metadata, {});
     const back = md.pre_delete_status !== 'uploading' && !md.purged_at
@@ -1047,6 +1052,19 @@ const HLS_TYPE = 'application/vnd.apple.mpegurl';
 const SEGMENT_NAME = /^(p\d{1,4}-)?(init\.mp4|init-head\.mp4|init-tail\.mp4|init-\d{1,4}\.mp4|\d{6,9}\.m4s)$/;
 const RENDITION_NAME = /^[a-z0-9_-]{1,32}$/;
 const SLICE_FETCH_MS = 15000;   // a ranged read of one packed segment from B2/R2
+const STORAGE_RETRY_S = 30;     // Retry-After of a read whose stored copies could not be served just now
+
+/**
+ * The answer to a read that was allowed and whose bytes are stored, but no copy could be served just now (every
+ * provider holding one is down, refused the read, or has not passed its probe yet): 503 + Retry-After, so a site's
+ * proxy and a browser try again instead of drawing a missing picture. Reached only after the signature, review and
+ * lifecycle checks, so it says nothing a 404 hides. A read with no stored copy at all is still the 404.
+ */
+function storageBusy(res, decision, missing) {
+    if (!(decision && decision.stored > 0)) return res.status(404).json({ error: missing });
+    res.set({ 'Retry-After': String(STORAGE_RETRY_S), 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' });
+    return res.status(503).json({ error: 'Media storage is unavailable right now: try again shortly', code: 'media.storage_unavailable', retry_after_seconds: STORAGE_RETRY_S });
+}
 // clipWindow/timelineOf (a clip's window over its source, and the rows its playlists are written from) live in
 // objects/hls.js, shared with the v1 VOD/clip discovery.
 
@@ -1064,6 +1082,7 @@ async function hlsObject(req, res, next) {
     if (closed && !signed) { res.status(404).json({ error: 'Not found' }); return null; }
     if (obj.lifecycle_status === 'deleted') { res.status(410).json({ error: 'Gone' }); return null; }
     if (obj.lifecycle_status !== 'ready') { res.status(404).json({ error: 'Not found' }); return null; }
+    if (await require('../sounds/routes').renderWithheld(obj)) { res.status(404).json({ error: 'Not found' }); return null; }   // as GET /o/:id
     // The object's owner and, for a clip, its source's (server/ai-training.js); the kept answer only, as GET /o/:id.
     const train = await aiTraining.mayTrain(await aiTraining.ownersOfObject(obj.id), { wait: false });
     res.set({
@@ -1156,6 +1175,42 @@ async function sendSlice(req, res, { file, url, provider = null, offset, length,
 }
 
 /**
+ * A remote copy's bytes passed on through Media, the viewer's byte range forwarded, for an object whose every read is
+ * checked again (a sound's render): a redirect would hand out a storage address that outlives that check. Counted
+ * against B2's daily cap as the bytes pass. → false when the copy did not answer (try the next one).
+ */
+async function streamThrough(req, res, { url, provider, headers }) {
+    const range = /^bytes=\d*-\d*$/.test(String(req.headers.range || '')) ? String(req.headers.range) : null;
+    const ac = new AbortController();
+    const gone = () => ac.abort();
+    res.on('close', gone);
+    const slow = setTimeout(gone, SLICE_FETCH_MS);   // until the copy answers; the body itself runs as long as it takes
+    let up = null;
+    try {
+        up = await fetch(url, { headers: range ? { range } : {}, signal: ac.signal });
+    } catch {
+        up = null;
+    } finally {
+        clearTimeout(slow);
+    }
+    if (!up || ![200, 206, 416].includes(up.status) || (up.status !== 416 && !up.body)) {
+        await up?.body?.cancel().catch(() => {});
+        res.off('close', gone);
+        return res.destroyed ? undefined : false;
+    }
+    if (res.destroyed) { await up.body?.cancel().catch(() => {}); return undefined; }
+    const head = { ...headers, 'Accept-Ranges': 'bytes' };
+    if (up.headers.get('content-length')) head['Content-Length'] = up.headers.get('content-length');
+    if (up.headers.get('content-range')) head['Content-Range'] = up.headers.get('content-range');
+    res.writeHead(up.status, head);
+    if (up.status === 416) { await up.body?.cancel().catch(() => {}); return res.end(); }
+    const { Readable } = require('stream');
+    const body = require('../placement/b2-reads').meter(provider, 'playback', Readable.fromWeb(up.body));
+    await require('stream/promises').pipeline(body, res).catch(() => res.destroy());
+    return undefined;
+}
+
+/**
  * Send one timeline row's bytes: this node's file streamed, a remote unpacked segment 302'd to a short presigned URL,
  * a remote packed one read as a byte range of its chunk here (a redirect cannot carry the range). `rendition` keys the
  * router's sticky session and names the prefix the row's bytes live under.
@@ -1207,7 +1262,7 @@ async function sendSegmentRow(req, res, { obj, closed }, row, rendition) {
         res.set('X-OV-Media-Provider', loc.provider);
         return res.redirect(302, url);
     }
-    res.status(404).json({ error: 'Segment bytes unavailable' });
+    return storageBusy(res, decision, 'Segment bytes unavailable');
 }
 
 publicRouter.get('/:id/source/:name', hlsRoute(async (req, res, h) => {
@@ -1263,6 +1318,12 @@ publicRouter.get('/:id', async (req, res) => {
         if ((obj.visibility === 'private' || sandbox) && !signed && !operator) return res.status(404).json({ error: 'Not found' });
         if (obj.lifecycle_status === 'deleted') return res.status(410).json({ error: 'Gone' });
         if (obj.lifecycle_status !== 'ready') return res.status(404).json({ error: 'Not found' });
+        // A sound's render, or a copy of one, asked again on every read: an address signed before its sound was taken back
+        // or a source went private or hidden stops now, not at its expiry (server/sounds/routes.js).
+        if (await require('../sounds/routes').renderWithheld(obj)) return res.status(404).json({ error: 'Not found' });
+        // Such a render is never a redirect to its remote copy either: a presigned storage address would keep serving the
+        // recording for its five minutes after the sound is taken back. Its bytes pass through here (streamThrough).
+        const soundRender = !!(await require('../sounds/routes').renderLineage(obj));
 
         // The uploader (or, for a clip, the owner of its source) turned off "Use my public posts for AI training": noai,
         // noimageai, from the answer already kept (server/ai-training.js), never a Network call of this request's own.
@@ -1334,6 +1395,14 @@ publicRouter.get('/:id', async (req, res) => {
                 if (fs.existsSync(loc.key)) { missed('local', asked()); return require('../public/routes').streamFileWithRange(req, res, loc.key, headers); }
                 continue;
             }
+            if (soundRender) {
+                const url = (provider === decision.provider && decision.url)
+                    || await require('../vod/vod-storage').presignGet(provider, loc.key, 300, { contentType: mime }).catch(() => null);
+                // Passed through from a copy other than R2: a miss with the bytes asked, as a redirect to it would be.
+                if (url && await streamThrough(req, res, { url, provider, headers }) !== false) { missed(provider, asked()); return; }
+                if (res.headersSent) return;
+                continue;
+            }
             // The origin shield (placement/shield.js): a public copy on a shielded provider is served by nginx through its
             // slice cache, with a long internal presign that never reaches the viewer (only on the DNS-only edge host).
             const shield = require('../placement/shield');
@@ -1352,7 +1421,7 @@ publicRouter.get('/:id', async (req, res) => {
             const url = (provider === decision.provider && decision.url) || await require('../vod/vod-storage').presignGet(provider, loc.key, 300, { contentType: mime, contentDisposition: headers['Content-Disposition'] }).catch(() => null);
             if (url) { missed(provider, asked()); res.set('Cache-Control', 'private, max-age=0'); res.set('X-Robots-Tag', robots); return res.redirect(302, url); }
         }
-        res.status(404).json({ error: 'Object bytes unavailable' });
+        return storageBusy(res, decision, 'Object bytes unavailable');
     } catch (err) {
         console.error('[Objects] /o error:', err.message);
         if (!res.headersSent) res.status(500).json({ error: 'Failed to serve object' });

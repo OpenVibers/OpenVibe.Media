@@ -36,5 +36,6 @@ const html2 = require('fs').readFileSync(require.resolve('../server/me/pages'), 
 assert.match(html2, /Signed in as <strong\$\{nameAttr\(\{ subject: person\.subject, username: person\.username \}\)\}>/, 'the account lines mark the signed-in name');
 const read = (rel) => require('fs').readFileSync(require('path').join(__dirname, '..', rel), 'utf8');
 assert.match(read('server/public/pages.js'), /nameAttr\(\{ subject: record\.owner_subject \|\| record\.creator_subject \|\| record\.subject, username: record\.username, is_ai: ai \}\)/, 'the watch byline keeps the AI attribution flag');
-assert.match(read('server/public/browse.js'), /<span\$\{nameAttr\(\{ username: c\.by \}\)\}>\$\{esc\(c\.by\)\}<\/span>/, 'the browse card uploader is marked');
+// The browse card uploader/channel names, mixed validity included, are checked on the rendered page: test/browse-names.test.js.
+assert.match(read('server/public/browse.js'), /const mark = nameAttr\(\{ username: n \}\)/, 'the browse card names are marked');
 console.log('name-mark passed');

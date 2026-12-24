@@ -130,8 +130,50 @@ const crypto = require('crypto');
     await origin.flush();
     assert.deepStrictEqual(await db.all('SELECT provider, misses, bytes FROM media_object_origin_hourly WHERE object_id = ?', [onB2]),
         [{ provider: 'b2', misses: 2, bytes: 4096 + 1000 }], 'both redirects counted as B2 misses');
-    server.close();
     console.log('✅ GET /o/:id redirected to B2: 2 B2 misses, 5096 bytes asked, and noai, noimageai when the owner said no');
+
+    // A sound's render is never redirected (main #849): its B2 copy's bytes pass through Media (streamThrough). That
+    // read is served by a copy other than R2 too, so it is a B2 miss with the bytes asked; a copy that does not answer
+    // (the next one is tried) is none.
+    const passKey = 'objects/live/render.m4a';
+    const render = await model.createObject({ app_id: 'live', namespace: 'live', kind: 'file', visibility: 'public', lifecycle_status: 'ready',
+        mime_type: 'audio/mp4', size_bytes: 4096, canonical_provider: 'b2', canonical_key: passKey, metadata: { filename: 'r.m4a' } });
+    const passBytes = crypto.randomBytes(4096);
+    let answer = true;
+    const store = http.createServer((req, res) => {
+        if (!answer) { res.writeHead(503); return res.end(); }
+        const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || '');
+        if (!m) { res.writeHead(200, { 'content-length': passBytes.length }); return res.end(passBytes); }
+        const s = Number(m[1]); const e = m[2] ? Number(m[2]) : passBytes.length - 1;
+        res.writeHead(206, { 'content-length': e - s + 1, 'content-range': `bytes ${s}-${e}/${passBytes.length}` });
+        res.end(passBytes.subarray(s, e + 1));
+    });
+    await new Promise((ok) => store.listen(0, '127.0.0.1', ok));
+    const sounds = require('../server/sounds/routes');
+    const placement = require('../server/placement/router');
+    const [realLineage, realRoute] = [sounds.renderLineage, placement.route];
+    sounds.renderLineage = async (o) => (o && o.id === render ? { sound_id: 'snd_test' } : realLineage(o));
+    placement.route = async (opts) => (opts.object && opts.object.id === render
+        ? { provider: 'b2', url: `http://127.0.0.1:${store.address().port}/b2-bucket/render?X-Amz-Signature=1`, candidates: [{ provider: 'b2', key: passKey, state: 'present' }] }
+        : realRoute(opts));
+    try {
+        r = await get(`${base}/o/${render}`);
+        assert.deepStrictEqual([r.status, r.headers.location, r.body.length], [200, undefined, 4096], 'the render passes through, no redirect');
+        r = await get(`${base}/o/${render}`, { Range: 'bytes=0-499' });
+        assert.deepStrictEqual([r.status, r.body.length], [206, 500], 'a seek is passed on');
+        answer = false;
+        r = await get(`${base}/o/${render}`);
+        assert.notStrictEqual(r.status, 200, 'the copy did not answer');
+    } finally {
+        sounds.renderLineage = realLineage;
+        placement.route = realRoute;
+        store.close();
+    }
+    await origin.flush();
+    assert.deepStrictEqual(await db.all('SELECT provider, misses, bytes FROM media_object_origin_hourly WHERE object_id = ?', [render]),
+        [{ provider: 'b2', misses: 2, bytes: 4096 + 500 }], 'both reads passed through counted as B2 misses; the unanswered one is not');
+    server.close();
+    console.log('✅ GET /o/:id of a sound render passed through from B2: 2 B2 misses, 4596 bytes asked; an unanswered copy is no miss');
 
     // ── 4. Candidates: viewers alone by default; with the rule on, also measured misses and origin cost ──
     const fromB2 = await addObject();          // B2 origin reads

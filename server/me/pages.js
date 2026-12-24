@@ -406,6 +406,8 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     const kv = (obj) => Object.entries(obj || {}).map(([k, v]) => `${esc(k.replace(/_/g, ' '))} ${num(v)}`).join(' · ') || 'none';
     const t = r.tiering;
     const no = t.native_objects || null;
+    const rc = no && no.receipts_24h ? no.receipts_24h : null;
+    const receipt = (x) => `${num(x.decided)} decided (dry run) · ${num(x.applied)} applied · ${num(x.held)} held · ${num(x.refused)} refused · ${num(x.failed)} failed · ${num(x.already)} already`;
     const projection = r.projection;
     const m = r.missing;
     const body = `
@@ -506,8 +508,13 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
       <dt>Policy</dt><dd>promote at ${num(no.policy.promoteMinUniqueViewers7d)} unique viewers in 7 days, viewed within ${esc(no.policy.promoteRecentAccessDays)} d, ${Number(no.policy.promoteMinDaysViewed) > 1 ? `on ${esc(no.policy.promoteMinDaysViewed)} of 7 days, ` : ''}${Number(no.policy.promoteMinOriginMisses7d) > 0 ? `${num(no.policy.promoteMinOriginMisses7d)} reads without R2 in 7 days, ` : ''}${Number(no.policy.promoteMinOriginUsd7d) > 0 ? `$${esc(no.policy.promoteMinOriginUsd7d)} origin cost in 7 days, ` : ''}${esc(no.policy.promoteMinSizeMb)} to ${esc(no.policy.promoteMaxSizeMb)} MB · demote after ${esc(no.policy.demoteIdleDays)} idle days</dd>
       <dt>In R2</dt><dd>${num(no.r2_copies.count)} objects, ${esc(fmtBytes(no.r2_copies.bytes))} · eligible to promote now: ${num(no.eligible_to_promote)}</dd>
       <dt>Decisions, 24 h</dt><dd>promote: ${kv(no.decisions_24h.promote)} · demote: ${kv(no.decisions_24h.demote)}</dd>
+      ${rc ? `<dt>Receipts, 24 h</dt><dd>promote: ${receipt(rc.promote)} · demote: ${receipt(rc.demote)}</dd>
+      <dt>Waiting to retry</dt><dd>${rc.backoff.promote + rc.backoff.demote ? `<strong>${num(rc.backoff.promote)} promotions, ${num(rc.backoff.demote)} demotions</strong> after a failed move` : 'none'}</dd>` : ''}
       <dt>Reads without R2, 7 days</dt><dd>${originLine(no.origin_7d)}</dd>
     </dl>
+    ${rc && rc.backoff.objects.length ? table('Moves waiting to retry', ['Tenant', 'Object', 'Action', 'Failed', 'Retry after', 'Why'], rc.backoff.objects.map(o => [
+        esc(o.app_id || ''), `<code class="id">${esc(o.object_id)}</code>`, esc(o.action), esc(fmtWhen(o.failed_at)), esc(fmtWhen(o.retry_after) || ''), esc(o.error || ''),
+    ])) : ''}
     ${no.origin_7d && no.origin_7d.objects.length ? '<p class="hint">Reads a local or B2 copy served, and what they cost at list price. Pick the two origin thresholds from these figures before you turn them on.</p>' : ''}
     ${no.origin_7d ? table('Objects read most without the R2 copy, last 7 days', ['Object', 'Tenant', 'Kind', 'Size', 'Reads', 'From origin', 'Cost'], no.origin_7d.objects.map(o => [
         `<code class="id">${esc(o.object_id)}</code>`, esc(o.app_id), esc(KIND_LABEL[o.kind] || o.kind), esc(fmtBytes(o.size_bytes)), num(o.misses), esc(fmtBytes(o.bytes)), esc(fmtUsd(o.usd)),
