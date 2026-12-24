@@ -128,6 +128,8 @@ const { spawnSync } = require('child_process');
     assert.strictEqual(s1.url, `https://media.test/s/${s1.id}`);
     const ready = await waitSound(s1.id);
     assert.strictEqual(ready.status, 'ready', JSON.stringify(ready));
+    // The sound is ready once its render object commits (the job's checkpoint); the job records its result just after.
+    assert.ok(await waitFor(async () => (await queue.get(ready.job_id)).status === 'succeeded'), 'the render job succeeds');
     const job = queue.jobPublic(await queue.get(ready.job_id));
     assert.strictEqual(job.type, 'sound.render');
     const renderObj = await model.getObject(ready.media_id);
