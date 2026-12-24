@@ -33,6 +33,8 @@
  *   demote(id, ctx)         remove the R2 copy, after the canonical copy is confirmed good (hashed again)
  *   candidates({ appId })   what the policy would promote now, and what would refuse it (database only)
  *   report({ appId })       the operator views' part (database only)
+ *   oversizeBlockedCount(settings, { demand })  how many objects have the demand to promote but are over
+ *                           promoteMaxSizeMb; each sweep records it (oversize_blocked) for /metrics
  *
  * The gate: while `active` is false nothing moves, here or through promote()/demote(); the sweep records what
  * it would do as dry_run decisions. A hold freezes placement: a held object is never promoted or demoted
@@ -469,6 +471,7 @@ const fmtScore = (v) => (Number.isFinite(v) ? Number(v.toPrecision(4)).toString(
 
 const SCAN_PAGE = 500;               // rows read per page of the promotion scan
 const SWEEP_KEEP = 500;              // top-ranked promotion candidates a sweep keeps
+const OVERSIZE_COUNT_MAX = 100000;   // objects oversizeBlockedCount counts at most (capped: true at the limit)
 
 /**
  * Ready native objects that pass the popularity, recency and size thresholds and have no R2 copy yet, each with
@@ -507,6 +510,22 @@ async function promotionCandidates(settings, { now = Date.now(), appId = null, l
         if (rows.length < SCAN_PAGE) return best;
         after = rows[rows.length - 1].id;
     }
+}
+
+/**
+ * How many objects the size bound alone keeps out of R2 (plan new 118): ready native objects of non-sandbox tenants
+ * with no R2 copy that pass the promotion's demand rules on the given demand source (`demand`, the sweep's Valkey
+ * reader, or the daily counts without it) but are over promoteMaxSizeMb, so no sweep ever ranks them. It is
+ * promotionCandidates itself with the size window moved to just above the bound (a whole byte: MB is a power of two,
+ * so the division is exact), so the demand rules are never written twice. A failed read throws: never a 0.
+ * → { count, bytes, max_bytes, demand_source, capped }
+ */
+async function oversizeBlockedCount(settings, { now = Date.now(), demand = null } = {}) {
+    const maxBytes = Math.floor(settings.promoteMaxSizeMb * MB);
+    const above = { ...settings, promoteMinSizeMb: (maxBytes + 1) / MB, promoteMaxSizeMb: Number.MAX_SAFE_INTEGER / MB };
+    const rows = await promotionCandidates(above, { now, limit: OVERSIZE_COUNT_MAX, excludeSandbox: true, demand });
+    return { count: rows.length, bytes: rows.reduce((n, r) => n + (Number(r.size_bytes) || 0), 0), max_bytes: maxBytes,
+        demand_source: demand ? 'valkey' : 'pg', capped: rows.length >= OVERSIZE_COUNT_MAX };
 }
 
 /** The demand fields a decision records for a Valkey reading: source, the hourly reads and the class's threshold. */
@@ -687,7 +706,7 @@ async function sweepCandidates(settings, now) {
     let fallback = heat ? null : 'Valkey is not configured';
     if (heat) {
         try {
-            return { source: 'valkey', fallback, demote: await demotionCandidates(settings, { now, demand: heat }),
+            return { source: 'valkey', fallback, heat, demote: await demotionCandidates(settings, { now, demand: heat }),
                 promote: await promotionCandidates(settings, { now, limit: SWEEP_KEEP, excludeSandbox: true, demand: heat }) };
         } catch (err) {
             fallback = `Valkey read failed: ${err.message}`;
@@ -699,7 +718,7 @@ async function sweepCandidates(settings, now) {
 
 /**
  * One pass over native objects. → { gate, demand_source, demand_fallback?, constraints: { promote_gate, refused: { provider, budget },
- * hot_usd_per_month: { <class>: { spend, projected, ceiling } } }, promoted, demoted, would_promote, would_demote, already, refused, failed,
+ * hot_usd_per_month: { <class>: { spend, projected, ceiling } } }, oversize_blocked: { count, bytes, max_bytes, demand_source, capped, error? }, promoted, demoted, would_promote, would_demote, already, refused, failed,
  * repeats, skipped_backoff, candidates: { promote, demote }, rotated, errors, headroom? (MEDIA_HEADROOM_CMD on), deferred_promotions? }
  */
 async function runSweep({ trigger = 'sweep', now = Date.now() } = {}) {
@@ -798,6 +817,15 @@ async function runSweep({ trigger = 'sweep', now = Date.now() } = {}) {
             out.constraints.hot_usd_per_month[cls] = { spend: usdForBytes(spendBytes[cls], price), projected: usdForBytes(projectedBytes[cls], price), ceiling: storagePolicy.hotCeilingFor(cls) };
         }
 
+        // Kept out by size alone (plan new 118), on the demand source this sweep used, so /metrics can alert on it:
+        // a count that could not be read is unknown (count null, the error kept), never 0.
+        try {
+            out.oversize_blocked = await oversizeBlockedCount(settings, { now, demand: picked.source === 'valkey' ? picked.heat : null });
+        } catch (err) {
+            console.warn(`[ObjectTiers] Oversize count failed: ${err.message}`);
+            out.oversize_blocked = { count: null, bytes: null, max_bytes: Math.floor(settings.promoteMaxSizeMb * MB), demand_source: picked.source, capped: false, error: err.message };
+        }
+
         // Demand (F2.4): stage media.object.hot for objects over the hourly read threshold.
         out.demand = await require('../placement/demand').rollup({ now });
 
@@ -853,6 +881,11 @@ async function listDecisions({ appId = null, objectId = null, action = null, out
     return { decisions: page.map(decisionPublic), next_before_id: rows.length > n ? page[page.length - 1].id : null, limit: n };
 }
 
+/** The last completed sweep of this process: { at (ms), result }, or null before the first. */
+function lastSweep() {
+    return sweepState.lastResult ? { at: sweepState.lastRunAt, result: sweepState.lastResult } : null;
+}
+
 /** The operator views' part (server/me/ops.js): database only, no provider or file. */
 async function report({ appId = null, limit = 20 } = {}) {
     const settings = policy.settings();
@@ -875,6 +908,8 @@ async function report({ appId = null, limit = 20 } = {}) {
             last_run_at: sweepState.lastRunAt ? new Date(sweepState.lastRunAt).toISOString() : null,
             last_result: last ? { gate: last.gate, promoted: last.promoted, demoted: last.demoted, would_promote: last.would_promote, would_demote: last.would_demote,
                 refused: last.refused, failed: last.failed, deferred_promotions: last.deferred_promotions || 0, headroom: last.headroom || null,
+                // A sweep of an earlier release has none: unknown (null), not 0.
+                oversize_blocked: last.oversize_blocked ? last.oversize_blocked.count : null,
                 error: last.error || null } : null,
         },
     };
@@ -884,5 +919,5 @@ module.exports = {
     FAILED_BACKOFF_H, OUTCOMES, hotSpend, hotUsdPerMonth,
     runSweep, promote, demote, candidates, promotionCandidates, demotionCandidates,
     canonicalUnverified, confirmCanonical, r2KeyFor,
-    counts24h, listDecisions, decisionPublic, report,
+    counts24h, listDecisions, decisionPublic, report, oversizeBlockedCount, lastSweep,
 };
