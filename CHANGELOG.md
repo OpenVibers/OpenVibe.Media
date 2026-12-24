@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **What each store costs a month (2026-12-23, the owner: use our own disk before paying a store).** `/me/ops`
+  (Tiering) and `GET /api/v1/:app/admin/storage/tiers` (`storeCosts`, service-wide) show each store's storage bill for
+  the copies the database records (our server, R2, B2), the total, and what every item would cost in one store only
+  (each item once). The prices are one table in `media.cost_tiers` with the day each was read and its page
+  (`sources`); `/admin/storage/buckets` carries the same table as `costs.prices`. A size that is not known shows
+  "unknown", never $0: an item's size of 0 is the placeholder a remote-only clip is born with, so until verification
+  measures its copy the store and the one-store totals say "unknown" and how many copies or items are not measured yet,
+  and a measured copy's size counts for its store and its item. `/admin/storage/buckets` no longer sums only the
+  buckets it could scan: when a scan fails, `costs.totalStorageMonthly` is null and `costs.unknown` names the bucket.
+  Prices are unchanged; R2's page says Standard storage goes to $0.0185/GB-month on 2027-03-15.
 - **A recording or clip that becomes private takes its pictures with it (2026-12-23, the owner's card).** `/t/<name>`
   of a thumbnail or hover preview answered anyone who had saved the address, and Cloudflare kept a public copy for a
   week (1,031 files were renamed by hand on 12-23). A change to private (a VOD's or clip's `PUT`, so Live's single and
@@ -14,6 +24,19 @@
   old copy's 7-day max-age has run out at the edge. A missing file keeps its column and never fails the change. `/t/` of a private item's picture answers only its owning app,
   its owner or staff signed in to Media, its share list or the signed URL its own API answer and watch page carry,
   always `private, no-store`; anybody else gets a 404, and a lookup that fails answers 503, never the file.
+
+- **A recording is rebuilt for seeking before it goes to B2, and a rebuild that fails is not tried every hour
+  (2026-12-23).** Five fragmented recordings were moved to B2, fetched back, rebuilt and uploaded again (29.6 GB each
+  way), and 7263, 7260 and 6436 were fetched and rebuilt four or five times that day with the same result, because
+  the outcome lived in memory and each restart forgot it. Now the tier move checks a local MP4's layout first and
+  rebuilds a fragmented one there (not while something records: without disk pressure it waits; under pressure, or
+  critical, it goes up as it is). A rebuild that does not check out is kept on the row for that file version
+  (migration `0051`): two tries, then the recording is left as it is and listed on `/me/ops` under "Not rebuilt for
+  seeking". The check now measures the rebuilt copy against its source, stream by stream; it compared one container
+  length with the row's, and refused those three as "141 s for 148 s" while their sound ends 5 to 7 s before the
+  picture. A tier move and the rebuild never work on one file at once. Only a real verdict counts as a try: a rebuild
+  killed at its time budget or by a restart, or one whose probe timed out, is asked again later, and a recording
+  deleted while it is rebuilt is not brought back by the rebuilt copy.
 
 - **An enrichment backfill that puts live and new videos first (2026-12-23, off).** `MEDIA_ENRICH_BACKFILL_MIN`
   (default `0`, never) runs `server/jobs/enrich-backfill.js`: it queues seek sprites (`object.sprite`) for ready videos
