@@ -96,9 +96,10 @@ const s3 = http.createServer((req, res) => {
         tools.probeDuration = async (file, o) => {
             probes.push(String(file));
             const r = await probeReal(file, o);
-            return copyReads && String(file).endsWith('.layout.mp4') ? copyReads(r) : r;
+            return copyReads && String(file).endsWith('.layout.mp4') ? copyReads(r, file) : r;
         };
         const job = () => require('../server/vod/health-job');
+        const LAYOUT_TRIES_PLUS_ONE = job().LAYOUT_MAX_TRIES + 1;
         const restart = () => { delete require.cache[require.resolve('../server/vod/health-job')]; };
         const logs = [];
         console.log = (...x) => logs.push(x.join(' ')); console.warn = console.log; console.error = console.log;
@@ -231,6 +232,51 @@ const s3 = http.createServer((req, res) => {
         assert.strictEqual((await layoutOfBytes(buckets['r2-bucket'].get(nine.key))).fragmented, true, 'a request does not wait for a rebuild');
         assert.ok(!probes.length);
         console.log = said; console.log('✅ the sweep\'s R2 promotion of a local recording rebuilds it first');
+
+        // ── 8. A rebuild that could not be measured is not a verdict: killed at its time budget (or by a restart), or its
+        //       copy's probe timed out, it is tried again and never left for a person ──
+        console.log = (...x) => logs.push(x.join(' '));
+        const ten = await addVod(10, { age: '-0 days' });
+        const budgetReal = tools.remuxBudgetMs;
+        tools.remuxBudgetMs = () => 1;   // ffmpeg is SIGKILLed at once, as at the end of a real budget
+        copyReads = null;
+        for (let i = 0; i < LAYOUT_TRIES_PLUS_ONE; i++) {
+            restart();
+            out = await job()._checkLayout(await row(10));
+            assert.notStrictEqual(out.status, 'left', `a killed rebuild is not a try: ${JSON.stringify(out)}`);
+        }
+        tools.remuxBudgetMs = budgetReal;
+        assert.strictEqual((await row(10)).layout_tries, null, 'no try recorded for a killed rebuild');
+        assert.ok(fs.existsSync(ten.file) && !fs.existsSync(ten.file + '.layout.mp4'), 'the file as it was, no copy left');
+        restart();
+        assert.strictEqual((await job()._checkLayout(await row(10))).status, 'remuxed', 'and rebuilt once it can run');
+        const eleven = await addVod(11, { age: '-0 days' });
+        copyReads = (r, file) => probeReal(file, { timeoutMs: 1 });   // the real ffprobe, timed out on the copy
+        for (let i = 0; i < LAYOUT_TRIES_PLUS_ONE; i++) {
+            restart();
+            out = await job()._checkLayout(await row(11));
+            assert.notStrictEqual(out.status, 'left', `a probe that timed out is not a try: ${JSON.stringify(out)}`);
+        }
+        assert.strictEqual((await row(11)).layout_tries, null, 'no try recorded for a copy that could not be measured');
+        assert.strictEqual((await layout.layoutOf({ filePath: eleven.file })).fragmented, true, 'and the file is not replaced unmeasured');
+        copyReads = null;
+        console.log = said; console.log('✅ a rebuild killed or not measured is tried again, not counted against the file');
+
+        // ── 9. A recording deleted while the move rebuilds it: the rebuilt copy does not bring its file back ──
+        console.log = (...x) => logs.push(x.join(' '));
+        const twelve = await addVod(12, { age: '-0 days' });
+        copyReads = async (r) => {   // the owner deletes it while ffmpeg writes the copy (the real delete path)
+            await storage.deleteVodObjects(await row(12));
+            await db.run('DELETE FROM vods WHERE id = ?', [12]);
+            return r;
+        };
+        const gone = await storage.moveToCold(12);
+        copyReads = null;
+        assert.strictEqual(gone.ok, false, JSON.stringify(gone));
+        assert.ok(!fs.existsSync(twelve.file), 'the deleted recording\'s file is not recreated by the rebuild');
+        assert.ok(!fs.existsSync(twelve.file + '.layout.mp4'), 'nor its copy left beside it');
+        assert.ok(!bucket.has(twelve.key), 'nothing uploaded');
+        console.log = said; console.log('✅ a recording deleted during its rebuild stays deleted');
     } catch (e) {
         console.log = said; console.warn = warned; console.error = erred;
         console.error(e);

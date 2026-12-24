@@ -618,6 +618,7 @@ async function moveToCold(vodId, opts = {}) {
 async function _rebuildFirst(vod, { waitForIdle = false } = {}) {
     const done = await require('./health-job').layoutBeforeOffload(vod, { waitForIdle });
     if (done === 'wait') return { refused: { ok: false, deferred: true, error: 'waits until nothing records, to be rebuilt for seeking first' } };
+    if (done === 'gone') return { refused: { ok: false, error: 'VOD not found' } };   // deleted during the rebuild
     if (done !== 'remuxed') return { vod, rebuilt: false };
     const again = await db.get('SELECT * FROM vods WHERE id = ?', [vod.id]);
     if (!again || !again.file_path) return { refused: { ok: false, error: 'VOD not found' } };

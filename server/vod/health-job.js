@@ -353,7 +353,10 @@ async function _remuxVerified(filePath, expectSeconds) {
     const bytes = (await fs.promises.stat(filePath)).size;
     if (!(await tools.hasRoomFor(path.dirname(filePath), bytes))) return { ok: false, noRoom: true, error: 'no room for the remux copy' };
     const tmp = filePath + '.layout.mp4';
+    // unmeasured: a run that says nothing about the file (killed at its budget or by a restart, ffmpeg/ffprobe did not
+    // start, a probe timed out) is not one of its tries (_layoutTried); it is asked again, as before 12-23.
     const source = await tools.probeDuration(filePath, { timeoutMs: 30000 });
+    if (source && !source.ok && source.transient) return { ok: false, unmeasured: true, error: `the source could not be measured (${source.error})` };
     const code = await new Promise((resolve) => {
         let p;
         try { p = spawn('ffmpeg', ['-v', 'error', '-y', '-i', filePath, '-c', 'copy', '-movflags', '+faststart', '-fflags', '+genpts', tmp], { stdio: 'ignore' }); } catch { return resolve(-1); }
@@ -361,15 +364,20 @@ async function _remuxVerified(filePath, expectSeconds) {
         p.on('error', () => { clearTimeout(timer); resolve(-1); });
         p.on('close', (c) => { clearTimeout(timer); resolve(c); });
     });
+    // null: SIGKILLed at its budget; -1: did not start; 255: stopped by a signal (a restart) — ffmpeg's own exit for that.
+    if (code === null || code === -1 || code === 255) { await tools.removeFile(tmp); return { ok: false, unmeasured: true, error: `ffmpeg was stopped (${code})` }; }
     if (code !== 0) { await tools.removeFile(tmp); return { ok: false, error: `ffmpeg exited ${code}` }; }
     const after = await layout.layoutOf({ filePath: tmp });
     const probe = await tools.probeDuration(tmp, { timeoutMs: 30000 });
+    if (probe && !probe.ok && probe.transient) { await tools.removeFile(tmp); return { ok: false, unmeasured: true, error: `the remuxed copy could not be measured (${probe.error})` }; }
     const seconds = Number(probe && probe.seconds) || 0;
     const kept = _lengthsKept(source && source.ok ? source : null, probe && probe.ok ? probe : null, expectSeconds);
     if (!after.ok || after.fragmented || !after.moovFirst || !kept.ok) {
         await tools.removeFile(tmp);
         return { ok: false, error: `the remuxed copy did not check out (${(after.kinds || []).join(',') || after.error}, ${kept.said})` };
     }
+    // Deleted while it was rebuilt (its file removed by the delete paths): the copy must not bring the recording back.
+    if (!fs.existsSync(filePath)) { await tools.removeFile(tmp); return { ok: false, gone: true, error: 'the recording was removed during its rebuild' }; }
     await fs.promises.rename(tmp, filePath);
     return { ok: true, bytes: (await fs.promises.stat(filePath)).size, seconds };
 }
@@ -488,6 +496,11 @@ async function _checkLayoutNow(vod, { remux = true } = {}) {
         if (fetched) await storage.moveToCold(vod.id, { layout: false, rebuilding: true }).catch((e) => console.warn(`[VOD-Health] layout: vod ${vod.id} not put back: ${e.message}`));
         if (r.noRoom) return _layoutNoRoom(vod.id, r.error);
         _layoutSkip.add(vod.id);
+        if (r.gone) return { id: vod.id, status: 'gone' };
+        if (r.unmeasured) {
+            console.warn(`[VOD-Health] layout: vod ${vod.id} not rebuilt now, asked again after a restart: ${r.error}`);
+            return { id: vod.id, status: 'remux_stopped' };
+        }
         const tries = await _layoutTried(vod, r.error);
         console.warn(`[VOD-Health] layout: vod ${vod.id} stays as it is: ${r.error}${tries >= LAYOUT_MAX_TRIES ? `; tried ${tries} times, left for a person (/me/ops)` : ''}`);
         return { id: vod.id, status: 'remux_failed', tries };

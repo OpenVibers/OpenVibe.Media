@@ -24,7 +24,9 @@
   (migration `0051`): two tries, then the recording is left as it is and listed on `/me/ops` under "Not rebuilt for
   seeking". The check now measures the rebuilt copy against its source, stream by stream; it compared one container
   length with the row's, and refused those three as "141 s for 148 s" while their sound ends 5 to 7 s before the
-  picture. A tier move and the rebuild never work on one file at once.
+  picture. A tier move and the rebuild never work on one file at once. Only a real verdict counts as a try: a rebuild
+  killed at its time budget or by a restart, or one whose probe timed out, is asked again later, and a recording
+  deleted while it is rebuilt is not brought back by the rebuilt copy.
 
 - **Recordings cost less to send (2026-12-23).** The paid store hit its daily download cap and refused every read until
   midnight UTC. The cache on our own disk grows from 5 GB to 60 GB (it gives way below 40 GB free) and keeps a slice
