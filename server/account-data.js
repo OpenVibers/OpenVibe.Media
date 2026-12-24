@@ -8,15 +8,18 @@
  *   network.account.export_requested  Media's part (POST /internal/account-exports/:id/parts with a service token):
  *                                     objects.json (every media object the subject owns, with its public URL while
  *                                     it has one), vods.json and clips.json (their rows, stream keys and storage keys
- *                                     left out), sounds.json (the person's sound recipes with their versions).
- *                                     The bytes are downloaded from the URLs.
+ *                                     left out), sounds.json (the sounds the subject made, each with every
+ *                                     version's recipe). The bytes are downloaded from the URLs.
  *   network.account.deleted           what the subject (and the accounts merged into it) own goes:
  *                                     - native objects are soft-deleted; their bytes are purged after the retention
  *                                       days, as for any deletion;
  *                                     - VODs, clips and files are removed like their delete routes do (the bytes
  *                                       everywhere, the row, and the object through the row-delete trigger);
  *                                     - the thumbnails of those VODs and clips are marked deleted;
- *                                     - sounds (their recipes and versions) are removed; their renders are objects.
+ *                                     - the sounds the subject made go with their renders, versions and moments,
+ *                                       and the ledger of what they encoded.
+ *                                     - other people's sounds over their objects no longer name them as the
+ *                                       source's owner.
  *                                     Media under a retention hold (ADR-006) is kept and counted.
  *                                     Media then confirms with counts (POST /internal/account-deletions/:id/confirmations).
  */
@@ -63,20 +66,16 @@ async function exportPart(db, subjects) {
         FROM share_members m JOIN shares s ON s.service=m.service AND s.kind=m.kind AND s.resource_id=m.resource_id
         WHERE m.subject->>'id' IN ${inList(subjects)} ORDER BY m.added_at DESC LIMIT ${ROW_LIMIT}`).all(...subjects);
     if (memberships.length) files.push({ name: 'shared_with_me.json', content: memberships });
-    // Sounds (docs/sounds.md): the person's recipes, each with its versions. The rendered audio is an object above.
-    const sounds = await db.prepare(`SELECT id, app_id, namespace, title, visibility, status, head_version, parent_sound_id, allow_remix, created_at, updated_at
-        FROM media_sounds WHERE owner_subject IN ${inList(subjects)} AND status != 'deleted' ORDER BY created_at DESC LIMIT ${ROW_LIMIT}`).all(...subjects);
-    if (sounds.length) {
-        const versions = await db.prepare(`SELECT sound_id, version, body, created_at FROM media_sound_versions WHERE sound_id IN ${inList(sounds.map((s) => s.id))} ORDER BY version`)
-            .all(...sounds.map((s) => s.id));
-        for (const s of sounds) {
-            s.versions = versions.filter((v) => v.sound_id === s.id)
-                .map((v) => ({ version: v.version, recipe: typeof v.body === 'string' ? JSON.parse(v.body) : v.body, created_at: v.created_at }));
-        }
-        files.push({ name: 'sounds.json', content: sounds });
+    // The sounds the person made (docs/sounds.md), with every version's recipe; not one they deleted for good.
+    const sounds = await db.prepare(`SELECT id, app_id, title, visibility, status, head_version, parent_sound_id, allow_remix, created_at, updated_at
+        FROM media_sounds WHERE owner_subject IN ${inList(subjects)} AND NOT (status = 'deleted' AND deleted_by = 'owner')
+        ORDER BY created_at DESC LIMIT ${ROW_LIMIT}`).all(...subjects);
+    for (const snd of sounds) {
+        snd.versions = (await db.prepare('SELECT version, body, created_at FROM media_sound_versions WHERE sound_id = ? ORDER BY version DESC').all(snd.id))
+            .map((v) => ({ version: v.version, recipe: typeof v.body === 'string' ? JSON.parse(v.body) : v.body, created_at: v.created_at }));
     }
-    const truncated = [...(objs.length >= ROW_LIMIT ? ['objects.json'] : []), ...(sounds.length >= ROW_LIMIT ? ['sounds.json'] : [])];
-    return { files, truncated, note: 'Download each file from its public_url; private ones from openvibe.media while signed in.' };
+    if (sounds.length) files.push({ name: 'sounds.json', content: sounds });
+    return { files, truncated: [...(objs.length >= ROW_LIMIT ? ['objects.json'] : []), ...(sounds.length >= ROW_LIMIT ? ['sounds.json'] : [])], note: 'Download each file from its public_url; private ones from openvibe.media while signed in.' };
 }
 
 /** Erase what the subjects own → { erased, retained }. Each object in its own step: a hold stops only that one. */
@@ -95,18 +94,26 @@ async function erase(db, subjects) {
         try { fs.rmSync(path.join(path.resolve(config.attachments.path), a.id), { recursive: true, force: true }); } catch { /* gone */ }
         bump(erased, 'attachments');
     }
-    // Sounds: the person's recipes go before their objects are listed (the sound, its versions and inputs, in one step
-    // each). A render job that is finishing locks the sound row in its checkpoint: either it sees the sound gone and keeps
-    // no file, or its render object is committed first and is in the listing below, erased with the rest.
-    const sounds = await db.prepare(`SELECT id FROM media_sounds WHERE owner_subject IN ${inList(subjects)}`).all(...subjects);
-    for (const s of sounds) {
-        await db.tx(async (t) => {
-            await t.prepare('DELETE FROM media_sounds WHERE id = ?').run(s.id);
-            await t.prepare('DELETE FROM media_sound_versions WHERE sound_id = ?').run(s.id);
-            await t.prepare('DELETE FROM media_sound_inputs WHERE sound_id = ?').run(s.id);
-        });
-        bump(erased, 'sounds');
+    // The sounds the person made: their renders go as a deleted sound's do (a held render stays, and is counted with
+    // the objects below), then the sound with its versions and moments. Sounds by others that quote the person's
+    // objects are theirs: deleting those objects below marks them deleted (trigger 0055).
+    const sounds = await db.prepare(`SELECT * FROM media_sounds WHERE owner_subject IN ${inList(subjects)}`).all(...subjects);
+    if (sounds.length) {
+        const { dropRenders } = require('./sounds/routes');
+        for (const snd of sounds) {
+            // Stopped first, so no read or render in flight makes it again.
+            await db.prepare("UPDATE media_sounds SET status = 'deleted', deleted_by = 'owner', deleted_at = COALESCE(deleted_at, ov_now()), updated_at = ov_now() WHERE id = ?").run(snd.id);
+            await dropRenders(snd);
+            await db.tx(async () => {
+                await db.prepare('DELETE FROM media_sound_inputs WHERE sound_id = ?').run(snd.id);
+                await db.prepare('DELETE FROM media_sound_versions WHERE sound_id = ?').run(snd.id);
+                await db.prepare('DELETE FROM media_sounds WHERE id = ?').run(snd.id);
+            });
+            bump(erased, 'sounds');
+        }
     }
+    await db.prepare(`DELETE FROM media_sound_renders WHERE owner_subject IN ${inList(subjects)}`).run(...subjects);
+    await db.prepare(`DELETE FROM media_sound_encodes WHERE owner_subject IN ${inList(subjects)}`).run(...subjects);
     const objs = await db.prepare(`SELECT * FROM media_objects WHERE owner_subject IN ${inList(subjects)} AND lifecycle_status != 'deleted' ORDER BY (kind = 'thumbnail'), created_at`).all(...subjects);
     for (const o of objs) {
         if (await model.isHeld(o.id)) { bump(retained, 'held_media'); continue; }
@@ -158,11 +165,8 @@ async function erase(db, subjects) {
     } catch (e) {
         if ((e?.cause?.code || e?.code) !== '42P01') throw e;
     }
-    // Sounds (their recipes went first, above): a render cache row stays only while it names a kept (held) object. Other
-    // people's sounds over the person's media no longer name the person as the source's owner (those sounds were marked
-    // deleted with their source).
-    await db.prepare(`DELETE FROM media_sound_renders r WHERE r.owner_subject IN ${inList(subjects)} AND (r.object_id IS NULL
-        OR NOT EXISTS (SELECT 1 FROM media_objects o WHERE o.id = r.object_id AND o.lifecycle_status != 'deleted'))`).run(...subjects);
+    // Other people's sounds over the person's media no longer name the person as the source's owner (those sounds were
+    // marked deleted with their source, trigger 0055).
     await db.prepare(`UPDATE media_sound_inputs SET source_owner_subject = NULL WHERE source_owner_subject IN ${inList(subjects)}`).run(...subjects);
     // The recording's share.v1 row goes with the recording: ownership, memberships, requests and transfers.
     // share_log is the append-only audit trail and stays (ids only, no titles or content).

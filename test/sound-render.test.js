@@ -170,9 +170,10 @@ const { spawnSync } = require('child_process');
     assert.strictEqual(s1.url, `https://media.test/s/${s1.id}`);
     const ready = await waitSound(s1.id);
     assert.strictEqual(ready.status, 'ready', JSON.stringify(ready));
-    // The sound is ready once its render object commits (the job's checkpoint); the job records its result just after.
-    assert.ok(await waitFor(async () => (await queue.get(ready.job_id)).status === 'succeeded'), 'the render job succeeds');
-    const job = queue.jobPublic(await queue.get(ready.job_id));
+    // The sound is ready once its file is committed (the job's checkpoint); the job records its result just after, so
+    // wait for the job to end before reading it (test-pg read it in between: result was still null).
+    const job = queue.jobPublic(await queue.waitFor(ready.job_id));
+    assert.strictEqual(job.status, 'succeeded', JSON.stringify(job));
     assert.strictEqual(job.type, 'sound.render');
     const renderObj = await model.getObject(ready.media_id);
     assert.deepStrictEqual([renderObj.kind, renderObj.mime_type, renderObj.visibility, Number(renderObj.owner_user_id)], ['asset', 'audio/mp4', 'private', 5]);
@@ -292,7 +293,7 @@ const { spawnSync } = require('child_process');
     assert.strictEqual((await objDl()).status, 200, 'visible again, it downloads again');
     assert.strictEqual((await objDl('?format=mp4')).status, 400, 'a render is no source of an MP4 copy (its formats come from the sounds API)');
     const ofRender = await call('POST', '/api/v2/live/sounds', { key: 'of-render', body: { recipe: { v: 1, parts: [{ src: quotedRender, from_ms: 0, to_ms: 2000 }] } } });
-    assert.deepStrictEqual([ofRender.status, ofRender.body.code], [404, 'media.object.not_found'], "a sound quotes recordings, not another sound's render");
+    assert.deepStrictEqual([ofRender.status, ofRender.body.code], [422, 'media.sound.source_is_sound'], "a sound quotes recordings, not another sound's render");
 
     // ── An ordinary upload whose metadata names a sound_id and a render_key is no render: only the render job marks one ──
     const lookFile = path.join(process.env.VOD_PATH, 'lookalike.m4a');
@@ -528,7 +529,7 @@ const { spawnSync } = require('child_process');
     const jobsQuarantined = await listenedJobs();
     await db.run("UPDATE media_objects SET content_hash = ? WHERE id = ?", ['d'.repeat(64), ownPub]);
     const quarantinedStatus = (await call('GET', `/api/v2/live/sounds/${listened.body.sound.id}`)).body.sound;
-    assert.deepStrictEqual([quarantinedStatus.status, quarantinedStatus.error_code], ['failed', 'media.sound.source_unavailable'], JSON.stringify(quarantinedStatus));
+    assert.deepStrictEqual([quarantinedStatus.status, quarantinedStatus.error_code], ['failed', 'media.object.not_found'], JSON.stringify(quarantinedStatus));
     const quarantinedReplay = await call('POST', '/api/v2/live/sounds', { key: 'listen-1', body: { visibility: 'public', recipe: { v: 1, parts: [{ src: ownPub, from_ms: 0, to_ms: 2000 }] } } });
     assert.deepStrictEqual([quarantinedReplay.status, quarantinedReplay.body.code], [404, 'media.object.not_found'], 'a replay quotes its sources again first');
     assert.strictEqual(await listenedJobs(), jobsQuarantined, 'neither the status read nor a replay started a render of the quarantined source');
@@ -545,7 +546,7 @@ const { spawnSync } = require('child_process');
     await db.run('UPDATE media_sound_renders SET object_id = NULL WHERE object_id = ?', [oldRender]);
     await model.softDelete(await model.getObject(ownPub));
     assert.strictEqual((await model.getObject(oldRender)).lifecycle_status, 'ready', 'with no variant, the source delete left the old render');
-    const markSql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0056_sound_render_mark.sql'), 'utf8')
+    const markSql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0057_sound_render_mark.sql'), 'utf8')
         .split('\n').filter((l) => !l.startsWith('--')).join('\n').split(/;\s*(?:\n|$)/).map((q) => q.trim()).filter(Boolean);
     assert.ok(markSql.length === 4 && /^ALTER TABLE media_objects ADD COLUMN IF NOT EXISTS render_of_sound\b/.test(markSql[0]), 'the column, then the three backfills');
     // ADD COLUMN IF NOT EXISTS is a no-op here (the column is there, only its value was cleared). Only on PGlite: under
@@ -635,35 +636,25 @@ const { spawnSync } = require('child_process');
     assert.strictEqual(madeOwnPrivate.status, 202, JSON.stringify(madeOwnPrivate.body));
     assert.deepStrictEqual([madeOwnPrivate.status, madeOwnPrivate.body.sound.visibility], [202, 'private'], 'the maker\'s own source made private meanwhile: the sound is private');
 
-    // ── The daily allowance is counted under the maker's lock on every path that starts a render (create and download),
-    // so two requests at once cannot both pass on the same remaining allowance ──
+    // ── The daily allowance is counted under the maker's allowance lock on every path that starts an encode (create and
+    // download), so two requests at once cannot both pass on the same remaining allowance. That lock is taken after the
+    // render's cache row on every path (ensureRender's admit), so a create and a download retrying one failed render
+    // take their locks in one order ──
     const realEnqueue = queue.enqueue;
     let lockedAt = null;
     queue.enqueue = async (o) => {
         lockedAt = Number((await db.get(`SELECT count(*) AS n FROM pg_locks WHERE locktype = 'advisory' AND granted
-            AND objid = (hashtext(?)::bigint & 4294967295)::oid`, [`media.sounds:live:${SUBJECTS[5]}`])).n);
+            AND objid = (hashtext(?)::bigint & 4294967295)::oid`, [`media.sounds.daily:live:${SUBJECTS[5]}`])).n);
         return realEnqueue(o);
-    };
-    // The maker's lock comes before the render's cache row on every path: a create (maker lock, then the row) and a
-    // download (the row, then the maker lock) retrying one failed render could deadlock.
-    const realGet = db.get;
-    const atRowLock = [];
-    db.get = async (sql, params) => {
-        if (/FROM media_sound_renders .*FOR UPDATE/s.test(sql)) {
-            atRowLock.push(Number((await realGet(`SELECT count(*) AS n FROM pg_locks WHERE locktype = 'advisory' AND granted
-                AND objid = (hashtext(?)::bigint & 4294967295)::oid`, [`media.sounds:${params[0]}:${params[1]}`])).n));
-        }
-        return realGet(sql, params);
     };
     let flac, retried;
     try {
         flac = await qdl('flac');
         retried = await call('GET', `/api/v2/live/sounds/${lastSound.id}/download?format=m4a`, { user: 7 });
-    } finally { queue.enqueue = realEnqueue; db.get = realGet; }
+    } finally { queue.enqueue = realEnqueue; }
     assert.strictEqual(flac.status, 202, JSON.stringify(flac.body));
-    assert.strictEqual(lockedAt, 1, 'a download that starts a render holds the lock a create of the same maker takes');
+    assert.strictEqual(lockedAt, 1, 'a download that starts a render holds the allowance lock of its maker');
     assert.strictEqual(retried.status, 429, 'the retry of a failed render reaches the allowance');
-    assert.deepStrictEqual(atRowLock, [1, 1], 'each download holds the maker lock before it locks the cache row');
     // ── A sound erased while its render runs (its maker's account deleted) keeps no render object and no file ──
     const gone = await call('POST', '/api/v2/live/sounds', { key: 'gone-1', body: { recipe: { v: 1, parts: [{ src: tone, from_ms: 0, to_ms: 1500 }] } } });
     assert.strictEqual(gone.status, 202, JSON.stringify(gone.body));

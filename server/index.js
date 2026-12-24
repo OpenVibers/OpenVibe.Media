@@ -223,15 +223,7 @@ const ready = (async () => {
     app.options(['/api/v1/:app/*', '/api/v2/:app/*'], async (req, res, next) => {
         if (FRAME_SEARCH_OPTIONS.test(req.path) || isFrameReadPreflight(req.path, req.get('Access-Control-Request-Method'))
             || isTimelinePreflight(req.path, req.get('Access-Control-Request-Method'))) return next();
-        const origin = req.headers.origin;
-        const appRow = await db.getApp(String(req.params.app || ''));
-        if (origin && appRow && db.appAllowedOrigins(appRow).includes(origin)) {
-            res.set('Access-Control-Allow-Origin', origin);
-            res.set('Vary', 'Origin');
-            res.set('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Upload-Token, X-Content-SHA256, Idempotency-Key, If-Match, traceparent, X-OpenVibe-Request-Id');
-            res.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-        }
-        res.sendStatus(204);
+        await auth.tenantPreflight(req, res);
     });
 
     // ── Routes ───────────────────────────────────────────────────

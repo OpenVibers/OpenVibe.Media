@@ -5,7 +5,7 @@ podcast". Media keeps the recipe, renders it on request and caches the file, so 
 and nothing is destroyed: the sources are only read.
 
 Code: `server/sounds/recipe.js` (validate, arithmetic, cache key), `server/sounds/render.js` (recipe → one ffmpeg
-graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/routes.js` (HTTP), `migrations/0055_sounds.sql`, `migrations/0056_sound_render_mark.sql`.
+graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/routes.js` (HTTP), `migrations/0055_sounds.sql`, `migrations/0056_sound_encodes.sql`, `migrations/0057_sound_render_mark.sql`.
 
 ## The recipe (`media.sound-recipe@1`)
 
@@ -29,6 +29,10 @@ graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/route
   under 250 ms (that is how words get spliced into sentences nobody said).
 - **Not yet** (422 `sound.not_yet`): `mute` (bleeps), `take`, `speed`, `bed`, `clean`.
 - Limits: 32 KB, 64 parts, 16 sources, 30 min per part, 1 h per sound (4 h when every source is the maker's own).
+- **Sources are recordings, not sounds** (422 `media.sound.source_is_sound`): a sound's render, or a job's copy of one,
+  is no source. Its checks would see only the maker's file, not the voices in it, so a source made private since would
+  still be heard through it; quote the moments it was made from instead. A sound made over one before is refused the
+  same way on every read: `failed` with that `error_code`, `/download` and `/s/` answer `404`, nothing is encoded.
 
 ## Rendering
 
@@ -84,11 +88,10 @@ output object; a second request for the same key joins the running job or gets t
 
 ## HTTP
 
-Every path that may start a render (create, download, a status read, a listener's read) takes the maker's lock before
-the render's cache row, so two of them retrying the same failed render cannot deadlock.
-
 Auth as the jobs API: the app key (with `X-OV-User-Id` the caller acts for one of its users and may quote only what
-that user can see), a Network token with the verb, or a project token. `X-OV-Subject` names the maker's user subject.
+that user can see), a Network token with the verb (`media.object.read` to read, `media.object.delete` to `DELETE`,
+`media.derivative.create` for the rest), or a project token. `X-OV-Subject` names the maker's user subject. A browser
+caller from an allowed origin gets every verb in the preflight, `PATCH` included.
 
 **The maker is a Network subject.** A sound made for an app's user is owned by that person's `usr_…` subject, the id
 their account's export and erasure name. Without `X-OV-Subject`, the `X-OV-User-Id` is resolved through Network
@@ -100,31 +103,63 @@ sound (`422 media.sound.subject_unknown`), and a lookup that fails is `503 media
 | Route | What |
 |---|---|
 | `POST /api/v2/:app/sounds` | `{ title?, visibility?, recipe }`, `Idempotency-Key` required → `202 { sound, deduped }`. The same key and body → `200` + `Idempotent-Replayed: true`; another body → `409 media.sound.idempotency_conflict`. |
-| `GET /api/v2/:app/sounds/:snd` | `{ sound }`: `status` is `rendering`, `ready`, `failed` or `deleted`; `media_id` is the m4a render once ready. A source re-cut or given new bytes since is a new render key: this read starts its render (charged to the maker), so `rendering` names the job that makes it; when it cannot start (the day used up, a full queue) the status is `failed` with that `error_code`. A source hidden, quarantined or held for review starts nothing (nobody could hear it): `failed`, `media.sound.source_unavailable`. A queued render whose source is quarantined before it runs fails with the same code. |
-| `GET /api/v2/:app/sounds/:snd/download?format=` | `302` to a signed URL when that format is rendered, otherwise `202 { job }`. Every source is checked again first, as at create: one made private to someone else, hidden or quarantined since answers `404 media.sound.not_found`, cached or not. |
+| `GET /api/v2/:app/sounds/:snd` | `{ sound }`: `status` is `rendering`, `ready`, `failed` or `deleted`; `media_id` is the m4a render once ready. A read of an active sound whose playback render is gone starts it again (below). |
+| `PATCH /api/v2/:app/sounds/:snd` | `{ title?, visibility?, recipe?, version? }` → `200 { sound, changed }`. A new recipe is a new version and its playback render starts; the same recipe again is no new version (`changed: false`), so a retry is safe. `version` is the head the edit was made from: another edit first → `409 media.sound.version_conflict`. Visibility is capped by the sources, as when it was made. A withdrawn sound → `409 media.sound.withdrawn`. |
+| `DELETE /api/v2/:app/sounds/:snd` | `204`, also the second time. Deleted for good, with its renders. |
+| `GET /api/v2/:app/sounds/:snd/versions` | `{ versions }`: every recipe with its length, cuts and moments, newest first; `head` marks the one that plays. |
+| `GET /api/v2/:app/sounds?made_from=me` | `{ sounds, next_before }`: the sounds that quote the caller's own objects (in any version), not deleted ones, newest first (`limit` up to 100, `before=<snd>`). Each shows only the caller's own moments, never who made it; a private sound's title is `null` unless it is the caller's. |
+| `POST /api/v2/:app/sounds/:snd/withdraw` | `{ reason? }` (`not_consented`, `out_of_context` or `other`) → `200 { sound: { id, status } }`. Only the owner of a quoted object may; to anyone else it is `404`. |
+| `GET /api/v2/:app/sounds/:snd/download?format=` | `302` to a signed URL when that format is rendered, otherwise `202 { job }`. Every source is checked again first, as at create, and as the sound's own maker: one made private to someone else, hidden or quarantined since answers `404 media.sound.not_found`, cached or not. |
 | `GET /s/:snd` | The sound's page (the `url` of the answer): its player, length and cuts, for anyone who may hear it; `404` otherwise. The person signed in to openvibe.media (the `ov_token` cookie) is that person here and on `/s/:snd/audio`, so a maker opens their private sound; a cookie that does not verify is anonymous. |
-| `GET /s/:snd/audio` | `302` to a short signed URL of the playback render, rechecked on every read; `404` for anyone who may not hear it. With no render of the sound as it is now (a source re-cut since) it starts one, charged to the maker, and answers `503` + `Retry-After` while it is made; a render that failed is not started again from here (`503 media.sound.failed`, no `Retry-After`). |
+| `GET /s/:snd/audio` | `302` to a short signed URL of the playback render, rechecked on every read; `404` for anyone who may not hear it; `503` with `Retry-After` while it is being made (again). A render that failed for the sound itself is not made again by a read: `503 media.sound.failed`, no `Retry-After`. Anyone but the maker gets a listener's link (purpose `hear`, naming this sound): `/o/:id` serves it only while this sound and every source are not private and the render is one this sound plays. |
 
 **Who may hear a sound.** A sound is never more visible than its least visible source: it is created at most as
 visible as each source (read again with the source rows locked just before the sound is stored, so a source made
 private, hidden or deleted meanwhile is seen, or its change waits and then lowers or deletes the sound), and lowering a source lowers every sound that quotes it (raising never raises it). On every
 read of `/s/:snd/audio` each source is checked again for that viewer, and any failure answers 404, the same as a
-missing id. Sandbox tenants have no public URL (`url`/`audio_url` are null) and `/s/` answers 404.
+missing id. The maker's own `GET …/sounds/:snd`, `/download` and the render's object (`/api/v2/:app/objects/:id`) ask
+again too: once a source is private to someone else or hidden, the sound reads `failed` (`error_code`
+`media.object.not_found`, no `media_id`), `/download` and the object answer 404, and nothing is encoded again until it
+is shared again. Sandbox tenants have no public URL (`url`/`audio_url` are null) and `/s/` answers 404.
 
 **Deletion.** Deleting any source deletes the renders (trigger 0013) and marks the sound `deleted` (trigger 0055).
 Restoring brings both back once every source of the sound is ready again.
 
-**Account data.** A person's export carries `sounds.json` (their sounds, each with its versions' recipes; the renders
-are in `objects.json`). Deleting the account removes their sounds with versions, inputs and render cache rows (a render
-under a hold is kept and counted), and other people's sounds stop naming them as a source's owner. A render that
-finishes after its sound is gone keeps no object and no file; the sounds go before the person's objects are listed, so a
-render that finished just before is erased with them.
+**A deleted account.** The account export carries `sounds.json`: the sounds the person made, each with every version's
+recipe. When the account is deleted, its sounds go with their renders (as a `DELETE` does), versions and moments; a held
+render stays and is counted as held media. Sounds by others that quote the person's objects are theirs: the deleted
+sources mark them `deleted`, as above, and stop naming the person as a source's owner.
+
+**Taking a sound back.** The owner of any moment in a sound can withdraw it (`/withdraw`): it stops playing at once,
+its renders are deleted (so an address signed before answers 410), and it cannot be edited or downloaded again. The
+maker sees `status: withdrawn` and the reason, never who took it back. It is for good: the first withdrawal is kept,
+and restoring a source brings back neither the sound nor its renders (their variant rows are removed). The maker's
+own `DELETE` works the same way. Asking again (a retry after a lost reply) changes nothing: the files the sound shared
+with a twin went the first time, and what the twin made for itself since stays. A render that is running when its sound is deleted or withdrawn, or one of its
+sources is made private or hidden, checks again before it saves, and saves no file. A render under a legal hold stays,
+as every held object, but is handed out to nobody.
+
+**The render through the objects API.** A render, and any copy a job made of one (a remux, a split part: adopt()'s
+`derived_from` chain), is read, downloaded and restored only while its sound is active, every source is ready and not
+hidden, and the caller may still quote each source; `GET /o/:id` (and its HLS paths) asks the same of the sound's own
+maker on every read, so an address signed before a withdrawal or a source made private stops at once, not at its
+expiry. Nor does it redirect to a remote (B2/R2) copy of one, whose presigned storage address would keep serving the
+recording for its five minutes: those bytes pass through Media, a byte range forwarded. Withdrawing or deleting the
+sound deletes the copies with the render, a restore of either answers `404`, and
+the jobs API makes no job on a render (`400 media.job.invalid`): its formats come from `/download`.
+
+**A render made again on read.** The same edit by the same maker is one render, so two sounds can share it (and its
+job). Deleting or withdrawing one of them deletes that file too, so no address signed for it keeps working; the
+other sound's next read (`GET /api/v2/:app/sounds/:snd` or `/s/:snd/audio`, after its access checks) renders it again
+under the day's allowance, and `/s/` answers `503` until it is ready. The same holds for a shared job that failed
+because its sound went mid-render, and for a source with a new generation. A job that failed for the sound itself
+stays `failed` until an edit or a download asks again.
 
 ## Limits
 
 | Thing | Limit | Past it |
 |---|---|---|
-| Rendered audio | 4 h per maker per day; 12 h when every source is their own, counted under the maker's lock on every path that starts a render (two requests at once do not both pass). Every render job started counts, also one asked for again after its job failed or was cancelled; a cached render or a running job that answers costs nothing | `429 media.sound.daily_limit` with `Retry-After` to the next UTC midnight |
+| Rendered audio | 4 h per maker per day; 12 h when every source is their own, counted on every new encode (a retry of a render that is gone too, the same edit encoded again too): each one is a row of the `media_sound_encodes` ledger | `429 media.sound.daily_limit` with `Retry-After` to the next UTC midnight (`/s/` answers `503` with it) |
 | Requests | 10 a minute, 200 an hour (as the jobs API) | `429 rate_limited` |
 | Active `sound` jobs | 50 per tenant (the queue's cap) | `429 media.job.too_many` |
 | Storage | renders count in the namespace quota | the job fails `quota_exceeded` |

@@ -130,6 +130,8 @@ async function load(req, res, verb = 'read') {
     if (!obj || !canSee(req, obj)) { problem(res, 404, 'media.object.not_found', 'No such object in this namespace'); return null; }
     const g = await namespaceGrant(req, verb, obj.namespace);
     if (!g.allowed) { problem(res, 403, g.code, g.reason); return null; }
+    // A sound's render is read only while its maker may still quote every source (server/sounds/routes.js).
+    if (verb === 'read' && await require('../sounds/routes').renderRefused(req, obj)) { problem(res, 404, 'media.object.not_found', 'No such object in this namespace'); return null; }
     return obj;
 }
 
@@ -865,6 +867,9 @@ router.post('/:id/restore', remove, limits('media.object.restore', { minute: 60,
     if (!obj) return;
     if (!canWrite(req, obj)) return problem(res, 403, 'media.object.forbidden', 'Not your object');
     if (obj.lifecycle_status !== 'deleted' || obj.legacy_ref) return problem(res, 409, 'media.object.not_deleted', 'Only soft-deleted native objects can be restored');
+    // A sound's render (or a job's copy of one) comes back only while it could be read: never after its sound was deleted or
+    // taken back, nor while a source is gone, hidden or no longer the caller's to quote (server/sounds/routes.js).
+    if (await require('../sounds/routes').renderRefused(req, obj, { restoring: true })) return problem(res, 404, 'media.object.not_found', 'No such object in this namespace');
     // A restored object counts again: it needs the room (in a developer project it never stopped counting).
     const md = model.parseJson(obj.metadata, {});
     const back = md.pre_delete_status !== 'uploading' && !md.purged_at
@@ -920,13 +925,6 @@ router.get('/:id/download', read, limits('media.object.download'), async (req, r
     if (obj.lifecycle_status === 'deleted') return problem(res, 410, 'media.object.deleted', 'Object was deleted');
     if (obj.lifecycle_status !== 'ready') return problem(res, 409, 'media.object.not_ready', `Object is ${obj.lifecycle_status}`);
     if (obj.review_status === 'pending' || obj.review_category === 'minor_sexual') return problem(res, 404, 'media.object.not_found', 'No such object');
-    // A sound's render is handed out only while its sources may still be quoted, as by the sounds API's own download.
-    try {
-        if (await require('../sounds/routes').renderRefused(req, obj)) return problem(res, 404, 'media.object.not_found', 'No such object');
-    } catch (err) {
-        console.error('[Objects] sound render check:', err.message);
-        return problem(res, 503, 'media.object.unavailable', 'The object cannot be checked now; ask again');
-    }
     res.set('Cache-Control', cache.htmlHeaders({ private: true }));
     if (req.query.format === 'mp4') return await downloadMp4(req, res, obj);
     const json = req.query.format === 'json';
@@ -1089,6 +1087,7 @@ async function hlsObject(req, res, next) {
     if (closed && !signed) { res.status(404).json({ error: 'Not found' }); return null; }
     if (obj.lifecycle_status === 'deleted') { res.status(410).json({ error: 'Gone' }); return null; }
     if (obj.lifecycle_status !== 'ready') { res.status(404).json({ error: 'Not found' }); return null; }
+    if (await require('../sounds/routes').renderWithheld(obj)) { res.status(404).json({ error: 'Not found' }); return null; }   // as GET /o/:id
     // The object's owner and, for a clip, its source's (server/ai-training.js); the kept answer only, as GET /o/:id.
     const train = await aiTraining.mayTrain(await aiTraining.ownersOfObject(obj.id), { wait: false });
     res.set({
@@ -1181,6 +1180,42 @@ async function sendSlice(req, res, { file, url, provider = null, offset, length,
 }
 
 /**
+ * A remote copy's bytes passed on through Media, the viewer's byte range forwarded, for an object whose every read is
+ * checked again (a sound's render): a redirect would hand out a storage address that outlives that check. Counted
+ * against B2's daily cap as the bytes pass. → false when the copy did not answer (try the next one).
+ */
+async function streamThrough(req, res, { url, provider, headers }) {
+    const range = /^bytes=\d*-\d*$/.test(String(req.headers.range || '')) ? String(req.headers.range) : null;
+    const ac = new AbortController();
+    const gone = () => ac.abort();
+    res.on('close', gone);
+    const slow = setTimeout(gone, SLICE_FETCH_MS);   // until the copy answers; the body itself runs as long as it takes
+    let up = null;
+    try {
+        up = await fetch(url, { headers: range ? { range } : {}, signal: ac.signal });
+    } catch {
+        up = null;
+    } finally {
+        clearTimeout(slow);
+    }
+    if (!up || ![200, 206, 416].includes(up.status) || (up.status !== 416 && !up.body)) {
+        await up?.body?.cancel().catch(() => {});
+        res.off('close', gone);
+        return res.destroyed ? undefined : false;
+    }
+    if (res.destroyed) { await up.body?.cancel().catch(() => {}); return undefined; }
+    const head = { ...headers, 'Accept-Ranges': 'bytes' };
+    if (up.headers.get('content-length')) head['Content-Length'] = up.headers.get('content-length');
+    if (up.headers.get('content-range')) head['Content-Range'] = up.headers.get('content-range');
+    res.writeHead(up.status, head);
+    if (up.status === 416) { await up.body?.cancel().catch(() => {}); return res.end(); }
+    const { Readable } = require('stream');
+    const body = require('../placement/b2-reads').meter(provider, 'playback', Readable.fromWeb(up.body));
+    await require('stream/promises').pipeline(body, res).catch(() => res.destroy());
+    return undefined;
+}
+
+/**
  * Send one timeline row's bytes: this node's file streamed, a remote unpacked segment 302'd to a short presigned URL,
  * a remote packed one read as a byte range of its chunk here (a redirect cannot carry the range). `rendition` keys the
  * router's sticky session and names the prefix the row's bytes live under.
@@ -1269,40 +1304,15 @@ publicRouter.get('/:id/:rendition/:name', hlsRoute(async (req, res, h) => {
     if (!row) return res.status(404).json({ error: 'Not found' });
     return sendSegmentRow(req, res, h, row, rendition);
 }));
-/**
- * Pass a remote copy's bytes on through Media (the client's Range forwarded), counted against B2's daily cap as they
- * pass. → true once an answer is under way, false when this copy did not answer (try the next one).
- */
-async function proxyRemote(req, res, provider, key, headers) {
-    const url = await require('../vod/vod-storage').presignGet(provider, key, 300, {}).catch(() => null);
-    if (!url) return false;
-    const range = /^bytes=\d*-\d*$/.test(String(req.headers.range || '')) ? String(req.headers.range) : null;
-    // 30 s for the copy to answer; the body then runs as long as the listener stays (a 4-hour WAV takes a while).
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 30_000);
-    res.on('close', () => ac.abort());
-    let up = null;
-    try { up = await fetch(url, { headers: range ? { Range: range } : {}, signal: ac.signal }); } catch { up = null; } finally { clearTimeout(timer); }
-    if (!up || !(up.status === 200 || up.status === 206) || !up.body) { await up?.body?.cancel().catch(() => {}); return false; }
-    const out = { ...headers, 'Cache-Control': 'private, no-store', 'Accept-Ranges': 'bytes' };
-    for (const h of ['content-length', 'content-range']) { const v = up.headers.get(h); if (v) out[h] = v; }
-    res.writeHead(up.status, out);
-    if (req.method === 'HEAD') { await up.body.cancel().catch(() => {}); res.end(); return true; }
-    const { Readable, pipeline } = require('stream');
-    pipeline(require('../placement/b2-reads').meter(provider, 'playback', Readable.fromWeb(up.body)), res, () => {});
-    return true;
-}
-
 publicRouter.get('/:id', async (req, res) => {
     // A restore drill (MEDIA_DRILL) serves no stored bytes, local or by a B2/R2 redirect.
     if (require('../drill').refuseBytes(res)) return;
     try {
         const obj = await model.getObject(String(req.params.id || ''));
         if (!obj) return res.status(404).json({ error: 'Not found' });
-        const soundRender = require('../jobs/derive').isSoundRender(obj);
         // A listener's link to a sound's render (/s/:snd/audio, purpose 'hear') opens that render and nothing else, for
         // the sound it names (signed with it): the render cache answers several sounds of one maker with one render.
-        const hearOf = soundRender && !!req.query.sig && typeof req.query.snd === 'string'
+        const hearOf = require('../jobs/derive').isSoundRender(obj) && !!req.query.sig && typeof req.query.snd === 'string'
             && signing.verifyHear(obj.id, req.query.snd, req.query.exp, req.query.sig) ? req.query.snd : null;
         const listener = !!hearOf;
         const signed = (!!req.query.sig && signing.verifyDownload(obj.id, req.query.exp, req.query.sig)) || listener;
@@ -1318,10 +1328,15 @@ publicRouter.get('/:id', async (req, res) => {
         if ((obj.visibility === 'private' || sandbox) && !signed && !operator) return res.status(404).json({ error: 'Not found' });
         if (obj.lifecycle_status === 'deleted') return res.status(410).json({ error: 'Gone' });
         if (obj.lifecycle_status !== 'ready') return res.status(404).json({ error: 'Not found' });
-        // A sound's render is served only while its sources may still be quoted, checked on every read: a link signed
-        // before a source was made private, hidden, quarantined or deleted stops now, not when it expires. A listener's
-        // link is checked as a listener of the sound it names: it stops once that sound or a source is private, also by the maker.
-        if (soundRender && !await require('../sounds/routes').renderServable(obj, { listener, soundId: hearOf })) return res.status(404).json({ error: 'Not found' });
+        // A sound's render, or a copy of one, asked again on every read: an address signed before its sound was taken back
+        // or a source went private or hidden stops now, not at its expiry (server/sounds/routes.js).
+        if (await require('../sounds/routes').renderWithheld(obj)) return res.status(404).json({ error: 'Not found' });
+        // A listener's link is checked as a listener of the sound it names: it stops once that sound or a source is
+        // private, also by the maker, and plays only a render that sound plays (sounds/routes.js renderServable).
+        if (listener && !await require('../sounds/routes').renderServable(obj, { listener, soundId: hearOf })) return res.status(404).json({ error: 'Not found' });
+        // Such a render is never a redirect to its remote copy either: a presigned storage address would keep serving the
+        // recording for its five minutes after the sound is taken back. Its bytes pass through here (streamThrough).
+        const soundRender = !!(await require('../sounds/routes').renderLineage(obj));
 
         // The uploader (or, for a clip, the owner of its source) turned off "Use my public posts for AI training": noai,
         // noimageai, from the answer already kept (server/ai-training.js), never a Network call of this request's own.
@@ -1389,11 +1404,11 @@ publicRouter.get('/:id', async (req, res) => {
                 if (fs.existsSync(loc.key)) return require('../public/routes').streamFileWithRange(req, res, loc.key, headers);
                 continue;
             }
-            // A sound's render is rechecked on every read (above), so it is never handed out as a presigned remote URL,
-            // which would keep serving for its 5 minutes after a source is quarantined, hidden or made private: Media
-            // reads the remote copy itself and passes it on.
             if (soundRender) {
-                if (await proxyRemote(req, res, provider, loc.key, headers)) return undefined;
+                const url = (provider === decision.provider && decision.url)
+                    || await require('../vod/vod-storage').presignGet(provider, loc.key, 300, { contentType: mime }).catch(() => null);
+                if (url && await streamThrough(req, res, { url, provider, headers }) !== false) return;
+                if (res.headersSent) return;
                 continue;
             }
             // The origin shield (placement/shield.js): a public copy on a shielded provider is served by nginx through its
