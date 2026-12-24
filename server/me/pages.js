@@ -344,6 +344,35 @@ function originLine(o) {
     return `${num(o.totals.objects)} object${o.totals.objects === 1 ? '' : 's'}, ${num(o.totals.misses)} reads, ${esc(fmtBytes(o.totals.bytes))} from the origin, ${esc(fmtUsd(o.totals.usd))}`;
 }
 
+/** Decimal GB, as B2 counts its cap. */
+const gb = (n) => `${(Number(n) || 0) >= 1e11 ? Math.round(n / 1e9) : ((Number(n) || 0) / 1e9).toFixed(2)} GB`;
+const pct = (share) => (share == null ? '' : `${Math.round(share * 100)} %`);
+
+/** What left the paid store (B2) today against its daily cap, by purpose, and the last days. */
+function b2ReadsSection(b) {
+    if (!b) return '';
+    if (!b.available) return `<section aria-labelledby="b2-h"><h2 id="b2-h">Paid store reads</h2><p class="empty">${esc(b.note)}</p></section>`;
+    const t = b.today;
+    const label = (p) => esc((b.purposes && b.purposes[p]) || p);
+    const top = (d) => Object.entries(d.by_purpose).sort((x, y) => y[1].bytes - x[1].bytes)[0];
+    return `<section aria-labelledby="b2-h">
+    <h2 id="b2-h">Paid store reads</h2>
+    <p class="hint">Bytes read out of B2 today (UTC), against its daily cap. ${esc(b.note)}</p>
+    <dl class="facts">
+      <dt>Today</dt><dd><strong>${esc(gb(t.bytes))}</strong>${b.cap_bytes ? ` of ${esc(gb(b.cap_bytes))} · ${esc(pct(t.share))} of the cap` : ' · no cap set'} · ${num(t.reads)} reads</dd>
+      <dt>Resets</dt><dd>${esc(fmtWhen(t.resets_at))}</dd>
+      <dt>Not counted yet</dt><dd>${(b.not_counted_yet || []).map(esc).join(' · ')}</dd>
+    </dl>
+    <h3>Today by purpose</h3>
+    ${table('Paid store reads today by purpose', ['Purpose', 'Read', 'Reads'], t.by_purpose.map(x => [esc(x.label), esc(gb(x.bytes)), num(x.reads)]), { numeric: [1, 2] }) || '<p class="empty">Nothing read today.</p>'}
+    <h3>Last ${num(b.days.length)} days</h3>
+    ${table('Paid store reads by day', ['Day', 'Read', 'Of the cap', 'Most from'], b.days.map(d => {
+        const m = top(d);
+        return [esc(d.day), esc(gb(d.bytes)), esc(b.cap_bytes ? pct(d.bytes / b.cap_bytes) : ''), m ? `${label(m[0])} <span class="sub">${esc(gb(m[1].bytes))}</span>` : 'none'];
+    }), { numeric: [1, 2] })}
+  </section>`;
+}
+
 const usd = (v) => (v === null || v === undefined ? 'unknown' : v > 0 && v < 0.005 ? 'under $0.01' : `$${Number(v).toFixed(2)}`);
 
 /** Each store's month for what it holds, the month if every item stood in one store, and the prices with their day and page. */
@@ -395,6 +424,8 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     ${card(num(t.pending_offload), 'VODs eligible to offload')}
   </div>
 
+  ${b2ReadsSection(r.b2_reads)}
+
   <section aria-labelledby="jobs-h">
     <h2 id="jobs-h">Failed jobs</h2>
     <p class="hint">Jobs by status: ${kv(r.jobs.by_status)}.</p>
@@ -433,6 +464,11 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     ${table('Copies recorded missing or corrupt', ['Object', 'Tenant', 'Kind', 'Provider', 'State', 'Checked'], m.locations.missing_or_corrupt.map(l => [
         `<code class="id">${esc(l.object_id)}</code>${l.legacy_ref ? `<span class="sub">${esc(l.legacy_ref)}</span>` : ''}`, esc(l.app_id), esc(l.kind), esc(l.provider), esc(l.state), esc(fmtWhen(l.verified_at)),
     ])) || '<p class="empty">None.</p>'}
+    <h3>Not rebuilt for seeking</h3>
+    <p class="hint">Two rebuilds did not check out, so the file stays as it is. It plays, but seeking waits.</p>
+    ${!m.layout_left ? '<p class="empty">Not known.</p>' : table('Recordings not rebuilt for seeking', ['VOD', 'Tenant', 'Size', 'Tries', 'Why'], m.layout_left.vods.map(v => [
+        `<code class="id">${esc(v.id)}</code>`, esc(v.app_id), esc(fmtBytes(v.file_size)), num(v.tries), v.error ? `<pre class="err">${esc(v.error)}</pre>` : '',
+    ]), { numeric: [2, 3] }) || '<p class="empty">None.</p>'}
     <h3>Copies by provider and state</h3>
     ${table('Copies by provider and state', ['Provider', 'State', 'Copies'], m.locations.by_provider_state.map(x => [esc(x.provider), esc(x.state), num(x.count)]), { numeric: [2] }) || '<p class="empty">None.</p>'}
   </section>

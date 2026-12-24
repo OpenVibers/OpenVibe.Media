@@ -9,6 +9,7 @@
  *   recompute({ appId })       refresh the namespaces' usage snapshot from the rows (namespaces.reconcile),
  *                              the one write here
  *
+ * b2_reads is what left B2 today against its daily cap, by purpose, and the last 14 days (service-wide).
  * Read from the database only: no provider is called, no file is opened and no directory is walked, so
  * a page load stays cheap and a restore drill (MEDIA_DRILL) can render it. Nothing runs at load.
  * Callers: GET /api/v2/me/ops and /me/ops (a Network token with staff.site.view; the recompute needs
@@ -93,8 +94,21 @@ async function missing(appId, limit) {
             verification.statuses[r.status] = r.n;
         }
     }
+    // Recordings two rebuilds for seeking did not check out for (the health job's layout sweep): left as they are, for a
+    // person to look at. null: not known (a database from before migration 0051, a failed read), never "none".
+    let layoutLeft = null;
+    try {
+        const where = `layout_checked_at IS NULL AND COALESCE(layout_tries, 0) >= ? AND layout_tried_size = file_size${vs.sql}`;
+        const tries = require('../vod/health-job').LAYOUT_MAX_TRIES;
+        layoutLeft = {
+            total: Number((await db.get(`SELECT COUNT(*) AS n FROM vods WHERE ${where}`, [tries, ...vs.params])).n) || 0,
+            vods: (await db.all(`SELECT id, app_id, file_size, layout_tries, layout_error FROM vods WHERE ${where} ORDER BY id DESC LIMIT ?`, [tries, ...vs.params, limit]))
+                .map(v => ({ id: v.id, app_id: v.app_id, file_size: Number(v.file_size) || 0, tries: v.layout_tries, error: clip(v.layout_error, 300) })),
+        };
+    } catch { layoutLeft = null; }
     return {
         no_good_copy: { total: noGood, objects: noGoodList },
+        layout_left: layoutLeft,
         locations: { by_provider_state: byState, missing_or_corrupt: bad },
         vods_quarantined: quarantined,
         verification,
@@ -212,6 +226,8 @@ async function report({ appId = null, limit = 50 } = {}) {
         projection: await projection(appId),
         tiering: await tiering(appId, n),
         namespaces: await namespaceSnapshot(appId),
+        // Service-wide whatever the scope: B2's daily download cap is the account's (server/placement/b2-reads.js).
+        b2_reads: await require('../placement/b2-reads').report(),
     };
 }
 

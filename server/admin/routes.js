@@ -16,6 +16,8 @@
  * POST   /tiers/move       { vod_id, target: local|hot|b2|cold|r2 }
  * POST   /tiers/bulk-move  { ids: [...], target } (max 50)
  * GET    /buckets          sanitized B2/R2 bucket config + live reachability probe
+ * GET    /b2-reads         what left B2 (the paid store) today against its daily cap, by purpose, and the last
+ *                           14 days (?days≤60); service-wide, as the cap is (server/placement/b2-reads.js)
  * GET    /tiers/policy     read-only R2 popularity policy: each threshold with its source (default |
  *                           setting), the promote/demote rules, providers, and this app's recent
  *                           decisions (media_tier_decisions) with 24-hour counts
@@ -483,8 +485,9 @@ router.post('/tiers/sweep', async (req, res) => {
 const MOVERS = {
     local: async (id, ctx) => await vodStorage.moveToHot(id, ctx),
     hot: async (id, ctx) => await vodStorage.moveToHot(id, ctx),
-    b2: async (id) => await vodStorage.moveToCold(id),
-    cold: async (id) => await vodStorage.moveToCold(id),
+    // A request does not wait minutes for a rebuild for seeking: the tiering sweep's moves do that (moveToCold).
+    b2: async (id) => await vodStorage.moveToCold(id, { layout: false }),
+    cold: async (id) => await vodStorage.moveToCold(id, { layout: false }),
     r2: async (id, ctx) => await vodStorage.promoteToR2(id, ctx),
 };
 
@@ -681,6 +684,17 @@ router.post('/ops/recompute', async (req, res) => {
     } catch (err) {
         console.error('[Admin] Usage recompute error:', err.message);
         res.status(500).json({ error: 'Failed to recompute usage' });
+    }
+});
+
+// ── GET /b2-reads — the paid store's reads by purpose against its daily cap ──
+router.get('/b2-reads', async (req, res) => {
+    try {
+        res.json(await require('../placement/b2-reads').report({ days: req.query.days }));
+    } catch (err) {
+        // Never an empty day: a report that could not be read is an error, not "nothing was read".
+        console.error('[Admin] B2 reads report error:', err.message);
+        res.status(500).json({ error: 'Failed to read the B2 read counts', code: 'media.b2_reads.unavailable' });
     }
 });
 
