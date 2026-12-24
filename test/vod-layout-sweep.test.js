@@ -45,6 +45,7 @@ stub('server/objects/model', { withObject: async (kind, id, fn) => await fn() })
 const storageCalls = [];
 let presigned = null;
 let hotFile = null;
+let hotNoRoom = false;
 let b2on = false;          // B2 configured (the publish step)
 let r2on = false;          // R2 configured (11-20: the copy that serves an 'r2' recording)
 const uploads = [];        // [provider, key] of every upload
@@ -59,13 +60,22 @@ stub('server/vod/vod-storage', {
     uploadFile: async (p, key, file, type) => { storageCalls.push(['uploadFile', key, type]); uploads.push([p, key]); return { size: 1 }; },
     localPathForVod: (v) => v.local || null,
     presignGet: async (provider, key) => (key && (urls[`${provider}:${key}`] || urls[key])) || presigned,
-    moveToHot: async (id) => { storageCalls.push(['moveToHot', id]); if (!hotFile) return { ok: false, error: 'download stalled' }; fresh = { id, local: hotFile }; return { ok: true }; },
+    moveToHot: async (id, ctx = {}) => { storageCalls.push(['moveToHot', id, ctx.copies]); if (hotNoRoom) return { ok: false, noRoom: true, error: 'no room on this disk' }; if (!hotFile) return { ok: false, error: 'download stalled' }; fresh = { id, local: hotFile }; return { ok: true }; },
 });
 const layout = require('../server/vod/mp4-layout');
 const job = require('../server/vod/health-job');
 // The free-disk guard keeps 5 GB or a tenth of the disk free; a test machine's /tmp (a tmpfs on our CI) may have less.
 // The sweep reads it at call time, so a room-enough stand-in covers these few-KB files.
 require('../server/vod/media-tools').hasRoomFor = async () => true;
+// A remux that loses a stream's end: its copy is measured short (a real ffmpeg copy keeps every stream).
+const tools = require('../server/vod/media-tools');
+const probeReal = tools.probeDuration;
+let cutShort = false;
+tools.probeDuration = async (src, o) => {
+    const r = await probeReal(src, o);
+    if (!cutShort || !String(src).endsWith('.layout.mp4')) return r;
+    return { ...r, seconds: 2, streams: r.streams.map((st) => ({ ...st, duration: '2.0' })) };
+};
 const said = console.log; const warned = console.warn;
 console.log = () => {}; console.warn = () => {};
 const copy = (from, name) => { const to = path.join(dir, name); fs.copyFileSync(from, to); return to; };
@@ -123,13 +133,15 @@ function serve(file) {
         presigned = url; hotFile = copy(FRAG, 'hot.mp4');
         out = await job._checkLayout({ id: 13, storage_provider: 'b2', storage_key: 'vods/13.mp4', duration_seconds: 6 });
         assert.strictEqual(out.status, 'remuxed');
-        assert.deepStrictEqual(storageCalls, [['moveToHot', 13]]);
+        assert.deepStrictEqual(storageCalls, [['moveToHot', 13, 1]]);
         assert.strictEqual((await layout.layoutOf({ filePath: hotFile })).fragmented, false);
 
-        // A remux that does not check out (the row says 400 s, the file is 6 s): the recording stays exactly as it was.
+        // A remux that does not check out (its copy measures 2 s, the file 6 s): the recording stays exactly as it was.
         const keep = copy(FRAG, 'keep.mp4');
         const before = fs.readFileSync(keep);
-        out = await job._checkLayout({ id: 14, local: keep, file_path: keep, duration_seconds: 400 });
+        cutShort = true;
+        out = await job._checkLayout({ id: 14, local: keep, file_path: keep, duration_seconds: 6 });
+        cutShort = false;
         assert.strictEqual(out.status, 'remux_failed');
         assert.ok(before.equals(fs.readFileSync(keep)), 'the original bytes are untouched');
         assert.ok(!fs.existsSync(keep + '.layout.mp4'));
@@ -140,6 +152,27 @@ function serve(file) {
         const pass = await job._layoutSweep();
         assert.deepStrictEqual(pass.map((x) => x.status), ['ok', 'remuxed'], JSON.stringify(pass));
         assert.strictEqual((await layout.layoutOf({ filePath: c })).fragmented, true, 'the next pass takes the next one');
+
+        // 2026-12-23: too little room is found out before anything is downloaded, asked again later rather than every pass,
+        // and a recording brought here for a remux that fails goes back out.
+        storageCalls.length = 0;
+        const hot = hotFile;
+        hotFile = null; hotNoRoom = true;
+        const cloud = (id) => ({ id, storage_provider: 'b2', storage_key: `vods/${id}.mp4`, duration_seconds: 6 });
+        rows = [cloud(29), cloud(28)];
+        assert.deepStrictEqual((await job._layoutSweep()).map((x) => x.status), ['no_room', 'no_room']);
+        assert.deepStrictEqual(storageCalls, [['moveToHot', 29, 1], ['moveToHot', 28, 1]], 'asked for its own bytes and the copy beside it');
+        storageCalls.length = 0;
+        assert.deepStrictEqual(await job._layoutSweep(), [], 'neither is asked again by the next pass');
+        const later = Date.now; Date.now = () => later() + 61 * 60000;
+        try { assert.strictEqual((await job._layoutSweep()).length, 2, 'an hour later they are'); } finally { Date.now = later; }
+        hotNoRoom = false; storageCalls.length = 0;
+        hotFile = copy(FRAG, 'back.mp4');
+        cutShort = true;
+        out = await job._checkLayout(cloud(27));
+        cutShort = false;
+        assert.deepStrictEqual([out.status, storageCalls], ['remux_failed', [['moveToHot', 27, 1], ['moveToCold', 27]]], 'put back where it was');
+        storageCalls.length = 0; hotFile = hot;
 
         // Publishing (11-20): a repaired file replaces a stale B2 copy, or viewers keep getting the fragmented one from the
         // edge. A recording brought here goes back out (moveToCold); one that was here only has its B2 copy replaced, as
@@ -152,7 +185,7 @@ function serve(file) {
         heads['vods/31.mp4'] = { size: fs.statSync(FRAG).size };
         out = await job._checkLayout({ id: 31, storage_provider: 'b2', storage_key: 'vods/31.mp4', duration_seconds: 6 });
         assert.deepStrictEqual([out.status, out.published], ['remuxed', 'published']);
-        assert.deepStrictEqual(storageCalls, [['moveToHot', 31], ['moveToCold', 31]], 'brought here, repaired, put back');
+        assert.deepStrictEqual(storageCalls, [['moveToHot', 31, 1], ['moveToCold', 31]], 'brought here, repaired, put back');
         storageCalls.length = 0;
         const here = copy(FRAG, 'here.mp4');
         byId[32] = { id: 32, local: here };

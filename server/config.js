@@ -19,6 +19,12 @@ const config = {
     host: process.env.HOST || '0.0.0.0',
     nodeEnv: process.env.NODE_ENV || 'development',
     publicUrl: (process.env.MEDIA_PUBLIC_URL || 'https://openvibe.media').replace(/\/$/, ''),
+    // A recording or clip made private: its old picture addresses are purged from Cloudflare's cache
+    // (server/thumbnails/private-pictures.js). A Cache Purge-only token and openvibe.media's zone id; unset = off.
+    cloudflare: {
+        purgeToken: process.env.MEDIA_CLOUDFLARE_PURGE_TOKEN || '',
+        zoneId: process.env.MEDIA_CLOUDFLARE_ZONE_ID || '',
+    },
 
     // PostgreSQL (ADR-035): DATABASE_URL serves (PgBouncer), DATABASE_DIRECT_URL migrates (owner). Without them,
     // development uses an embedded PGlite database in data/pglite (MEDIA_PGLITE_DIR overrides it).
@@ -153,6 +159,9 @@ const config = {
         playbackConcurrency: Math.max(1, intEnv('MEDIA_JOBS_PLAYBACK_CONCURRENCY', 1)),   // attachment.playback (the composer's web copy)
         // Heavy jobs wait while a recording is running (as the health job does), unless this is on.
         heavyWhileRecording: ['1', 'true', 'on'].includes(String(process.env.MEDIA_JOBS_HEAVY_WHILE_RECORDING || '').toLowerCase()),
+        // … but no longer than this many minutes each (0 = as long as recordings run). Somebody streams nearly all day, so
+        // new recordings had no timeline for hours, and at the per-tenant cap the next requests were refused.
+        heavyMaxWaitMin: Math.max(0, intEnv('MEDIA_JOBS_HEAVY_MAX_WAIT_MIN', 60)),
         // Ask the host before batch work (server/jobs/headroom.js): e.g. `ovhost headroom --json`. Empty (default) = never
         // ask, batch work runs as before. On, the heavy lane and the tiering sweep's R2 promotions wait while it says defer.
         headroomCmd: String(process.env.MEDIA_HEADROOM_CMD || '').trim(),
