@@ -201,7 +201,7 @@ const { spawnSync } = require('child_process');
     // ── Who may hear it: anyone with the link while every source is unlisted, nobody once one is private ──
     const heard = await anon(`/s/${s1.id}/audio`);
     assert.strictEqual(heard.status, 302);
-    assert.match(heard.location, new RegExp(`^https://media\\.test/o/${ready.media_id}\\?exp=\\d+&sig=`), 'a short signed address of the render');
+    assert.match(heard.location, new RegExp(`^https://media\\.test/o/${ready.media_id}\\?snd=${s1.id}&exp=\\d+&sig=`), 'a short signed address of the render, for this sound');
     assert.strictEqual((await anon(`/s/snd_01JG0000000000000000000000/audio`)).status, 404);
     const other = await call('GET', `/api/v2/live/sounds/${s1.id}`, { user: 6 });
     assert.strictEqual(other.status, 404, "another person's sound is missing to them");
@@ -374,8 +374,47 @@ const { spawnSync } = require('child_process');
     assert.strictEqual(await viaLink(listenerLink), 404, "a listener's saved link stops once the maker makes their own source private");
     assert.strictEqual(await viaLink(makerLink), 200, "the maker's own link still serves them");
     const signing = require('../server/objects/signing');
-    const hearOf = (id) => new URL(signing.signedHearUrl(id).url);
+    const hearOf = (id, snd = listened.body.sound.id) => new URL(signing.signedHearUrl(id, snd).url);
     assert.strictEqual(await viaLink(hearOf(privateSrc)), 404, "a listener's signature opens a render and nothing else");
+
+    // ── One render, two sounds: an edit saved privately, then published over the same public sources. The render cache
+    // answers the second sound with the first one's render; a listener's link is bound to the sound they asked for ──
+    resetLimits();
+    const twinSrc = await mk('twin.m4a', ['-f', 'lavfi', '-i', 'sine=frequency=610:duration=4', '-c:a', 'aac'], 'live', 'public', 5);
+    const twinRecipe = { v: 1, parts: [{ src: twinSrc, from_ms: 0, to_ms: 2500 }] };
+    const draft = await call('POST', '/api/v2/live/sounds', { key: 'twin-draft', body: { visibility: 'private', recipe: twinRecipe } });
+    assert.strictEqual(draft.status, 202, JSON.stringify(draft.body));
+    const twinRender = (await waitSound(draft.body.sound.id)).media_id;
+    // An app acting for another person (X-OV-Subject, no user id) is not handed the private sound by its render's id:
+    // the objects download asks who owns the sound, as the sounds download does.
+    const asSubject = (subject) => ({ user: null, headers: { 'x-ov-subject': subject } });
+    assert.strictEqual((await call('GET', `/api/v2/live/sounds/${draft.body.sound.id}/download`, asSubject(SUBJECTS[6]))).status, 404, "another person's private sound: missing");
+    const foreignObjDl = await call('GET', `/api/v2/live/objects/${twinRender}/download`, asSubject(SUBJECTS[6]));
+    assert.deepStrictEqual([foreignObjDl.status, foreignObjDl.body && foreignObjDl.body.url], [404, undefined], 'and its render is missing through the objects API too');
+    assert.strictEqual((await call('GET', `/api/v2/live/objects/${twinRender}/download?redirect=1`, asSubject(SUBJECTS[6]))).status, 404, 'also as a redirect');
+    assert.strictEqual((await call('GET', `/api/v2/live/objects/${twinRender}/download`, asSubject(SUBJECTS[5]))).status, 200, 'its maker downloads it');
+    assert.strictEqual((await call('GET', `/api/v2/live/objects/${twinRender}/download`, { user: 5 })).status, 200, 'so does the app for its user');
+    assert.strictEqual((await call('GET', `/api/v2/live/objects/${twinRender}/download`, { user: 6 })).status, 404, 'not for another user');
+    const published = await call('POST', '/api/v2/live/sounds', { key: 'twin-public', body: { visibility: 'public', title: 'Published', recipe: twinRecipe } });
+    assert.deepStrictEqual([published.status, published.body.deduped, published.body.sound.media_id, published.body.sound.visibility], [202, true, twinRender, 'public'],
+        'the published sound is answered by the draft\'s render');
+    assert.strictEqual((await fetch(`${api}/s/${published.body.sound.id}`, { redirect: 'manual' })).status, 200, 'its page opens');
+    const playerAt = await anon(`/s/${published.body.sound.id}/audio`);
+    assert.strictEqual(playerAt.status, 302);
+    const playerLink = new URL(playerAt.location);
+    assert.strictEqual(playerLink.searchParams.get('snd'), published.body.sound.id, 'the link names the sound it was handed out for');
+    assert.strictEqual(await viaLink(playerLink), 200, 'and its player plays: the link is checked against the published sound, not the private draft');
+    assert.strictEqual((await anon(`/s/${draft.body.sound.id}/audio`)).status, 404, 'the private draft is still heard by nobody else');
+    const retargeted = new URL(playerLink);
+    retargeted.searchParams.set('snd', draft.body.sound.id);
+    assert.strictEqual(await viaLink(retargeted), 404, 'a link moved to another sound does not verify');
+    assert.strictEqual(await viaLink(hearOf(twinRender, quoted.body.sound.id)), 404, "a listener's link of another public edit does not open this render");
+    const unbound = new URL(playerLink);
+    unbound.searchParams.delete('snd');
+    assert.strictEqual(await viaLink(unbound), 404, 'nor one that names no sound');
+    await db.run("UPDATE media_objects SET visibility = 'private' WHERE id = ?", [twinSrc]);
+    assert.strictEqual(await viaLink(playerLink), 404, 'the published sound made private through its source: its saved link stops');
+    await db.run("UPDATE media_objects SET visibility = 'public' WHERE id = ?", [twinSrc]);
 
     // ── A render's copy on B2/R2 is passed on by Media, never handed out as a presigned URL that outlives a quarantine ──
     const remoteFile = await fileOf(listenedRender);

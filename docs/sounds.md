@@ -46,11 +46,14 @@ graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/route
   Migration 0013's trigger therefore deletes it when any source is deleted; restoring brings it back only once every
   source is ready again (`objects/model.js` `restore()`).
 - A render is handed out only while its sources may still be quoted, on every path and every read: the objects API
-  (`GET /api/v2/:app/objects/:id/download` answers 404 as the sounds download does) and the signed link itself
+  (`GET /api/v2/:app/objects/:id/download` answers 404 as the sounds download does, also to an app acting for another
+  `X-OV-Subject` or app user than the sound's maker) and the signed link itself
   (`GET /o/:id` answers 404 once its sound is gone or a source is not ready, hidden, quarantined, held for review or
   made private to someone else than a person's sound's maker, before the link expires). A listener's link (signed by
-  `/s/:snd/audio` for anyone but the maker, its own purpose `hear`) is checked as that listener: it also stops once the
-  sound or any source is private, also when the maker made it so. A copy of a render on B2/R2 is read by Media and passed
+  `/s/:snd/audio` for anyone but the maker, its own purpose `hear`) names the sound it was handed out for (`snd`, signed
+  with the render's id) and is checked as that listener of that sound: it also stops once the sound or any source is
+  private, also when the maker made it so. The render cache answers a maker's sounds of the same edit with one render
+  (an edit saved privately, then published), so the link is checked against the sound asked for, not the render's first. A copy of a render on B2/R2 is read by Media and passed
   on, never handed out as a presigned remote URL that would outlive that check. The S3 surface never lists or
   serves a render (an access key reads by namespace alone). Nothing is made from it: it is no source of an MP4 copy, a
   timeline, another job or another sound (`derive.isSoundRender`), so no copy outlives that check. Its other formats

@@ -246,15 +246,17 @@ async function quote(req, maker, recipe, visibility, { lock = false } = {}) {
 
 /**
  * Is this object a sound's render that the caller may not be handed now (GET /api/v2/:app/objects/:id/download)? The
- * same check as the sounds download: every source it was rendered from is ready and may still be quoted by the caller.
- * A render with no source left to check is refused. → boolean; a failed lookup throws (never read as allowed).
+ * same checks as the sounds download: the caller owns the sound (loadSound's ownsSound: an app acting for another
+ * X-OV-Subject is not handed a private sound by its render's id), and every source it was rendered from is ready and
+ * may still be quoted by the caller. A render with no source left to check is refused. → boolean; a failed lookup
+ * throws (never read as allowed).
  */
 async function renderRefused(req, obj) {
     if (!require('../jobs/derive').isSoundRender(obj)) return false;
     const maker = makerOf(req);
     if (!maker) return true;
     const got = await renderSources(obj);
-    return !got || !!await sourcesRefused(req, maker, got.objects);
+    return !got || !ownsSound(req, maker, got.sound) || !!await sourcesRefused(req, maker, got.objects);
 }
 
 /**
@@ -262,12 +264,17 @@ async function renderRefused(req, obj) {
  * was rendered from is ready, in its tenant, not hidden, quarantined or held for review, and not taken from the sound's
  * owner since (ownerRefused). For a listener (a link /s/:snd/audio signed for someone else than the maker) also what
  * hearer() asks: the sound and every source are not private, so a listener's saved link stops once the maker makes the
- * sound or their own source private. → { sound, objects } or null. A failed lookup throws (never read as allowed).
+ * sound or their own source private. `soundId` is the sound a listener's link was handed out for: the render cache
+ * answers every sound of one maker with the same edit by one render, whose own sound (render_of_sound) is the first of
+ * them, maybe private while the one asked for is public. That sound is checked then, once it is shown to be one this
+ * render plays (the same maker, the same edit). → { sound, objects } or null. A failed lookup throws (never read as allowed).
  */
-async function renderSources(obj, { listener = false } = {}) {
-    const soundId = obj.render_of_sound || model.parseJson(obj.metadata, {}).sound_id;
-    const sound = soundId ? await db.get('SELECT * FROM media_sounds WHERE id = ? AND app_id = ?', [String(soundId), obj.app_id]) : null;
+async function renderSources(obj, { listener = false, soundId = null } = {}) {
+    const ownId = obj.render_of_sound || model.parseJson(obj.metadata, {}).sound_id;
+    const id = soundId || ownId;
+    const sound = id ? await db.get('SELECT * FROM media_sounds WHERE id = ? AND app_id = ?', [String(id), obj.app_id]) : null;
     if (!sound || sound.status !== 'active') return null;
+    if (soundId && String(soundId) !== String(ownId) && !await playsRender(sound, obj, ownId)) return null;
     const rels = await db.all("SELECT to_object_id FROM media_relationships WHERE from_object_id = ? AND relation = 'derived_from'", [obj.id]);
     if (!rels.length) return null;
     const objects = {};
@@ -283,14 +290,27 @@ async function renderSources(obj, { listener = false } = {}) {
 }
 
 /**
+ * Is this render one the sound plays: made for the same maker from the same edit (its own sound's version has the same
+ * body hash as this sound's head)? A render cached for one sound answers the maker's other sounds of that edit.
+ */
+async function playsRender(sound, obj, ownId) {
+    if (!ownId || !obj.owner_subject || obj.owner_subject !== sound.owner_subject) return false;
+    const md = model.parseJson(obj.metadata, {});
+    const made = await db.get('SELECT body_hash FROM media_sound_versions WHERE sound_id = ? AND version = ?', [String(ownId), Number(md.sound_version) || 1]);
+    const head = await db.get('SELECT body_hash FROM media_sound_versions WHERE sound_id = ? AND version = ?', [sound.id, sound.head_version]);
+    return !!made && !!head && made.body_hash === head.body_hash;
+}
+
+/**
  * May this object's bytes be served to the holder of a signed link (GET /o/:id)? Every object but a sound's render may;
  * a render only while renderSources allows it, so a link handed out before a source was made private, hidden,
  * quarantined or deleted stops at once, not when it expires. `listener`: the link is a listener's ('hear' signature),
- * checked as a listener, not as the maker.
+ * checked as a listener of the sound it names (`soundId`), not as the maker.
  */
-async function renderServable(obj, { listener = false } = {}) {
+async function renderServable(obj, { listener = false, soundId = null } = {}) {
     if (!require('../jobs/derive').isSoundRender(obj)) return true;
-    return !!await renderSources(obj, { listener });
+    if (listener && !soundId) return false;
+    return !!await renderSources(obj, { listener, soundId: listener ? soundId : null });
 }
 
 /**
@@ -518,9 +538,9 @@ publicRouter.get('/s/:snd/audio', limits('media.sound.audio', { minute: 120, hou
         }
         await db.run('UPDATE media_sound_renders SET last_read_at = ov_now() WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?',
             [sound.app_id, sound.owner_subject, key, recipes.PLAYBACK_FORMAT]);
-        // The maker's link is theirs (a 'get' signature); anyone else's is a listener's, served by /o/:id only while a
-        // listener may still hear the sound.
-        const link = who.maker ? signing.signedDownloadUrl(object.id, 300) : signing.signedHearUrl(object.id, 300);
+        // The maker's link is theirs (a 'get' signature); anyone else's is a listener's of this sound, served by /o/:id
+        // only while a listener may still hear this sound (not the render's first sound, maybe another of the maker's).
+        const link = who.maker ? signing.signedDownloadUrl(object.id, 300) : signing.signedHearUrl(object.id, sound.id, 300);
         res.set('Cache-Control', 'private, no-store').redirect(302, link.url);
     } catch (err) {
         console.error('[Sounds] audio:', err.message);

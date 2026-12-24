@@ -60,20 +60,22 @@ function verifyDownload(objectId, exp, sig) {
 /**
  * A sound's render handed to a listener by GET /s/:snd/audio (sounds/routes.js), not to its maker. Its own purpose
  * ('hear'), so /o/:id knows who holds the link: it serves the render only while a listener may still hear the sound
- * (not private, every source not private), not while only its maker may. A 'get' signature is the maker's.
+ * (not private, every source not private), not while only its maker may. A 'get' signature is the maker's. The link
+ * names the sound it was handed out for (`snd`, signed with the object): one render answers every sound of its maker
+ * with the same edit (the render cache), so the render's own first sound is not the one a listener asked to hear.
  */
-function signedHearUrl(objectId, ttlS = 300) {
+function signedHearUrl(objectId, soundId, ttlS = 300) {
     const exp = nowS() + Math.min(3600, Math.max(30, Number(ttlS) || 300));
     return {
-        url: `${config.publicUrl}/o/${encodeURIComponent(objectId)}?exp=${exp}&sig=${mac('hear', objectId, exp)}`,
+        url: `${config.publicUrl}/o/${encodeURIComponent(objectId)}?snd=${encodeURIComponent(soundId)}&exp=${exp}&sig=${mac('hear', `${objectId}\n${soundId}`, exp)}`,
         expires_at: new Date(exp * 1000).toISOString(),
     };
 }
 
-function verifyHear(objectId, exp, sig) {
+function verifyHear(objectId, soundId, exp, sig) {
     const e = Number(exp);
-    if (!Number.isInteger(e) || e < nowS()) return false;
-    return safeEqual(sig, mac('hear', objectId, e));
+    if (!soundId || !Number.isInteger(e) || e < nowS()) return false;
+    return safeEqual(sig, mac('hear', `${objectId}\n${soundId}`, e));
 }
 
 /**

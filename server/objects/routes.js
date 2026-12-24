@@ -1282,8 +1282,11 @@ publicRouter.get('/:id', async (req, res) => {
         const obj = await model.getObject(String(req.params.id || ''));
         if (!obj) return res.status(404).json({ error: 'Not found' });
         const soundRender = require('../jobs/derive').isSoundRender(obj);
-        // A listener's link to a sound's render (/s/:snd/audio, purpose 'hear') opens that render and nothing else.
-        const listener = soundRender && !!req.query.sig && signing.verifyHear(obj.id, req.query.exp, req.query.sig);
+        // A listener's link to a sound's render (/s/:snd/audio, purpose 'hear') opens that render and nothing else, for
+        // the sound it names (signed with it): the render cache answers several sounds of one maker with one render.
+        const hearOf = soundRender && !!req.query.sig && typeof req.query.snd === 'string'
+            && signing.verifyHear(obj.id, req.query.snd, req.query.exp, req.query.sig) ? req.query.snd : null;
+        const listener = !!hearOf;
         const signed = (!!req.query.sig && signing.verifyDownload(obj.id, req.query.exp, req.query.sig)) || listener;
         const operator = !!req.query.sig && signing.verifyOperator(obj.id, req.query.exp, req.query.sig);
         // A pending review, a quarantine and a hidden sex-act object are indistinguishable from missing,
@@ -1299,8 +1302,8 @@ publicRouter.get('/:id', async (req, res) => {
         if (obj.lifecycle_status !== 'ready') return res.status(404).json({ error: 'Not found' });
         // A sound's render is served only while its sources may still be quoted, checked on every read: a link signed
         // before a source was made private, hidden, quarantined or deleted stops now, not when it expires. A listener's
-        // link is checked as a listener: it stops once the sound or a source is private, also by the maker.
-        if (soundRender && !await require('../sounds/routes').renderServable(obj, { listener })) return res.status(404).json({ error: 'Not found' });
+        // link is checked as a listener of the sound it names: it stops once that sound or a source is private, also by the maker.
+        if (soundRender && !await require('../sounds/routes').renderServable(obj, { listener, soundId: hearOf })) return res.status(404).json({ error: 'Not found' });
 
         // The uploader (or, for a clip, the owner of its source) turned off "Use my public posts for AI training": noai,
         // noimageai, from the answer already kept (server/ai-training.js), never a Network call of this request's own.
