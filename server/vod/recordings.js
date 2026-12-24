@@ -56,8 +56,13 @@ async function partLengths(parts) {
     return parts.map((p) => (spans.has(p.object_id) ? spans.get(p.object_id) : Math.round(Number(p.duration_seconds || 0) * 1000)));
 }
 
-/** A recording's public answer: its object id, state, length and parts with their place (recording time, ms). */
-async function present(rec, { derive: deriveOpt } = {}) {
+/**
+ * A recording's public answer: its object id, state, length and parts with their place (recording time, ms).
+ * `hls: false` or `derive: false` skips discovery entirely for a side-effect-free plan read (no CMAF/rendition
+ * work is queued and no timeline/HLS reads happen); other reads keep discovery, with derive on by default for a
+ * v1 timeline.
+ */
+async function present(rec, { derive: deriveOpt = null, hls = true } = {}) {
     if (!rec) return null;
     const parts = await partsOf(rec.object_id);
     const lengths = await partLengths(parts);
@@ -68,23 +73,22 @@ async function present(rec, { derive: deriveOpt } = {}) {
         at += lengths[i];
         return part;
     });
-    const obj = await model.getObject(rec.object_id);
-    const derive = deriveOpt === true || (deriveOpt === undefined && model.parseJson(obj?.metadata, {}).timeline_v1 !== true);
-    // derive === false is a plain lookup (caption/source-plan reads): discovery still answers the playlist
-    // for an already-cut recording, but with derive off it queues nothing (joinedRows/discoveryForObject
-    // only derive — object.cmaf/rendition jobs per uncut part — when derive is on). Playback reads by key
-    // or id keep their exact prior discovery behaviour.
-    const hls = await require('../objects/hls').discoveryForObject(obj, { derive }).catch(() => null);
+    let info = null;
+    if (hls && deriveOpt !== false) {
+        const obj = await model.getObject(rec.object_id);
+        const derive = deriveOpt === true || (deriveOpt == null && model.parseJson(obj?.metadata, {}).timeline_v1 !== true);
+        info = await require('../objects/hls').discoveryForObject(obj, { derive }).catch(() => null);
+    }
     return {
         id: rec.object_id, key: rec.group_key, state: rec.state, duration_ms: at, duration_seconds: Math.round(at / 1000),
-        vod_id: out.length ? out[0].vod_id : null, parts: out, ...(hls || {}),
+        vod_id: out.length ? out[0].vod_id : null, parts: out, ...(info || {}),
         created_at: rec.created_at, updated_at: rec.updated_at,
     };
 }
 
-async function byKey(appId, key) {
+async function byKey(appId, key, options = {}) {
     const rec = await db.get('SELECT * FROM media_recordings WHERE app_id = ? AND group_key = ?', [appId, String(key)]);
-    return rec ? await present(rec) : null;
+    return rec ? await present(rec, options) : null;
 }
 
 async function get(appId, objectId, options = {}) {
@@ -272,8 +276,13 @@ async function syncPart(vodId, { visibility, title } = {}) {
     if (!p) return;
     if (visibility !== undefined) {
         const vis = ['public', 'unlisted', 'private'].includes(visibility) ? visibility : 'public';
-        const others = await db.all('SELECT vod_id FROM media_recording_parts WHERE recording_object_id = ? AND vod_id <> ?', [p.recording_object_id, Number(vodId)]);
-        for (const o of others) await db.setVodVisibility(o.vod_id, vis);   // the row and its object together
+        const others = await db.all(`SELECT p.vod_id, v.visibility, v.is_public FROM media_recording_parts p LEFT JOIN vods v ON v.id = p.vod_id
+            WHERE p.recording_object_id = ? AND p.vod_id <> ?`, [p.recording_object_id, Number(vodId)]);
+        for (const o of others) {
+            await db.setVodVisibility(o.vod_id, vis);   // the row and its object together
+            // Made private: the part's pictures get new names (thumbnails/private-pictures.js).
+            if ((o.visibility || (Number(o.is_public) ? 'public' : 'private')) !== 'private') await require('../thumbnails/private-pictures').rename('vod', o.vod_id).catch((err) => console.warn('[Recordings] pictures not renamed:', err.message));
+        }
         await model.updateObject(p.recording_object_id, { visibility: vis });
     }
     if (title !== undefined && Number(p.seq) === 1) {

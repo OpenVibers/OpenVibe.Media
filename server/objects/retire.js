@@ -126,6 +126,11 @@ async function retire(plans) {
             await model.softDelete(plan.obj, { by: BY });
         }
     });
+    // The hidden rows' pictures get new names and the old addresses leave Cloudflare's cache (private-pictures.js).
+    for (const row of plans.flatMap((p) => p.rows)) {
+        if (row.table !== 'vods' && row.table !== 'clips') continue;
+        await require('../thumbnails/private-pictures').rename(row.table === 'vods' ? 'vod' : 'clip', row.id).catch((err) => console.warn('[Retire] pictures not renamed:', err.message));
+    }
     return await Promise.all(plans.map(async (plan) => {
         const obj = await model.getObject(plan.obj.id);
         const md = model.parseJson(obj.metadata, {});

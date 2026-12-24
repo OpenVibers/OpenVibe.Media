@@ -19,6 +19,12 @@ const config = {
     host: process.env.HOST || '0.0.0.0',
     nodeEnv: process.env.NODE_ENV || 'development',
     publicUrl: (process.env.MEDIA_PUBLIC_URL || 'https://openvibe.media').replace(/\/$/, ''),
+    // A recording or clip made private: its old picture addresses are purged from Cloudflare's cache
+    // (server/thumbnails/private-pictures.js). A Cache Purge-only token and openvibe.media's zone id; unset = off.
+    cloudflare: {
+        purgeToken: process.env.MEDIA_CLOUDFLARE_PURGE_TOKEN || '',
+        zoneId: process.env.MEDIA_CLOUDFLARE_ZONE_ID || '',
+    },
 
     // PostgreSQL (ADR-035): DATABASE_URL serves (PgBouncer), DATABASE_DIRECT_URL migrates (owner). Without them,
     // development uses an embedded PGlite database in data/pglite (MEDIA_PGLITE_DIR overrides it).
@@ -151,8 +157,16 @@ const config = {
         finalizeConcurrency: Math.max(1, intEnv('MEDIA_JOBS_FINALIZE_CONCURRENCY', 1)),   // vod.finalize retries
         clipsConcurrency: Math.max(1, intEnv('MEDIA_JOBS_CLIPS_CONCURRENCY', 2)),   // clip.cut (runs while recording)
         playbackConcurrency: Math.max(1, intEnv('MEDIA_JOBS_PLAYBACK_CONCURRENCY', 1)),   // attachment.playback (the composer's web copy)
+        soundConcurrency: Math.max(1, intEnv('MEDIA_JOBS_SOUND_CONCURRENCY', 1)),   // sound.render (runs while recording)
         // Heavy jobs wait while a recording is running (as the health job does), unless this is on.
         heavyWhileRecording: ['1', 'true', 'on'].includes(String(process.env.MEDIA_JOBS_HEAVY_WHILE_RECORDING || '').toLowerCase()),
+        // … but no longer than this many minutes each (0 = as long as recordings run). Somebody streams nearly all day, so
+        // new recordings had no timeline for hours, and at the per-tenant cap the next requests were refused.
+        heavyMaxWaitMin: Math.max(0, intEnv('MEDIA_JOBS_HEAVY_MAX_WAIT_MIN', 60)),
+        // Ask the host before batch work (server/jobs/headroom.js): e.g. `ovhost headroom --json`. Empty (default) = never
+        // ask, batch work runs as before. On, the heavy lane and the tiering sweep's R2 promotions wait while it says defer.
+        headroomCmd: String(process.env.MEDIA_HEADROOM_CMD || '').trim(),
+        headroomCacheS: Math.max(10, intEnv('MEDIA_HEADROOM_CACHE_S', 60)),
         leaseS: Math.max(30, intEnv('MEDIA_JOBS_LEASE_S', 120)),
         // The size-invariant validator runs this often (hours; 0 = only on demand). It proposes jobs, never runs them.
         invariantScanHours: intEnv('MEDIA_INVARIANT_SCAN_HOURS', 24),
@@ -161,6 +175,9 @@ const config = {
         // picture is missing or gone, so the home's replay rows stop showing a grey 1×1.
         thumbnailBackfillMin: intEnv('MEDIA_THUMBNAIL_BACKFILL_MIN', 2),
         thumbnailBackfillBatch: Math.max(1, Math.min(20, intEnv('MEDIA_THUMBNAIL_BACKFILL_BATCH', 10))),
+        // The one-time redo of black pictures of the last 30 days (server/jobs/thumbnail.js sweepDarkRedo), one job at a
+        // time on the backfill's clock. Off by default.
+        thumbnailDarkRedo: ['1', 'true', 'on'].includes(String(process.env.MEDIA_THUMBNAIL_DARK_REDO || '').toLowerCase()),
         // The hover-preview backfill (server/jobs/preview.js sweepMissing): a small batch this often (minutes; 0 =
         // never), newest items first. Each is a 6 s 320 px encode in the light lane.
         previewBackfillMin: intEnv('MEDIA_PREVIEW_BACKFILL_MIN', 5),
@@ -191,6 +208,14 @@ const config = {
     // its recordings are pulled from there. A URL without a port means 1935 (rtmp) / 443 (rtmps).
     rtmpPull: {
         allow: String(process.env.MEDIA_RTMP_PULL_ALLOW || '127.0.0.1:1935,localhost:1935,[::1]:1935,127.0.0.1:19360-19399')
+            .split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
+    },
+
+    // Where POST /vods/:id/ingest/mpegts may pull an MPEG-TS stream over plain HTTP (the same SSRF guard, same
+    // entry shapes). By default the loopback ports Live's JSMPEG relay listens on (9710-9899). Media itself makes
+    // the request, follows no redirect and hands ffmpeg only the bytes. A URL without a port means 80.
+    mpegtsPull: {
+        allow: String(process.env.MEDIA_MPEGTS_PULL_ALLOW || '127.0.0.1:9710-9899')
             .split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
     },
 

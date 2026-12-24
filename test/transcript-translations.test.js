@@ -96,11 +96,46 @@ const express = require('express');
                 if (call.authorizedObject !== body.object_id) return json(403, { error: 'object must match the Media-authorised object' });
                 if (aiMode === 'down') return json(503, { error: 'down' });
                 if (aiMode === 'missing') return json(200, { object_id: body.object_id, lang: body.lang, kind: 'captions', found: false, segments: [], langs: [] });
+                if (aiMode === 'malformed') return json(200, { object_id: body.object_id, lang: body.lang, kind: 'captions', found: true });
+                if (aiMode === 'malformed-no-found') return json(200, { object_id: body.object_id, lang: body.lang, kind: 'captions', segments: [] });
                 if (aiMode === 'wrong-object') return json(200, { object_id: 'med_01K9WC28KB3AXPVD0C9W3E7Y6F', lang: body.lang, kind: 'captions', found: true, source_lang: 'en', segments: [] });
                 if (aiMode === 'wrong-kind') return json(200, { object_id: body.object_id, lang: body.lang, kind: 'descriptions', found: true, source_lang: 'en', segments: [] });
                 if (aiMode === 'no-lang') return json(200, { object_id: body.object_id, kind: 'captions', found: true, source_lang: 'en', segments: [] });
                 if (aiMode === 'wrong-lang' || body.lang === 'xx') return json(200, { object_id: body.object_id, lang: 'fr', kind: 'captions', found: true, source_lang: 'en', segments: [] });
                 if (aiMode === 'no-source-text') return json(200, { object_id: body.object_id, lang: body.lang, kind: 'captions', found: true, source_lang: 'en', segments: [{ from: 0.5, to: 1.5, translation: 'Hola mundo' }] });
+                if (aiMode === 'oversized-bytes') {
+                    // A valid, normal translation padded past the byte cap: without the cap this would return 200.
+                    const prefix = JSON.stringify({
+                        object_id: body.object_id, lang: body.lang, kind: 'captions', found: true, source_lang: 'en', segments: [
+                            { from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' },
+                            { from: 2, to: 3, text: 'Second line', translation: 'Segunda línea' },
+                        ],
+                    }).slice(0, -1) + ',"padding":"';
+                    res.writeHead(200, { 'content-type': 'application/json' });
+                    res.on('error', () => { /* the client cancels after the cap */ });
+                    const chunk = 'x'.repeat(256 * 1024);
+                    let remaining = MAX_TRANSLATION_BYTES + 1024 * 1024;
+                    const pump = () => {
+                        if (res.destroyed) return;
+                        while (remaining > 0 && !res.destroyed) {
+                            const piece = remaining < chunk.length ? chunk.slice(0, remaining) : chunk;
+                            remaining -= piece.length;
+                            if (!res.write(piece)) { res.once('drain', pump); return; }
+                            if (remaining > 0) { setImmediate(pump); return; }
+                        }
+                        if (!res.destroyed) res.write('"}');
+                        if (!res.destroyed) res.end();
+                    };
+                    res.write(prefix);
+                    pump();
+                    return;
+                }
+                if (aiMode === 'oversized-segments') {
+                    const segments = Array.from({ length: MAX_TRANSLATION_SEGMENTS + 1 }, (_, i) => ({
+                        from: i / 2, to: i / 2 + 0.4, text: 'x', translation: 'y',
+                    }));
+                    return json(200, { object_id: body.object_id, lang: body.lang, kind: 'captions', found: true, source_lang: 'en', segments });
+                }
                 const override = translations.get(`${body.object_id}|${body.lang}`);
                 if (override) return json(200, override);
                 return json(200, { object_id: body.object_id, lang: body.lang, kind: 'captions', found: true, source_lang: 'en', segments: [
@@ -121,7 +156,7 @@ const express = require('express');
     const db = require('../server/db/database');
     const model = require('../server/objects/model');
     const recordings = require('../server/vod/recordings');
-    const { createTranscriptService, defaultFetchTranslation, unavailable } = require('../server/transcripts/service');
+    const { createTranscriptService, defaultFetchTranslation, cleanLanguage, unavailable, MAX_TRANSLATION_BYTES, MAX_TRANSLATION_SEGMENTS } = require('../server/transcripts/service');
     const { createRoutes } = require('../server/transcripts/routes');
     await db.upsertApp({ app_id: 'live', api_key: 'fixture-key' });
     const mk = async (o) => Number((await db.createVod({ app_id: 'live', title: o.title, duration_seconds: o.duration, visibility: o.visibility, user_id: 7 })).lastInsertRowid);
@@ -238,10 +273,24 @@ const express = require('express');
     aiMode = 'missing';
     r = await get(`/v1/transcripts/${vodObj}/translations/fr`);
     assert.strictEqual(r.status, 404, r.text);
+    // A malformed upstream success is an unavailable translation source (503), never a missing track (404).
+    for (const mode of ['malformed', 'malformed-no-found']) {
+        aiMode = mode;
+        r = await get(`/v1/transcripts/${vodObj}/translations/es`);
+        assert.strictEqual(r.status, 503, `${mode}: ${r.status} ${r.text}`);
+        assert.strictEqual(JSON.parse(r.text).code, 'transcript.unavailable');
+    }
     aiMode = 'wrong-lang';
     r = await get(`/v1/transcripts/${vodObj}/translations/xx`);
     assert.strictEqual(r.status, 503, r.text);
     assert.strictEqual(JSON.parse(r.text).code, 'transcript.unavailable');
+    // Oversized AI answers (bytes over the read cap, or too many segments) are bounded 503s, never full reads/iteration.
+    for (const mode of ['oversized-bytes', 'oversized-segments']) {
+        aiMode = mode;
+        r = await get(`/v1/transcripts/${vodObj}/translations/es`);
+        assert.strictEqual(r.status, 503, `${mode}: ${r.status} ${r.text}`);
+        assert.strictEqual(JSON.parse(r.text).code, 'transcript.unavailable', `${mode} is an unavailable translation source`);
+    }
     for (const mode of ['wrong-object', 'wrong-kind', 'no-lang']) {
         aiMode = mode;
         r = await get(`/v1/transcripts/${vodObj}/translations/es`);
@@ -298,9 +347,21 @@ const express = require('express');
     r = await get(`/v1/transcripts/${clipObj}/translations/es`);
     assert.strictEqual(r.status, 404, 'a pre-trim translation cannot return words from the old window');
 
-    // Joined recording: a part change suppresses a translation captured from the old parts plan.
-    r = await get(`/v1/transcripts/${recObj}/translations/es`);
-    assert.strictEqual(r.status, 200, r.text);
+    // Joined recording: a part change suppresses a translation captured from the old parts plan. Reading a joined
+    // caption/transcript must be side-effect-free: no HLS discovery/CMAF queue work is attempted by the plan read.
+    {
+        const hlsModule = require('../server/objects/hls');
+        const originalDiscoveryForObject = hlsModule.discoveryForObject;
+        let discoveryCalls = 0;
+        hlsModule.discoveryForObject = async (...args) => { discoveryCalls++; return originalDiscoveryForObject(...args); };
+        try {
+            r = await get(`/v1/transcripts/${recObj}`);
+            assert.strictEqual(r.status, 200, r.text);
+            r = await get(`/v1/transcripts/${recObj}/translations/es`);
+            assert.strictEqual(r.status, 200, r.text);
+            assert.strictEqual(discoveryCalls, 0, 'joined-caption reads do not run HLS discovery or queue CMAF work');
+        } finally { hlsModule.discoveryForObject = originalDiscoveryForObject; }
+    }
     const beforeJoin = aiCalls.length;
     const v3 = await mk({ title: 'Replacement part', duration: 6, visibility: 'public' });
     transcripts.set(v3, { segments: [{ start: 0.5, end: 1.5, text: 'Replacement words' }], events: [] });
@@ -383,6 +444,206 @@ const express = require('express');
             'a revoked invitee receives no returned track');
     }
 
+    // Owner-only reads (the MCP tool's advertised scope): ordinary reader access to a public object is not ownership,
+    // ownership is rechecked after the read, and the source ACLs still apply even to the owner.
+    {
+        const ownVod = await mk({ title: 'Owned public VOD', duration: 20, visibility: 'public' });
+        transcripts.set(ownVod, defaultSegments);
+        const ownObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${ownVod}`)).id;
+        await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, ownObj]);
+        const ownerTranslate = async (objectId, lang) => ({ object_id: objectId, lang, kind: 'captions', found: true, source_lang: 'en', segments: [
+            { from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' },
+            { from: 2, to: 3, text: 'Second line', translation: 'Segunda línea' },
+        ] });
+        const ownerService = createTranscriptService({ fetchTranscripts: fetchTranscriptsStub, fetchTranslation: ownerTranslate });
+        const ownerPrincipal = { type: 'user', subject: OWNER, key: OWNER };
+        const friendPrincipal = { type: 'user', subject: FRIEND, key: FRIEND };
+        const ownedDoc = await ownerService.translation(ownObj, 'es', ownerPrincipal, { ownerOnly: true });
+        assert.strictEqual(ownedDoc.text, 'Hola mundo Segunda línea', 'the owner reads their own public object with ownerOnly');
+        assert.strictEqual((await ownerService.translation(ownObj, 'es', friendPrincipal)).text, 'Hola mundo Segunda línea', 'without ownerOnly the REST sender keeps ordinary public reader access');
+        await assert.rejects(() => ownerService.translation(ownObj, 'es', friendPrincipal, { ownerOnly: true }), (e) => e.status === 404, 'an ordinary reader of a public object is not its owner');
+        await assert.rejects(() => ownerService.translation(ownObj, 'es', { type: 'anonymous' }, { ownerOnly: true }), (e) => e.status === 404, 'anonymous public reads are not ownership');
+        // Ownership transferred while the AI read answered: post-read recheck denies the stale track.
+        const ownerRace = createTranscriptService({
+            fetchTranscripts: fetchTranscriptsStub,
+            fetchTranslation: async (objectId, lang) => {
+                await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [FRIEND, ownObj]);
+                return ownerTranslate(objectId, lang);
+            },
+        });
+        await assert.rejects(() => ownerRace.translation(ownObj, 'es', ownerPrincipal, { ownerOnly: true }), (e) => e.status === 404, 'ownership changed during the read is refused');
+        await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, ownObj]);
+        // Source ACLs still apply to the owner: a clip whose exact source is privately shared elsewhere stays denied.
+        const sourceVod = await mk({ title: 'Owned clip source', duration: 20, visibility: 'public' });
+        transcripts.set(sourceVod, defaultSegments);
+        const sourceObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${sourceVod}`)).id;
+        const ownedClipId = Number((await db.createClip({ app_id: 'live', vod_id: sourceVod, title: 'Owned clip', file_path: clipFile('clip-owned.mp4'), start_time: 0, end_time: 3, duration_seconds: 3, visibility: 'public', status: 'ready' })).lastInsertRowid);
+        const ownedClipObj = (await model.getObjectByLegacyRef(`legacy:live:clip:${ownedClipId}`)).id;
+        await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, ownedClipObj]);
+        await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [STRANGER, sourceObj]);
+        await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'private')`, [String(sourceVod), JSON.stringify({ type: 'user', id: STRANGER })]);
+        await assert.rejects(() => ownerService.translation(ownedClipObj, 'es', ownerPrincipal, { ownerOnly: true }), (e) => e.status === 404, 'source ACL still applies to the clip owner');
+        // Arrays are refused at the service boundary too (no String coercion).
+        await assert.rejects(() => ownerService.translation(ownObj, ['es'], ownerPrincipal, { ownerOnly: true }), (e) => e.status === 400, 'array language is refused');
+        await assert.rejects(() => ownerService.translation([ownObj], 'es', ownerPrincipal, { ownerOnly: true }), (e) => e.status === 404, 'array object id is refused');
+        assert.strictEqual(cleanLanguage('pt-BR'), 'pt-BR');
+        assert.strictEqual(cleanLanguage(['es']), null, 'cleanLanguage refuses arrays');
+        assert.strictEqual(cleanLanguage('de-CH-1901-biske-1994'), null, 'longer BCP47 tags AI cleanLang refuses are refused by Media too');
+    }
+
+    // Both MCP translation tools on the real transcript service and object model: a refusal by the service is never
+    // reinterpreted through a raw owner lookup. A ready sandbox object bearing the caller's subject and a clip whose
+    // source is denied answer exactly like an absent id; only the service's authorized track miss (no stored track,
+    // or one bound to an older source revision) is "missing track", and the owner-only tool still refuses it when
+    // ownership moved during the read.
+    {
+        const { createTranscriptTranslateTool } = require('../server/broadcasts/transcript-tool');
+        const { createTranscriptTranslationTool } = require('../server/transcripts/mcp-tool');
+        const NO_TRACK = 'No translated captions are stored for this media in that language yet';
+        const NOT_FOUND = '404 Media object not found';
+        let toolMode = 'missing';
+        let duringRead = null;
+        const toolService = createTranscriptService({
+            fetchTranscripts: fetchTranscriptsStub,
+            fetchTranslation: async (objectId, lang) => {
+                if (duringRead) await duringRead();
+                if (toolMode === 'down') throw unavailable('The translation source is unavailable');
+                if (toolMode === 'missing') return { object_id: objectId, lang, kind: 'captions', found: false, segments: [] };
+                return { object_id: objectId, lang, kind: 'captions', found: true, source_lang: 'en', segments: [
+                    { from: 0.5, to: 1.5, text: 'Older wording', translation: 'Palabras viejas' },
+                ] };
+            },
+        });
+        const translate = createTranscriptTranslateTool({ transcript: toolService, objects: model });
+        const translation = createTranscriptTranslationTool({ transcript: toolService, objects: model });
+        const both = async (objectId, actor) => {
+            const out = [];
+            for (const [tool, args] of [[translate, { object_id: objectId, language: 'es' }], [translation, { object_id: objectId, lang: 'es' }]]) {
+                try { await tool.run(args, { actor }); out.push('served'); } catch (err) { out.push(`${err.status} ${err.mcpMessage}`); }
+            }
+            return out;
+        };
+
+        const mine = await mk({ title: 'Owned, no Spanish track', duration: 20, visibility: 'public' });
+        transcripts.set(mine, defaultSegments);
+        const mineObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${mine}`)).id;
+        await db.run("UPDATE media_objects SET owner_subject = ?, lifecycle_status = 'ready' WHERE id = ?", [OWNER, mineObj]);
+
+        const sandboxApp = (await db.ensureProjectTenant('prj_01TESTTRANSLATETOOLSBX0001', 'sandbox', 1e8)).app_id;
+        const sbx = Number((await db.createVod({ app_id: sandboxApp, title: 'Sandbox VOD', duration_seconds: 20, visibility: 'public', user_id: 7 })).lastInsertRowid);
+        transcripts.set(sbx, defaultSegments);
+        const sbxRow = await model.getObjectByLegacyRef(`legacy:${sandboxApp}:vod:${sbx}`);
+        await db.run("UPDATE media_objects SET owner_subject = ?, lifecycle_status = 'ready' WHERE id = ?", [OWNER, sbxRow.id]);
+        const sbxNow = await model.getObject(sbxRow.id);
+        assert.deepStrictEqual([sbxNow.owner_subject, sbxNow.lifecycle_status], [OWNER, 'ready'], 'a ready sandbox object bearing the caller subject');
+
+        const deniedSource = await mk({ title: 'Denied clip source', duration: 20, visibility: 'public' });
+        transcripts.set(deniedSource, defaultSegments);
+        const deniedSourceObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${deniedSource}`)).id;
+        await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [STRANGER, deniedSourceObj]);
+        await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'private')`, [String(deniedSource), JSON.stringify({ type: 'user', id: STRANGER })]);
+        const deniedClip = Number((await db.createClip({ app_id: 'live', vod_id: deniedSource, title: 'Clip of a denied source', file_path: clipFile('clip-denied-tool.mp4'), start_time: 0, end_time: 3, duration_seconds: 3, visibility: 'public', status: 'ready' })).lastInsertRowid);
+        const deniedClipObj = (await model.getObjectByLegacyRef(`legacy:live:clip:${deniedClip}`)).id;
+        await db.run("UPDATE media_objects SET owner_subject = ?, lifecycle_status = 'ready' WHERE id = ?", [OWNER, deniedClipObj]);
+
+        const absent = 'med_01K9WC28KB3AXPVD0C9W3E7Y6G';
+        for (const mode of ['missing', 'stale']) {
+            toolMode = mode;
+            assert.deepStrictEqual(await both(absent, OWNER), [NOT_FOUND, NOT_FOUND], `${mode}: an absent id`);
+            assert.deepStrictEqual(await both(sbxRow.id, OWNER), [NOT_FOUND, NOT_FOUND],
+                `${mode}: the caller's own sandbox object answers exactly like an absent id`);
+            assert.deepStrictEqual(await both(deniedClipObj, OWNER), [NOT_FOUND, NOT_FOUND],
+                `${mode}: the caller's clip of a denied source answers exactly like an absent id`);
+            assert.deepStrictEqual(await both(mineObj, OWNER), [`404 ${NO_TRACK}`, `404 ${NO_TRACK}`],
+                `${mode}: the owner's readable media with no current track is told the track is missing`);
+        }
+        // An ordinary reader of the public object: the owner-only tool refuses them; the reader tool, whose service
+        // read authorized them, may say the track is missing (they can already read that object's transcript).
+        toolMode = 'missing';
+        assert.deepStrictEqual(await both(mineObj, STRANGER), [NOT_FOUND, `404 ${NO_TRACK}`]);
+        // Made private while AI answered: the reader is refused after the read, never told "missing track".
+        const setVisibility = async (v) => {
+            await db.run('UPDATE vods SET visibility = ?, is_public = ? WHERE id = ?', [v, v === 'public' ? 1 : 0, mine]);
+            await db.run('UPDATE media_objects SET visibility = ? WHERE id = ?', [v, mineObj]);
+        };
+        duringRead = () => setVisibility('private');
+        assert.deepStrictEqual(await both(mineObj, STRANGER), [NOT_FOUND, NOT_FOUND]);
+        duringRead = null;
+        await setVisibility('public');
+        // Ownership moved while AI answered "no track": the owner-only tool says not found, not "missing track".
+        duringRead = async () => { await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [FRIEND, mineObj]); };
+        assert.deepStrictEqual((await both(mineObj, OWNER))[0], NOT_FOUND);
+        duringRead = null;
+        await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, mineObj]);
+        // A failed translation read is unavailable, never a missing track.
+        toolMode = 'down';
+        assert.deepStrictEqual(await both(mineObj, OWNER), ['503 Translated captions are unavailable', '503 Verified broadcast data is unavailable']);
+        toolMode = 'missing';
+    }
+
+    // A source read that fails during withdrawal rechecks visibility before answering: withdrawn source → 404,
+    // transient failure with access and plan intact → 503.
+    {
+        const goodTranslation = async (objectId, lang) => ({ object_id: objectId, lang, kind: 'captions', found: true, source_lang: 'en', segments: [
+            { from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' },
+            { from: 2, to: 3, text: 'Second line', translation: 'Segunda línea' },
+        ] });
+        const failVod = await mk({ title: 'Failure recheck withdrawn source', duration: 20, visibility: 'public' });
+        transcripts.set(failVod, defaultSegments);
+        const failObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${failVod}`)).id;
+        const withdrawnSource = createTranscriptService({
+            fetchTranslation: goodTranslation,
+            fetchTranscripts: async () => {
+                await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'private')`, [String(failVod), ownerJson]);
+                throw unavailable();
+            },
+        });
+        await assert.rejects(() => withdrawnSource.translation(failObj, 'es', { type: 'anonymous' }), (e) => e.status === 404, 'a source withdrawn during a failed source read is 404, not 503');
+        const transientVod = await mk({ title: 'Failure recheck transient source', duration: 20, visibility: 'public' });
+        transcripts.set(transientVod, defaultSegments);
+        const transientObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${transientVod}`)).id;
+        const transientSource = createTranscriptService({
+            fetchTranslation: goodTranslation,
+            fetchTranscripts: async () => { throw unavailable(); },
+        });
+        await assert.rejects(() => transientSource.translation(transientObj, 'es', { type: 'anonymous' }), (e) => e.status === 503 && e.code === 'transcript.unavailable', 'a transient source failure with access intact stays 503');
+        const aiVod = await mk({ title: 'Failure recheck withdrawn AI', duration: 20, visibility: 'public' });
+        transcripts.set(aiVod, defaultSegments);
+        const aiObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${aiVod}`)).id;
+        const withdrawnAi = createTranscriptService({
+            fetchTranscripts: fetchTranscriptsStub,
+            fetchTranslation: async () => {
+                await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'private')`, [String(aiVod), ownerJson]);
+                throw unavailable();
+            },
+        });
+        await assert.rejects(() => withdrawnAi.translation(aiObj, 'es', { type: 'anonymous' }), (e) => e.status === 404, 'an object withdrawn during a failed AI read is 404, not 503');
+        const getVod = await mk({ title: 'Failure recheck withdrawn GET', duration: 20, visibility: 'public' });
+        transcripts.set(getVod, defaultSegments);
+        const getObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${getVod}`)).id;
+        const withdrawnGet = createTranscriptService({
+            fetchTranscripts: async () => {
+                await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'private')`, [String(getVod), ownerJson]);
+                throw unavailable();
+            },
+        });
+        await assert.rejects(() => withdrawnGet.get(getObj, { type: 'anonymous' }), (e) => e.status === 404, 'GET transcript rechecks a withdrawn source on read failure');
+    }
+
+    // The service also caps translation segment lists before iterating/building response text (defence for injected providers).
+    {
+        let segmentReads = 0;
+        const huge = new Array(MAX_TRANSLATION_SEGMENTS + 1);
+        Object.defineProperty(huge, 0, { get() { segmentReads++; return { from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' }; } });
+        const cappedService = createTranscriptService({
+            fetchTranscripts: fetchTranscriptsStub,
+            fetchTranslation: async (objectId, lang) => ({ object_id: objectId, lang, kind: 'captions', found: true, source_lang: 'en', segments: huge }),
+        });
+        await assert.rejects(() => cappedService.translation(vodObj, 'es', { type: 'anonymous' }),
+            (e) => e.status === 503 && e.code === 'transcript.unavailable', 'an oversized translation segment list is unavailable');
+        assert.strictEqual(segmentReads, 0, 'an oversized translation segment list is refused before iterating its entries');
+    }
+
     // Injected unavailable source maps to 503 on the route.
     {
         const downService = createTranscriptService({
@@ -401,7 +662,172 @@ const express = require('express');
         } finally { await new Promise((ok) => s2.close(ok)); }
     }
 
+    // defaultFetchTranslation bounds bytes before parsing across streamed Response bodies and plain test fakes.
+    {
+        const realFetch = globalThis.fetch;
+        const okBody = { object_id: vodObj, lang: 'es', kind: 'captions', found: true, source_lang: 'en', segments: [] };
+        const text = JSON.stringify(okBody);
+        const fakeReader = () => {
+            let sent = false;
+            return { async read() {
+                if (sent) return { done: true, value: undefined };
+                sent = true;
+                return { done: false, value: Buffer.from(text) };
+            }, cancel() {} };
+        };
+        try {
+            const fakes = [
+                { ok: true, json: async () => okBody },
+                { ok: true, text: async () => text },
+                { ok: true, headers: new Headers(), body: { getReader: fakeReader } },
+            ];
+            for (const fake of fakes) {
+                globalThis.fetch = async () => fake;
+                const body = await defaultFetchTranslation(vodObj, 'es', { viewer: null });
+                assert.deepStrictEqual(body, okBody);
+            }
+            let reads = 0, cancelled = false;
+            const chunk = Buffer.alloc(256 * 1024, 120);
+            const totalChunks = Math.ceil((MAX_TRANSLATION_BYTES + 2 * chunk.length) / chunk.length);
+            globalThis.fetch = async () => ({ ok: true, headers: new Headers(), body: { getReader: () => ({
+                async read() { if (reads >= totalChunks) return { done: true, value: undefined }; reads++; return { done: false, value: chunk }; },
+                cancel() { cancelled = true; },
+            }) } });
+            await assert.rejects(() => defaultFetchTranslation(vodObj, 'es', { viewer: null }),
+                (e) => e.status === 503 && e.code === 'transcript.unavailable', 'an oversized streamed answer is unavailable');
+            assert.strictEqual(cancelled, true, 'an oversized stream cancels its reader');
+            assert.ok(reads < totalChunks, 'an oversized stream stops reading at the cap');
+            globalThis.fetch = async () => ({ ok: true, text: async () => JSON.stringify({ ...okBody, padding: 'x'.repeat(MAX_TRANSLATION_BYTES + 1) }) });
+            await assert.rejects(() => defaultFetchTranslation(vodObj, 'es', { viewer: null }),
+                (e) => e.status === 503 && e.code === 'transcript.unavailable', 'an oversized text() response is unavailable');
+            globalThis.fetch = async () => ({ ok: true, json: async () => ({ ...okBody, segments: new Array(MAX_TRANSLATION_SEGMENTS + 1).fill({ from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' }) }) });
+            await assert.rejects(() => defaultFetchTranslation(vodObj, 'es', { viewer: null }),
+                (e) => e.status === 503 && e.code === 'transcript.unavailable', 'a json()-only fake with too many segments is unavailable');
+        } finally { globalThis.fetch = realFetch; }
+    }
+
+    // The MCP translation tool's original-source read shares one byte and row budget across its up to four Live
+    // caption batches, refuses oversized source answers before spreading/iterating them, and stays a retryable 503.
+    {
+        const liveFrames = require('../server/thumbnails/live-frame-service');
+        const { defaultFetchTranscripts } = require('../server/transcripts/service');
+        const { createTranscriptTranslateTool } = require('../server/broadcasts/transcript-tool');
+        const origLiveUrl = liveFrames.APP_INTERNAL_URLS.live;
+        let srcMode = 'rows';
+        let srcCalls = 0;
+        const srcServer = http.createServer((req, res) => {
+            srcCalls++;
+            const u = new URL(req.url, 'http://upstream.test');
+            const ids = String(u.searchParams.get('ids') || '').split(',').filter(Boolean);
+            if (srcMode === 'rows') {
+                const segments = Array.from({ length: MAX_TRANSLATION_SEGMENTS + 1 }, (_, i) => ({ start: i / 1000, end: i / 1000 + 0.4, text: 'x' }));
+                res.writeHead(200, { 'content-type': 'application/json' });
+                return res.end(JSON.stringify({ transcripts: { [ids[0]]: { object_id: 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV', segments, events: [] } } }));
+            }
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.on('error', () => { /* the client cancels past the cap */ });
+            res.write('{"transcripts":{"1":{"object_id":"med_01ARZ3NDEKTSV4RRFFQ69G5FAV","segments":[],"events":[],"padding":"');
+            const chunk = 'x'.repeat(256 * 1024);
+            let remaining = MAX_TRANSLATION_BYTES + 2 * chunk.length;
+            const pump = () => {
+                if (res.destroyed) return;
+                while (remaining > 0 && !res.destroyed) {
+                    const piece = remaining < chunk.length ? chunk.slice(0, remaining) : chunk;
+                    remaining -= piece.length;
+                    if (!res.write(piece)) { res.once('drain', pump); return; }
+                }
+                if (!res.destroyed) res.end('"}}');
+            };
+            pump();
+        });
+        await new Promise((ok) => srcServer.listen(0, '127.0.0.1', ok));
+        liveFrames.APP_INTERNAL_URLS.live = `http://127.0.0.1:${srcServer.address().port}`;
+        try {
+            const srcVod = await mk({ title: 'MCP oversized original source', duration: 20, visibility: 'public' });
+            const srcObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${srcVod}`)).id;
+            await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, srcObj]);
+            const sourceService = createTranscriptService({
+                fetchTranscripts: defaultFetchTranscripts,
+                fetchTranslation: async (objectId, lang) => ({ object_id: objectId, lang, kind: 'captions', found: true, source_lang: 'en', segments: [
+                    { from: 0.5, to: 1.5, text: 'Hello world', translation: 'Hola mundo' },
+                ] }),
+            });
+            const tool = createTranscriptTranslateTool({ transcript: sourceService, objects: { getObject: async (id) => ({ id, owner_subject: OWNER, lifecycle_status: 'ready' }) } });
+            for (const mode of ['rows', 'bytes']) {
+                srcMode = mode;
+                srcCalls = 0;
+                await assert.rejects(() => tool.run({ object_id: srcObj, language: 'es' }, { actor: OWNER, authorization: 'Bearer owner-token' }),
+                    (e) => e.status === 503 && e.mcpMessage === 'Translated captions are unavailable', `${mode}: oversized original source is unavailable through the MCP call`);
+                assert.strictEqual(srcCalls, 1, `${mode}: the MCP call reached the source batch read`);
+            }
+        } finally {
+            liveFrames.APP_INTERNAL_URLS.live = origLiveUrl;
+            await new Promise((ok) => srcServer.close(ok));
+        }
+
+        const realFetch = globalThis.fetch;
+        const origLiveUrl2 = liveFrames.APP_INTERNAL_URLS.live;
+        liveFrames.APP_INTERNAL_URLS.live = 'http://live.test';
+        try {
+            // A streamed original-source answer aborts at the byte cap and cancels its reader.
+            let cancelled = false, reads = 0;
+            const chunk = Buffer.alloc(256 * 1024, 120);
+            const totalChunks = Math.ceil((MAX_TRANSLATION_BYTES + 2 * chunk.length) / chunk.length);
+            globalThis.fetch = async () => ({ ok: true, headers: new Headers(), body: { getReader: () => ({
+                async read() { if (reads >= totalChunks) return { done: true, value: undefined }; reads++; return { done: false, value: chunk }; },
+                cancel() { cancelled = true; },
+            }) } });
+            await assert.rejects(() => defaultFetchTranscripts('live', [11]),
+                (e) => e.status === 503 && e.code === 'transcript.unavailable', 'oversized streamed source bytes are unavailable');
+            assert.strictEqual(cancelled, true, 'an oversized source stream cancels its reader');
+            assert.ok(reads < totalChunks, 'an oversized source stream stops reading at the cap');
+
+            // Two batches each under the cap still share one total budget, and oversized row arrays are refused
+            // from their length alone (never iterated/spread).
+            let calls = 0;
+            const padded = '{"transcripts":{},"padding":"' + 'x'.repeat(Math.floor(MAX_TRANSLATION_BYTES * 0.75)) + '"}';
+            globalThis.fetch = async () => {
+                calls++;
+                return { ok: true, text: async () => padded };
+            };
+            await assert.rejects(() => defaultFetchTranscripts('live', Array.from({ length: 51 }, (_, i) => i + 1)),
+                (e) => e.status === 503 && e.code === 'transcript.unavailable', 'batches share one total byte budget');
+            assert.strictEqual(calls, 2, 'the second batch is refused when the first used 75% of the byte budget');
+            calls = 0;
+            let segmentReads = 0;
+            const hugeRows = new Array(MAX_TRANSLATION_SEGMENTS + 1);
+            Object.defineProperty(hugeRows, 0, { get() { segmentReads++; return { start: 0, end: 1, text: 'x' }; } });
+            globalThis.fetch = async () => {
+                calls++;
+                const segments = calls === 1 ? hugeRows : new Array(1).fill({ start: 0, end: 1, text: 'x' });
+                return { ok: true, json: async () => ({ transcripts: { 1: { object_id: 'med_x', segments, events: [] } } }) };
+            };
+            await assert.rejects(() => defaultFetchTranscripts('live', [1, 2]),
+                (e) => e.status === 503 && e.code === 'transcript.unavailable', 'rows are refused from array lengths before spreading');
+            assert.strictEqual(segmentReads, 0, 'oversized original-source rows are never iterated');
+            assert.strictEqual(calls, 1, 'the oversized first batch fails before later batches are fetched');
+
+            // Live's four-batch 200-part read stays within the shared row budget for normal sized parts.
+            calls = 0;
+            const ids200 = Array.from({ length: 200 }, (_, i) => 3000 + i);
+            globalThis.fetch = async (url) => {
+                calls++;
+                const ids = String(new URL(String(url)).searchParams.get('ids') || '').split(',').filter(Boolean);
+                const transcripts = {};
+                for (const id of ids) transcripts[id] = { object_id: 'med_x', segments: [{ start: 0, end: 0.5, text: 'ok' }], events: [] };
+                return { ok: true, json: async () => ({ transcripts }) };
+            };
+            const merged = await defaultFetchTranscripts('live', ids200);
+            assert.strictEqual(Object.keys(merged).length, 200, 'four batches of normal 50-part transcripts still merge');
+            assert.strictEqual(calls, 4, '200 parts still take four batches');
+        } finally {
+            globalThis.fetch = realFetch;
+            liveFrames.APP_INTERNAL_URLS.live = origLiveUrl2;
+        }
+    }
+
     assert.strictEqual(typeof defaultFetchTranslation, 'function');
+
     assert.ok(transcriptCalls.length > 0);
     await new Promise((ok) => server.close(ok));
     await new Promise((ok) => ai.close(ok));

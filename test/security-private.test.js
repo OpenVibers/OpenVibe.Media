@@ -224,7 +224,12 @@ const crypto = require('crypto');
         const expired = (() => { const real = Date.now; Date.now = () => real() - 3600 * 1000; try { return signing.signedDownloadUrl(privObj, 60); } finally { Date.now = real; } })();
         await same([local(expired.url)], miss, 'an expired signature looks like an unknown id');
         await same([`/o/${privObj}?exp=${Number(q.get('exp')) + 1000}&sig=${q.get('sig')}`], miss, 'a signature with its expiry pushed out');
-        await same([`/o/${privObj}?exp=${q.get('exp')}&sig=${q.get('sig').slice(0, -2)}AA`], miss, 'a tampered signature');
+        // Change the first character to one it is not: overwriting the tail with "AA" was a no-op whenever the real
+        // signature already ended in "AA" (about 1 in 1,024 runs), and the original then served with 200.
+        const tamper = (sig) => (sig[0] === 'A' ? 'B' : 'A') + sig.slice(1);
+        assert.notStrictEqual(tamper('AAAA'), 'AAAA');
+        assert.notStrictEqual(tamper(q.get('sig')), q.get('sig'));
+        await same([`/o/${privObj}?exp=${q.get('exp')}&sig=${tamper(q.get('sig'))}`], miss, 'a tampered signature');
         const other = new URL(signing.signedDownloadUrl(projObj, 60).url).searchParams;
         await same([`/o/${privObj}?exp=${other.get('exp')}&sig=${other.get('sig')}`], miss, 'another object\'s signature');
         await same([`/o/${sandboxObj}`], miss, 'a sandbox object is never public, whatever its visibility');

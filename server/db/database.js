@@ -52,6 +52,36 @@ async function initDb(cfg = config, opts) {
     return database;
 }
 
+/**
+ * A SELECT-only handle for operator reports: it never runs owner migrations, never uses DATABASE_DIRECT_URL and opens
+ * the serving URL (or the embedded/test copy) without changing the schema. Every report query runs inside one
+ * REPEATABLE READ READ ONLY transaction — PostgreSQL refuses writes — and the connection is closed afterwards.
+ */
+async function openReadOnly(cfg = config, { log = console, registry } = {}) {
+    let handle;
+    let owned = true;
+    if (globalThis.__ovMediaTestDb) {
+        handle = globalThis.__ovMediaTestDb;   // tests (test/helpers/pg-preload.mjs): use the process's migrated copy
+        owned = false;
+    } else if (cfg.db.url) {
+        handle = createDb({ url: cfg.db.url, service: 'media-report', max: 1, log, registry });
+    } else {
+        if (cfg.nodeEnv === 'production') throw new Error('DATABASE_URL is not set: production serves from PostgreSQL (OpenVibe.Host roles/data add-service.sh media)');
+        const dir = process.env.MEDIA_PGLITE_DIR || DEV_PGLITE;
+        if (!fs.existsSync(dir)) throw new Error(`no database at ${dir}; set DATABASE_URL for the report`);
+        handle = createDb({ pglite: dir, service: 'media-report', log, registry });
+    }
+    return {
+        async read(fn) {
+            return await handle.tx(async (t) => await fn({
+                all: async (sql, params = []) => await t.prepare(sql).all(...(Array.isArray(params) ? params : [params])),
+                get: async (sql, params = []) => await t.prepare(sql).get(...(Array.isArray(params) ? params : [params])),
+            }), { isolation: 'repeatable read', readOnly: true, retries: 0 });
+        },
+        async close() { if (owned) await handle.close(); },
+    };
+}
+
 /** The process-wide database initDb() opened (clips a restart left 'processing' are re-cut by vod/clip-jobs.start()). */
 function getDb() {
     // A test process gets a migrated database from test/helpers/pg-preload.mjs (node --import), before any test code.
@@ -259,11 +289,13 @@ async function getVodById(id, appId = null) {
 // Sort orders shared by the vod/clip lists (inherited query shapes). The
 // predecessor's 'peak_viewers' needed a streams join that lives in the owning
 // app now — view_count is the closest popularity proxy here.
+// Every order ends in the id (a file's key): rows made in the same second have no order of their own, so two pages of one
+// list could show a clip twice and leave another out.
 const LIST_ORDERS = {
-    newest: 'created_at DESC',
-    oldest: 'created_at ASC',
-    views: 'view_count DESC, created_at DESC',
-    peak_viewers: 'view_count DESC, created_at DESC',
+    newest: 'created_at DESC, id DESC',
+    oldest: 'created_at ASC, id ASC',
+    views: 'view_count DESC, created_at DESC, id DESC',
+    peak_viewers: 'view_count DESC, created_at DESC, id DESC',
 };
 function _listOrder(order) { return LIST_ORDERS[order] || LIST_ORDERS.newest; }
 
@@ -579,7 +611,7 @@ async function listAssets(appId, { kind = null, limit = 100, offset = 0 } = {}) 
     const conds = ['app_id = ?']; const params = [appId];
     if (kind) { conds.push('kind = ?'); params.push(kind); }
     params.push(limit, offset);
-    return await all(`SELECT * FROM assets WHERE ${conds.join(' AND ')} ORDER BY created_at DESC LIMIT ? OFFSET ?`, params);
+    return await all(`SELECT * FROM assets WHERE ${conds.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`, params);
 }
 async function countAssets(appId, { kind = null } = {}) {
     const conds = ['app_id = ?']; const params = [appId];
@@ -589,7 +621,7 @@ async function countAssets(appId, { kind = null } = {}) {
 async function deleteAsset(id) { return await run('DELETE FROM assets WHERE id = ?', [id]); }
 
 async function listFiles(appId, { limit = 100, offset = 0 } = {}) {
-    return await all('SELECT * FROM files WHERE app_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?', [appId, limit, offset]);
+    return await all('SELECT * FROM files WHERE app_id = ? ORDER BY created_at DESC, key DESC LIMIT ? OFFSET ?', [appId, limit, offset]);
 }
 
 // The object is marked deleted by trg_files_object_deleted in the same statement.
@@ -605,7 +637,7 @@ async function appFilesBytes(appId) {
 
 
 module.exports = {
-    openDb, initDb, getDb, setDb, MIGRATIONS, run, get, all, close, withObject, heldSql,
+    openDb, initDb, openReadOnly, getDb, setDb, MIGRATIONS, run, get, all, close, withObject, heldSql,
     getSetting, setSetting,
     // apps
     hashApiKey, getApp, listApps, upsertApp, appAllowedOrigins, projectTenantId, ensureProjectTenant, isSandboxTenant,

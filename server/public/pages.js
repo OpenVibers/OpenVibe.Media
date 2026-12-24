@@ -33,7 +33,10 @@ const PAGE_BOTS = /facebookexternalhit|twitterbot|discordbot|slackbot|linkedinbo
  * openvibe-shared carries it (4.464.0): ovServe.url throws for a file the pin lacks, so the URL is
  * probed once and cached. The mount script is inline (this site serves no first-party page JS);
  * the bar's own scripts are the shared ones. Duration comes from the row first (a long recording's
- * fragmented MP4 may never report one from metadata alone), then from the video itself.
+ * fragmented MP4 may never report one from metadata alone), then from the video itself. Shared
+ * moment links follow plan-dvr §1: the snapshot's verified UTC ranges map ?t=<ISO> (or a relative
+ * ?t=-90s from the end) to elapsed time, and Share writes ?t=<ISO> once the clock is known (plain
+ * elapsed seconds stay the fallback for a timeline without calibrated UTC).
  */
 let timelineSharedUrlCache = null;
 function timelineSharedUrl() {
@@ -79,10 +82,101 @@ const TIMELINE_BAR_SCRIPT = `<script>
         var serverGaps = null;
         var serverMarkers = null;
         var serverBroadcast = null;
+        var serverStartedAt = null;
+        var serverWallRanges = [];
         var overlay = null;
         var overlayText = null;
         var currentGap = null;
+        var linkRaw = null;
+        var linkApplied = false;
+        try { linkRaw = new URLSearchParams(location.search).get('t'); } catch (e) { /* no t */ }
+        var ISO_SEEK = /^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2}):(\\d{2})(?:\\.(\\d{1,3}))?(Z|([+-])(\\d{2}):(\\d{2}))$/;
+        var REL_SEEK = /^-(\\d+(?:\\.\\d+)?)([smh])$/i;
+        var SECONDS_SEEK = /^(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:e[+-]?\\d+)?s?$/i;
         var GAP_WORDS = { restart: 'Stream restarted', network: 'Network lost', away: 'Unreachable', unavailable: 'No recording there' };
+        function parseIsoMs(raw) {
+            var v = typeof raw === 'string' ? raw.trim() : '';
+            var m = ISO_SEEK.exec(v);
+            if (!m) return null;
+            var y = Number(m[1]), mo = Number(m[2]), day = Number(m[3]), hh = Number(m[4]), mi = Number(m[5]), sec = Number(m[6]);
+            var oh = m[9] === undefined ? 0 : Number(m[9]), om = m[10] === undefined ? 0 : Number(m[10]);
+            if (mo < 1 || mo > 12 || day < 1 || day > 31 || hh > 23 || mi > 59 || sec > 59 || oh > 23 || om > 59) return null;
+            var calendar = new Date(Date.UTC(y, mo - 1, day));
+            if (calendar.getUTCFullYear() !== y || calendar.getUTCMonth() !== mo - 1 || calendar.getUTCDate() !== day) return null;
+            var ms = Date.parse(v);
+            return Number.isFinite(ms) ? ms : null;
+        }
+        function durationMsNow() {
+            return durationAttr || (Number.isFinite(video.duration) && video.duration > 0 ? video.duration * 1000 : 0);
+        }
+        function parseWall(raw, durationMs) {
+            var v = typeof raw === 'string' ? raw.trim() : '';
+            if (!v) return null;
+            if (SECONDS_SEEK.test(v)) {
+                var secs = parseFloat(v);
+                return Number.isFinite(secs) && secs >= 0 ? Math.min(Math.round(secs * 1000), durationMs) : null;
+            }
+            var rel = REL_SEEK.exec(v);
+            if (rel) {
+                var off = Number(rel[1]) * ({ s: 1, m: 60, h: 3600 }[rel[2].toLowerCase()] || 0);
+                return Number.isFinite(off) && off > 0 ? Math.max(0, durationMs - Math.round(off * 1000)) : null;
+            }
+            var utc = parseIsoMs(v);
+            if (utc == null) return null;
+            for (var i = 0; i < serverWallRanges.length; i++) {
+                var r = serverWallRanges[i];
+                if (utc >= r.utcFrom && utc <= r.utcTo) {
+                    var elapsed = r.fromMs + (utc - r.utcFrom);
+                    return Math.max(0, Math.min(durationMs, elapsed));
+                }
+            }
+            // Only an uncalibrated timeline may extrapolate from started_at; with verified ranges, a gap or a time
+            // outside them has no wall-clock link.
+            if (serverStartedAt != null && !serverWallRanges.length) return Math.max(0, Math.min(durationMs, utc - serverStartedAt));
+            return null;
+        }
+        function elapsedToUtc(atMs) {
+            for (var i = 0; i < serverWallRanges.length; i++) {
+                var r = serverWallRanges[i];
+                if (atMs >= r.fromMs && atMs <= r.toMs) return r.utcFrom + (atMs - r.fromMs);
+            }
+            return serverStartedAt != null && !serverWallRanges.length ? serverStartedAt + atMs : null;
+        }
+        function momentIso(ms) {
+            return new Date(ms).toISOString().replace(/\\.000Z$/, 'Z');
+        }
+        function shareUrl(atMs) {
+            var u = new URL(location.href);
+            var utc = elapsedToUtc(atMs);
+            if (utc != null && Number.isFinite(utc)) {
+                u.searchParams.set('t', momentIso(utc));
+                u.hash = '';
+                return u.toString().replace(/%3A/gi, ':');
+            }
+            u.searchParams.set('t', String(Math.round(atMs / 1000)));
+            u.hash = '';
+            return u.toString();
+        }
+        function applyLinkMs(ms) {
+            if (!tl) return;
+            var seg = typeof tl.segments === 'function' ? tl.segments() : null;
+            if (seg && Array.isArray(seg.ranges) && !seg.ranges.length) return;
+            linkApplied = true;
+            var landed = tl.seek(ms, 'link');
+            var sec = landed / 1000;
+            if (video.readyState >= 1) {
+                try { video.currentTime = sec; } catch (e) { /* still settling */ }
+            } else {
+                video.addEventListener('loadedmetadata', function () { try { video.currentTime = sec; } catch (e) { /* still settling */ } }, { once: true });
+            }
+        }
+        function applyPendingLink() {
+            if (linkApplied || linkRaw == null) return;
+            var durationMs = durationMsNow();
+            if (!durationMs) return;
+            var targetMs = parseWall(linkRaw, durationMs);
+            if (targetMs != null) applyLinkMs(targetMs);
+        }
         function ensureOverlay() {
             if (overlay) return;
             var player = video.closest('.player');
@@ -120,50 +214,40 @@ const TIMELINE_BAR_SCRIPT = `<script>
             return out;
         }
         function ensureTl() {
-            var durationMs = durationAttr || (Number.isFinite(video.duration) && video.duration > 0 ? video.duration * 1000 : 0);
+            var durationMs = durationMsNow();
             if (!durationMs) return;
             if (!tl) {
                 // M29: resume keyed to the broadcast (the timeline object id), not the part; a shared
-                // ?t= link still wins over the remembered place.
-                var tRaw = null;
-                try { tRaw = new URLSearchParams(location.search).get('t'); } catch (e) { /* no t */ }
-                var tSecs = tRaw == null ? NaN : parseFloat(tRaw);
-                var hasT = Number.isFinite(tSecs) && tSecs >= 0;
+                // ?t= link still wins over the remembered place. A wall-clock link needs the snapshot's
+                // verified UTC ranges, so it is applied once loadFrames has the snapshot.
+                var targetMs = linkRaw == null ? null : parseWall(linkRaw, durationMs);
                 var bcMatch = /\\/timelines\\/([^/?#]+)/.exec(framesUrl || '');
                 var createOpts = {
                     mode: 'vod',
                     timeline: timelineObj(durationMs),
-                    shareUrl: function (atMs) {
-                        var u = new URL(location.href);
-                        u.searchParams.set('t', String(Math.round(atMs / 1000)));
-                        u.hash = '';
-                        return u.toString();
-                    },
+                    shareUrl: shareUrl,
                     onGapChange: function (gap) { currentGap = gap; ensureOverlay(); paintOverlay(); },
                     onAction: function (action, atMs, extra) {
                         if (action === 'catchup') video.playbackRate = extra ? 1.1 : 1;
                     },
                 };
                 if (bcMatch) createOpts.broadcastId = decodeURIComponent(bcMatch[1]);
-                if (hasT) createOpts.position = Math.min(tSecs * 1000, durationMs);
+                if (targetMs != null) createOpts.position = Math.min(targetMs, durationMs);
                 tl = window.OpenVibeTimeline.create(bar, createOpts);
                 tl.bindVideo(video, { startMs: 0 });
                 // A shared ?t= link seeks on landing (02:37): the search param is not a
                 // media fragment, so nothing else ever applies it. Before metadata a
-                // seek throws (and the first ensureTl may run that early), so it waits
-                // for loadedmetadata when it has to.
-                if (hasT) {
-                    var seekT = function () { try { video.currentTime = Math.min(tSecs, Number.isFinite(video.duration) && video.duration > 0 ? video.duration : tSecs); } catch (e) { /* still settling */ } };
-                    if (video.readyState >= 1) seekT();
-                    else video.addEventListener('loadedmetadata', seekT, { once: true });
-                }
-                if (!hasT && tl.position() > (video.currentTime || 0) * 1000 + 1000 && tl.position() < durationMs - 2000) {
+                // seek throws (and the first ensureTl may run that early), so applyLinkMs
+                // waits for loadedmetadata when it has to.
+                if (targetMs != null) applyLinkMs(targetMs);
+                if (targetMs == null && tl.position() > (video.currentTime || 0) * 1000 + 1000 && tl.position() < durationMs - 2000) {
                     try { video.currentTime = tl.position() / 1000; } catch (e) { /* metadata still settling */ }
                 }
                 video.addEventListener('timeupdate', function () { if (currentGap) paintOverlay(); });
             } else {
                 tl.setTimeline(timelineObj(durationMs));
             }
+            applyPendingLink();
         }
         function loadFrames(retryPending) {
             if (!framesUrl) return;
@@ -171,11 +255,24 @@ const TIMELINE_BAR_SCRIPT = `<script>
                 .then(function (r) { return r.ok ? r.json() : null; })
                 .then(function (body) {
                     if (!body) return;
+                    if (typeof body.started_at === 'string') {
+                        var startedMs = parseIsoMs(body.started_at);
+                        if (startedMs != null) serverStartedAt = startedMs;
+                    }
                     // An explicit ranges: [] stays empty (04:20): the timeline reports
                     // nothing watchable, so the whole recording is a gap -- only an
                     // ABSENT ranges field falls back to the full-duration paint.
                     if (Array.isArray(body.ranges)) {
+                        serverWallRanges = [];
                         serverRanges = body.ranges.map(function (r) {
+                            var fromMs = r.from_ms != null ? +r.from_ms : NaN;
+                            var toMs = r.to_ms != null ? +r.to_ms : NaN;
+                            var utcFrom = typeof r.from === 'string' ? parseIsoMs(r.from) : null;
+                            var utcTo = typeof r.to === 'string' ? parseIsoMs(r.to) : null;
+                            if (utcFrom != null && utcTo != null && Number.isFinite(fromMs) && Number.isFinite(toMs)
+                                && toMs > fromMs && utcTo > utcFrom) {
+                                serverWallRanges.push({ fromMs: fromMs, toMs: toMs, utcFrom: utcFrom, utcTo: utcTo });
+                            }
                             return { from: r.from_ms != null ? +r.from_ms : +r.from, to: r.to_ms != null ? +r.to_ms : +r.to };
                         }).filter(function (r) { return Number.isFinite(r.from) && Number.isFinite(r.to) && r.to > r.from; });
                     }
@@ -405,7 +502,8 @@ function unavailableText(kind, reason) {
  * available), offers no player or download, carries no video metadata and is noindex. Without it
  * (callers that vouch for the bytes themselves) the player is rendered.
  */
-function renderWatchPage(kind, record, readiness = null, captionLangs = null) {
+/** opts.train: false when the uploader said no to AI training (robots meta noai, noimageai; server/ai-training.js). */
+function renderWatchPage(kind, record, readiness = null, captionLangs = null, { train = true } = {}) {
     const isVod = kind === 'vod';
     const id = record.id;
     const self = `${config.publicUrl}/${isVod ? 'v' : 'c'}/${id}`;
@@ -418,7 +516,8 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null) {
         ? `https://openvibe.video/@${encodeURIComponent(record.username)}`
         : `${appUrl(record.app_id)}/@${encodeURIComponent(record.username)}`) : null;
     const description = snip(record.description || record.ai_overview || `${isVod ? 'A recorded live stream' : ai ? 'An AI-picked clip from a live stream' : 'A clip'}${by ? ` by ${by}` : ''} on the OpenVibe network.`, 200);
-    const thumb = abs(record.thumbnail_url);
+    // A private item's page is its owner's: its picture is signed, or /t/ would refuse it (private-pictures.js).
+    const thumb = require('../thumbnails/private-pictures').pictureUrl(kind, record, abs(record.thumbnail_url));
     const ownedByLive = (record.app_id || 'live') === 'live';
     const canonical = ownedByLive ? sourcePage(kind, record) : self;
     const playable = !readiness || !!readiness.playable;
@@ -534,6 +633,7 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null) {
     // Structured data and the AI summary describe public items only; unlisted and private pages carry none.
     const described = playable && (record.visibility || (record.is_public ? 'public' : 'private')) === 'public' && (ai || !!ownerUrl);
     return pageFrame.page({
+        ...(train === false ? { train: false } : {}),
         seo: {
             title: `${title} — ${SITE_NAME}`, description, canonical, robots,
             image: thumb || undefined, ogType: playable ? 'video.other' : 'website',
