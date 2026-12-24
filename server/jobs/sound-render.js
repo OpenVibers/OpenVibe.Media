@@ -2,9 +2,11 @@
  * OpenVibe.Media — job type sound.render (the `sound` lane; docs/sounds.md).
  *
  * Renders one version of a sound (media_sounds) in one format to a private `asset` object owned by the sound's maker,
- * derived from every source: a `derived_from` relationship and a media_variants row (`snd-<key16>-<format>`) per
- * source, so migration 0013's trigger deletes the render when any source is deleted, and restore brings it back only
- * once every source is ready (objects/model.js). The render cache row (media_sound_renders) names the object.
+ * marked as a render by its `render_of_sound` column (only this job writes it) and derived from every source: a
+ * `derived_from` relationship and a media_variants row (`snd-<render id>-<format>`) per source, so migration 0013's
+ * trigger deletes the render when any source is deleted, and restore brings it back only once every source is ready
+ * (objects/model.js). The variant is named by the render's own id: two makers' identical edits are two renders with one
+ * variant row each, never one row the second overwrites. The render cache row (media_sound_renders) names the object.
  *
  * params { sound_id, version, format, render_key }. Started by POST /api/v2/:app/sounds and its /download, never by
  * the jobs API. A source that changed since the request (another generation: a re-cut clip, new bytes) fails the job
@@ -47,12 +49,18 @@ function commentFor(recipe) {
     return `Made on OpenVibe from: ${links.join(' ')}; stitched from ${moments.length} moment${moments.length === 1 ? '' : 's'}`;
 }
 
+/** The advisory lock of one maker's sounds: their allowance and their render cache rows are changed under it. */
+const makerLock = (appId, owner) => `media.sounds:${appId}:${owner}`;
+
 /**
- * The cached render of this key and format, or a job making it. Inside the caller's transaction.
+ * The cached render of this key and format, or a job making it. Inside the caller's transaction. The maker's lock is
+ * taken before the cache row is locked, on every path (create, download, a listener's read): a create and a download
+ * retrying the same failed render took the two in opposite orders and could deadlock.
  * → { row, job, deduped }: deduped when a finished render or a running job answers it (no second encode). `charge` runs
  * just before a new job is started (also over a row whose job failed or was cancelled) and throws to refuse it.
  */
 async function ensureRender({ appId, owner, ownerUserId, soundId, version, recipe, key, format, createdBy, charge = null }) {
+    await db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [makerLock(appId, owner)]);
     const row = await db.get('SELECT * FROM media_sound_renders WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ? FOR UPDATE',
         [appId, owner, key, format]);
     if (row && row.object_id) {
@@ -127,16 +135,16 @@ async function run(job, ctx) {
                 const still = await db.get('SELECT status FROM media_sounds WHERE id = ? AND app_id = ? FOR UPDATE', [soundId, job.app_id]);
                 if (!still || still.status !== 'active') throw new JobError('not_found', 'The sound no longer exists', { permanent: true });
                 await db.run(`INSERT INTO media_objects (id, app_id, namespace, kind, owner_subject, owner_app, owner_user_id, visibility, lifecycle_status,
-                            mime_type, size_bytes, content_hash, canonical_provider, canonical_key, legacy_ref, metadata)
-                        VALUES (?, ?, ?, 'asset', ?, ?, ?, 'private', 'ready', ?, ?, ?, 'local', ?, NULL, ?)`,
+                            mime_type, size_bytes, content_hash, canonical_provider, canonical_key, legacy_ref, metadata, render_of_sound)
+                        VALUES (?, ?, ?, 'asset', ?, ?, ?, 'private', 'ready', ?, ?, ?, 'local', ?, NULL, ?, ?)`,
                 [id, job.app_id, sound.namespace, sound.owner_subject, job.app_id, sound.owner_user_id == null ? null : Number(sound.owner_user_id),
                     recipes.FORMATS[format], size, hash, dest,
                     JSON.stringify({ title: sound.title || null, sound_id: soundId, sound_version: version, job_id: job.id, render_key: key,
-                        filename: `${soundId}-v${version}.${format}`, duration_ms: measured, duration_seconds: measured / 1000, cuts })]);
+                        filename: `${soundId}-v${version}.${format}`, duration_ms: measured, duration_seconds: measured / 1000, cuts }), soundId]);
                 await model.upsertLocation(id, { provider: 'local', key: dest, state: 'present', size_bytes: size, checksum: hash, verified: true });
                 for (const src of Object.keys(objects)) {
                     await model.setRelationship(id, 'derived_from', src, { job_id: job.id, method: 'sound.render', sound_id: soundId, generation: generations[src] });
-                    await model.setVariant(src, `snd-${key.slice(0, 16)}-${format}`, id, `sound.render@1:${key}`);
+                    await model.setVariant(src, `snd-${id}-${format}`, id, `sound.render@1:${key}`);
                 }
                 await db.run('UPDATE media_sound_renders SET object_id = ?, job_id = ?, duration_ms = ? WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?',
                     [id, job.id, durationMs, job.app_id, sound.owner_subject, key, format]);
@@ -152,7 +160,7 @@ async function run(job, ctx) {
 }
 
 module.exports = {
-    TYPE, loadSources, ensureRender, commentFor,
+    TYPE, makerLock, loadSources, ensureRender, commentFor,
     // Each ffmpeg run has its own budget (4× the output's length, at least 2 min); this bounds the whole job.
     spec: { lane: 'sound', maxAttempts: 3, timeoutMs: 2 * 3600 * 1000, needsObject: false, validate, run },
 };

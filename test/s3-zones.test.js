@@ -168,6 +168,20 @@ const { Readable } = require('stream');
         out = await s3.send(new S3.GetObjectCommand({ Bucket: 'default', Key: `avatars/${legacyId}` }));
         assert.strictEqual(await out.Body.transformToString(), 'old');
         await assert.rejects(s3.send(new S3.PutObjectCommand({ Bucket: 'default', Key: `avatars/${legacyId}`, Body: 'x' })), /InvalidArgument|med_/, 'a derived key cannot be written over S3');
+        // A sound's render (docs/sounds.md) is never listed or served over S3: the sounds and objects APIs check its
+        // sources on every read, and an access key reads by namespace alone.
+        r = await native('POST', '', { kind: 'file', size_bytes: 3, mime_type: 'text/plain', namespace: 'avatars' });
+        const renderId = r.body.id;
+        await fetch(`http://localhost:${port}/api/v2/${PRJ}/objects/${renderId}/content`, { method: 'PUT', headers: { authorization: `Bearer ${appTok}`, 'content-type': 'text/plain' }, body: 'snd' });
+        await native('POST', `/${renderId}/complete`, {});
+        await db.run("UPDATE media_objects SET kind = 'asset', render_of_sound = 'snd_01JG0000000000000000000000' WHERE id = ?", [renderId]);
+        assert.strictEqual((await model.getObject(renderId)).lifecycle_status, 'ready', 'a ready render in the default zone');
+        out = await s3.send(new S3.ListObjectsV2Command({ Bucket: 'default' }));
+        assert.deepStrictEqual((out.Contents || []).map((c) => c.Key), [`avatars/${legacyId}`], 'a render is not listed');
+        await assert.rejects(s3.send(new S3.GetObjectCommand({ Bucket: 'default', Key: `avatars/${renderId}` })), /NoSuchKey/, 'nor read');
+        await assert.rejects(s3.send(new S3.HeadObjectCommand({ Bucket: 'default', Key: `avatars/${renderId}` })), /NotFound|NoSuchKey/, 'nor its headers');
+        await assert.rejects(s3.send(new S3.CopyObjectCommand({ Bucket: 'assets', Key: 'copied-render', CopySource: `default/avatars/${renderId}` })), /NoSuchKey/, 'nor copied');
+        await db.run("UPDATE media_objects SET lifecycle_status = 'deleted' WHERE id = ?", [renderId]);
         console.log('✅ two doors: one object for S3 and the native API; named zones private; the default zone lists native objects');
 
         // ── Listing ──

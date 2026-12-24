@@ -5,7 +5,7 @@ podcast". Media keeps the recipe, renders it on request and caches the file, so 
 and nothing is destroyed: the sources are only read.
 
 Code: `server/sounds/recipe.js` (validate, arithmetic, cache key), `server/sounds/render.js` (recipe → one ffmpeg
-graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/routes.js` (HTTP), `migrations/0052_sounds.sql`.
+graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/routes.js` (HTTP), `migrations/0052_sounds.sql`, `migrations/0053_sound_render_mark.sql`.
 
 ## The recipe (`media.sound-recipe@1`)
 
@@ -39,13 +39,19 @@ graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/route
 - Formats: `m4a` (AAC 96 kb/s mono, 128 kb/s stereo; the playback copy, it plays everywhere including iPhone), `opus`
   (Ogg Opus 64/96 kb/s), `mp3` (VBR V2), `wav` (16-bit) and `flac`. Every file carries the comment
   `Made on OpenVibe from: <moment links>; stitched from N moments`.
-- A render is a private `asset` object of the maker, with a `derived_from` relationship and a `media_variants` row
-  (`snd-<key16>-<format>`) for **every** source. Migration 0013's trigger therefore deletes it when any source is
-  deleted; restoring brings it back only once every source is ready again (`objects/model.js` `restore()`).
-- A render is handed out only while its sources may still be quoted, also through the objects API
-  (`GET /api/v2/:app/objects/:id/download` answers 404 as the sounds download does), and nothing is made from it: it
-  is no source of an MP4 copy, a timeline, another job or another sound (`derive.isSoundRender`), so no copy outlives
-  that check. Its other formats come from the sounds download.
+- A render is a private `asset` object of the maker, marked by its `render_of_sound` column (written only by the render
+  job; metadata is the uploader's, so an ordinary upload naming a `sound_id` and `render_key` is no render), with a
+  `derived_from` relationship and a `media_variants` row (`snd-<render id>-<format>`) for **every** source. The variant
+  is named by the render's own id, so two makers' identical edits are two renders, each deleted with its sources.
+  Migration 0013's trigger therefore deletes it when any source is deleted; restoring brings it back only once every
+  source is ready again (`objects/model.js` `restore()`).
+- A render is handed out only while its sources may still be quoted, on every path and every read: the objects API
+  (`GET /api/v2/:app/objects/:id/download` answers 404 as the sounds download does) and the signed link itself
+  (`GET /o/:id` answers 404 once its sound is gone or a source is not ready, hidden, quarantined, held for review or
+  made private to someone else than a person's sound's maker, before the link expires). The S3 surface never lists or
+  serves a render (an access key reads by namespace alone). Nothing is made from it: it is no source of an MP4 copy, a
+  timeline, another job or another sound (`derive.isSoundRender`), so no copy outlives that check. Its other formats
+  come from the sounds download.
 - The job runs in its own `sound` lane (`MEDIA_JOBS_SOUND_CONCURRENCY`, default 1), which keeps running while a
   stream records.
 
@@ -62,6 +68,9 @@ output object; a second request for the same key joins the running job or gets t
 
 ## HTTP
 
+Every path that may start a render (create, download, a status read, a listener's read) takes the maker's lock before
+the render's cache row, so two of them retrying the same failed render cannot deadlock.
+
 Auth as the jobs API: the app key (with `X-OV-User-Id` the caller acts for one of its users and may quote only what
 that user can see), a Network token with the verb, or a project token. `X-OV-Subject` names the maker's user subject.
 
@@ -75,9 +84,10 @@ sound (`422 media.sound.subject_unknown`), and a lookup that fails is `503 media
 | Route | What |
 |---|---|
 | `POST /api/v2/:app/sounds` | `{ title?, visibility?, recipe }`, `Idempotency-Key` required → `202 { sound, deduped }`. The same key and body → `200` + `Idempotent-Replayed: true`; another body → `409 media.sound.idempotency_conflict`. |
-| `GET /api/v2/:app/sounds/:snd` | `{ sound }`: `status` is `rendering`, `ready`, `failed` or `deleted`; `media_id` is the m4a render once ready. |
+| `GET /api/v2/:app/sounds/:snd` | `{ sound }`: `status` is `rendering`, `ready`, `failed` or `deleted`; `media_id` is the m4a render once ready. A source re-cut or given new bytes since is a new render key: this read starts its render (charged to the maker), so `rendering` names the job that makes it; when it cannot start (the day used up, a full queue) the status is `failed` with that `error_code`. |
 | `GET /api/v2/:app/sounds/:snd/download?format=` | `302` to a signed URL when that format is rendered, otherwise `202 { job }`. Every source is checked again first, as at create: one made private to someone else, hidden or quarantined since answers `404 media.sound.not_found`, cached or not. |
-| `GET /s/:snd/audio` | `302` to a short signed URL of the playback render, rechecked on every read; `404` for anyone who may not hear it. |
+| `GET /s/:snd` | The sound's page (the `url` of the answer): its player, length and cuts, for anyone who may hear it; `404` otherwise. |
+| `GET /s/:snd/audio` | `302` to a short signed URL of the playback render, rechecked on every read; `404` for anyone who may not hear it. With no render of the sound as it is now (a source re-cut since) it starts one, charged to the maker, and answers `503` + `Retry-After` while it is made; a render that failed is not started again from here (`503 media.sound.failed`, no `Retry-After`). |
 
 **Who may hear a sound.** A sound is never more visible than its least visible source: it is created at most as
 visible as each source (read again with the source rows locked just before the sound is stored, so a source made

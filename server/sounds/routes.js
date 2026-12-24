@@ -9,9 +9,12 @@
  *   GET  /api/v2/:app/sounds/:snd/download?format=m4a|opus|mp3|wav|flac
  *                                               → 302 to a signed URL when that format is rendered, else 202 { job };
  *                                               every source is rechecked as at create (404 once one is not quotable)
+ *   GET  /s/:snd                                → the sound's page (its player, length and cuts), for anyone who may hear it
  *   GET  /s/:snd/audio                          → 302 to the playback render, rechecked on every read; 404 for anyone who
  *                                               may not hear it (the sound or any source private to someone else, a hidden or
- *                                               deleted source, a sandbox tenant)
+ *                                               deleted source, a sandbox tenant). A sound whose source was re-cut or given new
+ *                                               bytes since has no render of its new key yet: this read (and the status read)
+ *                                               starts it, charged to the maker, and answers 503 + Retry-After meanwhile.
  *
  * Auth as the jobs API: the app key (with X-OV-User-Id, the caller acts for one of the app's users and quotes only what
  * that user may see), a Network token with the verb, or a project token. X-OV-Subject names the maker's user subject.
@@ -103,6 +106,19 @@ async function storedMakerOf(req) {
 
 const ownsObject = (maker, obj) => (!!obj.owner_subject && obj.owner_subject === maker.owner)
     || (maker.userId != null && obj.owner_user_id != null && Number(obj.owner_user_id) === Number(maker.userId));
+/** The sound's owner as a maker: the checks made for whoever is handed its audio, whatever they asked with. */
+const ownerOf = (sound) => ({ owner: sound.owner_subject, userId: sound.owner_user_id });
+/**
+ * Was a source taken from the sound's owner since it was made? A person's sound (a usr_ owner) was refused every source
+ * private to someone else at create, so such a source now was made private afterwards: its audio is handed out to
+ * nobody, also not to the app key that asks for that person's sound. (A sound the app or a service made may quote the
+ * app's private sources, as at create.)
+ */
+function ownerRefused(sound, objects) {
+    if (!ownerSubjects.isUserSubject(sound.owner_subject)) return false;
+    const owner = ownerOf(sound);
+    return Object.values(objects).some((o) => o.visibility === 'private' && !ownsObject(owner, o));
+}
 const ownsSound = (req, maker, sound) => (req.authType !== 'user' && !req.headers['x-ov-subject']) || sound.owner_subject === maker.owner
     || (maker.userId != null && sound.owner_user_id != null && String(sound.owner_user_id) === String(maker.userId));
 
@@ -123,16 +139,21 @@ async function playback(sound) {
     return { recipe, key, row, object: object && object.lifecycle_status === 'ready' ? object : null };
 }
 
-async function view(sound) {
+/**
+ * The sound as an answer. `refusal` is why its playback render could not be started just now (ensurePlayback: the
+ * maker's day is used up, the tenant's queue is full): then it is `failed` with that code, not `rendering` with no job.
+ */
+async function view(sound, { refusal = null } = {}) {
     const { recipe, row, object } = await playback(sound);
     const { duration_ms: durationMs, cuts, moments } = recipes.timeline(recipe);
     const job = row && row.job_id ? await queue.get(row.job_id) : null;
-    const status = sound.status !== 'active' ? sound.status : object ? 'ready' : job && ['failed', 'cancelled'].includes(job.status) ? 'failed' : 'rendering';
+    const failed = (job && ['failed', 'cancelled'].includes(job.status)) || (!object && !job && refusal);
+    const status = sound.status !== 'active' ? sound.status : object ? 'ready' : failed ? 'failed' : 'rendering';
     const sandbox = await db.isSandboxTenant(sound.app_id);
     return {
         id: sound.id, version: sound.head_version, title: sound.title, visibility: sound.visibility, status,
         duration_ms: durationMs, cuts, moments, job_id: row ? row.job_id : null,
-        ...(status === 'failed' && job ? { error_code: job.error_code || null } : {}),
+        ...(status === 'failed' ? { error_code: job ? job.error_code || null : refusal.code } : {}),
         url: sandbox ? null : `${config.publicUrl}/s/${sound.id}`,
         audio_url: sandbox ? null : `${config.publicUrl}/s/${sound.id}/audio`,
         media_id: object ? object.id : null,
@@ -140,7 +161,7 @@ async function view(sound) {
     };
 }
 
-const makerLock = (appId, owner) => `media.sounds:${appId}:${owner}`;
+const makerLock = jobs.makerLock;
 
 const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 /** The first job id (mjob_<ULID>) that can have been made at or after this time: its ULID's 10 time characters. */
@@ -231,15 +252,84 @@ async function renderRefused(req, obj) {
     if (!require('../jobs/derive').isSoundRender(obj)) return false;
     const maker = makerOf(req);
     if (!maker) return true;
+    const got = await renderSources(obj);
+    return !got || !!await sourcesRefused(req, maker, got.objects);
+}
+
+/**
+ * A render's sound and sources, when its bytes may still be handed to anyone: its sound is active, and every source it
+ * was rendered from is ready, in its tenant, not hidden, quarantined or held for review, and not taken from the sound's
+ * owner since (ownerRefused). → { sound, objects } or null. A failed lookup throws (never read as allowed).
+ */
+async function renderSources(obj) {
+    const soundId = obj.render_of_sound || model.parseJson(obj.metadata, {}).sound_id;
+    const sound = soundId ? await db.get('SELECT * FROM media_sounds WHERE id = ? AND app_id = ?', [String(soundId), obj.app_id]) : null;
+    if (!sound || sound.status !== 'active') return null;
     const rels = await db.all("SELECT to_object_id FROM media_relationships WHERE from_object_id = ? AND relation = 'derived_from'", [obj.id]);
-    if (!rels.length) return true;
+    if (!rels.length) return null;
     const objects = {};
     for (const r of rels) {
         const src = await model.getObject(r.to_object_id);
-        if (!src || src.app_id !== obj.app_id || src.lifecycle_status !== 'ready') return true;
+        if (!src || src.app_id !== obj.app_id || src.lifecycle_status !== 'ready' || !access.safe(src)) return null;
         objects[src.id] = src;
     }
-    return !!await sourcesRefused(req, maker, objects);
+    return ownerRefused(sound, objects) ? null : { sound, objects };
+}
+
+/**
+ * May this object's bytes be served to the holder of a signed link (GET /o/:id)? Every object but a sound's render may;
+ * a render only while renderSources allows it, so a link handed out before a source was made private, hidden,
+ * quarantined or deleted stops at once, not when it expires.
+ */
+async function renderServable(obj) {
+    if (!require('../jobs/derive').isSoundRender(obj)) return true;
+    return !!await renderSources(obj);
+}
+
+/**
+ * The playback render of the sound's head as its sources are now, started when nobody has asked for it yet: a source
+ * re-cut or given new bytes since the sound was made is another render key, with no cache row and no job. Charged to the
+ * maker under their lock, as any render (two listeners at once start one job). A render that failed or was cancelled is
+ * not started again from here (a listener would spend the maker's day on it): the maker asks again by a download.
+ * → { started, refusal }: refusal is the SoundError/JobError that kept it from starting (the day used up, a full queue).
+ */
+async function ensurePlayback(sound) {
+    if (sound.status !== 'active') return { started: false, refusal: null };
+    const recipe = await headRecipe(sound);
+    const { objects, generations, unavailable } = await jobs.loadSources(sound.app_id, recipe);
+    if (unavailable.length || ownerRefused(sound, objects)) return { started: false, refusal: null };
+    const key = recipes.renderKey(recipe, generations, recipes.PLAYBACK_FORMAT);
+    const allOwn = Object.values(objects).every((o) => ownsObject(ownerOf(sound), o));
+    try {
+        const out = await db.getDb().tx(async () => {
+            await db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [makerLock(sound.app_id, sound.owner_subject)]);
+            const row = await db.get('SELECT * FROM media_sound_renders WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?',
+                [sound.app_id, sound.owner_subject, key, recipes.PLAYBACK_FORMAT]);
+            if (row) {
+                const obj = row.object_id ? await model.getObject(row.object_id) : null;
+                if (obj && obj.lifecycle_status === 'ready') return { started: false };
+                const job = row.job_id ? await queue.get(row.job_id) : null;
+                // Running, or failed: nothing to start. A render whose job finished and whose object is gone (or whose job
+                // was pruned) is made again.
+                if (job && (queue.ACTIVE.includes(job.status) || ['failed', 'cancelled'].includes(job.status))) return { started: false };
+            }
+            const r = await jobs.ensureRender({ appId: sound.app_id, owner: sound.owner_subject, ownerUserId: sound.owner_user_id, soundId: sound.id,
+                version: sound.head_version, recipe, key, format: recipes.PLAYBACK_FORMAT, createdBy: sound.owner_subject,
+                charge: () => checkDaily(sound.app_id, sound.owner_subject, recipes.timeline(recipe).duration_ms, allOwn) });
+            return { started: !r.deduped };
+        });
+        if (out.started) require('../jobs/worker').kick();
+        return { started: out.started, refusal: null };
+    } catch (err) {
+        if (err instanceof recipes.SoundError || err instanceof queue.JobError) return { started: false, refusal: err };
+        throw err;
+    }
+}
+
+/** view() once the playback render of the sound as it is now is made or being made (ensurePlayback). */
+async function viewNow(sound) {
+    const { refusal } = await ensurePlayback(sound);
+    return await view(sound, { refusal });
 }
 
 async function loadSound(req, res, maker) {
@@ -291,7 +381,7 @@ router.post('/', transform, limits('media.sound.create', QUEUE), async (req, res
                 charge: () => checkDaily(req.appId, maker.owner, durationMs, allOwn) });
             return { sound: await db.get('SELECT * FROM media_sounds WHERE id = ?', [id]), deduped: r.deduped };
         });
-        if (out.replayed) return res.set('Idempotent-Replayed', 'true').status(200).json({ sound: await view(out.sound) });
+        if (out.replayed) return res.set('Idempotent-Replayed', 'true').status(200).json({ sound: await viewNow(out.sound) });
         require('../jobs/worker').kick();
         res.status(202).json({ sound: await view(out.sound), deduped: !!out.deduped });
     } catch (err) { sendError(res, err); }
@@ -302,7 +392,7 @@ router.get('/:snd', read, limits('media.sound.read'), async (req, res) => {
         const maker = makerOf(req);
         if (!maker) return problem(res, 400, 'media.sound.invalid', 'X-OV-Subject must be a user subject');
         const sound = await loadSound(req, res, maker);
-        if (sound) res.json({ sound: await view(sound) });
+        if (sound) res.json({ sound: await viewNow(sound) });
     } catch (err) { sendError(res, err); }
 });
 
@@ -317,7 +407,7 @@ router.get('/:snd/download', transform, limits('media.sound.download', QUEUE), a
         if (sound.status !== 'active') return problem(res, 404, 'media.sound.not_found', 'No such sound');
         const recipe = await headRecipe(sound);
         const { objects, generations, unavailable } = await jobs.loadSources(sound.app_id, recipe);
-        if (unavailable.length || await sourcesRefused(req, maker, objects)) return problem(res, 404, 'media.sound.not_found', 'No such sound');
+        if (unavailable.length || ownerRefused(sound, objects) || await sourcesRefused(req, maker, objects)) return problem(res, 404, 'media.sound.not_found', 'No such sound');
         const key = recipes.renderKey(recipe, generations, format);
         const allOwn = Object.values(objects).every((o) => ownsObject(maker, o));
         const out = await db.getDb().tx(async () => {
@@ -340,24 +430,56 @@ router.get('/:snd/download', transform, limits('media.sound.download', QUEUE), a
 // ── Public: the playback render, for anyone who may hear it ──
 
 const publicRouter = express.Router();
+
+/**
+ * Who hears this sound now: the principal (anonymous, a person, a service) when the sound is active, not in a sandbox,
+ * not private to someone else, and every source of its head may be read by them (access.allow: ready, not hidden or
+ * held, not private to someone else) → principal, or null for the same 404 as a missing id.
+ */
+async function hearer(req, sound) {
+    if (!sound || sound.status !== 'active' || await db.isSandboxTenant(sound.app_id)) return null;
+    let principal;
+    try { principal = await access.authenticate(req); } catch { return null; }
+    const maker = principal.type === 'user' && principal.subject === sound.owner_subject;
+    if (sound.visibility === 'private' && !maker) return null;
+    const recipe = await headRecipe(sound);
+    for (const src of new Set(recipe.parts.map((p) => p.src))) {
+        const obj = await model.getObject(src);
+        if (!obj || obj.app_id !== sound.app_id || !await access.allow({ object: obj, principal })) return null;
+    }
+    return principal;
+}
+const publicSound = async (req) => {
+    const id = String(req.params.snd || '');
+    return SOUND_ID.test(id) ? await db.get('SELECT * FROM media_sounds WHERE id = ?', [id]) : null;
+};
+
 publicRouter.get('/s/:snd/audio', limits('media.sound.audio', { minute: 120, hour: 2400 }), async (req, res) => {
     if (require('../drill').refuseBytes(res)) return;
     const missing = () => res.status(404).set('Cache-Control', 'private, no-store').json({ error: 'Not found' });
     try {
-        const id = String(req.params.snd || '');
-        const sound = SOUND_ID.test(id) ? await db.get('SELECT * FROM media_sounds WHERE id = ?', [id]) : null;
-        if (!sound || sound.status !== 'active' || await db.isSandboxTenant(sound.app_id)) return missing();
-        let principal;
-        try { principal = await access.authenticate(req); } catch { return missing(); }
-        const maker = principal.type === 'user' && principal.subject === sound.owner_subject;
-        if (sound.visibility === 'private' && !maker) return missing();
-        const recipe = await headRecipe(sound);
-        for (const src of new Set(recipe.parts.map((p) => p.src))) {
-            const obj = await model.getObject(src);
-            if (!obj || obj.app_id !== sound.app_id || !await access.allow({ object: obj, principal })) return missing();
+        const sound = await publicSound(req);
+        if (!await hearer(req, sound)) return missing();
+        let { key, object } = await playback(sound);
+        if (!object) {
+            // No render of the sound as it is now: start it (a source re-cut since), or say why it cannot be.
+            const { refusal } = await ensurePlayback(sound);
+            ({ key, object } = await playback(sound));
+            if (!object && refusal) {
+                return res.status(503).set('Retry-After', String(refusal.retryAfterS || 60)).set('Cache-Control', 'no-store')
+                    .json({ error: 'The sound cannot be made now', code: refusal.code });
+            }
+            if (!object) {
+                const row = key ? await db.get('SELECT job_id FROM media_sound_renders WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?',
+                    [sound.app_id, sound.owner_subject, key, recipes.PLAYBACK_FORMAT]) : null;
+                const job = row && row.job_id ? await queue.get(row.job_id) : null;
+                if (!job || !queue.ACTIVE.includes(job.status)) {
+                    // Failed (or its sources not ready): asking again in 5 s changes nothing, so no Retry-After.
+                    return res.status(503).set('Cache-Control', 'no-store').json({ error: 'The sound could not be made', code: 'media.sound.failed' });
+                }
+                return res.status(503).set('Retry-After', '5').set('Cache-Control', 'no-store').json({ error: 'The sound is still being made', code: 'media.sound.rendering' });
+            }
         }
-        const { key, object } = await playback(sound);
-        if (!object) return res.status(503).set('Retry-After', '5').set('Cache-Control', 'no-store').json({ error: 'The sound is still being made', code: 'media.sound.rendering' });
         await db.run('UPDATE media_sound_renders SET last_read_at = ov_now() WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?',
             [sound.app_id, sound.owner_subject, key, recipes.PLAYBACK_FORMAT]);
         res.set('Cache-Control', 'private, no-store').redirect(302, signing.signedDownloadUrl(object.id, 300).url);
@@ -367,7 +489,37 @@ publicRouter.get('/s/:snd/audio', limits('media.sound.audio', { minute: 120, hou
     }
 });
 
+const clock = (ms) => { const s = Math.round(ms / 100) / 10; return `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, '0')}`; };
+
+/** The page the sound's `url` names: its player and its cuts, for whoever may hear it (the same check as its audio). */
+publicRouter.get('/s/:snd', limits('media.sound.page', { minute: 120, hour: 2400 }), async (req, res) => {
+    const missing = () => res.status(404).set('Cache-Control', 'private, no-store').type('html').send(require('../public/not-found-page').renderNotFound());
+    try {
+        const sound = await publicSound(req);
+        if (!await hearer(req, sound)) return missing();
+        const { duration_ms: durationMs, cuts, moments } = recipes.timeline(await headRecipe(sound));
+        const pageFrame = require('../public/page-frame');
+        const { esc } = pageFrame;
+        const title = sound.title || 'A sound';
+        const cutItems = cuts.map((c) => `<li>${esc(clock(c.at_ms))}: ${esc(c.kind === 'gap' ? 'a gap' : c.kind === 'crossfade' ? 'a crossfade' : 'a cut')}</li>`).join('');
+        res.set('Cache-Control', 'private, no-store').type('html').send(pageFrame.page({
+            seo: { title: `${title} — ${pageFrame.SITE_NAME}`, description: `A sound made from ${moments.length} moment${moments.length === 1 ? '' : 's'}`,
+                canonical: `${config.publicUrl}/s/${sound.id}`, robots: sound.visibility === 'public' ? 'index, follow' : 'noindex, nofollow', ogType: 'music.song' },
+            body: `
+  <h1>${esc(title)}</h1>
+  <audio controls preload="none" src="${esc(`${config.publicUrl}/s/${sound.id}/audio`)}"></audio>
+  <p class="note">${esc(clock(durationMs))} long, made on OpenVibe from ${moments.length} moment${moments.length === 1 ? '' : 's'}.</p>
+  ${cuts.length ? `<h2>Cuts</h2><ul>${cutItems}</ul>` : '<p class="note">One moment, no cuts.</p>'}`,
+            footer: { variant: 'compact' },
+        }));
+    } catch (err) {
+        console.error('[Sounds] page:', err.message);
+        missing();
+    }
+});
+
 module.exports = router;
 module.exports.publicRouter = publicRouter;
 module.exports.view = view;
 module.exports.renderRefused = renderRefused;
+module.exports.renderServable = renderServable;

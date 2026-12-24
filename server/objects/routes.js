@@ -1265,6 +1265,9 @@ publicRouter.get('/:id', async (req, res) => {
         if ((obj.visibility === 'private' || sandbox) && !signed && !operator) return res.status(404).json({ error: 'Not found' });
         if (obj.lifecycle_status === 'deleted') return res.status(410).json({ error: 'Gone' });
         if (obj.lifecycle_status !== 'ready') return res.status(404).json({ error: 'Not found' });
+        // A sound's render is served only while its sources may still be quoted, checked on every read: a link signed
+        // before a source was made private, hidden, quarantined or deleted stops now, not when it expires.
+        if (!await require('../sounds/routes').renderServable(obj)) return res.status(404).json({ error: 'Not found' });
 
         const mime = obj.mime_type || 'application/octet-stream';
         const md = model.parseJson(obj.metadata, {});
