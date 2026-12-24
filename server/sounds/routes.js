@@ -140,6 +140,8 @@ async function view(sound) {
     };
 }
 
+const makerLock = (appId, owner) => `media.sounds:${appId}:${owner}`;
+
 const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 /** The first job id (mjob_<ULID>) that can have been made at or after this time: its ULID's 10 time characters. */
 function firstJobIdAt(ms) {
@@ -156,6 +158,9 @@ function firstJobIdAt(ms) {
  * nothing. Called by ensureRender just before it starts a job, inside the caller's transaction.
  */
 async function checkDaily(appId, owner, addMs, allOwn) {
+    // The maker's lock (the one a create takes): two requests at once, a create and a download or two downloads, would
+    // both read the same allowance left and both start a render.
+    await db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [makerLock(appId, owner)]);
     const now = new Date();
     const midnightMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
     const used = Number((await db.get(`SELECT COALESCE(SUM(r.duration_ms), 0) AS n FROM media_jobs j
@@ -190,6 +195,53 @@ async function sourcesRefused(req, maker, objects) {
     return null;
 }
 
+/**
+ * The recipe's sources as this caller may quote them now → { objects, generations, effective, allOwn }, or a SoundError
+ * (a missing or refused source, or a sound too long for someone else's sources). Asked before the create's transaction
+ * for a quick answer, and again inside it with the source rows locked (FOR SHARE) before anything is stored: a source
+ * made private, hidden or deleted in between is seen there, or its change waits for the sound's inputs to commit and
+ * then lowers or deletes the sound through trigger 0052.
+ */
+async function quote(req, maker, recipe, visibility, { lock = false } = {}) {
+    if (lock) {
+        const srcs = [...new Set(recipe.parts.map((p) => p.src))].sort();
+        await db.all(`SELECT id FROM media_objects WHERE id IN (${srcs.map(() => '?').join(', ')}) ORDER BY id FOR SHARE`, srcs);
+    }
+    const { objects, generations, unavailable } = await jobs.loadSources(req.appId, recipe);
+    if (unavailable.length) throw new recipes.SoundError(404, 'media.object.not_found', `No such object in this namespace: ${unavailable[0]}`);
+    const refused = await sourcesRefused(req, maker, objects);
+    if (refused) throw new recipes.SoundError(refused.status, refused.code, refused.detail);
+    let effective = visibility;
+    for (const obj of Object.values(objects)) {
+        if (VISIBILITY_RANK[obj.visibility] < VISIBILITY_RANK[effective]) effective = obj.visibility;
+    }
+    const allOwn = Object.values(objects).every((o) => ownsObject(maker, o));
+    if (recipes.timeline(recipe).duration_ms > recipes.MAX_OUTPUT_MS && !allOwn) {
+        throw new recipes.SoundError(422, 'media.sound.too_long', `A sound is at most ${recipes.MAX_OUTPUT_MS / 60000} minutes, or 4 hours when every source is your own`);
+    }
+    return { objects, generations, effective, allOwn };
+}
+
+/**
+ * Is this object a sound's render that the caller may not be handed now (GET /api/v2/:app/objects/:id/download)? The
+ * same check as the sounds download: every source it was rendered from is ready and may still be quoted by the caller.
+ * A render with no source left to check is refused. → boolean; a failed lookup throws (never read as allowed).
+ */
+async function renderRefused(req, obj) {
+    if (!require('../jobs/derive').isSoundRender(obj)) return false;
+    const maker = makerOf(req);
+    if (!maker) return true;
+    const rels = await db.all("SELECT to_object_id FROM media_relationships WHERE from_object_id = ? AND relation = 'derived_from'", [obj.id]);
+    if (!rels.length) return true;
+    const objects = {};
+    for (const r of rels) {
+        const src = await model.getObject(r.to_object_id);
+        if (!src || src.app_id !== obj.app_id || src.lifecycle_status !== 'ready') return true;
+        objects[src.id] = src;
+    }
+    return !!await sourcesRefused(req, maker, objects);
+}
+
 async function loadSound(req, res, maker) {
     const id = String(req.params.snd || '');
     const sound = SOUND_ID.test(id) ? await db.get('SELECT * FROM media_sounds WHERE id = ? AND app_id = ?', [id, req.appId]) : null;
@@ -211,28 +263,19 @@ router.post('/', transform, limits('media.sound.create', QUEUE), async (req, res
         const visibility = b.visibility == null ? 'private' : String(b.visibility);
         if (!(visibility in VISIBILITY_RANK)) return problem(res, 400, 'media.sound.invalid', 'visibility is public, unlisted or private');
         const recipe = recipes.validate(b.recipe);
-        const { objects, generations, unavailable } = await jobs.loadSources(req.appId, recipe);
-        if (unavailable.length) return problem(res, 404, 'media.object.not_found', `No such object in this namespace: ${unavailable[0]}`);
-        const refused = await sourcesRefused(req, maker, objects);
-        if (refused) return problem(res, refused.status, refused.code, refused.detail);
-        let effective = visibility;
-        for (const obj of Object.values(objects)) {
-            if (VISIBILITY_RANK[obj.visibility] < VISIBILITY_RANK[effective]) effective = obj.visibility;
-        }
-        const allOwn = Object.values(objects).every((o) => ownsObject(maker, o));
+        await quote(req, maker, recipe, visibility);
         const { duration_ms: durationMs } = recipes.timeline(recipe);
-        if (durationMs > recipes.MAX_OUTPUT_MS && !allOwn) {
-            return problem(res, 422, 'media.sound.too_long', `A sound is at most ${recipes.MAX_OUTPUT_MS / 60000} minutes, or 4 hours when every source is your own`);
-        }
-        const renderKey = recipes.renderKey(recipe, generations, recipes.PLAYBACK_FORMAT);
         const hash = recipes.bodyHash({ title, visibility, recipe });
         const out = await db.getDb().tx(async () => {
-            await db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`media.sounds:${req.appId}:${maker.owner}`]);
+            await db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [makerLock(req.appId, maker.owner)]);
             const prior = await db.get('SELECT * FROM media_sounds WHERE app_id = ? AND owner_subject = ? AND idempotency_key = ?', [req.appId, maker.owner, String(key)]);
             if (prior) {
                 if (prior.request_hash !== hash) throw new recipes.SoundError(409, 'media.sound.idempotency_conflict', 'This Idempotency-Key was used for a different sound');
                 return { sound: prior, replayed: true };
             }
+            // The sources again, as they are now and locked until the inputs below are stored.
+            const { objects, generations, effective, allOwn } = await quote(req, maker, recipe, visibility, { lock: true });
+            const renderKey = recipes.renderKey(recipe, generations, recipes.PLAYBACK_FORMAT);
             const id = `snd_${ids.ulid()}`;
             await db.run(`INSERT INTO media_sounds (id, app_id, namespace, owner_subject, owner_user_id, title, visibility, idempotency_key, request_hash)
                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -327,3 +370,4 @@ publicRouter.get('/s/:snd/audio', limits('media.sound.audio', { minute: 120, hou
 module.exports = router;
 module.exports.publicRouter = publicRouter;
 module.exports.view = view;
+module.exports.renderRefused = renderRefused;

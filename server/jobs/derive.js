@@ -34,8 +34,19 @@ const MB = 1024 * 1024;
 const MAX_PARTS = 1000;
 const MEDIA_KINDS = ['vod', 'clip'];
 
+/**
+ * A sound's render (jobs/sound-render.js, docs/sounds.md). It is no media object for anything derived here: its other
+ * formats come from the sounds API, which checks every source again first, so no copy, timeline or sound made from it
+ * outlives that check.
+ */
+function isSoundRender(obj) {
+    if (!obj || obj.kind !== 'asset') return false;
+    const md = obj.metadata && typeof obj.metadata === 'object' ? obj.metadata : model.parseJson(obj.metadata, {});
+    return !!(md && md.sound_id && md.render_key);
+}
+
 function isMediaObject(obj) {
-    return !!obj && (MEDIA_KINDS.includes(obj.kind) || /^(video|audio)\//.test(String(obj.mime_type || '')));
+    return !!obj && !isSoundRender(obj) && (MEDIA_KINDS.includes(obj.kind) || /^(video|audio)\//.test(String(obj.mime_type || '')));
 }
 
 function extFor(obj, sourcePath) {
@@ -402,7 +413,7 @@ async function runRemux(job, ctx) {
 module.exports = {
     split: { lane: 'heavy', maxAttempts: 3, timeoutMs: 6 * 3600 * 1000, needsObject: true, validate: validateSplit, run: runSplit },
     remux: { lane: 'heavy', maxAttempts: 3, timeoutMs: 3 * 3600 * 1000, needsObject: true, validate: validateRemux, run: runRemux },
-    resolveSource, fileVersion, isMediaObject, extFor,
+    resolveSource, fileVersion, isMediaObject, isSoundRender, extFor,
     // for the preview jobs (previews.js)
     loadSource, adopt, ffmpeg, inputArgs, probeDuration, workDir, cleanupWork, sweepWork, existing, checkRoom,
     // and object.cmaf (cmaf.js)

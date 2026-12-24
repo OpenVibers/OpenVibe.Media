@@ -42,6 +42,10 @@ graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/route
 - A render is a private `asset` object of the maker, with a `derived_from` relationship and a `media_variants` row
   (`snd-<key16>-<format>`) for **every** source. Migration 0013's trigger therefore deletes it when any source is
   deleted; restoring brings it back only once every source is ready again (`objects/model.js` `restore()`).
+- A render is handed out only while its sources may still be quoted, also through the objects API
+  (`GET /api/v2/:app/objects/:id/download` answers 404 as the sounds download does), and nothing is made from it: it
+  is no source of an MP4 copy, a timeline, another job or another sound (`derive.isSoundRender`), so no copy outlives
+  that check. Its other formats come from the sounds download.
 - The job runs in its own `sound` lane (`MEDIA_JOBS_SOUND_CONCURRENCY`, default 1), which keeps running while a
   stream records.
 
@@ -76,7 +80,8 @@ sound (`422 media.sound.subject_unknown`), and a lookup that fails is `503 media
 | `GET /s/:snd/audio` | `302` to a short signed URL of the playback render, rechecked on every read; `404` for anyone who may not hear it. |
 
 **Who may hear a sound.** A sound is never more visible than its least visible source: it is created at most as
-visible as each source, and lowering a source lowers every sound that quotes it (raising never raises it). On every
+visible as each source (read again with the source rows locked just before the sound is stored, so a source made
+private, hidden or deleted meanwhile is seen, or its change waits and then lowers or deletes the sound), and lowering a source lowers every sound that quotes it (raising never raises it). On every
 read of `/s/:snd/audio` each source is checked again for that viewer, and any failure answers 404, the same as a
 missing id. Sandbox tenants have no public URL (`url`/`audio_url` are null) and `/s/` answers 404.
 
@@ -93,7 +98,7 @@ render that finished just before is erased with them.
 
 | Thing | Limit | Past it |
 |---|---|---|
-| Rendered audio | 4 h per maker per day; 12 h when every source is their own. Every render job started counts, also one asked for again after its job failed or was cancelled; a cached render or a running job that answers costs nothing | `429 media.sound.daily_limit` with `Retry-After` to the next UTC midnight |
+| Rendered audio | 4 h per maker per day; 12 h when every source is their own, counted under the maker's lock on every path that starts a render (two requests at once do not both pass). Every render job started counts, also one asked for again after its job failed or was cancelled; a cached render or a running job that answers costs nothing | `429 media.sound.daily_limit` with `Retry-After` to the next UTC midnight |
 | Requests | 10 a minute, 200 an hour (as the jobs API) | `429 rate_limited` |
 | Active `sound` jobs | 50 per tenant (the queue's cap) | `429 media.job.too_many` |
 | Storage | renders count in the namespace quota | the job fails `quota_exceeded` |

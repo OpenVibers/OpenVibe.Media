@@ -58,9 +58,9 @@ const { spawnSync } = require('child_process');
     const hasFfmpeg = spawnSync('ffmpeg', ['-version']).status === 0 && spawnSync('ffprobe', ['-version']).status === 0;
     if (!hasFfmpeg) { console.log('sound render: skipped (ffmpeg not found)'); fs.rmSync(tmp, { recursive: true, force: true }); return; }
 
-    // The Network stand-in: tokens, and identity_legacy_map for Live's users 5, 6 and 7 (8 has no account). `network.down`
+    // The Network stand-in: tokens, and identity_legacy_map for Live's users 5, 6, 7 and 9 (8 has no account). `network.down`
     // makes resolve-batch fail; `network.asked` counts its calls.
-    const SUBJECTS = { 5: 'usr_01JFS500000000000000000005', 6: 'usr_01JFS600000000000000000006', 7: 'usr_01JFS700000000000000000007' };
+    const SUBJECTS = { 5: 'usr_01JFS500000000000000000005', 6: 'usr_01JFS600000000000000000006', 7: 'usr_01JFS700000000000000000007', 9: 'usr_01JFS900000000000000000009' };
     const network = { down: false, asked: 0 };
     const stub = http.createServer((req, res) => {
         let raw = '';
@@ -98,6 +98,7 @@ const { spawnSync } = require('child_process');
     const app = express();
     app.use(express.json());
     app.use('/api/v2/:app/sounds', require('../server/sounds/routes'));
+    app.use('/api/v2/:app/objects', require('../server/objects/routes'));
     app.use('/o', require('../server/objects/routes').publicRouter);
     app.use(require('../server/sounds/routes').publicRouter);
     const server = http.createServer(app);
@@ -223,6 +224,22 @@ const { spawnSync } = require('child_process');
     await db.run("UPDATE media_objects SET review_status = NULL WHERE id = ?", [bobs]);
     assert.strictEqual((await qdl()).status, 302, 'made public and visible again, it downloads again');
 
+    // ── The render is also an object of its maker: the objects API rechecks its sources the same way, and nothing is
+    // made from a render (no MP4 copy, no timeline, no sound quoting it), so no copy outlives that recheck ──
+    const quotedRender = (await waitSound(quoted.body.sound.id)).media_id;
+    const objDl = (q = '') => call('GET', `/api/v2/live/objects/${quotedRender}/download${q}`);
+    assert.strictEqual((await objDl()).status, 200, 'while its source may be quoted, the maker downloads the render object');
+    await db.run("UPDATE media_objects SET visibility = 'private' WHERE id = ?", [bobs]);
+    assert.deepStrictEqual([(await objDl()).status, (await objDl()).body.code, (await objDl('?format=mp4')).status], [404, 'media.object.not_found', 404],
+        "once its source is private to someone else, the objects API does not hand the render out either");
+    await db.run("UPDATE media_objects SET visibility = 'public', review_status = 'hidden' WHERE id = ?", [bobs]);
+    assert.strictEqual((await objDl()).status, 404, 'nor once the source is hidden');
+    await db.run("UPDATE media_objects SET review_status = NULL WHERE id = ?", [bobs]);
+    assert.strictEqual((await objDl()).status, 200, 'visible again, it downloads again');
+    assert.strictEqual((await objDl('?format=mp4')).status, 400, 'a render is no source of an MP4 copy (its formats come from the sounds API)');
+    const ofRender = await call('POST', '/api/v2/live/sounds', { key: 'of-render', body: { recipe: { v: 1, parts: [{ src: quotedRender, from_ms: 0, to_ms: 2000 }] } } });
+    assert.deepStrictEqual([ofRender.status, ofRender.body.code], [404, 'media.object.not_found'], "a sound quotes recordings, not another sound's render");
+
     // ── Deleting any source deletes the renders and the sounds; restoring brings them back once every source is ready ──
     const st = async (id) => (await model.getObject(id)).lifecycle_status;
     const soundStatus = async (id) => (await db.get('SELECT status FROM media_sounds WHERE id = ?', [id])).status;
@@ -275,6 +292,42 @@ const { spawnSync } = require('child_process');
     assert.strictEqual((await db.all("SELECT id FROM media_jobs WHERE job_type = 'sound.render' AND owner_user_id = 7")).length, 3, 'three jobs, no fourth');
 
     worker.stop();
+    // ── A source changed between the check and the write is read again under a lock before the sound is stored ──
+    const soundsJobs = require('../server/jobs/sound-render');
+    const realLoad = soundsJobs.loadSources;
+    const racing = async (change, key, recipeOf) => {
+        let first = true;
+        soundsJobs.loadSources = async (...a) => { const r = await realLoad(...a); if (first) { first = false; await change(); } return r; };
+        try { return await call('POST', '/api/v2/live/sounds', { user: 9, key, body: { visibility: 'public', recipe: recipeOf } }); } finally { soundsJobs.loadSources = realLoad; }
+    };
+    const countSounds = async () => (await db.all('SELECT id FROM media_sounds')).length;
+    let before = await countSounds();
+    const madePrivate = await racing(() => db.run("UPDATE media_objects SET visibility = 'private' WHERE id = ?", [bobs]), 'race-private', { v: 1, parts: [{ src: bobs, from_ms: 0, to_ms: 2000 }] });
+    assert.deepStrictEqual([madePrivate.status, madePrivate.body.code, await countSounds()], [404, 'media.object.not_found', before],
+        "a source its owner made private while the request was checked is not quoted: else the sound stays public once it is raised again");
+    await db.run("UPDATE media_objects SET visibility = 'public' WHERE id = ?", [bobs]);
+    const doomed = await mk('doomed.m4a', ['-f', 'lavfi', '-i', 'sine=frequency=220:duration=3', '-c:a', 'aac'], 'live', 'unlisted', 9);
+    before = await countSounds();
+    const madeGone = await racing(async () => model.softDelete(await model.getObject(doomed)), 'race-deleted', { v: 1, parts: [{ src: doomed, from_ms: 0, to_ms: 2000 }] });
+    assert.deepStrictEqual([madeGone.status, await countSounds()], [404, before], 'nor a source deleted meanwhile: the sound would stay active over it');
+    const ownSrc = await mk('own.m4a', ['-f', 'lavfi', '-i', 'sine=frequency=660:duration=3', '-c:a', 'aac'], 'live', 'unlisted', 9);
+    const madeOwnPrivate = await racing(() => db.run("UPDATE media_objects SET visibility = 'private' WHERE id = ?", [ownSrc]), 'race-own', { v: 1, parts: [{ src: ownSrc, from_ms: 0, to_ms: 2000 }] });
+    assert.strictEqual(madeOwnPrivate.status, 202, JSON.stringify(madeOwnPrivate.body));
+    assert.deepStrictEqual([madeOwnPrivate.status, madeOwnPrivate.body.sound.visibility], [202, 'private'], 'the maker\'s own source made private meanwhile: the sound is private');
+
+    // ── The daily allowance is counted under the maker's lock on every path that starts a render (create and download),
+    // so two requests at once cannot both pass on the same remaining allowance ──
+    const realEnqueue = queue.enqueue;
+    let lockedAt = null;
+    queue.enqueue = async (o) => {
+        lockedAt = Number((await db.get(`SELECT count(*) AS n FROM pg_locks WHERE locktype = 'advisory' AND granted
+            AND objid = (hashtext(?)::bigint & 4294967295)::oid`, [`media.sounds:live:${SUBJECTS[5]}`])).n);
+        return realEnqueue(o);
+    };
+    let flac;
+    try { flac = await qdl('flac'); } finally { queue.enqueue = realEnqueue; }
+    assert.strictEqual(flac.status, 202, JSON.stringify(flac.body));
+    assert.strictEqual(lockedAt, 1, 'a download that starts a render holds the lock a create of the same maker takes');
     // ── A sound erased while its render runs (its maker's account deleted) keeps no render object and no file ──
     const gone = await call('POST', '/api/v2/live/sounds', { key: 'gone-1', body: { recipe: { v: 1, parts: [{ src: tone, from_ms: 0, to_ms: 1500 }] } } });
     assert.strictEqual(gone.status, 202, JSON.stringify(gone.body));

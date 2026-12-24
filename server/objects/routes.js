@@ -901,6 +901,13 @@ router.get('/:id/download', read, limits('media.object.download'), async (req, r
     if (obj.lifecycle_status === 'deleted') return problem(res, 410, 'media.object.deleted', 'Object was deleted');
     if (obj.lifecycle_status !== 'ready') return problem(res, 409, 'media.object.not_ready', `Object is ${obj.lifecycle_status}`);
     if (obj.review_status === 'pending' || obj.review_category === 'minor_sexual') return problem(res, 404, 'media.object.not_found', 'No such object');
+    // A sound's render is handed out only while its sources may still be quoted, as by the sounds API's own download.
+    try {
+        if (await require('../sounds/routes').renderRefused(req, obj)) return problem(res, 404, 'media.object.not_found', 'No such object');
+    } catch (err) {
+        console.error('[Objects] sound render check:', err.message);
+        return problem(res, 503, 'media.object.unavailable', 'The object cannot be checked now; ask again');
+    }
     res.set('Cache-Control', cache.htmlHeaders({ private: true }));
     if (req.query.format === 'mp4') return await downloadMp4(req, res, obj);
     const json = req.query.format === 'json';
