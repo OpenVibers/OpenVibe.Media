@@ -541,7 +541,7 @@ Cache-Control, nosniff and noindex, and no B2 header. VOD bytes carry no CORS he
   copy. A copy whose only provider is unhealthy is still served as the last resort (`reason: last-resort`): an outage
   never makes a one-copy object vanish, and a corrupt, missing or unverified copy is never served at all. A second CDN
   path is F5's (Bunny needs an account).
-- **Sizing:** one disk with recordings: `max_size=5g`, `min_free=20g` (the recording guardian warns at 15 GB), `inactive=24h`.
+- **Sizing:** one disk with recordings: `max_size=60g`, `min_free=40g` (the recording guardian warns at 15 GB), slices kept 30 days (`inactive=30d`).
 - **Purge:** deleting a shielded object refreshes each of its slices (four at a time) through a loopback-only listener
   (`127.0.0.1:8479`, `allow 127.0.0.1; deny all`, `proxy_cache_bypass`), so the provider's 404 replaces the cached bytes
   at once. Overwriting a shielded key (a repair re-upload, or a re-upload within ten minutes of a delete) refreshes it

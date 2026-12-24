@@ -217,7 +217,20 @@ const crypto = require('crypto');
         r = await call('POST', '/api/v2/live/jobs', asUser(77), jobBody(pub5));
         assert.strictEqual(r.status, 403, `nor on user 5's public object (${r.text})`);
         await same(['POST', '/api/v2/games/jobs', key('games-key'), jobBody(priv5)], ['POST', '/api/v2/games/jobs', key('games-key'), jobBody(UNKNOWN)], 'games cannot start a job on live\'s object');
+        // The item named by params alone (no object_id) is checked the same way: user 77 cannot replace user 5's card.
+        const byParams = (kind, id) => ({ type: 'thumbnail.regenerate', params: { kind, id } });
+        for (const [kind, id] of [['vod', privVod], ['clip', privClip]]) {
+            await same(['POST', '/api/v2/live/jobs', asUser(77), byParams(kind, id)], ['POST', '/api/v2/live/jobs', asUser(77), jobBody(UNKNOWN)], `user 77 cannot regenerate user 5's private ${kind} by its id`);
+        }
+        for (const [kind, id] of [['vod', pubVod], ['clip', pubClip]]) {
+            r = await call('POST', '/api/v2/live/jobs', asUser(77), byParams(kind, id));
+            assert.deepStrictEqual([r.status, r.json && r.json.code], [403, 'media.object.forbidden'], `nor user 5's public ${kind} by its id (${r.text})`);
+        }
         assert.deepStrictEqual(await v2State(), before, 'no object, hold, upload session or job changed');
+        // The owner still may, and the job names the item's object.
+        r = await call('POST', '/api/v2/live/jobs', asUser(5), byParams('vod', privVod));
+        assert.strictEqual(r.status, 202, r.text);
+        assert.strictEqual(r.json.job.object_id, (await raw.prepare('SELECT object_id FROM vods WHERE id = ?').get(privVod)).object_id, 'the job names the VOD\'s object');
         console.log('✅ v2 objects, uploads, multipart, holds, jobs, lists and namespaces: other users, apps, projects and namespaces reach nothing');
 
         // ── v1 ──
@@ -231,7 +244,8 @@ const crypto = require('crypto');
         const v2Before = await v2State();   // the file above is an object too
         const chunk = () => { const f = new FormData(); f.append('chunk', new Blob([Buffer.alloc(32)], { type: 'video/webm' }), 'c.webm'); return f; };
         const VOD_OPS = [['PUT', '', { visibility: 'public', title: 'pwned' }], ['DELETE', ''], ['POST', '/finalize', {}], ['POST', '/complete', {}],
-            ['POST', '/ingest/rtp/stop', {}], ['POST', '/ingest/rtmp', { rtmp_url: 'rtmp://10.0.0.5:1935/live/k' }], ['POST', '/chunks', chunk]];
+            ['POST', '/ingest/rtp/stop', {}], ['POST', '/ingest/rtmp', { rtmp_url: 'rtmp://10.0.0.5:1935/live/k' }],
+            ['POST', '/ingest/mpegts', { url: 'http://10.0.0.5:9710/k/' }], ['POST', '/chunks', chunk]];
         const CLIP_OPS = [['PUT', '', { visibility: 'public', title: 'pwned' }], ['DELETE', ''], ['POST', '/recut', {}]];
         const thumbBody = { image: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ==' };
         const v1 = (kind, tenant, id, [m, rest, b], h) => [m, `/api/v1/${tenant}/${kind}/${id}${rest}`, h, typeof b === 'function' ? b() : b];

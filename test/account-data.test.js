@@ -1,7 +1,7 @@
 'use strict';
 // Account export and deletion → Media (roadmap WS-B task 7, ADR-033): through POST /internal/events (signed),
 // network.account.export_requested sends Media's part to Network (the subject's objects, VODs and clips, no storage or
-// stream keys), and network.account.deleted erases what the subject and its merged-in aliases own: native objects are
+// stream keys; the sounds they made, with every version), and network.account.deleted erases what the subject and its merged-in aliases own: native objects are
 // soft-deleted, VODs, clips and files removed with their bytes, thumbnails marked deleted; held media is kept and counted. Media confirms with counts; a redelivery sends nothing twice, and a failed
 // confirmation is retried without erasing again.
 //   node test/account-data.test.js
@@ -22,7 +22,7 @@ const path = require('path');
     const db = require('../server/db/database').getDb();
     {
         const missing = await uncovered(db, {
-            taskKeyed: ['vods', 'clips', 'files', 'media_attachments'],
+            taskKeyed: ['vods', 'clips', 'files', 'media_attachments', 'media_sound_versions'],
             exempt: {
                 account_data_events: 'the ledger of requests itself: which export and deletion Media applied',
                 assets: 'legacy rows keyed by Live\'s numeric user id, not a Network subject',
@@ -56,7 +56,25 @@ const path = require('path');
     await obj.run('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D6', 'thumbnail', DANA, 'legacy:live:thumb:7');    // thumbnail: marked deleted
     await obj.run('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D7', 'screenshot', DANA, 'legacy:live:paste:abc'); // legacy screenshot object: deleted
     await obj.run('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D8', 'file', XENA, null);                          // someone else's
+    await obj.run('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D9', 'asset', DANA, null);                         // the render of her sound: goes with it
     await db.prepare("INSERT INTO media_holds (object_id, kind, reason) VALUES ('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D3', 'moderation', 'report under review') RETURNING id").run();
+    // Sounds: Dana's quotes Xena's file and has two versions (and a render, D9); Xena's quotes Dana's file and is Xena's.
+    const recipes = require('../server/sounds/recipe');
+    const DANA_SND = 'snd_01J8Z3Q4R5S6T7V8W9X0Y1Z2S1', XENA_SND = 'snd_01J8Z3Q4R5S6T7V8W9X0Y1Z2S2';
+    const sound = async (id, owner, title, versions) => {
+        await db.prepare("INSERT INTO media_sounds (id, app_id, namespace, owner_subject, title, head_version, visibility) VALUES (?, 'live', 'live', ?, ?, ?, 'public')").run(id, owner, title, versions.length);
+        for (const [i, src] of versions.entries()) {
+            const recipe = recipes.validate({ v: 1, parts: [{ src, from_ms: 0, to_ms: 1000 * (i + 1) }] });
+            await db.prepare('INSERT INTO media_sound_versions (sound_id, version, body, body_hash, created_by) VALUES (?, ?, ?, ?, ?)').run(id, i + 1, JSON.stringify(recipe), recipes.bodyHash(recipe), owner);
+            await db.prepare('INSERT INTO media_sound_inputs (sound_id, version, object_id, source_owner_subject, from_ms, to_ms) VALUES (?, ?, ?, ?, 0, ?)').run(id, i + 1, src, src.endsWith('D8') ? XENA : DANA, 1000 * (i + 1));
+        }
+    };
+    await sound(DANA_SND, DANA, 'my remix', ['med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D8', 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D8']);
+    await sound(XENA_SND, XENA, 'her remix', ['med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D1']);
+    await db.prepare("UPDATE media_objects SET metadata = ? WHERE id = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D9'").run(JSON.stringify({ sound_id: DANA_SND }));
+    await db.prepare("INSERT INTO media_variants (object_id, variant_name, derived_object_id, recipe) VALUES ('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D8', 'snd-m4a-1', 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D9', '{}')").run();
+    await db.prepare("INSERT INTO media_sound_renders (app_id, owner_subject, render_key, format, object_id) VALUES ('live', ?, ?, 'm4a', 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D9')").run(DANA, 'a'.repeat(64));
+    await db.prepare("INSERT INTO media_sound_encodes (job_id, app_id, owner_subject, render_key, format, duration_ms) VALUES ('job_dana_1', 'live', ?, ?, 'm4a', 2000)").run(DANA, 'a'.repeat(64));
     const vodFile = path.join(tmp, 'vod7.mp4'); fs.writeFileSync(vodFile, 'x');
     const clipFile = path.join(tmp, 'clip9.mp4'); fs.writeFileSync(clipFile, 'y');
     await db.prepare("INSERT INTO vods (id, app_id, user_id, title, stream_key, storage_key, file_path, object_id) OVERRIDING SYSTEM VALUE VALUES (7, 'live', 20, 'my stream', 'sk_secret', 'b2/secret/key', ?, 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D4') RETURNING id").run(vodFile);
@@ -77,7 +95,9 @@ const path = require('path');
             const part = sent[0].body;
             assert.ok(validate('network.account-export-part@1', part).valid, JSON.stringify(validate('network.account-export-part@1', part).errors));
             const files = Object.fromEntries(part.files.map((f) => [f.name, f.content]));
-            assert.strictEqual(files['objects.json'].length, 6, "the subject's own objects only");
+            assert.strictEqual(files['objects.json'].length, 7, "the subject's own objects only");
+            assert.deepStrictEqual(files['sounds.json'].map((x) => [x.id, x.title, x.versions.map((v) => v.version)]), [[DANA_SND, 'my remix', [2, 1]]], 'her sounds with every version, not Xena\'s');
+            assert.strictEqual(files['sounds.json'][0].versions[0].recipe.parts[0].to_ms, 2000);
             assert.deepStrictEqual(files['vods.json'].map((v) => v.title), ['my stream']);
             assert.ok(!JSON.stringify(part).includes('sk_secret') && !JSON.stringify(part).includes('b2/secret/key'), 'no stream or storage keys');
             assert.strictEqual(await accountData.apply(exp, { send }), 'unchanged');
@@ -88,14 +108,20 @@ const path = require('path');
             failNext = true;
             await assert.rejects(accountData.apply(del, { send }), /confirmation refused: 503/);
             const state = Object.fromEntries((await db.prepare('SELECT id, lifecycle_status AS s FROM media_objects').all()).map((r) => [r.id.slice(-2), r.s]));
-            assert.deepStrictEqual(state, { D1: 'deleted', D2: 'deleted', D3: 'ready', D4: 'deleted', D5: 'deleted', D6: 'deleted', D7: 'deleted', D8: 'ready' });
+            assert.deepStrictEqual(state, { D1: 'deleted', D2: 'deleted', D3: 'ready', D4: 'deleted', D5: 'deleted', D6: 'deleted', D7: 'deleted', D8: 'ready', D9: 'deleted' });
+            assert.deepStrictEqual((await db.prepare('SELECT id FROM media_sounds').all()).map((r) => r.id), [XENA_SND], 'her sound is erased, Xena\'s stays');
+            assert.deepStrictEqual((await db.prepare('SELECT DISTINCT sound_id, created_by FROM media_sound_versions').all()).map((r) => [r.sound_id, r.created_by]), [[XENA_SND, XENA]]);
+            assert.strictEqual((await db.prepare('SELECT COUNT(*) AS n FROM media_sound_inputs WHERE sound_id = ?').get(DANA_SND)).n, 0);
+            assert.strictEqual((await db.prepare('SELECT COUNT(*) AS n FROM media_sound_renders WHERE owner_subject = ?').get(DANA)).n, 0);
+            assert.strictEqual((await db.prepare('SELECT COUNT(*) AS n FROM media_sound_encodes WHERE owner_subject = ?').get(DANA)).n, 0, 'nor the ledger of what she encoded');
+            assert.strictEqual((await db.prepare("SELECT COUNT(*) AS n FROM media_variants WHERE derived_object_id = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D9'").get()).n, 0, 'restoring a source brings no render back');
             assert.ok(!fs.existsSync(vodFile) && !fs.existsSync(clipFile), 'the bytes are gone');
             assert.strictEqual((await db.prepare('SELECT COUNT(*) AS n FROM vods').get()).n + (await db.prepare('SELECT COUNT(*) AS n FROM clips').get()).n, 0);
             assert.strictEqual(await accountData.apply(del, { send }), 'confirmed', 'the retry confirms without erasing again');
             const conf = sent[1];
             assert.strictEqual(conf.path, '/internal/account-deletions/del_01J8Z3Q4R5S6T7V8W9X0Y1Z2G1/confirmations');
             assert.ok(validate('network.account-deletion-confirmation@1', conf.body).valid, JSON.stringify(validate('network.account-deletion-confirmation@1', conf.body).errors));
-            assert.deepStrictEqual(conf.body.erased, { objects: 3, vods: 1, clips: 1, thumbnails: 1 });
+            assert.deepStrictEqual(conf.body.erased, { objects: 3, vods: 1, clips: 1, thumbnails: 1, sounds: 1 });
             assert.deepStrictEqual(conf.body.retained, { held_media: 1 });
             assert.strictEqual(await accountData.apply(del, { send }), 'unchanged');
             assert.strictEqual(sent.length, 2);
