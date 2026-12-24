@@ -184,6 +184,19 @@ const crypto = require('crypto');
         assert.strictEqual(refused.status, 2, 'refused -> exit 2');
         console.log('✅ CLI: dry run by default, JSON artifact written, exit codes');
 
+        // ── The CLI writes what it read from B2 before it exits (server/placement/b2-reads.js) ──
+        // Its first-MiB checks of the B2 copy and the re-warm copy B2 -> R2 count against B2's daily cap; the counts are
+        // in this process's memory, so an exit without a flush would drop them.
+        const reads = require('../server/placement/b2-reads');
+        reads._reset();
+        await db.run('DELETE FROM media_b2_read_days');
+        const exec = await runCli(['--vod', '1', '--execute', '--no-http', '--out', path.join(tmp, 'x.json')]);
+        assert.strictEqual(exec.status, 0, exec.stderr + exec.stdout);
+        const written = Object.fromEntries((await db.all('SELECT purpose, reads, bytes FROM media_b2_read_days')).map((r) => [r.purpose, [Number(r.reads), Number(r.bytes)]]));
+        assert.deepStrictEqual(written, { drill: [2, 2 * 1024 * 1024], move: [1, bytes.length] },
+            'the before check and the from-B2 check (1 MiB each) and the re-warm copy, written before the exit');
+        console.log('✅ CLI: what the drill read from B2 is written before it exits');
+
         media.close();
         s3.close();
         console.log('\nr2 eviction drill: all checks passed');

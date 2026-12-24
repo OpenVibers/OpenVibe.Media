@@ -3,17 +3,21 @@
  *
  * On 12-23 B2's daily cap was reached and nobody could say from what: only reads through the shield were logged. This
  * counts the reads Media makes itself, by the bytes that actually came through their stream: moves between stores and
- * restores to the disk, fetches to cut a clip, rebuilds (seeking, repair), copy checks and the shield's cache refresh.
+ * restores to the disk, fetches to cut a clip, rebuilds (seeking, repair), copy checks, the shield's cache refresh, S3
+ * reads and copies Media fetches to pass on, packed playback read through Media, packing, previews and drills.
  *
  *   add(provider, purpose, bytes, { reads, now })   count bytes read from a provider (only B2 is counted); the day is
  *                                                   the UTC day of `now`, so a flush after midnight keeps it there
  *   meter(provider, purpose, body)                  the same stream, counting each chunk as it passes (one read)
+ *   await readResponse(provider, purpose, res)      a fetch Response's body as a Buffer, each chunk counted as it
+ *                                                   arrives (one read): a body cut halfway throws, what came counted
  *   await flush()                                   add the counts kept in memory to media_b2_read_days (every 30 s and
  *                                                   at stop); on failure they are put back and the error is thrown
  *   await report({ now, days })                     today against the cap, by purpose, and the last `days` days
  *
  * The cap is the storage_tier setting b2DailyReadCapGb (200 GB, decimal like B2's own). Not counted yet: viewers
- * through the shield (nginx fetches those slices), presigned reads handed to ffmpeg or a viewer (`not_counted_yet`).
+ * through the shield (nginx fetches those slices), presigned reads handed to ffmpeg or a viewer, and the small reads
+ * listed in `not_counted_yet`. A script that reads B2 flushes before it exits (scripts/r2-eviction-drill.js).
  */
 'use strict';
 
@@ -26,9 +30,15 @@ const PURPOSES = {
     rebuild: 'Rebuild for seeking or repair',
     verify: 'Copy checks',
     cache_refresh: 'Cache refresh',
+    s3: 'S3 reads and copies',
+    playback: 'Packed playback through Media',
+    pack: 'Packing segments',
+    preview: 'Previews and sprites',
+    drill: 'Drills',
     other: 'Other',
 };
-const NOT_COUNTED_YET = ['Viewers through the shield (cache hit or miss)', 'Crawlers', 'Thumbnails and previews read by ffmpeg', 'Presigned links handed to viewers'];
+const NOT_COUNTED_YET = ['Viewers through the shield (cache hit or miss)', 'Crawlers', 'Presigned links handed to ffmpeg (thumbnails, probes, cuts)',
+    'Presigned links handed to viewers', 'Image orientation backfill and SVG art reads', 'Provider health probes', 'The H15 repair script'];
 const GB = 1e9;
 const DAY_MS = 86400000;
 
@@ -55,6 +65,31 @@ function meter(provider, purpose, body) {
     });
     pipeline(body, counter, () => { /* the consumer sees the error on `counter` */ });
     return counter;
+}
+
+/**
+ * Read a fetch Response's body whole, counting each chunk from B2 as it arrives: a body cut halfway (the provider
+ * dropped it, a timeout, the viewer left) throws, and the bytes that came before are already counted. One read.
+ */
+async function readResponse(provider, purpose, res) {
+    const counted = String(provider || '').toLowerCase() === 'b2';
+    if (counted) add(provider, purpose, 0);
+    const parts = [];
+    let n = 0;
+    if (!res) return Buffer.alloc(0);
+    if (!res.body || typeof res.body[Symbol.asyncIterator] !== 'function') {
+        // No stream to read (an empty answer, or a Response-like with only arrayBuffer()): counted once it is whole.
+        const whole = typeof res.arrayBuffer === 'function' ? Buffer.from(await res.arrayBuffer()) : Buffer.alloc(0);
+        if (counted) add(provider, purpose, whole.length, { reads: 0 });
+        return whole;
+    }
+    for await (const chunk of res.body) {
+        const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        parts.push(b);
+        n += b.length;
+        if (counted) add(provider, purpose, b.length, { reads: 0 });
+    }
+    return Buffer.concat(parts, n);
 }
 
 async function flush() {
@@ -128,4 +163,4 @@ async function report({ now = Date.now(), days = 14 } = {}) {
 
 function _reset() { pending = new Map(); }
 
-module.exports = { add, meter, flush, report, dayOf, PURPOSES, NOT_COUNTED_YET, _reset };
+module.exports = { add, meter, readResponse, flush, report, dayOf, PURPOSES, NOT_COUNTED_YET, _reset };

@@ -49,6 +49,10 @@ const http = require('http');
         AWS_REQUEST_CHECKSUM_CALCULATION: 'WHEN_REQUIRED', AWS_RESPONSE_CHECKSUM_VALIDATION: 'WHEN_REQUIRED',
     });
     delete process.env.MEDIA_SHIELD;
+    // The service migrates at boot and the SDK refuses two migrations with one number: main took 0051.
+    const numbers = fs.readdirSync(path.join(__dirname, '../migrations')).filter((f) => /^\d{4}_.*\.sql$/.test(f)).map((f) => f.slice(0, 4));
+    assert.deepStrictEqual(numbers.filter((n, i) => numbers.indexOf(n) !== i), [], 'no two migrations share a number');
+    assert.ok(fs.existsSync(path.join(__dirname, '../migrations/0052_b2_read_days.sql')), 'the read counts are migration 0052');
     // Run alone (node test/b2-reads.test.js, no preload): a fresh migrated PGlite of its own, never data/pglite.
     if (!globalThis.__ovMediaTestDb) process.env.MEDIA_PGLITE_DIR = dir('pglite');
     const db = require('../server/db/database');
@@ -149,8 +153,68 @@ const http = require('http');
                     : new Response('<Error><Code>NoSuchKey</Code></Error>', { status })) });
         }
         assert.deepStrictEqual((await today()).cache_refresh, [5, 20000], 'an error answer is not a read from B2');
-        delete process.env.MEDIA_SHIELD; delete process.env.MEDIA_SHIELD_HOST;
         console.log('✅ the shield\'s cache refresh counts each slice it fetched again, and none it did not');
+
+        // A refresh cut halfway: nginx had already fetched 4,096 bytes from B2 when the answer broke off.
+        const cutBody = () => { let sent = false; return new ReadableStream({ pull(c) { if (sent) c.error(new Error('cut')); else { sent = true; c.enqueue(new Uint8Array(4096)); } } }); };
+        const beforeCut = (await today()).cache_refresh;
+        await shield.purge({ provider: 'b2', key: 'vods/a.webm', size: 1, settleMs: 0,
+            presign: async () => `https://${shield.B2_UPSTREAM_HOST}/b2-bucket/vods/a.webm?X-Amz-Signature=x`,
+            fetchImpl: async (u, opts) => (opts.method === 'HEAD' ? new Response(null, { headers: { 'X-Shield-Held': 'HIT' } })
+                : new Response(cutBody(), { status: 206 })) });
+        assert.deepStrictEqual((await today()).cache_refresh, [beforeCut[0] + 1, beforeCut[1] + 4096], 'a cut refresh counts the bytes that came');
+        delete process.env.MEDIA_SHIELD; delete process.env.MEDIA_SHIELD_HOST;
+        console.log('✅ a cache refresh cut halfway counts the bytes it read before the cut');
+
+        // ── 2b. Media's other own reads of B2: S3 GETs and copies, packed playback, packing, previews ──
+        const sha = (b) => require('crypto').createHash('sha256').update(b).digest('hex');
+        const router = require('../server/placement/router');
+        const realRoute = router.route;
+        const realFetch = global.fetch;
+        const drain = async (stream) => { let n = 0; for await (const c of stream) n += c.length; return n; };
+        try {
+            buckets['b2-bucket'].set('objects/s3.bin', bytes(90000, 5));
+            buckets['r2-bucket'].set('objects/s3.bin', bytes(90000, 5));
+            const s3routes = require('../server/s3/routes');
+            for (const provider of ['b2', 'r2']) {
+                router.route = async () => ({ provider, url: null, candidates: [{ provider, key: 'objects/s3.bin' }] });
+                assert.strictEqual(await drain(await s3routes.openBytes({ headers: {} }, { id: 'obj_s3', size_bytes: 90000 }, { start: 0, end: 89999 })), 90000);
+            }
+            assert.deepStrictEqual((await today()).s3, [1, 90000], 'an S3 read or copy Media fetched from B2 counts; from R2 not');
+
+            const seg = bytes(30000, 6);
+            buckets['b2-bucket'].set('objects/seg-1.m4s', seg);
+            router.route = async () => ({ provider: 'b2', candidates: [{ provider: 'b2', key: 'objects/seg-1.m4s' }] });
+            const segDir = dir('pack');
+            const file = await require('../server/jobs/pack').segmentFile({ seq: 1, name: '000001.m4s', sha256: sha(seg), durable_provider: 'b2', durability: 'durable', key: 'objects/seg-1.m4s' },
+                segDir, { signal: new AbortController().signal });
+            assert.deepStrictEqual(fs.readFileSync(file), seg);
+            assert.deepStrictEqual((await today()).pack, [1, 30000], 'packing fetched a segment from B2');
+
+            const frame = await require('../server/jobs/previews').rowBuffer({ seq: 1, sha256: sha(seg), byte_length: seg.length, durable_provider: 'b2', durability: 'durable', key: 'objects/seg-1.m4s' },
+                { signal: new AbortController().signal });
+            assert.deepStrictEqual(frame, seg);
+            assert.deepStrictEqual((await today()).preview, [1, 30000], 'a preview fetched a segment from B2');
+
+            // Packed playback: Media reads the slice from B2 and passes it on; a slice cut halfway counts what came.
+            const { EventEmitter } = require('events');
+            const packedRow = { seq: 1, name: '000001.m4s', key: 'objects/chunk', durable_provider: 'b2', durability: 'durable', packed_object_id: 'p1', byte_offset: 10, byte_length: 5000 };
+            router.route = async () => ({ provider: 'b2', candidates: [{ provider: 'b2', key: 'objects/chunk' }] });
+            const play = async (body) => {
+                global.fetch = async (_u, opts) => { const m = /^bytes=(\d+)-(\d+)$/.exec(opts.headers.range); return new Response(body(), { status: 206, headers: { 'Content-Range': `bytes ${m[1]}-${m[2]}/9000` } }); };
+                const req = new EventEmitter(); req.headers = {};
+                const res = { destroyed: false, writeHead(code) { this.code = code; }, end(b) { this.body = b; }, status() { return this; }, json() { this.code = 404; } };
+                await require('../server/objects/routes').sendSegmentRow(req, res, { obj: { id: 'obj_play' }, closed: false }, packedRow, 'source');
+                return res;
+            };
+            assert.strictEqual((await play(() => new Uint8Array(5000))).code, 200);
+            assert.deepStrictEqual((await today()).playback, [1, 5000], 'a packed slice read from B2 counts');
+            assert.strictEqual((await play(cutBody)).code, 404, 'a cut slice is not served');
+            assert.deepStrictEqual((await today()).playback, [2, 9096], 'and counts the 4,096 bytes that came');
+        } finally {
+            router.route = realRoute; global.fetch = realFetch;
+        }
+        console.log('✅ S3 reads and copies, packed playback, packing and previews count what they fetched from B2');
 
         // ── 3. Written once, kept on failure, on the day it was read ──
         const before = await today();

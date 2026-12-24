@@ -67,10 +67,11 @@ function providerOfUrl(url, storage) {
     return null;
 }
 
-async function firstMibSha(url, fetchImpl) {
+async function firstMibSha(url, fetchImpl, provider = null) {
     const res = await fetchImpl(url, { headers: { Range: `bytes=0-${MIB - 1}` } });
     if (res.status !== 206 && res.status !== 200) throw new Error(`GET ${new URL(url).host}: HTTP ${res.status}`);
-    const body = Buffer.from(await res.arrayBuffer());
+    // The drill's own read of a copy: one from B2 is counted against its daily cap (server/placement/b2-reads.js).
+    const body = await require('../server/placement/b2-reads').readResponse(provider, 'drill', res);
     const bytes = res.status === 200 ? body.subarray(0, MIB) : body;
     return { status: res.status, sha256: crypto.createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length, content_range: res.headers.get('content-range') };
 }
@@ -132,8 +133,8 @@ async function runDrill(opts, deps) {
     const b2Loc = (art.locations.before || []).find(l => l.provider === 'b2');
     if (b2Loc && ['corrupt', 'missing'].includes(b2Loc.state)) return refuse(`media_locations marks the B2 copy ${b2Loc.state}`);
     const [shaB2, shaR2] = await Promise.all([
-        firstMibSha(await storage.presignGet('b2', art.key, 600), fetchImpl),
-        firstMibSha(await storage.presignGet('r2', art.key, 600), fetchImpl),
+        firstMibSha(await storage.presignGet('b2', art.key, 600), fetchImpl, 'b2'),
+        firstMibSha(await storage.presignGet('r2', art.key, 600), fetchImpl, 'r2'),
     ]);
     art.checks.first_mib = { b2: shaB2.sha256, r2: shaR2.sha256 };
     if (shaB2.sha256 !== shaR2.sha256) return refuse('B2 and R2 differ in their first MiB: the canonical copy may be corrupt');
@@ -144,14 +145,14 @@ async function runDrill(opts, deps) {
         if (!opts.http) {
             const plan = await storage.resolvePlayback(await db.get('SELECT * FROM vods WHERE id = ?', [vod.id]));
             if (!plan || plan.kind !== 'redirect') return { provider: plan ? plan.kind : null };
-            const got = await firstMibSha(plan.url, fetchImpl);
+            const got = await firstMibSha(plan.url, fetchImpl, plan.provider);
             return { via: 'resolvePlayback', provider: plan.provider, status: 302, first_mib_sha256: got.sha256 };
         }
         const url = `${String(opts.baseUrl).replace(/\/+$/, '')}/v/${vod.id}?raw=1`;
         const res = await fetchImpl(url, { redirect: 'manual', headers: { Accept: 'video/*' } });
         const location = res.headers.get('location');
         if (res.status !== 302 || !location) return { via: 'http', status: res.status, provider: null };
-        const got = await firstMibSha(location, fetchImpl);
+        const got = await firstMibSha(location, fetchImpl, providerOfUrl(location, storage));
         return { via: 'http', url, status: 302, provider: providerOfUrl(location, storage), host: new URL(location).host, range_status: got.status, first_mib_sha256: got.sha256 };
     };
 
@@ -220,7 +221,13 @@ if (require.main === module) {
     (async () => {
         await db.initDb();   // PostgreSQL (DATABASE_URL), as the service
         await storage.tierConfig.init(storage.DEFAULTS, { log: { info() {}, warn: (m) => console.error(`[Tiers] ${m}`), error: (m) => console.error(`[Tiers] ${m}`) } });
-        const art = await runDrill(opts, { storage, db, model });
+        // What the drill read from B2 (its first-MiB checks, the re-warm copy) is counted in this process: write it
+        // before the exit drops it, whatever the verdict, and a failed write is said, not fatal to the artifact.
+        const reads = require('../server/placement/b2-reads');
+        let art;
+        try { art = await runDrill(opts, { storage, db, model }); } finally {
+            await reads.flush().catch((err) => console.error(`[B2] read counts flush: ${err.message}`));
+        }
         const out = opts.out || path.join(config.dataDir, 'drills', `r2-eviction-${art.vod_id ?? 'none'}-${art.started_at.replace(/[:.]/g, '-')}.json`);
         fs.mkdirSync(path.dirname(out), { recursive: true });
         fs.writeFileSync(out, JSON.stringify(art, null, 2));
