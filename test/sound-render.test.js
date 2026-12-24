@@ -600,6 +600,22 @@ const { spawnSync } = require('child_process');
     await db.run('UPDATE media_sound_renders SET object_id = NULL WHERE object_id = ?', [oldRender]);
     await model.softDelete(await model.getObject(ownPub));
     assert.strictEqual((await model.getObject(oldRender)).lifecycle_status, 'ready', 'with no variant, the source delete left the old render');
+    // And one the release before left as it is now: a render under a hold whose sound the source's owner then took back
+    // (withdrawal removes its variant and keeps the held render), and whose source was deleted after. The upgrade must not
+    // delete it (0001's hold guard raises, and Media would not boot) nor give it its variant back (a held render tied to
+    // its source again would stop that source's delete once it is restored).
+    resetLimits();
+    const heldSrc = await mk('heldsrc.m4a', ['-f', 'lavfi', '-i', 'sine=frequency=600:duration=3', '-c:a', 'aac'], 'live', 'public', 6);
+    const heldSnd = await call('POST', '/api/v2/live/sounds', { user: 9, key: 'held-1', body: { visibility: 'public', recipe: { v: 1, parts: [{ src: heldSrc, from_ms: 0, to_ms: 2000 }] } } });
+    assert.strictEqual(heldSnd.status, 202, JSON.stringify(heldSnd.body));
+    const heldRender = (await waitSound(heldSnd.body.sound.id, { user: 9 })).media_id;
+    const renderHold = await model.placeHold({ object_id: heldRender, kind: 'moderation', reason: 'report under review' });
+    const takenBack = await call('POST', `/api/v2/live/sounds/${heldSnd.body.sound.id}/withdraw`, { user: 6, body: { reason: 'other' } });
+    assert.deepStrictEqual([takenBack.status, takenBack.body.sound && takenBack.body.sound.status], [200, 'withdrawn'], JSON.stringify(takenBack.body));
+    const heldVariants = async () => (await db.all('SELECT object_id FROM media_variants WHERE derived_object_id = ?', [heldRender])).length;
+    assert.deepStrictEqual([(await model.getObject(heldRender)).lifecycle_status, await heldVariants()], ['ready', 0], 'withdrawal keeps the held render, without its variant');
+    await model.softDelete(await model.getObject(heldSrc));
+    await db.run('UPDATE media_objects SET render_of_sound = NULL WHERE id = ?', [heldRender]);
     const markSql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0057_sound_render_mark.sql'), 'utf8')
         .split('\n').filter((l) => !l.startsWith('--')).join('\n').split(/;\s*(?:\n|$)/).map((q) => q.trim()).filter(Boolean);
     assert.ok(markSql.length === 4 && /^ALTER TABLE media_objects ADD COLUMN IF NOT EXISTS render_of_sound\b/.test(markSql[0]), 'the column, then the three backfills');
@@ -614,6 +630,15 @@ const { spawnSync } = require('child_process');
     assert.notStrictEqual(await viaLink(makerLink), 200, 'and its signed link serves nothing');
     const lookalikeAfter = await model.getObject(lookalike);
     assert.strictEqual(lookalikeAfter.render_of_sound, null, 'an ordinary upload with sound metadata is still no render');
+    const heldAfter = await model.getObject(heldRender);
+    assert.deepStrictEqual([heldAfter.render_of_sound, heldAfter.lifecycle_status], [heldSnd.body.sound.id, 'ready'], 'the held render is marked and kept: the upgrade went through');
+    assert.strictEqual(await heldVariants(), 0, 'its sound was taken back: its variant is not given back');
+    await model.restore(await model.getObject(heldSrc));
+    await model.softDelete(await model.getObject(heldSrc));
+    assert.deepStrictEqual([(await model.getObject(heldSrc)).lifecycle_status, (await model.getObject(heldRender)).lifecycle_status,
+        (await db.get('SELECT status FROM media_sounds WHERE id = ?', [heldSnd.body.sound.id])).status], ['deleted', 'ready', 'withdrawn'],
+    'the restored source is deleted again by its owner, the held render stays, and the sound stays taken back');
+    await model.releaseHold(renderHold.id);
 
     // ── Deleting any source deletes the renders and the sounds; restoring brings them back once every source is ready ──
     const st = async (id) => (await model.getObject(id)).lifecycle_status;

@@ -153,6 +153,53 @@ const path = require('path');
             assert.deepStrictEqual(conf.body.retained, { held_media: 1 });
             assert.strictEqual(await accountData.apply(del, { send }), 'unchanged');
             assert.strictEqual(sent.length, 2);
+
+            // ── A sound the release before stored for Live's user 42 under the app-local owner app:live:user:42 (it did
+            // not resolve the Network subject yet) is Leo's: Network maps 42 to him. His export carries it and his
+            // erasure takes it with its render, cache row and encode; user 43's (Xena's) stays. A lookup that fails is
+            // never read as "no such sound": the export and the deletion are refused, to be redelivered ──
+            const LEO = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2E7', LEO_SND = 'snd_01J8Z3Q4R5S6T7V8W9X0Y1Z2S3', XENA_OLD_SND = 'snd_01J8Z3Q4R5S6T7V8W9X0Y1Z2S4';
+            const LEO_RENDER = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2DB';
+            await sound(LEO_SND, 'app:live:user:42', 'old remix', ['med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D8']);
+            await sound(XENA_OLD_SND, 'app:live:user:43', 'old remix of hers', ['med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D8']);
+            await db.prepare("UPDATE media_sounds SET owner_user_id = substring(owner_subject from '[0-9]+$') WHERE id IN (?, ?)").run(LEO_SND, XENA_OLD_SND);
+            await db.prepare("INSERT INTO media_objects (id, app_id, namespace, kind, owner_subject, owner_app, owner_user_id, visibility, lifecycle_status, metadata) VALUES (?, 'live', 'live', 'asset', 'app:live:user:42', 'live', 42, 'public', 'ready', ?)")
+                .run(LEO_RENDER, JSON.stringify({ sound_id: LEO_SND }));
+            await db.prepare("INSERT INTO media_variants (object_id, variant_name, derived_object_id, recipe) VALUES ('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D8', ?, ?, '{}')").run(`snd-${LEO_RENDER}-m4a`, LEO_RENDER);
+            await db.prepare("INSERT INTO media_sound_renders (app_id, owner_subject, render_key, format, object_id) VALUES ('live', 'app:live:user:42', ?, 'm4a', ?)").run('b'.repeat(64), LEO_RENDER);
+            await db.prepare("INSERT INTO media_sound_encodes (job_id, app_id, owner_subject, render_key, format, duration_ms) VALUES ('job_leo_1', 'live', 'app:live:user:42', ?, 'm4a', 1000)").run('b'.repeat(64));
+            const asked = [];
+            let networkDown = false;
+            const resolve = async (system, list) => {
+                asked.push([system, [...list].sort()]);
+                if (networkDown) throw new Error('Network resolve-batch 503: unavailable');
+                return new Map(list.map((id) => [id, { 42: LEO, 43: XENA }[id] || null]));
+            };
+            const leoSent = [];
+            const leoSend = async (p, body) => { leoSent.push({ path: p, body }); return { ok: true, status: 200 }; };
+            const leoExp = ev('network.account.export_requested', { export_id: 'exp_01J8Z3Q4R5S6T7V8W9X0Y1Z2F2', subject: LEO, requested_at: new Date().toISOString(), deadline: new Date(Date.now() + 1800000).toISOString() });
+            const leoDel = ev('network.account.deleted', { deletion_id: 'del_01J8Z3Q4R5S6T7V8W9X0Y1Z2G2', subject: LEO, requested_at: new Date().toISOString(), deleted_at: new Date().toISOString() });
+            networkDown = true;
+            await assert.rejects(accountData.apply(leoExp, { send: leoSend, resolve }), /resolve-batch 503/, 'a failed lookup is no export without the old sounds');
+            await assert.rejects(accountData.apply(leoDel, { send: leoSend, resolve }), /resolve-batch 503/, 'nor a deletion confirmed without them');
+            networkDown = false;
+            assert.strictEqual(leoSent.length, 0, 'nothing was sent to Network');
+            assert.strictEqual((await db.prepare('SELECT COUNT(*) AS n FROM media_sounds WHERE id = ?').get(LEO_SND)).n, 1, 'and nothing was erased before the lookup');
+            assert.deepStrictEqual(asked, [['live', ['42', '43']], ['live', ['42', '43']]], "Live's app-local owners are asked about, once per request");
+            assert.strictEqual(await accountData.apply(leoExp, { send: leoSend, resolve }), 'exported');
+            const leoFiles = Object.fromEntries(leoSent[0].body.files.map((f) => [f.name, f.content]));
+            assert.ok(validate('network.account-export-part@1', leoSent[0].body).valid, JSON.stringify(validate('network.account-export-part@1', leoSent[0].body).errors));
+            assert.deepStrictEqual((leoFiles['sounds.json'] || []).map((x) => [x.id, x.title]), [[LEO_SND, 'old remix']], "Leo's old sound, not user 43's");
+            assert.deepStrictEqual(leoFiles['objects.json'].map((o) => o.id), [LEO_RENDER], 'and its render');
+            assert.strictEqual(await accountData.apply(leoDel, { send: leoSend, resolve }), 'erased');
+            assert.deepStrictEqual(leoSent[1].body.erased, { sounds: 1 }, JSON.stringify(leoSent[1].body));
+            assert.deepStrictEqual((await db.prepare("SELECT id FROM media_sounds WHERE id IN (?, ?) ORDER BY id").all(LEO_SND, XENA_OLD_SND)).map((r) => r.id), [XENA_OLD_SND],
+                "Leo's old sound is erased, user 43's stays");
+            assert.strictEqual((await db.prepare('SELECT COUNT(*) AS n FROM media_sound_versions WHERE sound_id = ?').get(LEO_SND)).n, 0, 'with its versions');
+            assert.strictEqual((await db.prepare('SELECT COUNT(*) AS n FROM media_sound_inputs WHERE sound_id = ?').get(LEO_SND)).n, 0, 'and moments');
+            assert.strictEqual((await db.prepare("SELECT lifecycle_status AS s FROM media_objects WHERE id = ?").get(LEO_RENDER)).s, 'deleted', 'its render');
+            assert.deepStrictEqual([(await db.prepare("SELECT COUNT(*) AS n FROM media_sound_renders WHERE owner_subject = 'app:live:user:42'").get()).n,
+                (await db.prepare("SELECT COUNT(*) AS n FROM media_sound_encodes WHERE owner_subject = 'app:live:user:42'").get()).n], [0, 0], 'its cache row and encode');
         } finally {
             fs.rmSync(tmp, { recursive: true, force: true });
         }

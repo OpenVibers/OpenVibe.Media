@@ -73,6 +73,9 @@ graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/route
   no `render_of_sound`; `sounds/schema.js`) the object, job and S3 reads still answer, and a render is known there by
   the marks the render job left (its `sound.render` variant, `derived_from` link or render cache row, as migration 0057
   reads them), never by its metadata: an ordinary asset naming a `render_key` is listed and served as ever.
+- Migration 0057 gives a render back its variant only while its sound is active or deleted with a source (a withdrawn,
+  maker-deleted or erased sound's renders lost theirs on purpose), and never deletes a held render: a hold placed
+  before a withdrawal and a source delete leaves the render as it was, and Media boots.
 - The job runs in its own `sound` lane (`MEDIA_JOBS_SOUND_CONCURRENCY`, default 1), which keeps running while a
   stream records.
 
@@ -133,7 +136,10 @@ Restoring brings both back once every source of the sound is ready again.
 **A deleted account.** The account export carries `sounds.json`: the sounds the person made, each with every version's
 recipe. When the account is deleted, its sounds go with their renders (as a `DELETE` does), versions and moments; a held
 render stays and is counted as held media. Sounds by others that quote the person's objects are theirs: the deleted
-sources mark them `deleted`, as above, and stop naming the person as a source's owner.
+sources mark them `deleted`, as above, and stop naming the person as a source's owner. A sound the previous release
+stored under an app-local owner (`app:<app>:user:<id>`), with its renders, is the person's too when Network maps that id
+to them: it is exported and erased with the rest. A lookup that fails refuses the export or deletion (it is
+redelivered), never answers without those sounds.
 
 **Taking a sound back.** The owner of any moment in a sound can withdraw it (`/withdraw`): it stops playing at once,
 its renders are deleted (so an address signed before answers 410), and it cannot be edited or downloaded again. The
