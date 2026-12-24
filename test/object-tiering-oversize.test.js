@@ -174,6 +174,37 @@ const path = require('path');
     assert.ok(html.includes('split: 2 · remux first: 6 · cannot split: 2'), html);
     console.log('✅ length: a declared length that is not a number or numeric string is unknown, and the report still answers');
 
+    // ── 8. A declared length too large to size parts by is unknown: bounded work, remux first ──
+    // "1e300" or 1e308 is finite, but 3 MB times a 3e307-second segment is Infinity, and 1e300 - 1 is 1e300: the
+    // shorter-segment search never ended and opening the report (or /me/ops) blocked the event loop for every tenant.
+    const { MAX_DECLARED_SECONDS } = require('../server/jobs/invariant-scan');
+    assert.deepStrictEqual(['1e300', 1e308, 1e20, MAX_DECLARED_SECONDS + 1, MAX_DECLARED_SECONDS].map(declaredDuration), [0, 0, 0, 0, MAX_DECLARED_SECONDS]);
+    const huge = [];
+    for (const d of ['1e300', 1e308, 1e20]) {
+        const id = await model.createObject({ app_id: 'live', namespace: 'live', kind: 'vod', visibility: 'public', lifecycle_status: 'ready', mime_type: 'video/mp4',
+            size_bytes: 3 * MB, canonical_provider: 'local', metadata: { filename: 'x.mp4', duration_seconds: d } });
+        await views(id, 900);
+        huge.push(id);
+    }
+    r = await tiering.report();
+    assert.deepStrictEqual(r.oversize_blocked.by_work, { 'object.split': 2, 'object.remux': 9, none: 2 }, JSON.stringify(r.oversize_blocked.by_work));
+    for (const id of huge) {
+        assert.strictEqual(r.oversize_blocked.objects.find((o) => o.object_id === id).work.type, 'object.remux');
+        assert.strictEqual(planFor(await model.getObject(id)).type, 'object.remux', 'the invariant scan plans a remux too');
+    }
+    // And the estimate itself never trusts a plan it cannot size: one that slips past the guard is a remux, not a hang.
+    const deps = { isMediaObject: () => true, maxParts: 1000, maxSeconds: MAX_DECLARED_SECONDS };
+    const vod = { kind: 'vod', mime_type: 'video/mp4' };
+    const tt = { maxBytes: MB, targetBytes: MB };
+    for (const [duration, seg] of [[1e308, 3.4e307], [1e20, 3.4e19], [MAX_DECLARED_SECONDS * 2, MAX_DECLARED_SECONDS]]) {
+        const w = tiering.oversizeWork(vod, 3 * MB, tt, { ...deps, planFor: () => ({ type: 'object.split', params: { source_duration_seconds: duration, segment_seconds: seg } }) });
+        assert.strictEqual(w.type, 'object.remux', JSON.stringify(w));
+    }
+    // The longest year still sizes: 3 MB over 366 days under 1 MB plans 3 parts of a third each.
+    const year = tiering.oversizeWork(vod, 3 * MB, tt, { ...deps, planFor: () => ({ type: 'object.split', params: { source_duration_seconds: MAX_DECLARED_SECONDS, segment_seconds: MAX_DECLARED_SECONDS / 3 } }) });
+    assert.deepStrictEqual([year.type, year.parts, year.part_bytes], ['object.split', 3, MB], JSON.stringify(year));
+    console.log('✅ length: a declared length over a year ("1e300", 1e308) is unknown, so the report answers at once and plans a remux');
+
     fs.rmSync(tmp, { recursive: true, force: true });
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

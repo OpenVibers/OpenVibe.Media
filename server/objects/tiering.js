@@ -876,7 +876,7 @@ async function oversizeBlocked(settings, { now = Date.now(), appId = null, limit
         ORDER BY p.viewers DESC, o.size_bytes DESC, o.id`,
     [popularity.windowStart(today, popularity.WINDOW_DAYS), today, settings.promoteMinUniqueViewers7d, popularity.windowStart(today, settings.promoteRecentAccessDays),
         minDaysViewed(settings), maxBytes, ...(appId ? [appId] : [])]);
-    const { planFor } = require('../jobs/invariant-scan');
+    const { planFor, MAX_DECLARED_SECONDS } = require('../jobs/invariant-scan');
     const { isMediaObject, MAX_PARTS } = require('../jobs/derive');
     // Parts at the public target size, or smaller when the promotion bound is: each part then fits under the bound.
     const t = { maxBytes, targetBytes: Math.min(require('./invariant').thresholds().targetBytes, maxBytes) };
@@ -884,7 +884,7 @@ async function oversizeBlocked(settings, { now = Date.now(), appId = null, limit
     for (const r of rows) {
         const size = Number(r.size_bytes) || 0;
         out.bytes += size;
-        const work = oversizeWork(r, size, t, { planFor, isMediaObject, maxParts: MAX_PARTS });
+        const work = oversizeWork(r, size, t, { planFor, isMediaObject, maxParts: MAX_PARTS, maxSeconds: MAX_DECLARED_SECONDS });
         out.by_work[work.type || 'none']++;
         if (out.objects.length >= limit) continue;
         const job = await db.get(`SELECT id, job_type, status FROM media_jobs WHERE object_id = ? AND job_type IN ('object.split', 'object.remux')
@@ -899,6 +899,7 @@ async function oversizeBlocked(settings, { now = Date.now(), appId = null, limit
     return out;
 }
 
+const SEGMENT_TRIES = 3;
 /**
  * The work that brings one oversize object under the bound. object.split cuts whole segments of segment_seconds from
  * the start, ceil(duration / segment_seconds) of them, at most 1000 (../jobs/derive.js), and only the last one is
@@ -907,19 +908,25 @@ async function oversizeBlocked(settings, { now = Date.now(), appId = null, limit
  * that part over maxBytes, the longest shorter whole-second segment that fits is taken (4 s of 3 MB under 1 MB:
  * four 1-second parts of 0.75 MB), as long as the job writes all of its parts. Only when no whole-second segment fits
  * in 1000 parts is the object one that cannot be split under the bound, with the plan's parts and the size they get.
+ * Bounded work per row whatever the metadata says: a length over maxSeconds is unknown (remux first), so every product
+ * stays finite and every segment a safe integer, and at most SEGMENT_TRIES shorter segments are checked.
  */
-function oversizeWork(r, size, t, { planFor, isMediaObject, maxParts }) {
+function oversizeWork(r, size, t, { planFor, isMediaObject, maxParts, maxSeconds }) {
     if (!isMediaObject(r)) return { type: null, reason: 'not_media', note: 'not video or audio: it cannot be split or remuxed' };
     const plan = planFor(r, t);
-    if (plan.type !== 'object.split') return { type: plan.type, parts: null, segment_seconds: null, target_bytes: t.targetBytes };
-    const duration = plan.params.source_duration_seconds;
+    const duration = plan.type === 'object.split' ? Number(plan.params.source_duration_seconds) : 0;
+    if (!(duration > 0 && duration <= maxSeconds && Number.isSafeInteger(plan.params.segment_seconds))) {
+        return { type: 'object.remux', parts: null, segment_seconds: null, target_bytes: t.targetBytes };
+    }
     const cut = (seg) => ({ segment_seconds: seg, parts: Math.ceil(duration / seg), part_bytes: Math.ceil(size * Math.min(seg, duration) / duration) });
     const fits = (c) => c.part_bytes <= t.maxBytes && c.parts <= maxParts;
     const planned = cut(plan.params.segment_seconds);
     let chosen = fits(planned) ? planned : null;
     if (!chosen) {
-        // The longest whole second that fits, from the rate (within one of the answer either way), checked on the cut.
-        for (let seg = Math.min(planned.segment_seconds - 1, Math.floor(t.maxBytes * duration / size) + 1); seg >= 1; seg--) {
+        // The longest whole second that fits, from the rate (within one of the answer either way, so the answer is among
+        // the first SEGMENT_TRIES checked), checked on the cut.
+        const start = Math.min(planned.segment_seconds - 1, Math.floor(t.maxBytes * duration / size) + 1);
+        for (let seg = start; seg >= 1 && seg > start - SEGMENT_TRIES; seg--) {
             const c = cut(seg);
             if (c.part_bytes > t.maxBytes) continue;
             if (fits(c)) chosen = c;
@@ -966,5 +973,5 @@ module.exports = {
     FAILED_BACKOFF_H, OUTCOMES, hotSpend, hotUsdPerMonth,
     runSweep, promote, demote, candidates, promotionCandidates, demotionCandidates,
     canonicalUnverified, confirmCanonical, r2KeyFor,
-    counts24h, listDecisions, decisionPublic, report, oversizeBlocked,
+    counts24h, listDecisions, decisionPublic, report, oversizeBlocked, oversizeWork,
 };

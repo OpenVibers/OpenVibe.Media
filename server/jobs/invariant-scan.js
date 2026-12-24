@@ -27,18 +27,21 @@ const queue = require('./queue');
 
 const MAX_PARTS = 1000;
 const SYSTEM = 'system:invariant.scan';
+/** The longest length a declaration is believed for: a year. Longer is no media file, and sizing by it overflows. */
+const MAX_DECLARED_SECONDS = 366 * 86400;
 
 /**
  * The length an object's metadata declares, in seconds, or 0 when it is unknown. Metadata is the uploader's JSON, so
  * only a number or a numeric string counts: an object, array or boolean is unknown (Number() of an object whose
  * valueOf and toString are not functions throws, and Number([600]) is 600). A length is known only when it is a
  * finite positive number: a declared "Infinity" (or "1e400") plans no parts a split can write, so it is unknown too,
- * and the remux measures it.
+ * and the remux measures it. So is one over MAX_DECLARED_SECONDS ("1e300"): no recording is that long, and sizing parts
+ * by it overflows (size times segment is Infinity) or plans a segment too large for a decrement to change.
  */
 function declaredDuration(value) {
     if (typeof value !== 'number' && typeof value !== 'string') return 0;
     const n = Number(value);
-    return Number.isFinite(n) && n > 0 ? n : 0;
+    return Number.isFinite(n) && n > 0 && n <= MAX_DECLARED_SECONDS ? n : 0;
 }
 
 /** What to propose for one violating object: { type, params }. */
@@ -120,5 +123,5 @@ function validate({ obj }) {
 
 module.exports = {
     spec: { lane: 'light', maxAttempts: 2, timeoutMs: 10 * 60 * 1000, needsObject: false, validate, run },
-    planFor, declaredDuration, scanTenant, proposalKey,
+    planFor, declaredDuration, scanTenant, proposalKey, MAX_DECLARED_SECONDS,
 };
