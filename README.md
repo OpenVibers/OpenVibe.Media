@@ -48,8 +48,8 @@ without `DATABASE_URL`, development uses an embedded PGlite database in `data/pg
   export and deletion), OpenVibe.Live (`live.lineage.resolve`), OpenVibe.Events (the outbox relay and
   the account and revocation subscriptions)
 - Backblaze B2 and Cloudflare R2 (S3 API) when configured; `ffmpeg`/`ffprobe` on the host
-- `openvibe-contracts` v0.487.0, `openvibe-sdk` v0.237.0 (tokens, events outbox, usage readings, per-actor limits),
-  `openvibe-shared` v4.490.0, pinned by release tarball
+- `openvibe-contracts` v0.491.0, `openvibe-sdk` v0.240.0 (tokens, events outbox, usage readings, per-actor limits),
+  `openvibe-shared` v4.495.0, pinned by release tarball
 
 ## Capabilities
 
@@ -132,7 +132,7 @@ server/
                          storage.orphans.scan (monthly storage orphan report, service-wide, report only),
                          storage.move.cleanup (the alert for placement moves whose delete keeps failing, service-wide)
   client-ip.js           trust proxy = loopback; req.ip is the only client address
-(openvibe-shared v4.490.0, openvibe-contracts v0.487.0, openvibe-sdk v0.237.0: pinned release tarballs, installed by npm)
+(openvibe-shared v4.495.0, openvibe-contracts v0.491.0, openvibe-sdk v0.240.0: pinned release tarballs, installed by npm)
 scripts/smoke-test.sh    end-to-end smoke test (boots a temp instance)
 scripts/reconcile-objects.js / object-invariant.js / no-good-copy-report.js   object-model operator tools
 scripts/media-jobs.js     list jobs, run the size-invariant scan (dry run by default), approve/cancel proposals
@@ -245,6 +245,7 @@ and in `scripts/smoke-test.sh`.
 |---|---|---|
 | POST | `/vods` | `{ title?, stream_id?, stream_key?, managed_stream_id?, user_id?, meta?, visibility?, clips_only? }` → `{ id }` |
 | POST | `/vods/:id/ingest/rtmp` | `{ rtmp_url }` → **202**; ffmpeg pulls the URL, lossless stream-copy → fragmented `.mp4`. Only allow-listed RTMP servers (`MEDIA_RTMP_PULL_ALLOW`, a list of `host:port` or `host:low-high`, default `127.0.0.1:1935,localhost:1935,[::1]:1935,127.0.0.1:19360-19399`: Live's RTMP server and OpenRestream's loopback play ports on this host) and a plain `rtmp[s]://host[:port]/path` shape (no user info, whitespace or backslash); anything else is **400** and starts nothing |
+| POST | `/vods/:id/ingest/mpegts` | `{ url, audio_url? }` → **202**, same guards and answers as RTMP. Media GETs the `http://` MPEG-TS stream itself (JSMPEG: MPEG-1 video + MP2 audio), follows no redirect, and pipes the bytes into ffmpeg, which never sees the URL: H.264 (`libx264` veryfast, CRF 21, even dimensions, a keyframe every 2 s) + AAC 128k in the same fragmented `.mp4`. `audio_url` is a second source with the sound alone; a source with no picture records as audio only. The recording ends when `url` ends or sends nothing for 15 s (`MEDIA_MPEGTS_IDLE_MS`). Only allow-listed sources (`MEDIA_MPEGTS_PULL_ALLOW`, default `127.0.0.1:9710-9899`: Live's JSMPEG relay ports) and a plain `http://host[:port]/path` shape (no user info, query or fragment); anything else is **400** and starts nothing. The path holds the stream key and is never logged. Ingest status says `kind: "mpegts"` |
 | POST | `/vods/:id/ingest/rtp/start` | `{ video: {payloadType, codec, clockRate, ssrc?, parameters?}, audio?: {…} }` → `{ videoPort, audioPort }` from UDP 12000-12199; point PlainRtpTransports at `127.0.0.1` (RTCP = port+1) |
 | POST | `/vods/:id/ingest/rtp/stop` | finalizes the recording |
 | GET | `/vods/:id/ingest` | whether this process records it now (`recording`, `row_recording`, `kind`, `since`, `bytes`, `file_age_ms`): after a restart the row still says recording while nothing does, so an app resumes at once |
@@ -661,9 +662,14 @@ model current. Full reference: **[docs/object-model.md](docs/object-model.md)**.
   270 degrees; only its owner (the `X-OV-Subject` or app user it belongs to) may. The stored pixels are turned,
   the uploader's file is kept beside them as `<file>.original`, and every size follows because the variants are
   made from the stored file. Each turn is recorded with who and when in the object's `metadata.rotation_audit`.
-  A retry after a lost reply turns once: send an `Idempotency-Key`, or name the picture the click was made on with
-  `If-Match: "<content_hash>"` (or `expected_content_hash`): the same click again answers from its receipt, a click
-  on a picture that has turned since is 412 `media.rotate.stale`. A purge erases every generation file and receipt.
+  A retry after a lost reply turns once: send an `Idempotency-Key` (yours alone: the same key from another app or
+  person is another turn), or name the picture the click was made on with `If-Match: "<turn_tag>"` (or
+  `expected_content_hash`), the object's `turn_tag` (`<content_hash>.<generation>`, new with every committed turn):
+  the same click again answers from its receipt, even after later turns, and a click on a picture that has turned
+  since is 412 `media.rotate.stale`. A bare `content_hash` still works: its retry while that turn is still the
+  latest is answered from the receipt, but once other turns bring its bytes back (turned right then left) it cannot
+  tell a late retry from a new click, so it is 428 `media.rotate.tag_required`, never guessed. A purge erases every
+  generation file and receipt.
   A picture whose EXIF did not settle its orientation is marked `orientation_status: orientation unknown`;
   with the owner's detector on in OpenVibe.AI (`pics.orientation`; off by default) `server/images/ai-orientation.js`
   asks it about a 256 px copy and turns the picture only above the owner's confidence. `node
@@ -782,7 +788,7 @@ Reporting a vulnerability: [SECURITY.md](SECURITY.md). The rules the code keeps:
   `/metrics` answers direct loopback callers only; `/internal/events` deliveries are signed
   (`MEDIA_INBOUND_EVENTS_SECRET`).
 - **Egress.** Recording pulls only from allow-listed RTMP servers (`MEDIA_RTMP_PULL_ALLOW`,
-  `test/rtmp-allowlist.test.js`); avatar
+  `test/rtmp-allowlist.test.js`) and MPEG-TS sources (`MEDIA_MPEGTS_PULL_ALLOW`, `test/mpegts-ingest.test.js`); avatar
   ingestion fetches through the SSRF guard; other calls go to the configured Network, Live, Events, B2
   and R2 endpoints.
 - **Secrets.** `OV_OAUTH_CLIENT_SECRET`, `MEDIA_SIGNING_SECRET`, `MEDIA_SECRET`, `MEDIA_B2_*`, `MEDIA_R2_*`, `MEDIA_INBOUND_EVENTS_SECRET` and
@@ -808,7 +814,7 @@ Rollback: ovhost puts the previous sha back by itself when `/api/ready` does not
 restart; afterwards `sudo ovhost rollback media --to <sha>`.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.487.0
-- openvibe-sdk: v0.237.0
-- openvibe-shared: v4.490.0
+- openvibe-contracts: v0.491.0
+- openvibe-sdk: v0.240.0
+- openvibe-shared: v4.495.0
 <!-- versions:end -->

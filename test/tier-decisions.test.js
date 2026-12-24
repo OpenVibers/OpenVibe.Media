@@ -105,6 +105,19 @@ const crypto = require('crypto');
         await addVod(3, { views: 5, accessed: '-1 hours' });                          // below the threshold: no decision
         const sweep = await storage.runSweep();
         assert.deepStrictEqual([sweep.promoted, sweep.demoted], [1, 1], JSON.stringify(sweep));
+        // B2 charges per download and R2 does not: a public recording read from B2 moves whatever its views, a private one
+        // never does, and one that went private leaves R2 without waiting to go idle.
+        const move = async (id) => (await decisions(id)).map((x) => [x.action, x.from_provider, x.to_provider, x.outcome]);
+        await addVod(71, { provider: 'b2', views: 1, accessed: '-1 hours' });
+        await addVod(72, { provider: 'b2', views: 90, accessed: '-1 hours' });
+        await addVod(73, { provider: 'r2', views: 90, accessed: '-1 hours' });
+        await addVod(74, { provider: 'b2', views: 1, accessed: '-9 days' });
+        await db.run("UPDATE vods SET visibility = 'private', is_public = 0 WHERE id IN (72, 73)");
+        await storage.runSweep();
+        assert.deepStrictEqual([await move(71), await move(72), await move(73), await move(74)], [[['promote', 'b2', 'r2', 'done']], [], [['demote', 'r2', 'b2', 'done']], []]);
+        assert.ok(/charges per download/.test((await decisions(71))[0].reason) && /^private/.test((await decisions(73))[0].reason));
+        await db.run('DELETE FROM media_tier_decisions WHERE vod_id IN (71, 72, 73, 74)');
+        await db.run('DELETE FROM vods WHERE id IN (71, 72, 73, 74)');
         const [p] = await decisions(1);
         assert.deepStrictEqual([p.action, p.from_provider, p.to_provider, p.outcome, p.trigger], ['promote', 'local', 'r2', 'done', 'sweep']);
         assert.ok(/view_count 25 >= r2MinViews 20/.test(p.reason) && /r2RecentAccessDays 3/.test(p.reason), p.reason);
@@ -148,10 +161,26 @@ const crypto = require('crypto');
         assert.ok(failed.error);
         r = await call('POST', '/api/v1/live/admin/storage/tiers/move', { vod_id: 1, target: 'r2' });
         assert.strictEqual((await decisions(1))[1].outcome, 'already', 'a promotion that finds it already there is logged too');
+        // A restore looks for room first, before a byte is downloaded (2026-12-23); one refused leaves the R2 copy where it is.
+        // The disk here is made up, so this does not depend on the machine's own.
+        const GB = 1024 ** 3;
+        let free = 0;
+        const realStatfs = fs.promises.statfs;
+        fs.promises.statfs = async () => ({ bsize: 1, bavail: free, blocks: 400 * GB });
+        const r2Key = await addVod(5, { provider: 'r2', views: 3 });
+        const copyOf5 = path.join(process.env.VOD_PATH, path.basename(r2Key));
+        const restore = async (gb, ctx) => { free = gb * GB; const x = await storage.moveToHot(5, { trigger: 'health', ...ctx }); return [x.ok, !!x.noRoom]; };
+        assert.deepStrictEqual(await restore(15, {}), [false, true], 'someone asked for it: 15 GB stay free (VOD_DISK_WARN_GB)');
+        assert.deepStrictEqual(await restore(40, { copies: 1 }), [false, true], 'background work keeps a tenth of the disk, and room for its own copy');
+        assert.deepStrictEqual([fs.existsSync(copyOf5), fs.existsSync(copyOf5 + '.download'), buckets['r2-bucket'].has(r2Key)], [false, false, true]);
+        assert.deepStrictEqual((await decisions(5)).map((x) => x.outcome), ['failed', 'failed']);
+        assert.deepStrictEqual(await restore(41, { copies: 1 }), [true, false]);
+        assert.ok(fs.existsSync(copyOf5));
         // Restoring an R2 VOD to local drops its R2 copy: a demotion.
         await storage.moveToHot(1, { trigger: 'clip', reason: 'fetched to local disk to cut clip 9' });
         const hot = (await decisions(1))[2];
         assert.deepStrictEqual([hot.action, hot.from_provider, hot.to_provider, hot.outcome, hot.trigger], ['demote', 'r2', 'local', 'done', 'clip']);
+        fs.promises.statfs = realStatfs;
         await storage.demoteFromR2(2, { trigger: 'drill', reason: 'R2 eviction drill: evict the R2 copy' });
         assert.deepStrictEqual([(await decisions(2))[1].outcome, (await decisions(2))[1].trigger], ['already', 'drill']);
         await addVod(50, { app: 'games', views: 30, accessed: '-1 hours' });
@@ -168,7 +197,7 @@ const crypto = require('crypto');
         assert.ok(/view_count >= r2MinViews \(20\)/.test(pol.r2.promote) && /r2MaxIdleDays \(14 days\)/.test(pol.r2.demote));
         assert.strictEqual(pol.r2.provider.configured, true);
         assert.deepStrictEqual(pol.decisions.last_24h.promote, { done: 1, already: 1, refused: 1, failed: 1 });
-        assert.deepStrictEqual(pol.decisions.last_24h.demote, { done: 2, already: 1, refused: 0, failed: 0 });
+        assert.deepStrictEqual(pol.decisions.last_24h.demote, { done: 3, already: 1, refused: 0, failed: 2 });
         assert.ok(pol.decisions.recent.every(x => x.vod_id !== 50), 'another app\'s decisions are not listed');
         assert.ok(pol.decisions.recent[0].inputs && pol.decisions.recent[0].thresholds, 'each decision carries its inputs and thresholds');
         await call('PUT', '/api/v1/live/admin/storage/tiers/settings', { r2MinViews: 20 });
@@ -176,8 +205,8 @@ const crypto = require('crypto');
         assert.deepStrictEqual(r.body.r2.thresholds.r2MinViews, { value: 20, default: 20, source: 'setting' }, 'an override shows as a setting');
         r = await call('GET', '/api/v1/live/admin/storage/tiers/decisions?action=demote&limit=2');
         assert.deepStrictEqual([r.body.decisions.length, r.body.decisions.every(x => x.action === 'demote'), r.body.next_before_id != null], [2, true, true]);
-        const next = await call('GET', `/api/v1/live/admin/storage/tiers/decisions?action=demote&limit=2&before_id=${r.body.next_before_id}`);
-        assert.strictEqual(next.body.decisions.length, 1);
+        const next = await call('GET', `/api/v1/live/admin/storage/tiers/decisions?action=demote&limit=5&before_id=${r.body.next_before_id}`);
+        assert.strictEqual(next.body.decisions.length, 4);
         r = await call('GET', '/api/v1/live/admin/storage/tiers/decisions?vod_id=4');
         assert.deepStrictEqual(r.body.decisions.map(x => x.outcome), ['failed', 'refused']);
         assert.strictEqual((await call('GET', '/api/v1/live/admin/storage/tiers/decisions?action=move')).status, 400);

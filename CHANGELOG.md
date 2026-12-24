@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Recordings cost less to send (2026-12-23).** The paid store hit its daily download cap and refused every read until
+  midnight UTC. The cache on our own disk grows from 5 GB to 60 GB (it gives way below 40 GB free) and keeps a slice
+  30 days; a download goes through it like playback; replacing a file refreshes only the slices the cache holds, not
+  the whole file. A public recording read from B2 moves to R2, where downloads are free, and a private one leaves R2.
+  Each crawler gets a daily share of B2 (`MEDIA_CRAWLER_DAILY_GB` 10, all together `MEDIA_CRAWLERS_DAILY_GB` 40) and a
+  429 with the time to come back past it; pages, pictures, files on our disk and in R2 have no share.
+- **A list keeps one order (2026-12-23).** Clips made in the same second changed places between two pages: one was shown
+  twice and another left out. Every vod, clip and asset list ends in the id.
+- **MPEG-TS (JSMPEG) streams can be recorded (2026-12-22).** A JSMPEG stream had no VOD, no clips and no transcript,
+  because Media had no MPEG-TS ingest. `POST /api/v1/:app/vods/:id/ingest/mpegts { url, audio_url? }` answers 202 like
+  `/ingest/rtmp`. Media GETs the allow-listed `http://` source itself (`MEDIA_MPEGTS_PULL_ALLOW`, default
+  `127.0.0.1:9710-9899`, Live's JSMPEG relay), follows no redirect and pipes the bytes into ffmpeg. MPEG-1 cannot be
+  copied into anything a browser plays, so ffmpeg encodes H.264 + AAC into the same fragmented MP4 as RTMP. A source
+  that joins mid-GOP starts at its next keyframe; sound alone records as audio only; the recording ends when the
+  source ends or goes quiet for 15 s. ffmpeg never sees the URL, so the stream key in its path is in no log line and
+  in no process list. Live starts it in a second PR.
+
 - **Every video plays (2026-11-13, the owner's refused `7224.mp4` in a comment).** A video attachment is served
   as it was uploaded, so an MKV, an AVI, a WMV, a 3GP, an HEVC MOV or an MP4 whose index is at the end showed a
   black box. Media now sniffs every video container with its real type (`server/objects/content-type.js`: MP4,

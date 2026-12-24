@@ -125,12 +125,14 @@ function sha256File(p) {
 /** ffmpeg with a deadline and the job's abort signal. Resolves { ok, code, stderr }. */
 /** `niceness` (0-19) lowers the process's CPU priority, for a re-encode that may still be running when a stream starts:
  *  the heavy lane only waits for recordings before it starts a job. */
-function ffmpeg(args, { signal, timeoutMs, niceness = 0 }) {
+function ffmpeg(args, { signal, timeoutMs, niceness = 0, captureStdout = false } = {}) {
     return new Promise((resolve) => {
         let proc;
-        try { proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] }); } catch (err) { return resolve({ ok: false, code: -1, stderr: err.message }); }
+        try { proc = spawn('ffmpeg', args, { stdio: ['ignore', captureStdout ? 'pipe' : 'ignore', 'pipe'] }); } catch (err) { return resolve({ ok: false, code: -1, stderr: err.message }); }
         if (niceness > 0 && proc.pid) { try { require('os').setPriority(proc.pid, niceness); } catch { /* best effort */ } }
         let stderr = '';
+        let stdout = '';
+        if (proc.stdout) proc.stdout.on('data', (d) => { stdout = (stdout + d).slice(-200000); });
         let done = false;
         const finish = (r) => { if (done) return; done = true; clearTimeout(t); if (signal) signal.removeEventListener('abort', onAbort); resolve(r); };
         const kill = () => { try { proc.kill('SIGKILL'); } catch { /* gone */ } };
@@ -138,8 +140,8 @@ function ffmpeg(args, { signal, timeoutMs, niceness = 0 }) {
         const t = setTimeout(() => { stderr += '\n[timed out]'; kill(); }, timeoutMs);
         if (signal) { if (signal.aborted) kill(); else signal.addEventListener('abort', onAbort, { once: true }); }
         proc.stderr.on('data', (d) => { stderr = (stderr + d).slice(-4000); });
-        proc.on('error', (err) => finish({ ok: false, code: -1, stderr: err.message }));
-        proc.on('close', (code) => finish({ ok: code === 0, code, stderr }));
+        proc.on('error', (err) => finish({ ok: false, code: -1, stderr: err.message, ...(captureStdout ? { stdout } : {}) }));
+        proc.on('close', (code) => finish({ ok: code === 0, code, stderr, ...(captureStdout ? { stdout } : {}) }));
     });
 }
 
