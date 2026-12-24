@@ -735,7 +735,9 @@ video and image, and an app may declare any class in the object's metadata (`met
 `placement_class`), so each class's budgets, hysteresis band and R2 storage ceiling act on that class alone.
 Decisions:
 `media_object_tier_decisions`, `/admin/storage/tiers/objects/*`, `/me/ops`, and
-`media_tier_decisions_24h{target="object"}` (`test/object-tiering.test.js`).
+`media_tier_decisions_24h{target="object"}` (`test/object-tiering.test.js`). Objects in demand but over
+`promoteMaxSizeMb`: the sweep's `oversize_blocked` and `media_tier_oversize_blocked`
+(`test/object-tiering-oversize-sweep.test.js`).
 
 The storage engine's CLI:
 

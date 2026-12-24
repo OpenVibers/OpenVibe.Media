@@ -973,6 +973,15 @@ log shows what successive sweeps would move. An object whose move failed waits 6
 in `media_tier_decisions_24h{target="object",action,outcome}` on `/metrics` (VOD decisions are
 `target="vod"`) and shown in the [operator views](#operator-views).
 
+**Too big to promote.** Each sweep also counts the objects that pass the promotion's demand rules on the
+demand source it used (hourly Valkey reads, or the daily counts) but are over `promoteMaxSizeMb`, so no
+sweep ever ranks them: `oversize_blocked: { count, bytes, max_bytes, demand_source, capped }` in the
+sweep's result (sandbox tenants and objects already in R2 are left out). A count that could not be read is
+`count: null` with its `error`, never 0. `/metrics` shows the last sweep's count as
+`media_tier_oversize_blocked` (no series before the first sweep or after a failed count) beside
+`media_tier_object_sweep_last_run_timestamp_seconds`, so an alert can tell a still count from a stalled
+sweep. It only counts: nothing is moved, split or proposed.
+
 **Admin API** (`/api/v1/:app/admin/storage`, the app key, this app's objects only):
 
 | method | path | notes |
