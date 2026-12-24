@@ -128,12 +128,17 @@ const http = require('http');
         assert.deepStrictEqual((await today()).cache_refresh, [3, 12000], 'three slices, their bytes');
         // A slice the cache does not hold is not fetched again, so nothing is counted for it; one that came in while
         // the object changed is refreshed by the later pass and counted then. The question itself reads no B2 byte.
+        // The later pass is held at its first question until the first pass's count is checked: its timer (settleMs)
+        // must not decide the assertion (on PostgreSQL the report's query outlasted 1 ms and counted it early).
         const asked = new Map();
+        let laterStarted; const laterAsked = new Promise((r) => { laterStarted = r; });
+        let letLaterGo; const laterGate = new Promise((r) => { letLaterGo = r; });
         const some = await shield.purge({ provider: 'b2', key: 'vods/b.webm', size: 25 * 1024 * 1024, settleMs: 1,
             presign: async () => `https://${shield.B2_UPSTREAM_HOST}/b2-bucket/vods/b.webm?X-Amz-Signature=x`,
             fetchImpl: async (u, opts) => {
                 const slice = Math.floor(Number(/bytes=(\d+)-/.exec(opts.headers.Range)[1]) / shield.SLICE_BYTES);
                 if (opts.method === 'HEAD') {
+                    if (asked.has(slice)) { laterStarted(); await laterGate; }
                     asked.set(slice, (asked.get(slice) || 0) + 1);
                     // slice 1 is cached, slice 0 never; slice 2 was on its way in and is cached when asked again
                     const h = slice === 1 || (slice === 2 && asked.get(2) > 1) ? 'HIT' : 'MISS';
@@ -142,7 +147,9 @@ const http = require('http');
                 return new Response(Buffer.alloc(4000));
             } });
         assert.deepStrictEqual([some.purged, some.absent], [1, 2]);
+        await laterAsked;
         assert.deepStrictEqual((await today()).cache_refresh, [4, 16000], 'only the held slice was fetched again');
+        letLaterGo();
         assert.strictEqual(await some.settled, 1);
         assert.deepStrictEqual((await today()).cache_refresh, [5, 20000], 'the slice refreshed later counts too');
         // An error answer carries no slice from B2: the provider's 404 for a deleted object, nginx's 502.
