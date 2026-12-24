@@ -194,6 +194,10 @@ async function tick() {
                 lastThumbBackfillAt = now;
                 try { await require('./thumbnail').sweepMissing({ now, limit: cfg().thumbnailBackfillBatch }); }
                 catch (err) { console.warn('[Jobs] thumbnail backfill:', err.message); }
+                if (cfg().thumbnailDarkRedo) {
+                    try { await require('./thumbnail').sweepDarkRedo({ now }); }
+                    catch (err) { console.warn('[Jobs] thumbnail dark redo:', err.message); }
+                }
             }
             // Hover previews for recent recordings and clips first: a small batch each time (server/jobs/preview.js).
             const previewMs = cfg().previewBackfillMin * 60 * 1000;
