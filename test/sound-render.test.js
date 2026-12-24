@@ -128,7 +128,10 @@ const { spawnSync } = require('child_process');
     assert.strictEqual(s1.url, `https://media.test/s/${s1.id}`);
     const ready = await waitSound(s1.id);
     assert.strictEqual(ready.status, 'ready', JSON.stringify(ready));
-    const job = queue.jobPublic(await queue.get(ready.job_id));
+    // The sound is ready once its file is committed (the job's checkpoint); the job records its result just after, so
+    // wait for the job to end before reading it (test-pg read it in between: result was still null).
+    const job = queue.jobPublic(await queue.waitFor(ready.job_id));
+    assert.strictEqual(job.status, 'succeeded', JSON.stringify(job));
     assert.strictEqual(job.type, 'sound.render');
     const renderObj = await model.getObject(ready.media_id);
     assert.deepStrictEqual([renderObj.kind, renderObj.mime_type, renderObj.visibility, Number(renderObj.owner_user_id)], ['asset', 'audio/mp4', 'private', 5]);
