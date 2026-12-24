@@ -743,9 +743,38 @@ const { spawnSync } = require('child_process');
         assert.strictEqual((await call('DELETE', `/api/v2/live/sounds/${first.body.sound.id}`, { user: 9 })).status, 204);
         assert.deepStrictEqual([(await model.getObject(survivor.media_id)).lifecycle_status, (await db.all('SELECT 1 FROM media_sound_renders WHERE object_id = ?', [survivor.media_id])).length,
             await playable(second.body.sound.id)], ['ready', 1, 200], `${left}: a replayed delete of the first leaves the second's render`);
+        // The hold released, deleting the second (the last of the two) takes the first one's render too, which nothing
+        // names any more but its render key, as well as its own: deleting both sounds leaves none of their audio.
         await model.releaseHold(hold.id);
-        await model.softDelete(await model.getObject(shared));
         assert.strictEqual((await call('DELETE', `/api/v2/live/sounds/${second.body.sound.id}`, { user: 9 })).status, 204);
+        assert.deepStrictEqual([await model.getObject(shared), await model.getObject(mp4), await model.getObject(survivor.media_id)].map((o) => o.lifecycle_status),
+            ['deleted', 'deleted', 'deleted'], `${left}: both sounds deleted, the first held, leave no render ready`);
+    }
+    // The other order: the second sound (the one the shared render was not made for) is deleted while the render's MP4 is
+    // held. That delete takes the render's variants and cache rows, the two ways the first one's delete found it; the
+    // first one's delete, after the hold is released, still finds it by its mark (render_of_sound). Also when the first
+    // is taken back rather than deleted (withdraw, as its source's owner).
+    for (const end of ['delete', 'withdraw']) {
+        resetLimits();
+        const first = await call('POST', '/api/v2/live/sounds', { user: 9, key: `twin-order-${end}-a`, body: { visibility: 'public', title: `first ${end}`, recipe: heldTwinRecipe } });
+        assert.strictEqual(first.status, 202, JSON.stringify(first.body));
+        const shared = (await waitSound(first.body.sound.id, { user: 9 })).media_id;
+        const second = await call('POST', '/api/v2/live/sounds', { user: 9, key: `twin-order-${end}-b`, body: { visibility: 'public', title: `second ${end}`, recipe: heldTwinRecipe } });
+        assert.deepStrictEqual([second.status, second.body.sound.media_id], [202, shared], 'the same edit is answered by the same render');
+        assert.strictEqual((await model.getObject(shared)).render_of_sound, first.body.sound.id, 'the shared render is the first sound\'s');
+        const mp4 = await mp4Of(shared);
+        const hold = await model.placeHold({ object_id: mp4, kind: 'moderation', reason: 'report under review' });
+        assert.strictEqual((await call('DELETE', `/api/v2/live/sounds/${second.body.sound.id}`, { user: 9 })).status, 204);
+        assert.deepStrictEqual([(await model.getObject(shared)).lifecycle_status, await db.all('SELECT 1 FROM media_sound_renders WHERE object_id = ?', [shared]),
+            await db.all("SELECT 1 FROM media_variants WHERE derived_object_id = ? AND variant_name LIKE 'snd-%'", [shared])], ['ready', [], []],
+        'the held MP4 keeps the render, with no cache row or variant naming it');
+        await model.releaseHold(hold.id);
+        const gone = end === 'withdraw'
+            ? await call('POST', `/api/v2/live/sounds/${first.body.sound.id}/withdraw`, { user: 6, body: { reason: 'not_consented' } })
+            : await call('DELETE', `/api/v2/live/sounds/${first.body.sound.id}`, { user: 9 });
+        assert.strictEqual(gone.status, end === 'withdraw' ? 200 : 204, JSON.stringify(gone.body));
+        assert.deepStrictEqual([(await model.getObject(shared)).lifecycle_status, (await model.getObject(mp4)).lifecycle_status], ['deleted', 'deleted'],
+            `${end}: the second sound gone first, the first one's ${end} after the hold still takes its render and MP4`);
     }
 
     // ── Deleting any source deletes the renders and the sounds; restoring brings them back once every source is ready ──

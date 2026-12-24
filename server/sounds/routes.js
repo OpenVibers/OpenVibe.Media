@@ -435,7 +435,9 @@ function quotesMine(req, maker) {
  * serve (a render shared with another sound of the same maker is made again for that one on its next read). The
  * variant rows go first, so restoring a source never brings a render back. A held render stays, as every held object,
  * and so does one whose derivative (its MP4) is held: deleting it would delete that too (0013) and raise in the hold
- * guard, rolling back the delete, withdrawal or erasure it is part of.
+ * guard, rolling back the delete, withdrawal or erasure it is part of. Whichever of two twin sounds goes first, the
+ * second one's delete still finds such a render once its hold is released: its own by the render_of_sound mark, the
+ * first one's by its render key.
  * `shared` is false when this sound was already deleted or taken back (a replay of the request): its served files went
  * then, so the cache row now names what a surviving twin made for itself since, and only files made for this sound go.
  */
@@ -447,12 +449,26 @@ async function dropRenders(sound, { shared = true } = {}) {
         AND render_key IN (${keys.map(() => '?').join(', ')})`, [sound.app_id, sound.owner_subject, ...keys])).map((r) => r.object_id) : []);
     const made = await db.all(`SELECT DISTINCT v.derived_object_id AS id FROM media_sound_inputs i JOIN media_variants v ON v.object_id = i.object_id
         WHERE i.sound_id = ? AND v.variant_name LIKE 'snd-%'`, [sound.id]);
-    for (const id of new Set([...served, ...made.map((r) => r.id)])) {
+    // Its renders by their mark too: a twin deleted or taken back while a hold kept one ready took its variants and cache
+    // rows, the two links above, so without the mark it would stay ready for good once the hold is released.
+    const owned = await db.all("SELECT id FROM media_objects WHERE app_id = ? AND render_of_sound = ? AND lifecycle_status != 'deleted'", [sound.app_id, sound.id]);
+    // And a twin's render of this edit (same maker, a render key this sound is answered by) that a hold kept ready when
+    // its own sound went first, for good (deleted by its maker or taken back): that delete evicted its cache row, so this
+    // sound rendered its own, and it is the last sound left to take it.
+    const orphans = new Set();
+    if (keys.length) {
+        for (const r of await db.all(`SELECT o.id, o.metadata FROM media_objects o JOIN media_sounds s ON s.id = o.render_of_sound AND s.app_id = o.app_id
+                WHERE o.app_id = ? AND o.owner_subject = ? AND o.render_of_sound != ? AND o.lifecycle_status != 'deleted'
+                  AND (s.status = 'withdrawn' OR (s.status = 'deleted' AND s.deleted_by = 'owner'))`, [sound.app_id, sound.owner_subject, sound.id])) {
+            if (keys.includes((model.parseJson(r.metadata, {}) || {}).render_key)) orphans.add(r.id);
+        }
+    }
+    for (const id of new Set([...served, ...made.map((r) => r.id), ...owned.map((r) => r.id), ...orphans])) {
         const obj = await model.getObject(id);
         if (!obj || obj.app_id !== sound.app_id || obj.owner_subject !== sound.owner_subject) continue;
         let md = obj.metadata && typeof obj.metadata === 'object' ? obj.metadata : {};
         try { if (typeof obj.metadata === 'string') md = JSON.parse(obj.metadata) || {}; } catch { /* not a render */ }
-        if (!served.has(id) && (obj.render_of_sound || md.sound_id) !== sound.id) continue;
+        if (!served.has(id) && !orphans.has(id) && (obj.render_of_sound || md.sound_id) !== sound.id) continue;
         await db.run("DELETE FROM media_variants WHERE derived_object_id = ? AND variant_name LIKE 'snd-%'", [id]);
         // Its cache rows go too, also when a hold keeps it (or its MP4) ready below: /o/:id refuses it once its sound is
         // gone, so a surviving sound of the same edit renders its own on its next read instead of being sent there.
