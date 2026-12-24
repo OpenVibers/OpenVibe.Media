@@ -134,10 +134,11 @@ async function purge({ provider, key, size, presign, fetchImpl = globalThis.fetc
                 if (!await held(range)) { out.absent.push(i); continue; }
                 try {
                     const r = await fetchImpl(base + refresh, { headers: { Range: range }, signal: AbortSignal.timeout(15000) });
-                    // nginx fetched this slice from the provider again to store it: those bytes left the store.
+                    // nginx fetched this slice from the provider again to store it: those bytes left the store. An
+                    // error answer (the provider's 404 for a deleted object, nginx's 502) carried no slice: not a read.
                     let bytes = 0;
                     try { bytes = (await r.arrayBuffer()).byteLength; } catch { /* drained */ }
-                    require('./b2-reads').add(provider, 'cache_refresh', bytes);
+                    if (r.status >= 200 && r.status < 300) require('./b2-reads').add(provider, 'cache_refresh', bytes);
                     out.purged++;
                 } catch { out.failed++; }
             }

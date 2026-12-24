@@ -427,9 +427,11 @@ async function sha256Object(provider, key) {
     }
     const hash = require('crypto').createHash('sha256');
     let size = 0;
-    try {
-        for await (const chunk of obj.Body) { hash.update(chunk); size += chunk.length; }
-    } finally { require('../placement/b2-reads').add(provider, 'verify', size); }
+    // Counted as each chunk comes, like meter(): a long check that runs past midnight, a flush or a stop is on the
+    // day and in the counts its bytes were read in, not only once it ends.
+    const reads = require('../placement/b2-reads');
+    reads.add(provider, 'verify', 0);
+    for await (const chunk of obj.Body) { hash.update(chunk); size += chunk.length; reads.add(provider, 'verify', chunk.length, { reads: 0 }); }
     return { sha256: hash.digest('hex'), size };
 }
 

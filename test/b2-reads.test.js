@@ -14,6 +14,7 @@ const http = require('http');
 (async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-b2reads-'));
     const dir = (n) => { const d = path.join(tmp, n); fs.mkdirSync(d, { recursive: true }); return d; };
+    let letSlowGo; const slowGate = new Promise((r) => { letSlowGo = r; });
     const buckets = { 'b2-bucket': new Map(), 'r2-bucket': new Map() };
     const s3 = http.createServer((req, res) => {
         const chunks = [];
@@ -29,6 +30,8 @@ const http = require('http');
                 if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
                 res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/webm' });
                 if (req.method === 'HEAD') return res.end();
+                // A slow read: half now, the rest when the test lets it go.
+                if (key.includes('-slow-')) { res.write(obj.subarray(0, obj.length / 2)); return slowGate.then(() => res.end(obj.subarray(obj.length / 2))); }
                 if (key.includes('-cut-')) { res.write(obj.subarray(0, obj.length / 2)); return setTimeout(() => res.destroy(), 100); }
                 return res.end(obj);
             }
@@ -94,6 +97,23 @@ const http = require('http');
         assert.ok(t.rebuild[1] > 120000 && t.rebuild[1] < 320000, `a cut read counts what came: ${t.rebuild[1]}`);
         console.log('✅ moves, rebuild fetches and copy checks count the bytes their B2 stream carried, R2 none');
 
+        // A long copy check is counted while it reads, like a move: what came before a flush (or a stop, or midnight)
+        // is written then, not only when the check ends, and a check that never ends still counted its bytes.
+        buckets['b2-bucket'].set('vods/x-slow-.webm', bytes(400000, 4));
+        const add = reads.add;
+        let verified = 0;
+        reads.add = (prov, purpose, n, o) => { if (purpose === 'verify') verified += n; return add(prov, purpose, n, o); };
+        const checking = storage.sha256Object('b2', 'vods/x-slow-.webm');
+        for (let turn = 0; turn < 5000 && verified < 200000; turn++) await new Promise((r) => setImmediate(r));
+        reads.add = add;
+        assert.strictEqual(verified, 200000, 'the half that came is counted while the check still reads');
+        await reads.flush();
+        assert.deepStrictEqual((await stored()).verify, [2, 500000], 'and a flush meanwhile writes it');
+        letSlowGo();
+        assert.strictEqual((await checking).size, 400000);
+        assert.deepStrictEqual((await today()).verify, [2, 700000], 'the whole check, once');
+        console.log('✅ a copy check counts its bytes as they come, not only when it ends');
+
         // ── 2. The shield's cache refresh: every slice nginx fetched from B2 again ──
         Object.assign(process.env, { MEDIA_SHIELD: 'b2', MEDIA_SHIELD_HOST: 'edge.test' });
         const shield = require('../server/placement/shield');
@@ -121,6 +141,14 @@ const http = require('http');
         assert.deepStrictEqual((await today()).cache_refresh, [4, 16000], 'only the held slice was fetched again');
         assert.strictEqual(await some.settled, 1);
         assert.deepStrictEqual((await today()).cache_refresh, [5, 20000], 'the slice refreshed later counts too');
+        // An error answer carries no slice from B2: the provider's 404 for a deleted object, nginx's 502.
+        for (const status of [404, 502]) {
+            await shield.purge({ provider: 'b2', key: 'vods/gone.webm', size: 25 * 1024 * 1024, settleMs: 0,
+                presign: async () => `https://${shield.B2_UPSTREAM_HOST}/b2-bucket/vods/gone.webm?X-Amz-Signature=x`,
+                fetchImpl: async (u, opts) => (opts.method === 'HEAD' ? new Response(null, { headers: { 'X-Shield-Held': 'HIT' } })
+                    : new Response('<Error><Code>NoSuchKey</Code></Error>', { status })) });
+        }
+        assert.deepStrictEqual((await today()).cache_refresh, [5, 20000], 'an error answer is not a read from B2');
         delete process.env.MEDIA_SHIELD; delete process.env.MEDIA_SHIELD_HOST;
         console.log('✅ the shield\'s cache refresh counts each slice it fetched again, and none it did not');
 
