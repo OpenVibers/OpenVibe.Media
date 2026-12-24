@@ -122,6 +122,9 @@ const DEFAULTS = {
     r2RecentAccessDays: 3,
     r2MaxIdleDays: 14,
     r2MaxPerSweep: 5,
+    // B2's daily download cap, in GB (decimal, as B2 counts): what the admin storage page holds the day's reads
+    // against (server/placement/b2-reads.js). Only a measure for now; 0 = no cap known.
+    b2DailyReadCapGb: 200,
 };
 
 let sweepTimer = null;
@@ -387,7 +390,7 @@ async function copyBetweenProviders(srcProvider, dstProvider, key) {
         params: {
             Bucket: PROVIDER_ENV[dstProvider].bucket,
             Key: key,
-            Body: obj.Body,
+            Body: require('../placement/b2-reads').meter(srcProvider, 'move', obj.Body),
             ContentType: obj.ContentType || 'video/webm',
         },
         partSize: 64 * 1024 * 1024,
@@ -424,7 +427,11 @@ async function sha256Object(provider, key) {
     }
     const hash = require('crypto').createHash('sha256');
     let size = 0;
-    for await (const chunk of obj.Body) { hash.update(chunk); size += chunk.length; }
+    // Counted as each chunk comes, like meter(): a long check that runs past midnight, a flush or a stop is on the
+    // day and in the counts its bytes were read in, not only once it ends.
+    const reads = require('../placement/b2-reads');
+    reads.add(provider, 'verify', 0);
+    for await (const chunk of obj.Body) { hash.update(chunk); size += chunk.length; reads.add(provider, 'verify', chunk.length, { reads: 0 }); }
     return { sha256: hash.digest('hex'), size };
 }
 
@@ -704,7 +711,7 @@ async function moveToHot(vodId, ctx = {}) {
     return result;
 }
 
-async function _moveToHot(vodId, { copies = null } = {}) {
+async function _moveToHot(vodId, { copies = null, trigger = null } = {}) {
     const vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
     if (!vod || !vod.file_path) return { ok: false, error: 'VOD not found' };
     // A hold freezes placement: restoring would flip the row to local and drop an R2 copy.
@@ -747,6 +754,8 @@ async function _moveToHot(vodId, { copies = null } = {}) {
 
         const client = clientFor(provider);
         const obj = await client.send(new S3.GetObjectCommand({ Bucket: PROVIDER_ENV[provider].bucket, Key: key }));
+        // What the paid store is read for (admin storage page): the health job fetches a recording to rebuild it.
+        const body = require('../placement/b2-reads').meter(provider, { health: 'rebuild', clip: 'clip' }[trigger] || 'move', obj.Body);
         const tmp = local + '.download';
         // A cloud stream can simply stop mid-file without ever erroring (seen at 7.1 of 8.9 GB),
         // which used to hang this promise — and everything queued behind it — forever. Watch the
@@ -757,15 +766,15 @@ async function _moveToHot(vodId, { copies = null } = {}) {
             const out = fs.createWriteStream(tmp);
             const started = Date.now();
             let lastSize = -1, lastGrowth = Date.now(), done = false;
-            const finish = (err) => { if (done) return; done = true; clearInterval(watch); if (err) { try { obj.Body.destroy(); } catch { /* */ } try { out.destroy(); } catch { /* */ } reject(err); } else resolve(); };
+            const finish = (err) => { if (done) return; done = true; clearInterval(watch); if (err) { try { body.destroy(); } catch { /* */ } try { out.destroy(); } catch { /* */ } reject(err); } else resolve(); };
             const watch = setInterval(() => {
                 let size = 0; try { size = fs.statSync(tmp).size; } catch { size = 0; }
                 if (size !== lastSize) { lastSize = size; lastGrowth = Date.now(); }
                 if (Date.now() - lastGrowth > STALL_MS) finish(new Error(`download stalled at ${(size / 1048576).toFixed(0)} MB of ${(head.size / 1048576).toFixed(0)} MB`));
                 else if (Date.now() - started > budgetMs) finish(new Error(`download exceeded ${Math.round(budgetMs / 60000)} min`));
             }, 5000);
-            obj.Body.pipe(out);
-            obj.Body.on('error', finish);
+            body.pipe(out);
+            body.on('error', finish);
             out.on('error', finish);
             out.on('finish', () => finish(null));
         }).catch(async (err) => { await tools().removeFile(tmp); throw err; });
@@ -1686,6 +1695,7 @@ module.exports = {
     estimateCloudCosts,
     getSettings,
     setSettings,
+    settingSource,
     tierConfig,
     diskUsage,
     dirStats,

@@ -120,6 +120,11 @@ router.post('/', transform, limits('media.job.create', QUEUE), async (req, res) 
             }
         }
         if (!await mayTransform(req, res, targetObj || obj)) return;
+        // A sound's render is handed out by the sounds API alone, which asks on every read whether it still may be: a job's
+        // copy of it (a remux, a split part) would outlive a withdrawal or a source made private (server/sounds/routes.js).
+        if ((targetObj || obj) && await require('../sounds/routes').renderLineage(targetObj || obj)) {
+            return problem(res, 400, 'media.job.invalid', "A sound's render is downloaded through the sounds API, not copied by a job");
+        }
         const key = req.headers['idempotency-key'] || b.idempotency_key || null;
         if (key != null && !/^[\x21-\x7e]{1,200}$/.test(String(key))) return problem(res, 400, 'media.job.invalid', 'Idempotency-Key must be 1-200 visible ASCII characters');
         const r = await queue.enqueue({
