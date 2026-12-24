@@ -2,17 +2,24 @@
 // Plan card 75 (OPS-02): the VOD sweep's offloads to B2 follow the host's headroom answer (server/jobs/headroom.js,
 // off unless MEDIA_HEADROOM_CMD). Storage 'offload' moves a finished recording to B2 after criticalMinAgeHours instead
 // of a day, whatever its views; batch 'defer' holds routine offloads (counted) but never Media's disk-pressure drain.
-// Gate off, the policy is exactly as before. A fake S3 (the B2 bucket) is spoken to by the real AWS SDK.
+// Gate off, the policy is exactly as before. A fake S3 (the B2 and R2 buckets) is spoken to by the real AWS SDK.
+// The answer is asked again before each move and promotion: a defer that comes while a pass uploads holds the rest, and
+// a pass chosen on 'offload' stops when the host no longer says it. The sweep's R2 promotions wait on defer, and so does
+// the rebuild for seeking before a move (heavy work, as while something records).
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
+const { execFileSync } = require('child_process');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-offload-headroom-'));
 const dir = (n) => { const d = path.join(tmp, n); fs.mkdirSync(d, { recursive: true }); return d; };
 const b2 = new Map();
+const r2 = new Map();
+const buckets = { 'b2-bucket': b2, 'r2-bucket': r2 };
+let onPut = null;   // (bucket, key) after a PUT is stored: a test changes the host's answer while a pass uploads
 
 function decodeAwsChunked(buf) {
     const out = [];
@@ -32,9 +39,10 @@ const s3 = http.createServer((req, res) => {
     req.on('end', () => {
         const [, bucket, ...rest] = decodeURIComponent(new URL(req.url, 'http://x').pathname).split('/');
         const key = rest.join('/');
-        if (bucket !== 'b2-bucket') { res.writeHead(404); return res.end(); }
+        const store = buckets[bucket];
+        if (!store) { res.writeHead(404); return res.end(); }
         if (!key && req.method === 'HEAD') { res.writeHead(200); return res.end(); }
-        const obj = b2.get(key);
+        const obj = store.get(key);
         if (req.method === 'HEAD' || req.method === 'GET') {
             if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
             res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/webm' });
@@ -43,11 +51,12 @@ const s3 = http.createServer((req, res) => {
         if (req.method === 'PUT') {
             let body = Buffer.concat(chunks);
             if (req.headers['x-amz-decoded-content-length'] || /aws-chunked/.test(req.headers['content-encoding'] || '')) body = decodeAwsChunked(body);
-            b2.set(key, body);
+            store.set(key, body);
+            if (onPut) onPut(bucket, key);
             res.writeHead(200, { ETag: '"e"' });
             return res.end();
         }
-        if (req.method === 'DELETE') { b2.delete(key); res.writeHead(204); return res.end(); }
+        if (req.method === 'DELETE') { store.delete(key); res.writeHead(204); return res.end(); }
         res.writeHead(405); res.end();
     });
 });
@@ -62,11 +71,11 @@ const host = (batch, storage, reasons = []) => async () => ({ code: batch === 'r
         VOD_PATH: dir('vods'), CLIPS_PATH: dir('clips'), FILES_PATH: dir('files'),
         THUMBNAILS_PATH: dir('thumbnails'), PASTES_PATH: dir('pastes'), OBJECTS_PATH: dir('objects'),
         MEDIA_B2_ENDPOINT: endpoint, MEDIA_B2_BUCKET: 'b2-bucket', MEDIA_B2_KEY_ID: 'k', MEDIA_B2_APP_KEY: 's', MEDIA_B2_REGION: 'us-west-004',
+        MEDIA_R2_ENDPOINT: endpoint, MEDIA_R2_BUCKET: 'r2-bucket', MEDIA_R2_ACCESS_KEY_ID: 'k', MEDIA_R2_SECRET_ACCESS_KEY: 's',
         AWS_REQUEST_CHECKSUM_CALCULATION: 'WHEN_REQUIRED', AWS_RESPONSE_CHECKSUM_VALIDATION: 'WHEN_REQUIRED',
         MEDIA_JOBS_ENABLED: 'false',
     });
     delete process.env.MEDIA_HEADROOM_CMD;
-    delete process.env.MEDIA_R2_ENDPOINT;
 
     const config = require('../server/config');
     const db = require('../server/db/database');
@@ -88,7 +97,8 @@ const host = (batch, storage, reasons = []) => async () => ({ code: batch === 'r
     console.log('✅ plan: gate off = as before; offload = sooner; defer = wait, but never the pressure drain');
 
     // Keep the disk-pressure drain out of this test, whatever this machine's disk looks like.
-    await storage.setSettings({ hotDiskPressurePct: 100, criticalDiskPct: 100, minFreeGb: 0 }, { reason: 'test: no pressure drain' });
+    // R2 promotions stay off until section 7, so sections 2 to 6 see the B2 offloads alone.
+    await storage.setSettings({ hotDiskPressurePct: 100, criticalDiskPct: 100, minFreeGb: 0, r2Enabled: false }, { reason: 'test: no pressure drain' });
     const bytes = crypto.randomBytes(100000);
     const addVod = async (id, { age, views = 0, accessed = null }) => {
         const name = `vod-live-${id}-1726900000000.webm`;
@@ -136,6 +146,83 @@ const host = (batch, storage, reasons = []) => async () => ({ code: batch === 'r
     assert.deepStrictEqual([s.migrated, s.offloadMode], [0, 'sooner'], JSON.stringify(s));
     assert.ok(fs.existsSync(young.file) && (await where(3)) === 'local');
     console.log('✅ offload keeps a recording finished 30 minutes ago local');
+
+    // ── 6. Changed while it uploads: asked again before each move ──
+    // A routine pass chosen while the host said run: a defer that comes after the first upload holds the second (counted).
+    const four = await addVod(4, { age: '-2 days' });
+    const five = await addVod(5, { age: '-2 days' });
+    headroom._setRunner(host('run', 'keep'));
+    onPut = (bucket) => { if (bucket === 'b2-bucket') { onPut = null; headroom._setRunner(host('defer', 'keep', ['CPU 91.0% busy over 15 minutes, above 80.0%'])); } };
+    s = await storage.runSweep();
+    assert.deepStrictEqual([s.migrated, s.deferredOffloads, s.offloadMode], [1, 1, 'wait'], JSON.stringify(s));
+    assert.deepStrictEqual([await where(4), await where(5)].sort(), ['b2', 'local'], 'one moved before the defer, one waits');
+    headroom._setRunner(host('run', 'keep'));
+    s = await storage.runSweep();
+    assert.deepStrictEqual([s.migrated, s.offloadMode, await where(4), await where(5)], [1, null, 'b2', 'b2'], JSON.stringify(s));
+    assert.ok(!fs.existsSync(four.file) && !fs.existsSync(five.file));
+    // A pass chosen on 'offload': when the host says keep after the first upload, the second (3 h old, the usual policy
+    // keeps it a day) stays.
+    await addVod(10, { age: '-3 hours' });
+    await addVod(11, { age: '-3 hours' });
+    headroom._setRunner(host('run', 'offload'));
+    onPut = (bucket) => { if (bucket === 'b2-bucket') { onPut = null; headroom._setRunner(host('run', 'keep')); } };
+    s = await storage.runSweep();
+    assert.deepStrictEqual([s.migrated, s.deferredOffloads, s.offloadMode], [1, 0, null], JSON.stringify(s));
+    assert.deepStrictEqual([await where(10), await where(11)].sort(), ['b2', 'local'], 'the second stays once the host says keep');
+    console.log('✅ asked again before each move: a defer holds the rest of the pass, keep ends an offload pass');
+
+    // ── 7. The sweep's own R2 promotions wait while the host says defer (a local one would go to B2 and R2) ──
+    await storage.setSettings({ r2Enabled: true }, { reason: 'test: R2 promotions' });
+    const popular = await addVod(12, { age: '-3 hours', views: 30, accessed: '-10 minutes' });
+    headroom._setRunner(host('defer', 'keep', ['CPU 91.0% busy over 15 minutes, above 80.0%']));
+    s = await storage.runSweep();
+    assert.deepStrictEqual([s.promoted, s.deferredPromotions > 0], [0, true], JSON.stringify(s));
+    assert.ok(fs.existsSync(popular.file) && (await where(12)) === 'local' && !b2.has(popular.key) && !r2.size, 'nothing uploaded to B2 or R2 while the host says defer');
+    headroom._setRunner(host('run', 'keep'));
+    s = await storage.runSweep();
+    assert.ok(s.promoted >= 1 && s.deferredPromotions === 0, JSON.stringify(s));
+    assert.ok((await where(12)) === 'r2' && r2.has(popular.key) && b2.has(popular.key), 'promoted once the host says run');
+    await storage.setSettings({ r2Enabled: false }, { reason: 'test: R2 promotions off again' });
+    console.log('✅ the VOD sweep\'s R2 promotions wait while the host says defer, and run after');
+
+    // ── 8. No rebuild for seeking while the host says defer: without pressure the move waits, under pressure it goes as it is ──
+    const have = (bin) => { try { execFileSync(bin, ['-version'], { stdio: 'ignore' }); return true; } catch { return false; } };
+    if (!have('ffmpeg') || !have('ffprobe')) {
+        console.log('rebuild under defer: skipped (needs ffmpeg and ffprobe)');
+    } else {
+        const tools = require('../server/vod/media-tools');
+        const layout = require('../server/vod/mp4-layout');
+        tools.hasRoomFor = async () => true;   // a test machine's /tmp may be under the disk guard's floor
+        const src = dir('src');
+        const v = path.join(src, 'v.mp4'), FRAG = path.join(src, 'frag.mp4');
+        execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=duration=6:size=64x48:rate=10', '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '10', v]);
+        execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', v, '-c', 'copy', '-movflags', '+frag_keyframe+empty_moov+default_base_moof', FRAG]);
+        const name = 'vod-live-13-1798000000000.mp4';
+        const file = path.join(process.env.VOD_PATH, name);
+        fs.copyFileSync(FRAG, file);
+        await db.run(`INSERT INTO vods (id, app_id, title, file_path, file_size, is_public, visibility, duration_seconds, storage_provider, view_count, created_at) OVERRIDING SYSTEM VALUE
+                VALUES (13, 'live', 't', ?, ?, 1, 'public', 6, 'local', 0, datetime('now', '-3 hours'))`, [file, fs.statSync(file).size]);
+        await model.sync('vod', 13);
+        const key = `vods/${name}`;
+        const layoutOfBytes = async (buf) => { const f = path.join(tmp, 'peek.mp4'); fs.writeFileSync(f, buf); return await layout.layoutOf({ filePath: f }); };
+        const row = async () => await db.get('SELECT storage_provider, layout_checked_at FROM vods WHERE id = 13');
+
+        headroom._setRunner(host('defer', 'offload', ['disk free 12.0% is below 15.0%']));
+        s = await storage.runSweep();
+        assert.strictEqual(s.offloadMode, 'sooner', JSON.stringify(s));   // (section 6's VOD 11 moves now; VOD 13 must not)
+        assert.ok(fs.existsSync(file) && !b2.has(key), 'without pressure the fragmented recording waits, nothing uploaded');
+        assert.deepStrictEqual([(await row()).storage_provider, (await row()).layout_checked_at], ['local', null], 'not rebuilt while the host says defer');
+        assert.strictEqual((await layout.layoutOf({ filePath: file })).fragmented, true, 'the file is as it was');
+
+        // Media's own disk pressure (free space under its floor): the drain never waits, and uploads the file as it is.
+        await storage.setSettings({ minFreeGb: 1000000, targetFreeGb: 1000000 }, { reason: 'test: pressure' });
+        s = await storage.runSweep();
+        assert.ok(s.underPressure && !s.critical && s.migrated === 1, JSON.stringify(s));
+        assert.strictEqual((await row()).storage_provider, 'b2');
+        assert.strictEqual((await layoutOfBytes(b2.get(key))).fragmented, true, 'under pressure while the host defers it goes up as it is');
+        await storage.setSettings({ minFreeGb: 0, targetFreeGb: 40 }, { reason: 'test: no pressure' });
+        console.log('✅ no rebuild for seeking while the host says defer: the move waits, or under pressure goes as it is');
+    }
 
     s3.close();
     process.exit(0);

@@ -24,7 +24,7 @@
  *      under disk pressure it drains oldest/least-watched VODs down to a
  *      low-water mark regardless of the popularity thresholds
  *      (the host's headroom answer moves them sooner on 'offload' and holds routine ones on 'defer')
- *   2. promotes popular VODs to R2
+ *   2. promotes popular VODs to R2 (not while the host's headroom says defer)
  *   3. demotes stale R2 VODs back to B2-only
  *   4. tiers native v2 objects (server/objects/tiering.js: its own policy and activation gate)
  */
@@ -603,7 +603,8 @@ async function cleanupSidecar(localPath) {
  * move (a request) and the CLI drain pass false; opts.waitForIdle (the sweep without disk pressure) lets a fragmented one
  * wait until nothing records rather than go up as it is. The move holds the VOD's file (health-job claimLayout): while
  * the health job rebuilds it the move is refused ({ deferred }), a later pass moves it; the rebuild's own put-back passes
- * opts.rebuilding.
+ * opts.rebuilding. opts.remux false (the sweep while the host's headroom says defer): the rebuild is heavy work and does
+ * not run now, as while something records (it waits with waitForIdle, else the file goes up as it is).
  */
 async function moveToCold(vodId, opts = {}) {
     const health = require('./health-job');
@@ -616,9 +617,9 @@ async function moveToCold(vodId, opts = {}) {
  * A local MP4 is rebuilt for seeking before it is uploaded (health-job layoutBeforeOffload; the caller holds the file).
  * After a rebuild (minutes) the row is read again and asked again what a move asks. → { vod, rebuilt } or { refused }.
  */
-async function _rebuildFirst(vod, { waitForIdle = false } = {}) {
-    const done = await require('./health-job').layoutBeforeOffload(vod, { waitForIdle });
-    if (done === 'wait') return { refused: { ok: false, deferred: true, error: 'waits until nothing records, to be rebuilt for seeking first' } };
+async function _rebuildFirst(vod, { waitForIdle = false, remux = true } = {}) {
+    const done = await require('./health-job').layoutBeforeOffload(vod, { waitForIdle, remux });
+    if (done === 'wait') return { refused: { ok: false, deferred: true, error: remux === false ? 'waits for headroom, to be rebuilt for seeking first' : 'waits until nothing records, to be rebuilt for seeking first' } };
     if (done === 'gone') return { refused: { ok: false, error: 'VOD not found' } };   // deleted during the rebuild
     if (done !== 'remuxed') return { vod, rebuilt: false };
     const again = await db.get('SELECT * FROM vods WHERE id = ?', [vod.id]);
@@ -628,14 +629,14 @@ async function _rebuildFirst(vod, { waitForIdle = false } = {}) {
     return { vod: again, rebuilt: true };
 }
 
-async function _moveToCold(vodId, { layout = true, waitForIdle = false } = {}) {
+async function _moveToCold(vodId, { layout = true, waitForIdle = false, remux = true } = {}) {
     let vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
     if (!vod || !vod.file_path) return { ok: false, error: 'VOD not found' };
     if (vod.is_recording) return { ok: false, error: 'VOD is currently recording' };
     if (await _held(vod)) return { ok: false, held: true, error: 'VOD is under a retention hold' };
     if (!providerConfigured('b2')) return { ok: false, error: 'B2 not configured' };
     if (layout) {
-        const first = await _rebuildFirst(vod, { waitForIdle });
+        const first = await _rebuildFirst(vod, { waitForIdle, remux });
         if (first.refused) return first.refused;
         vod = first.vod;
     }
@@ -1128,7 +1129,7 @@ async function runSweep() {
         if (!providerConfigured('b2')) return { skipped: true, reason: 'B2 not configured' };
         if (providerHealthy.b2 === false) return { skipped: true, reason: 'B2 unhealthy' };
 
-        let migrated = 0, bytesFreed = 0, promoted = 0, demoted = 0;
+        let migrated = 0, bytesFreed = 0, promoted = 0, demoted = 0, deferredPromotions = 0;
         const errors = [];
 
         sweepState.startedAt = Date.now();
@@ -1136,9 +1137,19 @@ async function runSweep() {
         const underPressure = needsDrain(disk, settings);
         const critical = isCritical(disk, settings);
         const ghosts = await reconcileGhosts();
-        // The host's measured answer (server/jobs/headroom.js; off unless MEDIA_HEADROOM_CMD): see hostOffloadPlan.
-        const headroom = await require('../jobs/headroom').ask();
+        // The host's measured answer (server/jobs/headroom.js; off unless MEDIA_HEADROOM_CMD): see hostOffloadPlan. A pass
+        // can upload for an hour, so it is asked again (cached for MEDIA_HEADROOM_CACHE_S) before each move and promotion.
+        const askHost = require('../jobs/headroom').ask;
+        let headroom = await askHost();
         const plan = hostOffloadPlan(headroom, underPressure);
+        let offloadMode = plan.mode;
+        const noteOffloadMode = (mode) => {
+            if (mode === sweepState.offloadMode) return;
+            if (mode === 'sooner') console.log(`[VodStorage] The host says offload: finished recordings older than ${settings.criticalMinAgeHours} h move to B2`);
+            else if (mode === 'wait') console.warn(`[VodStorage] Routine offloads to B2 wait for headroom: ${headroom.reasons.join('; ') || 'defer'}`);
+            else if (sweepState.offloadMode) console.log('[VodStorage] Offloads to B2 follow the usual policy again');
+            sweepState.offloadMode = mode;
+        };
 
         // 1) Cold offload to B2
         let candidates;
@@ -1185,16 +1196,24 @@ async function runSweep() {
             // The host says defer: routine uploads are batch work and wait for the next pass (counted, not lost).
             if (plan.wait) { deferredOffloads = candidates.length; candidates = []; }
         }
-        if (plan.mode !== sweepState.offloadMode) {
-            if (plan.mode === 'sooner') console.log(`[VodStorage] The host says offload: finished recordings older than ${settings.criticalMinAgeHours} h move to B2`);
-            else if (plan.mode === 'wait') console.warn(`[VodStorage] Routine offloads to B2 wait for headroom: ${headroom.reasons.join('; ') || 'defer'}`);
-            else if (sweepState.offloadMode) console.log('[VodStorage] Offloads to B2 follow the usual policy again');
-            sweepState.offloadMode = plan.mode;
-        }
+        noteOffloadMode(plan.mode);
 
         let skippedBackoff = 0, skippedHeld = 0, skippedWaiting = 0, quarantined = ghosts;
-        for (const vod of candidates) {
+        for (let i = 0; i < candidates.length; i++) {
+            const vod = candidates[i];
             if (underPressure && drainSatisfied(diskUsage(config.vod.path), settings)) break;
+            // Asked again before each move: a defer that came while earlier ones uploaded holds the rest of a routine pass
+            // (counted), and a pass chosen on 'offload' stops when the host no longer says it. The drain never waits.
+            headroom = await askHost();
+            if (!underPressure) {
+                const now = hostOffloadPlan(headroom, false);
+                if (now.wait || (plan.sooner && !now.sooner)) {
+                    if (now.wait) deferredOffloads += candidates.length - i;
+                    offloadMode = now.mode;
+                    noteOffloadMode(now.mode);
+                    break;
+                }
+            }
             const failedAt = offloadFailedAt.get(vod.id);
             if (failedAt && Date.now() - failedAt < OFFLOAD_RETRY_BACKOFF_MS) { skippedBackoff++; continue; }
             // Verify the file before spending an upload slot on it; a row whose file is
@@ -1210,7 +1229,8 @@ async function runSweep() {
                 continue;
             }
             // Under critical pressure the bytes come first: no rebuild before the upload. Without pressure one waits for it.
-            const result = await moveToCold(vod.id, { layout: !critical, waitForIdle: !underPressure });
+            // The rebuild is heavy work: while the host says defer it does not run (as while something records).
+            const result = await moveToCold(vod.id, { layout: !critical, waitForIdle: !underPressure, remux: headroom.batch !== 'defer' });
             if (result.ok) {
                 offloadFailedAt.delete(vod.id);
                 if (!result.already) { migrated++; bytesFreed += result.bytes || 0; }
@@ -1300,7 +1320,12 @@ async function runSweep() {
                 ORDER BY last_accessed_at DESC, id DESC
                 LIMIT ?
             `, [settings.r2MinViews, `-${settings.r2RecentAccessDays} days`, settings.r2MaxPerSweep]);
-            for (const vod of popular) {
+            for (let i = 0; i < popular.length; i++) {
+                const vod = popular[i];
+                // A promotion is batch work (an upload to B2 and R2, a rebuild for seeking first): it waits while the host
+                // says defer, as the native objects' promotions do (objects/tiering.js). Demotions only delete, and still run.
+                headroom = await askHost();
+                if (headroom.batch === 'defer') { deferredPromotions = popular.length - i; break; }
                 const result = await promoteToR2(vod.id, { trigger: 'sweep',
                     reason: `${(vod.view_count || 0) >= settings.r2MinViews ? `view_count ${vod.view_count || 0} >= r2MinViews ${settings.r2MinViews}` : 'public and read from B2, which charges per download,'} and last accessed ${vod.last_accessed_at} (within r2RecentAccessDays ${settings.r2RecentAccessDays})` });
                 if (result.ok && !result.already) { promoted++; bytesFreed += result.bytes || 0; }
@@ -1339,8 +1364,9 @@ async function runSweep() {
             skippedBackoff,
             skippedHeld,
             quarantined,
-            offloadMode: plan.mode,
+            offloadMode,
             deferredOffloads,
+            deferredPromotions,
             headroom: headroom.gate === 'on' ? { batch: headroom.batch, storage: headroom.storage, reasons: headroom.reasons } : undefined,
             diskPct: diskAfter.usePct,
             freeGb: Number((diskAfter.available / GB).toFixed(1)),
