@@ -264,6 +264,7 @@ async function recordPlacement(eventType, appId, subject, payload, { priority = 
 
 // Timeline invalidation events keep the contract payload exact (no app_id field); the object subject carries identity.
 const TIMELINE_TYPES = new Set(['media.timeline.marker', 'media.timeline.range']);
+const FRAME_TYPES = new Set(['media.frame.scene']);
 
 /**
  * Queue a timeline marker/range invalidation inside the transaction that changes the timeline.
@@ -278,6 +279,32 @@ async function recordTimeline(eventType, objectId, payload, { priority = 'low' }
     if (await db.isSandboxTenant(obj.app_id)) return null;
     const env = await outbox.enqueue(raw, {
         event_type: eventType,
+        actor: { type: 'service', id: 'media' },
+        subject: { type: 'object', id: String(objectId) },
+        visibility: 'internal',
+        priority,
+        payload,
+    });
+    stats.queued++;
+    return env;
+}
+
+/**
+ * Queue a media.frame.scene scene-change notification (plan-frames-1217) inside the transaction that commits
+ * the preview/scan that found it. Keyed to the canonical Media object and elapsed frame time; never a URL, raw
+ * signal, hash, subject identity, query or embedding.
+ */
+async function recordFrameScene(objectId, payload, { priority = 'low' } = {}) {
+    if (!FRAME_TYPES.has('media.frame.scene')) throw new Error('unknown frame event media.frame.scene');
+    if (!outbox) return null;
+    const raw = inTx();
+    const obj = await raw.prepare('SELECT app_id, visibility, lifecycle_status FROM media_objects WHERE id = ?').get(String(objectId));
+    if (!obj || obj.lifecycle_status === 'deleted' || obj.visibility === 'private') return null;
+    if (await db.isSandboxTenant(obj.app_id)) return null;
+    const key = payload && typeof payload === 'object' ? [payload.object_id == null ? '' : String(payload.object_id), payload.id == null ? '' : String(payload.id), payload.at_ms == null ? '' : String(payload.at_ms)] : null;
+    if (key && key[1] && (await raw.prepare(`SELECT 1 FROM event_outbox WHERE envelope->>'event_type' = 'media.frame.scene' AND envelope->'subject'->>'id' = ? AND envelope->'payload'->>'id' = ? AND envelope->'payload'->>'at_ms' = ? LIMIT 1`).get(String(objectId), key[1], key[2]))) return null;
+    const env = await outbox.enqueue(raw, {
+        event_type: 'media.frame.scene',
         actor: { type: 'service', id: 'media' },
         subject: { type: 'object', id: String(objectId) },
         visibility: 'internal',
@@ -544,4 +571,4 @@ function _reset() {
 }
 
 module.exports = {
-    recordView, init, initWriter, record, publish, recordPlacement, recordTimeline, recordIndexDocument, recordAiActivity, recordModeration, recordJob, recordUsage, checkUsage, recordObjectChanges, drainObjectChanges, discardObjectChanges, objectChangeEvent, kick, status, TYPES, PLACEMENT_TYPES, TIMELINE_TYPES, JOB_TRANSITIONS, _reset };
+    recordView, init, initWriter, record, publish, recordPlacement, recordTimeline, recordFrameScene, recordIndexDocument, recordAiActivity, recordModeration, recordJob, recordUsage, checkUsage, recordObjectChanges, drainObjectChanges, discardObjectChanges, objectChangeEvent, kick, status, TYPES, PLACEMENT_TYPES, TIMELINE_TYPES, FRAME_TYPES, JOB_TRANSITIONS, _reset };

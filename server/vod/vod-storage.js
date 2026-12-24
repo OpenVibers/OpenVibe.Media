@@ -166,8 +166,8 @@ function r2Policy(settings = getSettings()) {
     for (const k of R2_THRESHOLDS) t[k] = { value: settings[k], default: DEFAULTS[k], source: settingSource(k) };
     return {
         thresholds: t,
-        promote: `a local or B2 VOD that is not recording, with view_count >= r2MinViews (${settings.r2MinViews}) and last accessed within r2RecentAccessDays (${settings.r2RecentAccessDays} days); at most r2MaxPerSweep (${settings.r2MaxPerSweep}) per sweep`,
-        demote: `an R2 VOD not accessed for r2MaxIdleDays (${settings.r2MaxIdleDays} days), or never; at most ${R2_DEMOTE_PER_SWEEP} per sweep; the B2 canonical copy is checked (or copied back) first, and a held VOD is never moved`,
+        promote: `a local or B2 VOD that is not recording and not private, with view_count >= r2MinViews (${settings.r2MinViews}) or public and read from B2, and last accessed within r2RecentAccessDays (${settings.r2RecentAccessDays} days); at most r2MaxPerSweep (${settings.r2MaxPerSweep}) per sweep`,
+        demote: `an R2 VOD not accessed for r2MaxIdleDays (${settings.r2MaxIdleDays} days), or never, or private; at most ${R2_DEMOTE_PER_SWEEP} per sweep; the B2 canonical copy is checked (or copied back) first, and a held VOD is never moved`,
         demote_per_sweep: R2_DEMOTE_PER_SWEEP,
     };
 }
@@ -654,17 +654,22 @@ function cleanupStaleDownloads() {
     } catch { /* */ }
 }
 
-/** Restore an offloaded VOD to local disk. Restoring one served from R2 drops its R2 copy: logged as a demotion. */
+/**
+ * Restore an offloaded VOD to local disk. Restoring one served from R2 drops its R2 copy: logged as a demotion.
+ * ctx.copies: how many more copies of the file the caller will write beside it (a remux: 1). Such background work keeps
+ * the disk's whole reserve; a restore someone asked for keeps VOD_DISK_WARN_GB. Too little room: { ok: false, noRoom: true }
+ * before a byte is downloaded.
+ */
 async function moveToHot(vodId, ctx = {}) {
     const before = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
-    const result = await _moveToHot(vodId);
+    const result = await _moveToHot(vodId, ctx);
     if (before && providerOf(before) === 'r2') {
         await recordTierDecision({ vod: before, vodId, action: 'demote', from: 'r2', to: 'local', result, trigger: ctx.trigger || 'manual', reason: ctx.reason || 'restored to local disk' });
     }
     return result;
 }
 
-async function _moveToHot(vodId) {
+async function _moveToHot(vodId, { copies = null } = {}) {
     const vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
     if (!vod || !vod.file_path) return { ok: false, error: 'VOD not found' };
     // A hold freezes placement: restoring would flip the row to local and drop an R2 copy.
@@ -697,6 +702,13 @@ async function _moveToHot(vodId) {
             if (head) { provider = p; break; }
         }
         if (!head) return { ok: false, error: 'Object missing from remote storage' };
+        // 2026-12-23: the health job brought 22 GB back here in a quarter of an hour, one recording after another, and only
+        // then found no room to work on any of them: 40 GB free became 12.
+        const dir = path.dirname(local), size = Number(head.size) || 0;
+        const room = copies == null
+            ? await fs.promises.statfs(dir).then((s) => s.bavail * s.bsize - size >= getSettings().recorderWarnGb * GB, () => true)
+            : await tools().hasRoomFor(dir, size * (1 + copies));
+        if (!room) return { ok: false, noRoom: true, error: `no room on this disk for its ${(size / GB).toFixed(1)} GB` };
 
         const client = clientFor(provider);
         const obj = await client.send(new S3.GetObjectCommand({ Bucket: PROVIDER_ENV[provider].bucket, Key: key }));
@@ -1191,32 +1203,34 @@ async function runSweep() {
         // 2) R2 promotion for popular VODs
         if (settings.r2Enabled && providerAvailable('r2')) {
             const popular = await db.all(`
-                SELECT id, view_count, last_accessed_at FROM vods
+                SELECT id, view_count, last_accessed_at, storage_provider FROM vods
                 WHERE COALESCE(storage_provider, 'local') IN ('local', 'b2')
                   AND COALESCE(is_recording, 0) = 0
-                  AND COALESCE(view_count, 0) >= ?
+                  AND COALESCE(visibility, 'public') <> 'private'
+                  AND (COALESCE(view_count, 0) >= ? OR (storage_provider = 'b2' AND visibility = 'public'))
                   AND last_accessed_at IS NOT NULL
                   AND last_accessed_at >= datetime('now', ?)
+                ORDER BY last_accessed_at DESC, id DESC
                 LIMIT ?
             `, [settings.r2MinViews, `-${settings.r2RecentAccessDays} days`, settings.r2MaxPerSweep]);
             for (const vod of popular) {
                 const result = await promoteToR2(vod.id, { trigger: 'sweep',
-                    reason: `view_count ${vod.view_count || 0} >= r2MinViews ${settings.r2MinViews} and last accessed ${vod.last_accessed_at} (within r2RecentAccessDays ${settings.r2RecentAccessDays})` });
+                    reason: `${(vod.view_count || 0) >= settings.r2MinViews ? `view_count ${vod.view_count || 0} >= r2MinViews ${settings.r2MinViews}` : 'public and read from B2, which charges per download,'} and last accessed ${vod.last_accessed_at} (within r2RecentAccessDays ${settings.r2RecentAccessDays})` });
                 if (result.ok && !result.already) { promoted++; bytesFreed += result.bytes || 0; }
                 else if (result.held) skippedHeld++;
                 else if (!result.ok) errors.push({ id: vod.id, error: result.error });
             }
 
-            // 3) R2 demotion for stale VODs
+            // 3) R2 demotion for stale VODs, and at once for private ones: R2's price buys free downloads for everybody
             const stale = await db.all(`
-                SELECT id, last_accessed_at FROM vods
+                SELECT id, last_accessed_at, visibility FROM vods
                 WHERE storage_provider = 'r2'
-                  AND (last_accessed_at IS NULL OR last_accessed_at <= datetime('now', ?))
+                  AND (last_accessed_at IS NULL OR last_accessed_at <= datetime('now', ?) OR visibility = 'private')
                 LIMIT ${R2_DEMOTE_PER_SWEEP}
             `, [`-${settings.r2MaxIdleDays} days`]);
             for (const vod of stale) {
                 const result = await demoteFromR2(vod.id, { trigger: 'sweep',
-                    reason: `last accessed ${vod.last_accessed_at || 'never'} (idle longer than r2MaxIdleDays ${settings.r2MaxIdleDays})` });
+                    reason: vod.visibility === 'private' ? 'private: nobody but its owner downloads it' : `last accessed ${vod.last_accessed_at || 'never'} (idle longer than r2MaxIdleDays ${settings.r2MaxIdleDays})` });
                 if (result.ok && !result.already) demoted++;
             }
         }
