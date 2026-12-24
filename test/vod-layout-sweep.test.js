@@ -70,6 +70,15 @@ const job = require('../server/vod/health-job');
 // The free-disk guard keeps 5 GB or a tenth of the disk free; a test machine's /tmp (a tmpfs on our CI) may have less.
 // The sweep reads it at call time, so a room-enough stand-in covers these few-KB files.
 require('../server/vod/media-tools').hasRoomFor = async () => true;
+// A remux that loses a stream's end: its copy is measured short (a real ffmpeg copy keeps every stream).
+const tools = require('../server/vod/media-tools');
+const probeReal = tools.probeDuration;
+let cutShort = false;
+tools.probeDuration = async (src, o) => {
+    const r = await probeReal(src, o);
+    if (!cutShort || !String(src).endsWith('.layout.mp4')) return r;
+    return { ...r, seconds: 2, streams: r.streams.map((st) => ({ ...st, duration: '2.0' })) };
+};
 const said = console.log; const warned = console.warn;
 console.log = () => {}; console.warn = () => {};
 const copy = (from, name) => { const to = path.join(dir, name); fs.copyFileSync(from, to); return to; };
@@ -130,10 +139,12 @@ function serve(file) {
         assert.deepStrictEqual(storageCalls, [['moveToHot', 13, 1]]);
         assert.strictEqual((await layout.layoutOf({ filePath: hotFile })).fragmented, false);
 
-        // A remux that does not check out (the row says 400 s, the file is 6 s): the recording stays exactly as it was.
+        // A remux that does not check out (its copy measures 2 s, the file 6 s): the recording stays exactly as it was.
         const keep = copy(FRAG, 'keep.mp4');
         const before = fs.readFileSync(keep);
-        out = await job._checkLayout({ id: 14, local: keep, file_path: keep, duration_seconds: 400 });
+        cutShort = true;
+        out = await job._checkLayout({ id: 14, local: keep, file_path: keep, duration_seconds: 6 });
+        cutShort = false;
         assert.strictEqual(out.status, 'remux_failed');
         assert.ok(before.equals(fs.readFileSync(keep)), 'the original bytes are untouched');
         assert.ok(!fs.existsSync(keep + '.layout.mp4'));
@@ -160,7 +171,9 @@ function serve(file) {
         try { assert.strictEqual((await job._layoutSweep()).length, 2, 'an hour later they are'); } finally { Date.now = later; }
         hotNoRoom = false; storageCalls.length = 0;
         hotFile = copy(FRAG, 'back.mp4');
-        out = await job._checkLayout({ ...cloud(27), duration_seconds: 400 });
+        cutShort = true;
+        out = await job._checkLayout(cloud(27));
+        cutShort = false;
         assert.deepStrictEqual([out.status, storageCalls], ['remux_failed', [['moveToHot', 27, 1], ['moveToCold', 27]]], 'put back where it was');
         storageCalls.length = 0; hotFile = hot;
 
