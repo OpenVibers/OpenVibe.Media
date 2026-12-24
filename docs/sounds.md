@@ -5,7 +5,7 @@ podcast". Media keeps the recipe, renders it on request and caches the file, so 
 and nothing is destroyed: the sources are only read.
 
 Code: `server/sounds/recipe.js` (validate, arithmetic, cache key), `server/sounds/render.js` (recipe → one ffmpeg
-graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/routes.js` (HTTP), `migrations/0051_sounds.sql`.
+graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/routes.js` (HTTP), `migrations/0052_sounds.sql`.
 
 ## The recipe (`media.sound-recipe@1`)
 
@@ -61,6 +61,13 @@ output object; a second request for the same key joins the running job or gets t
 Auth as the jobs API: the app key (with `X-OV-User-Id` the caller acts for one of its users and may quote only what
 that user can see), a Network token with the verb, or a project token. `X-OV-Subject` names the maker's user subject.
 
+**The maker is a Network subject.** A sound made for an app's user is owned by that person's `usr_…` subject, the id
+their account's export and erasure name. Without `X-OV-Subject`, the `X-OV-User-Id` is resolved through Network
+(`identity.subject.resolve`, the legacy id map) before anything is stored: an app whose user ids Network does not map
+(only Live's are) must send `X-OV-Subject` (`400 media.sound.subject_required`), a user with no account cannot make a
+sound (`422 media.sound.subject_unknown`), and a lookup that fails is `503 media.sound.identity_unavailable` with
+`Retry-After`, never a sound under an app-local owner that no erasure would find.
+
 | Route | What |
 |---|---|
 | `POST /api/v2/:app/sounds` | `{ title?, visibility?, recipe }`, `Idempotency-Key` required → `202 { sound, deduped }`. The same key and body → `200` + `Idempotent-Replayed: true`; another body → `409 media.sound.idempotency_conflict`. |
@@ -73,7 +80,7 @@ visible as each source, and lowering a source lowers every sound that quotes it 
 read of `/s/:snd/audio` each source is checked again for that viewer, and any failure answers 404, the same as a
 missing id. Sandbox tenants have no public URL (`url`/`audio_url` are null) and `/s/` answers 404.
 
-**Deletion.** Deleting any source deletes the renders (trigger 0013) and marks the sound `deleted` (trigger 0051).
+**Deletion.** Deleting any source deletes the renders (trigger 0013) and marks the sound `deleted` (trigger 0052).
 Restoring brings both back once every source of the sound is ready again.
 
 **Account data.** A person's export carries `sounds.json` (their sounds, each with its versions' recipes; the renders

@@ -58,9 +58,30 @@ const { spawnSync } = require('child_process');
     const hasFfmpeg = spawnSync('ffmpeg', ['-version']).status === 0 && spawnSync('ffprobe', ['-version']).status === 0;
     if (!hasFfmpeg) { console.log('sound render: skipped (ffmpeg not found)'); fs.rmSync(tmp, { recursive: true, force: true }); return; }
 
-    const stub = http.createServer((req, res) => { req.resume(); req.on('end', () => { res.setHeader('Content-Type', 'application/json'); res.end(req.url === '/oauth/token' ? '{"access_token":"tok","token_type":"Bearer","expires_in":300}' : '{}'); }); });
+    // The Network stand-in: tokens, and identity_legacy_map for Live's users 5, 6 and 7 (8 has no account). `network.down`
+    // makes resolve-batch fail; `network.asked` counts its calls.
+    const SUBJECTS = { 5: 'usr_01JFS500000000000000000005', 6: 'usr_01JFS600000000000000000006', 7: 'usr_01JFS700000000000000000007' };
+    const network = { down: false, asked: 0 };
+    const stub = http.createServer((req, res) => {
+        let raw = '';
+        req.on('data', (c) => { raw += c; });
+        req.on('end', () => {
+            res.setHeader('Content-Type', 'application/json');
+            if (req.url === '/oauth/token') return res.end('{"access_token":"tok","token_type":"Bearer","expires_in":300}');
+            if (req.url === '/internal/identity/resolve-batch') {
+                network.asked++;
+                if (network.down) { res.statusCode = 503; return res.end('{"error":"unavailable"}'); }
+                const q = JSON.parse(raw);
+                const results = Object.fromEntries(q.ids.map((id) => [id, SUBJECTS[id] && q.system === 'live' ? { subject: { type: 'user', id: SUBJECTS[id] } } : null]));
+                return res.end(JSON.stringify({ results }));
+            }
+            res.end('{}');
+        });
+    });
     await new Promise((r) => stub.listen(0, '127.0.0.1', r));
     const stubUrl = `http://127.0.0.1:${stub.address().port}`;
+    require('../server/config').network.internalUrl = stubUrl;
+    process.env.OV_OAUTH_CLIENT_SECRET = 'test-client-secret';
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const waitFor = async (fn, ms = 60000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await fn()) return true; await sleep(50); } return false; };
 
@@ -207,7 +228,7 @@ const { spawnSync } = require('child_process');
     const soundStatus = async (id) => (await db.get('SELECT status FROM media_sounds WHERE id = ?', [id])).status;
     await model.softDelete(await model.getObject(tone));
     assert.deepStrictEqual([await st(ready.media_id), await st(wavId)], ['deleted', 'deleted'], 'the renders follow the source (0013)');
-    assert.deepStrictEqual([await soundStatus(s1.id), await soundStatus(again.body.sound.id)], ['deleted', 'deleted'], 'the sounds follow it (0051)');
+    assert.deepStrictEqual([await soundStatus(s1.id), await soundStatus(again.body.sound.id)], ['deleted', 'deleted'], 'the sounds follow it (0052)');
     assert.strictEqual((await anon(`/s/${s1.id}/audio`)).status, 404);
     await sleep(1100);   // the second delete is a later second than the first
     await model.softDelete(await model.getObject(noise));
@@ -221,7 +242,11 @@ const { spawnSync } = require('child_process');
 
     // ── A project sandbox: no public URL, and /s/ answers 404 ──
     const sbxSrc = await mk('sbx.m4a', ['-f', 'lavfi', '-i', 'sine=duration=3', '-c:a', 'aac'], 'sbx', 'unlisted');
-    const sbx = await call('POST', '/api/v2/sbx/sounds', { appKey: 'sbx-key', key: 'sbx-1', body: { visibility: 'public', recipe: { v: 1, parts: [{ src: sbxSrc, from_ms: 0, to_ms: 2000 }] } } });
+    const sbxBody = { visibility: 'public', recipe: { v: 1, parts: [{ src: sbxSrc, from_ms: 0, to_ms: 2000 }] } };
+    const sbxUser = await call('POST', '/api/v2/sbx/sounds', { appKey: 'sbx-key', key: 'sbx-1', body: sbxBody });
+    assert.deepStrictEqual([sbxUser.status, sbxUser.body.code], [400, 'media.sound.subject_required'],
+        "an app whose user ids Network cannot map must name the maker's subject: else the sound outlives the account");
+    const sbx = await call('POST', '/api/v2/sbx/sounds', { appKey: 'sbx-key', key: 'sbx-1', body: sbxBody, headers: { 'x-ov-subject': SUBJECTS[5] } });
     assert.strictEqual(sbx.status, 202, JSON.stringify(sbx.body));
     assert.deepStrictEqual([sbx.body.sound.url, sbx.body.sound.audio_url, sbx.body.sound.visibility], [null, null, 'unlisted']);
     assert.strictEqual((await waitSound(sbx.body.sound.id, { appId: 'sbx', appKey: 'sbx-key' })).status, 'ready');
@@ -264,6 +289,37 @@ const { spawnSync } = require('child_process');
         } }), (e) => e.code === 'not_found' && e.permanent === true);
     assert.deepStrictEqual([(await db.all("SELECT id FROM media_objects WHERE kind = 'asset'")).length, filesIn(objectDir)], [assetsBefore, filesBefore],
         'the finished render is dropped, not kept for an erased sound');
+
+    // ── The maker of an X-OV-User-Id sound is their Network subject, so their account's export and erasure find it ──
+    // (an app-local "app:live:user:5" owner matched no usr_ subject: the sound, its versions, inputs, cache rows and
+    // render object outlived an erasure Media confirmed).
+    const accountData = require('../server/account-data');
+    const s1Row = await db.get('SELECT owner_subject, owner_user_id FROM media_sounds WHERE id = ?', [s1.id]);
+    assert.deepStrictEqual([s1Row.owner_subject, s1Row.owner_user_id], [SUBJECTS[5], '5'], 'user 5 is resolved to their usr_ subject');
+    assert.strictEqual((await model.getObject(ready.media_id)).owner_subject, SUBJECTS[5], 'and so is the render object');
+    assert.strictEqual((await call('GET', `/api/v2/live/sounds/${s1.id}`)).status, 200, 'the app still reads it as user 5');
+    const eightBefore = (await db.all('SELECT id FROM media_sounds')).length;
+    const eight = await call('POST', '/api/v2/live/sounds', { user: 8, key: 'eight-1', body: { recipe: { v: 1, parts: [{ src: tone, from_ms: 0, to_ms: 1000 }] } } });
+    assert.deepStrictEqual([eight.status, eight.body.code], [422, 'media.sound.subject_unknown'], 'a user with no account cannot own a sound');
+    network.down = true;
+    const down = await call('POST', '/api/v2/live/sounds', { user: 7, key: 'down-1', body: { recipe: { v: 1, parts: [{ src: seven, from_ms: 0, to_ms: 1000 }] } } });
+    network.down = false;
+    assert.deepStrictEqual([down.status, down.body.code, Number(down.headers.get('retry-after')) > 0], [503, 'media.sound.identity_unavailable', true],
+        'Network failing is not read as "no subject": the request is refused, to be asked again');
+    assert.strictEqual((await db.all('SELECT id FROM media_sounds')).length, eightBefore, 'neither made a sound');
+    const exported = await accountData.exportPart(db.getDb(), [SUBJECTS[5]]);
+    const soundsOf5 = (exported.files.find((f) => f.name === 'sounds.json') || { content: [] }).content.map((x) => x.id);
+    assert.ok(soundsOf5.includes(s1.id) && soundsOf5.includes(quoted.body.sound.id), "user 5's export carries their sounds");
+    const mine5 = (await db.all('SELECT id FROM media_sounds WHERE owner_user_id = ?', ['5'])).map((r) => r.id);
+    const renders5 = (await db.all("SELECT id FROM media_objects WHERE kind = 'asset' AND owner_user_id = 5 AND lifecycle_status != 'deleted'")).map((r) => r.id);
+    assert.ok(mine5.length >= 3 && renders5.length >= 2, `user 5 made sounds and renders: ${mine5.length}, ${renders5.length}`);
+    const erased = await accountData.erase(db.getDb(), [SUBJECTS[5]]);
+    assert.strictEqual(erased.erased.sounds, mine5.length, `every sound user 5 made is erased by their usr_ subject: ${JSON.stringify(erased)}`);
+    assert.strictEqual((await db.all(`SELECT id FROM media_sounds WHERE owner_user_id = '5'`)).length, 0, 'no sound of theirs is left');
+    assert.strictEqual((await db.all(`SELECT 1 FROM media_sound_versions WHERE sound_id IN (${mine5.map(() => '?').join(',')})`, mine5)).length, 0, 'nor a version');
+    assert.strictEqual((await db.all(`SELECT 1 FROM media_sound_inputs WHERE sound_id IN (${mine5.map(() => '?').join(',')})`, mine5)).length, 0, 'nor an input');
+    assert.strictEqual((await db.all('SELECT 1 FROM media_sound_renders WHERE owner_subject = ?', [SUBJECTS[5]])).length, 0, 'nor a render cache row');
+    for (const id of renders5) assert.strictEqual(await st(id), 'deleted', `their render ${id} is erased`);
 
     server.close();
     stub.close();

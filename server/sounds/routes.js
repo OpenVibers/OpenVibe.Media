@@ -15,6 +15,10 @@
  *
  * Auth as the jobs API: the app key (with X-OV-User-Id, the caller acts for one of the app's users and quotes only what
  * that user may see), a Network token with the verb, or a project token. X-OV-Subject names the maker's user subject.
+ * A sound made for an app's user is always owned by that person's Network subject (usr_…), the id their account's
+ * export and erasure name: without X-OV-Subject it is resolved through Network (identity_legacy_map) before anything is
+ * stored. An app whose user ids Network cannot map must send X-OV-Subject (400 media.sound.subject_required), a user with
+ * no account cannot make one (422 media.sound.subject_unknown), and a failed lookup is 503 media.sound.identity_unavailable.
  * A sound is never more visible than its least visible source. Errors are RFC 9457 problems.
  */
 'use strict';
@@ -29,6 +33,7 @@ const access = require('../timelines/access');
 const queue = require('../jobs/queue');
 const jobs = require('../jobs/sound-render');
 const recipes = require('./recipe');
+const ownerSubjects = require('../objects/owner-subject');
 const { tenantAuth, tenantCors, namespaceGrant } = require('../auth');
 const { limits } = require('../actor-limits');
 
@@ -66,6 +71,36 @@ function makerOf(req) {
     const owner = subject || (userId != null ? `app:${req.appId}:user:${userId}` : req.principal ? req.principal.sub : `app:${req.appId}`);
     return { owner, userId };
 }
+let resolver = null;
+/**
+ * The Network subject (usr_…) of this app's user, from identity_legacy_map. Throws a SoundError when there is none:
+ * an app with no user-id space at Network, a user without an account, or Network unavailable (never read as "none").
+ */
+async function userSubject(appId, userId) {
+    const system = Object.prototype.hasOwnProperty.call(ownerSubjects.SOURCE_SYSTEMS, appId) ? ownerSubjects.SOURCE_SYSTEMS[appId] : null;
+    if (!system) throw new recipes.SoundError(400, 'media.sound.subject_required', "Name the maker in X-OV-Subject: this app's user ids have no OpenVibe account here");
+    let got;
+    try {
+        if (!resolver) resolver = ownerSubjects.createResolver();
+        got = await resolver.resolve(system, [String(userId)]);
+    } catch (err) {
+        console.warn('[Sounds] the maker could not be resolved:', err.message);
+        const e = new recipes.SoundError(503, 'media.sound.identity_unavailable', "The maker's account could not be looked up; ask again");
+        e.retryAfterS = 30;
+        throw e;
+    }
+    const subject = got.get(String(userId));
+    if (!ownerSubjects.isUserSubject(subject)) throw new recipes.SoundError(422, 'media.sound.subject_unknown', 'This user has no OpenVibe account to own a sound');
+    return subject;
+}
+
+/** makerOf for a sound about to be stored: an app's user is their Network subject, never an app-local owner. */
+async function storedMakerOf(req) {
+    const maker = makerOf(req);
+    if (!maker || ownerSubjects.isUserSubject(maker.owner) || maker.userId == null) return maker;
+    return { ...maker, owner: await userSubject(req.appId, maker.userId) };
+}
+
 const ownsObject = (maker, obj) => (!!obj.owner_subject && obj.owner_subject === maker.owner)
     || (maker.userId != null && obj.owner_user_id != null && Number(obj.owner_user_id) === Number(maker.userId));
 const ownsSound = (req, maker, sound) => (req.authType !== 'user' && !req.headers['x-ov-subject']) || sound.owner_subject === maker.owner
@@ -167,10 +202,10 @@ router.use(tenantCors);
 
 router.post('/', transform, limits('media.sound.create', QUEUE), async (req, res) => {
     try {
-        const maker = makerOf(req);
-        if (!maker) return problem(res, 400, 'media.sound.invalid', 'X-OV-Subject must be a user subject');
+        if (!makerOf(req)) return problem(res, 400, 'media.sound.invalid', 'X-OV-Subject must be a user subject');
         const key = req.headers['idempotency-key'];
         if (!key || !/^[\x21-\x7e]{1,200}$/.test(String(key))) return problem(res, 400, 'media.sound.idempotency_key_required', 'Send an Idempotency-Key of 1-200 visible ASCII characters');
+        const maker = await storedMakerOf(req);
         const b = req.body || {};
         const title = b.title == null ? '' : String(b.title).trim().slice(0, 200);
         const visibility = b.visibility == null ? 'private' : String(b.visibility);
