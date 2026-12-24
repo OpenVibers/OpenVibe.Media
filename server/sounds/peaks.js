@@ -8,7 +8,8 @@
  * A slice of an object's waveform for drawing. The audio is decoded once to 8 kHz mono 16-bit PCM and kept in memory
  * as four fixed levels of 8-bit [min, max] pairs (20, 80, 320 and 1280 ms per point), keyed by the object and its
  * current source file, so a replaced file is decoded again. Access is the frame routes' access (the same object
- * rules, source policy and sandbox refusal), checked before the decode and again after it. Every answer is checked
+ * rules, source policy and sandbox refusal) over frame objects and ready audio objects, checked before the decode and
+ * again after it; a failed object lookup is a 503, never "missing". Every answer is checked
  * against the released contract before it is sent.
  */
 const crypto = require('node:crypto');
@@ -129,7 +130,7 @@ function sliceOf(objectId, built, level, fromMs, toMs) {
 }
 
 /**
- * frames: the frame service (authorize, isActiveRecordingId). Two callers of the same object and file share one
+ * frames: the frame service (authorizeSound, isActiveRecordingId). Two callers of the same object and file share one
  * decode; at most `maxDecodes` run at once and `maxWaiting` wait, the rest are told to retry. A failed decode is
  * never cached.
  */
@@ -154,7 +155,7 @@ function createPeaksService({ frames, deriveJobs = derive, decode = decodeLevels
 
     // The object, its current local file and that file's identity. Unknown state is a 503, never "no sound".
     async function current(objectId, principal) {
-        const obj = await frames.authorize(objectId, principal);
+        const obj = await frames.authorizeSound(objectId, principal);
         if (await frames.isActiveRecordingId(obj.id)) throw peaksError(409, 'sounds.recording_open', 'The recording is still running; peaks come when it ends');
         let source;
         try { source = await deriveJobs.resolveSource(obj); }

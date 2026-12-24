@@ -148,6 +148,54 @@ const jwt = require('jsonwebtoken');
         assert.strictEqual(r.status, 422, r.text);
         assert.strictEqual(r.body.code, 'sounds.no_audio');
 
+        // A sound that is only a sound: an uploaded audio file (kind file) and a sound asset have peaks, like a video;
+        // the frame rules alone answered them as missing. Private stays missing to a signed-out caller and to another
+        // account, and the owner reads it.
+        {
+            const OTHER = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
+            const otherToken = jwt.sign({ iss: 'https://openvibe.network', sub: 8, subject_id: OTHER, aud: ['openvibe.media', 'openvibe.network'], iat: now, exp: now + 600 }, keys.privateKey, { algorithm: 'RS256' });
+            const audioObject = async (kind, file, visibility, owner = null) => {
+                const id = await model.createObject({ app_id: 'live', kind, mime_type: 'audio/wav', visibility, lifecycle_status: 'ready', owner_subject: owner, size_bytes: fs.statSync(file).size });
+                await model.upsertLocation(id, { provider: 'local', key: file, state: 'present' });
+                return id;
+            };
+            const upload = await audioObject('file', tone(path.join(process.env.OBJECTS_PATH, 'upload.wav')), 'public');
+            const asset = await audioObject('asset', tone(path.join(process.env.OBJECTS_PATH, 'asset.wav')), 'unlisted');
+            const mine = await audioObject('file', tone(path.join(process.env.OBJECTS_PATH, 'mine.wav')), 'private', OWNER);
+            for (const id of [upload, asset]) {
+                r = await get(`/v1/sounds/${id}/peaks?level=0`);
+                assert.strictEqual(r.status, 200, 'an audio object has peaks: ' + r.text.slice(0, 300));
+                valid(r.body);
+                assert.deepStrictEqual([r.body.object_id, r.body.length, r.body.duration_ms], [id, 100, 2000]);
+                assert.ok(r.body.data[1] >= 60 && r.body.data.slice(100).every((v) => v === 0), 'the audio file holds the tone, then silence');
+            }
+            for (const [headers, who] of [[{}, 'a signed-out caller'], [{ Authorization: 'Bearer ' + otherToken }, 'another account']]) {
+                r = await get(`/v1/sounds/${mine}/peaks`, headers);
+                assert.deepStrictEqual([r.status, r.body && r.body.code], [404, 'resource.not_found'], `a private audio file is missing to ${who}: ${r.text}`);
+                assert.ok(!r.text.includes('"data"'));
+            }
+            r = await get(`/v1/sounds/${mine}/peaks`, { Authorization: 'Bearer ' + ownerToken });
+            assert.strictEqual(r.status, 200, r.text.slice(0, 300));
+            valid(r.body);
+            await db.run("UPDATE media_objects SET lifecycle_status = 'deleted' WHERE id = ?", [upload]);
+            assert.strictEqual((await get(`/v1/sounds/${upload}/peaks`)).status, 404, 'a deleted audio file is missing, even with its peaks in memory');
+        }
+
+        // An object lookup that fails is unknown, a retryable 503, never "missing"; a lookup that finds nothing stays 404.
+        {
+            const realAccess = require('../server/timelines/access');
+            const broken = createFrameService({ objectAccess: { ...realAccess, objectFor: async () => { throw new Error('database down'); } } });
+            const svc = await serve(createRoutes({ service: createPeaksService({ frames: broken, decode: counted() }), enabled: true }));
+            r = await svc(`/v1/sounds/${pub}/peaks`);
+            assert.deepStrictEqual([r.status, r.body && r.body.code], [503, 'sounds.unavailable'], 'a failed lookup is not a missing sound: ' + r.text);
+            assert.strictEqual(r.headers.get('retry-after'), '5');
+            assert.ok(!r.text.includes('"data"'));
+            const absent = createFrameService({ objectAccess: { ...realAccess, objectFor: async (id, p) => realAccess.objectFor(id, p) } });
+            const svc2 = await serve(createRoutes({ service: createPeaksService({ frames: absent, decode: counted() }), enabled: true }));
+            assert.strictEqual((await svc2('/v1/sounds/med_01JAB2C3D4E5F6G7H8J9K0MNPQ/peaks')).status, 404, 'a missing object stays 404');
+            assert.strictEqual((await svc2(`/v1/sounds/${priv}/peaks`)).status, 404, 'a private object stays 404');
+        }
+
         // Two callers at once share one decode.
         {
             const g = gate();

@@ -10,8 +10,9 @@ as is.
   `[min, max]` pairs at 20, 80, 320 and 1280 ms per point (`level` 0 to 3, default 1). A window is snapped outward to
   whole points and stops at the end of the sound. One answer holds at most 200000 points.
 - **Access** is the frame routes' access: the same object rules, source policy and sandbox refusal, and private is
-  answered as missing. It is checked before the decode and again after it. If the file changed meanwhile, the answer is
-  503 `sounds.source_changed` (retry).
+  answered as missing. It covers what frames serve and every ready audio object (an uploaded file, an attachment, a
+  sound asset). An object lookup that fails is 503, never missing. It is checked before the decode and again after
+  it. If the file changed meanwhile, the answer is 503 `sounds.source_changed` (retry).
 - **Answers that are not peaks:** no audio stream is 422 `sounds.no_audio`, never an empty waveform. A running
   recording is 409 `sounds.recording_open`. A file only in cloud storage is 409 `sounds.peaks_cold`. A gone file is
   410. More than 24 hours of audio is 422. A busy decoder is 429. A failed lookup or decode is 503. Failures are
