@@ -1196,6 +1196,49 @@ const http = require('http');
         assert.deepStrictEqual(await audSeen(), [[aud + 30000, 20], [aud + 30000, 20]], 'audience live progress renews both actor tables');
     });
 
+    await check('initial-non-progress: a first live observation without playback or a start is not watching now and raises no peak', async () => {
+        const raw = db.getDb();
+        const liveNow = async (service, kind, id) => (await getAuthed(`/aggregate?scope=item&service=${service}&kind=${kind}&id=${id}&days=7&real=1&now=1`, SERVICE)).json.totals;
+        const t = Date.now() - 60000;   // every beat below lands in the past 90 s (a future beat is never watching now)
+        // 1. The very first live heartbeat at 0 s and no confirmed start: a row is born, but nobody is watching yet.
+        await recordAt('test', 'stream', 'inp_first', 'live', 0, 'inp_first_s', { now: t, ip: '10.9.5.1' });
+        let totals = await liveNow('test', 'stream', 'inp_first');
+        assert.strictEqual(totals.live_now, 0, 'no watching-now before real playback');
+        assert.strictEqual(totals.peak_concurrent, null, 'and no live peak before real playback');
+        const firstRow = await raw.prepare("SELECT live, last_seen_ms FROM content_view_actors WHERE service = 'test' AND kind = 'stream' AND item_id = 'inp_first'").get();
+        assert.deepStrictEqual([firstRow.live, firstRow.last_seen_ms], [false, null], 'the born row carries no live freshness');
+        // A repeat at 0 s is still no playback.
+        await recordAt('test', 'stream', 'inp_first', 'live', 0, 'inp_first_s', { now: t + 15000, ip: '10.9.5.1' });
+        totals = await liveNow('test', 'stream', 'inp_first');
+        assert.deepStrictEqual([totals.live_now, totals.peak_concurrent], [0, null], 'a non-progress repeat changes nothing');
+        // Real playback then counts at once, from its own time.
+        await recordAt('test', 'stream', 'inp_first', 'live', 5, 'inp_first_s', { now: t + 30000, ip: '10.9.5.1' });
+        totals = await liveNow('test', 'stream', 'inp_first');
+        assert.deepStrictEqual([totals.live_now, totals.peak_concurrent], [1, 1], 'the first progress makes the viewer watching now and the peak 1');
+
+        // 2. A fresh non-live row (a VOD watch) followed by a non-progress live beat must not turn into a live viewer.
+        await recordAt('test', 'stream', 'inp_watch', 'watch', 5, 'inp_watch_s', { now: t, ip: '10.9.5.2', start: true });
+        await recordAt('test', 'stream', 'inp_watch', 'live', 0, 'inp_watch_s', { now: t + 1000, ip: '10.9.5.2' });
+        totals = await liveNow('test', 'stream', 'inp_watch');
+        assert.deepStrictEqual([totals.live_now, totals.peak_concurrent], [0, null], 'a watch row is not made live by a non-progress beat');
+
+        // 3. A confirmed start is real playback even at 0 s.
+        await recordAt('test', 'stream', 'inp_start', 'live', 0, 'inp_start_s', { now: t, ip: '10.9.5.3', start: true });
+        totals = await liveNow('test', 'stream', 'inp_start');
+        assert.deepStrictEqual([totals.live_now, totals.peak_concurrent], [1, 1], 'a confirmed start counts');
+
+        // 4. Chat audience refs write both actor tables and the audience rollup: the same rule holds in each.
+        await recordAt('chat', 'server', 'inp_srv', 'live', 0, 'inp_srv_s', { now: t, ip: '10.9.5.4' });
+        for (const table of ['content_view_actors', 'content_view_audience_actors']) {
+            const r = await raw.prepare(`SELECT live, last_seen_ms FROM ${table} WHERE service = 'chat' AND kind = 'server' AND item_id = 'inp_srv'`).get();
+            assert.deepStrictEqual([r.live, r.last_seen_ms], [false, null], `${table}: no live freshness before real playback`);
+        }
+        for (const table of ['content_view_counts', 'content_view_audience_counts']) {
+            const r = await raw.prepare(`SELECT live_peak FROM ${table} WHERE service = 'chat' AND kind = 'server' AND item_id = 'inp_srv'`).get();
+            assert.strictEqual(r ? r.live_peak : null, null, `${table}: no live peak before real playback`);
+        }
+    });
+
     await check('anonymous site live summary never names profile activity (stable, legacy or withdrawn)', async () => {
         const now = Date.now();
         let ip = 0;

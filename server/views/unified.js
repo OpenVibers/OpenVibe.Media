@@ -546,7 +546,8 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
         const movedBucket = bucket !== prevBucket;
         // Watching-now follows progress within this page load, not the all-time maximum: a viewer who watched 20
         // minutes before and reloads at 5 s is still watching. A real play/replay resets the page baseline; a
-        // heartbeat renews only while this page's playback advances.
+        // heartbeat renews only while this page's playback advances. Until then, from the very first row on, the
+        // viewer is not live: no live flag, no freshness, no peak (a first beat at 0 s without a start is not playback).
         const prevLiveSeconds = Number(prior && prior.live_seconds) || 0;
         const liveStart = how === 'live' && event.start === true;
         const renewSeen = how === 'live' && (liveStart || seconds > prevLiveSeconds);
@@ -576,8 +577,8 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
                                 THEN excluded.furthest_bucket
                             ELSE ${table}.furthest_bucket END`,
             [ref.service, ref.kind, ref.id, actor, now, real ? now : null, pub ? now : null, newPerson ? now : null,
-                completed ? now : null, now, watched, engaged ? now : null, how === 'live', bucket, how === 'chat' ? now : null,
-                how === 'live' ? seconds : 0, renewSeen, how === 'chat', how === 'live', liveStart, how === 'live']);
+                completed ? now : null, how !== 'live' || renewSeen ? now : null, watched, engaged ? now : null, renewSeen, bucket,
+                how === 'chat' ? now : null, how === 'live' ? seconds : 0, renewSeen, how === 'chat', renewSeen, liveStart, how === 'live']);
         }
 
         if (movedBucket) {
@@ -590,8 +591,9 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
             [ref.service, ref.kind, ref.id, bucket]);
         }
 
+        // The peak is raised only by a viewer who is watching now (this event renewed them).
         let livePeak = null;
-        if (how === 'live') {
+        if (renewSeen) {
             const seen = await db.get(
                 `SELECT COUNT(*) AS n FROM ${actorTable} WHERE service = ? AND kind = ? AND item_id = ? AND live = true AND last_seen_ms >= ? AND last_seen_ms <= ?`,
                 [ref.service, ref.kind, ref.id, now - LIVE_WINDOW_MS, now]);
