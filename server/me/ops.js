@@ -20,6 +20,7 @@
 const db = require('../db/database');
 const namespaces = require('../objects/namespaces');
 const copyReport = require('../objects/copy-report');
+const storeCosts = require('../placement/store-costs');
 
 const iso = require('./explorer').iso;
 const clip = (s, n) => (s == null ? null : String(s).slice(0, n));
@@ -183,6 +184,8 @@ async function tiering(appId, limit) {
             } : null,
         },
         native_objects: nativeObjects,
+        // What each store's copies cost a month at today's list prices, and the bill if every item stood in one.
+        store_costs: storeCosts.monthly(await storeCosts.recorded(appId)),
         note: 'VODs tier by the media.storage_tier policy; native v2 objects keep their canonical copy and are cached in R2 by the media.object_tier policy, only while its activation gate is on (dry runs otherwise). The sweep, the gate and the provider switches are service-wide; counts follow the scope.',
     };
 }

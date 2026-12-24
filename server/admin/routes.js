@@ -48,6 +48,7 @@ const path = require('path');
 const db = require('../db/database');
 const config = require('../config');
 const vodStorage = require('../vod/vod-storage');
+const storeCosts = require('../placement/store-costs');
 const recorder = require('../vod/recorder');
 const tools = require('../vod/media-tools');
 const thumbService = require('../thumbnails/thumbnail-service');
@@ -312,7 +313,9 @@ router.get('/tiers', async (req, res) => {
 
         res.json({
             ...status,
-            note: 'providers/local/tiers/clipTiers are service-wide; `app` is scoped to this app.',
+            // Service-wide like the bill: each store's month at list price, and every item in one store.
+            storeCosts: storeCosts.monthly(await storeCosts.recorded(null)),
+            note: 'providers/local/tiers/clipTiers/storeCosts are service-wide; `app` is scoped to this app.',
             app: {
                 app_id: req.appId,
                 tiers: {
@@ -702,6 +705,7 @@ router.get('/buckets', async (req, res) => {
         const force = req.query.force === '1' || req.query.force === 'true';
         const [buckets, usage] = await Promise.all([vodStorage.bucketStatus(), vodStorage.getBucketUsage(force)]);
         const costs = vodStorage.estimateCloudCosts(usage);
+        costs.prices = storeCosts.prices();   // the same price table, with the day each price was read and its page
         res.json({ usage, costs, buckets, cachedAt: Date.now(), checkedAt: new Date().toISOString() });
     } catch (err) {
         console.error('[Admin] Bucket status error:', err.message);
