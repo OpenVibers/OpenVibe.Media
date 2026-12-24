@@ -79,7 +79,7 @@ async function _scanOne(vod, { deep }) {
                 const back = await storage.moveToHot(vod.id, { trigger: 'health', reason: 'needs repair', copies: 1 });
                 if (back && back.ok) {
                     r = await repair.repairVod((await db.get('SELECT * FROM vods WHERE id = ?', [vod.id])) || vod, opts);
-                    if (!r.ok) await storage.moveToCold(vod.id).catch(() => null);   // the next try brings it here again
+                    if (!r.ok) await storage.moveToCold(vod.id, { layout: false }).catch(() => null);   // as it was; the next try brings it here again
                 } else if (back && back.noRoom) {
                     r = { ok: false, error: back.error };
                 } else if (back && /missing from remote storage/i.test(String(back.error || ''))) {
@@ -323,11 +323,52 @@ async function _masterSweep() {
 // fragmented one is brought to this host, remuxed (stream copy, +faststart) into a new file that must check out (the
 // moov first, no moof, the same length to 2%) before it replaces the local copy. B2's canonical copy is untouched until
 // the storage tier moves the VOD out again, with the remuxed file. At most one remux a pass.
+// 12-23: the tier move asks first (layoutBeforeOffload), so a recording is rebuilt before it goes to B2, not fetched
+// back for it; a rebuild that does not check out is kept on the row and tried at most twice a file version.
 const LAYOUT_BATCH = 25;   // checks a pass: each is three 16-byte range reads (4 took 11 h for production's 521 recordings); still one remux a pass
 const LAYOUT_ROOM_WAIT_MS = 60 * 60000;   // one there was no room for is asked again after this
 const _layoutWaiting = new Map();   // id -> when, for those
-const _layoutSkip = new Set();   // ids this process could not read, fetch or fix (tried again after a restart)
+const _layoutSkip = new Set();   // ids this process could not read, fetch or fix (after a restart: again, but a failed rebuild only up to LAYOUT_MAX_TRIES)
+const _layoutBusy = new Set();   // ids being checked or rebuilt now (the sweep and a tier move never work on one file at once)
+const LAYOUT_MAX_TRIES = 2;   // rebuilds of one file version that did not check out; then it is left for a person (/me/ops)
 const _objects = () => require('../objects/model');
+
+/** Left for a person: two rebuilds of this file version (its size) did not check out. */
+const _layoutLeft = (vod) => Number(vod.layout_tries) >= LAYOUT_MAX_TRIES && Number(vod.layout_tried_size) === Number(vod.file_size);
+
+/** A rebuild that did not check out, kept on the row (12-23: kept in memory, every restart fetched and tried it again). */
+async function _layoutTried(vod, error) {
+    const size = Number(vod.file_size) || 0;
+    try {
+        const row = await db.get(`UPDATE vods SET layout_tries = CASE WHEN layout_tried_size = ? THEN COALESCE(layout_tries, 0) + 1 ELSE 1 END,
+            layout_tried_size = ?, layout_error = ? WHERE id = ? RETURNING layout_tries`, [size, size, String(error).slice(0, 300), vod.id]);
+        return Number(row && row.layout_tries) || 0;
+    } catch (e) { console.warn(`[VOD-Health] layout: vod ${vod.id}'s try not recorded: ${e.message}`); return 0; }
+}
+
+/** The longest end (start + duration) of each audio and video stream a probe saw, and of all of them. */
+function _lengths(probe) {
+    const byType = {};
+    for (const st of (probe && probe.streams) || []) {
+        const d = parseFloat(st.duration), start = parseFloat(st.start_time) || 0;
+        if ((st.codec_type === 'video' || st.codec_type === 'audio') && Number.isFinite(d) && d > 0) byType[st.codec_type] = Math.max(byType[st.codec_type] || 0, start + d);
+    }
+    return { byType, longest: Math.max(Number(probe && probe.seconds) || 0, ...Object.values(byType)) };
+}
+const _say = (l) => Object.entries(l.byType).map(([t, s]) => `${t} ${Math.round(s)} s`).join(', ') || `${Math.round(l.longest)} s`;
+
+/**
+ * The rebuilt file keeps what its source has: each stream as long as the source's, to 3 s or 2%. 12-23: 7263, 7260 and
+ * 6436 were refused every time as "141 s for 148 s": one number (the container's) against the row's length, while their
+ * audio ends 5 to 7 s before the picture. The source is the measure; the row's length only when the source cannot be read.
+ */
+function _lengthsKept(source, remux, expectSeconds) {
+    const near = (got, want) => Math.abs(got - want) <= Math.max(3, want * 0.02);
+    const a = _lengths(source), b = _lengths(remux);
+    if (!(a.longest > 0)) return { ok: expectSeconds > 0 ? near(b.longest, expectSeconds) : b.longest > 0, said: `${_say(b)} for ${Math.round(expectSeconds)} s` };
+    const ok = near(b.longest, a.longest) && Object.entries(a.byType).every(([t, s]) => b.byType[t] > 0 && near(b.byType[t], s));
+    return { ok, said: `${_say(b)} for ${_say(a)}` };
+}
 
 /** Remux an MP4 into a faststart one beside it; it replaces the file only when it checks out. */
 async function _remuxVerified(filePath, expectSeconds) {
@@ -337,6 +378,10 @@ async function _remuxVerified(filePath, expectSeconds) {
     const bytes = (await fs.promises.stat(filePath)).size;
     if (!(await tools.hasRoomFor(path.dirname(filePath), bytes))) return { ok: false, noRoom: true, error: 'no room for the remux copy' };
     const tmp = filePath + '.layout.mp4';
+    // unmeasured: a run that says nothing about the file (killed at its budget or by a restart, ffmpeg/ffprobe did not
+    // start, a probe timed out) is not one of its tries (_layoutTried); it is asked again, as before 12-23.
+    const source = await tools.probeDuration(filePath, { timeoutMs: 30000 });
+    if (source && !source.ok && source.transient) return { ok: false, unmeasured: true, error: `the source could not be measured (${source.error})` };
     const code = await new Promise((resolve) => {
         let p;
         try { p = spawn('ffmpeg', ['-v', 'error', '-y', '-i', filePath, '-c', 'copy', '-movflags', '+faststart', '-fflags', '+genpts', tmp], { stdio: 'ignore' }); } catch { return resolve(-1); }
@@ -344,15 +389,20 @@ async function _remuxVerified(filePath, expectSeconds) {
         p.on('error', () => { clearTimeout(timer); resolve(-1); });
         p.on('close', (c) => { clearTimeout(timer); resolve(c); });
     });
+    // null: SIGKILLed at its budget; -1: did not start; 255: stopped by a signal (a restart) — ffmpeg's own exit for that.
+    if (code === null || code === -1 || code === 255) { await tools.removeFile(tmp); return { ok: false, unmeasured: true, error: `ffmpeg was stopped (${code})` }; }
     if (code !== 0) { await tools.removeFile(tmp); return { ok: false, error: `ffmpeg exited ${code}` }; }
     const after = await layout.layoutOf({ filePath: tmp });
     const probe = await tools.probeDuration(tmp, { timeoutMs: 30000 });
+    if (probe && !probe.ok && probe.transient) { await tools.removeFile(tmp); return { ok: false, unmeasured: true, error: `the remuxed copy could not be measured (${probe.error})` }; }
     const seconds = Number(probe && probe.seconds) || 0;
-    const close = expectSeconds > 0 ? Math.abs(seconds - expectSeconds) <= Math.max(3, expectSeconds * 0.02) : seconds > 0;
-    if (!after.ok || after.fragmented || !after.moovFirst || !close) {
+    const kept = _lengthsKept(source && source.ok ? source : null, probe && probe.ok ? probe : null, expectSeconds);
+    if (!after.ok || after.fragmented || !after.moovFirst || !kept.ok) {
         await tools.removeFile(tmp);
-        return { ok: false, error: `the remuxed copy did not check out (${after.kinds.join(',') || after.error}, ${Math.round(seconds)} s for ${Math.round(expectSeconds)} s)` };
+        return { ok: false, error: `the remuxed copy did not check out (${(after.kinds || []).join(',') || after.error}, ${kept.said})` };
     }
+    // Deleted while it was rebuilt (its file removed by the delete paths): the copy must not bring the recording back.
+    if (!fs.existsSync(filePath)) { await tools.removeFile(tmp); return { ok: false, gone: true, error: 'the recording was removed during its rebuild' }; }
     await fs.promises.rename(tmp, filePath);
     return { ok: true, bytes: (await fs.promises.stat(filePath)).size, seconds };
 }
@@ -398,7 +448,7 @@ async function _publishRepaired(vodId, { offload = true } = {}) {
     if (head.size === fs.statSync(local).size) return withServed('same');
     try {
         if (offload) {
-            const r = await storage.moveToCold(vodId);
+            const r = await storage.moveToCold(vodId, { layout: false, rebuilding: true });
             return r && r.ok ? 'published' : 'failed';
         }
         await storage.uploadFile('b2', key, local, 'video/mp4');
@@ -415,7 +465,23 @@ function _layoutNoRoom(id, error) {
     return { id, status: 'no_room' };
 }
 
-async function _checkLayout(vod) {
+/** opts.remux false: a fragmented one is not rebuilt now ('deferred'); opts.claimed: the caller holds this VOD (claimLayout). */
+async function _checkLayout(vod, opts = {}) {
+    if (_layoutLeft(vod)) return { id: vod.id, status: 'left' };
+    if (opts.claimed) return await _checkLayoutNow(vod, opts);
+    const release = claimLayout(vod.id);
+    if (!release) return { id: vod.id, status: 'busy' };
+    try { return await _checkLayoutNow(vod, opts); } finally { release(); }
+}
+
+/** Hold one VOD's file: the layout check and a tier move never work on it at once. → a release function, or null. */
+function claimLayout(id) {
+    if (_layoutBusy.has(id)) return null;
+    _layoutBusy.add(id);
+    return () => _layoutBusy.delete(id);
+}
+
+async function _checkLayoutNow(vod, { remux = true } = {}) {
     const storage = require('./vod-storage');
     const layout = require('./mp4-layout');
     const now = () => new Date().toISOString();
@@ -435,6 +501,7 @@ async function _checkLayout(vod) {
         return { id: vod.id, status: 'unreadable' };
     }
     if (!l.fragmented && l.moovFirst) { await mark(); return { id: vod.id, status: 'ok' }; }
+    if (!remux) return { id: vod.id, status: 'deferred' };
     const fetched = !local;
     if (!local) {
         const back = await storage.moveToHot(vod.id, { trigger: 'health', reason: 'fragmented MP4: remux for playback', copies: 1 });
@@ -451,11 +518,17 @@ async function _checkLayout(vod) {
     const r = await _remuxVerified(local, Number(vod.duration_seconds) || 0);
     if (!r.ok) {
         // Brought here for nothing: back where it was, its bytes untouched.
-        if (fetched) await storage.moveToCold(vod.id).catch((e) => console.warn(`[VOD-Health] layout: vod ${vod.id} not put back: ${e.message}`));
+        if (fetched) await storage.moveToCold(vod.id, { layout: false, rebuilding: true }).catch((e) => console.warn(`[VOD-Health] layout: vod ${vod.id} not put back: ${e.message}`));
         if (r.noRoom) return _layoutNoRoom(vod.id, r.error);
         _layoutSkip.add(vod.id);
-        console.warn(`[VOD-Health] layout: vod ${vod.id} stays as it is: ${r.error}`);
-        return { id: vod.id, status: 'remux_failed' };
+        if (r.gone) return { id: vod.id, status: 'gone' };
+        if (r.unmeasured) {
+            console.warn(`[VOD-Health] layout: vod ${vod.id} not rebuilt now, asked again after a restart: ${r.error}`);
+            return { id: vod.id, status: 'remux_stopped' };
+        }
+        const tries = await _layoutTried(vod, r.error);
+        console.warn(`[VOD-Health] layout: vod ${vod.id} stays as it is: ${r.error}${tries >= LAYOUT_MAX_TRIES ? `; tried ${tries} times, left for a person (/me/ops)` : ''}`);
+        return { id: vod.id, status: 'remux_failed', tries };
     }
     try {
         await _objects().withObject('vod', vod.id, async () => await db.run('UPDATE vods SET file_size = ?, layout_checked_at = ? WHERE id = ?', [r.bytes, now(), vod.id]));
@@ -541,7 +614,8 @@ async function _layoutSweep() {
     let vods = [];
     try {
         vods = await db.all(`SELECT * FROM vods WHERE COALESCE(is_recording, 0) = 0 AND layout_checked_at IS NULL AND COALESCE(file_size, 0) > 0
-            AND (file_path LIKE '%.mp4' OR storage_key LIKE '%.mp4') ORDER BY id DESC LIMIT ?`, [LAYOUT_BATCH + _layoutSkip.size + _layoutWaiting.size]);
+            AND (file_path LIKE '%.mp4' OR storage_key LIKE '%.mp4') AND NOT (COALESCE(layout_tries, 0) >= ? AND layout_tried_size = file_size)
+            ORDER BY id DESC LIMIT ?`, [LAYOUT_MAX_TRIES, LAYOUT_BATCH + _layoutSkip.size + _layoutWaiting.size]);
     } catch { return []; }
     for (const [id, until] of _layoutWaiting) if (until <= Date.now()) _layoutWaiting.delete(id);
     const out = [];
@@ -553,6 +627,24 @@ async function _layoutSweep() {
         if (r.status === 'remuxed') break;   // one heavy job a pass
     }
     return out;
+}
+
+/**
+ * Before a tier move uploads a local MP4 (vod-storage moveToCold). 12-23: five recordings went to B2 fragmented, then
+ * came back, were rebuilt and went up again, 29.6 GB each way. One not checked yet is checked here, on the file the move
+ * is about to upload, and rebuilt when it is fragmented, nothing records (like every heavy job here) and there is room;
+ * the move then uploads what is there. While something records a fragmented one 'wait's when the move can wait
+ * (opts.waitForIdle: no disk pressure), else goes up as it is ('deferred'). No room, a rebuild that does not check out,
+ * or an error leaves the file as it was. The caller holds the VOD (claimLayout). → the check's status, or 'skipped'.
+ */
+async function layoutBeforeOffload(vod, { waitForIdle = false } = {}) {
+    if (!vod || vod.layout_checked_at || _layoutSkip.has(vod.id) || _layoutWaiting.has(vod.id) || _layoutLeft(vod)) return 'skipped';
+    const local = require('./vod-storage').localPathForVod(vod);   // only the file here: a move never fetches one
+    if (!local || !String(local).endsWith('.mp4') || !fs.existsSync(local)) return 'skipped';
+    try {
+        const r = await _checkLayout(vod, { claimed: true, remux: !_anyRecording() });
+        return r.status === 'deferred' && waitForIdle ? 'wait' : r.status;
+    } catch (e) { _layoutSkip.add(vod.id); console.warn(`[VOD-Health] layout: vod ${vod.id} not checked before its move: ${e.message}`); return 'error'; }
 }
 
 async function _tick() {
@@ -622,4 +714,4 @@ function stop() {
     if (_timer) { clearInterval(_timer); _timer = null; }
 }
 
-module.exports = { start, stop, _tick, _scanOne, _masterSweep, _repairBackoff, _repairWaiting, _repairFailed, _layoutSweep, _checkLayout, _remuxVerified, _publishRepaired, _republishPass, _republishFromR2 };
+module.exports = { start, stop, layoutBeforeOffload, claimLayout, LAYOUT_MAX_TRIES, _tick, _scanOne, _masterSweep, _repairBackoff, _repairWaiting, _repairFailed, _layoutSweep, _checkLayout, _remuxVerified, _publishRepaired, _republishPass, _republishFromR2 };

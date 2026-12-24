@@ -65,6 +65,20 @@ const DEFAULTS = {
         r2: 'R2 Standard; Infrequent Access not used online (retrieval fee + 30-day minimum).',
         b2: 'B2 Standard; egress free up to 3× stored bytes/month, then $0.01/GB; Bandwidth Alliance path is operator-toggled.',
     },
+    // Where each storage price above was read, and on which day (store-costs.js shows them beside the bills).
+    // A revision that changes a price should change its day and page too.
+    sources: {
+        r2: {
+            url: 'https://developers.cloudflare.com/r2/pricing/',
+            checkedOn: '2026-12-23',
+            note: 'Standard storage goes to $0.0185/GB-month on 2027-03-15 for accounts that started before 2027-01-01.',
+        },
+        b2: {
+            url: 'https://www.backblaze.com/cloud-storage/pricing',
+            checkedOn: '2026-12-23',
+            note: '$6.95/TB-month; downloads free up to 3× what is stored.',
+        },
+    },
 };
 
 const SCHEMA = {
@@ -89,8 +103,25 @@ const SCHEMA = {
                 b2: { type: 'string' },
             },
         },
+        sources: {
+            type: 'object',
+            additionalProperties: false,
+            properties: { r2: sourceSchema(), b2: sourceSchema() },
+        },
     },
 };
+
+function sourceSchema() {
+    return {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+            url: { type: 'string', pattern: '^https://', maxLength: 300 },
+            checkedOn: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
+            note: { type: 'string', maxLength: 300 },
+        },
+    };
+}
 
 function providerSchema(name) {
     return {

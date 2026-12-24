@@ -596,13 +596,48 @@ async function cleanupSidecar(localPath) {
     }
 }
 
-/** Offload a local VOD to B2 (cold). */
-async function moveToCold(vodId) {
-    const vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
+/**
+ * Offload a local VOD to B2 (cold). opts.layout (on unless false): a fragmented MP4 not checked yet is rebuilt for seeking here
+ * first, so B2 gets the file viewers should get (health-job layoutBeforeOffload); the health job's put-backs, an admin's
+ * move (a request) and the CLI drain pass false; opts.waitForIdle (the sweep without disk pressure) lets a fragmented one
+ * wait until nothing records rather than go up as it is. The move holds the VOD's file (health-job claimLayout): while
+ * the health job rebuilds it the move is refused ({ deferred }), a later pass moves it; the rebuild's own put-back passes
+ * opts.rebuilding.
+ */
+async function moveToCold(vodId, opts = {}) {
+    const health = require('./health-job');
+    const release = opts.rebuilding ? null : health.claimLayout(vodId);
+    if (!opts.rebuilding && !release) return { ok: false, deferred: true, error: 'its file is being rebuilt for seeking' };
+    try { return await _moveToCold(vodId, opts); } finally { if (release) release(); }
+}
+
+/**
+ * A local MP4 is rebuilt for seeking before it is uploaded (health-job layoutBeforeOffload; the caller holds the file).
+ * After a rebuild (minutes) the row is read again and asked again what a move asks. → { vod, rebuilt } or { refused }.
+ */
+async function _rebuildFirst(vod, { waitForIdle = false } = {}) {
+    const done = await require('./health-job').layoutBeforeOffload(vod, { waitForIdle });
+    if (done === 'wait') return { refused: { ok: false, deferred: true, error: 'waits until nothing records, to be rebuilt for seeking first' } };
+    if (done === 'gone') return { refused: { ok: false, error: 'VOD not found' } };   // deleted during the rebuild
+    if (done !== 'remuxed') return { vod, rebuilt: false };
+    const again = await db.get('SELECT * FROM vods WHERE id = ?', [vod.id]);
+    if (!again || !again.file_path) return { refused: { ok: false, error: 'VOD not found' } };
+    if (again.is_recording) return { refused: { ok: false, error: 'VOD is currently recording' } };
+    if (await _held(again)) return { refused: { ok: false, held: true, error: 'VOD is under a retention hold' } };
+    return { vod: again, rebuilt: true };
+}
+
+async function _moveToCold(vodId, { layout = true, waitForIdle = false } = {}) {
+    let vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
     if (!vod || !vod.file_path) return { ok: false, error: 'VOD not found' };
     if (vod.is_recording) return { ok: false, error: 'VOD is currently recording' };
     if (await _held(vod)) return { ok: false, held: true, error: 'VOD is under a retention hold' };
     if (!providerConfigured('b2')) return { ok: false, error: 'B2 not configured' };
+    if (layout) {
+        const first = await _rebuildFirst(vod, { waitForIdle });
+        if (first.refused) return first.refused;
+        vod = first.vod;
+    }
 
     const key = keyForVod(vod);
     const local = localPathForVod(vod);
@@ -757,26 +792,35 @@ async function _moveToHot(vodId, { copies = null } = {}) {
  */
 async function promoteToR2(vodId, ctx = {}) {
     const before = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
-    const result = await _promoteToR2(vodId);
+    // Like moveToCold: the promotion holds the file, and the sweep's rebuilds a local MP4 first (not an admin's request).
+    const release = require('./health-job').claimLayout(vodId);
+    const result = release ? await _promoteToR2(vodId, { layout: ctx.trigger === 'sweep' }).finally(release)
+        : { ok: false, error: 'its file is being rebuilt for seeking' };
     await recordTierDecision({ vod: before, vodId, action: 'promote', from: before ? providerOf(before) : null, to: 'r2', result, ...ctx });
     return result;
 }
 
-async function _promoteToR2(vodId) {
-    const vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
+async function _promoteToR2(vodId, { layout = false } = {}) {
+    let vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
     if (!vod || !vod.file_path) return { ok: false, error: 'VOD not found' };
     if (vod.is_recording) return { ok: false, error: 'VOD is currently recording' };
     if (await _held(vod)) return { ok: false, held: true, error: 'VOD is under a retention hold' };
     if (!providerAvailable('r2')) return { ok: false, error: 'R2 not available' };
     if (!providerConfigured('b2')) return { ok: false, error: 'B2 not configured' };
+    let rebuilt = false;
+    if (layout) {
+        const first = await _rebuildFirst(vod);
+        if (first.refused) return first.refused;
+        ({ vod, rebuilt } = first);
+    }
 
     const key = keyForVod(vod);
     const local = localPathForVod(vod);
 
     try {
-        // Ensure canonical B2 copy first
+        // Ensure canonical B2 copy first (a rebuilt file replaces B2's older one)
         let b2Head = await headObject('b2', key);
-        if (!b2Head) {
+        if (!b2Head || (rebuilt && fs.existsSync(local) && b2Head.size !== fs.statSync(local).size)) {
             if (!fs.existsSync(local)) return { ok: false, error: 'No source available for promotion' };
             await uploadFile('b2', key, local);
             b2Head = await headObject('b2', key);
@@ -1109,7 +1153,7 @@ async function runSweep() {
             `, [`-${settings.minAgeDays} days`, settings.maxViewsForCold, `-${settings.minLastAccessDays} days`, settings.maxPerSweep]);
         }
 
-        let skippedBackoff = 0, skippedHeld = 0, quarantined = ghosts;
+        let skippedBackoff = 0, skippedHeld = 0, skippedWaiting = 0, quarantined = ghosts;
         for (const vod of candidates) {
             if (underPressure && drainSatisfied(diskUsage(config.vod.path), settings)) break;
             const failedAt = offloadFailedAt.get(vod.id);
@@ -1126,12 +1170,15 @@ async function runSweep() {
                 }
                 continue;
             }
-            const result = await moveToCold(vod.id);
+            // Under critical pressure the bytes come first: no rebuild before the upload. Without pressure one waits for it.
+            const result = await moveToCold(vod.id, { layout: !critical, waitForIdle: !underPressure });
             if (result.ok) {
                 offloadFailedAt.delete(vod.id);
                 if (!result.already) { migrated++; bytesFreed += result.bytes || 0; }
             } else if (result.held) {
                 skippedHeld++;
+            } else if (result.deferred) {
+                skippedWaiting++;
             } else {
                 offloadFailedAt.set(vod.id, Date.now());
                 errors.push({ id: vod.id, error: result.error });
@@ -1148,6 +1195,7 @@ async function runSweep() {
             console.log(`[VodStorage] Offload pass: ${candidates.length} candidate(s), ${migrated} uploaded (${freedMb} MB freed), `
                 + `${errors.length} failed, ${skippedBackoff} in retry back-off, ${quarantined} quarantined`
                 + (skippedHeld ? `, ${skippedHeld} under a retention hold` : '')
+                + (skippedWaiting ? `, ${skippedWaiting} waiting to be rebuilt for seeking first` : '')
                 + (underPressure ? `, disk now ${diskAfter.usePct}%` : ''));
             for (const e of errors.slice(0, 5)) console.warn(`[VodStorage]   VOD ${e.id}: ${e.error}`);
             if (nothingEligibleNews) {
@@ -1417,15 +1465,21 @@ async function getBucketUsage(force = false) {
     return out;
 }
 
-/** Estimate monthly storage cost from bucket usage using list prices. */
+/**
+ * Estimate monthly storage cost from bucket usage using list prices. A bucket that is not configured costs nothing;
+ * one whose scan failed (or has no usage) is not known, so neither is the total: totalStorageMonthly is null and
+ * `unknown` names those buckets, never a partial sum shown as the month.
+ */
 function estimateCloudCosts(usage) {
     const pricing = _readPricing();
     const costs = { pricing };
     let totalStorage = 0;
+    const unknown = [];
     for (const provider of REMOTE_PROVIDERS) {
         const u = usage?.[provider];
         const price = pricing[provider];
-        if (!u || !u.configured || u.error) { costs[provider] = null; continue; }
+        if (u && u.configured === false) { costs[provider] = null; continue; }
+        if (!u || u.error || typeof u.bytes !== 'number' || !Number.isFinite(u.bytes) || u.bytes < 0) { costs[provider] = null; unknown.push(provider); continue; }
         const gb = u.bytes / 1e9;
         const billableGb = Math.max(0, gb - price.freeGb);
         const storageMonthly = billableGb * price.storagePerGbMonth;
@@ -1439,7 +1493,8 @@ function estimateCloudCosts(usage) {
             egressNote: price.egressNote,
         };
     }
-    costs.totalStorageMonthly = totalStorage;
+    costs.totalStorageMonthly = unknown.length ? null : totalStorage;
+    costs.unknown = unknown;
     return costs;
 }
 
@@ -1653,7 +1708,7 @@ if (require.main === module) {
                 `);
                 if (!eligible.length) { console.log('[VodStorage] Nothing left to drain'); break; }
                 for (const vod of eligible) {
-                    const r = await moveToCold(vod.id);
+                    const r = await moveToCold(vod.id, { layout: false });   // an emergency drain, in its own process
                     if (!r.ok) console.warn(`  VOD ${vod.id}: ${r.error}`);
                 }
             }
