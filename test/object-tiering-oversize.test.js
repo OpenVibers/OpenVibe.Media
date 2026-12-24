@@ -63,6 +63,10 @@ const path = require('path');
     assert.strictEqual(r.eligible_to_promote, 1, 'only the object within bounds is eligible');
     assert.deepStrictEqual([big.count, big.bytes, big.max_bytes], [3, 10 * MB, MB], JSON.stringify(big));
     assert.deepStrictEqual(big.by_work, { 'object.split': 1, 'object.remux': 1, none: 1 });
+    // The same rows the sweep's count reads on the daily counts (one demand rule, not two), and capped like it.
+    const swept = await tiering.oversizeBlockedCount(policy.settings());
+    assert.deepStrictEqual([big.count, big.bytes, big.max_bytes, big.capped], [swept.count, swept.bytes, swept.max_bytes, swept.capped], JSON.stringify(swept));
+    assert.strictEqual(big.capped, false);
     const byId = new Map(big.objects.map((o) => [o.object_id, o]));
     assert.deepStrictEqual([...byId.keys()].sort(), [longVod, noLength, archive].sort(), 'no quiet, sandbox or cached object');
     const split = byId.get(longVod);

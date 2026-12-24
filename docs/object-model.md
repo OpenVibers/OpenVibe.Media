@@ -437,7 +437,7 @@ cheap and renders in a drill.
 - `jobs`: counts by status; failed jobs of the last 7 days by type and error code; the most recent failures with their error text.
 - `missing`: ready objects with no good copy; copies recorded missing or corrupt; copies by provider and state; quarantined VODs; the last verification run.
 - `projection`: rows with no object yet; objects whose owner subject is unresolved; whether upload reservations were seeded.
-- `tiering`: providers and policy; VODs and clips per provider; objects per canonical copy (native or projected); VODs eligible to offload; R2 decisions of the last 24 h and recent refusals and failures; the sweep's state in this process; and `native_objects`: the [object tiering](#tiering-of-native-objects)'s activation gate and policy, native objects in R2, how many are eligible to promote now, `oversize_blocked` (the native objects with the demand to promote on the daily counts but over `promoteMaxSizeMb`, counted apart so the eligible count never hides them: their count and bytes, how many need an `object.split` into parts under the bound, an `object.remux` first (length unknown: no declared length, or one that is not a finite positive number or numeric string of at most a year) or cannot be split under it (not video or audio, or no whole-second segment cuts it into at most 1000 parts under the bound; a part is estimated at the object's average rate over the longest segment the split job cuts, and a shorter segment than the invariant plan's is taken when that one leaves a part over the bound), and per object the work and the latest split or remux job on record; it proposes and queues nothing), its decisions of the last 24 h (dry runs included) and the most recent ones, and its last sweep.
+- `tiering`: providers and policy; VODs and clips per provider; objects per canonical copy (native or projected); VODs eligible to offload; R2 decisions of the last 24 h and recent refusals and failures; the sweep's state in this process; and `native_objects`: the [object tiering](#tiering-of-native-objects)'s activation gate and policy, native objects in R2, how many are eligible to promote now, `oversize_blocked` (the native objects with the demand to promote on the daily counts but over `promoteMaxSizeMb`, the same rows the sweep's `oversize_blocked` count reads on the daily counts, counted apart so the eligible count never hides them: their count and bytes (`capped` at 100000 objects), how many need an `object.split` into parts under the bound, an `object.remux` first (length unknown: no declared length, or one that is not a finite positive number or numeric string of at most a year) or cannot be split under it (not video or audio, or no whole-second segment cuts it into at most 1000 parts under the bound; a part is estimated at the object's average rate over the longest segment the split job cuts, and a shorter segment than the invariant plan's is taken when that one leaves a part over the bound), and per object the work and the latest split or remux job on record; it proposes and queues nothing), its decisions of the last 24 h (dry runs included) and the most recent ones, and its last sweep.
 - `namespaces`: every namespace with quota and usage snapshot.
 
 ## Readiness
@@ -972,6 +972,15 @@ logged once a day per object, and a repeated dry run does not use up the sweep's
 log shows what successive sweeps would move. An object whose move failed waits 6 hours. They are counted
 in `media_tier_decisions_24h{target="object",action,outcome}` on `/metrics` (VOD decisions are
 `target="vod"`) and shown in the [operator views](#operator-views).
+
+**Too big to promote.** Each sweep also counts the objects that pass the promotion's demand rules on the
+demand source it used (hourly Valkey reads, or the daily counts) but are over `promoteMaxSizeMb`, so no
+sweep ever ranks them: `oversize_blocked: { count, bytes, max_bytes, demand_source, capped }` in the
+sweep's result (sandbox tenants and objects already in R2 are left out). A count that could not be read is
+`count: null` with its `error`, never 0. `/metrics` shows the last sweep's count as
+`media_tier_oversize_blocked` (no series before the first sweep or after a failed count) beside
+`media_tier_object_sweep_last_run_timestamp_seconds`, so an alert can tell a still count from a stalled
+sweep. It only counts: nothing is moved, split or proposed.
 
 **Admin API** (`/api/v1/:app/admin/storage`, the app key, this app's objects only):
 

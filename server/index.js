@@ -223,15 +223,7 @@ const ready = (async () => {
     app.options(['/api/v1/:app/*', '/api/v2/:app/*'], async (req, res, next) => {
         if (FRAME_SEARCH_OPTIONS.test(req.path) || isFrameReadPreflight(req.path, req.get('Access-Control-Request-Method'))
             || isTimelinePreflight(req.path, req.get('Access-Control-Request-Method'))) return next();
-        const origin = req.headers.origin;
-        const appRow = await db.getApp(String(req.params.app || ''));
-        if (origin && appRow && db.appAllowedOrigins(appRow).includes(origin)) {
-            res.set('Access-Control-Allow-Origin', origin);
-            res.set('Vary', 'Origin');
-            res.set('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Upload-Token, X-Content-SHA256, Idempotency-Key, If-Match, traceparent, X-OpenVibe-Request-Id');
-            res.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-        }
-        res.sendStatus(204);
+        await auth.tenantPreflight(req, res);
     });
 
     // ── Routes ───────────────────────────────────────────────────
@@ -425,8 +417,10 @@ const ready = (async () => {
     app.use('/api/v1/:app/admin/storage', require('./admin/routes'));
     app.use('/api/v2/:app/objects', require('./objects/routes'));   // canonical object API (docs/object-model.md)
     app.use('/api/v2/:app/jobs', require('./jobs/routes'));         // media jobs: thumbnails, split/remux, invariant scans
+    app.use('/api/v2/:app/sounds', require('./sounds/routes'));     // sounds: recipes over moments, rendered and cached (docs/sounds.md)
     app.use('/api/v2/:app/namespaces', require('./objects/namespace-routes'));   // a tenant's namespaces: policy, quotas, usage
     app.use('/o', require('./objects/routes').publicRouter);        // object bytes (public, or signed)
+    app.use(require('./sounds/routes').publicRouter);                // /s/:snd/audio: the playback render, access rechecked
     // The agent layer (openvibe-shared/agent-layer): /.well-known/agent.json, and the Markdown twins of the public
     // pages (the media index and a watch page). Entered only for the manifest and a twin request — a `.md` path,
     // ?format=markdown or an explicit text/markdown preference — because the layer renders every page signed out, and a
@@ -508,6 +502,9 @@ const ready = (async () => {
         // minute, and every closed hour sent as media.usage.recorded (server/s3/usage.js).
         const s3usage = require('./s3/usage');
         every(30 * 1000, async () => { try { await s3usage.flush(); } catch (err) { console.warn('[S3] usage flush:', err.message); } });
+        // Bytes read out of B2 by purpose, against its daily cap (server/placement/b2-reads.js; the admin storage page),
+        // and what a script kept on disk because its own last write failed (scripts/r2-eviction-drill.js).
+        every(30 * 1000, async () => { try { await require('./placement/b2-reads').flush({ spooled: true }); } catch (err) { console.warn('[B2] read counts flush:', err.message); } });
         every(60 * 1000, async () => { try { await s3usage.sample(); } catch (err) { console.warn('[S3] usage sample:', err.message); } });
         every(5 * 60 * 1000, async () => {
             try { const n = await s3usage.emit(); if (n) console.log(`[S3] ${n} usage rollup(s) sent`); } catch (err) { console.warn('[S3] usage rollups:', err.message); }
@@ -650,6 +647,7 @@ const ready = (async () => {
             () => { const v = require('./actor-limits').valkey(); if (v) v.close().catch(() => {}); },
             () => { for (const t of timers) clearInterval(t); },
             () => require('./s3/usage').flush().catch((err) => console.warn('[S3] usage flush at stop:', err.message)),
+            () => require('./placement/b2-reads').flush().catch((err) => console.warn('[B2] read counts flush at stop:', err.message)),
         ],
         close: [async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); }, () => db.close()],
         deadlineMs: 70000,

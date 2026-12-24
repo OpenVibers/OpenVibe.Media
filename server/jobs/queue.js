@@ -504,7 +504,7 @@ async function prune({ days = 30, types = ['thumbnail.regenerate', 'object.hash'
 
 module.exports = {
     STATUSES, FINISHED, ACTIVE, MAX_ACTIVE_PER_TENANT, SYSTEM_APP, JobError, bus,
-    register, typeSpec, typeNames, typesInLane, requestHash, parseJson,
+    register, typeSpec, typeNames, typesInLane, requestHash, parseJson, canonical,
     get, getForApp, jobPublic, jobEvent, list, counts,
     enqueue, approve, cancel,
     claim, renew, saveCheckpoint, succeed, fail, markCancelled, recoverInterrupted, waitFor, prune, staleStats,

@@ -48,8 +48,8 @@ without `DATABASE_URL`, development uses an embedded PGlite database in `data/pg
   export and deletion), OpenVibe.Live (`live.lineage.resolve`), OpenVibe.Events (the outbox relay and
   the account and revocation subscriptions)
 - Backblaze B2 and Cloudflare R2 (S3 API) when configured; `ffmpeg`/`ffprobe` on the host
-- `openvibe-contracts` v0.491.0, `openvibe-sdk` v0.240.0 (tokens, events outbox, usage readings, per-actor limits),
-  `openvibe-shared` v4.500.0, pinned by release tarball
+- `openvibe-contracts` v0.494.0, `openvibe-sdk` v0.243.0 (tokens, events outbox, usage readings, per-actor limits),
+  `openvibe-shared` v4.511.0, pinned by release tarball
 
 ## Capabilities
 
@@ -72,6 +72,7 @@ Called elsewhere, as the service principal `media` (the OAuth client `media`):
 | Service | Grant | Why |
 |---|---|---|
 | OpenVibe.Network | `identity.subject.resolve`; `network.account.export.contribute`, `network.account.deletion.confirm` | owner subjects for objects; account export and deletion (ADR-033) |
+| OpenVibe.Network | `network.ai_training.read` (only with `MEDIA_AI_TRAINING_SIGNALS=1`) | whether an uploader turned off "Use my public posts for AI training" |
 | OpenVibe.Live | `live.lineage.resolve` | which channel and person a recording belongs to |
 | OpenVibe.Events | `events.event.publish`, `events.subscription.manage` | the outbox relay; its subscriptions |
 
@@ -132,7 +133,7 @@ server/
                          storage.orphans.scan (monthly storage orphan report, service-wide, report only),
                          storage.move.cleanup (the alert for placement moves whose delete keeps failing, service-wide)
   client-ip.js           trust proxy = loopback; req.ip is the only client address
-(openvibe-shared v4.500.0, openvibe-contracts v0.491.0, openvibe-sdk v0.240.0: pinned release tarballs, installed by npm)
+(openvibe-shared v4.511.0, openvibe-contracts v0.494.0, openvibe-sdk v0.243.0: pinned release tarballs, installed by npm)
 scripts/smoke-test.sh    end-to-end smoke test (boots a temp instance)
 scripts/reconcile-objects.js / object-invariant.js / no-good-copy-report.js   object-model operator tools
 scripts/media-jobs.js     list jobs, run the size-invariant scan (dry run by default), approve/cancel proposals
@@ -369,6 +370,7 @@ directories are shared across apps) and responses carry a `note` saying so.
 | POST | `/admin/storage/tiers/bulk-move` | `{ ids: [...], target }` (max 50) → `{ moved, bytes, errors? }` |
 | GET | `/admin/storage/tiers/policy` | **read-only R2 policy**: each threshold (`r2Enabled`, `r2MinViews`, `r2RecentAccessDays`, `r2MaxIdleDays`, `r2MaxPerSweep`) as `{ value, default, source: default\|setting }`, the promote and demote rules in words, the R2/B2 provider status, and this app's decisions: `last_24h` counts per action and outcome and the 20 most recent |
 | GET | `/admin/storage/tiers/decisions?vod_id&action&outcome&limit&before_id` | this app's R2 promote/demote decisions, newest first: `{ id, decided_at, vod_id, object_id, action, from_provider, to_provider, outcome: done\|already\|refused\|failed, trigger: sweep\|admin\|clip\|drill\|manual, reason, inputs, thresholds, error }` → `{ decisions, next_before_id }` |
+| GET | `/admin/storage/b2-reads?days` | what left B2 (the paid store) today against its daily cap (`storage_tier.b2DailyReadCapGb`, 200 GB), by purpose, and the last 14 days (≤60): `{ cap_bytes, cap_source, today: { bytes, reads, share, resets_at, by_purpose }, days, not_counted_yet }`. Service-wide like the cap; counted from each of Media's own B2 reads by the bytes its stream carried (moves, restores, clip fetches, rebuilds, copy checks, the shield's cache refresh, S3 reads and copies, packed playback through Media, packing, previews, drills). Also on `/me/ops` |
 | GET | `/admin/storage/tiers/objects/policy` | native v2 objects' R2 tiering (below): the activation gate, each `media.object_tier` threshold as `{ value, default, source }`, the rules, this app's promotion candidates (with what would refuse each) and its decisions (24-hour counts and the 20 most recent) |
 | GET | `/admin/storage/tiers/objects/decisions?object_id&action&outcome&limit&before_id` | this app's native object decisions, newest first (`outcome`: done\|already\|refused\|failed\|dry_run) → `{ decisions, next_before_id }` |
 | GET / POST | `/admin/storage/config[/media.storage_tier\|/media.object_tier[/history\|/rollback]]` | the revisioned tier policies (openvibe-shared/config): read, apply `{ values, merge, reason }`, history, roll back |
@@ -613,6 +615,19 @@ without a signature is a 404 like any other private one). A native object in the
 R2 popularity cache redirects to its verified R2 copy; a GET of a native object
 counts its viewer for the day, identifying no one (see Storage tiering).
 
+**No AI training, per person** (`MEDIA_AI_TRAINING_SIGNALS=1`, off by default; `server/ai-training.js`): when the uploader
+(the object's `owner_subject`) turned off "Use my public posts for AI training" on OpenVibe.Network, the watch page
+and its Markdown twin, `/o/:id` and its HLS paths, `/v`, `/c` bytes and DVR, the `captions.vtt` and `descriptions.vtt`
+tracks and the `transcript.json` answers (`/v/:id`, `/live/:sel`) say `X-Robots-Tag: noai, noimageai` (beside
+`noindex` on bytes), the page's robots meta says so too, and `/llms-full.txt` leaves the item out. A clip is also its
+source's: an AI clip or another person's clip of that uploader's VOD or recording says no as well. The item stays
+public and indexable. Read with `openvibe-sdk/ai-training`: a page may wait for one check per person (kept 5 minutes);
+bytes use only the answer already kept, so a file request never makes its own Network call (a person not known yet is
+no for that answer while one check runs). `network.ai_training.changed` comes through `/internal/events`. A failed
+read is no, and so is an owner Media cannot name yet: a row with no object, an object that is gone, or one whose person
+is still only an app's user id (the owner-subject job has not resolved them). An item with nobody as owner (`/f/:key`
+files, app items, AI clips of app videos) is unchanged.
+
 ## Unsafe-image review (VIS-6)
 
 A visible upload is marked `review_status = 'pending'` and is not served until OpenVibe.Vision (configured by
@@ -720,7 +735,9 @@ video and image, and an app may declare any class in the object's metadata (`met
 `placement_class`), so each class's budgets, hysteresis band and R2 storage ceiling act on that class alone.
 Decisions:
 `media_object_tier_decisions`, `/admin/storage/tiers/objects/*`, `/me/ops`, and
-`media_tier_decisions_24h{target="object"}` (`test/object-tiering.test.js`).
+`media_tier_decisions_24h{target="object"}` (`test/object-tiering.test.js`). Objects in demand but over
+`promoteMaxSizeMb`: the sweep's `oversize_blocked` and `media_tier_oversize_blocked`
+(`test/object-tiering-oversize-sweep.test.js`).
 
 The storage engine's CLI:
 
@@ -814,7 +831,7 @@ Rollback: ovhost puts the previous sha back by itself when `/api/ready` does not
 restart; afterwards `sudo ovhost rollback media --to <sha>`.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.491.0
-- openvibe-sdk: v0.240.0
-- openvibe-shared: v4.500.0
+- openvibe-contracts: v0.494.0
+- openvibe-sdk: v0.243.0
+- openvibe-shared: v4.511.0
 <!-- versions:end -->
