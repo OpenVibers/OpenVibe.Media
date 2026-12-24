@@ -953,21 +953,22 @@ function lastSweep() {
  * objects already in R2 left out; capped at OVERSIZE_COUNT_MAX), here per tenant when appId is given, so no sweep
  * ever ranks them and the eligible count never shows them. Counted on their own, each with the work that would bring
  * it under the bound: object.split into parts of at most promoteMaxSizeMb when its duration is known, object.remux
- * first when it is not (the plan of ../jobs/invariant-scan.js), none when it is not video or audio. With the latest
+ * first when it is not (the plan of ../jobs/invariant-scan.js), none when it is not video or audio or is a sound's
+ * render (which neither job takes: ../jobs/derive.js isSoundRender). With the latest
  * split or remux job already on record for the object. Database only: it proposes, queues and moves nothing.
  */
 async function oversizeBlocked(settings, { now = Date.now(), appId = null, limit = 20 } = {}) {
     const { rows, maxBytes, capped } = await oversizeRows(settings, { now, appId });
     rows.sort((a, b) => Number(b.unique_viewers_7d) - Number(a.unique_viewers_7d) || Number(b.size_bytes) - Number(a.size_bytes) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     const { planFor, MAX_DECLARED_SECONDS } = require('../jobs/invariant-scan');
-    const { isMediaObject, MAX_PARTS } = require('../jobs/derive');
+    const { isMediaObject, isSoundRender, MAX_PARTS } = require('../jobs/derive');
     // Parts at the public target size, or smaller when the promotion bound is: each part then fits under the bound.
     const t = { maxBytes, targetBytes: Math.min(require('./invariant').thresholds().targetBytes, maxBytes) };
     const out = { count: rows.length, bytes: 0, max_bytes: maxBytes, capped, by_work: { 'object.split': 0, 'object.remux': 0, none: 0 }, objects: [] };
     for (const r of rows) {
         const size = Number(r.size_bytes) || 0;
         out.bytes += size;
-        const work = oversizeWork(r, size, t, { planFor, isMediaObject, maxParts: MAX_PARTS, maxSeconds: MAX_DECLARED_SECONDS });
+        const work = oversizeWork(r, size, t, { planFor, isMediaObject, isSoundRender, maxParts: MAX_PARTS, maxSeconds: MAX_DECLARED_SECONDS });
         out.by_work[work.type || 'none']++;
         if (out.objects.length >= limit) continue;
         const job = await db.get(`SELECT id, job_type, status FROM media_jobs WHERE object_id = ? AND job_type IN ('object.split', 'object.remux')
@@ -994,7 +995,10 @@ const SEGMENT_TRIES = 3;
  * Bounded work per row whatever the metadata says: a length over maxSeconds is unknown (remux first), so every product
  * stays finite and every segment a safe integer, and at most SEGMENT_TRIES shorter segments are checked.
  */
-function oversizeWork(r, size, t, { planFor, isMediaObject, maxParts, maxSeconds }) {
+function oversizeWork(r, size, t, { planFor, isMediaObject, isSoundRender = () => false, maxParts, maxSeconds }) {
+    // A sound's render is audio but no media object for object.split or object.remux (../jobs/derive.js isSoundRender):
+    // its formats come from the sounds API, so it is counted as work that cannot be done, and named for what it is.
+    if (isSoundRender(r)) return { type: null, reason: 'sound_render', note: "a sound's render: object.split and object.remux never take it (its formats come from the sounds API)" };
     if (!isMediaObject(r)) return { type: null, reason: 'not_media', note: 'not video or audio: it cannot be split or remuxed' };
     const plan = planFor(r, t);
     const duration = plan.type === 'object.split' ? Number(plan.params.source_duration_seconds) : 0;

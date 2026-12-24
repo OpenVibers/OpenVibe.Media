@@ -209,6 +209,24 @@ const path = require('path');
     assert.deepStrictEqual([year.type, year.parts, year.part_bytes], ['object.split', 3, MB], JSON.stringify(year));
     console.log('✅ length: a declared length over a year ("1e300", 1e308) is unknown, so the report answers at once and plans a remux');
 
+    // ── 9. A sound's render is no media object for a split or a remux (main's rule, ../server/jobs/derive.js isSoundRender) ──
+    // Audio, in demand and over the bound, with a known length: without the rule it would count as a split. It is
+    // counted as work that cannot be done and named as a render, not as "not video or audio". An ordinary audio asset
+    // whose metadata names a sound_id and a render_key is no render (only the render job writes render_of_sound).
+    const addAudio = async (metadata) => model.createObject({ app_id: 'live', namespace: 'live', kind: 'asset', visibility: 'public', lifecycle_status: 'ready',
+        mime_type: 'audio/mpeg', size_bytes: 3 * MB, canonical_provider: 'local', metadata });
+    const render = await addAudio({ filename: 'r.mp3', duration_seconds: 600 }); await views(render, 900);
+    await db.run('UPDATE media_objects SET render_of_sound = ? WHERE id = ?', ['snd_oversize', render]);
+    const lookalike = await addAudio({ filename: 'a.mp3', duration_seconds: 600, sound_id: 'snd_oversize', render_key: 'k' }); await views(lookalike, 900);
+    r = await tiering.report();
+    const rendered = r.oversize_blocked.objects.find((o) => o.object_id === render).work;
+    assert.deepStrictEqual([rendered.type, rendered.reason], [null, 'sound_render'], JSON.stringify(rendered));
+    assert.strictEqual(r.oversize_blocked.objects.find((o) => o.object_id === lookalike).work.type, 'object.split', 'metadata alone makes no render');
+    assert.deepStrictEqual(r.oversize_blocked.by_work, { 'object.split': 3, 'object.remux': 9, none: 3 }, JSON.stringify(r.oversize_blocked.by_work));
+    html = pages.renderOps({ person, report: await require('../server/me/ops').report({}), canRecompute: false });
+    assert.ok(html.includes('split: 3 · remux first: 9 · cannot split: 3') && html.includes('cannot split: a sound&#39;s render (its formats come from the sounds API)'), html);
+    console.log("✅ sound render: counted as one that cannot be split, and named as a sound's render");
+
     fs.rmSync(tmp, { recursive: true, force: true });
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

@@ -394,7 +394,8 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     const big = no && no.oversize_blocked ? no.oversize_blocked : null;
     const bigWork = (w) => (w.type === 'object.split' ? `split into ${num(w.parts)} parts of about ${fmtBytes(w.part_bytes || w.target_bytes)}`
         : w.type === 'object.remux' ? 'remux first (length unknown), then split'
-            : w.reason === 'parts_over_bound' ? `cannot split under the bound: ${num(w.parts)} parts of about ${fmtBytes(w.part_bytes)}` : 'cannot split: not video or audio');
+            : w.reason === 'parts_over_bound' ? `cannot split under the bound: ${num(w.parts)} parts of about ${fmtBytes(w.part_bytes)}`
+                : w.reason === 'sound_render' ? "cannot split: a sound's render (its formats come from the sounds API)" : 'cannot split: not video or audio');
     const rc = no && no.receipts_24h ? no.receipts_24h : null;
     const receipt = (x) => `${num(x.decided)} decided (dry run) · ${num(x.applied)} applied · ${num(x.held)} held · ${num(x.refused)} refused · ${num(x.failed)} failed · ${num(x.already)} already`;
     const projection = r.projection;
