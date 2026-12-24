@@ -100,16 +100,40 @@ const path = require('path');
             // ── Deletion ──
             const del = ev('network.account.deleted', { deletion_id: 'del_01J8Z3Q4R5S6T7V8W9X0Y1Z2G1', subject: DANA, aliases: [OLD], requested_at: new Date().toISOString(), deleted_at: new Date().toISOString() });
             failNext = true;
-            await assert.rejects(accountData.apply(del, { send }), /confirmation refused: 503/);
+            // The race with a render finishing: its checkpoint locks Dana's sound row, writes the render object and
+            // commits just before erase's DELETE of that sound gets the row. That object must be erased too, not left
+            // ready under the erased owner (it is when the objects were listed before the sounds went).
+            let checkpoint = async (t) => {
+                await t.prepare("INSERT INTO media_objects (id, app_id, namespace, kind, owner_subject, visibility, lifecycle_status) VALUES ('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D9', 'live', 'live', 'asset', ?, 'private', 'ready')").run(DANA);
+                await t.prepare("UPDATE media_sound_renders SET object_id = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D9' WHERE owner_subject = ?").run(DANA);
+            };
+            const racing = (inner) => new Proxy(inner, { get(target, prop) {
+                if (prop === 'tx') return (fn) => target.tx((t) => fn(racing(t)));
+                if (prop === 'prepare') {
+                    return (sql) => {
+                        const st = target.prepare(sql);
+                        if (!/^DELETE FROM media_sounds WHERE id = \?$/.test(sql)) return st;
+                        return { run: async (...a) => {
+                            if (checkpoint && a[0] === 'snd_01J8Z3Q4R5S6T7V8W9X0Y1Z2H1') { const c = checkpoint; checkpoint = null; await c(target); }
+                            return st.run(...a);
+                        } };
+                    };
+                }
+                const v = target[prop];
+                return typeof v === 'function' ? v.bind(target) : v;
+            } });
+            await assert.rejects(accountData.apply(del, { send, db: racing(db) }), /confirmation refused: 503/);
+            assert.strictEqual(checkpoint, null, 'the render checkpoint ran inside the erase');
             const state = Object.fromEntries((await db.prepare('SELECT id, lifecycle_status AS s FROM media_objects').all()).map((r) => [r.id.slice(-2), r.s]));
-            assert.deepStrictEqual(state, { D1: 'deleted', D2: 'deleted', D3: 'ready', D4: 'deleted', D5: 'deleted', D6: 'deleted', D7: 'deleted', D8: 'ready' });
+            assert.deepStrictEqual(state, { D1: 'deleted', D2: 'deleted', D3: 'ready', D4: 'deleted', D5: 'deleted', D6: 'deleted', D7: 'deleted', D8: 'ready', D9: 'deleted' },
+                'the render committed during the erase is erased with the rest');
             assert.ok(!fs.existsSync(vodFile) && !fs.existsSync(clipFile), 'the bytes are gone');
             assert.strictEqual((await db.prepare('SELECT COUNT(*) AS n FROM vods').get()).n + (await db.prepare('SELECT COUNT(*) AS n FROM clips').get()).n, 0);
             assert.strictEqual(await accountData.apply(del, { send }), 'confirmed', 'the retry confirms without erasing again');
             const conf = sent[1];
             assert.strictEqual(conf.path, '/internal/account-deletions/del_01J8Z3Q4R5S6T7V8W9X0Y1Z2G1/confirmations');
             assert.ok(validate('network.account-deletion-confirmation@1', conf.body).valid, JSON.stringify(validate('network.account-deletion-confirmation@1', conf.body).errors));
-            assert.deepStrictEqual(conf.body.erased, { objects: 3, vods: 1, clips: 1, thumbnails: 1, sounds: 1 });
+            assert.deepStrictEqual(conf.body.erased, { objects: 4, vods: 1, clips: 1, thumbnails: 1, sounds: 1 });
             const ids = async (sql) => (await db.prepare(sql).all()).map((r) => Object.values(r).join(' '));
             assert.deepStrictEqual(await ids('SELECT id FROM media_sounds'), ['snd_01J8Z3Q4R5S6T7V8W9X0Y1Z2H2'], "Dana's sound is gone, Xena's stays");
             assert.deepStrictEqual(await ids('SELECT sound_id FROM media_sound_versions'), ['snd_01J8Z3Q4R5S6T7V8W9X0Y1Z2H2'], 'with its versions');

@@ -7,7 +7,8 @@
  *                                               key with another body → 409
  *   GET  /api/v2/:app/sounds/:snd               { sound }
  *   GET  /api/v2/:app/sounds/:snd/download?format=m4a|opus|mp3|wav|flac
- *                                               → 302 to a signed URL when that format is rendered, else 202 { job }
+ *                                               → 302 to a signed URL when that format is rendered, else 202 { job };
+ *                                               every source is rechecked as at create (404 once one is not quotable)
  *   GET  /s/:snd/audio                          → 302 to the playback render, rechecked on every read; 404 for anyone who
  *                                               may not hear it (the sound or any source private to someone else, a hidden or
  *                                               deleted source, a sandbox tenant)
@@ -104,18 +105,54 @@ async function view(sound) {
     };
 }
 
-/** Audio rendered today (UTC) for this maker, against the day's allowance: throws 429 media.sound.daily_limit past it. */
+const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+/** The first job id (mjob_<ULID>) that can have been made at or after this time: its ULID's 10 time characters. */
+function firstJobIdAt(ms) {
+    let t = Math.max(0, Math.floor(ms));
+    let out = '';
+    for (let i = 0; i < 10; i++) { out = CROCKFORD[t % 32] + out; t = Math.floor(t / 32); }
+    return `mjob_${out}`;
+}
+
+/**
+ * Audio this maker asked to be rendered today (UTC), against the day's allowance: throws 429 media.sound.daily_limit past
+ * it. Every render job started today counts its recipe's length, whether it finished, failed or was cancelled, so asking
+ * again after a failure is charged again; a cached render or a running job that answers a request starts no job and costs
+ * nothing. Called by ensureRender just before it starts a job, inside the caller's transaction.
+ */
 async function checkDaily(appId, owner, addMs, allOwn) {
     const now = new Date();
-    const used = Number((await db.get('SELECT COALESCE(SUM(duration_ms), 0) AS n FROM media_sound_renders WHERE app_id = ? AND owner_subject = ? AND created_at >= ?',
-        [appId, owner, `${now.toISOString().slice(0, 10)} 00:00:00`])).n);
+    const midnightMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    const used = Number((await db.get(`SELECT COALESCE(SUM(r.duration_ms), 0) AS n FROM media_jobs j
+            JOIN media_sounds s ON s.id = (j.params::jsonb ->> 'sound_id') AND s.app_id = j.app_id
+            JOIN media_sound_renders r ON r.app_id = j.app_id AND r.owner_subject = s.owner_subject
+             AND r.render_key = (j.params::jsonb ->> 'render_key') AND r.format = (j.params::jsonb ->> 'format')
+           WHERE j.app_id = ? AND j.job_type = ? AND j.id >= ? AND j.created_at >= ? AND s.owner_subject = ?`,
+    [appId, jobs.TYPE, firstJobIdAt(midnightMs), `${now.toISOString().slice(0, 10)} 00:00:00`, owner])).n);
     const allowance = allOwn ? DAILY_OWN_MS : DAILY_MS;
     if (used + addMs <= allowance) return;
-    const midnight = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
+    const midnight = new Date(midnightMs + 24 * 3600 * 1000);
     const err = new recipes.SoundError(429, 'media.sound.daily_limit', `At most ${allowance / 3600000} hours of sound are rendered per day`);
     err.retryAfterS = Math.ceil((midnight - now) / 1000);
     err.extra = { retry_after: midnight.toISOString() };
     throw err;
+}
+
+/**
+ * May this caller quote these sources (each loaded and ready, by id)? → null, or the refusal { status, code, detail }.
+ * Rechecked on every create and every download: a source made private, hidden or quarantined since the sound was made
+ * stops its audio from being handed out again, as the public /s/:snd/audio answer does.
+ */
+async function sourcesRefused(req, maker, objects) {
+    for (const obj of Object.values(objects)) {
+        const mine = ownsObject(maker, obj);
+        if (!access.safe(obj) || (obj.visibility === 'private' && (req.authType === 'user' || req.headers['x-ov-subject']) && !mine)) {
+            return { status: 404, code: 'media.object.not_found', detail: `No such object in this namespace: ${obj.id}` };
+        }
+        const g = await namespaceGrant(req, 'read', obj.namespace);
+        if (!g.allowed) return { status: 403, code: g.code, detail: g.reason };
+    }
+    return null;
 }
 
 async function loadSound(req, res, maker) {
@@ -141,14 +178,10 @@ router.post('/', transform, limits('media.sound.create', QUEUE), async (req, res
         const recipe = recipes.validate(b.recipe);
         const { objects, generations, unavailable } = await jobs.loadSources(req.appId, recipe);
         if (unavailable.length) return problem(res, 404, 'media.object.not_found', `No such object in this namespace: ${unavailable[0]}`);
+        const refused = await sourcesRefused(req, maker, objects);
+        if (refused) return problem(res, refused.status, refused.code, refused.detail);
         let effective = visibility;
         for (const obj of Object.values(objects)) {
-            const mine = ownsObject(maker, obj);
-            if (!access.safe(obj) || (obj.visibility === 'private' && (req.authType === 'user' || req.headers['x-ov-subject']) && !mine)) {
-                return problem(res, 404, 'media.object.not_found', `No such object in this namespace: ${obj.id}`);
-            }
-            const g = await namespaceGrant(req, 'read', obj.namespace);
-            if (!g.allowed) return problem(res, 403, g.code, g.reason);
             if (VISIBILITY_RANK[obj.visibility] < VISIBILITY_RANK[effective]) effective = obj.visibility;
         }
         const allOwn = Object.values(objects).every((o) => ownsObject(maker, o));
@@ -175,11 +208,9 @@ router.post('/', transform, limits('media.sound.create', QUEUE), async (req, res
                 await db.run('INSERT INTO media_sound_inputs (sound_id, version, object_id, source_owner_subject, from_ms, to_ms) VALUES (?, 1, ?, ?, ?, ?)',
                     [id, p.src, objects[p.src].owner_subject || null, p.from_ms, p.to_ms]);
             }
-            const cached = await db.get('SELECT 1 AS hit FROM media_sound_renders WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?',
-                [req.appId, maker.owner, renderKey, recipes.PLAYBACK_FORMAT]);
-            if (!cached) await checkDaily(req.appId, maker.owner, durationMs, allOwn);
             const r = await jobs.ensureRender({ appId: req.appId, owner: maker.owner, ownerUserId: maker.userId, soundId: id, version: 1, recipe,
-                key: renderKey, format: recipes.PLAYBACK_FORMAT, createdBy: maker.owner });
+                key: renderKey, format: recipes.PLAYBACK_FORMAT, createdBy: maker.owner,
+                charge: () => checkDaily(req.appId, maker.owner, durationMs, allOwn) });
             return { sound: await db.get('SELECT * FROM media_sounds WHERE id = ?', [id]), deduped: r.deduped };
         });
         if (out.replayed) return res.set('Idempotent-Replayed', 'true').status(200).json({ sound: await view(out.sound) });
@@ -208,8 +239,9 @@ router.get('/:snd/download', transform, limits('media.sound.download', QUEUE), a
         if (sound.status !== 'active') return problem(res, 404, 'media.sound.not_found', 'No such sound');
         const recipe = await headRecipe(sound);
         const { objects, generations, unavailable } = await jobs.loadSources(sound.app_id, recipe);
-        if (unavailable.length) return problem(res, 404, 'media.sound.not_found', 'No such sound');
+        if (unavailable.length || await sourcesRefused(req, maker, objects)) return problem(res, 404, 'media.sound.not_found', 'No such sound');
         const key = recipes.renderKey(recipe, generations, format);
+        const allOwn = Object.values(objects).every((o) => ownsObject(maker, o));
         const out = await db.getDb().tx(async () => {
             const row = await db.get('SELECT * FROM media_sound_renders WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?', [sound.app_id, sound.owner_subject, key, format]);
             const obj = row && row.object_id ? await model.getObject(row.object_id) : null;
@@ -217,9 +249,9 @@ router.get('/:snd/download', transform, limits('media.sound.download', QUEUE), a
                 await db.run('UPDATE media_sound_renders SET last_read_at = ov_now() WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?', [sound.app_id, sound.owner_subject, key, format]);
                 return { object: obj };
             }
-            if (!row) await checkDaily(sound.app_id, sound.owner_subject, recipes.timeline(recipe).duration_ms, Object.values(objects).every((o) => ownsObject(maker, o)));
             return await jobs.ensureRender({ appId: sound.app_id, owner: sound.owner_subject, ownerUserId: sound.owner_user_id, soundId: sound.id,
-                version: sound.head_version, recipe, key, format, createdBy: maker.owner });
+                version: sound.head_version, recipe, key, format, createdBy: maker.owner,
+                charge: () => checkDaily(sound.app_id, sound.owner_subject, recipes.timeline(recipe).duration_ms, allOwn) });
         });
         if (out.object) return res.redirect(302, signing.signedDownloadUrl(out.object.id).url);
         require('../jobs/worker').kick();

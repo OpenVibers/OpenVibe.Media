@@ -65,7 +65,7 @@ that user can see), a Network token with the verb, or a project token. `X-OV-Sub
 |---|---|
 | `POST /api/v2/:app/sounds` | `{ title?, visibility?, recipe }`, `Idempotency-Key` required → `202 { sound, deduped }`. The same key and body → `200` + `Idempotent-Replayed: true`; another body → `409 media.sound.idempotency_conflict`. |
 | `GET /api/v2/:app/sounds/:snd` | `{ sound }`: `status` is `rendering`, `ready`, `failed` or `deleted`; `media_id` is the m4a render once ready. |
-| `GET /api/v2/:app/sounds/:snd/download?format=` | `302` to a signed URL when that format is rendered, otherwise `202 { job }`. |
+| `GET /api/v2/:app/sounds/:snd/download?format=` | `302` to a signed URL when that format is rendered, otherwise `202 { job }`. Every source is checked again first, as at create: one made private to someone else, hidden or quarantined since answers `404 media.sound.not_found`, cached or not. |
 | `GET /s/:snd/audio` | `302` to a short signed URL of the playback render, rechecked on every read; `404` for anyone who may not hear it. |
 
 **Who may hear a sound.** A sound is never more visible than its least visible source: it is created at most as
@@ -79,13 +79,14 @@ Restoring brings both back once every source of the sound is ready again.
 **Account data.** A person's export carries `sounds.json` (their sounds, each with its versions' recipes; the renders
 are in `objects.json`). Deleting the account removes their sounds with versions, inputs and render cache rows (a render
 under a hold is kept and counted), and other people's sounds stop naming them as a source's owner. A render that
-finishes after its sound is gone keeps no object and no file.
+finishes after its sound is gone keeps no object and no file; the sounds go before the person's objects are listed, so a
+render that finished just before is erased with them.
 
 ## Limits
 
 | Thing | Limit | Past it |
 |---|---|---|
-| Rendered audio | 4 h per maker per day; 12 h when every source is their own | `429 media.sound.daily_limit` with `Retry-After` to the next UTC midnight |
+| Rendered audio | 4 h per maker per day; 12 h when every source is their own. Every render job started counts, also one asked for again after its job failed or was cancelled; a cached render or a running job that answers costs nothing | `429 media.sound.daily_limit` with `Retry-After` to the next UTC midnight |
 | Requests | 10 a minute, 200 an hour (as the jobs API) | `429 rate_limited` |
 | Active `sound` jobs | 50 per tenant (the queue's cap) | `429 media.job.too_many` |
 | Storage | renders count in the namespace quota | the job fails `quota_exceeded` |

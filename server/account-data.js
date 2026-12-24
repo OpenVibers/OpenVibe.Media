@@ -95,6 +95,18 @@ async function erase(db, subjects) {
         try { fs.rmSync(path.join(path.resolve(config.attachments.path), a.id), { recursive: true, force: true }); } catch { /* gone */ }
         bump(erased, 'attachments');
     }
+    // Sounds: the person's recipes go before their objects are listed (the sound, its versions and inputs, in one step
+    // each). A render job that is finishing locks the sound row in its checkpoint: either it sees the sound gone and keeps
+    // no file, or its render object is committed first and is in the listing below, erased with the rest.
+    const sounds = await db.prepare(`SELECT id FROM media_sounds WHERE owner_subject IN ${inList(subjects)}`).all(...subjects);
+    for (const s of sounds) {
+        await db.tx(async (t) => {
+            await t.prepare('DELETE FROM media_sounds WHERE id = ?').run(s.id);
+            await t.prepare('DELETE FROM media_sound_versions WHERE sound_id = ?').run(s.id);
+            await t.prepare('DELETE FROM media_sound_inputs WHERE sound_id = ?').run(s.id);
+        });
+        bump(erased, 'sounds');
+    }
     const objs = await db.prepare(`SELECT * FROM media_objects WHERE owner_subject IN ${inList(subjects)} AND lifecycle_status != 'deleted' ORDER BY (kind = 'thumbnail'), created_at`).all(...subjects);
     for (const o of objs) {
         if (await model.isHeld(o.id)) { bump(retained, 'held_media'); continue; }
@@ -146,19 +158,9 @@ async function erase(db, subjects) {
     } catch (e) {
         if ((e?.cause?.code || e?.code) !== '42P01') throw e;
     }
-    // Sounds: the person's recipes go (the sound, its versions and inputs, in one step each, so a render job that is
-    // finishing sees the sound gone and keeps no file). Their renders were objects above: soft-deleted, or kept when
-    // held, and a render cache row stays only while it names a kept object. Other people's sounds over the person's
-    // media no longer name the person as the source's owner (those sounds were marked deleted with their source).
-    const sounds = await db.prepare(`SELECT id FROM media_sounds WHERE owner_subject IN ${inList(subjects)}`).all(...subjects);
-    for (const s of sounds) {
-        await db.tx(async (t) => {
-            await t.prepare('DELETE FROM media_sounds WHERE id = ?').run(s.id);
-            await t.prepare('DELETE FROM media_sound_versions WHERE sound_id = ?').run(s.id);
-            await t.prepare('DELETE FROM media_sound_inputs WHERE sound_id = ?').run(s.id);
-        });
-        bump(erased, 'sounds');
-    }
+    // Sounds (their recipes went first, above): a render cache row stays only while it names a kept (held) object. Other
+    // people's sounds over the person's media no longer name the person as the source's owner (those sounds were marked
+    // deleted with their source).
     await db.prepare(`DELETE FROM media_sound_renders r WHERE r.owner_subject IN ${inList(subjects)} AND (r.object_id IS NULL
         OR NOT EXISTS (SELECT 1 FROM media_objects o WHERE o.id = r.object_id AND o.lifecycle_status != 'deleted'))`).run(...subjects);
     await db.prepare(`UPDATE media_sound_inputs SET source_owner_subject = NULL WHERE source_owner_subject IN ${inList(subjects)}`).run(...subjects);

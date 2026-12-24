@@ -91,12 +91,12 @@ const { spawnSync } = require('child_process');
     await worker.start();
 
     // Two recordings of user 5: a 20 s tone and a 10 s noise, quiet and unequal, so making them even has work to do.
-    const mk = (name, args, appId = 'live', visibility = 'unlisted') => {
+    const mk = (name, args, appId = 'live', visibility = 'unlisted', owner = 5) => {
         const f = path.join(process.env.VOD_PATH, name);
         const r = spawnSync('ffmpeg', ['-v', 'error', '-y', ...args, f]);
         assert.strictEqual(r.status, 0, String(r.stderr));
         return (async () => {
-            const id = await model.createObject({ app_id: appId, owner_user_id: 5, lifecycle_status: 'ready', kind: 'file', visibility, mime_type: 'audio/mp4', size_bytes: fs.statSync(f).size });
+            const id = await model.createObject({ app_id: appId, owner_user_id: owner, lifecycle_status: 'ready', kind: 'file', visibility, mime_type: 'audio/mp4', size_bytes: fs.statSync(f).size });
             await model.upsertLocation(id, { provider: 'local', key: f, state: 'present', size_bytes: fs.statSync(f).size, verified: true });
             return id;
         })();
@@ -183,6 +183,23 @@ const { spawnSync } = require('child_process');
     assert.match(dl2.headers.get('location'), new RegExp(`/o/${wavId}\\?exp=`));
     assert.strictEqual((await call('GET', `/api/v2/live/sounds/${s1.id}/download?format=aiff`)).status, 400);
 
+    // ── A download rechecks every source: user 5 quotes user 6's public recording, which 6 then makes private or hides ──
+    const bobs = await mk('bob.m4a', ['-f', 'lavfi', '-i', 'sine=frequency=330:duration=4', '-c:a', 'aac'], 'live', 'public', 6);
+    const quoted = await call('POST', '/api/v2/live/sounds', { key: 'quote-bob', body: { visibility: 'public', recipe: { v: 1, parts: [{ src: bobs, from_ms: 0, to_ms: 3000 }] } } });
+    assert.strictEqual(quoted.status, 202, JSON.stringify(quoted.body));
+    assert.strictEqual((await waitSound(quoted.body.sound.id)).status, 'ready');
+    const qdl = (format = 'm4a') => call('GET', `/api/v2/live/sounds/${quoted.body.sound.id}/download?format=${format}`);
+    assert.strictEqual((await qdl()).status, 302, 'while the source is public its quote downloads');
+    await db.run("UPDATE media_objects SET visibility = 'private' WHERE id = ?", [bobs]);
+    const jobsBefore = (await db.all("SELECT id FROM media_jobs WHERE job_type = 'sound.render'")).length;
+    assert.deepStrictEqual([(await qdl()).status, (await qdl()).body.code], [404, 'media.sound.not_found'], 'the cached render of a now-private source is not handed out');
+    assert.strictEqual((await qdl('mp3')).status, 404, 'nor rendered again in another format');
+    assert.strictEqual((await db.all("SELECT id FROM media_jobs WHERE job_type = 'sound.render'")).length, jobsBefore, 'and no render job is started');
+    await db.run("UPDATE media_objects SET visibility = 'public', review_status = 'hidden' WHERE id = ?", [bobs]);
+    assert.strictEqual((await qdl()).status, 404, 'a hidden source: the same');
+    await db.run("UPDATE media_objects SET review_status = NULL WHERE id = ?", [bobs]);
+    assert.strictEqual((await qdl()).status, 302, 'made public and visible again, it downloads again');
+
     // ── Deleting any source deletes the renders and the sounds; restoring brings them back once every source is ready ──
     const st = async (id) => (await model.getObject(id)).lifecycle_status;
     const soundStatus = async (id) => (await db.get('SELECT status FROM media_sounds WHERE id = ?', [id])).status;
@@ -209,6 +226,26 @@ const { spawnSync } = require('child_process');
     assert.strictEqual((await anon(`/s/${sbx.body.sound.id}/audio`)).status, 404, 'sandbox sounds are never public');
     // The jobs API cannot start a render on its own.
     assert.ok(queue.typeSpec('sound.render').lane === 'sound');
+
+    // ── The daily allowance counts every render started, also one asked for again after its job failed ──
+    // User 7 asks for 4 hours of their own 20 s recording (12 hours a day when every source is your own): each job fails
+    // at once (the parts run past the source's end), and asking again over the failed render row starts a new job.
+    const seven = await mk('seven.m4a', ['-f', 'lavfi', '-i', 'sine=frequency=550:duration=20', '-c:a', 'aac'], 'live', 'private', 7);
+    const long = { v: 1, parts: Array.from({ length: 8 }, () => ({ src: seven, from_ms: 0, to_ms: 30 * 60 * 1000 })) };
+    let lastSound = null;
+    for (const n of [1, 2, 3]) {
+        const r = await call('POST', '/api/v2/live/sounds', { user: 7, key: `long-${n}`, body: { recipe: long } });
+        assert.strictEqual(r.status, 202, `render ${n} of 4 hours is within the 12: ${JSON.stringify(r.body)}`);
+        assert.strictEqual(r.body.deduped, false, `render ${n} is a new job`);
+        lastSound = r.body.sound;
+        assert.ok(await waitFor(async () => (await queue.get(lastSound.job_id)).status === 'failed'), 'the render fails');
+    }
+    const over = await call('POST', '/api/v2/live/sounds', { user: 7, key: 'long-4', body: { recipe: long } });
+    assert.deepStrictEqual([over.status, over.body.code], [429, 'media.sound.daily_limit'], `a fourth try is past the day's 12 hours: ${JSON.stringify(over.body)}`);
+    assert.ok(Number(over.headers.get('retry-after')) > 0);
+    const overDl = await call('GET', `/api/v2/live/sounds/${lastSound.id}/download?format=m4a`, { user: 7 });
+    assert.deepStrictEqual([overDl.status, overDl.body.code], [429, 'media.sound.daily_limit'], 'so is a download that would render the failed one again');
+    assert.strictEqual((await db.all("SELECT id FROM media_jobs WHERE job_type = 'sound.render' AND owner_user_id = 7")).length, 3, 'three jobs, no fourth');
 
     worker.stop();
     // ── A sound erased while its render runs (its maker's account deleted) keeps no render object and no file ──
