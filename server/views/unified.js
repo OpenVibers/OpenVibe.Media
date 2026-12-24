@@ -912,13 +912,18 @@ async function countsMany(refs, { realFor = () => false } = {}) {
  * (for instance one item's views by site: scope=site&service=&kind=&item_id=). `scope=creator` without `id` lists every
  * creator (the route allows it to a service or an admin only). `offset_days=N` moves the window N days back (the period
  * before); `by_day: true` adds `daily: [{ day, views, peak_concurrent, …real }]` for the same window and filters.
+ *
+ * `computed_at` (ISO time) is the one clock the answer was computed from: the window's days, the 48 hours and the
+ * watching-now window all come from it, so a day or hour boundary never splits one answer, and a reader (Report's
+ * "Updated …" line) can say how old a copy is, even one a shared cache kept. `now` sets it (tests); default Date.now().
  */
-async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false, by_agent = false, by_hour = false, by_kind = false, by_kind_real = null, people = false, live_now = false, wiki_allowed = false, creator_visible = true } = {}) {
+async function aggregate({ now = null, scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false, by_agent = false, by_hour = false, by_kind = false, by_kind_real = null, people = false, live_now = false, wiki_allowed = false, creator_visible = true } = {}) {
     if (!['item', 'creator', 'site'].includes(scope)) return { error: 'views.scope' };
+    const at = Number.isSafeInteger(now) && now > 0 ? now : Date.now();
     const d = Math.max(1, Math.min(365, parseInt(days, 10) || 30));
     const shift = Math.max(0, Math.min(3650, parseInt(offset_days, 10) || 0));
-    const to = dayOf(Date.now() - shift * 86_400_000);
-    const from = dayOf(Date.now() - (shift + d - 1) * 86_400_000);
+    const to = dayOf(at - shift * 86_400_000);
+    const from = dayOf(at - (shift + d - 1) * 86_400_000);
     const where = ['t.day >= ?', 't.day <= ?', NON_AUDIENCE_SQL('t')];
     const params = [from, to];
     const owner = creator == null || creator === '' ? null : String(creator);
@@ -994,7 +999,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     const realTotalsRow = restrictReal ? (restrictedRow(totalsRow) || {}) : totalsRow;
     const totals = { views: n(totalsRow && totalsRow.views), peak_concurrent: totalsRow && totalsRow.live_peak != null ? n(totalsRow.live_peak) : null,
         ...(real ? realOfRow(realTotalsRow || {}) : {}) };
-    const answer = { scope, id: id || null, days: d, from, to, real: !!real, rows: out, totals };
+    const answer = { scope, id: id || null, days: d, from, to, computed_at: new Date(at).toISOString(), real: !!real, rows: out, totals };
     // By kind (12-17, plan views step 4: Report's by-kind breakdown): the same filtered days grouped by service and kind.
     if (by_kind) {
         const kindPeak = table === 'content_view_days' ? 'MAX(t.live_peak) AS live_peak' : 'NULL AS live_peak';
@@ -1051,7 +1056,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     // Views by hour (Task D; 0037): the last 48 UTC hours, oldest first, zero hours included, item or one creator only.
     if (by_hour && real && (oneItem || oneCreator)) {
         const HOUR_MS = 3_600_000;
-        const endMs = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
+        const endMs = Math.floor(at / HOUR_MS) * HOUR_MS;
         const startMs = endMs - 47 * HOUR_MS;
         const hw = ['h.hour >= ?', 'h.hour <= ?', NON_AUDIENCE_SQL('h')];
         const hp = [hourOf(startMs), hourOf(endMs)];
@@ -1157,7 +1162,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
             ap.push(...c.params);
         }
         if (excludeWikiLive) aw.push("a.service <> 'wiki'");
-        ap.push(Date.now() - LIVE_WINDOW_MS);
+        ap.push(at - LIVE_WINDOW_MS);
         if (oneItem) {
             aw.push('a.service = ?', 'a.kind = ?', 'a.item_id = ?');
             ap.push(String(service || ''), String(kind || ''), String(id || ''));

@@ -193,12 +193,78 @@ function frameSeekCandidates(duration, { liveEdge = false, lastPts = 0, seekSeco
         .filter((p) => { if (seen.has(p)) return false; seen.add(p); return true; });
 }
 
+/** A six-digit colour's luminance, 0–255 ("1a2b3c" or "#1a2b3c"), or null. */
+function lumaOfHex(hex) {
+    const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(hex || ''));
+    if (!m) return null;
+    return 0.2126 * parseInt(m[1], 16) + 0.7152 * parseInt(m[2], 16) + 0.0722 * parseInt(m[3], 16);
+}
+/** A picture's mean luminance, 0–255, or null when it could not be read. */
+async function frameLuma(file) { return lumaOfHex(await colourOf(file)); }
+/** Under this a frame is black for picking among the seek points (a fade-in or a dark scene is above it). */
+const BLACK_LUMA = 14;
+/** Under this (about 2 % of full brightness) the picked frame is nearly black: the whole length is searched for a
+ *  brighter one, and a video black all the way is marked picture_dark. A dark night scene is well above it. */
+const NEARLY_BLACK_LUMA = 0.02 * 255;
+/** How many moments the search tries, and how long it may take in all (it runs inside a two-minute job). */
+const WIDE_POINTS = 16;
+const WIDE_BUDGET_MS = 45 * 1000;
+
 /** The average colour's luminance, 0–255 (a black frame is under ~14; a fade-in or dark scene is not). */
 async function frameIsBlack(file) {
-    const hex = await colourOf(file);
-    if (!hex) return false;
-    const r = parseInt(hex.slice(0, 2), 16), g = parseInt(hex.slice(2, 4), 16), b = parseInt(hex.slice(4, 6), 16);
-    return (0.2126 * r + 0.7152 * g + 0.0722 * b) < 14;
+    const luma = await frameLuma(file);
+    return luma != null && luma < BLACK_LUMA;
+}
+
+/** A stored picture's luminance read from its name (…-rrggbb.jpg), or null when the name carries no colour. */
+function lumaFromName(url) {
+    const hex = colourFromName(path.basename(String(url || '').split('?')[0]));
+    return hex ? lumaOfHex(hex) : null;
+}
+
+/**
+ * WIDE_POINTS moments spread evenly over [start, end), in an order that halves the gaps first (the middle, the
+ * quarters, …), so a search cut short by its time budget has still looked across the whole length. Exported for tests.
+ */
+function wideSeekPoints(start, end, n = WIDE_POINTS) {
+    const a = Math.max(0, Number(start) || 0), b = Number(end);
+    if (!(Number.isFinite(b) && b - a > 0.2)) return [];
+    const step = (b - a) / n;
+    const bits = Math.ceil(Math.log2(n));
+    const rev = (i) => { let r = 0; for (let k = 0; k < bits; k++) r = (r << 1) | ((i >> k) & 1); return r; };
+    return Array.from({ length: n }, (_, i) => i)
+        .sort((x, y) => rev(x) - rev(y))
+        .map((i) => Math.round(Math.min(b - 0.05, a + (i + 0.5) * step) * 1000) / 1000);
+}
+
+/**
+ * The picked frame is nearly black: try moments over the whole window and keep the brightest. → { file, dark }:
+ * dark true only when every moment was read and all were nearly black (the video is black all the way); null when
+ * the search could not finish (a failed grab or the budget: not proof of black); false when a brighter one won.
+ */
+async function brightestOverWindow({ videoPath, isUrl, picked, pickedLuma, window, tmpBase }) {
+    const points = wideSeekPoints(window.start, window.end);
+    if (!points.length) return { file: picked, dark: null };
+    const deadline = Date.now() + WIDE_BUDGET_MS;
+    let best = { file: picked, luma: pickedLuma };
+    let complete = true;
+    for (let i = 0; i < points.length; i++) {
+        if (Date.now() > deadline) { complete = false; break; }
+        const tryPath = `${tmpBase}-wide${i}.jpg`;
+        const luma = await grabFrame(videoPath, isUrl, points[i], tryPath) ? await frameLuma(tryPath) : null;
+        if (luma == null) { complete = false; try { fs.unlinkSync(tryPath); } catch { /* none */ } continue; }
+        if (luma > best.luma) {
+            if (best.file !== picked) { try { fs.unlinkSync(best.file); } catch { /* */ } }
+            best = { file: tryPath, luma };
+        } else { try { fs.unlinkSync(tryPath); } catch { /* */ } }
+    }
+    if (best.luma >= NEARLY_BLACK_LUMA) {
+        if (best.file !== picked) { try { fs.unlinkSync(picked); } catch { /* */ } }
+        return { file: best.file, dark: false };
+    }
+    // Black all the way (or as far as could be read): the first picture stays, as before.
+    if (best.file !== picked) { try { fs.unlinkSync(best.file); } catch { /* */ } }
+    return { file: picked, dark: complete ? true : null };
 }
 
 /** One ffmpeg grab of one frame; true when a usable file was written. */
@@ -230,12 +296,15 @@ function grabFrame(videoPath, isUrl, seekTime, outPath) {
  * @param {string} videoPath  – Absolute path (or presigned URL) of the video
  * @param {string} prefix     – Filename prefix ('vod' or 'clip')
  * @param {number} entityId   – DB id (vod or clip id)
- * @param {object} opts       – { seekPercent?, seekSeconds?, liveEdge? }
+ * @param {object} opts       – { seekPercent?, seekSeconds?, liveEdge?, window? }
  *   liveEdge: the file is an in-progress recording — grab the newest frame
  *   available instead of a percentage of a duration the header does not have.
- * @returns {Promise<string|null>} public thumbnail URL (/t/<file>), or null
+ *   window: { start, end } in the file's time, where the item lies (a virtual clip inside its VOD); the whole file
+ *   when omitted, no search when false. A nearly black pick searches it for a brighter frame (never at the live edge).
+ * @returns {Promise<{url: string, dark: boolean|null}|null>} the public URL (/t/<file>) and whether the video is
+ *   black all the way (null = not judged), or null
  */
-function generateFromVideo(videoPath, prefix, entityId, opts = {}) {
+function generatePicture(videoPath, prefix, entityId, opts = {}) {
     const jobKey = `${prefix}-${entityId}`;
     if (_activeThumbJobs.has(jobKey)) {
         return Promise.resolve(null); // Already generating for this entity
@@ -252,12 +321,14 @@ function generateFromVideo(videoPath, prefix, entityId, opts = {}) {
 
         const version = opts.thumbnailVersion ?? reserveThumbnailVersion();
         const outFilename = `${prefix}-${entityId}-${version}.jpg`;
-        const finish = async (file) => {
-            if (!opts.publish) return resolve(`/t/${await nameWithColour(file, outFilename)}`);
+        // The chosen frame, staged in workDir: signed, named for its colour, then published by opts.publish (→ the URL
+        // the row names now) or renamed into the gallery. → { url, dark }.
+        const finish = async (file, dark) => {
+            if (!opts.publish) return resolve({ url: `/t/${await nameWithColour(file, outFilename)}`, dark });
             const name = await prepareVideoName(file, outFilename);
             // Adopt the publication promise so a DB/write failure still rejects the caller,
             // while the close handler below can turn failed frame extraction into null.
-            return resolve(opts.publish(file, name));
+            return resolve(Promise.resolve(opts.publish(file, name, dark)).then((url) => (url ? { url, dark } : null)));
         };
 
         // First, probe the duration
@@ -270,7 +341,7 @@ function generateFromVideo(videoPath, prefix, entityId, opts = {}) {
         const onProbeClose = async (probeCode) => {
             let duration = 0;
             let lastPts = 0;
-            if (!opts.seekSeconds && probeCode === 0) {
+            if (probeCode === 0) {
                 try {
                     const info = JSON.parse(probeData);
                     // parseFloat('N/A') is NaN — normalize so the checks below
@@ -286,19 +357,41 @@ function generateFromVideo(videoPath, prefix, entityId, opts = {}) {
             }
             const candidates = frameSeekCandidates(duration, { liveEdge: !!opts.liveEdge, lastPts, seekSeconds: opts.seekSeconds });
             workDir = thumbnailWorkDir();
-            let fallback = null;   // the first frame that decoded at all, kept when every candidate is black
+            // The brightest frame that decoded, kept when every candidate is black. Not the first one: a night scene a
+            // later point decoded (luma 12, under BLACK_LUMA but well above NEARLY_BLACK_LUMA) is a usable picture, and
+            // the search below may never land on it again. Every try is staged in workDir, never under the gallery root.
+            let fallback = null;
+            let picked = null, pickedLuma = null;
             for (let i = 0; i < candidates.length; i++) {
                 const tryPath = path.join(workDir, `frame-${i}.jpg`);
                 const made = await grabFrame(videoPath, isUrl, candidates[i], tryPath);
                 if (!made) continue;
-                if (!fallback) fallback = tryPath;
-                if (!await frameIsBlack(tryPath)) {
-                    return finish(tryPath);
+                const luma = await frameLuma(tryPath);
+                if (!fallback) fallback = { file: tryPath, luma };
+                else if (luma != null && (fallback.luma == null || luma > fallback.luma)) {
+                    try { fs.unlinkSync(fallback.file); } catch { /* */ }
+                    fallback = { file: tryPath, luma };
+                }
+                if (luma == null || luma >= BLACK_LUMA) { picked = tryPath; pickedLuma = luma; break; }
+                // A black frame is kept only as the last resort; a later point may still show the scene.
+                if (tryPath !== fallback.file) { try { fs.unlinkSync(tryPath); } catch { /* */ } }
+            }
+            // Every point was black (a night stream, a black screen) or failed: a dark picture beats no picture, but
+            // a black one that decoded is the last resort, and an item that never decoded has none.
+            if (!picked && fallback) ({ file: picked, luma: pickedLuma } = fallback);
+            else if (fallback && fallback.file !== picked) { try { fs.unlinkSync(fallback.file); } catch { /* */ } }
+            if (!picked) return resolve(null);
+            // Nearly black (12-24, clip 604: black but for 1.8 s in the middle): look over the whole length. Never at the
+            // live edge: a picture of a stream in progress is made every two minutes and must cost the streamer nothing.
+            let dark = null;
+            if (!opts.liveEdge && pickedLuma != null) {
+                if (pickedLuma >= NEARLY_BLACK_LUMA) dark = false;
+                else if (opts.window !== false) {
+                    const window = opts.window || { start: 0, end: duration || lastPts };
+                    ({ file: picked, dark } = await brightestOverWindow({ videoPath, isUrl, picked, pickedLuma, window, tmpBase: path.join(workDir, 'frame') }));
                 }
             }
-            // A night stream or a black screen still gets the first frame that decoded.
-            if (fallback) return finish(fallback);
-            return resolve(null);
+            return finish(picked, dark);
         };
         // A throw inside the handler (e.g. spawn failing) must resolve the request, not hang it.
         let probeFailed = false;
@@ -310,6 +403,12 @@ function generateFromVideo(videoPath, prefix, entityId, opts = {}) {
         _activeThumbJobs.delete(jobKey);
         if (workDir) fs.rmSync(workDir, { recursive: true, force: true });
     });
+}
+
+/** generatePicture's URL alone (/t/<file>), or null. */
+async function generateFromVideo(videoPath, prefix, entityId, opts = {}) {
+    const out = await generatePicture(videoPath, prefix, entityId, opts);
+    return out ? out.url : null;
 }
 
 // ── Generate VOD Thumbnail (~10% in, or the live edge while recording) ───────
@@ -324,10 +423,34 @@ async function generateVodThumbnail(vodId, filePath, opts = {}) {
     if (!row) return null;
     if (opts.audioOnly || row.audio_only) return generateAudioThumbnail('vod', vodId, row, thumbnailVersion, opts.verifyAudioSource);
     const isRecording = opts.liveEdge != null ? !!opts.liveEdge : !!row.is_recording;
+    const expect = pictureReadBefore(row, opts);
     return generateFromVideo(filePath, 'vod', vodId, {
         ...(isRecording ? { liveEdge: true } : { seekPercent: 10 }), thumbnailVersion,
-        publish: (file, name) => publishItemThumbnail('vod', vodId, file, name),
+        publish: (file, name, dark) => publishItemThumbnail('vod', vodId, file, name, { dark, expect }),
     });
+}
+
+/**
+ * The picture a frame being made may replace (compare and set at publication): the one the row named when the making
+ * began. The search over a nearly black item's length can take most of a minute (and the dark redo pass asks for items
+ * nobody is looking at): a picture the owner uploaded, a private rename or another release's picture that came in
+ * meanwhile wins, and the one made here is dropped (12-24: an upload during the search was overwritten by the black
+ * frame, marked picture_dark, and the uploaded file was left behind). opts.replaces: the picture the caller read before
+ * it decided to redo it (the dark redo job), compared instead of the one read here.
+ */
+function pictureReadBefore(row, opts = {}) {
+    return opts.replaces !== undefined ? opts.replaces ?? null : (row ? row.thumbnail_url ?? null : null);
+}
+
+/**
+ * picture_dark as the VOD and clip answers say it: the row's mark, only while its picture is still the nearly black
+ * frame that was judged (its name carries the colour). A picture written without clearing the mark (an upload taken by
+ * the previous release during the mixed-version window, which knows nothing of the column) is not called dark.
+ */
+function pictureDark(row) {
+    if (!row || row.picture_dark !== true) return false;
+    const luma = lumaFromName(row.thumbnail_url);
+    return luma != null && luma < NEARLY_BLACK_LUMA;
 }
 
 // An audio-only recording has no frame. The avatar card and custom image use the same private
@@ -352,9 +475,13 @@ async function generateClipThumbnail(clipId, filePath, opts = {}) {
     const row = await db.get('SELECT audio_only, thumbnail_url, title, user_id, channel_user_id, object_id FROM clips WHERE id = ?', [clipId]);
     if (!row) return null;
     if (opts.audioOnly || row.audio_only) return generateAudioThumbnail('clip', clipId, row, thumbnailVersion, opts.verifyAudioSource);
+    // opts.window: where a virtual clip (opts.seekSeconds into its VOD) lies, searched when its frame is nearly black.
+    // A clip's own file is searched whole; a seek into a file with no window is never searched beyond its clip.
+    const window = opts.seekSeconds ? (opts.window || false) : undefined;
+    const expect = pictureReadBefore(row, opts);
     return generateFromVideo(filePath, 'clip', clipId, {
-        seekSeconds: opts.seekSeconds || 0.5, thumbnailVersion,
-        publish: (file, name) => publishItemThumbnail('clip', clipId, file, name),
+        seekSeconds: opts.seekSeconds || 0.5, window, thumbnailVersion,
+        publish: (file, name, dark) => publishItemThumbnail('clip', clipId, file, name, { dark, expect }),
     });
 }
 
@@ -365,7 +492,13 @@ function storedThumbStamp(url, kind, id) {
     return Number(/^\d+/.exec(name.slice(prefix.length))?.[0] || 0);
 }
 
-async function publishItemThumbnail(kind, id, file, name, { audioOnly = false, verifyAudioSource } = {}) {
+/**
+ * Publish a staged picture onto its row under the row lock; → the URL the row names now. A newer operation's picture
+ * (by its reserved version) wins. expect: a frame made from the video is written only while the row still names the
+ * picture read when the making began (pictureReadBefore), so anything that came in meanwhile wins. dark: picture_dark
+ * goes with the picture it judged (null: not judged, e.g. at the live edge; an upload or an audio card clears it).
+ */
+async function publishItemThumbnail(kind, id, file, name, { audioOnly = false, verifyAudioSource, dark = null, expect } = {}) {
     const table = kind === 'vod' ? 'vods' : 'clips';
     const url = `/t/${name}`;
     const stamp = storedThumbStamp(url, kind, id);
@@ -377,12 +510,13 @@ async function publishItemThumbnail(kind, id, file, name, { audioOnly = false, v
             if (!row) return { current: null };
             if (verifyAudioSource) await verifyAudioSource(row);
             const old = row.thumbnail_url;
-            if (storedThumbStamp(old, kind, id) >= stamp) {
+            const replaced = expect !== undefined && (old ?? null) !== (expect ?? null);
+            if (replaced || storedThumbStamp(old, kind, id) >= stamp) {
                 // A newer cover wins the picture, not the fact FFprobe established about this same source.
                 if (verifyAudioSource && !row.audio_only) await db.run(`UPDATE ${table} SET audio_only = TRUE WHERE id = ?`, [id]);
                 return { current: old };
             }
-            await db.run(`UPDATE ${table} SET thumbnail_url = ?${audioOnly ? ', audio_only = TRUE' : ''} WHERE id = ?`, [url, id]);
+            await db.run(`UPDATE ${table} SET thumbnail_url = ?, picture_dark = ?${audioOnly ? ', audio_only = TRUE' : ''} WHERE id = ?`, [url, dark ?? null, id]);
             // The update is still private to this transaction. Link the complete signed (or intentionally
             // unsigned) file before commit, without replacing bytes at any previously issued URL.
             fs.linkSync(file, path.join(THUMB_DIR, name));
@@ -759,6 +893,11 @@ function extractFrameToFile(source, seekSeconds, outAbsPath) {
 
 module.exports = {
     generateFromVideo,
+    generatePicture,
+    wideSeekPoints,
+    lumaFromName,
+    pictureDark,
+    NEARLY_BLACK_LUMA,
     colourOf,
     colourFromName,
     nameWithColour,

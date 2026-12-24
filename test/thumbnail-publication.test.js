@@ -147,7 +147,12 @@ async function main() {
                             await expectImage(firstUrl, early.marker);
                             late.release.resolve(true);
                             const secondUrl = await second;
-                            if ((await current(kind, id)).thumbnail_url !== secondUrl || firstUrl === secondUrl) failures.push(label + ': later start did not publish its own final URL');
+                            if (newer === 'video') {
+                                // A frame made from the video is written only while the row still names the picture read
+                                // when its making began (main #864, compare and set): the picture committed meanwhile wins.
+                                if ((await current(kind, id)).thumbnail_url !== firstUrl || secondUrl !== firstUrl) failures.push(label + ': a frame overwrote the picture committed while it was made');
+                                else await expectImage(firstUrl, early.marker);
+                            } else if ((await current(kind, id)).thumbnail_url !== secondUrl || firstUrl === secondUrl) failures.push(label + ': later start did not publish its own final URL');
                             else await expectImage(secondUrl, late.marker);
                         }
                         if (filesFor(kind, id).length !== 1) failures.push(label + ': losing revision still present in the gallery');

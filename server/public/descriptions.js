@@ -68,6 +68,10 @@ async function handle(kind, req, res) {
     const isPrivate = visibility === 'private';
     if (isPrivate && !mayAskPrivate(record, req, kind)) return notFound(res);
     if ((record.app_id || 'live') !== 'live') return notFound(res);
+    // Scene notes of the uploader's video: noai, noimageai on the track when they (or, for a clip, its source's owner)
+    // said no to AI training (server/ai-training.js; the kept answer only, as the bytes). Set on the 200 only.
+    const aiTraining = require('../ai-training');
+    if (aiTraining.enabled()) res.locals.aiTrain = await aiTraining.mayTrain(await aiTraining.ownersOfRecord(kind, record), { wait: false });
 
     const cacheKey = `${kind}:${id}`;
     const mayUseCache = !isPrivate && !(req.cookies && req.cookies.ov_token);
@@ -97,6 +101,7 @@ async function handle(kind, req, res) {
 }
 
 function send(res, vtt, isPrivate) {
+    if (res.locals && res.locals.aiTrain === false) require('../ai-training').markText(res, false);
     res.set({
         'Content-Type': 'text/vtt; charset=utf-8',
         'Cache-Control': isPrivate ? 'private, no-store' : 'public, max-age=60',

@@ -78,6 +78,8 @@ router.post('/:kind/:id', tenantAuth({ verb: 'write', allowUser: true }), upload
                 ? imageData
                 : Buffer.from(String(imageData).replace(/^data:image\/\w+;base64,/, ''), 'base64');
             if (buffer.length < 4) return res.status(400).json({ error: 'Invalid image data' });
+            // A chosen picture is not a frame of the video: no dark mark from an earlier judgement stays under it
+            // (saveItemThumbnail writes the row with picture_dark NULL, the row and its objects together).
             const url = await thumbService.saveItemThumbnail(kind, numId, buffer, thumbnailVersion);
             if (!url) return res.status(404).json({ error: `${kind} not found` });
             return res.json({ url });

@@ -184,6 +184,9 @@ const config = {
         // picture is missing or gone, so the home's replay rows stop showing a grey 1×1.
         thumbnailBackfillMin: intEnv('MEDIA_THUMBNAIL_BACKFILL_MIN', 2),
         thumbnailBackfillBatch: Math.max(1, Math.min(20, intEnv('MEDIA_THUMBNAIL_BACKFILL_BATCH', 10))),
+        // The one-time redo of black pictures of the last 30 days (server/jobs/thumbnail.js sweepDarkRedo), one job at a
+        // time on the backfill's clock. Off by default.
+        thumbnailDarkRedo: ['1', 'true', 'on'].includes(String(process.env.MEDIA_THUMBNAIL_DARK_REDO || '').toLowerCase()),
         // The hover-preview backfill (server/jobs/preview.js sweepMissing): a small batch this often (minutes; 0 =
         // never), newest items first. Each is a 6 s 320 px encode in the light lane.
         previewBackfillMin: intEnv('MEDIA_PREVIEW_BACKFILL_MIN', 5),
