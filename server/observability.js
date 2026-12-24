@@ -119,6 +119,18 @@ function domainMetrics(registry, { db, recorder, events }) {
             return out;
         },
     });
+    // The last object sweep's count of objects with the demand to promote but over promoteMaxSizeMb (plan new 118,
+    // objects/tiering.js oversizeBlockedCount). No series before the first sweep or when its count failed: unknown,
+    // never 0. Alert on it together with the sweep's timestamp: the count holds still while no sweep completes.
+    const lastObjectSweep = () => require('./objects/tiering').lastSweep();
+    registry.gauge({
+        name: 'media_tier_oversize_blocked', help: 'Native objects the last object sweep found with the demand to promote to R2 but over promoteMaxSizeMb',
+        collect: () => { const s = lastObjectSweep(); const o = s && s.result.oversize_blocked; return o && Number.isFinite(o.count) ? o.count : null; },
+    });
+    registry.gauge({
+        name: 'media_tier_object_sweep_last_run_timestamp_seconds', help: 'When the native object tiering sweep last completed in this process',
+        collect: () => { const s = lastObjectSweep(); return s && s.at ? Math.floor(s.at / 1000) : null; },
+    });
     registry.gauge({
         name: 'media_object_locations', help: 'Stored copies of media objects by provider and verification state', labelNames: ['provider', 'state'],
         collect: async () => (await db.all('SELECT provider, state, COUNT(*) AS n FROM media_locations GROUP BY provider, state')).map((r) => ({ labels: { provider: r.provider, state: r.state }, value: r.n })),

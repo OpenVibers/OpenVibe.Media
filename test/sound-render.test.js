@@ -1,0 +1,222 @@
+'use strict';
+// Sounds rendered from ranges (docs/sounds.md, plan-audio piece 3): the recipe's arithmetic and refusals, three moments of
+// two recordings stitched into one m4a whose length is the recipe's to ±20 ms and whose loudness is -16 LUFS ±1 LU, the
+// render cache (one job for the same edit), idempotency, the public /s/:snd/audio answer for who may hear it, downloads in
+// another format, deletion of any source taking the render and the sound with it, restore only once every source is back,
+// and a sandbox tenant with no public URL. The ffmpeg parts are skipped without ffmpeg.
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+const { spawnSync } = require('child_process');
+
+(async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-sounds-'));
+    const dir = (n) => { const d = path.join(tmp, n); fs.mkdirSync(d, { recursive: true }); return d; };
+    for (const [k, n] of [['VOD_PATH', 'vods'], ['CLIPS_PATH', 'clips'], ['FILES_PATH', 'files'], ['THUMBNAILS_PATH', 'thumbnails'], ['PASTES_PATH', 'pastes'], ['OBJECTS_PATH', 'objects']]) process.env[k] = dir(n);
+    process.env.MEDIA_JOBS_POLL_MS = '50';
+    process.env.MEDIA_INVARIANT_SCAN_HOURS = '0';
+    process.env.MEDIA_UPLOAD_MIN_FREE_MB = '0';
+    process.env.MEDIA_PUBLIC_URL = 'https://media.test';
+    const recipes = require('../server/sounds/recipe');
+    const render = require('../server/sounds/render');
+
+    // ── The recipe: the plan's Tuesday example, its arithmetic and its cut map ──
+    const A = 'med_01JFA000000000000000000000';
+    const B = 'med_01JFB000000000000000000000';
+    const tuesday = recipes.validate({ v: 1, parts: [
+        { src: A, from_ms: 812300, to_ms: 819900, fade_in_ms: 20, fade_out_ms: 80 },
+        { src: B, from_ms: 1000, to_ms: 5400, join: { crossfade_ms: 250 } },
+        { src: A, from_ms: 905000, to_ms: 911200, join: { gap_ms: 400 } }], out: { loudness_lufs: -16, channels: 1 } });
+    const t = recipes.timeline(tuesday);
+    assert.strictEqual(t.duration_ms, 18350, '7600 + 4400 - 250 + 400 + 6200');
+    assert.deepStrictEqual(t.cuts, [{ at_ms: 7350, kind: 'crossfade', from: `${B}:1000` }, { at_ms: 11750, kind: 'gap', from: `${A}:905000` }]);
+    assert.deepStrictEqual(t.moments, [`${A}:812300-819900`, `${B}:1000-5400`, `${A}:905000-911200`]);
+    assert.deepStrictEqual(recipes.timeline(recipes.validate({ v: 1, parts: [{ src: A, from_ms: 0, to_ms: 1000 }] })).cuts, [], 'one part with no edits has no cuts');
+    assert.deepStrictEqual(recipes.validate({ v: 1, parts: [{ src: A, from_ms: 0, to_ms: 1000 }] }).out, { loudness_lufs: -16, channels: 1 }, 'podcast loudness, mono by default');
+    const refusal = (recipe) => { try { recipes.validate(recipe); return null; } catch (e) { return [e.status, e.code]; } };
+    const one = (extra) => ({ v: 1, parts: [{ src: A, from_ms: 0, to_ms: 1000, ...extra }] });
+    assert.deepStrictEqual(refusal(one({ pitch: 2 })), [422, 'sound.refused'], 'pitch is refused for good');
+    assert.deepStrictEqual(refusal(one({ reverse: true })), [422, 'sound.refused'], 'reversing is refused');
+    assert.deepStrictEqual(refusal({ v: 1, parts: [{ src: A, from_ms: 0, to_ms: 249 }] }), [422, 'sound.refused'], 'a part under 250 ms is refused');
+    assert.deepStrictEqual(refusal(one({ speed: 1.25 })), [422, 'sound.not_yet'], 'speed comes later');
+    assert.deepStrictEqual(refusal({ ...one({}), bed: { src: B } }), [422, 'sound.not_yet'], 'a music bed comes later');
+    assert.deepStrictEqual(refusal(one({ mute: [] })), [422, 'sound.not_yet'], 'bleeps come later');
+    assert.deepStrictEqual(refusal(one({ colour: 'red' })), [400, 'media.sound.invalid'], 'an unknown field is a mistake');
+    assert.deepStrictEqual(refusal({ v: 1, parts: Array.from({ length: 65 }, (_, i) => ({ src: A, from_ms: i * 1000, to_ms: i * 1000 + 500 })) }), [400, 'media.sound.invalid'], 'at most 64 parts');
+    assert.deepStrictEqual(refusal({ v: 1, parts: [{ src: A, from_ms: 0, to_ms: 1000 }, { src: B, from_ms: 0, to_ms: 1000, join: { crossfade_ms: 1000 } }] }), [400, 'media.sound.invalid'], 'a crossfade shorter than both parts');
+    assert.deepStrictEqual(refusal({ v: 1, parts: [{ src: 'legacy:live:vod:1', from_ms: 0, to_ms: 1000 }] }), [400, 'media.sound.invalid']);
+    assert.deepStrictEqual(refusal({ ...one({}), out: { loudness_lufs: -30 } }), [400, 'media.sound.invalid'], 'only the three loudness targets');
+    const gens = { [A]: 'g1', [B]: 'g1' };
+    assert.notStrictEqual(recipes.renderKey(tuesday, gens, 'm4a'), recipes.renderKey(tuesday, { ...gens, [B]: 'g2' }, 'm4a'), 'a new source generation is a new render');
+    assert.notStrictEqual(recipes.renderKey(tuesday, gens, 'm4a'), recipes.renderKey(tuesday, gens, 'wav'), 'each format has its key');
+    assert.match(render.graph(tuesday), /acrossfade=d=0\.250/);
+    assert.match(render.graph(tuesday), /apad=pad_dur=0\.400/);
+    assert.match(render.graph(tuesday), /afade=t=out:st=7\.520:d=0\.080/);
+
+    const hasFfmpeg = spawnSync('ffmpeg', ['-version']).status === 0 && spawnSync('ffprobe', ['-version']).status === 0;
+    if (!hasFfmpeg) { console.log('sound render: skipped (ffmpeg not found)'); fs.rmSync(tmp, { recursive: true, force: true }); return; }
+
+    const stub = http.createServer((req, res) => { req.resume(); req.on('end', () => { res.setHeader('Content-Type', 'application/json'); res.end(req.url === '/oauth/token' ? '{"access_token":"tok","token_type":"Bearer","expires_in":300}' : '{}'); }); });
+    await new Promise((r) => stub.listen(0, '127.0.0.1', r));
+    const stubUrl = `http://127.0.0.1:${stub.address().port}`;
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const waitFor = async (fn, ms = 60000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await fn()) return true; await sleep(50); } return false; };
+
+    const db = require('../server/db/database');
+    await db.upsertApp({ app_id: 'live', api_key: 'live-key' });
+    await db.upsertApp({ app_id: 'sbx', api_key: 'sbx-key' });
+    await db.run("UPDATE apps SET env = 'sandbox' WHERE app_id = 'sbx'");
+    require('../server/events').init({ eventsUrl: stubUrl, clientSecret: 's', networkUrl: stubUrl, intervalMs: 60000 });
+    const model = require('../server/objects/model');
+    const queue = require('../server/jobs/queue');
+    const worker = require('../server/jobs/worker');
+    require('../server/vod/recorder').activeCount = () => 1;   // a stream is live: the sound lane still runs
+    const express = require('express');
+    const app = express();
+    app.use(express.json());
+    app.use('/api/v2/:app/sounds', require('../server/sounds/routes'));
+    app.use('/o', require('../server/objects/routes').publicRouter);
+    app.use(require('../server/sounds/routes').publicRouter);
+    const server = http.createServer(app);
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const api = `http://127.0.0.1:${server.address().port}`;
+    const call = async (method, p, { body, key, user = 5, appKey = 'live-key', headers = {} } = {}) => {
+        const res = await fetch(api + p, { method, redirect: 'manual', body: body === undefined ? undefined : JSON.stringify(body),
+            headers: { authorization: `Bearer ${appKey}`, 'content-type': 'application/json', ...(user != null && { 'x-ov-user-id': String(user) }), ...(key && { 'idempotency-key': key }), ...headers } });
+        return { status: res.status, headers: res.headers, body: await res.json().catch(() => null) };
+    };
+    const anon = async (p) => { const res = await fetch(api + p, { redirect: 'manual' }); return { status: res.status, location: res.headers.get('location') }; };
+    await worker.start();
+
+    // Two recordings of user 5: a 20 s tone and a 10 s noise, quiet and unequal, so making them even has work to do.
+    const mk = (name, args, appId = 'live', visibility = 'unlisted') => {
+        const f = path.join(process.env.VOD_PATH, name);
+        const r = spawnSync('ffmpeg', ['-v', 'error', '-y', ...args, f]);
+        assert.strictEqual(r.status, 0, String(r.stderr));
+        return (async () => {
+            const id = await model.createObject({ app_id: appId, owner_user_id: 5, lifecycle_status: 'ready', kind: 'file', visibility, mime_type: 'audio/mp4', size_bytes: fs.statSync(f).size });
+            await model.upsertLocation(id, { provider: 'local', key: f, state: 'present', size_bytes: fs.statSync(f).size, verified: true });
+            return id;
+        })();
+    };
+    const tone = await mk('tone.m4a', ['-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=20', '-af', 'volume=-28dB', '-c:a', 'aac']);
+    const noise = await mk('noise.m4a', ['-f', 'lavfi', '-i', 'anoisesrc=color=pink:sample_rate=48000:amplitude=0.05:duration=10', '-c:a', 'aac']);
+    const probeMs = (file) => Math.round(Number(spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', file], { encoding: 'utf8' }).stdout) * 1000);
+    const loudness = (file) => Number(/Integrated loudness:\s+I:\s+(-?[\d.]+) LUFS/.exec(spawnSync('ffmpeg', ['-hide_banner', '-nostats', '-i', file, '-af', 'ebur128', '-f', 'null', '-'], { encoding: 'utf8' }).stderr)[1]);
+    const fileOf = async (id) => (await model.listLocations(id))[0].key;
+    const waitSound = async (id, { appId = 'live', appKey = 'live-key' } = {}) => {
+        let s = null;
+        assert.ok(await waitFor(async () => { s = (await call('GET', `/api/v2/${appId}/sounds/${id}`, { appKey })).body.sound; return s.status !== 'rendering'; }), 'the render finishes');
+        return s;
+    };
+
+    // ── Three moments from two recordings → one m4a ──
+    const recipe = { v: 1, parts: [
+        { src: tone, from_ms: 2000, to_ms: 9600, fade_in_ms: 20, fade_out_ms: 80 },
+        { src: noise, from_ms: 1000, to_ms: 5400, join: { crossfade_ms: 250 } },
+        { src: tone, from_ms: 12000, to_ms: 18200, join: { gap_ms: 400 } }], out: { loudness_lufs: -16, channels: 1 } };
+    const body = { title: "Tuesday's best 18 seconds", visibility: 'unlisted', recipe };
+    assert.strictEqual((await call('POST', '/api/v2/live/sounds', { body })).status, 400, 'an Idempotency-Key is required');
+    const made = await call('POST', '/api/v2/live/sounds', { body, key: 'tuesday-1' });
+    assert.strictEqual(made.status, 202, JSON.stringify(made.body));
+    const s1 = made.body.sound;
+    assert.match(s1.id, /^snd_[0-9A-Z]{26}$/);
+    assert.deepStrictEqual([s1.status, s1.version, s1.duration_ms, s1.visibility, made.body.deduped], ['rendering', 1, 18350, 'unlisted', false]);
+    assert.deepStrictEqual(s1.cuts.map((c) => [c.at_ms, c.kind]), [[7350, 'crossfade'], [11750, 'gap']]);
+    assert.strictEqual(s1.url, `https://media.test/s/${s1.id}`);
+    const ready = await waitSound(s1.id);
+    assert.strictEqual(ready.status, 'ready', JSON.stringify(ready));
+    // The sound is ready once its file is committed (the job's checkpoint); the job records its result just after, so
+    // wait for the job to end before reading it (test-pg read it in between: result was still null).
+    const job = queue.jobPublic(await queue.waitFor(ready.job_id));
+    assert.strictEqual(job.status, 'succeeded', JSON.stringify(job));
+    assert.strictEqual(job.type, 'sound.render');
+    const renderObj = await model.getObject(ready.media_id);
+    assert.deepStrictEqual([renderObj.kind, renderObj.mime_type, renderObj.visibility, Number(renderObj.owner_user_id)], ['asset', 'audio/mp4', 'private', 5]);
+    const m4a = await fileOf(ready.media_id);
+    assert.ok(Math.abs(probeMs(m4a) - 18350) <= 20, `the m4a is the recipe's length ±20 ms: ${probeMs(m4a)}`);
+    assert.ok(Math.abs(job.result.duration_ms - 18350) <= 20, 'the job reports the measured length');
+    const lufs = loudness(m4a);
+    assert.ok(Math.abs(lufs - -16) <= 1, `integrated loudness is -16 LUFS ±1 LU: ${lufs}`);
+    assert.match(spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'format_tags=comment', '-of', 'csv=p=0', m4a], { encoding: 'utf8' }).stdout,
+        new RegExp(`Made on OpenVibe from: https://media.test/m/${tone}/2000-9600 .*stitched from 3 moments`));
+    const rels = await db.all("SELECT to_object_id FROM media_relationships WHERE from_object_id = ? AND relation = 'derived_from' ORDER BY to_object_id", [ready.media_id]);
+    assert.deepStrictEqual(rels.map((r) => r.to_object_id), [tone, noise].sort(), 'derived from every source');
+    assert.strictEqual((await db.all('SELECT 1 FROM media_variants WHERE derived_object_id = ?', [ready.media_id])).length, 2, 'one variant per source');
+
+    // ── The cache: a replay, the same edit under another key, and a key reused for another edit ──
+    const replay = await call('POST', '/api/v2/live/sounds', { body, key: 'tuesday-1' });
+    assert.deepStrictEqual([replay.status, replay.headers.get('idempotent-replayed'), replay.body.sound.id], [200, 'true', s1.id]);
+    const again = await call('POST', '/api/v2/live/sounds', { body: { ...body, title: 'Same edit, new name' }, key: 'tuesday-2' });
+    assert.strictEqual(again.status, 202);
+    assert.notStrictEqual(again.body.sound.id, s1.id, 'a second sound');
+    assert.deepStrictEqual([again.body.deduped, again.body.sound.status, again.body.sound.media_id], [true, 'ready', ready.media_id], 'it is answered from the cache');
+    assert.strictEqual((await db.all("SELECT id FROM media_jobs WHERE job_type = 'sound.render'")).length, 1, 'the same edit made one job');
+    const conflict = await call('POST', '/api/v2/live/sounds', { body: { ...body, title: 'Other' }, key: 'tuesday-1' });
+    assert.deepStrictEqual([conflict.status, conflict.body.code], [409, 'media.sound.idempotency_conflict']);
+    assert.strictEqual((await call('POST', '/api/v2/live/sounds', { body: { ...body, recipe: { ...recipe, out: { pitch: 3 } } }, key: 'k-pitch' })).body.code, 'sound.refused');
+
+    // ── Who may hear it: anyone with the link while every source is unlisted, nobody once one is private ──
+    const heard = await anon(`/s/${s1.id}/audio`);
+    assert.strictEqual(heard.status, 302);
+    assert.match(heard.location, new RegExp(`^https://media\\.test/o/${ready.media_id}\\?exp=\\d+&sig=`), 'a short signed address of the render');
+    assert.strictEqual((await anon(`/s/snd_01JG0000000000000000000000/audio`)).status, 404);
+    const other = await call('GET', `/api/v2/live/sounds/${s1.id}`, { user: 6 });
+    assert.strictEqual(other.status, 404, "another person's sound is missing to them");
+    const privateSrc = await mk('mine.m4a', ['-f', 'lavfi', '-i', 'sine=duration=3', '-c:a', 'aac'], 'live', 'private');
+    const theirs = await call('POST', '/api/v2/live/sounds', { user: 6, key: 'k-6', body: { recipe: { v: 1, parts: [{ src: privateSrc, from_ms: 0, to_ms: 2000 }] } } });
+    assert.deepStrictEqual([theirs.status, theirs.body.code], [404, 'media.object.not_found'], "a private source is missing to another person");
+    await db.run("UPDATE media_objects SET visibility = 'private' WHERE id = ?", [noise]);
+    assert.strictEqual((await db.get('SELECT visibility FROM media_sounds WHERE id = ?', [s1.id])).visibility, 'private', 'a source lowered lowers the sound');
+    assert.strictEqual((await anon(`/s/${s1.id}/audio`)).status, 404, 'and nobody else may hear it');
+    await db.run("UPDATE media_objects SET visibility = 'unlisted' WHERE id = ?", [noise]);
+    assert.strictEqual((await db.get('SELECT visibility FROM media_sounds WHERE id = ?', [s1.id])).visibility, 'private', 'raising it again never raises the sound');
+
+    // ── A download in another format: made on request, then cached ──
+    const dl = await call('GET', `/api/v2/live/sounds/${s1.id}/download?format=wav`);
+    assert.strictEqual(dl.status, 202, JSON.stringify(dl.body));
+    assert.ok(await waitFor(async () => (await queue.get(dl.body.job.id)).status === 'succeeded'), JSON.stringify(queue.jobPublic(await queue.get(dl.body.job.id))));
+    const wavId = (await queue.get(dl.body.job.id)) && queue.jobPublic(await queue.get(dl.body.job.id)).result.object_id;
+    assert.strictEqual((await model.getObject(wavId)).mime_type, 'audio/wav');
+    assert.ok(Math.abs(probeMs(await fileOf(wavId)) - 18350) <= 20, 'the wav is the same length');
+    const dl2 = await call('GET', `/api/v2/live/sounds/${s1.id}/download?format=wav`);
+    assert.strictEqual(dl2.status, 302);
+    assert.match(dl2.headers.get('location'), new RegExp(`/o/${wavId}\\?exp=`));
+    assert.strictEqual((await call('GET', `/api/v2/live/sounds/${s1.id}/download?format=aiff`)).status, 400);
+
+    // ── Deleting any source deletes the renders and the sounds; restoring brings them back once every source is ready ──
+    const st = async (id) => (await model.getObject(id)).lifecycle_status;
+    const soundStatus = async (id) => (await db.get('SELECT status FROM media_sounds WHERE id = ?', [id])).status;
+    await model.softDelete(await model.getObject(tone));
+    assert.deepStrictEqual([await st(ready.media_id), await st(wavId)], ['deleted', 'deleted'], 'the renders follow the source (0013)');
+    assert.deepStrictEqual([await soundStatus(s1.id), await soundStatus(again.body.sound.id)], ['deleted', 'deleted'], 'the sounds follow it (0055)');
+    assert.strictEqual((await anon(`/s/${s1.id}/audio`)).status, 404);
+    await sleep(1100);   // the second delete is a later second than the first
+    await model.softDelete(await model.getObject(noise));
+    await model.restore(await model.getObject(tone));
+    assert.deepStrictEqual([await st(ready.media_id), await soundStatus(s1.id)], ['deleted', 'deleted'], 'one of two sources back: still deleted');
+    await model.restore(await model.getObject(noise));
+    assert.deepStrictEqual([await st(ready.media_id), await st(wavId), await soundStatus(s1.id)], ['ready', 'ready', 'active'], 'both back: the render and the sound return');
+    assert.strictEqual((await call('GET', `/api/v2/live/sounds/${s1.id}`)).body.sound.status, 'ready');
+    assert.deepStrictEqual([await soundStatus(again.body.sound.id), (await anon(`/s/${again.body.sound.id}/audio`)).status], ['active', 404],
+        'the second sound is back, and stays private: the source was private for a while');
+
+    // ── A project sandbox: no public URL, and /s/ answers 404 ──
+    const sbxSrc = await mk('sbx.m4a', ['-f', 'lavfi', '-i', 'sine=duration=3', '-c:a', 'aac'], 'sbx', 'unlisted');
+    const sbx = await call('POST', '/api/v2/sbx/sounds', { appKey: 'sbx-key', key: 'sbx-1', body: { visibility: 'public', recipe: { v: 1, parts: [{ src: sbxSrc, from_ms: 0, to_ms: 2000 }] } } });
+    assert.strictEqual(sbx.status, 202, JSON.stringify(sbx.body));
+    assert.deepStrictEqual([sbx.body.sound.url, sbx.body.sound.audio_url, sbx.body.sound.visibility], [null, null, 'unlisted']);
+    assert.strictEqual((await waitSound(sbx.body.sound.id, { appId: 'sbx', appKey: 'sbx-key' })).status, 'ready');
+    assert.strictEqual((await anon(`/s/${sbx.body.sound.id}/audio`)).status, 404, 'sandbox sounds are never public');
+    // The jobs API cannot start a render on its own.
+    assert.ok(queue.typeSpec('sound.render').lane === 'sound');
+
+    worker.stop();
+    server.close();
+    stub.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+    console.log('sound render: all checks passed');
+    process.exit(0);
+})().catch((err) => { console.error(err); process.exit(1); });
