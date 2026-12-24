@@ -32,6 +32,19 @@
   its owner or staff signed in to Media, its share list or the signed URL its own API answer and watch page carry,
   always `private, no-store`; anybody else gets a 404, and a lookup that fails answers 503, never the file.
 
+- **A recording is rebuilt for seeking before it goes to B2, and a rebuild that fails is not tried every hour
+  (2026-12-23).** Five fragmented recordings were moved to B2, fetched back, rebuilt and uploaded again (29.6 GB each
+  way), and 7263, 7260 and 6436 were fetched and rebuilt four or five times that day with the same result, because
+  the outcome lived in memory and each restart forgot it. Now the tier move checks a local MP4's layout first and
+  rebuilds a fragmented one there (not while something records: without disk pressure it waits; under pressure, or
+  critical, it goes up as it is). A rebuild that does not check out is kept on the row for that file version
+  (migration `0051`): two tries, then the recording is left as it is and listed on `/me/ops` under "Not rebuilt for
+  seeking". The check now measures the rebuilt copy against its source, stream by stream; it compared one container
+  length with the row's, and refused those three as "141 s for 148 s" while their sound ends 5 to 7 s before the
+  picture. A tier move and the rebuild never work on one file at once. Only a real verdict counts as a try: a rebuild
+  killed at its time budget or by a restart, or one whose probe timed out, is asked again later, and a recording
+  deleted while it is rebuilt is not brought back by the rebuilt copy.
+
 - **Recordings cost less to send (2026-12-23).** The paid store hit its daily download cap and refused every read until
   midnight UTC. The cache on our own disk grows from 5 GB to 60 GB (it gives way below 40 GB free) and keeps a slice
   30 days; a download goes through it like playback; replacing a file refreshes only the slices the cache holds, not

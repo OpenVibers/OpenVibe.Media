@@ -485,8 +485,9 @@ router.post('/tiers/sweep', async (req, res) => {
 const MOVERS = {
     local: async (id, ctx) => await vodStorage.moveToHot(id, ctx),
     hot: async (id, ctx) => await vodStorage.moveToHot(id, ctx),
-    b2: async (id) => await vodStorage.moveToCold(id),
-    cold: async (id) => await vodStorage.moveToCold(id),
+    // A request does not wait minutes for a rebuild for seeking: the tiering sweep's moves do that (moveToCold).
+    b2: async (id) => await vodStorage.moveToCold(id, { layout: false }),
+    cold: async (id) => await vodStorage.moveToCold(id, { layout: false }),
     r2: async (id, ctx) => await vodStorage.promoteToR2(id, ctx),
 };
 
