@@ -411,8 +411,13 @@ router.post('/', upload, uploadLimits('media.object.upload', UPLOAD), async (req
             const ownerWhere = [], ownerParams = [];
             if (subject) { ownerWhere.push('owner_subject = ?'); ownerParams.push(subject); }
             if (userId) { ownerWhere.push('owner_user_id = ?'); ownerParams.push(userId); }
+            // A sound's render is never an upload's duplicate: it is no upload, and the answer would hand out its maker's
+            // draft (title, sound id, cuts) to whoever names the maker's user id in the body and the render's hash, also
+            // an app acting for another person (X-OV-Subject).
+            const sounds = require('../sounds/schema');
             const existing = await db.get(`SELECT * FROM media_objects WHERE app_id = ? AND content_hash = ? AND lifecycle_status = 'ready'
-                AND (${ownerWhere.join(' OR ')}) ORDER BY created_at DESC LIMIT 1`, [req.appId, String(b.content_hash).toLowerCase(), ...ownerParams]);
+                AND (${ownerWhere.join(' OR ')}) AND ${sounds.notRenderSql(await sounds.schema())} ORDER BY created_at DESC LIMIT 1`,
+            [req.appId, String(b.content_hash).toLowerCase(), ...ownerParams]);
             if (existing) {
                 const meta = model.parseJson(existing.metadata, {});
                 const address = `${config.publicUrl}/me/objects/${encodeURIComponent(existing.id)}`;
@@ -797,8 +802,9 @@ router.get('/', list, (() => { const normal = limits('media.object.list'); const
         if (req.authType === 'user') { conds.push("(visibility != 'private' OR owner_user_id = ?)"); params.push(req.userId); }
         // A sound's renders are listed to a person only when the sound is theirs (canSee).
         const person = require('../sounds/routes').personOf(req);
+        // A restore drill over a backup from before sounds has no render_of_sound column (sounds/schema.js).
         if (person) {
-            conds.push('(render_of_sound IS NULL OR owner_subject = ? OR owner_user_id = ?)');
+            conds.push(`(${require('../sounds/schema').notRenderSql(await require('../sounds/schema').schema())} OR owner_subject = ? OR owner_user_id = ?)`);
             params.push(person.subject, person.userId == null ? null : Number(person.userId));
         }
         const rows = await db.all(`SELECT * FROM media_objects WHERE ${conds.join(' AND ')} ORDER BY id DESC LIMIT ?`, [...params, limit + 1]);
@@ -1322,12 +1328,15 @@ publicRouter.get('/:id', async (req, res) => {
         const robots = aiTraining.robots('noindex', await aiTraining.mayTrain(await aiTraining.ownersOfObject(obj.id), { wait: false }));
         const mime = obj.mime_type || 'application/octet-stream';
         const md = model.parseJson(obj.metadata, {});
+        // A listener's link names the sound they asked for (hearOf); the render may be another sound's of the same maker
+        // (the render cache), a private draft whose id and version its own filename carries: never sent to them.
+        const filename = hearOf ? `${hearOf}${path.extname(String(md.filename || '')).replace(/[^.a-z0-9]/gi, '')}` : (md.filename || obj.id);
         const headers = {
             'Content-Type': mime,
             'X-Content-Type-Options': 'nosniff',
             'X-Robots-Tag': robots,
             'Cache-Control': obj.visibility === 'private' || sandbox ? 'private, no-store' : 'public, max-age=3600',
-            'Content-Disposition': contentDisposition(md.filename || obj.id, { inline: INLINE.test(mime) }),
+            'Content-Disposition': contentDisposition(filename, { inline: INLINE.test(mime) }),
             ...(isSvg(mime) ? { 'Content-Security-Policy': SANDBOX_CSP } : {}),
             // A public object is for any site (2026-11-16): a font in another site's @font-face, a picture a page draws
             // into a canvas. A private or sandbox object never says so.
@@ -1370,7 +1379,7 @@ publicRouter.get('/:id', async (req, res) => {
                 }
             } catch { v = null; }
             if (v) {
-                res.writeHead(200, { ...headers, 'Content-Type': v.type, 'Content-Length': v.size, 'Content-Disposition': contentDisposition(md.filename || obj.id, { inline: true }) });
+                res.writeHead(200, { ...headers, 'Content-Type': v.type, 'Content-Length': v.size, 'Content-Disposition': contentDisposition(filename, { inline: true }) });
                 return pipeFile(res, v.file);
             }
         }

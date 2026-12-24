@@ -49,6 +49,7 @@ async function ownsJob(req, job) {
     // one named only in X-OV-Subject, sees it only when that sound is theirs (sounds/routes.js personOf).
     const person = require('../sounds/routes').personOf(req);
     if (person && job.job_type === 'sound.render') {
+        if (!(await require('../sounds/schema').schema()).soundsTable) return false;   // a drill's pre-sounds copy
         const soundId = queue.parseJson(job.params, {}).sound_id;
         const sound = soundId ? await db.get('SELECT owner_subject, owner_user_id FROM media_sounds WHERE id = ? AND app_id = ?', [String(soundId), job.app_id]) : null;
         return !!sound && require('../sounds/routes').ownedBy(person, sound);

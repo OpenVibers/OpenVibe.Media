@@ -485,7 +485,9 @@ async function list(appId, { status, type, objectId, cursor, limit = 50, actingU
         params.push(actingUserId, actingUserId);
     }
     // soundOwner ({ subject, userId }, a caller acting for a person): a sound's render jobs only of that person's sounds.
-    if (soundOwner) {
+    // A restore drill over a backup from before sounds has no media_sounds table (sounds/schema.js): no such job is shown.
+    if (soundOwner && !(await require('../sounds/schema').schema()).soundsTable) conds.push("j.job_type != 'sound.render'");
+    else if (soundOwner) {
         conds.push(`(j.job_type != 'sound.render' OR EXISTS (SELECT 1 FROM media_sounds s WHERE s.app_id = j.app_id
                       AND s.id = (j.params::jsonb ->> 'sound_id') AND (s.owner_subject = ? OR s.owner_user_id = ?)))`);
         params.push(soundOwner.subject, soundOwner.userId == null ? null : String(soundOwner.userId));

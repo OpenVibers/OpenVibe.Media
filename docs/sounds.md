@@ -62,6 +62,12 @@ graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/route
   acting for a person (an app's user by `X-OV-User-Id`, or anyone named in `X-OV-Subject`) sees them only when the
   sound is theirs: `GET /api/v2/:app/objects/:id` and `/jobs/:id` answer 404, and `GET /objects` and `/jobs` leave
   them out, for anyone else (`sounds/routes.js` `personOf`). The app or a service acting for nobody sees its namespace.
+  A render is never an upload's duplicate (`POST /objects` with a `content_hash`): it is no upload, and naming its
+  maker's `user_id` and its hash would otherwise hand out the draft. A listener's file is named for the sound they
+  hear (`<snd>.m4a`), never the render's own name (the first sound's id and version, maybe a private draft's).
+- A restore drill (`MEDIA_DRILL`) opens its copy without migrations: over one from before sounds (no `media_sounds`,
+  no `render_of_sound`; `sounds/schema.js`) the object, job and S3 reads still answer, and a render is known by its
+  metadata there.
 - The job runs in its own `sound` lane (`MEDIA_JOBS_SOUND_CONCURRENCY`, default 1), which keeps running while a
   stream records.
 

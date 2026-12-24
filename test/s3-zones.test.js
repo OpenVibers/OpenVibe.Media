@@ -182,6 +182,25 @@ const { Readable } = require('stream');
         await assert.rejects(s3.send(new S3.HeadObjectCommand({ Bucket: 'default', Key: `avatars/${renderId}` })), /NotFound|NoSuchKey/, 'nor its headers');
         await assert.rejects(s3.send(new S3.CopyObjectCommand({ Bucket: 'assets', Key: 'copied-render', CopySource: `default/avatars/${renderId}` })), /NoSuchKey/, 'nor copied');
         await db.run("UPDATE media_objects SET lifecycle_status = 'deleted' WHERE id = ?", [renderId]);
+        // A restore drill (MEDIA_DRILL) opens its copy without migrations: one from before sounds has no media_sounds table
+        // and no render_of_sound column (sounds/schema.js), and S3 still lists and finds there.
+        const drillMod = require('../server/drill');
+        const soundSchema = require('../server/sounds/schema');
+        await db.run('ALTER TABLE media_objects RENAME COLUMN render_of_sound TO render_of_sound_later');
+        await db.run('ALTER TABLE media_sounds RENAME TO media_sounds_later');
+        drillMod.enabled = true;
+        soundSchema.forget();
+        try {
+            out = await s3.send(new S3.ListObjectsV2Command({ Bucket: 'default' }));
+            assert.deepStrictEqual((out.Contents || []).map((c) => c.Key), [`avatars/${legacyId}`], 'a drill over a pre-sounds copy lists');
+            out = await s3.send(new S3.HeadObjectCommand({ Bucket: 'default', Key: `avatars/${legacyId}` }));
+            assert.strictEqual(Number(out.ContentLength), 3, 'and finds an object by its key');
+        } finally {
+            await db.run('ALTER TABLE media_sounds_later RENAME TO media_sounds');
+            await db.run('ALTER TABLE media_objects RENAME COLUMN render_of_sound_later TO render_of_sound');
+            drillMod.enabled = false;
+            soundSchema.forget();
+        }
         console.log('✅ two doors: one object for S3 and the native API; named zones private; the default zone lists native objects');
 
         // ── Listing ──

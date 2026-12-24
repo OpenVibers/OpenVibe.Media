@@ -421,6 +421,45 @@ const { spawnSync } = require('child_process');
     assert.ok((await call('GET', '/api/v2/live/jobs?type=sound.render&limit=200', asSubject(SUBJECTS[5]))).body.jobs.some((j) => j.id === draftJob), 'and lists it');
     assert.ok((await call('GET', '/api/v2/live/jobs?type=sound.render&limit=200', { user: 5 })).body.jobs.some((j) => j.id === draftJob), 'so does the app for its user');
     assert.strictEqual((await call('GET', `/api/v2/live/jobs/${draftJob}`, { user: null })).status, 200, 'and the app acting for nobody');
+    // Nor is the draft handed out as an upload's duplicate: an app acting for another person names the maker's user id in
+    // the body and the render's file hash (the published twin's file), and gets a new upload, never the render.
+    const twinHash = (await model.getObject(twinRender)).content_hash;
+    assert.match(String(twinHash), /^[a-f0-9]{64}$/, 'the render has a file hash');
+    const dupBody = { kind: 'file', size_bytes: 1000, mime_type: 'audio/mp4', content_hash: twinHash, user_id: 5 };
+    for (const [who, as] of [['an app acting for another person', asSubject(SUBJECTS[6])], ['the app for its maker', { user: 5 }], ['the app acting for nobody', { user: null }]]) {
+        const dup = await call('POST', '/api/v2/live/objects', { ...as, body: dupBody });
+        assert.strictEqual(dup.status, 201, `${who}: ${JSON.stringify(dup.body)}`);
+        assert.ok(dup.body.duplicate !== true && dup.body.id !== twinRender, `${who}: a render is no upload's duplicate`);
+        assert.ok(!JSON.stringify(dup.body).includes(draft.body.sound.id), `${who}: nothing of the draft is in the answer`);
+        await require('../server/objects/namespaces').settle(dup.body.id);   // as the init undoes an upload it stored nothing for
+        await db.run('DELETE FROM media_objects WHERE id = ?', [dup.body.id]);
+    }
+    // A restore drill (MEDIA_DRILL) opens its copy without migrations. Over one from before sounds (no media_sounds table,
+    // no render_of_sound column; sounds/schema.js) the object and job lists of a person still answer, and still hide
+    // another person's renders (known by their metadata there) and every render job.
+    const drillMod = require('../server/drill');
+    const soundSchema = require('../server/sounds/schema');
+    await db.run('ALTER TABLE media_objects RENAME COLUMN render_of_sound TO render_of_sound_later');
+    await db.run('ALTER TABLE media_sounds RENAME TO media_sounds_later');
+    drillMod.enabled = true;
+    soundSchema.forget();
+    try {
+        const drillObjects = await call('GET', '/api/v2/live/objects?limit=200', asSubject(SUBJECTS[6]));
+        assert.strictEqual(drillObjects.status, 200, `a person's object list in a drill: ${JSON.stringify(drillObjects.body)}`);
+        assert.ok(drillObjects.body.objects.length >= 1, 'it lists the ordinary objects');
+        assert.deepStrictEqual(drillObjects.body.objects.filter((o) => renderIds.has(o.id)).map((o) => o.id), [], 'and no render of another person');
+        assert.strictEqual((await call('GET', '/api/v2/live/objects?limit=200', { user: 5 })).status, 200, "an app's user's list too");
+        const drillJobs = await call('GET', '/api/v2/live/jobs?limit=200', asSubject(SUBJECTS[6]));
+        assert.strictEqual(drillJobs.status, 200, `a person's job list in a drill: ${JSON.stringify(drillJobs.body)}`);
+        assert.deepStrictEqual(drillJobs.body.jobs.filter((j) => j.type === 'sound.render'), [], 'with no render job');
+        assert.strictEqual((await call('GET', '/api/v2/live/jobs?limit=200', { user: 5 })).status, 200, "an app's user's job list too");
+        assert.strictEqual((await call('GET', `/api/v2/live/jobs/${draftJob}`, asSubject(SUBJECTS[5]))).status, 404, 'a render job is read by no person there');
+    } finally {
+        await db.run('ALTER TABLE media_sounds_later RENAME TO media_sounds');
+        await db.run('ALTER TABLE media_objects RENAME COLUMN render_of_sound_later TO render_of_sound');
+        drillMod.enabled = false;
+        soundSchema.forget();
+    }
     const published = await call('POST', '/api/v2/live/sounds', { key: 'twin-public', body: { visibility: 'public', title: 'Published', recipe: twinRecipe } });
     assert.deepStrictEqual([published.status, published.body.deduped, published.body.sound.media_id, published.body.sound.visibility], [202, true, twinRender, 'public'],
         'the published sound is answered by the draft\'s render');
@@ -430,6 +469,15 @@ const { spawnSync } = require('child_process');
     const playerLink = new URL(playerAt.location);
     assert.strictEqual(playerLink.searchParams.get('snd'), published.body.sound.id, 'the link names the sound it was handed out for');
     assert.strictEqual(await viaLink(playerLink), 200, 'and its player plays: the link is checked against the published sound, not the private draft');
+    // The listener's answer names the published sound, never the private draft (its id and version were the filename).
+    const played = await fetch(`${api}${playerLink.pathname}${playerLink.search}`, { method: 'HEAD', redirect: 'manual' });
+    const disposition = String(played.headers.get('content-disposition'));
+    assert.strictEqual(played.status, 200);
+    assert.ok(!disposition.includes(draft.body.sound.id), `the draft's id is not in the listener's answer: ${disposition}`);
+    assert.ok(disposition.includes(`${published.body.sound.id}.m4a`), `the file is named for the sound they hear: ${disposition}`);
+    for (const [h, v] of played.headers) assert.ok(!String(v).includes(draft.body.sound.id), `nor in ${h}`);
+    const makerPlayed = await fetch(`${api}/o/${twinRender}?${new URLSearchParams(new URL(signing.signedDownloadUrl(twinRender).url).search)}`, { method: 'HEAD', redirect: 'manual' });
+    assert.ok(String(makerPlayed.headers.get('content-disposition')).includes(`${draft.body.sound.id}-v1.m4a`), "the maker's own link keeps the render's name");
     assert.strictEqual((await anon(`/s/${draft.body.sound.id}/audio`)).status, 404, 'the private draft is still heard by nobody else');
     const retargeted = new URL(playerLink);
     retargeted.searchParams.set('snd', draft.body.sound.id);
