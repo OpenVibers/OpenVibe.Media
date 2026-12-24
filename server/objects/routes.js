@@ -66,6 +66,7 @@ const { tenantAuth, tenantCors, tenantPath, namespaceGrant } = require('../auth'
 const { announce } = require('../announce');
 const { limits } = require('../actor-limits');
 const review = require('./review');
+const aiTraining = require('../ai-training');
 
 const MB = 1024 * 1024;
 // Each route checks its verb for the namespace it works in (the object's, or the one init names).
@@ -1063,8 +1064,10 @@ async function hlsObject(req, res, next) {
     if (closed && !signed) { res.status(404).json({ error: 'Not found' }); return null; }
     if (obj.lifecycle_status === 'deleted') { res.status(410).json({ error: 'Gone' }); return null; }
     if (obj.lifecycle_status !== 'ready') { res.status(404).json({ error: 'Not found' }); return null; }
+    // The object's owner and, for a clip, its source's (server/ai-training.js); the kept answer only, as GET /o/:id.
+    const train = await aiTraining.mayTrain(await aiTraining.ownersOfObject(obj.id), { wait: false });
     res.set({
-        'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': 'noindex',
+        'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': aiTraining.robots('noindex', train),
         'Cache-Control': closed ? 'private, no-store' : 'public, max-age=300',
         ...(!closed && { 'Access-Control-Allow-Origin': '*' }),
     });
@@ -1261,12 +1264,15 @@ publicRouter.get('/:id', async (req, res) => {
         if (obj.lifecycle_status === 'deleted') return res.status(410).json({ error: 'Gone' });
         if (obj.lifecycle_status !== 'ready') return res.status(404).json({ error: 'Not found' });
 
+        // The uploader (or, for a clip, the owner of its source) turned off "Use my public posts for AI training": noai,
+        // noimageai, from the answer already kept (server/ai-training.js), never a Network call of this request's own.
+        const robots = aiTraining.robots('noindex', await aiTraining.mayTrain(await aiTraining.ownersOfObject(obj.id), { wait: false }));
         const mime = obj.mime_type || 'application/octet-stream';
         const md = model.parseJson(obj.metadata, {});
         const headers = {
             'Content-Type': mime,
             'X-Content-Type-Options': 'nosniff',
-            'X-Robots-Tag': 'noindex',
+            'X-Robots-Tag': robots,
             'Cache-Control': obj.visibility === 'private' || sandbox ? 'private, no-store' : 'public, max-age=3600',
             'Content-Disposition': contentDisposition(md.filename || obj.id, { inline: INLINE.test(mime) }),
             ...(isSvg(mime) ? { 'Content-Security-Policy': SANDBOX_CSP } : {}),
@@ -1327,7 +1333,7 @@ publicRouter.get('/:id', async (req, res) => {
             const shielded = shield.enabled(provider) && provider !== shieldFailed;
             if (shielded && !sandbox && obj.visibility !== 'private' && !shield.onEdge(req)) {
                 const edge = shield.toEdge(req, provider);
-                if (edge) { res.set('Cache-Control', 'private, max-age=0'); res.set('X-Robots-Tag', 'noindex'); return res.redirect(302, edge); }
+                if (edge) { res.set('Cache-Control', 'private, max-age=0'); res.set('X-Robots-Tag', robots); return res.redirect(302, edge); }
             }
             if (shielded && shield.onEdge(req) && !sandbox && obj.visibility !== 'private') {
                 const inner = await require('../vod/vod-storage').presignGet(provider, loc.key, shield.SHIELD_TTL_SECONDS, { contentType: mime, contentDisposition: headers['Content-Disposition'] }).catch(() => null);
@@ -1336,7 +1342,7 @@ publicRouter.get('/:id', async (req, res) => {
             }
             // The router already signed its first choice; a fallback copy is signed here.
             const url = (provider === decision.provider && decision.url) || await require('../vod/vod-storage').presignGet(provider, loc.key, 300, { contentType: mime, contentDisposition: headers['Content-Disposition'] }).catch(() => null);
-            if (url) { res.set('Cache-Control', 'private, max-age=0'); res.set('X-Robots-Tag', 'noindex'); return res.redirect(302, url); }
+            if (url) { res.set('Cache-Control', 'private, max-age=0'); res.set('X-Robots-Tag', robots); return res.redirect(302, url); }
         }
         res.status(404).json({ error: 'Object bytes unavailable' });
     } catch (err) {

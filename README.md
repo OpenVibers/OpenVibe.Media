@@ -49,7 +49,7 @@ without `DATABASE_URL`, development uses an embedded PGlite database in `data/pg
   the account and revocation subscriptions)
 - Backblaze B2 and Cloudflare R2 (S3 API) when configured; `ffmpeg`/`ffprobe` on the host
 - `openvibe-contracts` v0.494.0, `openvibe-sdk` v0.243.0 (tokens, events outbox, usage readings, per-actor limits),
-  `openvibe-shared` v4.500.0, pinned by release tarball
+  `openvibe-shared` v4.505.0, pinned by release tarball
 
 ## Capabilities
 
@@ -72,6 +72,7 @@ Called elsewhere, as the service principal `media` (the OAuth client `media`):
 | Service | Grant | Why |
 |---|---|---|
 | OpenVibe.Network | `identity.subject.resolve`; `network.account.export.contribute`, `network.account.deletion.confirm` | owner subjects for objects; account export and deletion (ADR-033) |
+| OpenVibe.Network | `network.ai_training.read` (only with `MEDIA_AI_TRAINING_SIGNALS=1`) | whether an uploader turned off "Use my public posts for AI training" |
 | OpenVibe.Live | `live.lineage.resolve` | which channel and person a recording belongs to |
 | OpenVibe.Events | `events.event.publish`, `events.subscription.manage` | the outbox relay; its subscriptions |
 
@@ -132,7 +133,7 @@ server/
                          storage.orphans.scan (monthly storage orphan report, service-wide, report only),
                          storage.move.cleanup (the alert for placement moves whose delete keeps failing, service-wide)
   client-ip.js           trust proxy = loopback; req.ip is the only client address
-(openvibe-shared v4.500.0, openvibe-contracts v0.494.0, openvibe-sdk v0.243.0: pinned release tarballs, installed by npm)
+(openvibe-shared v4.505.0, openvibe-contracts v0.494.0, openvibe-sdk v0.243.0: pinned release tarballs, installed by npm)
 scripts/smoke-test.sh    end-to-end smoke test (boots a temp instance)
 scripts/reconcile-objects.js / object-invariant.js / no-good-copy-report.js   object-model operator tools
 scripts/media-jobs.js     list jobs, run the size-invariant scan (dry run by default), approve/cancel proposals
@@ -614,6 +615,19 @@ without a signature is a 404 like any other private one). A native object in the
 R2 popularity cache redirects to its verified R2 copy; a GET of a native object
 counts its viewer for the day, identifying no one (see Storage tiering).
 
+**No AI training, per person** (`MEDIA_AI_TRAINING_SIGNALS=1`, off by default; `server/ai-training.js`): when the uploader
+(the object's `owner_subject`) turned off "Use my public posts for AI training" on OpenVibe.Network, the watch page
+and its Markdown twin, `/o/:id` and its HLS paths, `/v`, `/c` bytes and DVR, the `captions.vtt` and `descriptions.vtt`
+tracks and the `transcript.json` answers (`/v/:id`, `/live/:sel`) say `X-Robots-Tag: noai, noimageai` (beside
+`noindex` on bytes), the page's robots meta says so too, and `/llms-full.txt` leaves the item out. A clip is also its
+source's: an AI clip or another person's clip of that uploader's VOD or recording says no as well. The item stays
+public and indexable. Read with `openvibe-sdk/ai-training`: a page may wait for one check per person (kept 5 minutes);
+bytes use only the answer already kept, so a file request never makes its own Network call (a person not known yet is
+no for that answer while one check runs). `network.ai_training.changed` comes through `/internal/events`. A failed
+read is no, and so is an owner Media cannot name yet: a row with no object, an object that is gone, or one whose person
+is still only an app's user id (the owner-subject job has not resolved them). An item with nobody as owner (`/f/:key`
+files, app items, AI clips of app videos) is unchanged.
+
 ## Unsafe-image review (VIS-6)
 
 A visible upload is marked `review_status = 'pending'` and is not served until OpenVibe.Vision (configured by
@@ -817,5 +831,5 @@ restart; afterwards `sudo ovhost rollback media --to <sha>`.
 <!-- versions:start -->
 - openvibe-contracts: v0.494.0
 - openvibe-sdk: v0.243.0
-- openvibe-shared: v4.500.0
+- openvibe-shared: v4.505.0
 <!-- versions:end -->
