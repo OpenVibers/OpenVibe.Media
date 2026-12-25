@@ -661,6 +661,8 @@ router.put('/:id', tenantAuth({ verb: 'write' }), async (req, res) => {
             return res.status(409).json({ error: 'UTC clips remain private' });
         }
         const { title, description, visibility, auto_generated: autoGen } = req.body || {};
+        // One of three words, refused before any field is written (an audience word or a typo is not a visibility).
+        if (visibility !== undefined && !VALID_VIS.has(visibility)) return res.status(400).json({ error: 'visibility must be public, unlisted or private', code: 'media.clip.invalid_visibility' });
         // L1: the creator sets the labels (a confirmed suggestion leaves `suggested`); labels never hide the clip.
         const nextLabels = req.body && req.body.labels !== undefined ? labels.parseLabels(req.body.labels) : undefined;
         if (nextLabels === null) return res.status(400).json({ error: 'labels must be a list of known labels' });
