@@ -188,6 +188,9 @@ const config = {
         enrichBackfillMin: Math.max(0, intEnv('MEDIA_ENRICH_BACKFILL_MIN', 0)),
         enrichBackfillBatch: Math.max(1, Math.min(20, intEnv('MEDIA_ENRICH_BACKFILL_BATCH', 4))),
         enrichNewHours: Math.max(1, intEnv('MEDIA_ENRICH_NEW_HOURS', 24)),
+        // The same step queued the moment a video is ready (a recording finalized, a clip cut, an upload completed)
+        // instead of on the timed run (enrich-backfill.js queueReady). Off by default.
+        enrichOnReady: process.env.MEDIA_ENRICH_ON_READY === '1',
         retentionDays: intEnv('MEDIA_JOBS_RETENTION_DAYS', 30),     // finished thumbnail jobs are pruned after this
     },
 

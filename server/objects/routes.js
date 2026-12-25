@@ -524,10 +524,16 @@ async function completeUpload(req, res, obj, { expectedHash = null } = {}) {
             });
         });
     }
+    // A ready video's enrichment (the seek sprite) is queued now, after its review, not on the timed run
+    // (MEDIA_ENRICH_ON_READY). It is read again there: one still under review, hidden or quarantined is not queued.
+    const enrichNow = () => require('../jobs/enrich-backfill').queueReady(current.id)
+        .catch(err => console.warn(`[Objects] ${current.id}: queueing its enrichment failed: ${err.message}`));
     if (current.review_status === 'pending') {
         const reviewed = await review.reviewObject(current);
+        await enrichNow();
         return res.json(await model.objectPublic(reviewed));
     }
+    await enrichNow();
     return res.json(body);
 }
 
