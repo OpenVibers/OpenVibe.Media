@@ -739,7 +739,7 @@ requeued (or failed when out of attempts). Handlers checkpoint progress and resu
 `node scripts/headroom-load.js` measures that gate offline: the same synthetic jobs with the gate off, then just
 inside and just past each host limit (disk, CPU, event loop, alert), then one B2 offload that fails and its retry,
 each with CPU, event-loop delay and cost per successful job. Its own temporary database, folders and loopback fake
-S3; it refuses `DATABASE_URL`, production and a set `MEDIA_HEADROOM_CMD`.
+S3; it refuses `DATABASE_URL`, production and a set `MEDIA_HEADROOM_CMD`, in the environment or named in `./.env`.
 **Fencing:** a claim writes a fresh random `lease_token` on the row and hands it to its holder; renewing
 the lease, saving a checkpoint and every way out of `running` (succeed, fail, cancel) match the job id
 **and** that token. A holder that lost the job (its lease ran out, recovery requeued it, maybe another

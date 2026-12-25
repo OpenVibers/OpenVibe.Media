@@ -6,7 +6,8 @@
  *
  *   node scripts/headroom-load.js [--heavy 4] [--light 4] [--work-ms 30] [--window-ms 1500] [--out run.json] [--json]
  *
- * Isolated by construction: it refuses DATABASE_URL, NODE_ENV=production and MEDIA_HEADROOM_CMD (exit 2), opens a
+ * Isolated by construction: it refuses DATABASE_URL, NODE_ENV=production and MEDIA_HEADROOM_CMD, in the environment or
+ * named in ./.env (exit 2), opens a
  * fresh embedded database and fresh folders in a temporary directory, and its "B2" is a fake S3 it serves itself on
  * 127.0.0.1. No real bucket, provider, host command or live workload is touched, and nothing costs money.
  *
@@ -61,6 +62,11 @@ function refusal(env = process.env) {
     if (env.NODE_ENV === 'production') return 'NODE_ENV is production';
     if (env.MEDIA_HEADROOM_CMD) return 'MEDIA_HEADROOM_CMD is set: the load run answers for the host itself';
     return null;
+}
+
+/** The keys ./.env names (what config.js's dotenv would read), whether or not the environment overrides them. */
+function dotenvFile(file = path.resolve('.env')) {
+    try { return require('dotenv').parse(fs.readFileSync(file)); } catch (err) { if (err.code === 'ENOENT') return {}; throw err; }
 }
 
 /** A fake S3 on 127.0.0.1 (path style): HEAD, GET, PUT, DELETE; `fail` makes every PUT answer 500. */
@@ -250,9 +256,11 @@ if (require.main === module) {
         let opts;
         try { opts = args(process.argv.slice(2)); } catch (err) { console.error(err.message); return process.exit(2); }
         // config.js loads ./.env (dotenv) when it is first required: load it now, so a database, production or host
-        // command named there is refused like one in the environment, not found only after the checks.
+        // command named there is refused like one in the environment, not found only after the checks. dotenv keeps a
+        // key the environment already has (the test runner sets NODE_ENV=test), so the file is also checked on its own:
+        // a ./.env that names production refuses even when this shell says otherwise.
         require('dotenv').config({ quiet: true });
-        const why = refusal();
+        const why = refusal() || refusal(dotenvFile());
         if (why) { console.error(`headroom-load: refused: ${why}`); return process.exit(2); }
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-headroom-load-'));
         const s3 = await fakeS3();
@@ -277,4 +285,4 @@ if (require.main === module) {
     })().catch((err) => { console.error(err); process.exit(1); });
 }
 
-module.exports = { LIMITS, hostAnswer, refusal, fakeS3, isolate, runLoad, args };
+module.exports = { LIMITS, hostAnswer, refusal, dotenvFile, fakeS3, isolate, runLoad, args };

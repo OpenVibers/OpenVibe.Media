@@ -23,6 +23,8 @@ const SCRIPT = path.join(__dirname, '..', 'scripts', 'headroom-load.js');
         assert.match(r.err, /refused/);
     }
     // The same named only in ./.env, which config.js loads with dotenv: still refused, before any database is opened.
+    // The environment says NODE_ENV=test, as the test runner does: dotenv keeps that, but a ./.env naming production
+    // still refuses (12-24: CI ran the whole load here instead).
     const inDir = async (envFile, fn) => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-headroom-load-cwd-')), cwd = process.cwd();
         fs.writeFileSync(path.join(dir, '.env'), envFile);
@@ -30,11 +32,15 @@ const SCRIPT = path.join(__dirname, '..', 'scripts', 'headroom-load.js');
         try { return await fn(); } finally { process.chdir(cwd); }
     };
     for (const envFile of ['DATABASE_URL=postgres://u:p@127.0.0.1:1/ov_media\n', 'NODE_ENV=production\n', 'MEDIA_HEADROOM_CMD=ovhost headroom --json\n']) {
-        const r = await inDir(envFile, () => runScript(SCRIPT, ['--window-ms', '100']));
+        const r = await inDir(envFile, () => runScript(SCRIPT, ['--window-ms', '100'], { env: { NODE_ENV: 'test' } }));
         assert.deepStrictEqual([r.code, /refused/.test(r.err)], [2, true], `.env ${envFile.trim()} → ${r.code} ${r.err}`);
     }
     assert.strictEqual(require.cache[require.resolve('../server/config')], undefined, 'a refused run loads no server module');
     assert.strictEqual(load.refusal({}), null);
+    const envDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-headroom-load-env-'));
+    assert.deepStrictEqual(load.dotenvFile(path.join(envDir, '.env')), {}, 'no ./.env names nothing');
+    fs.writeFileSync(path.join(envDir, '.env'), 'NODE_ENV=production\n');
+    assert.match(load.refusal(load.dotenvFile(path.join(envDir, '.env'))) || '', /production/);
     console.log('✅ refuses DATABASE_URL, production and a real host command');
 
     // ── The run ──
