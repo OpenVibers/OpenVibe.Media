@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A live frame only of a public recording (2026-12-24, audit).** `/live/:sel/frame.jpg` now serves a picture only
+  while the slot's newest in-progress recording is public (`is_public = 1` and visibility `public`; a row without a
+  visibility goes by `is_public`). A private or unlisted one answers like an idle slot: 404 and the offline card, as
+  the DVR route and the dev-data slot lookup already do. A recording made private while its frame is being cut, or
+  while a cut frame is still in the 5 s cache, gets no frame either, and a failed visibility check answers 503, never
+  the frame.
 - **Each user's identical file upload is their own (2026-12-24).** Two users of one app who uploaded the same bytes
   under the same file name shared one file: the second got the first one's row back (`deduplicated: true`), could not
   delete it, and lost it when the first user deleted theirs. A file uploaded for a user now has a tag of the app and
