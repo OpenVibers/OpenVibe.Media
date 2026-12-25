@@ -167,6 +167,24 @@ const crypto = require('crypto');
     assert.ok((await enrich.plan({ limit: 50, now: NOW })).some((p) => p.id === still), 'the timed run picks it up later');
     console.log('✅ a failed read throws, and the upload answers 200 with the object left for the timed run');
 
+    // ── Many at once: the room is read and filled one at a time, so uploads completing together (in two tenants), or
+    //    one beside the timed run, never queue past the batch ──
+    await db.upsertApp({ app_id: 'community', api_key: 'community-key' });
+    const settle = () => db.run("UPDATE media_jobs SET status = 'succeeded', finished_at = ov_now() WHERE created_by LIKE 'system:enrich-%' AND status IN ('queued', 'running')");
+    const enrichActive = async () => Number((await db.get("SELECT COUNT(*) AS n FROM media_jobs WHERE created_by LIKE 'system:enrich-%' AND status IN ('queued', 'running')")).n);
+    await settle();
+    const burst = [];
+    for (let i = 0; i < 6; i++) burst.push(await mk(`burst ${i}`, { appId: i % 2 ? 'live' : 'community' }));
+    const got = await Promise.all(burst.map((id) => enrich.queueReady(id, { batch: 2 })));
+    assert.strictEqual(got.filter(Boolean).length, 2, 'six at once with a batch of 2: two queued');
+    assert.strictEqual(await enrichActive(), 2, 'two jobs, not six');
+    await settle();
+    const beside = [];
+    for (let i = 0; i < 4; i++) beside.push(await mk(`beside the sweep ${i}`));
+    await Promise.all([enrich.sweep({ batch: 2, now: NOW }), ...beside.map((id) => enrich.queueReady(id, { batch: 2 }))]);
+    assert.strictEqual(await enrichActive(), 2, 'the sweep and the ready path together: at most the batch');
+    console.log('✅ six at once, or beside the timed run: never past the batch');
+
     server.close();
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });
