@@ -117,6 +117,13 @@ const config = {
         maxChildNamespaces: Math.max(0, intEnv('MEDIA_NAMESPACE_MAX_CHILDREN', 100)),   // children per tenant
     },
 
+    // On-demand frames (server/frames/service.js, docs/on-demand-frames.md): with MEDIA_FRAMES_STRIP_PENDING=1 a strip
+    // that runs out of its work budget answers 202 with the frames it finished (or a status-only pending strip)
+    // instead of 503. Off (the default) keeps the 503.
+    frames: {
+        stripPending: process.env.MEDIA_FRAMES_STRIP_PENDING === '1',
+    },
+
     // Per-actor limits at the capability boundaries (server/actor-limits.js, roadmap WS-R task 4): what a
     // read route allows each caller. Uploads, deletes and jobs set tighter numbers where they are mounted.
     limits: {
