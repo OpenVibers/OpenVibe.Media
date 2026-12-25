@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Each user's identical file upload is their own (2026-12-24).** Two users of one app who uploaded the same bytes
+  under the same file name shared one file: the second got the first one's row back (`deduplicated: true`), could not
+  delete it, and lost it when the first user deleted theirs. A file uploaded for a user now has a tag of the app and
+  the user in its key (`<sha256[0:12]>-<owner tag>-<name>`), so each user gets their own row and `/f/<key>`; the same
+  user's repeat upload, also two at once, still answers `deduplicated: true` with their one file. A file stored before
+  this keeps its key and is found again by its own owner only; another owner's file under a key answers **409**, never
+  as the caller's.
 - **A slow frame strip can answer the frames it finished (2026-12-24, plan 326, off by default).** With
   `MEDIA_FRAMES_STRIP_PENDING=1`, `GET /v1/frames/:id/strip` that runs out of its work budget answers `202` with
   `Retry-After` instead of `503`. The body is still `media.frames-strip-result@1`: the finished frames as a `ready`
