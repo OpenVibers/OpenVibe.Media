@@ -116,6 +116,13 @@ function createSharing({ db = dbModule.getDb(), config = require('./config'), ev
         }
         const changed = row.visibility !== visibility;
         tx.afterCommit(async () => {
+            // A part of a recording (docs/recordings.md): the whole video follows, its recording object and every
+            // other part with its share row, as PUT /vods/:id does. On every save, so a part left behind is caught up.
+            if (ref.kind === 'vod') {
+                try {
+                    await require('./vod/recordings').syncPart(row.id, { visibility, syncAudience });
+                } catch (err) { log.warn('[Sharing] recording parts not synced:', err.message); }
+            }
             if (changed) {
                 const model = require('./objects/model');
                 try {
