@@ -58,6 +58,14 @@ const http = require('http');
         assert.ok(parse({ fmt: 'gif' }).error);
     });
 
+    await check('parse: png only at avatar sizes (w up to 96), never by default', () => {
+        assert.deepStrictEqual(parse({ w: '96', fmt: 'png' }), { w: 96, fmt: 'png' });
+        assert.deepStrictEqual(parse({ w: '40', fmt: 'PNG' }), { w: 64, fmt: 'png' });
+        assert.ok(/96 or less/.test(parse({ w: '97', fmt: 'png' }).error), 'snaps to 160: refused');
+        assert.ok(parse({ fmt: 'png' }).error, 'no w means 640: refused');
+        assert.deepStrictEqual(parse({ w: '96' }), { w: 96, fmt: 'webp' }, 'webp stays the default');
+    });
+
     await check('GET /t/:id?w=480 answers a 480 px WebP, smaller than the original, with the original\'s caching', async () => {
         const orig = await get('/t/vod-1-1.jpg');
         assert.deepStrictEqual([orig.status, orig.type, orig.cache], [200, 'image/jpeg', 'public, max-age=604800, immutable']);
@@ -81,6 +89,19 @@ const http = require('http');
         assert.strictEqual((await get('/t/vod-1-1.jpg?fmt=gif')).status, 400);
         const live = await get('/t/stream-live-1.jpg?w=320');
         assert.deepStrictEqual([live.status, live.type, live.cache], [200, 'image/webp', 'public, max-age=30']);
+    });
+
+    await check('GET /t/:id?w=96&fmt=png answers lossless pixels: exactly the resized source, decodable without sharp', async () => {
+        const v = await get('/t/vod-1-1.jpg?w=96&fmt=png');
+        assert.deepStrictEqual([v.status, v.type, v.cache], [200, 'image/png', 'public, max-age=604800, immutable']);
+        const meta = await sharp(v.body).metadata();
+        assert.deepStrictEqual([meta.format, meta.width, meta.height, meta.isPalette || false], ['png', 96, 54, false]);
+        const src = path.join(process.env.THUMBNAILS_PATH, 'vod-1-1.jpg');
+        const want = await sharp(src).resize({ width: 96 }).removeAlpha().raw().toBuffer();
+        const got = await sharp(v.body).removeAlpha().raw().toBuffer();
+        assert.ok(got.equals(want), 'every pixel as decoded and resized, nothing lost to compression');
+        assert.ok(v.body.length < 40 * 1024, `${v.body.length} bytes`);
+        assert.strictEqual((await get('/t/vod-1-1.jpg?w=160&fmt=png')).status, 400, 'past 96 px: a 400');
     });
 
     await check('a rewritten source gets a fresh variant (the key holds its modification time)', async () => {
