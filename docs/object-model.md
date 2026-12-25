@@ -502,6 +502,15 @@ or its row's `vod_id` when the clip has no object yet. One SQL rule (`database.j
 triggers and `model.isHeld()`. `GET /:id/holds` on a clip lists the VOD's holds under `inherited_holds`.
 A hold on a clip does not hold its VOD.
 
+**A deleted account's held media goes after the hold.** Account deletion keeps a held object and counts it
+(`retained.held_media`), and its record (`account_data_events.outcome`) lists it under `held`, with the Live user id
+it was found by when it had no Network id yet. Every hour (`eraseReleased` in `server/account-data.js`, the objects
+sweep) each listed object whose holds are all released is erased the way the deletion would have erased it, as long
+as it is still the person's: their Network id (which the owner-subject job may have filled in since) or the same
+Live user id. The row goes before the bytes, so a hold placed in between keeps both. A failed erase keeps the
+object listed for the next sweep. What goes is added up in `after_hold`. A deletion recorded before this has only
+the count, so its subject's objects are erased until that many are gone.
+
 While any hold applies:
 
 - **No delete path works.**

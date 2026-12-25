@@ -2,7 +2,7 @@
 // Account export and deletion → Media (roadmap WS-B task 7, ADR-033): through POST /internal/events (signed),
 // network.account.export_requested sends Media's part to Network (the subject's objects, VODs and clips, no storage or
 // stream keys; the sounds they made, with every version), and network.account.deleted erases what the subject and its merged-in aliases own: native objects are
-// soft-deleted, VODs, clips and files removed with their bytes, thumbnails marked deleted; held media is kept and counted. Media confirms with counts; a redelivery sends nothing twice, and a failed
+// soft-deleted, VODs, clips and files removed with their bytes, thumbnails marked deleted; held media is kept, counted and listed, and erased once its hold is released (eraseReleased). Media confirms with counts; a redelivery sends nothing twice, and a failed
 // confirmation is retried without erasing again.
 //   node test/account-data.test.js
 const assert = require('assert');
@@ -253,6 +253,96 @@ const path = require('path');
             assert.strictEqual((await db.prepare('SELECT COUNT(*) AS n FROM vods WHERE id = 11').get()).n + (await db.prepare('SELECT COUNT(*) AS n FROM clips WHERE id = 12').get()).n, 0, 'and the rows');
             const miaState = Object.fromEntries((await db.prepare('SELECT id, lifecycle_status AS s FROM media_objects WHERE id IN (?, ?, ?, ?, ?)').all(MIA_VOD, MIA_CLIP, MIA_THUMB, XENA_LOCAL, UNKNOWN_LOCAL)).map((r) => [r.id.slice(-2), r.s]));
             assert.deepStrictEqual(miaState, { M1: 'deleted', M2: 'deleted', M3: 'deleted', M4: 'ready', M5: 'ready' }, "her objects are deleted; Xena's and the unknown user's stay");
+
+            // ── Nora (Live's user 60) deleted her account while her recording was under a retention hold and before the
+            // owner-subject job gave it her id: the recording, its clip (which inherits the hold) and a second file were
+            // kept and counted. The job then fills in her id. Each item is erased once its hold is released, not before;
+            // a sweep run twice erases nothing twice; a hold placed again between the check and the write keeps the
+            // bytes; an item that changed hands meanwhile is not erased; a failed erase keeps the item for the next sweep ──
+            const model = require('../server/objects/model');
+            const NORA = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2E9';
+            const N_VOD = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2N1', N_CLIP = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2N2', N_FILE = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2N3', N_GIVEN = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2N4';
+            await local.run(N_VOD, 'vod', 60, 'legacy:live:vod:21');
+            await local.run(N_CLIP, 'clip', 60, 'legacy:live:clip:22');
+            await local.run(N_FILE, 'file', 60, 'legacy:live:file:nora-file');
+            await db.prepare("INSERT INTO files (key, app_id, user_id, original_name, object_id) VALUES ('nora-file', 'live', 60, 'n.txt', ?)").run(N_FILE);
+            await local.run(N_GIVEN, 'file', 60, null);
+            const nVodFile = path.join(tmp, 'vod21.mp4'); fs.writeFileSync(nVodFile, 'v');
+            const nClipFile = path.join(tmp, 'clip22.mp4'); fs.writeFileSync(nClipFile, 'c');
+            await db.prepare("INSERT INTO vods (id, app_id, user_id, title, file_path, object_id) OVERRIDING SYSTEM VALUE VALUES (21, 'live', 60, 'nora live', ?, ?) RETURNING id").run(nVodFile, N_VOD);
+            await db.prepare("INSERT INTO clips (id, app_id, user_id, vod_id, title, file_path, object_id) OVERRIDING SYSTEM VALUE VALUES (22, 'live', 60, 21, 'nora clip', ?, ?) RETURNING id").run(nClipFile, N_CLIP);
+            const vodHold = await model.placeHold({ object_id: N_VOD, kind: 'dmca', reason: 'takedown notice', created_by: 'staff' });
+            const fileHold = await model.placeHold({ object_id: N_FILE, kind: 'moderation', reason: 'report', created_by: 'staff' });
+            const givenHold = await model.placeHold({ object_id: N_GIVEN, kind: 'moderation', reason: 'report', created_by: 'staff' });
+            const noraResolve = async (system, list) => new Map(list.map((id) => [id, { 43: XENA, 50: MIA, 60: NORA }[id] || null]));
+            const noraSent = [];
+            const noraDel = ev('network.account.deleted', { deletion_id: 'del_01J8Z3Q4R5S6T7V8W9X0Y1Z2G4', subject: NORA, requested_at: new Date().toISOString(), deleted_at: new Date().toISOString() });
+            assert.strictEqual(await accountData.apply(noraDel, { send: async (p, body) => { noraSent.push(body); return { ok: true, status: 200 }; }, resolve: noraResolve }), 'erased');
+            assert.deepStrictEqual(noraSent[0].retained, { held_media: 4 }, JSON.stringify(noraSent[0]));
+            assert.ok(validate('network.account-deletion-confirmation@1', noraSent[0]).valid, 'the confirmation keeps its shape');
+            const statusOf = async (id) => (await db.prepare('SELECT lifecycle_status AS s FROM media_objects WHERE id = ?').get(id)).s;
+            assert.deepStrictEqual(await accountData.eraseReleased(db), { erased: 0, still_held: 5 }, 'nothing goes while it is held (hers and Dana\'s file)');
+            assert.deepStrictEqual([await statusOf(N_VOD), await statusOf(N_CLIP), fs.existsSync(nVodFile)], ['ready', 'ready', true]);
+            // The owner-subject job fills in her id afterwards; the hold on the recording is released.
+            await db.prepare('UPDATE media_objects SET owner_subject = ? WHERE id IN (?, ?) AND owner_subject IS NULL').run(NORA, N_VOD, N_FILE);
+            await model.releaseHold(vodHold.id, 'staff');
+            // A failed erase is no erasure: the clip's row delete fails once, and the clip stays listed.
+            let failClip = true;
+            const flaky = new Proxy(db, { get(target, prop) {
+                if (prop === 'prepare') return (sql) => {
+                    const st = target.prepare(sql);
+                    if (!failClip || !/^DELETE FROM clips WHERE id = \?$/.test(sql)) return st;
+                    return { run: async () => { failClip = false; throw new Error('connection reset'); } };
+                };
+                const v = target[prop];
+                return typeof v === 'function' ? v.bind(target) : v;
+            } });
+            assert.deepStrictEqual(await accountData.eraseReleased(flaky), { erased: 1, still_held: 4 });
+            assert.deepStrictEqual([await statusOf(N_VOD), (await db.prepare('SELECT COUNT(*) AS n FROM vods WHERE id = 21').get()).n, fs.existsSync(nVodFile)], ['deleted', 0, false],
+                'her recording goes once its hold is released, now that it has her id');
+            assert.deepStrictEqual([await statusOf(N_CLIP), fs.existsSync(nClipFile)], ['ready', true], 'the clip whose erase failed is kept');
+            assert.deepStrictEqual(await accountData.eraseReleased(db), { erased: 1, still_held: 3 }, 'and erased on the next sweep');
+            assert.deepStrictEqual([await statusOf(N_CLIP), fs.existsSync(nClipFile)], ['deleted', false]);
+            assert.deepStrictEqual(await accountData.eraseReleased(db), { erased: 0, still_held: 3 }, 'a second sweep erases nothing twice');
+            // A hold placed again between the sweep's check and its write: the write is refused and no byte is gone.
+            await model.releaseHold(fileHold.id, 'staff');
+            let relock = true;
+            const racing2 = new Proxy(db, { get(target, prop) {
+                if (prop === 'prepare') return (sql) => {
+                    const st = target.prepare(sql);
+                    if (!relock || !/^DELETE FROM files WHERE key = \?$/.test(sql)) return st;
+                    return { run: async (...a) => { relock = false; await model.placeHold({ object_id: N_FILE, kind: 'admin', reason: 'again', created_by: 'staff' }); return st.run(...a); } };
+                };
+                const v = target[prop];
+                return typeof v === 'function' ? v.bind(target) : v;
+            } });
+            // The other file changed hands while it was held (Live gave it to user 43): it is not erased and leaves the list.
+            await db.prepare('UPDATE media_objects SET owner_user_id = 43 WHERE id = ?').run(N_GIVEN);
+            await model.releaseHold(givenHold.id, 'staff');
+            const raced = await accountData.eraseReleased(racing2);
+            assert.strictEqual(await statusOf(N_GIVEN), 'ready', 'what is no longer hers is not erased');
+            assert.strictEqual(relock, false, 'the hold went on between the check and the write');
+            assert.deepStrictEqual(raced, { erased: 0, still_held: 2 });
+            assert.deepStrictEqual([await statusOf(N_FILE), (await db.prepare("SELECT COUNT(*) AS n FROM files WHERE key = 'nora-file'").get()).n], ['ready', 1], 'the refused write keeps the file');
+            await db.prepare('UPDATE media_holds SET released_at = ov_now() WHERE object_id = ? AND released_at IS NULL').run(N_FILE);
+            assert.deepStrictEqual(await accountData.eraseReleased(db), { erased: 1, still_held: 1 });
+            assert.strictEqual(await statusOf(N_FILE), 'deleted', 'her file goes when its last hold is released');
+            const noraRec = JSON.parse((await db.prepare('SELECT outcome FROM account_data_events WHERE id = ?').get(noraDel.payload.deletion_id)).outcome);
+            assert.deepStrictEqual([noraRec.held, noraRec.after_hold, noraRec.retained], [[], { vods: 1, clips: 1, files: 1 }, { held_media: 4 }],
+                'the record lists nothing left, adds up what went after the hold, and keeps what Network was told');
+            assert.strictEqual(await accountData.apply(noraDel, { send: async () => assert.fail('sent twice') }), 'unchanged');
+
+            // ── A deletion recorded by the release before (counts only, no list) and Dana's held file: both are erased
+            // once released, the old one by its subject and only as many as it kept ──
+            await db.prepare("UPDATE media_holds SET released_at = ov_now() WHERE object_id = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D3'").run();
+            const PAST = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2EA';
+            await db.prepare("INSERT INTO account_data_events (id, kind, subject, outcome, sent_at) VALUES ('del_01J8Z3Q4R5S6T7V8W9X0Y1Z2G5', 'deletion', ?, ?, ?)")
+                .run(PAST, JSON.stringify({ erased: {}, retained: { held_media: 1 } }), new Date().toISOString());
+            await obj.run('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1', 'file', PAST, null);
+            assert.deepStrictEqual(await accountData.eraseReleased(db), { erased: 2, still_held: 0 });
+            assert.deepStrictEqual([await statusOf('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D3'), await statusOf('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1')], ['deleted', 'deleted']);
+            await obj.run('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2P2', 'file', PAST, null);
+            assert.deepStrictEqual(await accountData.eraseReleased(db), { erased: 0, still_held: 0 }, 'the old record is done once as many as it kept are erased');
         } finally {
             fs.rmSync(tmp, { recursive: true, force: true });
         }
