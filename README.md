@@ -339,7 +339,7 @@ Legacy paste tables remain in the database until the later contract migration, b
 
 | method | path | notes |
 |---|---|---|
-| POST | `/files` | multipart `file` → `{ key, url, size, mime }`; key = `<sha256[0:12]>-<name>`; per-app `quota_bytes` enforced (413 on exceed) |
+| POST | `/files` | multipart `file` → `{ key, url, size, mime }`; key = `<sha256[0:12]>-<name>` (a user's file: `<sha256[0:12]>-<owner tag>-<name>`); the same bytes and name again → **200** `deduplicated: true` only for the same app and user (another owner's file under that key → **409**); per-app `quota_bytes` enforced (413 on exceed) |
 | GET | `/files` | list + `used_bytes`/`quota_bytes` |
 | GET | `/files/:key` | meta |
 | DELETE | `/files/:key` | delete |
