@@ -104,6 +104,30 @@ const http = require('http');
         assert.strictEqual((await get('/t/vod-1-1.jpg?w=160&fmt=png')).status, 400, 'past 96 px: a 400');
     });
 
+    await check('a png is kept to four 96 px squares whatever the height: a tall strip gets none, the original answers', async () => {
+        const v = createVariants({ dir: path.join(tmp, 'png-cap'), sharp, log: { warn() {} } });
+        const strip = path.join(tmp, 'strip.png');
+        await sharp({ create: { width: 100, height: 2000, channels: 3, background: '#808080' } }).png().toFile(strip);
+        await assert.rejects(v.get(strip, { w: 96, fmt: 'png' }), /png is past/, 'a 96 x 1920 png is not made');
+        assert.strictEqual((await v.get(strip, { w: 96, fmt: 'webp' })).type, 'image/webp', 'the lossy formats are unchanged');
+        // The size counts after the EXIF turn: 400 x 100 shown upright is 100 x 400, so 96 x 384 (exactly the cap) is made;
+        // 401 x 100 upright is 96 x 385, refused; the same file unturned is a 96 x 24 png.
+        const turned = async (w, orientation) => {
+            const f = path.join(tmp, `turned-${w}-${orientation}.jpg`);
+            await sharp({ create: { width: w, height: 100, channels: 3, background: '#406080' } }).jpeg().withMetadata({ orientation }).toFile(f);
+            return f;
+        };
+        const at = await v.get(await turned(400, 6), { w: 96, fmt: 'png' });
+        assert.deepStrictEqual(await sharp(at.file).metadata().then((m) => [m.width, m.height]), [96, 384]);
+        await assert.rejects(v.get(await turned(401, 6), { w: 96, fmt: 'png' }), /png is past/);
+        const flat = await v.get(await turned(401, 1), { w: 96, fmt: 'png' });
+        assert.deepStrictEqual(await sharp(flat.file).metadata().then((m) => [m.width, m.height]), [96, 24]);
+        // Through /t: the tall thumbnail's png request answers the original, briefly cached, like any unmakeable variant.
+        await sharp({ create: { width: 100, height: 2000, channels: 3, background: '#808080' } }).jpeg().toFile(path.join(process.env.THUMBNAILS_PATH, 'tall-1.jpg'));
+        const r = await get('/t/tall-1.jpg?w=96&fmt=png');
+        assert.deepStrictEqual([r.status, r.type, r.cache], [200, 'image/jpeg', 'public, max-age=60']);
+    });
+
     await check('a rewritten source gets a fresh variant (the key holds its modification time)', async () => {
         const src = path.join(process.env.THUMBNAILS_PATH, 'stream-live-1.jpg');
         const first = await get('/t/stream-live-1.jpg?w=320');
