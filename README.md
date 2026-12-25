@@ -48,8 +48,8 @@ without `DATABASE_URL`, development uses an embedded PGlite database in `data/pg
   export and deletion), OpenVibe.Live (`live.lineage.resolve`), OpenVibe.Events (the outbox relay and
   the account and revocation subscriptions)
 - Backblaze B2 and Cloudflare R2 (S3 API) when configured; `ffmpeg`/`ffprobe` on the host
-- `openvibe-contracts` v0.494.0, `openvibe-sdk` v0.243.0 (tokens, events outbox, usage readings, per-actor limits),
-  `openvibe-shared` v4.507.0, pinned by release tarball
+- `openvibe-contracts` v0.498.0, `openvibe-sdk` v0.246.0 (tokens, events outbox, usage readings, per-actor limits),
+  `openvibe-shared` v4.520.0, pinned by release tarball
 
 ## Capabilities
 
@@ -133,7 +133,7 @@ server/
                          storage.orphans.scan (monthly storage orphan report, service-wide, report only),
                          storage.move.cleanup (the alert for placement moves whose delete keeps failing, service-wide)
   client-ip.js           trust proxy = loopback; req.ip is the only client address
-(openvibe-shared v4.507.0, openvibe-contracts v0.494.0, openvibe-sdk v0.243.0: pinned release tarballs, installed by npm)
+(openvibe-shared v4.520.0, openvibe-contracts v0.498.0, openvibe-sdk v0.246.0: pinned release tarballs, installed by npm)
 scripts/smoke-test.sh    end-to-end smoke test (boots a temp instance)
 scripts/reconcile-objects.js / object-invariant.js / no-good-copy-report.js   object-model operator tools
 scripts/media-jobs.js     list jobs, run the size-invariant scan (dry run by default), approve/cancel proposals
@@ -244,7 +244,7 @@ and in `scripts/smoke-test.sh`.
 
 | method | path | notes |
 |---|---|---|
-| POST | `/vods` | `{ title?, stream_id?, stream_key?, managed_stream_id?, user_id?, meta?, visibility?, clips_only? }` → `{ id }` |
+| POST | `/vods` | `{ title?, stream_id?, stream_key?, managed_stream_id?, user_id?, meta?, visibility?, clips_only? }` → `{ id }` (`visibility`: `public`, `unlisted` or `private`, `public` when absent; any other word is 400 `media.vod.invalid_visibility` and no VOD is made) |
 | POST | `/vods/:id/ingest/rtmp` | `{ rtmp_url }` → **202**; ffmpeg pulls the URL, lossless stream-copy → fragmented `.mp4`. Only allow-listed RTMP servers (`MEDIA_RTMP_PULL_ALLOW`, a list of `host:port` or `host:low-high`, default `127.0.0.1:1935,localhost:1935,[::1]:1935,127.0.0.1:19360-19399`: Live's RTMP server and OpenRestream's loopback play ports on this host) and a plain `rtmp[s]://host[:port]/path` shape (no user info, whitespace or backslash); anything else is **400** and starts nothing |
 | POST | `/vods/:id/ingest/mpegts` | `{ url, audio_url? }` → **202**, same guards and answers as RTMP. Media GETs the `http://` MPEG-TS stream itself (JSMPEG: MPEG-1 video + MP2 audio), follows no redirect, and pipes the bytes into ffmpeg, which never sees the URL: H.264 (`libx264` veryfast, CRF 21, even dimensions, a keyframe every 2 s) + AAC 128k in the same fragmented `.mp4`. `audio_url` is a second source with the sound alone; a source with no picture records as audio only. The recording ends when `url` ends or sends nothing for 15 s (`MEDIA_MPEGTS_IDLE_MS`). Only allow-listed sources (`MEDIA_MPEGTS_PULL_ALLOW`, default `127.0.0.1:9710-9899`: Live's JSMPEG relay ports) and a plain `http://host[:port]/path` shape (no user info, query or fragment); anything else is **400** and starts nothing. The path holds the stream key and is never logged. Ingest status says `kind: "mpegts"` |
 | POST | `/vods/:id/ingest/rtp/start` | `{ video: {payloadType, codec, clockRate, ssrc?, parameters?}, audio?: {…} }` → `{ videoPort, audioPort }` from UDP 12000-12199; point PlainRtpTransports at `127.0.0.1` (RTCP = port+1) |
@@ -256,7 +256,7 @@ and in `scripts/smoke-test.sh`.
 | GET | `/vods/:id` | `{ id, watch_id, title, status, duration, playback_url, hls_url, thumbnail_url, storage_provider, readiness, … }` (`watch_id`: the item's 11-character id on openvibe.video's `/watch?v=` page, [below](#watch-ids); `readiness`: [below](#readiness); `hls_url`, with `hls_expires_at` when signed: the object's master playlist with `MEDIA_HLS_ENABLED`, docs/media-fabric.md §3) |
 | GET | `/vods/:id/rundown-authority?stream_id=…` | Internal Live-only check (`svc:live`, existing `media.object.read` grant, no user delegation). Reads the exact finished Live recording's eligibility and its current share together; 200 returns only `{ exists, visibility }` with `no-store` and `x-ov-fresh-read: 1`. Missing, mismatched or ineligible recordings return `false/null`; a failed check is not proof. |
 | GET | `/vods?limit&offset&user_id&stream_id&managed_stream_id&include_private&order&since` | list; `include_private` app-key only; `order` = newest\|oldest\|views; `since` = created at or after (ISO 8601 or `YYYY-MM-DD HH:MM:SS`, UTC) |
-| PUT | `/vods/:id` | `{ title?, description?, visibility?, stream_id? }` (`stream_id`: the app only, once: files a VOD another service recorded under the app's stream; 409 `media.vod.stream_linked` if it is filed under another) |
+| PUT | `/vods/:id` | `{ title?, description?, visibility?, stream_id? }` (`visibility` is `public`, `unlisted` or `private`; any other word is 400 `media.vod.invalid_visibility` and nothing is saved. `stream_id`: the app only, once: files a VOD another service recorded under the app's stream; 409 `media.vod.stream_linked` if it is filed under another) |
 | DELETE | `/vods/:id` | deletes local + B2 + R2 objects + row |
 
 `status`: `pending → recording → ready | failed` (derived; failures come from
@@ -308,7 +308,7 @@ lossless `.master.mkv` recovery archive. A `.seekable` sidecar is remuxed every
 | POST | `/clips/:id/recut` | `{ materialize? }` → a file-less clip over a timeline turns virtual (200, the clip); otherwise (or `materialize: true`) **202** `{ id, status, job_id }` (`clip.cut`; a virtual clip stays ready while it is cut) |
 | POST | `/clips/:id/trim` | `{ start_s, end_s }`, seconds into the clip (at least 1 s apart) → the clip narrows in place: same id and title, its window of the source shrinks and it is cut again from the source (**202** `{ id, status: 'processing', job_id }`, `clip.cut`, `clip.ready` again; the superseded file is removed), or a virtual clip plays the narrower window at once (200, the clip); the whole clip → 200 `unchanged: true`; a file clip is `processing` from the answer until its cut is in; still being cut (or a queued/running `clip.cut`) → 409; under a retention hold (its own or its VOD's) → 409 `media.object.held`; no source VOD (a browser upload), a file moved to cloud storage or an unreadable source recording → 422; a cut that fails for good gives the clip its previous window and file back (`clip.ready` again) |
 | GET | `/clips?limit&offset&vod_id&stream_id&user_id&channel_user_id&hide_self&include_private&order&auto_generated&status&since` | list; `channel_user_id` = clipped-channel owner; `include_private` app-key only; `auto_generated=1\|0` = cut by the app's automation (AI auto-clips) or made by a person; `status=ready` = playable clips only; `since` as for VODs |
-| PUT | `/clips/:id` | `{ title?, visibility?, auto_generated? }` (`auto_generated` app key only, 403 when acting for a user) |
+| PUT | `/clips/:id` | `{ title?, visibility?, auto_generated? }` (`visibility`: `public`, `unlisted` or `private`, else 400 `media.clip.invalid_visibility`; `auto_generated` app key only, 403 when acting for a user) |
 | DELETE | `/clips/:id` | local + offloaded objects + row; a timeline clip's own rows and edge bytes go with it, while every location the source still names — a materialized clip's interior — stays (docs/materialized-clips.md) |
 
 ### Pastes
@@ -339,7 +339,7 @@ Legacy paste tables remain in the database until the later contract migration, b
 
 | method | path | notes |
 |---|---|---|
-| POST | `/files` | multipart `file` → `{ key, url, size, mime }`; key = `<sha256[0:12]>-<name>`; per-app `quota_bytes` enforced (413 on exceed) |
+| POST | `/files` | multipart `file` → `{ key, url, size, mime }`; key = `<sha256[0:12]>-<name>` (a user's file: `<sha256[0:12]>-<owner tag>-<name>`); the same bytes and name again → **200** `deduplicated: true` only for the same app and user (another owner's file under that key → **409**); per-app `quota_bytes` enforced (413 on exceed) |
 | GET | `/files` | list + `used_bytes`/`quota_bytes` |
 | GET | `/files/:key` | meta |
 | DELETE | `/files/:key` | delete |
@@ -372,7 +372,7 @@ directories are shared across apps) and responses carry a `note` saying so.
 | GET | `/admin/storage/tiers/decisions?vod_id&action&outcome&limit&before_id` | this app's R2 promote/demote decisions, newest first: `{ id, decided_at, vod_id, object_id, action, from_provider, to_provider, outcome: done\|already\|refused\|failed, trigger: sweep\|admin\|clip\|drill\|manual, reason, inputs, thresholds, error }` → `{ decisions, next_before_id }` |
 | GET | `/admin/storage/b2-reads?days` | what left B2 (the paid store) today against its daily cap (`storage_tier.b2DailyReadCapGb`, 200 GB), by purpose, and the last 14 days (≤60): `{ cap_bytes, cap_source, today: { bytes, reads, share, resets_at, by_purpose }, days, not_counted_yet }`. Service-wide like the cap; counted from each of Media's own B2 reads by the bytes its stream carried (moves, restores, clip fetches, rebuilds, copy checks, the shield's cache refresh, S3 reads and copies, packed playback through Media, packing, previews, drills). Also on `/me/ops` |
 | GET | `/admin/storage/tiers/objects/policy` | native v2 objects' R2 tiering (below): the activation gate, each `media.object_tier` threshold as `{ value, default, source }`, the rules, this app's promotion candidates (with what would refuse each) and its decisions (24-hour counts and the 20 most recent) |
-| GET | `/admin/storage/tiers/objects/decisions?object_id&action&outcome&limit&before_id` | this app's native object decisions, newest first (`outcome`: done\|already\|refused\|failed\|dry_run) → `{ decisions, next_before_id }` |
+| GET | `/admin/storage/tiers/objects/decisions?object_id&action&outcome&receipt&limit&before_id` | this app's native object decisions, newest first, each with its `receipt` (`outcome`: done\|already\|refused\|failed\|dry_run; `receipt`: decided\|applied\|already\|held\|refused\|failed, so `receipt=held` lists the refusals a hold made) → `{ decisions, next_before_id }` |
 | GET / POST | `/admin/storage/config[/media.storage_tier\|/media.object_tier[/history\|/rollback]]` | the revisioned tier policies (openvibe-shared/config): read, apply `{ values, merge, reason }`, history, roll back |
 | GET | `/admin/storage/holds?all&object_id&vod_id&clip_id&limit&before_id` | this app's retention holds, newest first (active only unless `all=1`) |
 | POST | `/admin/storage/holds` | `{ object_id \| vod_id \| clip_id, reason, kind?, note?, placed_by? }` → 201: the object is kept (no delete, no tier move) and so are the clips cut from a held VOD. Not for calls acting for a user (403) |
@@ -575,7 +575,7 @@ aggregated and stay queued. The runbook is `docs/cutover-media-billing-readings.
 | `GET /p/:slug` | **301** to OpenVibe.Community, the canonical home for pastes since 2026-09-22 (every slug, found or not) |
 | `GET /p/:slug/raw` | **301** to Community's raw text |
 | `GET /p/:slug/screenshot` | 301 to a ready, nonprivate legacy screenshot or avatar object; otherwise 301 to Community |
-| `GET /t/:id` | thumbnail (id = filename), `noindex`. **`?w=` and/or `?fmt=`** answer a variant (Media Fabric F4, `server/thumbnails/variants.js`): the width snaps up to 64, 96, 160, 320, 480 or 640 (never wider than the source), the format is `webp` (the default), `avif` or `jpeg`, named in the URL and never negotiated (Cloudflare ignores `Vary`). Made on the first request and kept in a bounded cache (`THUMBNAIL_VARIANTS_PATH`, default `thumbnail-variants` beside the thumbnails; `MEDIA_THUMB_VARIANTS_MAX_BYTES` 512 MiB, least recently used dropped; `MEDIA_THUMB_VARIANTS_CONCURRENCY` 2). The key holds the source's modification time, so a rewritten live thumbnail gets a fresh variant. Same caching as the original; a busy cache answers the original with `max-age=60`; a bad `w` or `fmt` is a 400. A file that cannot be read just now (an I/O error, not a missing file) answers a `503` with `Retry-After: 30` and `no-store` instead of the blank pixel, and a regenerate request keeps the stored picture (`{ url, current: true, unverified: true }`) rather than replacing it. A 640 px VOD thumbnail of about 24 KB is about 13 KB as a 480 px WebP. **A private item's pictures** (thumbnail and hover preview, any `vod-<id>-…`/`clip-<id>-…` name) answer only its owning app's key, its owner or staff signed in to Media, its share list, or the signed `?exp=&sig=` URL its own API answer and watch page carry (purpose `gett`, one file, 6 to 12 hours), always `private, no-store`; anybody else gets a `404`. A change to private (`PUT` of a VOD or clip, a recording's other parts, the share sheet, the retire script) gives `thumbnail_url`, `preview_url` and `preview_webm_url` new random names (hard link, row, unlink) and purges the old `/t/` and `/p/` addresses and their variants at Cloudflare when `MEDIA_CLOUDFLARE_PURGE_TOKEN` and `MEDIA_CLOUDFLARE_ZONE_ID` are set (`server/thumbnails/private-pictures.js`); a purge Cloudflare does not confirm stays in `media_picture_purges` and is sent again every 5 minutes (backing off to 6 hours) until it is, or until the old copy's 7-day max-age has passed |
+| `GET /t/:id` | thumbnail (id = filename), `noindex`. **`?w=` and/or `?fmt=`** answer a variant (Media Fabric F4, `server/thumbnails/variants.js`): the width snaps up to 64, 96, 160, 320, 480 or 640 (never wider than the source), the format is `webp` (the default), `avif`, `jpeg`, or lossless `png` up to 96 px (exact pixels a reader with only zlib can decode; wider is a 400; a source so tall that its copy would pass four 96 px squares gets the original instead), named in the URL and never negotiated (Cloudflare ignores `Vary`). Made on the first request and kept in a bounded cache (`THUMBNAIL_VARIANTS_PATH`, default `thumbnail-variants` beside the thumbnails; `MEDIA_THUMB_VARIANTS_MAX_BYTES` 512 MiB, least recently used dropped; `MEDIA_THUMB_VARIANTS_CONCURRENCY` 2). The key holds the source's modification time, so a rewritten live thumbnail gets a fresh variant. Same caching as the original; a busy cache answers the original with `max-age=60`; a bad `w` or `fmt` is a 400. A file that cannot be read just now (an I/O error, not a missing file) answers a `503` with `Retry-After: 30` and `no-store` instead of the blank pixel, and a regenerate request keeps the stored picture (`{ url, current: true, unverified: true }`) rather than replacing it. A 640 px VOD thumbnail of about 24 KB is about 13 KB as a 480 px WebP. **A private item's pictures** (thumbnail and hover preview, any `vod-<id>-…`/`clip-<id>-…` name) answer only its owning app's key, its owner or staff signed in to Media, its share list, or the signed `?exp=&sig=` URL its own API answer and watch page carry (purpose `gett`, one file, 6 to 12 hours), always `private, no-store`; anybody else gets a `404`. A change to private (`PUT` of a VOD or clip, a recording's other parts, the share sheet, the retire script) gives `thumbnail_url`, `preview_url` and `preview_webm_url` new random names (hard link, row, unlink) and purges the old `/t/` and `/p/` addresses and their variants at Cloudflare when `MEDIA_CLOUDFLARE_PURGE_TOKEN` and `MEDIA_CLOUDFLARE_ZONE_ID` are set (`server/thumbnails/private-pictures.js`); a purge Cloudflare does not confirm stays in `media_picture_purges` and is sent again every 5 minutes (backing off to 6 hours) until it is, or until the old copy's 7-day max-age has passed |
 | `GET /f/:key` | file with stored Content-Type + Range, `noindex` |
 | `GET /live/:sel/transcript.json` | **transcript + AI timeline API** — full audio-transcription log and AI overview timeline. `:sel` = slot id / slot slug → slot-scoped sessions; **`@username`** → user-scoped (all their slots, works while offline). Returns `{ live, current, sessions[] (each: ai_overview, transcript, duration…), streamer (overview + stream memories), user }`. `?limit=1..50` sessions (default 10), `?app=`. Cached **30s** (that's the rate limit), CORS-open. |
 | `GET /live/:sel/chat-insight.json` | **chat insight API** — a user's chat-related AI insight/timeline (`:sel` = `@username` or numeric user id): today-vs-alltime chat overviews, condensed memory, event timeline, plus their streamer overview + stream memories when they stream. Proxied from the app's public chat-AI API over loopback; cached **30s**, CORS-open. |
@@ -585,7 +585,7 @@ aggregated and stay queued. The runbook is `docs/cutover-media-billing-readings.
 | `GET /sitemap.xml` | the media index and the watch pages Media is the canonical home of: public, playable VODs and clips of apps other than Live (Live lists its own `/vod` and `/clip` pages), never AI clips, private, unlisted, sandbox, recording or failed items; thumbnails as image entries. Every listed page renders `index, follow` |
 | `GET /llms.txt` | a map of the site for language-model crawlers |
 | `GET /llms-full.txt` | the same map plus the full text of the index and the newest watch pages Media is the canonical home of (`openvibe-shared/seo.llmsFull`; rendering stops at 512 KB, and any further pages become its "truncated" line) |
-| `GET /live/:sel/frame.jpg` | **live frame API** — near-realtime JPEG frame of an actively-live stream slot, extracted from its in-progress recording. `:sel` = slot id (`1`), slot **slug** (`whip`), or **`@username`** (that streamer's top-viewed live slot; slug/username resolve via the app's `/api/streams` listing, cached 5s). Optional `?w=64..1920` scales the width, `?app=` selects the tenant (default `live`; internal base URLs from `APP_INTERNAL_URLS` JSON env or `LIVE_APP_INTERNAL_URL`). Cached **5s per slot** (that cache is the rate limit), CORS-open for external APIs/bots/dashboards. Not live → **404 with a styled OFFLINE card** (real JPEG bytes — dev pipelines decode the body as image/jpeg) so `<img>` embeds degrade nicely (`?format=json` for JSON errors); `503` + card when live but a frame can't be cut. |
+| `GET /live/:sel/frame.jpg` | **live frame API** — near-realtime JPEG frame of an actively-live stream slot, extracted from its in-progress recording. `:sel` = slot id (`1`), slot **slug** (`whip`), or **`@username`** (that streamer's top-viewed live slot; slug/username resolve via the app's `/api/streams` listing, cached 5s). Optional `?w=64..1920` scales the width, `?app=` selects the tenant (default `live`; internal base URLs from `APP_INTERNAL_URLS` JSON env or `LIVE_APP_INTERNAL_URL`). Cached **5s per slot** (that cache is the rate limit), CORS-open for external APIs/bots/dashboards. Only a public recording has a frame: a private or unlisted one answers like an idle slot. Not live → **404 with a styled OFFLINE card** (real JPEG bytes — dev pipelines decode the body as image/jpeg) so `<img>` embeds degrade nicely (`?format=json` for JSON errors); `503` + card when live but a frame can't be cut. |
 
 Sitemap entries carry lastmod from the release commit for the index and each watch item's recorded time.
 
@@ -735,7 +735,11 @@ video and image, and an app may declare any class in the object's metadata (`met
 `placement_class`), so each class's budgets, hysteresis band and R2 storage ceiling act on that class alone.
 Decisions:
 `media_object_tier_decisions`, `/admin/storage/tiers/objects/*`, `/me/ops`, and
-`media_tier_decisions_24h{target="object"}` (`test/object-tiering.test.js`).
+`media_tier_decisions_24h{target="object"}` (`test/object-tiering.test.js`); held and waiting-to-retry moves on their own in
+`media_tier_object_receipts_24h{action,receipt}` and `media_tier_object_moves_waiting_retry{action}`
+(`test/object-tiering-receipts-metrics.test.js`). Objects in demand but over
+`promoteMaxSizeMb`: the sweep's `oversize_blocked` and `media_tier_oversize_blocked`
+(`test/object-tiering-oversize-sweep.test.js`).
 
 The storage engine's CLI:
 
@@ -829,7 +833,7 @@ Rollback: ovhost puts the previous sha back by itself when `/api/ready` does not
 restart; afterwards `sudo ovhost rollback media --to <sha>`.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.494.0
-- openvibe-sdk: v0.243.0
-- openvibe-shared: v4.507.0
+- openvibe-contracts: v0.498.0
+- openvibe-sdk: v0.246.0
+- openvibe-shared: v4.520.0
 <!-- versions:end -->
