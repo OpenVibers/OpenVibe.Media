@@ -134,7 +134,7 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
             return fail(res, next, Object.assign(new Error('strip window must be at most four hours'), { status: 400, code: 'frames.invalid_request' }));
         }
         const actor = await actorOf(req);
-        const out = await service.frameStrip(req.params.objectId, from, to, actor, { limit });
+        const out = await service.frameStrip(req.params.objectId, from, to, actor, { limit, pending: true });
         if (out && out.active) return next();
         if (out && typeof out.release === 'function') {
             const done = () => { try { out.release(); } catch { /* */ } };
@@ -142,6 +142,12 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
             else { res.once('finish', done); res.once('close', done); res.once('error', done); }
         }
         if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
+        // A strip that ran out of its work budget (MEDIA_FRAMES_STRIP_PENDING): 202 with the finished frames, or a
+        // status-only pending strip, and a retry hint; never 200, so a client does not take it for the whole window.
+        if (out && out.pending) {
+            res.set('Retry-After', String(out.pending.retry_after_s));
+            return res.status(202).json(out);
+        }
         return res.json(out);
     }));
     router.get('/:objectId/assets/:leaf', wrap(async (req, res, next) => {

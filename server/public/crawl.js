@@ -177,7 +177,9 @@ function llmsTxt() {
 async function indexableWatchRows(limit = MAX_URLS) {
     const sandbox = await sandboxApps();
     const out = [];
-    const base = ['id', 'app_id', 'visibility', 'is_public', 'title', 'description', 'ai_overview', 'thumbnail_url', 'file_path', 'duration_seconds', 'view_count', 'created_at'];
+    // object_id, user_id (and a clip's vod_id): the uploader, and a clip's source's, decide whether /llms-full.txt may
+    // carry the page (server/ai-training.js).
+    const base = ['id', 'app_id', 'visibility', 'is_public', 'title', 'description', 'ai_overview', 'thumbnail_url', 'file_path', 'duration_seconds', 'view_count', 'created_at', 'object_id', 'user_id'];
     // Qualify the clip columns: its LEFT JOIN adds the source VOD's own id, app_id and visibility.
     const cols = (alias, extra = []) => [...base, ...extra].map((c) => `${alias}.${c}`).join(', ');
     for (const kind of ['vod', 'clip']) {
@@ -185,7 +187,7 @@ async function indexableWatchRows(limit = MAX_URLS) {
         // vods has no auto_generated column (only clips do); pages.watchIndexable reads it for clips.
         // The clip page's source VOD comes from the same read, so rendering a list stays one query.
         const select = kind === 'clip'
-            ? `${cols('clips', ['auto_generated'])}, ${sourceVod.COLUMNS}`
+            ? `${cols('clips', ['auto_generated', 'vod_id'])}, ${sourceVod.COLUMNS}`
             : cols('vods');
         const from = kind === 'clip' ? 'clips LEFT JOIN vods sv ON sv.id = clips.vod_id' : table;
         const rows = await db.all(`SELECT ${select} FROM ${from} WHERE ${WATCH_WHERE[kind]} ORDER BY ${table}.created_at DESC LIMIT ?`, [limit]);
@@ -211,11 +213,21 @@ async function indexableWatchRows(limit = MAX_URLS) {
  * than the estate changes.
  */
 let _llmsFull = { at: 0, body: null };
+// A person who turns off "Use my public posts for AI training" leaves this file at once (server/ai-training.js): their
+// pages are left out of each build, and a change drops the kept build and any build already under way.
+let _llmsFullGen = 0;
+require('../ai-training').onChange(() => { _llmsFullGen++; _llmsFull = { at: 0, body: null }; });
 
 async function llmsFullTxt() {
     if (_llmsFull.body != null && Date.now() - _llmsFull.at < LLMS_FULL_TTL_MS) return _llmsFull.body;
+    const gen = _llmsFullGen;
     const base = config.publicUrl;
-    const rows = await indexableWatchRows(MAX_FULL_PAGES);
+    const all = await indexableWatchRows(MAX_FULL_PAGES);
+    const aiTraining = require('../ai-training');
+    // Each row's uploader and, for a clip, its source's. A row whose owners could not be read (the lookup failed, the
+    // object went, a person not resolved yet) is off: left out.
+    const owners = aiTraining.enabled() ? await aiTraining.ownersOfRows(all) : null;
+    const rows = await aiTraining.keepTrainable(all, (_, i) => (owners ? owners[i] : undefined));
     const watchPages = [];
     let bytes = 0;
     for (const { kind, row } of rows) {
@@ -246,7 +258,7 @@ async function llmsFullTxt() {
     });
     const firstSection = body.indexOf('\n## ');
     const withCli = firstSection >= 0 ? body.slice(0, firstSection + 1) + block + body.slice(firstSection + 1) : block + body;
-    _llmsFull = { at: Date.now(), body: withCli };
+    if (gen === _llmsFullGen) _llmsFull = { at: Date.now(), body: withCli };
     return withCli;
 }
 

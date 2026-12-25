@@ -105,6 +105,22 @@ function domainMetrics(registry, { db, recorder, events }) {
     const timelineCache = require('./objects/timeline-cache');
     registry.gauge({ name: 'media_timeline_local_bytes', help: 'Bytes used by local timeline files, including orphan files', collect: () => timelineCache.status().bytes });
     registry.gauge({ name: 'media_timeline_local_evictions', help: 'Local timeline files evicted since process start', collect: () => timelineCache.evictions() });
+    // Receipts (plan new 118, objects/tiering.js receipts24h, the reader /me/ops and the tiering report use): the native
+    // object decisions of the last 24 hours by action and receipt, so an alert can watch held and failed moves on their
+    // own, and the moves waiting out a failed move's back-off now. One read serves both gauges (kept 60 s in
+    // production). A read that fails leaves both out of the scrape: unknown, never 0 (alert on absent() as well).
+    const receipts = kept(() => require('./objects/tiering').receipts24h({ list: false }));
+    registry.gauge({
+        name: 'media_tier_object_receipts_24h', help: 'Native object R2 decisions of the last 24 hours as receipts, by action (promote, demote) and receipt (decided = dry run, applied, already, held, refused = other refusals, failed)', labelNames: ['action', 'receipt'],
+        collect: async () => {
+            const r = await receipts();
+            return ['promote', 'demote'].flatMap((action) => Object.entries(r[action]).map(([receipt, n]) => ({ labels: { action, receipt }, value: n })));
+        },
+    });
+    registry.gauge({
+        name: 'media_tier_object_moves_waiting_retry', help: 'Native object R2 moves still open whose last try failed within the back-off, so the sweep skips them now, by action', labelNames: ['action'],
+        collect: async () => { const r = await receipts(); return ['promote', 'demote'].map((action) => ({ labels: { action }, value: r.backoff[action] })); },
+    });
     // target vod: media_tier_decisions (VODs); object: media_object_tier_decisions (native v2 objects), whose
     // outcome dry_run is what the object sweep would have done while its activation gate is off.
     registry.gauge({
@@ -118,6 +134,18 @@ function domainMetrics(registry, { db, recorder, events }) {
             }
             return out;
         },
+    });
+    // The last object sweep's count of objects with the demand to promote but over promoteMaxSizeMb (plan new 118,
+    // objects/tiering.js oversizeBlockedCount). No series before the first sweep or when its count failed: unknown,
+    // never 0. Alert on it together with the sweep's timestamp: the count holds still while no sweep completes.
+    const lastObjectSweep = () => require('./objects/tiering').lastSweep();
+    registry.gauge({
+        name: 'media_tier_oversize_blocked', help: 'Native objects the last object sweep found with the demand to promote to R2 but over promoteMaxSizeMb',
+        collect: () => { const s = lastObjectSweep(); const o = s && s.result.oversize_blocked; return o && Number.isFinite(o.count) ? o.count : null; },
+    });
+    registry.gauge({
+        name: 'media_tier_object_sweep_last_run_timestamp_seconds', help: 'When the native object tiering sweep last completed in this process',
+        collect: () => { const s = lastObjectSweep(); return s && s.at ? Math.floor(s.at / 1000) : null; },
     });
     registry.gauge({
         name: 'media_object_locations', help: 'Stored copies of media objects by provider and verification state', labelNames: ['provider', 'state'],

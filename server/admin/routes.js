@@ -16,6 +16,8 @@
  * POST   /tiers/move       { vod_id, target: local|hot|b2|cold|r2 }
  * POST   /tiers/bulk-move  { ids: [...], target } (max 50)
  * GET    /buckets          sanitized B2/R2 bucket config + live reachability probe
+ * GET    /b2-reads         what left B2 (the paid store) today against its daily cap, by purpose, and the last
+ *                           14 days (?days≤60); service-wide, as the cap is (server/placement/b2-reads.js)
  * GET    /tiers/policy     read-only R2 popularity policy: each threshold with its source (default |
  *                           setting), the promote/demote rules, providers, and this app's recent
  *                           decisions (media_tier_decisions) with 24-hour counts
@@ -25,7 +27,8 @@
  *                           threshold with its source, the rules, this app's promotion candidates (and what
  *                           would refuse each), and its decisions (media_object_tier_decisions) with 24-hour counts
  * GET    /tiers/objects/decisions  this app's native object decisions, newest first
- *                           (?object_id&action&outcome=done|already|refused|failed|dry_run&limit≤200&before_id)
+ *                           (?object_id&action&outcome=done|already|refused|failed|dry_run
+ *                           &receipt=decided|applied|already|held|refused|failed&limit≤200&before_id)
  * GET    /config…          the revisioned policies media.storage_tier and media.object_tier (openvibe-shared/config)
  * GET    /holds            this app's retention holds, newest first (?all=1 includes released;
  *                           ?object_id|vod_id|clip_id; ?limit≤200&before_id)
@@ -46,6 +49,7 @@ const path = require('path');
 const db = require('../db/database');
 const config = require('../config');
 const vodStorage = require('../vod/vod-storage');
+const storeCosts = require('../placement/store-costs');
 const recorder = require('../vod/recorder');
 const tools = require('../vod/media-tools');
 const thumbService = require('../thumbnails/thumbnail-service');
@@ -310,7 +314,9 @@ router.get('/tiers', async (req, res) => {
 
         res.json({
             ...status,
-            note: 'providers/local/tiers/clipTiers are service-wide; `app` is scoped to this app.',
+            // Service-wide like the bill: each store's month at list price, and every item in one store.
+            storeCosts: storeCosts.monthly(await storeCosts.recorded(null)),
+            note: 'providers/local/tiers/clipTiers/storeCosts are service-wide; `app` is scoped to this app.',
             app: {
                 app_id: req.appId,
                 tiers: {
@@ -441,7 +447,7 @@ router.get('/tiers/objects/policy', async (req, res) => {
             rules: policy.describe(settings),
             provider: { r2: { configured: vodStorage.providerConfigured('r2'), available: vodStorage.providerAvailable('r2') } },
             candidates: await objectTiers().candidates({ appId: req.appId, limit: req.query.limit, settings }),
-            decisions: { last_24h: await objectTiers().counts24h(req.appId), recent: (await objectTiers().listDecisions({ appId: req.appId, limit: 20 })).decisions },
+            decisions: { last_24h: await objectTiers().counts24h(req.appId), receipts_24h: await objectTiers().receipts24h({ appId: req.appId }), recent: (await objectTiers().listDecisions({ appId: req.appId, limit: 20 })).decisions },
             note: 'Read-only. The policy (media.object_tier) changes through /config/media.object_tier; candidates and decisions are this app\'s only.',
         });
     } catch (err) {
@@ -455,8 +461,9 @@ router.get('/tiers/objects/decisions', async (req, res) => {
         const q = req.query;
         if (q.action && !['promote', 'demote'].includes(String(q.action))) return res.status(400).json({ error: 'action must be promote or demote' });
         if (q.outcome && !objectTiers().OUTCOMES.includes(String(q.outcome))) return res.status(400).json({ error: `outcome must be one of ${objectTiers().OUTCOMES.join(', ')}` });
+        if (q.receipt && !objectTiers().RECEIPTS.includes(String(q.receipt))) return res.status(400).json({ error: `receipt must be one of ${objectTiers().RECEIPTS.join(', ')}` });
         res.json(await objectTiers().listDecisions({ appId: req.appId, objectId: q.object_id ? String(q.object_id) : null, action: q.action ? String(q.action) : null,
-            outcome: q.outcome ? String(q.outcome) : null, beforeId: q.before_id != null ? parseInt(q.before_id, 10) || 0 : null, limit: q.limit }));
+            outcome: q.outcome ? String(q.outcome) : null, receipt: q.receipt ? String(q.receipt) : null, beforeId: q.before_id != null ? parseInt(q.before_id, 10) || 0 : null, limit: q.limit }));
     } catch (err) {
         console.error('[Admin] Object tier decisions error:', err.message);
         res.status(500).json({ error: 'Failed to list object tier decisions' });
@@ -480,8 +487,9 @@ router.post('/tiers/sweep', async (req, res) => {
 const MOVERS = {
     local: async (id, ctx) => await vodStorage.moveToHot(id, ctx),
     hot: async (id, ctx) => await vodStorage.moveToHot(id, ctx),
-    b2: async (id) => await vodStorage.moveToCold(id),
-    cold: async (id) => await vodStorage.moveToCold(id),
+    // A request does not wait minutes for a rebuild for seeking: the tiering sweep's moves do that (moveToCold).
+    b2: async (id) => await vodStorage.moveToCold(id, { layout: false }),
+    cold: async (id) => await vodStorage.moveToCold(id, { layout: false }),
     r2: async (id, ctx) => await vodStorage.promoteToR2(id, ctx),
 };
 
@@ -681,6 +689,17 @@ router.post('/ops/recompute', async (req, res) => {
     }
 });
 
+// ── GET /b2-reads — the paid store's reads by purpose against its daily cap ──
+router.get('/b2-reads', async (req, res) => {
+    try {
+        res.json(await require('../placement/b2-reads').report({ days: req.query.days }));
+    } catch (err) {
+        // Never an empty day: a report that could not be read is an error, not "nothing was read".
+        console.error('[Admin] B2 reads report error:', err.message);
+        res.status(500).json({ error: 'Failed to read the B2 read counts', code: 'media.b2_reads.unavailable' });
+    }
+});
+
 // ── GET /buckets — bucket usage scan + cost estimate + reachability ──
 // Full ListObjectsV2 walk per provider (10-min server cache; ?force=1 rescans).
 // Response shape matches the legacy admin UI: { usage, costs, cachedAt } + buckets probe.
@@ -689,6 +708,7 @@ router.get('/buckets', async (req, res) => {
         const force = req.query.force === '1' || req.query.force === 'true';
         const [buckets, usage] = await Promise.all([vodStorage.bucketStatus(), vodStorage.getBucketUsage(force)]);
         const costs = vodStorage.estimateCloudCosts(usage);
+        costs.prices = storeCosts.prices();   // the same price table, with the day each price was read and its page
         res.json({ usage, costs, buckets, cachedAt: Date.now(), checkedAt: new Date().toISOString() });
     } catch (err) {
         console.error('[Admin] Bucket status error:', err.message);
