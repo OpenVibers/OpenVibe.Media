@@ -489,7 +489,10 @@ router.put('/:id', tenantAuth({ verb: 'write' }), async (req, res) => {
         });
         // A part of a recording (docs/recordings.md): who may see it is the whole video's, and the first part's title is
         // the recording's.
-        if (visibility !== undefined || title !== undefined) await require('./recordings').syncPart(vod.id, { visibility, title });
+        if (visibility !== undefined || title !== undefined) {
+            const sharing = sharingOf(req);
+            await require('./recordings').syncPart(vod.id, { visibility, title, syncAudience: sharing ? sharing.syncAudience : null });
+        }
         // Made private: its thumbnail and previews get new names and the old addresses leave Cloudflare's cache.
         if (visibility !== undefined && (vod.visibility || (vod.is_public ? 'public' : 'private')) !== 'private') await require('../thumbnails/private-pictures').rename('vod', vod.id).catch((err) => console.warn('[VOD] pictures not renamed:', err.message));
         // Made public (or already public): its watch page and the sitemap are indexable now.

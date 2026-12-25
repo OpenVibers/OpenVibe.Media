@@ -181,6 +181,10 @@ To stop or pace the job: `MEDIA_OWNER_SUBJECT_SYNC=0` turns it off, `MEDIA_OWNER
 (10) sets the interval. There is no rollback command; PostgreSQL's point-in-time recovery (pgBackRest) is
 the safety net.
 
+Account export and deletion (`server/account-data.js`) do not wait for the job: an object that still names
+only `owner_app` + `owner_user_id` of a `SOURCE_SYSTEMS` tenant is the person's when Network maps that id to
+them, through the same resolver. A lookup that fails fails the export or deletion, so it is redelivered.
+
 ## Object API v2
 
 All routes live under `/api/v2/:app/objects`.

@@ -269,26 +269,52 @@ async function close(appId, key) {
 
 /**
  * A part changed: its visibility is the whole recording's (every part and the recording object follow; the app sets it
- * on one), and the first part's title is the recording's.
+ * on one, through PUT /vods/:id or the share sheet), and the first part's title is the recording's.
+ *
+ * The visibility applied is the changed part's own column, read under a lock on the recording: two changes to its
+ * parts apply one after the other, and a late call never puts back an older choice. The recording object (it plays
+ * every part) changes first, in its own transaction, so a failure with the parts never leaves it behind; then the
+ * other parts, each row with its object and (given `syncAudience`, sharing.js) its share row, the audience /v/<id>
+ * obeys. The parts made private get new picture names once that commits.
  */
-async function syncPart(vodId, { visibility, title } = {}) {
-    const p = await db.get('SELECT recording_object_id, seq FROM media_recording_parts WHERE vod_id = ?', [Number(vodId)]);
-    if (!p) return;
-    if (visibility !== undefined) {
-        const vis = ['public', 'unlisted', 'private'].includes(visibility) ? visibility : 'private';   // an unknown word is private
-        const others = await db.all(`SELECT p.vod_id, v.visibility, v.is_public FROM media_recording_parts p LEFT JOIN vods v ON v.id = p.vod_id
-            WHERE p.recording_object_id = ? AND p.vod_id <> ?`, [p.recording_object_id, Number(vodId)]);
-        for (const o of others) {
-            await db.setVodVisibility(o.vod_id, vis);   // the row and its object together
-            // Made private: the part's pictures get new names (thumbnails/private-pictures.js).
-            if ((o.visibility || (Number(o.is_public) ? 'public' : 'private')) !== 'private') await require('../thumbnails/private-pictures').rename('vod', o.vod_id).catch((err) => console.warn('[Recordings] pictures not renamed:', err.message));
+async function syncPart(vodId, { visibility, title, syncAudience = null } = {}) {
+    const raw = db.getDb();
+    const outer = raw.inTransaction();
+    const locked = async (fn) => await raw.tx(async () => {
+        const p = await db.get('SELECT recording_object_id, seq FROM media_recording_parts WHERE vod_id = ?', [Number(vodId)]);
+        if (!p) return;
+        await db.get('SELECT object_id FROM media_recordings WHERE object_id = ? FOR UPDATE', [p.recording_object_id]);
+        const own = await db.get('SELECT visibility, is_public FROM vods WHERE id = ?', [Number(vodId)]);
+        const current = own ? (own.visibility || (Number(own.is_public) ? 'public' : 'private')) : 'private';
+        await fn(p, ['public', 'unlisted', 'private'].includes(current) ? current : 'private');
+        if (!outer) await require('../events').recordObjectChanges();
+    });
+    await locked(async (p, vis) => {
+        if (visibility !== undefined) await model.updateObject(p.recording_object_id, { visibility: vis });
+        if (title !== undefined && Number(p.seq) === 1) {
+            const obj = await model.getObject(p.recording_object_id);
+            await model.updateObject(p.recording_object_id, { metadata: { ...model.parseJson(obj.metadata, {}), title: baseTitle(title) } });
         }
-        await model.updateObject(p.recording_object_id, { visibility: vis });
+    });
+    if (visibility !== undefined) {
+        await locked(async (p, vis) => {
+            const others = await db.all(`SELECT p.vod_id, v.visibility, v.is_public FROM media_recording_parts p JOIN vods v ON v.id = p.vod_id
+                WHERE p.recording_object_id = ? AND p.vod_id <> ?`, [p.recording_object_id, Number(vodId)]);
+            const hidden = [];
+            for (const o of others) {
+                await db.setVodVisibility(o.vod_id, vis);   // the row and its object together
+                if (syncAudience) await syncAudience('vod', o.vod_id, vis);
+                if (vis === 'private' && (o.visibility || (Number(o.is_public) ? 'public' : 'private')) !== 'private') hidden.push(o.vod_id);
+            }
+            // Made private: the parts' pictures get new names (thumbnails/private-pictures.js), once this commits.
+            if (hidden.length) {
+                raw.afterCommit(async () => {
+                    for (const id of hidden) await require('../thumbnails/private-pictures').rename('vod', id).catch((err) => console.warn('[Recordings] pictures not renamed:', err.message));
+                });
+            }
+        });
     }
-    if (title !== undefined && Number(p.seq) === 1) {
-        const obj = await model.getObject(p.recording_object_id);
-        await model.updateObject(p.recording_object_id, { metadata: { ...model.parseJson(obj.metadata, {}), title: baseTitle(title) } });
-    }
+    if (!outer) require('../events').kick();
 }
 
 // ── Routes (/api/v1/:app/recordings) ──
