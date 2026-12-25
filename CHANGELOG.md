@@ -105,7 +105,7 @@
   the master playlist lists only the source, and the rung's own playlist URL is 404. 720p rows made before this
   change stay stored but unlisted until someone approves them. A failed rung leaves the source playing. `DELETE`
   withdraws an approval: the rung leaves the playlist at once, a queued job is refused when it runs, and the source
-  and stored rows stay. Migration `0052_rendition_grants`.
+  and stored rows stay. Migration `0059_rendition_grants`.
 
 - **Recordings cost less to send (2026-12-23).** The paid store hit its daily download cap and refused every read until
   midnight UTC. The cache on our own disk grows from 5 GB to 60 GB (it gives way below 40 GB free) and keeps a slice
