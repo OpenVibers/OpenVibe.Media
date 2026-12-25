@@ -137,6 +137,28 @@ async function projection(appId) {
 
 // ── Tiering ──────────────────────────────────────────────────
 
+/**
+ * How the VOD sweep offloads, and the uploads its last pass left waiting (plan card 75). mode: 'off' (the policy is off
+ * or B2 is not configured: nothing offloads), 'paused' (the B2 check failed: every pass is skipped, so what waits is not
+ * known), else from the last pass: 'critical' or 'pressure' (the disk drain), 'usual'; null before the first pass of
+ * this process. host: what the host's headroom answer made of the pass ('sooner' | 'wait'), when the sweep records one.
+ * Each waiting count is null when the pass did not record it, never 0.
+ */
+function offloadView(last, { enabled, b2, b2Healthy }) {
+    if (!enabled || !b2) return { mode: 'off', host: null, at: null, waiting: null };
+    if (!b2Healthy) return { mode: 'paused', host: null, at: (last && last.timestamp) || null, waiting: null };
+    if (!last) return null;
+    const count = (v) => (v === null || v === undefined || !Number.isFinite(Number(v)) ? null : Number(v));
+    const waiting = { back_off: count(last.skippedBackoff), rebuild: count(last.skippedWaiting), host: count(last.deferredOffloads) };
+    const known = Object.values(waiting).filter((v) => v !== null);
+    return {
+        mode: last.underPressure ? (last.critical ? 'critical' : 'pressure') : 'usual',
+        host: last.offloadMode === 'sooner' || last.offloadMode === 'wait' ? last.offloadMode : null,
+        at: last.timestamp || null,
+        waiting: { total: known.length ? known.reduce((a, b) => a + b, 0) : null, ...waiting },
+    };
+}
+
 async function tiering(appId, limit) {
     const vodStorage = require('../vod/vod-storage');
     const s = scoped(appId);
@@ -184,6 +206,7 @@ async function tiering(appId, limit) {
         clips: await providers('clips', false),
         objects,
         pending_offload: pendingOffload,
+        offload: offloadView(sweep.lastResult, { enabled: !!settings.enabled, b2: vodStorage.providerConfigured('b2'), b2Healthy: sweep.b2Healthy }),
         decisions_24h: decisions,
         recent_problems: problems,
         sweep: {

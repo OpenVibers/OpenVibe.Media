@@ -383,6 +383,27 @@ function storeCostsHtml(sc) {
     ]), { numeric: [1, 2] })}`;
 }
 
+/** The VOD sweep's offload mode and the uploads its last pass left waiting (ops.js offloadView), in plain words. */
+const OFFLOAD_MODE = { off: 'Off', paused: 'Paused', usual: 'Usual', pressure: 'Draining', critical: 'Draining, disk critical' };
+const OFFLOAD_HOST = { sooner: 'the host asks to move sooner', wait: 'the host asks to wait' };
+function offloadWords(o) {
+    if (!o) return { mode: 'No pass yet', why: 'the sweep has not run since Media started', waiting: 'Not known' };
+    const why = { off: 'offload is off or B2 is not configured', paused: 'B2 is not answering, so the sweep skips each pass', usual: 'the usual policy', pressure: 'the disk is over its limit', critical: 'the disk is nearly full' }[o.mode] || o.mode;
+    if (!o.waiting) return { mode: OFFLOAD_MODE[o.mode] || o.mode, why, waiting: o.mode === 'off' ? 'None' : 'Not known' };
+    const w = o.waiting;
+    const parts = [
+        w.back_off === null ? null : `${num(w.back_off)} after a failed upload`,
+        w.rebuild === null ? null : `${num(w.rebuild)} to be rebuilt for seeking first`,
+        w.host === null ? null : `${num(w.host)} for the host's headroom`,
+    ].filter(Boolean);
+    return {
+        mode: `${OFFLOAD_MODE[o.mode] || o.mode}${o.host ? ` (${OFFLOAD_HOST[o.host]})` : ''}`,
+        why: `${why}${o.host ? ` · ${OFFLOAD_HOST[o.host]}` : ''}${o.at ? ` · last pass ${fmtWhen(o.at)}` : ''}`,
+        waiting: w.total === null ? 'Not known' : num(w.total),
+        parts: parts.length ? parts.join(' · ') : 'not known',
+    };
+}
+
 function renderOps({ person, report, canRecompute, recomputed = null }) {
     const r = report;
     const opt = (v, label) => `<option value="${esc(v)}"${(r.scope === 'all' ? '' : r.scope) === v ? ' selected' : ''}>${esc(label)}</option>`;
@@ -390,6 +411,7 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     const card = (value, label) => `<div class="card"><b>${value}</b><span>${esc(label)}</span></div>`;
     const kv = (obj) => Object.entries(obj || {}).map(([k, v]) => `${esc(k.replace(/_/g, ' '))} ${num(v)}`).join(' · ') || 'none';
     const t = r.tiering;
+    const ow = offloadWords(t.offload);
     const no = t.native_objects || null;
     const rc = no && no.receipts_24h ? no.receipts_24h : null;
     const receipt = (x) => `${num(x.decided)} decided (dry run) · ${num(x.applied)} applied · ${num(x.held)} held · ${num(x.refused)} refused · ${num(x.failed)} failed · ${num(x.already)} already`;
@@ -409,6 +431,8 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     ${card(num(m.locations.missing_or_corrupt.length), 'missing or corrupt copies listed')}
     ${card(num(Object.values(projection.unprojected).reduce((a, b) => a + b, 0)), 'rows without an object')}
     ${card(num(t.pending_offload), 'VODs eligible to offload')}
+    ${card(esc(ow.mode), 'offload mode')}
+    ${card(esc(ow.waiting), 'uploads waiting')}
   </div>
 
   ${b2ReadsSection(r.b2_reads)}
@@ -478,6 +502,8 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
       <dt>Policy</dt><dd>offload ${t.policy.enabled ? 'on' : 'off'} (age ${esc(t.policy.min_age_days)} d, at most ${esc(t.policy.max_views_for_cold)} views, idle ${esc(t.policy.min_last_access_days)} d) · R2 ${t.policy.r2_enabled ? 'on' : 'off'}</dd>
       <dt>Sweep</dt><dd>${t.sweep.running ? 'running' : 'idle'}${t.sweep.stalled ? ` · <strong>stalled</strong> (${num(t.sweep.stalled_passes)} passes)` : ''}; last ${esc(fmtWhen(t.sweep.last_run_at) || 'not in this process')}${t.sweep.next_run_at ? `; next ${esc(fmtWhen(t.sweep.next_run_at))}` : ''}${t.sweep.last_result ? `; moved ${num(t.sweep.last_result.migrated)} to B2, ${num(t.sweep.last_result.promoted)} to R2, ${num(t.sweep.last_result.demoted)} back, ${num(t.sweep.last_result.errors)} errors` : ''}</dd>
       <dt>Eligible to offload</dt><dd>${num(t.pending_offload)} VODs</dd>
+      <dt>Offload mode</dt><dd>${esc(ow.mode)}: ${esc(ow.why)}</dd>
+      <dt>Uploads waiting</dt><dd>${esc(ow.waiting)}${ow.waiting === 'Not known' || ow.waiting === 'None' ? '' : `: ${esc(ow.parts)}`}</dd>
       <dt>R2 decisions, 24 h</dt><dd>promote: ${kv(t.decisions_24h.promote)} · demote: ${kv(t.decisions_24h.demote)}</dd>
     </dl>
     ${table('VODs by provider', ['Provider', 'VODs', 'Bytes'], Object.entries(t.vods).map(([p, v]) => [esc(p), num(v.count), esc(fmtBytes(v.bytes))]), { numeric: [1, 2] })}

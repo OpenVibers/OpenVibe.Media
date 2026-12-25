@@ -1306,6 +1306,8 @@ async function runSweep() {
             underPressure,
             critical,
             stillNeedsDrain,
+            // Uploads this pass left for a rebuild for seeking (moveToCold { deferred }); /me/ops shows them as waiting.
+            skippedWaiting,
             skippedBackoff,
             skippedHeld,
             quarantined,
@@ -1569,6 +1571,8 @@ function sweepInfo() {
         lastResult: sweepState.lastResult,
         stalled: sweepState.stalled,
         stalledPasses: sweepState.stalledPasses,
+        // false once the B2 check failed: runSweep then skips every pass ('B2 unhealthy') until it answers again
+        b2Healthy: providerHealthy.b2 !== false,
     };
 }
 

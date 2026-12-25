@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **The offload mode and the waiting uploads on `/me/ops` (2026-12-24, plan card 75).** Next to "VODs eligible to
+  offload", two cards show how the VOD sweep offloads (Usual, Draining, Draining with the disk critical, Paused while
+  B2 does not answer, Off) and how many uploads its last pass left waiting. Under Tiering they are split into uploads
+  waiting after a failed upload and uploads waiting to be rebuilt for seeking first. The sweep's result now keeps that
+  second count (`skippedWaiting`). It was only logged before. Before the first pass, while paused, or for a count a pass
+  did not record, the page says "not known", never 0. The JSON is `tiering.offload` in `/api/v2/me/ops` and
+  `/api/v1/:app/admin/storage/ops`. Nothing changes what the sweep does.
 - **No black card when the video has a picture (2026-12-24, the owner: clip 604 on openvibe.live/clips was pure
   black, while 16.6–18.4 s of it showed the scene).** When the frame the picture job picks is nearly black (mean under
   about 2 %), it now tries 16 moments spread over the item's whole length (a virtual clip's own window in its VOD) and
