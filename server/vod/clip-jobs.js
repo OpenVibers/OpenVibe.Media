@@ -148,7 +148,8 @@ async function _recutClip(clipId, { reason = 'recut', viaJob = false, job = null
     // Under a retention hold (its own or its source VOD's) the previous cut is kept: a hold keeps bytes, whatever the row says.
     const old = clip.file_path ? path.resolve(clip.file_path) : null;
     if (old && old !== path.resolve(cut.filePath) && path.dirname(old) === cutter.CLIPS_DIR) {
-        if (await objects().isHeldRow(clip)) console.warn(`[Clips] Clip ${clipId} is under a retention hold: its previous cut ${path.basename(old)} is kept`);
+        // The new cut is in already, so a hold that could not be read only keeps the previous one.
+        if (await objects().isHeldRow(clip).catch(() => true)) console.warn(`[Clips] Clip ${clipId} is (or may be) under a retention hold: its previous cut ${path.basename(old)} is kept`);
         else { try { fs.unlinkSync(old); } catch { /* already gone */ } }
     }
     console.log(`[Clips] Clip ${clipId} ${reason} OK from vod ${clip.vod_id} (${startTime.toFixed(1)}-${(startTime + cut.duration).toFixed(1)}s, attempt ${attempt})`);
