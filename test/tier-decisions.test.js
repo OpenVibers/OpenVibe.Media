@@ -249,6 +249,34 @@ const crypto = require('crypto');
             fs.existsSync(local81), fs.existsSync(local81 + '.download')], [false, true, true, 'r2', false, false], JSON.stringify(hh));
         assert.deepStrictEqual((await decisions(81)).map((x) => [x.action, x.outcome]), [['demote', 'refused']]);
         console.log('✅ a hold placed while a VOD is restored to local: refused as held, the R2 copy and the row kept, no local file left');
+        // The VOD lookup after the download is verified throws: the partial download goes, so a retry on a tight disk has
+        // the room (the startup cleanup only removes ones over an hour old).
+        const failKey = await addVod(82, { provider: 'r2', views: 3 });
+        const local82 = path.join(process.env.VOD_PATH, path.basename(failKey));
+        let failLookup = false;
+        onHead = async (key) => { if (key === failKey) failLookup = true; };
+        const realGet = db.get;
+        db.get = async (sql, params) => {
+            if (failLookup && /^SELECT \* FROM vods WHERE id = \?$/.test(sql) && Number(params[0]) === 82) {
+                failLookup = false;
+                assert.ok(fs.existsSync(local82 + '.download'), 'the lookup fails after the download is written');
+                throw new Error('test: the database went away');
+            }
+            return realGet.call(db, sql, params);
+        };
+        // Room for exactly one copy beside the warning reserve, less whatever partial download is on the disk.
+        const left = () => { try { return fs.statSync(local82 + '.download').size; } catch { return 0; } };
+        fs.promises.statfs = async () => ({ bsize: 1, bavail: storage.getSettings().recorderWarnGb * GB + bytes.length - left(), blocks: 400 * GB });
+        const f1 = await storage.moveToHot(82, { trigger: 'admin', reason: 'test' });
+        db.get = realGet;
+        assert.ok(!onHead && !failLookup, 'the restore downloaded and then looked the VOD up again');
+        assert.deepStrictEqual([f1.ok, f1.error, fs.existsSync(local82 + '.download'), fs.existsSync(local82), buckets['r2-bucket'].has(failKey),
+            (await db.get('SELECT storage_provider FROM vods WHERE id = 82')).storage_provider], [false, 'test: the database went away', false, false, true, 'r2'], JSON.stringify(f1));
+        // The retry, on the same disk.
+        const f2 = await storage.moveToHot(82, { trigger: 'admin', reason: 'test' });
+        fs.promises.statfs = realStatfs;
+        assert.deepStrictEqual([f2.ok, f2.noRoom, fs.existsSync(local82), fs.existsSync(local82 + '.download')], [true, undefined, true, false], JSON.stringify(f2));
+        console.log('✅ a VOD lookup that throws after the restore download: the partial file is removed, and the retry has its room');
 
         server.close();
         s3.close();

@@ -732,6 +732,8 @@ async function _moveToHot(vodId, { copies = null, trigger = null } = {}) {
     // below exists for (it HEADs every configured remote).
     if (!REMOTE_PROVIDERS.some((p) => providerConfigured(p))) return { ok: false, error: 'No remote provider configured' };
 
+    // The partial download, until it is renamed into place: any failure removes it, so a retry on a tight disk has its room.
+    let tmp = null;
     try {
         loadSdk();
         // Walk the router's ranked copies, then any other configured remote (the row's
@@ -756,7 +758,7 @@ async function _moveToHot(vodId, { copies = null, trigger = null } = {}) {
         const obj = await client.send(new S3.GetObjectCommand({ Bucket: PROVIDER_ENV[provider].bucket, Key: key }));
         // What the paid store is read for (admin storage page): the health job fetches a recording to rebuild it.
         const body = require('../placement/b2-reads').meter(provider, { health: 'rebuild', clip: 'clip' }[trigger] || 'move', obj.Body);
-        const tmp = local + '.download';
+        tmp = local + '.download';
         // A cloud stream can simply stop mid-file without ever erroring (seen at 7.1 of 8.9 GB),
         // which used to hang this promise — and everything queued behind it — forever. Watch the
         // file grow; no growth for STALL_MS, or blowing the overall budget, aborts the download.
@@ -789,6 +791,7 @@ async function _moveToHot(vodId, { copies = null, trigger = null } = {}) {
             return again ? { ok: false, held: true, error: 'VOD is under a retention hold' } : { ok: false, error: 'VOD not found' };
         }
         await fs.promises.rename(tmp, local);
+        tmp = null;
 
         // Restoring to local keeps the B2 canonical copy; drop any R2 copy.
         if (providerOf(vod) === 'r2' && providerConfigured('r2')) await deleteObject('r2', key);
@@ -796,6 +799,7 @@ async function _moveToHot(vodId, { copies = null, trigger = null } = {}) {
         console.log(`[VodStorage] VOD ${vodId} restored to local (${(head.size / 1048576).toFixed(1)} MB)`);
         return { ok: true, bytes: head.size };
     } catch (err) {
+        if (tmp) await tools().removeFile(tmp);
         console.error(`[VodStorage] Restore of VOD ${vodId} failed:`, err.message);
         return { ok: false, error: err.message };
     }
