@@ -8,6 +8,8 @@
  * and delegated paths, so an MCP caller is served exactly what the HTTP translation route
  * would serve them — no wider.
  */
+const { NO_TRACK } = require('../broadcasts/transcript-tool');
+
 const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const inputSchema = { type: 'object', additionalProperties: false, required: ['object_id', 'lang'], properties: {
@@ -40,7 +42,11 @@ function createTranscriptTranslationTool({ transcript } = {}) {
             return await transcript.translation(objectId, lang, principal, { authorization: context.authorization || null });
         } catch (err) {
             const status = err?.status === 404 ? 404 : err?.status === 400 ? 400 : 503;
-            throw toolError(status, status === 404 ? 'Media object not found'
+            // Only the service's own track-miss result (decided after it authorized this caller to the object and its
+            // current source plan, rechecked after the read) is a missing track, as in media.transcript.translate.
+            // Every other 404 (an absent id, a sandbox, private or hidden object, a denied source) is "Media object
+            // not found", so the answer never shows that an object the caller may not read exists.
+            throw toolError(status, status === 404 ? (err.trackMissing === true ? NO_TRACK : 'Media object not found')
                 : status === 400 ? 'Invalid tool arguments' : 'Verified broadcast data is unavailable');
         }
     }

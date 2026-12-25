@@ -331,16 +331,17 @@ async function cancel(id, { by = null, reason = null } = {}) {
 
 /**
  * Take the oldest due queued job of these types (or exactly `id`): running, attempts + 1, leased, with
- * a fresh lease_token. Returns the row (its lease_token is the holder's fence) or null.
+ * a fresh lease_token. Returns the row (its lease_token is the holder's fence) or null. `waitedS`: only a job
+ * queued at least that long ago (an approved proposal is queued when it was approved, decided_at, not when proposed).
  */
-async function claim(types, { leaseS = 120, id = null } = {}) {
+async function claim(types, { leaseS = 120, id = null, waitedS = 0 } = {}) {
     if (!id && !types.length) return null;
     let row = null;
     await db.getDb().tx(async () => {
         const next = id
             ? await db.get("SELECT id FROM media_jobs WHERE id = ? AND status = 'queued'", [id])
             : await db.get(`SELECT id FROM media_jobs WHERE status = 'queued' AND job_type IN (${types.map(() => '?').join(', ')})
-                        AND (run_after IS NULL OR run_after <= datetime('now')) ORDER BY id LIMIT 1`, types);
+                        AND (run_after IS NULL OR run_after <= datetime('now'))${waitedS > 0 ? ` AND COALESCE(decided_at, created_at) <= datetime('now', '-${Math.round(waitedS)} seconds')` : ''} ORDER BY id LIMIT 1`, types);
         if (!next) return;
         if (!await update(next.id, 'queued', `status = 'running', attempts = attempts + 1, started_at = COALESCE(started_at, ov_now()),
                                           lease_until = datetime('now', '+${Math.round(leaseS)} seconds'), run_after = NULL, lease_token = ?`, [newLeaseToken()])) return;
@@ -473,7 +474,7 @@ async function waitFor(id, timeoutMs = 60000) {
 // ── Reads ────────────────────────────────────────────────────
 
 /** Cursor list, newest first. filters: status, type, objectId, ownerUserId (acting user: own jobs + jobs on own objects). */
-async function list(appId, { status, type, objectId, cursor, limit = 50, actingUserId = null } = {}) {
+async function list(appId, { status, type, objectId, cursor, limit = 50, actingUserId = null, soundOwner = null } = {}) {
     const conds = ['j.app_id = ?'], params = [appId];
     if (cursor) { conds.push('j.id < ?'); params.push(String(cursor)); }
     if (status) { conds.push('j.status = ?'); params.push(String(status)); }
@@ -482,6 +483,14 @@ async function list(appId, { status, type, objectId, cursor, limit = 50, actingU
     if (actingUserId != null) {
         conds.push('(j.owner_user_id = ? OR EXISTS (SELECT 1 FROM media_objects o WHERE o.id = j.object_id AND o.owner_user_id = ?))');
         params.push(actingUserId, actingUserId);
+    }
+    // soundOwner ({ subject, userId }, a caller acting for a person): a sound's render jobs only of that person's sounds.
+    // A restore drill over a backup from before sounds has no media_sounds table (sounds/schema.js): no such job is shown.
+    if (soundOwner && !(await require('../sounds/schema').schema()).soundsTable) conds.push("j.job_type != 'sound.render'");
+    else if (soundOwner) {
+        conds.push(`(j.job_type != 'sound.render' OR EXISTS (SELECT 1 FROM media_sounds s WHERE s.app_id = j.app_id
+                      AND s.id = (j.params::jsonb ->> 'sound_id') AND (s.owner_subject = ? OR s.owner_user_id = ?)))`);
+        params.push(soundOwner.subject, soundOwner.userId == null ? null : String(soundOwner.userId));
     }
     const n = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 200);
     const rows = await db.all(`SELECT j.* FROM media_jobs j WHERE ${conds.join(' AND ')} ORDER BY j.id DESC LIMIT ?`, [...params, n + 1]);
@@ -503,7 +512,7 @@ async function prune({ days = 30, types = ['thumbnail.regenerate', 'object.hash'
 
 module.exports = {
     STATUSES, FINISHED, ACTIVE, MAX_ACTIVE_PER_TENANT, SYSTEM_APP, JobError, bus,
-    register, typeSpec, typeNames, typesInLane, requestHash, parseJson,
+    register, typeSpec, typeNames, typesInLane, requestHash, parseJson, canonical,
     get, getForApp, jobPublic, jobEvent, list, counts,
     enqueue, approve, cancel,
     claim, renew, saveCheckpoint, succeed, fail, markCancelled, recoverInterrupted, waitFor, prune, staleStats,

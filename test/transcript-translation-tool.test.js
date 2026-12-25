@@ -60,6 +60,26 @@ const doc = {
     await assert.rejects(
         failing(withStatus(404)).run({ object_id: OBJECT_ID, lang: 'es' }, { actor: OWNER }),
         (err) => err.status === 404 && err.mcpMessage === 'Media object not found');
+    // The twin of media.transcript.translate: only the service's own track-miss result (decided after it authorized
+    // the caller to the object and its source plan) is a missing track. A plain service 404 stays "Media object not
+    // found" even when the raw row is a ready object naming the caller as owner (a sandbox object, a denied source),
+    // so the answer never shows that an object the caller may not read exists.
+    {
+        const NO_TRACK = 'No translated captions are stored for this media in that language yet';
+        const trackMiss = Object.assign(withStatus(404), { trackMissing: true });
+        await assert.rejects(failing(trackMiss).run({ object_id: OBJECT_ID, lang: 'es' }, { actor: OWNER }),
+            (err) => err.status === 404 && err.mcpMessage === NO_TRACK,
+            'an authorized caller whose media has no stored track is told the track is missing, not the media');
+        const rawOwner = { getObject: async () => ({ id: OBJECT_ID, owner_subject: OWNER, lifecycle_status: 'ready' }) };
+        const refused = createTranscriptTranslationTool({
+            transcript: { translation: async () => { throw withStatus(404); } }, objects: rawOwner,
+        });
+        await assert.rejects(refused.run({ object_id: OBJECT_ID, lang: 'es' }, { actor: OWNER }),
+            (err) => err.status === 404 && err.mcpMessage === 'Media object not found',
+            'a service refusal is never reinterpreted through a raw owner lookup');
+        await assert.rejects(failing(Object.assign(withStatus(404), { trackMissing: 1 })).run({ object_id: OBJECT_ID, lang: 'es' }, { actor: OWNER }),
+            (err) => err.status === 404 && err.mcpMessage === 'Media object not found');
+    }
     await assert.rejects(
         failing(withStatus(400)).run({ object_id: OBJECT_ID, lang: 'es' }, { actor: OWNER }),
         (err) => err.status === 400 && err.mcpMessage === 'Invalid tool arguments');
