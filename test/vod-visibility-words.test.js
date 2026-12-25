@@ -130,6 +130,8 @@ const http = require('http');
         await db.run("INSERT INTO media_recordings (object_id, app_id, group_key) VALUES (?, 'games', 'vis-words')", [rec]);
         await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, 1, ?, 0, 0)', [rec, partA]);
         await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, 2, ?, 0, 0)', [rec, partB]);
+        // What applies is the changed part's own row, here one an older version stored with a word nobody knows.
+        await db.run("UPDATE vods SET visibility = 'people' WHERE id = ?", [partA]);
         await recordings.syncPart(partA, { visibility: 'people' });
         assert.strictEqual((await state('vod', partB)).row, 'private', 'the other part is private');
         assert.strictEqual((await model.getObject(rec)).visibility, 'private', 'and the recording object');
