@@ -251,7 +251,8 @@ router.delete('/vods/bulk', async (req, res) => {
                 // Delete media everywhere (local + B2 + R2) + sidecars/master
                 if (vod.file_path) {
                     freed += vod.file_size || 0;
-                    await vodStorage.deleteVodObjects(vod);
+                    // What happened to each stored copy, as the single delete reports it (DELETE /vods/:id `deletion`).
+                    result.deletion = await vodStorage.deleteVodObjects(vod);
                     tools.cleanupSeekableFile(vod.file_path);
                     try { if (vod.master_file_path && fs.existsSync(vod.master_file_path)) fs.unlinkSync(vod.master_file_path); } catch { /* */ }
                 }

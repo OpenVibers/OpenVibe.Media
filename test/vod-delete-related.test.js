@@ -61,6 +61,9 @@ const http = require('http');
     let r = await call('DELETE', '/api/v1/live/vods/1', { also_delete: ['clip:12', 'transcript'] });
     assert.strictEqual(r.status, 200, JSON.stringify(r.body));
     assert.strictEqual(r.body.message, 'VOD deleted');
+    // The answer also says what happened to each stored copy of the VOD (#799), as the delete without a list does.
+    assert.deepStrictEqual(r.body.deletion, { state: 'deleted', copies: [{ where: 'local', primary: true, result: 'deleted' }] });
+    assert.ok(!fs.existsSync(path.join(process.env.VOD_PATH, 'vod-1.webm')), "the VOD's own file is gone");
     assert.deepStrictEqual(r.body.related, { chosen: ['clip:12', 'transcript'], clips: [
         { id: 11, result: 'kept', transcript: 'removed' },
         { id: 12, result: 'deleted' },
@@ -80,7 +83,7 @@ const http = require('http');
     await insVod(2);
     await insClip(21, 2, { transcript: 't', overview: 'o' });
     r = await call('DELETE', '/api/v1/live/vods/2');
-    assert.deepStrictEqual([r.status, r.body], [200, { message: 'VOD deleted' }]);
+    assert.deepStrictEqual([r.status, r.body], [200, { message: 'VOD deleted', deletion: { state: 'deleted', copies: [{ where: 'local', primary: true, result: 'deleted' }] } }]);
     const c21 = await clip(21);
     assert.deepStrictEqual([c21.ai_transcript, c21.ai_overview], ['t', 'o']);
     console.log('✅ without a list nothing related is removed');
@@ -99,6 +102,7 @@ const http = require('http');
         assert.deepStrictEqual([r.status, r.body.code], [status, code], JSON.stringify(r.body));
         assert.ok(await vod(3) && await clip(31) && await clip(32) && await clip(21), `${code}: nothing deleted`);
         assert.strictEqual((await clip(31)).ai_transcript, 't');
+        assert.ok(fs.existsSync(path.join(process.env.VOD_PATH, 'vod-3.webm')), `${code}: the VOD keeps its file`);
     }
     console.log('✅ an unknown word, a clip of another VOD and pictures of a kept clip are refused before anything changes');
 
@@ -208,9 +212,18 @@ const http = require('http');
         assert.deepStrictEqual([r.status, r.body.code], [409, 'media.delete.related_changed']);
         assert.ok(await vod(10) && await clip(101) && await clip(102));
         assert.deepStrictEqual(stopped, [], 'the 409 changed nothing: the recording goes on');
+        assert.ok(fs.existsSync(path.join(process.env.VOD_PATH, 'vod-10.webm')), 'and the VOD keeps its file');
+        const master = path.join(process.env.VOD_PATH, 'vod-10.master.webm');
+        fs.writeFileSync(master, Buffer.alloc(8));
+        await db.run('UPDATE vods SET master_file_path = ? WHERE id = 10', [master]);
         r = await call('DELETE', '/api/v1/live/vods/10', { also_delete: ['clips'] });
         assert.strictEqual(r.status, 200, JSON.stringify(r.body));
         assert.deepStrictEqual(stopped, [10], 'the committed delete stops it');
+        assert.deepStrictEqual(r.body.deletion, { state: 'deleted', copies: [
+            { where: 'local', primary: true, result: 'deleted' },
+            { where: 'local', file: 'master', primary: false, result: 'deleted' },
+        ] }, 'the committed delete reports each stored copy, its master too');
+        assert.ok(!fs.existsSync(path.join(process.env.VOD_PATH, 'vod-10.webm')) && !fs.existsSync(master), 'and both files are gone');
     } finally { Object.assign(recorder, { isRecording, stopRecording }); }
     console.log('✅ a delete refused after the plan does not stop the recording; the one that commits does');
 

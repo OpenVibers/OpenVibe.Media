@@ -505,17 +505,52 @@ router.put('/:id', tenantAuth({ verb: 'write' }), async (req, res) => {
     }
 });
 
-/** Delete a VOD's media everywhere (local + B2 + R2); the remote part runs in the background. */
+/**
+ * Delete a VOD's media everywhere (local + B2 + R2). The remote part runs beside whatever the caller does next; it
+ * returns what to report (deletionOutcome below): the stored copies' promise and the local master's result.
+ */
 function _removeVodBytes(vod) {
-    if (!vod.file_path) return;
-    require('./vod-storage').deleteVodObjects(vod).catch((err) => {
+    let stored = null, master = null;
+    if (!vod.file_path) return { stored, master };
+    stored = require('./vod-storage').deleteVodObjects(vod).catch((err) => {
         console.warn(`[VOD] Object cleanup failed for VOD ${vod.id}:`, err.message);
+        return { state: 'incomplete', copies: [] };
     });
     tools.cleanupSeekableFile(vod.file_path);
-    try { if (vod.master_file_path && fs.existsSync(vod.master_file_path)) fs.unlinkSync(vod.master_file_path); } catch { /* */ }
+    if (vod.master_file_path && fs.existsSync(vod.master_file_path)) {
+        try { fs.unlinkSync(vod.master_file_path); } catch { /* reported below */ }
+        master = { where: 'local', file: 'master', primary: false, result: fs.existsSync(vod.master_file_path) ? 'failed' : 'deleted' };
+    }
+    return { stored, master };
 }
 
 // ── Delete ───────────────────────────────────────────────────
+// The delete waits this long for its stored copies before it answers; a slower remote is reported as in_progress.
+let DELETE_REPORT_WAIT_MS = 15_000;
+async function deletionOutcome(stored, master) {
+    let out = { state: 'nothing_stored', copies: [] };
+    if (stored) {
+        let timer;
+        const late = new Promise((r) => { timer = setTimeout(() => r({ state: 'in_progress', copies: [] }), DELETE_REPORT_WAIT_MS); });
+        out = await Promise.race([stored, late]).finally(() => clearTimeout(timer));
+    }
+    if (!master) return out;
+    const copies = [...out.copies, master];
+    const state = master.result === 'failed' && (out.state === 'deleted' || out.state === 'nothing_stored') ? 'incomplete' : out.state === 'nothing_stored' ? 'deleted' : out.state;
+    return { state, copies };
+}
+function deletionMessage({ state, copies }) {
+    const n = (result) => copies.filter((c) => c.result === result).length;
+    const copiesWord = (k) => `${k} stored ${k === 1 ? 'copy' : 'copies'}`;
+    if (state === 'retrying') return `VOD deleted; ${copiesWord(n('retrying'))} still being deleted (retrying)`;
+    if (state === 'in_progress') return 'VOD deleted; its stored copies are still being deleted';
+    if (state === 'held') return 'VOD deleted; its stored copies are kept under a retention hold';
+    const unconfigured = copies.filter((c) => c.reason === 'not_configured').map((c) => c.where);
+    if (state === 'incomplete' && unconfigured.length) return `VOD deleted; ${copiesWord(n('failed'))} not deleted (${unconfigured.join(', ')} ${unconfigured.length === 1 ? 'is' : 'are'} not configured here)`;
+    if (state === 'incomplete') return `VOD deleted; ${n('failed') ? copiesWord(n('failed')) : 'some stored copies'} not deleted yet (the daily clean-up removes them)`;
+    return 'VOD deleted';
+}
+
 router.delete('/:id', tenantAuth({ verb: 'delete' }), async (req, res) => {
     try {
         const vod = await _getVodForWrite(req, res);
@@ -534,21 +569,26 @@ router.delete('/:id', tenantAuth({ verb: 'delete' }), async (req, res) => {
         };
 
         if (plan) {
-            // A refusal below changes nothing, so the recording and its chunk uploads stop only once the delete committed.
+            // A refusal below changes nothing, so the recording and its chunk uploads stop, and the VOD's bytes go,
+            // only once the delete committed.
             const done = await related.apply(vod, asked.choice, plan);
             if (!done) return res.status(404).json({ error: 'VOD not found' });   // a delete that ran at the same time won
             if (done.held) return res.status(409).json({ error: 'A chosen item is under a retention hold', code: 'media.object.held' });
             if (done.changed) return res.status(409).json({ error: 'A clip was cut from this VOD just now: look again before deleting', code: 'media.delete.related_changed' });
             stopIngest();
-            _removeVodBytes(vod);
+            const bytes = _removeVodBytes(vod);
+            const deletion = await deletionOutcome(bytes.stored, bytes.master);
             const left = done.notDone ? `; ${done.notDone} chosen item${done.notDone === 1 ? '' : 's'} kept (see related)` : '';
-            return res.json({ message: `VOD deleted${left}`, related: done.related });
+            return res.json({ message: `${deletionMessage(deletion)}${left}`, deletion, related: done.related });
         }
 
+        // Delete media everywhere (local + B2 + R2). It runs beside the row delete, as before; the answer then says
+        // what really happened to each stored copy (plan 16) instead of a bare "VOD deleted".
         stopIngest();
-        _removeVodBytes(vod);
+        const { stored, master } = _removeVodBytes(vod);
         await db.run('DELETE FROM vods WHERE id = ?', [vod.id]);   // its object is marked deleted by the row-delete trigger, same statement
-        res.json({ message: 'VOD deleted' });
+        const deletion = await deletionOutcome(stored, master);
+        res.json({ message: deletionMessage(deletion), deletion });
     } catch (err) {
         console.error('[VOD] Delete error:', err.message);
         res.status(500).json({ error: 'Failed to delete VOD' });
@@ -556,5 +596,6 @@ router.delete('/:id', tenantAuth({ verb: 'delete' }), async (req, res) => {
 });
 
 router.activeChunkUploads = activeChunkUploads;
+router._setDeleteReportWait = (ms) => { DELETE_REPORT_WAIT_MS = ms; };
 router.activeChunkCount = chunkSessions.countActive;
 module.exports = router;
