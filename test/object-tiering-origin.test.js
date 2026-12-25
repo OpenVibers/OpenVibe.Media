@@ -36,7 +36,7 @@ const crypto = require('crypto');
     // The service migrates at boot and the SDK refuses two migrations with one number: main took 0054 to 0056.
     const numbers = fs.readdirSync(path.join(__dirname, '../migrations')).filter((f) => /^\d{4}_.*\.sql$/.test(f)).map((f) => f.slice(0, 4));
     assert.deepStrictEqual(numbers.filter((n, i) => numbers.indexOf(n) !== i), [], 'no two migrations share a number');
-    assert.ok(fs.existsSync(path.join(__dirname, '../migrations/0057_object_origin_hourly.sql')), 'the hourly origin reads are migration 0057');
+    assert.ok(fs.existsSync(path.join(__dirname, '../migrations/0059_object_origin_hourly.sql')), 'the hourly origin reads are migration 0059');
     // Run alone (node test/object-tiering-origin.test.js, no preload): a fresh migrated PGlite of its own, never data/pglite.
     if (!globalThis.__ovMediaTestDb) process.env.MEDIA_PGLITE_DIR = dir('pglite');
     const db = require('../server/db/database');

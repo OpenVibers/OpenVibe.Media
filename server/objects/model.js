@@ -139,20 +139,25 @@ async function isHeld(objectId) {
     return !!(await db.get(`SELECT ${db.heldSql('@id')} AS held`, { id: objectId })).held;
 }
 
+/** Deleting it would meet a hold: its own, or one of a live derivative's below it (db.heldTreeSql). */
+async function isHeldBelow(objectId) {
+    if (!objectId) return false;
+    return !!(await db.get(`SELECT ${db.heldTreeSql('@id')} AS held`, { id: objectId })).held;
+}
+
 /**
  * Hold check for an inherited row (vods/clips/files). A clip row also follows its source VOD's
  * hold before it has an object of its own; any other row with no object yet is not held.
+ * A lookup that fails throws: "could not check" is never "not held", so a delete or a move stops before it touches bytes.
  */
 async function isHeldRow(row) {
-    try {
-        if (!row) return false;
-        if (row.object_id && await isHeld(row.object_id)) return true;
-        if (row.vod_id != null) {
-            const vod = await db.get('SELECT object_id FROM vods WHERE id = ?', [row.vod_id]);
-            return !!(vod && vod.object_id && await isHeld(vod.object_id));
-        }
-        return false;
-    } catch { return false; }
+    if (!row) return false;
+    if (row.object_id && await isHeld(row.object_id)) return true;
+    if (row.vod_id != null) {
+        const vod = await db.get('SELECT object_id FROM vods WHERE id = ?', [row.vod_id]);
+        return !!(vod && vod.object_id && await isHeld(vod.object_id));
+    }
+    return false;
 }
 
 // ── Writes ───────────────────────────────────────────────────
@@ -922,7 +927,7 @@ async function objectPublic(obj, { locations = true } = {}) {
 module.exports = {
     KINDS, VISIBILITIES, LIFECYCLES, HOLD_KINDS, HeldError, AvatarInUseError,
     mimeFor, parseJson, legacyRef, parseLegacyRef, thumbFileFromUrl,
-    getObject, getObjectByLegacyRef, resolveObject, listLocations, listHolds, inheritedHolds, isHeld, isHeldRow, contentRevisionOf,
+    getObject, getObjectByLegacyRef, resolveObject, listLocations, listHolds, inheritedHolds, isHeld, isHeldBelow, isHeldRow, contentRevisionOf,
     avatarRef, avatarRefsForSubject, adoptAvatar, releaseAvatar,
     createObject, updateObject, upsertLocation, setLocationState, setRelationship, setVariant, getVariant,
     vodProjection, clipProjection, fileProjection, thumbnailProjection,
