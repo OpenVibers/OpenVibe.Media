@@ -315,6 +315,27 @@ const http = require('http');
             assert.strictEqual(failed.status, 500, 'a failed canonical lookup is not "nothing ongoing"');
         }
 
+        // A clip over a recording plays from the parts its window touches (recordings.windowRows), even while another
+        // part is not cut yet and the recording as a whole plays nothing. Deleting any part still stops it: the
+        // recording then names a part with no VOD, and no window over it plays.
+        const w1 = await vod(40, 'Saturday stream');
+        const w2 = await vod(41, 'Saturday stream (Part 2)');
+        await vod(42, 'Saturday stream (Part 3)');
+        await cut(w1.object);
+        await cut(w2.object);
+        await recordings.setParts('live', 'stream:80', [40, 41, 42]);
+        const rec2 = (await db.get('SELECT recording_object_id FROM media_recording_parts WHERE vod_id = 41')).recording_object_id;
+        await clip(18, { vod_id: 40, recording_object_id: rec2, user_id: 5, title: 'Within part 1', storage_provider: 'timeline', start_time: 1, end_time: 3, ...pub });
+        const clip18 = await model.getObject((await db.get('SELECT object_id FROM clips WHERE id = 18')).object_id);
+        const hls = require('../server/objects/hls');
+        assert.ok((await hls.timelineOf(clip18, { derive: false })).rows.some((r) => Number(r.seq) > 0), 'the clip plays now from part 1 alone');
+        p = await preview(41);
+        assert.deepStrictEqual([p.recording.plays_now, p.recording.stops_playing], [false, false], 'part 3 is not cut: the recording plays nothing whole');
+        assert.deepStrictEqual(p.clips.items.map((c) => [c.id, c.after, c.over_recording]), [[18, 'stops_playing', true]],
+            'a clip over the recording that plays from other parts still stops when this part goes');
+        assert.strictEqual((await call('DELETE', '/live/vods/41')).status, 200);
+        assert.ok(!(await hls.timelineOf(clip18, { derive: false, fresh: true })).rows.some((r) => Number(r.seq) > 0), 'and after the delete it plays nothing, as the preview said');
+
         // Who may ask: the same as who may delete. Another user's private VOD is missing; another app cannot name it.
         assert.strictEqual((await call('GET', '/live/vods/1/deletion-preview', { 'x-ov-user-id': '6' })).status, 404, 'someone else: as if missing');
         assert.strictEqual((await call('GET', '/games/vods/1/deletion-preview', { authorization: 'Bearer games-key' })).status, 404, 'another app');

@@ -41,7 +41,7 @@ function clipVisibleTo(clip, viewer) {
 
 /**
  * What happens to a clip when its source VOD goes. `gone` is the set of objects the delete takes from under it: the
- * VOD's own and, when the VOD is a part, its recording's (which then plays nothing).
+ * VOD's own and, when the VOD is a part, its recording's (no window over it plays once a part's VOD is gone).
  *   keeps_playing    its own bytes, or its own timeline rows (materialized), or a window over something else
  *   stops_playing    a virtual clip that plays now, over this VOD or its recording
  *   cannot_finish    still being cut, with no bytes of its own yet
@@ -238,7 +238,10 @@ async function previewOf(vod, { viewer = { app: true }, clipsLimit = MAX_CLIPS, 
     }
 
     const recording = await recordingOf(vod);
-    const gone = new Set([vod.object_id, recording && recording.stops_playing ? recording.id : null].filter(Boolean).map(String));
+    // A clip over the recording plays from the parts its window touches (recordings.windowRows), even while the
+    // recording as a whole plays nothing; with any part's VOD gone no window over it plays (recordings.windowPlan), so
+    // the recording goes from under every clip over it whether or not it plays whole now.
+    const gone = new Set([vod.object_id, recording ? recording.id : null].filter(Boolean).map(String));
 
     // Every clip that depends on this VOD (dependentClipsOf). Only the caller's own and what anyone may see are disclosed.
     const clipRows = (await dependentClipsOf(vod, recording ? recording.id : null)).filter((c) => clipVisibleTo(c, viewer));
