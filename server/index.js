@@ -536,6 +536,8 @@ const ready = (async () => {
         // Object model: purge native objects whose soft-delete retention has passed (held ones are kept).
         every(60 * 60 * 1000, async () => {
             try { const n = await require('./objects/model').purgeExpired(); if (n) console.log(`[Objects] Purged ${n} expired deleted object(s)`); } catch (err) { console.warn('[Objects] purge:', err.message); }
+            // A deleted account's media that a retention hold kept: erased once the hold is released (server/account-data.js).
+            try { const r = await require('./account-data').eraseReleased(); if (r.erased) console.log(`[AccountData] Erased ${r.erased} item(s) of deleted accounts after their hold, ${r.still_held} still held`); } catch (err) { console.warn('[AccountData] after-hold sweep:', err.message); }
             // A projected object (a deleted clip's/VOD's) whose durable timeline delete failed keeps its rows; retry them.
             try { const r = await require('./objects/timeline').sweepPendingRemovals(); if (r.objects) console.log(`[Objects] Timeline retry: ${r.removed} row(s) of ${r.objects} gone object(s) removed, ${r.pending} still pending`); } catch (err) { console.warn('[Objects] timeline retry:', err.message); }
             try {

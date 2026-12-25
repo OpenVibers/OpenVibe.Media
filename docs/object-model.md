@@ -502,6 +502,20 @@ or its row's `vod_id` when the clip has no object yet. One SQL rule (`database.j
 triggers and `model.isHeld()`. `GET /:id/holds` on a clip lists the VOD's holds under `inherited_holds`.
 A hold on a clip does not hold its VOD.
 
+**A deleted account's held media goes after the hold.** Account deletion keeps a held object and counts it
+(`retained.held_media`), and its record (`account_data_events.outcome`) lists it under `held`, with the owner it was
+found by when that was not a Network id, and its tenant: an app-local owner (`app:<app>:user:<id>`, a sound's render
+from before Network ids were resolved) or the Live user id while it had none yet. Every hour (`eraseReleased` in
+`server/account-data.js`, the objects sweep) each listed object whose holds are all released is erased the way the
+deletion would have erased it, as long as it is still the person's: their Network id (which the owner-subject job may
+have filled in since), or that same owner in the same tenant. The row goes before the bytes, so a hold placed in
+between keeps both. A failed erase keeps the object listed for the next sweep. What goes is added up in
+`after_hold`. A deletion recorded before this has only the count, not which objects: its first sweep takes up every
+object of the subject still there, found the way a deletion finds them (Network asked about app-local owners; a failed
+lookup waits for the next sweep), erases the released ones and lists the ones still held, so the count is never spent
+on another object. The list also keeps the tenant's user id of an object whose Network id the owner-subject job filled
+in, so rolling that backfill back does not make it someone else's.
+
 While any hold applies:
 
 - **No delete path works.**
