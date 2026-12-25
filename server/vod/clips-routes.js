@@ -2,6 +2,7 @@
  * OpenVibe.Media — Clips API routes (mounted at /api/v1/:app/clips)
  *
  * POST   /        { vod_id, start_s, end_s, title?, user_id? } → { id, status }
+ *                 Multipart `video` uploads a cut clip; a vod_id it names caps its visibility.
  *                 The cut runs in the background (works on the local file or a
  *                 presigned B2/R2 URL); clip.ready|clip.failed events are queued on
  *                 completion. Also accepts a live cut against a still-recording
@@ -360,9 +361,9 @@ async function _createRecordingClip(req, res, vod, startTime, endTime, body) {
     const byApp = req.authType === 'app';
     const first = await db.getVodById(rec.vod_id, req.appId) || vod;
     const recObj = await require('../objects/model').getObject(rec.id);
-    // Never more visible than the recording it plays, as on the VOD path above: its first part and its own object
-    // (a missing object counts as private).
-    const visibility = capVisibility(capVisibility(VALID_VIS.has(body.visibility) ? body.visibility : 'public', _sourceVisibility(first)), recObj && recObj.visibility);
+    // Never more visible than the recording it plays, as on the VOD path above: its first part, its own object and
+    // every other part (recordings.visibilityOf; a missing one counts as private).
+    const visibility = capVisibility(capVisibility(VALID_VIS.has(body.visibility) ? body.visibility : 'public', _sourceVisibility(first)), await recordings.visibilityOf(rec.id));
     const [startMs, endMs] = [Math.round(startTime * 1000), Math.round(endTime * 1000)];
     const rows = config.hls.enabled ? await recordings.windowRows(recObj, startMs, endMs, { derive: false }) : [];
     let recover = null;
@@ -499,8 +500,20 @@ async function _createUploadedClip(req, res) {
 
         const startTime = Number.parseFloat(body.start_s ?? body.start_time);
         const endTime = Number.parseFloat(body.end_s ?? body.end_time);
-        const visibility = VALID_VIS.has(body.visibility) ? body.visibility : 'public';
-        const vodId = body.vod_id != null ? parseInt(body.vod_id, 10) || null : null;
+        // A clip that names its VOD is never more visible than it, as on the cut paths above (the default, public,
+        // included). Looked up after the slow remux and probe, right before the write, so a VOD made private meanwhile
+        // counts. A VOD that isn't there, or someone else's private one for an acting user, answers as missing.
+        let visibility = VALID_VIS.has(body.visibility) ? body.visibility : 'public';
+        let vodId = null;
+        if (body.vod_id != null && String(body.vod_id).trim() !== '') {
+            vodId = /^\d+$/.test(String(body.vod_id).trim()) ? Number(String(body.vod_id).trim()) : 0;
+            const vod = vodId > 0 ? await db.getVodById(vodId, req.appId) : null;
+            if (!vod || (req.authType === 'user' && _isPrivate(vod) && !(vod.user_id != null && String(vod.user_id) === String(req.userId)))) {
+                tools.cleanupTempFile(clipPath);
+                return res.status(404).json({ error: 'VOD not found' });
+            }
+            visibility = capVisibility(visibility, _sourceVisibility(vod));
+        }
         const result = await db.createClip({
             app_id: req.appId,
             vod_id: vodId,
@@ -759,6 +772,8 @@ router.put('/:id', tenantAuth({ verb: 'write' }), async (req, res) => {
             return res.status(409).json({ error: 'UTC clips remain private' });
         }
         const { title, description, visibility, auto_generated: autoGen } = req.body || {};
+        // One of three words, refused before any field is written (an audience word or a typo is not a visibility).
+        if (visibility !== undefined && !VALID_VIS.has(visibility)) return res.status(400).json({ error: 'visibility must be public, unlisted or private', code: 'media.clip.invalid_visibility' });
         // L1: the creator sets the labels (a confirmed suggestion leaves `suggested`); labels never hide the clip.
         const nextLabels = req.body && req.body.labels !== undefined ? labels.parseLabels(req.body.labels) : undefined;
         if (nextLabels === null) return res.status(400).json({ error: 'labels must be a list of known labels' });
@@ -835,3 +850,4 @@ router.delete('/:id', tenantAuth({ verb: 'delete' }), async (req, res) => {
 module.exports = router;
 module.exports.clipPublic = clipPublic;
 module.exports.capVisibility = capVisibility;
+module.exports.sourceVisibility = _sourceVisibility;
