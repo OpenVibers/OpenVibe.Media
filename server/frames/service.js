@@ -108,6 +108,11 @@ function isFrameObject(obj) {
     return isVideoObject(obj) || isStillImage(obj);
 }
 
+// What may have sound peaks: a frame object, or a ready audio object (an uploaded file, attachment or asset).
+function isSoundObject(obj) {
+    return isFrameObject(obj) || (!!obj && obj.lifecycle_status === 'ready' && /^audio\//.test(String(obj.mime_type || '').toLowerCase()));
+}
+
 const removeTreeDefault = (dir) => fs.rm(dir, { recursive: true, force: true });
 
 function createFrameService({ database = db, objectAccess = access, deriveJobs = derive, config: cfg = config, maxDiskBytes = MAX_DISK_BYTES, maxDiskEntries = MAX_DISK_ENTRIES, stripBudgetMs = STRIP_BUDGET_MS, searchBudgetMs = SEARCH_BUDGET_MS, searchMaxMarkers = SEARCH_MAX_MARKERS, removeTree = removeTreeDefault } = {}) {
@@ -351,11 +356,24 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
     }
 
     async function authorize(objectId, principal) {
+        return authorizeAs(objectId, principal, isFrameObject, false);
+    }
+
+    // The frame rules for a sound (server/sounds/peaks.js): a ready audio object qualifies too, and a lookup that
+    // fails is unknown state (503), never "missing", so a waveform reader retries instead of dropping the sound.
+    async function authorizeSound(objectId, principal) {
+        return authorizeAs(objectId, principal, isSoundObject, true);
+    }
+
+    async function authorizeAs(objectId, principal, eligible, failedLookupUnavailable) {
         if (!OBJECT.test(String(objectId || ''))) throw notFound();
         const epoch = fences.get(String(objectId)) || 0;   // read before the row: a later removal retires this result
         let obj;
-        try { obj = await objectAccess.objectFor(objectId, principal); } catch { throw notFound(); }
-        if (!obj || !isFrameObject(obj) || await database.isSandboxTenant?.(obj.app_id)) throw notFound();
+        try { obj = await objectAccess.objectFor(objectId, principal); } catch (err) {
+            if (failedLookupUnavailable && !(err && err.status === 404)) throw frameError(503, 'sounds.unavailable', 'The sound could not be checked');
+            throw notFound();
+        }
+        if (!obj || !eligible(obj) || await database.isSandboxTenant?.(obj.app_id)) throw notFound();
         await sourcePolicy(obj, principal);
         // A row instance shared by two requests keeps the older (stricter) epoch.
         if (obj && typeof obj === 'object') fencedAt.set(obj, fencedAt.has(obj) ? Math.min(fencedAt.get(obj), epoch) : epoch);
@@ -1094,7 +1112,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return { checked: candidates.length, removed, failed };
     }
 
-    return { authorize, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset, frameStrip, frameSearch, sweepRemoved };
+    return { authorize, authorizeSound, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset, frameStrip, frameSearch, sweepRemoved };
 }
 
 module.exports = { createFrameService, normalizeFormat, LEAF, frameError, limits: { MAX_WORKERS, MAX_QUEUE, MAX_MEMORY_BYTES, MAX_DISK_BYTES, MAX_DISK_ENTRIES, STRIP_BUDGET_MS, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SEARCH_MAX_ATTEMPTS, SEARCH_MAX_MARKERS, SEARCH_BUDGET_MS } };

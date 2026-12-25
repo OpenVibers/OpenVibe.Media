@@ -83,7 +83,8 @@ router.post('/:kind/:id', tenantAuth({ verb: 'write', allowUser: true }), upload
             fs.writeFileSync(path.join(thumbService.THUMB_DIR, filename), buffer);
             const url = `/t/${filename}`;
             const table = kind === 'vod' ? 'vods' : 'clips';
-            await db.withObject(kind, numId, async () => await db.run(`UPDATE ${table} SET thumbnail_url = ? WHERE id = ?`, [url, numId]));   // row + objects together
+            // A chosen picture is not a frame of the video: no dark mark from an earlier judgement stays under it.
+            await db.withObject(kind, numId, async () => await db.run(`UPDATE ${table} SET thumbnail_url = ?, picture_dark = NULL WHERE id = ?`, [url, numId]));   // row + objects together
             return res.json({ url });
         }
 

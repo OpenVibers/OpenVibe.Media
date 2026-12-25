@@ -595,12 +595,16 @@ const crypto = require('crypto');
             AND NOT EXISTS (SELECT 1 FROM media_locations l WHERE l.object_id = o.id AND l.provider = 'r2' AND l.state = 'present')
             AND NOT EXISTS (SELECT 1 FROM apps a WHERE a.app_id = o.app_id AND a.env = 'sandbox')`, [Math.ceil(sz.promoteMinSizeMb * 1048576), Math.floor(sz.promoteMaxSizeMb * 1048576)])).n);
         const copies = Number((await db.get("SELECT COUNT(*) AS n FROM media_locations l JOIN media_objects o ON o.id = l.object_id WHERE l.provider = 'r2' AND o.legacy_ref IS NULL")).n);
+        // The sweep's oversize count (oversize_blocked) reads the objects over the bound the same way, a page at a time.
+        const oversized = Number((await db.get(`SELECT COUNT(*) AS n FROM media_objects o WHERE o.legacy_ref IS NULL AND o.lifecycle_status = 'ready' AND o.size_bytes > ?
+            AND NOT EXISTS (SELECT 1 FROM media_locations l WHERE l.object_id = o.id AND l.provider = 'r2' AND l.state = 'present')
+            AND NOT EXISTS (SELECT 1 FROM apps a WHERE a.app_id = o.app_id AND a.env = 'sandbox')`, [Math.floor(sz.promoteMaxSizeMb * 1048576)])).n);
         console.warn = (...a) => { sweepWarns.push(a.join(' ')); };
         s = await tiering.runSweep();
         console.warn = warn0;
         assert.deepStrictEqual([s.demand_source, s.demand_fallback], ['valkey', undefined], JSON.stringify(s));
         assert.ok(scanned > 1000, `the scan spans several pages (${scanned} objects)`);
-        assert.strictEqual(mgets.length, Math.ceil(copies / 500) + Math.ceil(scanned / 500), `one MGET per page, never one per object: ${mgets}`);
+        assert.strictEqual(mgets.length, Math.ceil(copies / 500) + Math.ceil(scanned / 500) + Math.ceil(oversized / 500), `one MGET per page, never one per object: ${mgets}`);
         assert.ok(mgets.every((n) => n <= 500 * demand.WINDOW_BUCKETS), 'a page reads its objects\' hour of buckets in one MGET');
         assert.ok(!sweepWarns.some((w) => /PostgreSQL counts/.test(w)), sweepWarns.join('\n'));
         assert.ok(await r2Row(hotVid.id), 'hot in Valkey: promoted');
