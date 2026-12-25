@@ -14,6 +14,7 @@
  *   get(appId, objectId) / byKey(appId, key)        a recording with its parts
  *   rowsOf(obj)                                     the joined source rows of a recording object ([] when a part has
  *                                                    no timeline yet: a recording plays whole or not at all)
+ *   windowRows(obj, startMs, endMs)                 a clip's window of it: needs only the parts the window touches
  *   summaries(vodIds)                               the `recording` field of many VODs in one query (list answers)
  *   syncPart(vodId, { visibility, title })          a part's visibility is every part's and the recording's; the first
  *                                                    part's title is the recording's
@@ -166,6 +167,48 @@ async function joinedRows(obj, derive) {
         return [];
     }
     return timeline.joinRows(rows);
+}
+
+/**
+ * The parts a window [startMs, endMs) of recording time touches, at their place (present()'s lengths): { rows, lengths,
+ * missing } with `rows` each touched part's source rows (null for a part outside the window) and `missing` the touched
+ * parts with no media row yet ({ vod_id, object_id }). Null when obj is not a recording of two or more stored parts.
+ */
+async function windowPlan(obj, startMs, endMs) {
+    if (!isRecording(obj)) return null;
+    const timeline = require('../objects/timeline');
+    const parts = await partsOf(obj.id);
+    if (parts.length < 2 || parts.some((p) => !p.object_id)) return null;
+    const lengths = await partLengths(parts);
+    const rows = [], missing = [];
+    let at = 0;
+    for (const [i, p] of parts.entries()) {
+        const touched = at < endMs && at + lengths[i] > startMs;
+        at += lengths[i];
+        if (!touched) { rows.push(null); continue; }
+        const r = await timeline.list(p.object_id, timeline.SOURCE);
+        if (!r.some((x) => Number(x.seq) > 0)) missing.push({ vod_id: Number(p.vod_id), object_id: p.object_id });
+        rows.push(r);
+    }
+    return { rows, lengths, missing };
+}
+
+/**
+ * The rows of a window of recording time (a clip over a recording): the whole join's window when every part plays,
+ * else the join of only the parts the window touches, so a clip never waits for a part outside it. [] while a touched
+ * part has no timeline; with `derive` that part (and only it) is queued for its cut.
+ */
+async function windowRows(obj, startMs, endMs, { derive = true } = {}) {
+    const timeline = require('../objects/timeline');
+    const whole = await rowsOf(obj, { derive: false });
+    if (whole.length) return timeline.clipRows(whole, startMs, endMs);
+    const plan = await windowPlan(obj, startMs, endMs);
+    if (!plan) return [];
+    if (plan.missing.length) {
+        if (derive) for (const p of plan.missing) await require('../objects/hls').queueCmafOnce(obj.app_id, p.object_id);
+        return [];
+    }
+    return timeline.clipRows(timeline.joinRows(plan.rows, { lengths: plan.lengths }), startMs, endMs);
 }
 
 /** The title a recording shows: the first part's, without a " (Part 1)" the app may have added. */
@@ -403,4 +446,4 @@ router.post('/:key/close', tenantAuth({ verb: 'write' }), async (req, res) => {
     } catch (err) { return fail(res, err); }
 });
 
-module.exports = { isRecording, attachTimelineVod, setParts, close, get, byKey, forVod, summaries, rowsOf, syncPart, visibilityOf, present, baseTitle, router };
+module.exports = { isRecording, attachTimelineVod, setParts, close, get, byKey, forVod, summaries, rowsOf, windowPlan, windowRows, syncPart, visibilityOf, present, baseTitle, router };
