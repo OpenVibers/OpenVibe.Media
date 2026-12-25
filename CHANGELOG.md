@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Each user's identical file upload is their own (2026-12-24).** Two users of one app who uploaded the same bytes
+  under the same file name shared one file: the second got the first one's row back (`deduplicated: true`), could not
+  delete it, and lost it when the first user deleted theirs. A file uploaded for a user now has a tag of the app and
+  the user in its key (`<sha256[0:12]>-<owner tag>-<name>`), so each user gets their own row and `/f/<key>`; the same
+  user's repeat upload, also two at once, still answers `deduplicated: true` with their one file. A file stored before
+  this keeps its key and is found again by its own owner only; another owner's file under a key answers **409**, never
+  as the caller's.
 - **A thumbnail job checks the stored bytes, and remembers when it gives up (2026-12-24).** The too-small check for a
   B2 or R2 copy now uses the store's HEAD of the copy it chose, not the size the row recorded. That size was missing on
   some rows (a 526-byte copy went to ffmpeg every few hours) and out of date on others (a replaced full copy was rated
