@@ -8,13 +8,21 @@
  *   network.account.export_requested  Media's part (POST /internal/account-exports/:id/parts with a service token):
  *                                     objects.json (every media object the subject owns, with its public URL while
  *                                     it has one), vods.json and clips.json (their rows, stream keys and storage keys
- *                                     left out). The bytes are downloaded from the URLs.
+ *                                     left out), sounds.json (the sounds the subject made, each with every
+ *                                     version's recipe). The bytes are downloaded from the URLs.
  *   network.account.deleted           what the subject (and the accounts merged into it) own goes:
  *                                     - native objects are soft-deleted; their bytes are purged after the retention
  *                                       days, as for any deletion;
  *                                     - VODs, clips and files are removed like their delete routes do (the bytes
  *                                       everywhere, the row, and the object through the row-delete trigger);
- *                                     - the thumbnails of those VODs and clips are marked deleted.
+ *                                     - the thumbnails of those VODs and clips are marked deleted;
+ *                                     - the sounds the subject made go with their renders, versions and moments,
+ *                                       and the ledger of what they encoded.
+ *                                     - other people's sounds over their objects no longer name them as the
+ *                                       source's owner.
+ *                                     Sounds (and their renders) the release before stored for an app's user under
+ *                                     the app-local owner app:<app>:user:<id> are the subject's too when Network maps
+ *                                     that id to the subject (ownersOf): exported and erased with the rest.
  *                                     Media under a retention hold (ADR-006) is kept and counted.
  *                                     Media then confirms with counts (POST /internal/account-deletions/:id/confirmations).
  */
@@ -30,12 +38,48 @@ const SECRET_COL = /(^|_)(token|secret|hash|password|key|keys|stream_key|storage
 const ROW_LIMIT = 5000;
 
 
+/** Network's identity.subject.resolve (server/objects/owner-subject.js), made once: (system, ids) → Map<id, usr_… | null>. */
+let resolver = null;
+const networkResolve = (system, list) => (resolver || (resolver = require('./objects/owner-subject').createResolver())).resolve(system, list);
+
+/**
+ * Everyone a person's sounds and renders are stored under: their subjects, and each app-local owner (app:<app>:user:<id>)
+ * the release before stored an app's user's sounds and renders under, when Network maps that id to one of the subjects
+ * (docs/sounds.md: it did not resolve the Network subject yet). Network is asked only when such owners exist; a lookup
+ * that fails throws, so the export or deletion is redelivered, never answered without them.
+ */
+async function ownersOf(db, subjects, resolve = networkResolve) {
+    const { SOURCE_SYSTEMS } = require('./objects/owner-subject');
+    const rows = await db.prepare(`SELECT owner_subject FROM media_sounds WHERE owner_subject LIKE 'app:%:user:%'
+        UNION SELECT owner_subject FROM media_sound_renders WHERE owner_subject LIKE 'app:%:user:%'
+        UNION SELECT owner_subject FROM media_sound_encodes WHERE owner_subject LIKE 'app:%:user:%'
+        UNION SELECT owner_subject FROM media_objects WHERE owner_subject LIKE 'app:%:user:%'`).all();
+    const bySystem = new Map();
+    for (const { owner_subject: owner } of rows) {
+        const m = /^app:([^:]+):user:([^:]+)$/.exec(String(owner));
+        if (!m || !Object.prototype.hasOwnProperty.call(SOURCE_SYSTEMS, m[1])) continue;
+        const system = SOURCE_SYSTEMS[m[1]];
+        if (!bySystem.has(system)) bySystem.set(system, new Map());
+        const ids = bySystem.get(system);
+        if (!ids.has(m[2])) ids.set(m[2], []);
+        ids.get(m[2]).push(owner);
+    }
+    const wanted = new Set(subjects);
+    const owners = new Set(subjects);
+    for (const [system, ids] of bySystem) {
+        const got = await resolve(system, [...ids.keys()]);
+        for (const [id, local] of ids) if (wanted.has(got.get(id))) for (const o of local) owners.add(o);
+    }
+    return [...owners];
+}
+
 const clean = (row) => { const o = {}; for (const [k, v] of Object.entries(row)) if (!SECRET_COL.test(k)) o[k] = v; return o; };
 const inList = (xs) => `(${xs.map(() => '?').join(',')})`;
 
-async function exportPart(db, subjects) {
+async function exportPart(db, subjects, { resolve } = {}) {
     const model = require('./objects/model');
-    const objs = await db.prepare(`SELECT * FROM media_objects WHERE owner_subject IN ${inList(subjects)} AND lifecycle_status != 'deleted' ORDER BY created_at DESC LIMIT ${ROW_LIMIT}`).all(...subjects);
+    const owners = await ownersOf(db, subjects, resolve);
+    const objs = await db.prepare(`SELECT * FROM media_objects WHERE owner_subject IN ${inList(owners)} AND lifecycle_status != 'deleted' ORDER BY created_at DESC LIMIT ${ROW_LIMIT}`).all(...owners);
     const objects = (await Promise.all(objs.map(async (o) => {
         const p = await model.objectPublic(o, { locations: false });
         return { id: p.id, kind: p.kind, visibility: p.visibility, lifecycle_status: p.lifecycle_status, mime_type: p.mime_type, size_bytes: p.size_bytes,
@@ -61,12 +105,23 @@ async function exportPart(db, subjects) {
         FROM share_members m JOIN shares s ON s.service=m.service AND s.kind=m.kind AND s.resource_id=m.resource_id
         WHERE m.subject->>'id' IN ${inList(subjects)} ORDER BY m.added_at DESC LIMIT ${ROW_LIMIT}`).all(...subjects);
     if (memberships.length) files.push({ name: 'shared_with_me.json', content: memberships });
-    return { files, truncated: objs.length >= ROW_LIMIT ? ['objects.json'] : [], note: 'Download each file from its public_url; private ones from openvibe.media while signed in.' };
+    // The sounds the person made (docs/sounds.md), with every version's recipe; not one they deleted for good.
+    const sounds = await db.prepare(`SELECT id, app_id, title, visibility, status, head_version, parent_sound_id, allow_remix, created_at, updated_at
+        FROM media_sounds WHERE owner_subject IN ${inList(owners)} AND NOT (status = 'deleted' AND deleted_by = 'owner')
+        ORDER BY created_at DESC LIMIT ${ROW_LIMIT}`).all(...owners);
+    for (const snd of sounds) {
+        snd.versions = (await db.prepare('SELECT version, body, created_at FROM media_sound_versions WHERE sound_id = ? ORDER BY version DESC').all(snd.id))
+            .map((v) => ({ version: v.version, recipe: typeof v.body === 'string' ? JSON.parse(v.body) : v.body, created_at: v.created_at }));
+    }
+    if (sounds.length) files.push({ name: 'sounds.json', content: sounds });
+    return { files, truncated: [...(objs.length >= ROW_LIMIT ? ['objects.json'] : []), ...(sounds.length >= ROW_LIMIT ? ['sounds.json'] : [])], note: 'Download each file from its public_url; private ones from openvibe.media while signed in.' };
 }
 
 /** Erase what the subjects own → { erased, retained }. Each object in its own step: a hold stops only that one. */
-async function erase(db, subjects) {
+async function erase(db, subjects, { resolve } = {}) {
     const model = require('./objects/model');
+    // Asked before anything is erased: a failed lookup erases nothing and the deletion is redelivered.
+    const owners = await ownersOf(db, subjects, resolve);
     // The account is gone, so no profile points at its pictures any more: release the avatar references first, or
     // the in-use guard (model.softDelete) would keep the person's own avatar forever.
     for (const s of subjects) await model.releaseAvatar({ subject: s });
@@ -80,7 +135,27 @@ async function erase(db, subjects) {
         try { fs.rmSync(path.join(path.resolve(config.attachments.path), a.id), { recursive: true, force: true }); } catch { /* gone */ }
         bump(erased, 'attachments');
     }
-    const objs = await db.prepare(`SELECT * FROM media_objects WHERE owner_subject IN ${inList(subjects)} AND lifecycle_status != 'deleted' ORDER BY (kind = 'thumbnail'), created_at`).all(...subjects);
+    // The sounds the person made: their renders go as a deleted sound's do (a held render stays, and is counted with
+    // the objects below), then the sound with its versions and moments. Sounds by others that quote the person's
+    // objects are theirs: deleting those objects below marks them deleted (trigger 0055).
+    const sounds = await db.prepare(`SELECT * FROM media_sounds WHERE owner_subject IN ${inList(owners)}`).all(...owners);
+    if (sounds.length) {
+        const { dropRenders } = require('./sounds/routes');
+        for (const snd of sounds) {
+            // Stopped first, so no read or render in flight makes it again.
+            await db.prepare("UPDATE media_sounds SET status = 'deleted', deleted_by = 'owner', deleted_at = COALESCE(deleted_at, ov_now()), updated_at = ov_now() WHERE id = ?").run(snd.id);
+            await dropRenders(snd);
+            await db.tx(async () => {
+                await db.prepare('DELETE FROM media_sound_inputs WHERE sound_id = ?').run(snd.id);
+                await db.prepare('DELETE FROM media_sound_versions WHERE sound_id = ?').run(snd.id);
+                await db.prepare('DELETE FROM media_sounds WHERE id = ?').run(snd.id);
+            });
+            bump(erased, 'sounds');
+        }
+    }
+    await db.prepare(`DELETE FROM media_sound_renders WHERE owner_subject IN ${inList(owners)}`).run(...owners);
+    await db.prepare(`DELETE FROM media_sound_encodes WHERE owner_subject IN ${inList(owners)}`).run(...owners);
+    const objs = await db.prepare(`SELECT * FROM media_objects WHERE owner_subject IN ${inList(owners)} AND lifecycle_status != 'deleted' ORDER BY (kind = 'thumbnail'), created_at`).all(...owners);
     for (const o of objs) {
         if (await model.isHeld(o.id)) { bump(retained, 'held_media'); continue; }
         try {
@@ -131,6 +206,9 @@ async function erase(db, subjects) {
     } catch (e) {
         if ((e?.cause?.code || e?.code) !== '42P01') throw e;
     }
+    // Other people's sounds over the person's media no longer name the person as the source's owner (those sounds were
+    // marked deleted with their source, trigger 0055).
+    await db.prepare(`UPDATE media_sound_inputs SET source_owner_subject = NULL WHERE source_owner_subject IN ${inList(subjects)}`).run(...subjects);
     // The recording's share.v1 row goes with the recording: ownership, memberships, requests and transfers.
     // share_log is the append-only audit trail and stays (ids only, no titles or content).
     for (const subject of subjects) {
@@ -161,7 +239,7 @@ async function networkCall(path, body) {
 }
 
 /** One envelope → 'exported' | 'erased' | 'confirmed' | 'closed' | 'unchanged' | 'ignored:<why>'; throws to be redelivered. */
-async function apply(ev, { db = require('./db/database').getDb(), send = networkCall } = {}) {
+async function apply(ev, { db = require('./db/database').getDb(), send = networkCall, resolve = networkResolve } = {}) {
     if (!ev || !TOPICS.includes(ev.event_type)) return 'ignored:type';
     if (ev.source !== 'network') return 'ignored:source';
     const p = ev.payload && typeof ev.payload === 'object' ? ev.payload : {};
@@ -169,7 +247,7 @@ async function apply(ev, { db = require('./db/database').getDb(), send = network
         if (!EXPORT_RE.test(String(p.export_id || '')) || !SUBJECT_RE.test(String(p.subject || ''))) return 'ignored:payload';
         const seen = await db.prepare('SELECT sent_at FROM account_data_events WHERE id = ?').get(p.export_id);
         if (seen && seen.sent_at) return 'unchanged';
-        const part = await exportPart(db, [p.subject]);
+        const part = await exportPart(db, [p.subject], { resolve });
         const res = await send(`/internal/account-exports/${p.export_id}/parts`, { subject: p.subject, ...part });
         const outcome = res.ok ? 'exported' : (res.status === 409 || res.status === 404 ? 'closed' : null);
         if (!outcome) throw new Error(`export part refused: ${res.status}`);
@@ -185,13 +263,13 @@ async function apply(ev, { db = require('./db/database').getDb(), send = network
         const subjects = [p.subject, ...(Array.isArray(p.aliases) ? p.aliases.filter((s) => SUBJECT_RE.test(String(s))) : [])];
         const sources = require('./broadcasts/private-source');
         const initiallyRevoked = new Set(await sources.revokeSubjectParts(db, subjects));
-        const counts = await erase(db, subjects);
+        const counts = await erase(db, subjects, { resolve });
         // Freeze any dedicated admission that won a race before the
         // generic tombstone. No legacy handler can confirm its private
         // bytes gone. Revoke before retrying any late canonical tombstone.
         const pending = await sources.revokeSubjectParts(db, subjects);
         if (pending.length) {
-            if (pending.some((id) => !initiallyRevoked.has(id))) await erase(db, subjects);
+            if (pending.some((id) => !initiallyRevoked.has(id))) await erase(db, subjects, { resolve });
             throw Error('Dedicated recorder erasure is pending');
         }
         await db.prepare('INSERT INTO account_data_events (id, kind, subject, outcome) VALUES (?, ?, ?, ?)').run(p.deletion_id, 'deletion', p.subject, JSON.stringify(counts));
@@ -207,4 +285,4 @@ async function apply(ev, { db = require('./db/database').getDb(), send = network
     return result;
 }
 
-module.exports = { apply, exportPart, erase, TOPICS };
+module.exports = { apply, exportPart, erase, ownersOf, TOPICS };

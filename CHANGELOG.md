@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- **No black card when the video has a picture (2026-12-24, the owner: clip 604 on openvibe.live/clips was pure
+  black, while 16.6–18.4 s of it showed the scene).** When the frame the picture job picks is nearly black (mean under
+  about 2 %), it now tries 16 moments spread over the item's whole length (a virtual clip's own window in its VOD) and
+  keeps the brightest. A clip took one frame at 0.5 s before, so it never tried another. A video black all the way keeps
+  its frame and is marked `picture_dark: true` in the VOD and clip answers (migration `0054`; older rows read false). A
+  dark night scene is not searched or marked, and a recording still live is never searched. A one-time pass
+  (`MEDIA_THUMBNAIL_DARK_REDO`, off by default) redoes the black pictures of the last 30 days, one job at a time, each
+  item once, then stops. A made picture is written only while the row still names the picture it replaces, so one the
+  owner uploads during the search, or before a queued redo runs, stays; and `picture_dark` is said only while the
+  picture is still the judged black frame (a picture the previous release writes does not clear the mark). Among the first seek points the brightest frame that
+  decoded is kept, not the first (a night frame at 6 s of a black 24 s VOD was dropped for the black 3 s one); the redo
+  is not done while another job has one of its items (that job may fail); and a jobs API call that names the item by
+  `params` alone is checked against the item's own object, so a user cannot replace another user's card.
+- **What is read from the paid store, by purpose (2026-12-23).** B2's daily download cap was reached on 12-23 and
+  nobody could say from what: only reads through the shield were logged. Media now counts every read it makes of B2
+  itself, by the bytes that came through the read's stream as they arrive, per UTC day and purpose
+  (`media_b2_read_days`, migration `0052`): moves between stores, restores to the disk for a rebuild or a clip, copy
+  checks, the shield's cache refresh, S3 reads and copies Media fetches to pass on, packed playback read through Media,
+  packing, previews and the R2 eviction drill (which waits for both of its copy checks, writes its counts before it
+  exits, and keeps them in `<dataDir>/b2-reads/` when that write fails, for the service to add once: migration `0053`). `GET
+  /api/v1/:app/admin/storage/b2-reads` and `/me/ops` show today against the cap (`b2DailyReadCapGb`, 200 GB), by
+  purpose, and the last 14 days. Viewers and crawlers through the shield and presigned reads by ffmpeg are not counted
+  yet, and the page says so. Nothing pauses yet.
 - **What each store costs a month (2026-12-23, the owner: use our own disk before paying a store).** `/me/ops`
   (Tiering) and `GET /api/v1/:app/admin/storage/tiers` (`storeCosts`, service-wide) show each store's storage bill for
   the copies the database records (our server, R2, B2), the total, and what every item would cost in one store only

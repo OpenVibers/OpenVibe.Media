@@ -305,7 +305,7 @@ async function rowBuffer(row, ctx) {
             if (res.status !== 206) return refuse();
             if (Number(res.headers.get('content-length')) !== length) return refuse();
         } else if (!res.ok) return refuse();
-        const b = Buffer.from(await res.arrayBuffer());
+        const b = await require('../placement/b2-reads').readResponse(row.durable_provider, 'preview', res);
         if (b.length === length && crypto.createHash('sha256').update(b).digest('hex') === row.sha256) return b;
     }
     return null;

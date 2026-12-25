@@ -478,7 +478,7 @@ async function waitFor(id, timeoutMs = 60000) {
 // ── Reads ────────────────────────────────────────────────────
 
 /** Cursor list, newest first. filters: status, type, objectId, ownerUserId (acting user: own jobs + jobs on own objects). */
-async function list(appId, { status, type, objectId, cursor, limit = 50, actingUserId = null } = {}) {
+async function list(appId, { status, type, objectId, cursor, limit = 50, actingUserId = null, soundOwner = null } = {}) {
     const conds = ['j.app_id = ?'], params = [appId];
     if (cursor) { conds.push('j.id < ?'); params.push(String(cursor)); }
     if (status) { conds.push('j.status = ?'); params.push(String(status)); }
@@ -487,6 +487,14 @@ async function list(appId, { status, type, objectId, cursor, limit = 50, actingU
     if (actingUserId != null) {
         conds.push('(j.owner_user_id = ? OR EXISTS (SELECT 1 FROM media_objects o WHERE o.id = j.object_id AND o.owner_user_id = ?))');
         params.push(actingUserId, actingUserId);
+    }
+    // soundOwner ({ subject, userId }, a caller acting for a person): a sound's render jobs only of that person's sounds.
+    // A restore drill over a backup from before sounds has no media_sounds table (sounds/schema.js): no such job is shown.
+    if (soundOwner && !(await require('../sounds/schema').schema()).soundsTable) conds.push("j.job_type != 'sound.render'");
+    else if (soundOwner) {
+        conds.push(`(j.job_type != 'sound.render' OR EXISTS (SELECT 1 FROM media_sounds s WHERE s.app_id = j.app_id
+                      AND s.id = (j.params::jsonb ->> 'sound_id') AND (s.owner_subject = ? OR s.owner_user_id = ?)))`);
+        params.push(soundOwner.subject, soundOwner.userId == null ? null : String(soundOwner.userId));
     }
     const n = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 200);
     const rows = await db.all(`SELECT j.* FROM media_jobs j WHERE ${conds.join(' AND ')} ORDER BY j.id DESC LIMIT ?`, [...params, n + 1]);
@@ -508,7 +516,7 @@ async function prune({ days = 30, types = ['thumbnail.regenerate', 'object.hash'
 
 module.exports = {
     STATUSES, FINISHED, ACTIVE, MAX_ACTIVE_PER_TENANT, SYSTEM_APP, JobError, bus,
-    register, typeSpec, typeNames, typesInLane, requestHash, parseJson,
+    register, typeSpec, typeNames, typesInLane, requestHash, parseJson, canonical,
     get, getForApp, jobPublic, jobEvent, list, counts,
     enqueue, approve, cancel,
     claim, renew, saveCheckpoint, succeed, fail, markCancelled, recoverInterrupted, waitFor, prune, staleStats,
