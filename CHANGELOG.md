@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **A thumbnail job checks the stored bytes, and remembers when it gives up (2026-12-24).** The too-small check for a
+  B2 or R2 copy now uses the store's HEAD of the copy it chose, not the size the row recorded. That size was missing on
+  some rows (a 526-byte copy went to ffmpeg every few hours) and out of date on others (a replaced full copy was rated
+  empty). The recorded size is used only when the HEAD fails or gives no length. After three failed draws from the same
+  bytes, the item saves their fingerprint in `thumbnail_gave_up` (migration `0059`). Before, only the week's failed
+  jobs were counted, so after a week or a prune the same file was tried again. Now a later ask, a restart or the
+  backfill makes no job for it, and a replaced file is tried again. A failed HEAD is never saved as given up.
 - **No black card when the video has a picture (2026-12-24, the owner: clip 604 on openvibe.live/clips was pure
   black, while 16.6–18.4 s of it showed the scene).** When the frame the picture job picks is nearly black (mean under
   about 2 %), it now tries 16 moments spread over the item's whole length (a virtual clip's own window in its VOD) and

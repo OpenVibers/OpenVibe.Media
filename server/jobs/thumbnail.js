@@ -81,35 +81,72 @@ function fileFingerprint(file) {
         return `${st.size}:${st.ino}:${st.mtimeNs}:${st.ctimeNs}`;
     } catch { return 'none'; }
 }
+/** The stored copy a non-file source names: its provider and key (the copy resolveMediaSource chose, else the row's). */
+function copyOf(src, row) {
+    const provider = String((src && src.provider) || (row && row.storage_provider) || 'local').toLowerCase();
+    const key = src && src.key ? String(src.key) : (row && row.storage_key ? String(row.storage_key) : (provider !== 'local' ? require('../vod/vod-storage').keyForVod(row) : ''));
+    return { provider, key };
+}
+/** The provider's HEAD of one stored copy: { size, etag }, null (it has none, or no client), or 'unknown' (the HEAD
+ *  failed). Asked once per check: `heads` is shared by resolveSource, the fingerprint and the size check. */
+async function storedHead(provider, key, heads = null) {
+    if (provider === 'local' || !key) return null;
+    const k = `${provider}\n${key}`;
+    if (heads && heads.has(k)) return heads.get(k);
+    const storage = require('../vod/vod-storage');
+    let head = 'unknown';
+    if (typeof storage.headObject === 'function') {
+        try { head = await storage.headObject(provider, key); } catch { head = 'unknown'; }
+    }
+    if (heads) heads.set(k, head);
+    return head;
+}
+/** The bytes the chosen copy really holds, whatever stores it: the file on disk, the provider's HEAD of a stored object,
+ *  and only when neither can say, the size the row recorded (it may be missing or stale: a remote VOD with no recorded
+ *  size went to ffmpeg every few hours, and one recorded small after its copy was replaced was rated empty). A HEAD
+ *  with no length (0) is not a size. NaN when nothing is known. */
+async function storedSize(src, row, heads = null) {
+    if (src && src.kind === 'file') return fileSize(src.value);
+    const { provider, key } = copyOf(src, row);
+    const head = await storedHead(provider, key, heads);
+    if (head && head !== 'unknown' && Number(head.size) > 0) return Number(head.size);
+    return Number(row && row.file_size);
+}
 /** What was actually checked for a source: row, kind, and the file or stored object version. Lets a healed or replaced
  *  source clear an old skip. A remote copy is identified by its provider ETag/version (a same-key, same-size replacement
  *  changes it), falling back to the resolved path when the provider cannot be asked. */
-async function fingerprint(resolved, row) {
+async function fingerprint(resolved, row, heads = null) {
     if (!row || row.id == null) return null;
     const id = Number(row.id);
     const src = resolved && resolved.source;
     if (!src) return `${id}:none:0`;
     if (src.kind === 'file') return `${id}:file:${fileFingerprint(src.value)}`;
-    const storage = require('../vod/vod-storage');
-    const provider = String(src.provider || row.storage_provider || 'local').toLowerCase();
-    const key = src.key ? String(src.key) : (row.storage_key ? String(row.storage_key) : (provider !== 'local' ? storage.keyForVod(row) : ''));
+    const { provider, key } = copyOf(src, row);
     // No ETag/version from the provider (failed HEAD, missing client/object) is unknown, never a guessed generation:
     // a transient HEAD failure must not look like a replacement, nor its recovery look like a new one.
     let version = 'unknown';
-    if (provider !== 'local' && key && typeof storage.headObject === 'function') {
-        try { const head = await storage.headObject(provider, key); if (head && head.etag != null) version = `${String(head.etag)}:${Number(head.size) || 0}`; } catch { /* unknown */ }
-    }
+    const head = await storedHead(provider, key, heads);
+    if (head && head !== 'unknown' && head.etag != null) version = `${String(head.etag)}:${Number(head.size) || 0}`;
     return `${id}:${src.kind || ''}:${provider}:${key}:${version}`;
 }
+/** A fingerprint of bytes that were really seen (a file's identity, a provider ETag): never a failed HEAD or no source. */
+function verifiedSig(sig) {
+    return sig != null && !String(sig).endsWith(':unknown') && !/:none(:|$)/.test(String(sig));
+}
+/** The item gave up on exactly these bytes before (vods/clips.thumbnail_gave_up, 0059): no new draw, no new job. */
+function gaveUpOn(row, sig) {
+    return Boolean(row && row.thumbnail_gave_up != null && verifiedSig(sig) && String(row.thumbnail_gave_up) === String(sig));
+}
+const gaveUpMessage = (kind) => `No frame could be drawn from this ${kind} (${GIVE_UP_AFTER} tries on the same file)`;
 /** The usable source for a thumbnail: the row's own file/remote copy, or a surviving part of the same recording. */
-async function resolveSource(kind, row, target, virtual) {
+async function resolveSource(kind, row, target, virtual, heads = null) {
     if (kind === 'clip' && !virtual && row.file_path && healthOk(row) && fileUsable(row.file_path)) return { source: { kind: 'file', value: row.file_path }, row };
     const storage = require('../vod/vod-storage');
     let tinyDirect = null;
     const direct = await storage.resolveMediaSource(target);
     if (direct) {
         if (direct.kind === 'file' ? healthOk(target) && fileUsable(direct.value) : healthOk(target)) {
-            const bytes = direct.kind === 'file' ? fileSize(direct.value) : Number(target.file_size);
+            const bytes = await storedSize(direct, target, heads);
             // A tiny original does not win over a healthy sibling part; keep it as the fallback the job reports.
             if (!(bytes > 0 && bytes < TOO_SMALL_FOR_A_FRAME)) return { source: direct, row: target };
             tinyDirect = { source: direct, row: target };
@@ -127,8 +164,8 @@ async function resolveSource(kind, row, target, virtual) {
         for (const v of rows) {
             if (Number(v.id) === Number(target.id) || !healthOk(v)) continue;
             if (isRemoteRow(v)) {
-                if (!(Number(v.file_size) >= TOO_SMALL_FOR_A_FRAME)) continue;
                 const remote = await storage.resolveMediaSource(v);
+                if (!(await storedSize(remote, v, heads) >= TOO_SMALL_FOR_A_FRAME)) continue;
                 if (remote) return { source: remote, row: v };
                 if (!remotePart) remotePart = v;
                 continue;
@@ -156,8 +193,15 @@ async function checkSource(appId, kind, id) {
         target = await db.getVodById(row.vod_id, appId);
         if (!target) return { ok: false, message: `The clip's recording (vod ${row.vod_id}) is gone` };
     }
-    const resolved = await resolveSource(kind, row, target, virtual);
-    if (resolved) return { ok: true, source: resolved.source, sourceId: resolved.row && resolved.row.id != null ? Number(resolved.row.id) : null, sourceSig: await fingerprint(resolved, resolved.row) };
+    const heads = new Map();
+    const resolved = await resolveSource(kind, row, target, virtual, heads);
+    if (resolved) {
+        const sourceId = resolved.row && resolved.row.id != null ? Number(resolved.row.id) : null;
+        const sourceSig = await fingerprint(resolved, resolved.row, heads);
+        // The route and the backfill ask this before queuing: an item that gave up on these bytes gets no job.
+        if (gaveUpOn(row, sourceSig)) return { ok: false, gaveUp: true, message: gaveUpMessage(kind), sourceId, sourceSig };
+        return { ok: true, source: resolved.source, sourceId, sourceSig };
+    }
     if (target.health_status === 'zero_byte') return { ok: false, message: 'The recording is empty (0 bytes)' };
     if (target.health_status === 'missing_file') return { ok: false, message: 'The recording is missing' };
     const localPath = kind === 'clip' && !virtual ? (row.file_path || null) : (target.file_path || null);
@@ -226,10 +270,11 @@ async function runInner(job) {
     const virtual = kind === 'clip' && !row.file_path && row.vod_id != null;
     const recording = virtual ? await db.getVodById(row.vod_id, job.app_id) : (kind === 'vod' ? row : null);
     if (virtual && !recording) throw unavailable(`The clip's recording (vod ${row.vod_id}) is gone`);
-    const resolved = await resolveSource(kind, row, virtual ? recording : row, virtual);
+    const heads = new Map();
+    const resolved = await resolveSource(kind, row, virtual ? recording : row, virtual, heads);
     const sourceRow = resolved ? resolved.row : recording;
     if (sourceRow && sourceRow.id != null) failedSourceId = Number(sourceRow.id);
-    failedSourceSig = await fingerprint(resolved, sourceRow || row);
+    failedSourceSig = await fingerprint(resolved, sourceRow || row, heads);
     if (sourceRow && ['zero_byte', 'missing_file'].includes(sourceRow.health_status)) {
         throw unavailable(`The ${sourceRow === recording ? 'recording' : 'source part'} is ${sourceRow.health_status === 'zero_byte' ? 'empty (0 bytes)' : 'missing'}`);
     }
@@ -238,9 +283,11 @@ async function runInner(job) {
     if (source && source.kind === 'file') {
         try { const st = fs.statSync(source.value); sourceFileSize = st.isFile() ? st.size : 0; } catch { sourceFileSize = 0; }
     }
-    // Local checked files answer with the bytes actually on disk; only rows whose copy is remote rely on the recorded size
-    // (VOD 1803: 526 bytes on R2, where no local file exists; asked for a picture 109 times on 2026-11-02).
-    const recordedSize = sourceFileSize != null ? sourceFileSize : Number((sourceRow || row).file_size);
+    // The bytes the chosen copy holds, by whatever stores it: the file on disk, the provider's HEAD of a stored object; the
+    // recorded size only when neither answers (VOD 1803: 526 bytes on R2, where no local file exists; asked for a
+    // picture 109 times on 2026-11-02).
+    const recordedSize = sourceFileSize != null ? sourceFileSize
+        : source ? await storedSize(source, sourceRow || row, heads) : Number((sourceRow || row).file_size);
     if (Number.isFinite(recordedSize) && recordedSize > 0 && recordedSize < TOO_SMALL_FOR_A_FRAME) {
         // A recording of a few hundred bytes is a header and nothing else: rated empty, so lists, players and this
         // backfill stop offering it (12-11: VODs 1801 and 1803, 526 bytes each, were asked for a picture six times a day).
@@ -252,7 +299,16 @@ async function runInner(job) {
     // A recording ffmpeg could draw no frame from three times this week will not give one on the fourth try (VOD 6030,
     // 907 KB on B2 with a clean health scan: 47 failed jobs in two days). It is answered as unavailable (404), which the
     // callers keep for a long while, instead of a 500 that every page asks about again.
+    // The give-up is saved on the item with the bytes it was about (vods/clips.thumbnail_gave_up), so it outlives the week
+    // the failures are counted over and the pruned job history: a restart or a later ask draws nothing from the same file,
+    // while a replaced or healed source (a new fingerprint) is tried again. A failed HEAD is never a verified file.
+    if (gaveUpOn(row, failedSourceSig)) throw unavailable(gaveUpMessage(kind));
     if (await failedBefore(job.app_id, kind, id, failedSourceSig) >= GIVE_UP_AFTER) {
+        if (verifiedSig(failedSourceSig)) {
+            try {
+                await db.run(`UPDATE ${kind === 'vod' ? 'vods' : 'clips'} SET thumbnail_gave_up = ? WHERE id = ? AND app_id = ?`, [String(failedSourceSig), id, job.app_id]);
+            } catch (err) { console.warn(`[Thumbnails] could not save the give-up of ${kind} ${id}: ${err.message}`); }
+        }
         throw unavailable(`No frame could be drawn from this ${kind} (${GIVE_UP_AFTER} tries this week)`);
     }
     if (!source) throw unavailable('Media file unavailable');
