@@ -462,16 +462,28 @@ async function viewerOf(token) {
     return subject ? { subject, admin: String(payload.role || '') === 'admin' } : null;
 }
 
+/** The tenant API's CORS answer: every method a tenant route takes (PATCH edits a sound), for an allow-listed origin. */
+const TENANT_CORS_METHODS = 'GET, POST, PUT, PATCH, DELETE, OPTIONS';
+const TENANT_CORS_HEADERS = 'Authorization, Content-Type, X-Upload-Token, X-Content-SHA256, Idempotency-Key, If-Match, traceparent, X-OpenVibe-Request-Id';
+function allowTenantOrigin(res, appRow, origin) {
+    if (!origin || !appRow || !db.appAllowedOrigins(appRow).includes(origin)) return false;
+    res.set('Access-Control-Allow-Origin', origin);
+    res.set('Vary', 'Origin');
+    res.set('Access-Control-Allow-Headers', TENANT_CORS_HEADERS);
+    res.set('Access-Control-Allow-Methods', TENANT_CORS_METHODS);
+    return true;
+}
+
 /** CORS for tenant API routes — reflects allow-listed origins per app. */
 function tenantCors(req, res, next) {
-    const origin = req.headers.origin;
-    if (origin && req.appRow && db.appAllowedOrigins(req.appRow).includes(origin)) {
-        res.set('Access-Control-Allow-Origin', origin);
-        res.set('Vary', 'Origin');
-        res.set('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Upload-Token, X-Content-SHA256, Idempotency-Key, If-Match, traceparent, X-OpenVibe-Request-Id');
-        res.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    }
+    allowTenantOrigin(res, req.appRow, req.headers.origin);
     next();
+}
+
+/** The preflight of /api/v1/:app/* and /api/v2/:app/* (server/index.js): 204, with the CORS headers for an allowed origin. */
+async function tenantPreflight(req, res) {
+    allowTenantOrigin(res, await db.getApp(String(req.params.app || '')), req.headers.origin);
+    res.sendStatus(204);
 }
 
 module.exports = {
@@ -494,6 +506,8 @@ module.exports = {
     },
     networkKeys,
     tenantCors,
+    tenantPreflight,
+    TENANT_CORS_METHODS,
     optionalIdentity,
     viewerSubject,
     viewerOf,

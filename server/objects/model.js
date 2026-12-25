@@ -30,7 +30,7 @@ const STORAGE_CLASS = { local: 'hot', b2: 'cold', r2: 'cache' };
 const MIME_BY_EXT = {
     '.webm': 'video/webm', '.mp4': 'video/mp4', '.mkv': 'video/x-matroska', '.mov': 'video/quicktime', '.ogg': 'video/ogg',
     '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif',
-    '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.txt': 'text/plain', '.json': 'application/json', '.pdf': 'application/pdf',
+    '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.opus': 'audio/ogg', '.oga': 'audio/ogg', '.m4a': 'audio/mp4', '.flac': 'audio/flac', '.txt': 'text/plain', '.json': 'application/json', '.pdf': 'application/pdf',
 };
 
 class HeldError extends Error {
@@ -137,6 +137,12 @@ async function inheritedHolds(objectId) {
 async function isHeld(objectId) {
     if (!objectId) return false;
     return !!(await db.get(`SELECT ${db.heldSql('@id')} AS held`, { id: objectId })).held;
+}
+
+/** Deleting it would meet a hold: its own, or one of a live derivative's below it (db.heldTreeSql). */
+async function isHeldBelow(objectId) {
+    if (!objectId) return false;
+    return !!(await db.get(`SELECT ${db.heldTreeSql('@id')} AS held`, { id: objectId })).held;
 }
 
 /**
@@ -731,11 +737,17 @@ async function restore(obj) {
         await db.run(`UPDATE media_objects SET lifecycle_status = ?, deleted_at = NULL, metadata = ?, updated_at = ov_now() WHERE id = ?`,
             [back, JSON.stringify(md), obj.id]);
         // Its derivatives (thumbnails) were deleted with it (migration 0013's trigger): those come back too, not ones
-        // deleted on their own before it.
+        // deleted on their own before it. A derivative of several parents (a stitched sound) comes back only once every
+        // other parent is ready again; it was deleted with the first parent to go, so it is told apart from one deleted
+        // on its own by the delete's own marks (softDelete writes pre_delete_status), not by the time.
         if (obj.deleted_at) {
             await db.run(`UPDATE media_objects d SET lifecycle_status = 'ready', deleted_at = NULL, updated_at = ov_now()
-                    FROM media_variants v WHERE v.object_id = ? AND d.id = v.derived_object_id AND d.lifecycle_status = 'deleted' AND d.deleted_at >= ?`,
-                [obj.id, obj.deleted_at]);
+                    FROM media_variants v WHERE v.object_id = ? AND d.id = v.derived_object_id AND d.lifecycle_status = 'deleted'
+                     AND NOT EXISTS (SELECT 1 FROM media_relationships r JOIN media_objects p ON p.id = r.to_object_id
+                                      WHERE r.from_object_id = d.id AND r.relation = 'derived_from' AND p.id != ? AND p.lifecycle_status != 'ready')
+                     AND (d.deleted_at >= ? OR (position('"pre_delete_status"' in d.metadata) = 0
+                          AND EXISTS (SELECT 1 FROM media_relationships r WHERE r.from_object_id = d.id AND r.relation = 'derived_from' AND r.to_object_id != ?)))`,
+                [obj.id, obj.id, obj.deleted_at, obj.id]);
         }
         return true;
     });
@@ -855,9 +867,17 @@ function legacyPublicUrl(obj) {
     return p ? config.publicUrl + p : null;
 }
 
+/** The turn tag of a picture that can be turned by hand (images/rotate.js), or undefined for anything else. */
+function turnTagOf(obj, locs) {
+    if (!require('../images/rotate').IMAGE_TYPES.includes(String(obj.mime_type || '').toLowerCase())) return undefined;
+    const local = locs.find((l) => l.provider === 'local');
+    return local ? require('../images/generations').turnTagOf(obj.id, obj.content_hash, local.key) : null;
+}
+
 async function objectPublic(obj, { locations = true } = {}) {
     if (!obj) return null;
     const locs = await listLocations(obj.id);
+    const turnTag = turnTagOf(obj, locs);
     const out = {
         id: obj.id,
         media_ref: { media_id: obj.id },
@@ -871,6 +891,9 @@ async function objectPublic(obj, { locations = true } = {}) {
         mime_type: obj.mime_type,
         size_bytes: obj.size_bytes,
         content_hash: obj.content_hash || null,
+        // A picture's committed generation (images/generations.js): what a turn click names in If-Match, so a new
+        // click is told from a late retry even when a turn brought back the same bytes.
+        ...(turnTag !== undefined ? { turn_tag: turnTag } : {}),
         metadata: parseJson(obj.metadata, {}),
         held: await isHeld(obj.id),
         // metadata / bytes_verified / playable, from this row and its copies' recorded checks (objects/readiness.js).
@@ -905,7 +928,7 @@ async function objectPublic(obj, { locations = true } = {}) {
 module.exports = {
     KINDS, VISIBILITIES, LIFECYCLES, HOLD_KINDS, HeldError, AvatarInUseError,
     mimeFor, parseJson, legacyRef, parseLegacyRef, thumbFileFromUrl,
-    getObject, getObjectByLegacyRef, resolveObject, listLocations, listHolds, inheritedHolds, isHeld, isHeldRow, contentRevisionOf,
+    getObject, getObjectByLegacyRef, resolveObject, listLocations, listHolds, inheritedHolds, isHeld, isHeldBelow, isHeldRow, contentRevisionOf,
     avatarRef, avatarRefsForSubject, adoptAvatar, releaseAvatar,
     createObject, updateObject, upsertLocation, setLocationState, setRelationship, setVariant, getVariant,
     vodProjection, clipProjection, fileProjection, thumbnailProjection,
