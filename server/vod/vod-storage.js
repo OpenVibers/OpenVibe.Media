@@ -185,7 +185,7 @@ async function _tierInputs(vod) {
     if (!vod) return {};
     return {
         view_count: Number(vod.view_count) || 0, last_accessed_at: vod.last_accessed_at || null, storage_provider: providerOf(vod),
-        is_recording: !!vod.is_recording, held: await _held(vod), file_size: Number(vod.file_size) || 0, created_at: vod.created_at || null,
+        is_recording: !!vod.is_recording, held: await _held(vod).catch(() => null), file_size: Number(vod.file_size) || 0, created_at: vod.created_at || null,
     };
 }
 
