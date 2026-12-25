@@ -178,6 +178,42 @@ const express = require('express');
     assert.strictEqual((await get(`/o/${clipObj}/source/p2-000002.m4s`)).status, 404, 'and nothing outside its window');
     console.log('✅ lists show the whole video once; visibility and title follow; a clip across the join');
 
+    // Clips saved before #890: a public clip in recording time over a recording that is private now is capped once at
+    // boot (vod/recording-clip-caps.js): row, object and share row; its watch URL, playlist and segments need a signature.
+    const caps = require('../server/vod/recording-clip-caps');
+    const sharing = require('../server/sharing').createSharing({ db: db.getDb(), config: require('../server/config') });
+    const joinClip = r.body.id;
+    await sharing.register('clip', joinClip, 'public');
+    assert.strictEqual((await call('PUT', `/api/v1/live/vods/${p1.id}`, { visibility: 'private' })).status, 200);
+    assert.strictEqual((await model.getObject(rec.id)).visibility, 'private');
+    assert.strictEqual((await db.getClipById(joinClip)).visibility, 'public', 'saved public over a private recording, as before #890');
+    assert.strictEqual((await get(`/o/${clipObj}/master.m3u8`)).status, 200, 'and it plays');
+    const audience = async () => (await db.get("SELECT audience FROM shares WHERE service = 'media' AND kind = 'clip' AND resource_id = ?", [String(joinClip)])).audience;
+    // A share row that cannot be written: nothing changes and the sweep is not marked done.
+    const broken = { syncAudience: async () => { throw new Error('share row locked'); } };
+    let swept = await caps.sweep({ sharing: broken, log: { warn: () => {} } });
+    assert.deepStrictEqual([swept.capped, swept.failed], [0, 1]);
+    assert.strictEqual((await db.getClipById(joinClip)).visibility, 'public', 'rolled back with its share row');
+    assert.strictEqual(await db.getSetting(caps.KEY), null, 'tried again at the next boot');
+    // Two boots at once: one caps it, the other finds nothing left.
+    const both = await Promise.all([caps.sweep({ sharing }), caps.sweep({ sharing })]);
+    assert.strictEqual(both.reduce((n, x) => n + x.capped, 0), 1, JSON.stringify(both));
+    assert.ok(both.every((x) => !x.failed));
+    const capped = await db.getClipById(joinClip);
+    assert.deepStrictEqual([capped.visibility, capped.is_public], ['private', 0], 'the row');
+    assert.strictEqual((await model.getObject(clipObj)).visibility, 'private', 'its object');
+    assert.strictEqual(await audience(), 'private', 'its share row');
+    assert.strictEqual((await get(`/c/${joinClip}`)).status, 404, 'its watch URL needs a signature');
+    assert.strictEqual((await get(`/o/${clipObj}/master.m3u8`)).status, 404, 'and its playlist');
+    assert.strictEqual((await get(`/o/${clipObj}/source/p2-000001.m4s`)).status, 404, 'and its segments');
+    assert.ok(await db.getSetting(caps.KEY), 'marked done');
+    // Once: the owner opens it again on purpose and a later boot leaves it open.
+    assert.strictEqual((await call('PUT', `/api/v1/live/clips/${joinClip}`, { visibility: 'public' })).status, 200);
+    assert.strictEqual((await caps.sweep({ sharing })).skipped, true);
+    assert.strictEqual((await db.getClipById(joinClip)).visibility, 'public');
+    assert.strictEqual((await call('PUT', `/api/v1/live/vods/${p1.id}`, { visibility: 'public' })).status, 200);
+    console.log('✅ clips in recording time saved before the cap are capped once at boot');
+
     // Fewer than two parts: no recording.
     assert.deepStrictEqual((await call('PUT', '/api/v1/live/recordings/stream:2795', { parts: [p1.id] })).body, { recording: null });
     assert.strictEqual((await call('GET', '/api/v1/live/recordings/stream:2795')).status, 404);

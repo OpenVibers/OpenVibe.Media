@@ -739,3 +739,4 @@ router.delete('/:id', tenantAuth({ verb: 'delete' }), async (req, res) => {
 module.exports = router;
 module.exports.clipPublic = clipPublic;
 module.exports.capVisibility = capVisibility;
+module.exports.sourceVisibility = _sourceVisibility;

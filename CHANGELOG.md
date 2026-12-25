@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Clips cut in recording time before the cap are capped once (2026-12-25, audit).** Before #890 a clip cut with
+  `recording_time=1` over a private multi-part recording was saved public. At the first boot of this release, every
+  clip in recording time that is more visible than its recording (its first part and the recording's own object) is
+  lowered to it, as an owner's `PUT` would: the row, its object and `media.object.visibility_changed`, and its share row
+  in one transaction, then a private one's pictures get new names. Once no clip failed, `media_settings`
+  `clips.recording_caps_swept` is set and later boots skip it, so a clip its owner opens again stays open; a clip whose
+  change failed is tried again at the next boot. The boot log says how many were capped.
 - **A live frame only of a public recording (2026-12-24, audit).** `/live/:sel/frame.jpg` now serves a picture only
   while the slot's newest in-progress recording is public (`is_public = 1` and visibility `public`; a row without a
   visibility goes by `is_public`). A private or unlisted one answers like an idle slot: 404 and the offline card, as

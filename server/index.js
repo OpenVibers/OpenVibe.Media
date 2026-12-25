@@ -612,6 +612,11 @@ const ready = (async () => {
         require('./watch-ids').backfillAll({ log: console })
             .then((r) => console.log(`[WatchId] backfill done: ${r.filled} row(s) filled, ${r.remaining} left without an id`))
             .catch((err) => console.warn('[WatchId] backfill stopped:', err.message));
+        // Clips cut in recording time before #890 were saved public over a private recording: once, each is brought
+        // down to its recording's visibility (vod/recording-clip-caps.js); a failure leaves it for the next boot.
+        require('./vod/recording-clip-caps').sweep({ sharing: app.locals.sharing, log: console })
+            .then((r) => { if (!r.skipped) console.log(`[Clips] recording clips: ${r.capped} of ${r.checked} capped at their recording's visibility${r.failed ? `, ${r.failed} left for the next boot` : ''}`); })
+            .catch((err) => console.warn('[Clips] recording clip sweep stopped (tried again at the next boot):', err.message));
     });
 
     // A drill whose port is taken stops instead of running unready.
