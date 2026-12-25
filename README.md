@@ -48,8 +48,8 @@ without `DATABASE_URL`, development uses an embedded PGlite database in `data/pg
   export and deletion), OpenVibe.Live (`live.lineage.resolve`), OpenVibe.Events (the outbox relay and
   the account and revocation subscriptions)
 - Backblaze B2 and Cloudflare R2 (S3 API) when configured; `ffmpeg`/`ffprobe` on the host
-- `openvibe-contracts` v0.494.0, `openvibe-sdk` v0.243.0 (tokens, events outbox, usage readings, per-actor limits),
-  `openvibe-shared` v4.514.0, pinned by release tarball
+- `openvibe-contracts` v0.494.0, `openvibe-sdk` v0.244.0 (tokens, events outbox, usage readings, per-actor limits),
+  `openvibe-shared` v4.515.0, pinned by release tarball
 
 ## Capabilities
 
@@ -133,7 +133,7 @@ server/
                          storage.orphans.scan (monthly storage orphan report, service-wide, report only),
                          storage.move.cleanup (the alert for placement moves whose delete keeps failing, service-wide)
   client-ip.js           trust proxy = loopback; req.ip is the only client address
-(openvibe-shared v4.514.0, openvibe-contracts v0.494.0, openvibe-sdk v0.243.0: pinned release tarballs, installed by npm)
+(openvibe-shared v4.515.0, openvibe-contracts v0.494.0, openvibe-sdk v0.244.0: pinned release tarballs, installed by npm)
 scripts/smoke-test.sh    end-to-end smoke test (boots a temp instance)
 scripts/reconcile-objects.js / object-invariant.js / no-good-copy-report.js   object-model operator tools
 scripts/media-jobs.js     list jobs, run the size-invariant scan (dry run by default), approve/cancel proposals
@@ -372,7 +372,7 @@ directories are shared across apps) and responses carry a `note` saying so.
 | GET | `/admin/storage/tiers/decisions?vod_id&action&outcome&limit&before_id` | this app's R2 promote/demote decisions, newest first: `{ id, decided_at, vod_id, object_id, action, from_provider, to_provider, outcome: done\|already\|refused\|failed, trigger: sweep\|admin\|clip\|drill\|manual, reason, inputs, thresholds, error }` → `{ decisions, next_before_id }` |
 | GET | `/admin/storage/b2-reads?days` | what left B2 (the paid store) today against its daily cap (`storage_tier.b2DailyReadCapGb`, 200 GB), by purpose, and the last 14 days (≤60): `{ cap_bytes, cap_source, today: { bytes, reads, share, resets_at, by_purpose }, days, not_counted_yet }`. Service-wide like the cap; counted from each of Media's own B2 reads by the bytes its stream carried (moves, restores, clip fetches, rebuilds, copy checks, the shield's cache refresh, S3 reads and copies, packed playback through Media, packing, previews, drills). Also on `/me/ops` |
 | GET | `/admin/storage/tiers/objects/policy` | native v2 objects' R2 tiering (below): the activation gate, each `media.object_tier` threshold as `{ value, default, source }`, the rules, this app's promotion candidates (with what would refuse each) and its decisions (24-hour counts and the 20 most recent) |
-| GET | `/admin/storage/tiers/objects/decisions?object_id&action&outcome&limit&before_id` | this app's native object decisions, newest first (`outcome`: done\|already\|refused\|failed\|dry_run) → `{ decisions, next_before_id }` |
+| GET | `/admin/storage/tiers/objects/decisions?object_id&action&outcome&receipt&limit&before_id` | this app's native object decisions, newest first, each with its `receipt` (`outcome`: done\|already\|refused\|failed\|dry_run; `receipt`: decided\|applied\|already\|held\|refused\|failed, so `receipt=held` lists the refusals a hold made) → `{ decisions, next_before_id }` |
 | GET / POST | `/admin/storage/config[/media.storage_tier\|/media.object_tier[/history\|/rollback]]` | the revisioned tier policies (openvibe-shared/config): read, apply `{ values, merge, reason }`, history, roll back |
 | GET | `/admin/storage/holds?all&object_id&vod_id&clip_id&limit&before_id` | this app's retention holds, newest first (active only unless `all=1`) |
 | POST | `/admin/storage/holds` | `{ object_id \| vod_id \| clip_id, reason, kind?, note?, placed_by? }` → 201: the object is kept (no delete, no tier move) and so are the clips cut from a held VOD. Not for calls acting for a user (403) |
@@ -834,6 +834,6 @@ restart; afterwards `sudo ovhost rollback media --to <sha>`.
 
 <!-- versions:start -->
 - openvibe-contracts: v0.494.0
-- openvibe-sdk: v0.243.0
-- openvibe-shared: v4.514.0
+- openvibe-sdk: v0.244.0
+- openvibe-shared: v4.515.0
 <!-- versions:end -->
