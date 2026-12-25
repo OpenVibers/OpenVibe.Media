@@ -140,10 +140,13 @@ const ROWS_TTL_MS = 20000;
 const ROWS_MAX = 200;
 const rowsCache = new Map();   // object id → { at, rows }
 
-/** The joined source rows of a recording object, or [] (not a recording, a part missing, a part with no timeline). */
-async function rowsOf(obj, { derive = true } = {}) {
+/**
+ * The joined source rows of a recording object, or [] (not a recording, a part missing, a part with no timeline).
+ * `fresh` skips the warm cache (a caller that answers for now, not a player); the fresh rows refill it.
+ */
+async function rowsOf(obj, { derive = true, fresh = false } = {}) {
     if (!isRecording(obj)) return [];
-    const hit = rowsCache.get(obj.id);
+    const hit = fresh ? null : rowsCache.get(obj.id);
     if (hit && Date.now() - hit.at < ROWS_TTL_MS) return hit.rows;
     const rows = await joinedRows(obj, derive);
     if (rows.length) {
@@ -196,11 +199,12 @@ async function windowPlan(obj, startMs, endMs) {
 /**
  * The rows of a window of recording time (a clip over a recording): the whole join's window when every part plays,
  * else the join of only the parts the window touches, so a clip never waits for a part outside it. [] while a touched
- * part has no timeline; with `derive` that part (and only it) is queued for its cut.
+ * part has no timeline; with `derive` that part (and only it) is queued for its cut. `fresh` reads the whole join past
+ * its warm cache (rowsOf); the touched parts' rows are always read from the timeline.
  */
-async function windowRows(obj, startMs, endMs, { derive = true } = {}) {
+async function windowRows(obj, startMs, endMs, { derive = true, fresh = false } = {}) {
     const timeline = require('../objects/timeline');
-    const whole = await rowsOf(obj, { derive: false });
+    const whole = await rowsOf(obj, { derive: false, fresh });
     if (whole.length) return timeline.clipRows(whole, startMs, endMs);
     const plan = await windowPlan(obj, startMs, endMs);
     if (!plan) return [];
