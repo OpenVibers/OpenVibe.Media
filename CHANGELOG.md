@@ -15,6 +15,13 @@
   user's repeat upload, also two at once, still answers `deduplicated: true` with their one file. A file stored before
   this keeps its key and is found again by its own owner only; another owner's file under a key answers **409**, never
   as the caller's.
+- **A slow frame strip can answer the frames it finished (2026-12-24, plan 326, off by default).** With
+  `MEDIA_FRAMES_STRIP_PENDING=1`, `GET /v1/frames/:id/strip` that runs out of its work budget answers `202` with
+  `Retry-After` instead of `503`. The body is still `media.frames-strip-result@1`: the finished frames as a `ready`
+  strip whose `to_ms` stops at the first sample not built yet, or a status-only `pending` strip when none finished
+  or the strip was still queued. The cold rebuild now stops a little before the deadline, so there is time to
+  recheck access, source and recording state before answering; access lost meanwhile is still 404. A retry reuses
+  the finished frames. Failed work stays 503, and the MCP strip tool is unchanged.
 - **No black card when the video has a picture (2026-12-24, the owner: clip 604 on openvibe.live/clips was pure
   black, while 16.6–18.4 s of it showed the scene).** When the frame the picture job picks is nearly black (mean under
   about 2 %), it now tries 16 moments spread over the item's whole length (a virtual clip's own window in its VOD) and

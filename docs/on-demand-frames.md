@@ -31,7 +31,13 @@ video stream's own duration (not a longer audio/container duration), cached per 
 returned as `recent` asset entries with the same `frame_url_template`. The probe and rebuilds share one bounded
 worker slot and total work deadline; a later timestamp with no decodable picture (for example a video shorter than
 its audio track, or a successful seek past the last picture when no stream duration tag exists) keeps the already
-valid prefix, while failed work such as a timeout returns 503 rather than a partial `ready` strip. Shared probe and
+valid prefix, while failed work such as a timeout returns 503 rather than a partial `ready` strip. With
+`MEDIA_FRAMES_STRIP_PENDING=1` (off by default) the HTTP strip route answers a strip that runs out of its budget
+with `202`, `Retry-After: 2` and `private, no-store` instead: the frames it finished as a `ready` strip whose `to_ms`
+is cut to the first sample not built yet (after the same access, source and recording recheck as a full strip), or
+`frames: { "status": "pending" }` with no URL when none finished or the strip never left the queue. A retry
+reuses the finished frames from the cache and answers `200` once the whole window is built. A quick ffmpeg failure
+stays 503, and the MCP strip tool keeps the 503. Shared probe and
 rebuild waits are bounded by the caller's deadline, and a queue wait cannot outlive the strip budget. An all-warm
 strip and warm single frames are served before queueing and never wait behind cold rebuilds or receive 429. The
 emitted strip batch is pinned against disk-cache pruning until the response finishes, and before `ready` the route

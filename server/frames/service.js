@@ -39,6 +39,10 @@ const STRIP_BASELINE_MS = 5000;
 const STRIP_DEFAULT_LIMIT = 30;
 const STRIP_MAX_LIMIT = 60;
 const STRIP_BUDGET_MS = 15000;
+// With strip pending on, cold rebuilds stop this long (at most a quarter of the budget) before the deadline so the
+// finished frames can be rechecked and answered as pending instead of being thrown away.
+const STRIP_FINISH_RESERVE_MS = 2000;
+const STRIP_RETRY_AFTER_S = 2;
 const SEARCH_DEFAULT_LIMIT = 10;
 const SEARCH_MAX_LIMIT = 30;
 const SEARCH_MAX_ATTEMPTS = 60;
@@ -115,8 +119,9 @@ function isSoundObject(obj) {
 
 const removeTreeDefault = (dir) => fs.rm(dir, { recursive: true, force: true });
 
-function createFrameService({ database = db, objectAccess = access, deriveJobs = derive, config: cfg = config, maxDiskBytes = MAX_DISK_BYTES, maxDiskEntries = MAX_DISK_ENTRIES, stripBudgetMs = STRIP_BUDGET_MS, searchBudgetMs = SEARCH_BUDGET_MS, searchMaxMarkers = SEARCH_MAX_MARKERS, removeTree = removeTreeDefault } = {}) {
+function createFrameService({ database = db, objectAccess = access, deriveJobs = derive, config: cfg = config, maxDiskBytes = MAX_DISK_BYTES, maxDiskEntries = MAX_DISK_ENTRIES, stripBudgetMs = STRIP_BUDGET_MS, stripPending, searchBudgetMs = SEARCH_BUDGET_MS, searchMaxMarkers = SEARCH_MAX_MARKERS, removeTree = removeTreeDefault } = {}) {
     const root = () => path.join(path.resolve(cfg.objects.path), '.frames');
+    const stripPendingOn = stripPending === undefined ? !!(cfg.frames && cfg.frames.stripPending === true) : stripPending === true;
     // Removal fence (sweepRemoved): an object's epoch is raised, under the disk lock, when its frames are erased
     // because it is deleted or has no row. Every authorized object carries the epoch read before its row was read; a
     // cache write (asset, retained index, memory) whose epoch is no longer current is a retired result and is refused,
@@ -143,7 +148,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             if (job.cancelled) continue;
             if (job.deadline && Date.now() >= job.deadline) {
                 job.cancelled = true;
-                job.reject(frameError(503, 'frames.unavailable', 'Frame work did not start within its deadline'));
+                job.reject(Object.assign(frameError(503, 'frames.unavailable', 'Frame work did not start within its deadline'), { notStarted: true }));
                 continue;
             }
             job.started = true;
@@ -163,7 +168,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                     job.cancelled = true;
                     const at = queue.indexOf(job);
                     if (at >= 0) queue.splice(at, 1);
-                    reject(frameError(503, 'frames.unavailable', 'Frame work did not start within its deadline'));
+                    reject(Object.assign(frameError(503, 'frames.unavailable', 'Frame work did not start within its deadline'), { notStarted: true }));
                 }, timeoutMs);
                 if (job.timer.unref) job.timer.unref();
             }
@@ -486,7 +491,9 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                 // strip's earlier prefix; genuine decoder/ffmpeg failures stay 503 frames.unavailable.
                 if (r.ok) throw notAvailable('The source has no video picture at that time');
                 const noVideo = /matches no streams|0:v:0|Invalid data found/i.test(String(r.stderr || ''));
-                throw noVideo ? notAvailable('The source has no decodable video picture') : frameError(503, 'frames.unavailable', 'Frame extraction failed');
+                // A run killed by its deadline is marked, so a strip sharing it can tell cut-short work from failed work.
+                throw noVideo ? notAvailable('The source has no decodable video picture')
+                    : Object.assign(frameError(503, 'frames.unavailable', 'Frame extraction failed'), { timedOut: /\[timed out\]/.test(String(r.stderr || '')) });
             }
             const png = await fs.readFile(tmp);
             const meta = await sharp(png, { limitInputPixels: 640 * 640 }).metadata().catch(() => null);
@@ -711,7 +718,28 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return batch;
     }
 
-    async function frameStrip(objectId, fromMs, toMs, principal, { limit = STRIP_DEFAULT_LIMIT } = {}) {
+    /**
+     * A strip that runs out of its work budget is pending, not failed, when the caller asks for it (the HTTP route)
+     * and MEDIA_FRAMES_STRIP_PENDING is on: the answer then carries the frames it finished as a ready subwindow
+     * [from_ms, first unbuilt sample), or a status-only pending strip when none finished, marked with a
+     * non-enumerable `pending` retry hint. Off, or for other callers (MCP tools), it stays 503 frames.unavailable.
+     */
+    async function frameStrip(objectId, fromMs, toMs, principal, { limit = STRIP_DEFAULT_LIMIT, pending = false } = {}) {
+        const pendingMode = stripPendingOn && pending === true;
+        try {
+            return await buildStrip(objectId, fromMs, toMs, principal, limit, pendingMode);
+        } catch (err) {
+            if (pendingMode && err && typeof err.stripPending === 'function') return await err.stripPending();
+            throw err;
+        }
+    }
+
+    function markPending(result) {
+        Object.defineProperty(result, 'pending', { value: { retry_after_s: STRIP_RETRY_AFTER_S }, enumerable: false });
+        return result;
+    }
+
+    async function buildStrip(objectId, fromMs, toMs, principal, limit, pendingMode) {
         if (!Number.isSafeInteger(fromMs) || !Number.isSafeInteger(toMs) || fromMs < 0 || toMs > MAX_AT_MS || toMs <= fromMs) {
             throw invalid('from_ms and to_ms must be increasing nonnegative safe integers');
         }
@@ -720,10 +748,31 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         // One deadline covers the whole strip request from entry: preflight, warm path and cold rebuilds.
         const deadline = Date.now() + stripBudgetMs;
         const left = () => Math.max(1, deadline - Date.now());
-        const budgetError = () => frameError(503, 'frames.unavailable', 'Frame strip could not be rebuilt within the work budget');
+        // Pending mode stops cold rebuilds early enough to recheck and answer the finished frames before the deadline.
+        const buildBy = pendingMode ? deadline - Math.min(STRIP_FINISH_RESERVE_MS, Math.floor(stripBudgetMs / 4)) : deadline;
+        const buildLeft = () => Math.max(1, buildBy - Date.now());
+        const outOfTime = () => Date.now() + 25 >= buildBy;
+        let authorized = null;
+        const budgetFailure = () => frameError(503, 'frames.unavailable', 'Frame strip could not be rebuilt within the work budget');
+        // A status-only pending strip has no URL, but it names the object: access is checked again right before it is
+        // answered (withdrawn or deleted while the strip waited: 404 like a missing id), and it is never answered for an
+        // object removed meanwhile. A recheck that fails or does not answer within the budget is unknown, not pending.
+        const pendingOnly = async () => {
+            let current;
+            try {
+                current = await timedWait(authorize(objectId, principal), left(), 'Frame strip could not be verified within the work budget');
+            } catch (err) {
+                if (err && (err.status === 403 || err.status === 404)) throw err;
+                throw budgetFailure();
+            }
+            if (retired(authorized, epochOf(authorized))) throw notFound();
+            return markPending({ object_id: current.id, from_ms: fromMs, to_ms: toMs, frames: { status: 'pending' } });
+        };
+        // A budget error is only made after authorization; in pending mode frameStrip turns it into pendingOnly().
+        const budgetError = () => Object.assign(budgetFailure(), pendingMode ? { stripPending: pendingOnly } : {});
         // Authorize before any active-state decision. Active recordings stay unavailable on the cold path until the
         // live frame handler can serve the exact URLs this route would emit.
-        const authorized = await timedWait(authorize(objectId, principal), left(), 'Frame strip could not be verified within the work budget');
+        authorized = await timedWait(authorize(objectId, principal), left(), 'Frame strip could not be verified within the work budget');
         const still = isStillImage(authorized);
         if (still && fromMs > 0) throw notAvailable('The strip window has no frame inside the playable duration');
         if (await timedWait(isActiveRecordingId(objectId), left(), 'Frame strip could not verify recording state within the work budget')) return { active: true };
@@ -738,7 +787,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             return out;
         };
 
-        async function finishStrip(batch, emitted) {
+        async function finishStrip(batch, emitted, cutAt = null) {
             // Confirm every advertised asset still exists while pinned; never advertise a dead URL.
             for (const item of emitted) {
                 if (!assetPresent(authorized, item.leaf)) throw frameError(503, 'frames.unavailable', 'An emitted frame is no longer available');
@@ -749,7 +798,8 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             const result = {
                 object_id: current.id,
                 from_ms: fromMs,
-                to_ms: toMs,
+                // A pending strip names only the subwindow its finished frames cover: up to the first unbuilt sample.
+                to_ms: cutAt == null ? toMs : cutAt,
                 frames: {
                     status: 'ready',
                     max_distance_ms: Math.min(MAX_PREVIEW_DISTANCE_MS, Math.max(1000, step)),
@@ -760,7 +810,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             };
             // Keep this attempt's emitted batch pinned until the real asset route has written the response.
             batch.handoff(result);
-            return result;
+            return cutAt == null ? result : markPending(result);
         }
 
         // An all-warm strip is served without entering the cold rebuild queue. The probe must already be cached for the
@@ -823,13 +873,26 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         // caller is answered within the deadline; if it abandons, the batch releases when the work eventually stops.
         const batch = makePinBatch();
         const work = limited(async () => {
-            const times = still ? [0] : timesFor((await probeOnce(authorized, source, generation, left())).maxMs);
+            // In pending mode a cold probe also stops at the build deadline, so a probe that outran it leaves time for the
+            // access recheck of the status-only pending answer (off, buildLeft() is the whole budget as before).
+            let probed = null;
+            if (!still) {
+                try { probed = await probeOnce(authorized, source, generation, buildLeft()); } catch (err) {
+                    if (pendingMode && err && err.status === 503 && outOfTime()) throw budgetError();
+                    throw err;
+                }
+            }
+            const times = still ? [0] : timesFor(probed.maxMs);
             if (!times.length) throw notAvailable('The strip window has no frame inside the playable duration');
             const emitted = [];
+            let cutAt = null;
             for (const at of times) {
-                if (Date.now() >= deadline) throw frameError(503, 'frames.unavailable', 'Frame strip could not be rebuilt within the work budget');
+                if (Date.now() >= buildBy) {
+                    if (pendingMode && emitted.length) { cutAt = at; break; }
+                    throw budgetError();
+                }
                 try {
-                    const got = await frameNow(authorized, at, source, generation, 'webp', { timeoutMs: left() });
+                    const got = await frameNow(authorized, at, source, generation, 'webp', { timeoutMs: buildLeft() });
                     const file = framePath(authorized.app_id, authorized.id, got.leaf);
                     batch.pin(file);
                     emitted.push({ at_ms: at, leaf: got.leaf, url: `/v1/frames/${authorized.id}/assets/${got.leaf}` });
@@ -837,12 +900,21 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                     // Only a later timestamp with no decodable picture (for example a longer audio track) keeps the
                     // already valid prefix; timeouts and failed work are reported instead of calling it ready.
                     if (err && err.code === 'frames.not_available' && emitted.length) break;
+                    // In pending mode a rebuild cut short by this strip's build deadline, or a shared rebuild killed by
+                    // its owner's deadline, keeps the finished frames as pending; other failed work stays 503.
+                    if (pendingMode && err && err.status === 503 && (err.timedOut === true || outOfTime())) {
+                        if (!emitted.length) throw budgetError();
+                        cutAt = at;
+                        break;
+                    }
                     throw err;
                 }
             }
-            if (!emitted.length) throw frameError(503, 'frames.unavailable', 'Frame strip could not be rebuilt within the work budget');
-            return await finishStrip(batch, emitted);
-        }, { timeoutMs: Math.max(1, deadline - Date.now()) });
+            if (!emitted.length) throw budgetError();
+            return await finishStrip(batch, emitted, cutAt);
+        }, { timeoutMs: Math.max(1, buildBy - Date.now()) })
+            // A strip still queued when its build time ran out is pending (in pending mode), not failed.
+            .catch((err) => { throw pendingMode && err && err.notStarted ? budgetError() : err; });
 
         let callerAbandoned = false;
         const caller = new Promise((resolve, reject) => {
