@@ -250,10 +250,14 @@ async function runInner(job) {
         if (failedSourceSig != null) err.sourceSig = failedSourceSig;
         return err;
     };
-    const generationFailed = (message) => {
+    // noFrame: ffmpeg read these bytes and found no frame in them (the drawer's outcome `no_frame`). Only such failures
+    // may save a give-up: a draw the store did not answer (5xx, a timeout), one that found another draw of the item
+    // running, or one where ffmpeg did not start says nothing about the bytes.
+    const generationFailed = (message, noFrame = false) => {
         const err = new JobError('generate_failed', message);
         err.sourceId = failedSourceId;
         if (failedSourceSig != null) err.sourceSig = failedSourceSig;
+        if (noFrame) err.noFrame = true;
         return err;
     };
     // A recording the health scan found empty or gone has no frame to take (five such VODs failed as
@@ -304,7 +308,10 @@ async function runInner(job) {
     // while a replaced or healed source (a new fingerprint) is tried again. A failed HEAD is never a verified file.
     if (gaveUpOn(row, failedSourceSig)) throw unavailable(gaveUpMessage(kind));
     if (await failedBefore(job.app_id, kind, id, failedSourceSig) >= GIVE_UP_AFTER) {
-        if (verifiedSig(failedSourceSig)) {
+        // Kept for good only when each of those failures read the bytes and found no frame: three draws the store did
+        // not answer (a B2 outage), or that met another draw of the item, still answer 404 for the week, as before, but
+        // the file is tried again once they age out.
+        if (verifiedSig(failedSourceSig) && await failedBefore(job.app_id, kind, id, failedSourceSig, { noFrame: true }) >= GIVE_UP_AFTER) {
             try {
                 await db.run(`UPDATE ${kind === 'vod' ? 'vods' : 'clips'} SET thumbnail_gave_up = ? WHERE id = ? AND app_id = ?`, [String(failedSourceSig), id, job.app_id]);
             } catch (err) { console.warn(`[Thumbnails] could not save the give-up of ${kind} ${id}: ${err.message}`); }
@@ -331,15 +338,16 @@ async function runInner(job) {
         if (!url) throw generationFailed('Failed to make the audio-only picture');
         return { url, kind, id, audio_only: true };
     }
+    const outcome = {};
     const url = kind === 'vod'
-        ? await thumbService.generateVodThumbnail(id, source.value, replaces)
-        : await thumbService.generateClipThumbnail(id, source.value, { ...replaces, ...(virtual ? { seekSeconds: (Number(row.start_time) || 0) + 0.5, window: clipWindow(row) } : {}) });
+        ? await thumbService.generateVodThumbnail(id, source.value, { ...replaces, outcome })
+        : await thumbService.generateClipThumbnail(id, source.value, { ...replaces, outcome, ...(virtual ? { seekSeconds: (Number(row.start_time) || 0) + 0.5, window: clipWindow(row) } : {}) });
     // A recording the health scan flagged for review that gives no frame is damaged where the frame was taken (VOD 6013,
     // 2026-10-27: no duration, VP9 data ffmpeg cannot decode): that is not going to change by asking again.
     if (!url && recording && recording.health_status === 'needs_review') {
         throw unavailable('The recording is damaged where a frame would be taken (its health scan flagged it for review)');
     }
-    if (!url) throw generationFailed('Failed to generate thumbnail');
+    if (!url) throw generationFailed('Failed to generate thumbnail', outcome.reason === 'no_frame');
     return { url, kind, id };
 }
 
@@ -357,8 +365,9 @@ const GIVE_UP_AFTER = 3;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** This recording's thumbnail jobs that failed to draw a frame (generate_failed) in the last week, for one verified
- *  source generation when sourceSig is given: failures of an older/replaced source never exhaust a replacement. */
-async function failedBefore(appId, kind, id, sourceSig = null) {
+ *  source generation when sourceSig is given: failures of an older/replaced source never exhaust a replacement.
+ *  noFrame: only those where ffmpeg read the bytes and found no frame (result.no_frame; none before 0059's release). */
+async function failedBefore(appId, kind, id, sourceSig = null, { noFrame = false } = {}) {
     const since = new Date(Date.now() - WEEK_MS).toISOString().replace('T', ' ').slice(0, 19);
     const rows = await db.all(`SELECT result FROM media_jobs WHERE job_type = 'thumbnail.regenerate' AND status = 'failed'
         AND error_code = 'generate_failed' AND app_id = ? AND params = ? AND created_at > ?`, [appId, JSON.stringify({ kind, id }), since]);
@@ -371,6 +380,7 @@ async function failedBefore(appId, kind, id, sourceSig = null) {
         let result = null;
         try { result = typeof r.result === 'string' ? JSON.parse(r.result) : r.result; } catch { /* no provenance */ }
         if (!result || result.source_sig == null) continue;
+        if (noFrame && result.no_frame !== true) continue;
         const sig = String(result.source_sig);
         if (sig === want && !sig.endsWith(':unknown')) n++;
     }

@@ -115,7 +115,8 @@ const express = require('express');
         assert.strictEqual(sibCheck.ok, true, JSON.stringify(sibCheck));
         assert.strictEqual(sibCheck.sourceId, sib, 'the unsized B2 sibling is measured by its store and used');
 
-        // 5. The give-up is kept. A file ffmpeg drew no frame from three times (VOD 6030 on 2026-11-02: 47 failed jobs).
+        // 5. The give-up is kept. A file ffmpeg read and drew no frame from three times (VOD 6030 on 2026-11-02: 47 failed
+        //    jobs): each failure says so (no_frame). Failures that never read the bytes are thumbnail-gave-up-unread's.
         const stubbornFile = path.join(V, 'stubborn.webm');
         fs.writeFileSync(stubbornFile, Buffer.alloc(4096, 7));
         const stubborn = Number((await db.run(`INSERT INTO vods (app_id, title, file_path, file_size, is_public, visibility, health_status, created_at)
@@ -124,7 +125,7 @@ const express = require('express');
         for (let i = 0; i < thumbJob.GIVE_UP_AFTER; i++) {
             await db.run(`INSERT INTO media_jobs (id, app_id, job_type, status, params, result, error_code, error, attempts, max_attempts)
                 VALUES (?, 'gu', 'thumbnail.regenerate', 'failed', ?, ?, 'generate_failed', 'Failed to generate thumbnail', 1, 1)`,
-            [`mjob_gaveup_${i}`, JSON.stringify({ kind: 'vod', id: stubborn }), JSON.stringify({ source_sig: sig })]);
+            [`mjob_gaveup_${i}`, JSON.stringify({ kind: 'vod', id: stubborn }), JSON.stringify({ source_sig: sig, no_frame: true })]);
         }
         draws = 0; drawOk = false;
         const g1 = await post('gu', `vod/${stubborn}`);
@@ -167,7 +168,7 @@ const express = require('express');
         for (let i = 0; i < thumbJob.GIVE_UP_AFTER; i++) {
             await db.run(`INSERT INTO media_jobs (id, app_id, job_type, status, params, result, error_code, error, attempts, max_attempts)
                 VALUES (?, 'gu', 'thumbnail.regenerate', 'failed', ?, ?, 'generate_failed', 'Failed to generate thumbnail', 1, 1)`,
-            [`mjob_flaky_${i}`, JSON.stringify({ kind: 'vod', id: flaky }), JSON.stringify({ source_sig: flakySig })]);
+            [`mjob_flaky_${i}`, JSON.stringify({ kind: 'vod', id: flaky }), JSON.stringify({ source_sig: flakySig, no_frame: true })]);
         }
         await post('gu', `vod/${flaky}`);
         assert.strictEqual((await db.get('SELECT thumbnail_gave_up FROM vods WHERE id = ?', [flaky])).thumbnail_gave_up, null, 'nothing saved for unseen bytes');

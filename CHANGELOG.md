@@ -8,7 +8,10 @@
   empty). The recorded size is used only when the HEAD fails or gives no length. After three failed draws from the same
   bytes, the item saves their fingerprint in `thumbnail_gave_up` (migration `0059`). Before, only the week's failed
   jobs were counted, so after a week or a prune the same file was tried again. Now a later ask, a restart or the
-  backfill makes no job for it, and a replaced file is tried again. A failed HEAD is never saved as given up.
+  backfill makes no job for it, and a replaced file is tried again. A failed HEAD is never saved as given up. Only draws
+  in which ffmpeg read the bytes and found no frame count toward it: a draw the store did not answer (a 5xx, a timeout),
+  one that met another draw of the item, or one where ffmpeg did not start still counts for the week, as before, but is
+  never saved (three such draws during a B2 outage had kept a healthy file from ever getting a picture).
 - **No black card when the video has a picture (2026-12-24, the owner: clip 604 on openvibe.live/clips was pure
   black, while 16.6–18.4 s of it showed the scene).** When the frame the picture job picks is nearly black (mean under
   about 2 %), it now tries 16 moments spread over the item's whole length (a virtual clip's own window in its VOD) and
