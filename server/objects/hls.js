@@ -58,10 +58,11 @@ async function timelineOf(obj, { derive = true, fresh = false } = {}) {
     if (isUtcClip(obj)) return { rows: [], window: null };
     const window = await clipWindow(obj);
     if (!window) return { rows: [], window: null };
-    // A clip over a recording is a window in recording time over the joined rows (it may cross a join).
+    // A clip over a recording is a window in recording time over the joined rows (it may cross a join); it needs only
+    // the parts its window touches.
     const src = await model.getObject(window.sourceId);
-    const srcRows = recordings.isRecording(src) ? await recordings.rowsOf(src, { derive, fresh }) : await timeline.list(window.sourceId, timeline.SOURCE);
-    return { rows: timeline.clipRows(srcRows, window.startMs, window.endMs), window };
+    if (recordings.isRecording(src)) return { rows: await recordings.windowRows(src, window.startMs, window.endMs, { derive, fresh }), window };
+    return { rows: timeline.clipRows(await timeline.list(window.sourceId, timeline.SOURCE), window.startMs, window.endMs), window };
 }
 
 /** Whether an object is served openly: not private and not in a developer-project sandbox tenant (GET /o/:id's rule). */
