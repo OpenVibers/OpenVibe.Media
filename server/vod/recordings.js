@@ -275,7 +275,7 @@ async function syncPart(vodId, { visibility, title } = {}) {
     const p = await db.get('SELECT recording_object_id, seq FROM media_recording_parts WHERE vod_id = ?', [Number(vodId)]);
     if (!p) return;
     if (visibility !== undefined) {
-        const vis = ['public', 'unlisted', 'private'].includes(visibility) ? visibility : 'public';
+        const vis = ['public', 'unlisted', 'private'].includes(visibility) ? visibility : 'private';   // an unknown word is private
         const others = await db.all(`SELECT p.vod_id, v.visibility, v.is_public FROM media_recording_parts p LEFT JOIN vods v ON v.id = p.vod_id
             WHERE p.recording_object_id = ? AND p.vod_id <> ?`, [p.recording_object_id, Number(vodId)]);
         for (const o of others) {
