@@ -57,6 +57,9 @@ const ready = (async () => {
     // Demand rollups (F2.4, placement/demand.js): reads per object × region × 5-minute bucket on the same handle.
     require('./placement/demand').useValkey(valkey);
     if (!drill.enabled) await require('./revocations').load();
+    // A restore drill's copy may predate sounds: which of its objects are renders is read once, before it serves
+    // (derive.isSoundRender cannot wait for it; sounds/schema.js).
+    else await require('./sounds/schema').schema();
     await require('./vod/tier-config').init(require('./vod/vod-storage').DEFAULTS);
     await require('./objects/tier-policy').init();
     await require('./placement/cost-tiers').init();
@@ -223,15 +226,7 @@ const ready = (async () => {
     app.options(['/api/v1/:app/*', '/api/v2/:app/*'], async (req, res, next) => {
         if (FRAME_SEARCH_OPTIONS.test(req.path) || isFrameReadPreflight(req.path, req.get('Access-Control-Request-Method'))
             || isTimelinePreflight(req.path, req.get('Access-Control-Request-Method'))) return next();
-        const origin = req.headers.origin;
-        const appRow = await db.getApp(String(req.params.app || ''));
-        if (origin && appRow && db.appAllowedOrigins(appRow).includes(origin)) {
-            res.set('Access-Control-Allow-Origin', origin);
-            res.set('Vary', 'Origin');
-            res.set('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Upload-Token, X-Content-SHA256, Idempotency-Key, If-Match, traceparent, X-OpenVibe-Request-Id');
-            res.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-        }
-        res.sendStatus(204);
+        await auth.tenantPreflight(req, res);
     });
 
     // ── Routes ───────────────────────────────────────────────────
@@ -355,6 +350,8 @@ const ready = (async () => {
     // first and hover previews keep working.
     const frameService = require('./frames/service').createFrameService();
     app.use(require('./frames/routes').createRoutes({ service: frameService, enabled: !drill.enabled }));
+    // Sound peaks (media.sound-peaks@1) under the frames' access rules; off unless MEDIA_SOUND_PEAKS=1.
+    app.use(require('./sounds/peaks-routes').createRoutes({ service: require('./sounds/peaks').createPeaksService({ frames: frameService }) }));
     const timeline = require('./timelines/runtime').createRuntime({
         config, recorder: require('./vod/recorder'),
         enabled: !drill.enabled && process.env.MEDIA_TIMELINE_ENABLED === '1',
@@ -425,8 +422,10 @@ const ready = (async () => {
     app.use('/api/v1/:app/admin/storage', require('./admin/routes'));
     app.use('/api/v2/:app/objects', require('./objects/routes'));   // canonical object API (docs/object-model.md)
     app.use('/api/v2/:app/jobs', require('./jobs/routes'));         // media jobs: thumbnails, split/remux, invariant scans
+    app.use('/api/v2/:app/sounds', require('./sounds/routes'));     // sounds: recipes over moments, rendered and cached (docs/sounds.md)
     app.use('/api/v2/:app/namespaces', require('./objects/namespace-routes'));   // a tenant's namespaces: policy, quotas, usage
     app.use('/o', require('./objects/routes').publicRouter);        // object bytes (public, or signed)
+    app.use(require('./sounds/routes').publicRouter);                // /s/:snd/audio: the playback render, access rechecked
     // The agent layer (openvibe-shared/agent-layer): /.well-known/agent.json, and the Markdown twins of the public
     // pages (the media index and a watch page). Entered only for the manifest and a twin request — a `.md` path,
     // ?format=markdown or an explicit text/markdown preference — because the layer renders every page signed out, and a
@@ -508,6 +507,9 @@ const ready = (async () => {
         // minute, and every closed hour sent as media.usage.recorded (server/s3/usage.js).
         const s3usage = require('./s3/usage');
         every(30 * 1000, async () => { try { await s3usage.flush(); } catch (err) { console.warn('[S3] usage flush:', err.message); } });
+        // Bytes read out of B2 by purpose, against its daily cap (server/placement/b2-reads.js; the admin storage page),
+        // and what a script kept on disk because its own last write failed (scripts/r2-eviction-drill.js).
+        every(30 * 1000, async () => { try { await require('./placement/b2-reads').flush({ spooled: true }); } catch (err) { console.warn('[B2] read counts flush:', err.message); } });
         every(60 * 1000, async () => { try { await s3usage.sample(); } catch (err) { console.warn('[S3] usage sample:', err.message); } });
         every(5 * 60 * 1000, async () => {
             try { const n = await s3usage.emit(); if (n) console.log(`[S3] ${n} usage rollup(s) sent`); } catch (err) { console.warn('[S3] usage rollups:', err.message); }
@@ -534,6 +536,8 @@ const ready = (async () => {
         // Object model: purge native objects whose soft-delete retention has passed (held ones are kept).
         every(60 * 60 * 1000, async () => {
             try { const n = await require('./objects/model').purgeExpired(); if (n) console.log(`[Objects] Purged ${n} expired deleted object(s)`); } catch (err) { console.warn('[Objects] purge:', err.message); }
+            // A deleted account's media that a retention hold kept: erased once the hold is released (server/account-data.js).
+            try { const r = await require('./account-data').eraseReleased(); if (r.erased) console.log(`[AccountData] Erased ${r.erased} item(s) of deleted accounts after their hold, ${r.still_held} still held`); } catch (err) { console.warn('[AccountData] after-hold sweep:', err.message); }
             // A projected object (a deleted clip's/VOD's) whose durable timeline delete failed keeps its rows; retry them.
             try { const r = await require('./objects/timeline').sweepPendingRemovals(); if (r.objects) console.log(`[Objects] Timeline retry: ${r.removed} row(s) of ${r.objects} gone object(s) removed, ${r.pending} still pending`); } catch (err) { console.warn('[Objects] timeline retry:', err.message); }
             try {
@@ -610,6 +614,11 @@ const ready = (async () => {
         require('./watch-ids').backfillAll({ log: console })
             .then((r) => console.log(`[WatchId] backfill done: ${r.filled} row(s) filled, ${r.remaining} left without an id`))
             .catch((err) => console.warn('[WatchId] backfill stopped:', err.message));
+        // Clips cut in recording time before #890 were saved public over a private recording: once, each is brought
+        // down to its recording's visibility (vod/recording-clip-caps.js); a failure leaves it for the next boot.
+        require('./vod/recording-clip-caps').sweep({ sharing: app.locals.sharing, log: console })
+            .then((r) => { if (!r.skipped) console.log(`[Clips] recording clips: ${r.capped} of ${r.checked} capped at their recording's visibility${r.failed ? `, ${r.failed} left for the next boot` : ''}`); })
+            .catch((err) => console.warn('[Clips] recording clip sweep stopped (tried again at the next boot):', err.message));
     });
 
     // A drill whose port is taken stops instead of running unready.
@@ -650,6 +659,7 @@ const ready = (async () => {
             () => { const v = require('./actor-limits').valkey(); if (v) v.close().catch(() => {}); },
             () => { for (const t of timers) clearInterval(t); },
             () => require('./s3/usage').flush().catch((err) => console.warn('[S3] usage flush at stop:', err.message)),
+            () => require('./placement/b2-reads').flush().catch((err) => console.warn('[B2] read counts flush at stop:', err.message)),
         ],
         close: [async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); }, () => db.close()],
         deadlineMs: 70000,
