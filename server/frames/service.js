@@ -729,7 +729,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         try {
             return await buildStrip(objectId, fromMs, toMs, principal, limit, pendingMode);
         } catch (err) {
-            if (pendingMode && err && typeof err.stripPending === 'function') return err.stripPending();
+            if (pendingMode && err && typeof err.stripPending === 'function') return await err.stripPending();
             throw err;
         }
     }
@@ -753,14 +753,23 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         const buildLeft = () => Math.max(1, buildBy - Date.now());
         const outOfTime = () => Date.now() + 25 >= buildBy;
         let authorized = null;
-        // A status-only pending strip has no URL; it is never answered for an object removed while the strip waited.
-        const pendingOnly = () => {
+        const budgetFailure = () => frameError(503, 'frames.unavailable', 'Frame strip could not be rebuilt within the work budget');
+        // A status-only pending strip has no URL, but it names the object: access is checked again right before it is
+        // answered (withdrawn or deleted while the strip waited: 404 like a missing id), and it is never answered for an
+        // object removed meanwhile. A recheck that fails or does not answer within the budget is unknown, not pending.
+        const pendingOnly = async () => {
+            let current;
+            try {
+                current = await timedWait(authorize(objectId, principal), left(), 'Frame strip could not be verified within the work budget');
+            } catch (err) {
+                if (err && (err.status === 403 || err.status === 404)) throw err;
+                throw budgetFailure();
+            }
             if (retired(authorized, epochOf(authorized))) throw notFound();
-            return markPending({ object_id: authorized.id, from_ms: fromMs, to_ms: toMs, frames: { status: 'pending' } });
+            return markPending({ object_id: current.id, from_ms: fromMs, to_ms: toMs, frames: { status: 'pending' } });
         };
         // A budget error is only made after authorization; in pending mode frameStrip turns it into pendingOnly().
-        const budgetError = () => Object.assign(frameError(503, 'frames.unavailable', 'Frame strip could not be rebuilt within the work budget'),
-            pendingMode ? { stripPending: pendingOnly } : {});
+        const budgetError = () => Object.assign(budgetFailure(), pendingMode ? { stripPending: pendingOnly } : {});
         // Authorize before any active-state decision. Active recordings stay unavailable on the cold path until the
         // live frame handler can serve the exact URLs this route would emit.
         authorized = await timedWait(authorize(objectId, principal), left(), 'Frame strip could not be verified within the work budget');
@@ -864,7 +873,16 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         // caller is answered within the deadline; if it abandons, the batch releases when the work eventually stops.
         const batch = makePinBatch();
         const work = limited(async () => {
-            const times = still ? [0] : timesFor((await probeOnce(authorized, source, generation, left())).maxMs);
+            // In pending mode a cold probe also stops at the build deadline, so a probe that outran it leaves time for the
+            // access recheck of the status-only pending answer (off, buildLeft() is the whole budget as before).
+            let probed = null;
+            if (!still) {
+                try { probed = await probeOnce(authorized, source, generation, buildLeft()); } catch (err) {
+                    if (pendingMode && err && err.status === 503 && outOfTime()) throw budgetError();
+                    throw err;
+                }
+            }
+            const times = still ? [0] : timesFor(probed.maxMs);
             if (!times.length) throw notAvailable('The strip window has no frame inside the playable duration');
             const emitted = [];
             let cutAt = null;

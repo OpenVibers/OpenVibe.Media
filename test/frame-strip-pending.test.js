@@ -50,7 +50,14 @@ const { spawnSync } = require('child_process');
     const hang = new Set(), fail = new Set(), calls = new Map();
     let onHang = () => {};
     const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
-    const deriveJobs = { ...realDerive, ffmpeg: async (args, opts = {}) => {
+    // A probe that hangs until its own deadline (then fails like a killed ffprobe).
+    let probeHang = false;
+    const probeTimeouts = [];
+    const deriveJobs = { ...realDerive, probeStreams: async (source, opts = {}) => {
+        if (probeHang) probeTimeouts.push(opts.timeoutMs);
+        if (probeHang) { await sleep(opts.timeoutMs || 60000); throw new Error('ffprobe killed'); }
+        return await realDerive.probeStreams(source, opts);
+    }, ffmpeg: async (args, opts = {}) => {
         const i = args.indexOf('-ss');
         if (i < 0) return await realDerive.ffmpeg(args, opts);
         const at = Number(args[i + 1]);
@@ -60,9 +67,16 @@ const { spawnSync } = require('child_process');
         return await realDerive.ffmpeg(args, opts);
     } };
     let deny = false;
+    // Per object: withdraw access, or stall every lookup, from the moment its first authorization has answered.
+    const denyIds = new Set(), stallIds = new Set(), afterAuthorize = new Map();
     const objectAccess = { ...realAccess, objectFor: async (...args) => {
-        if (deny) throw Object.assign(new Error('gone'), { status: 404 });
-        return await realAccess.objectFor(...args);
+        const id = String(args[0]);
+        if (stallIds.has(id)) return await new Promise(() => {});
+        if (deny || denyIds.has(id)) throw Object.assign(new Error('gone'), { status: 404 });
+        const obj = await realAccess.objectFor(...args);
+        const then = afterAuthorize.get(id);
+        if (then) { afterAuthorize.delete(id); then(); }
+        return obj;
     } };
 
     const serve = async (service) => {
@@ -84,7 +98,10 @@ const { spawnSync } = require('child_process');
     const off = createFrameService({ deriveJobs, objectAccess, stripBudgetMs: BUDGET });
     const live = await serve(on);
     const plain = await serve(off);
-    const reset = () => { hang.clear(); fail.clear(); calls.clear(); deny = false; onHang = () => {}; };
+    const reset = () => {
+        hang.clear(); fail.clear(); calls.clear(); deny = false; onHang = () => {};
+        denyIds.clear(); stallIds.clear(); afterAuthorize.clear(); probeHang = false;
+    };
     try {
         // 1. The second frame outruns the budget: 202 with the first frame as a ready subwindow [0, 5000).
         {
@@ -170,7 +187,47 @@ const { spawnSync } = require('child_process');
             assert.strictEqual(r.status, 202, r.text.slice(0, 300));
             assert.strictEqual(r.body.frames.status, 'pending');
             assert.strictEqual(calls.get(0), undefined, 'the queued strip never started a rebuild');
+
+            // 6b. Access withdrawn while the strip sat in the queue: the status-only pending answer is rechecked
+            // and is 404 like a missing id, not 202 with the object id.
+            const withdrawn = await mk('Withdrawn while queued');
+            afterAuthorize.set(withdrawn, () => denyIds.add(withdrawn));
+            const gone = await live.get(`/v1/frames/${withdrawn}/strip?from_ms=0&to_ms=4000&limit=1`);
+            assert.strictEqual(gone.status, 404, gone.text.slice(0, 300));
+            assert.strictEqual(gone.body.code, 'resource.not_found');
+            assert.ok(!gone.text.includes(withdrawn), 'a denied caller does not get the object id back');
+
+            // 6c. The access recheck does not answer within the budget: unknown access is not pending; it stays 503.
+            const stalled = await mk('Recheck stalls');
+            afterAuthorize.set(stalled, () => stallIds.add(stalled));
+            const started = Date.now();
+            const unknown = await live.get(`/v1/frames/${stalled}/strip?from_ms=0&to_ms=4000&limit=1`);
+            assert.strictEqual(unknown.status, 503, unknown.text.slice(0, 300));
+            assert.strictEqual(unknown.body.code, 'frames.unavailable');
+            assert.ok(Date.now() - started < BUDGET + 400, 'the stalled recheck is still answered within the budget');
+            assert.strictEqual(calls.get(0), undefined);
             await Promise.allSettled(slow);
+        }
+
+        // 6d. A probe that outruns the build time: nothing finished, so a status-only pending strip (after the recheck)...
+        {
+            const id = await mk('Slow probe');
+            reset(); probeHang = true;
+            const r = await live.get(`/v1/frames/${id}/strip?from_ms=0&to_ms=4000&limit=1`);
+            assert.strictEqual(r.status, 202, r.text.slice(0, 300));
+            assert.deepStrictEqual(r.body, { object_id: id, from_ms: 0, to_ms: 4000, frames: { status: 'pending' } });
+            // The probe is cut at the build deadline (a quarter of this budget before its end), not at the end itself,
+            // so the recheck of that pending answer does not race the caller's deadline.
+            assert.ok(probeTimeouts.length === 1 && probeTimeouts[0] <= BUDGET - BUDGET / 4, `probe deadline ${probeTimeouts}`);
+        }
+        // ...and 404 when access was withdrawn while the probe ran.
+        {
+            const id = await mk('Slow probe, withdrawn');
+            reset(); probeHang = true;
+            afterAuthorize.set(id, () => denyIds.add(id));
+            const r = await live.get(`/v1/frames/${id}/strip?from_ms=0&to_ms=4000&limit=1`);
+            assert.strictEqual(r.status, 404, r.text.slice(0, 300));
+            assert.strictEqual(r.body.code, 'resource.not_found');
         }
 
         // 7. The twin path: a caller that does not ask for pending (the MCP strip tool) still gets 503.
