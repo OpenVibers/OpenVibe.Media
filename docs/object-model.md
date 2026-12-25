@@ -978,7 +978,8 @@ in `media_tier_decisions_24h{target="object",action,outcome}` on `/metrics` (VOD
 **Receipts.** The same rows are also read as receipts (`tiering.receipts24h`), so a held or backed-off move is
 never lost among refusals: per action, `decided` (a dry run: what the sweep would move), `applied` (a move made),
 `already`, `held` (refused because a hold froze placement, including a hold placed during the copy; the row's
-`error` is `held`), `refused` (every other refusal) and `failed`. A sweep's refusal is logged once a day per kind,
+`error` is `held`, or for a hold during the copy logged by an earlier release, `changed during the copy` with a
+reason saying the object was put under a hold), `refused` (every other refusal) and `failed`. A sweep's refusal is logged once a day per kind,
 a hold's or any other, so a hold placed after another refusal that day is still logged and counted as held.
 `backoff` is now, not 24 hours: how many objects per action the sweep skips because a move of theirs failed within
 6 hours and is still open (a ready object not yet in R2, an R2 copy still on record; a deleted object or a move
@@ -1002,7 +1003,7 @@ sweep. It only counts: nothing is moved, split or proposed.
 | method | path | notes |
 |---|---|---|
 | GET | `/tiers/objects/policy` | `gate`, each threshold as `{ value, default, source }`, the rules in words, R2's status, `candidates` (what would be promoted now: `object_id`, `unique_viewers_7d`, `last_viewed_day`, `origin_7d` (`misses`, `bytes`, `usd` over the 7 days, whether or not the origin rule is on; null with `origin_7d_error` when unreadable), `blocked_by` when something on record would refuse it; `?limit`), `decisions.last_24h` per action and outcome, `decisions.receipts_24h` (see Receipts above) and the 20 most recent |
-| GET | `/tiers/objects/decisions` | `?object_id&action=promote\|demote&outcome=done\|already\|refused\|failed\|dry_run&limit (≤200)&before_id` → `{ decisions, next_before_id }`, newest first |
+| GET | `/tiers/objects/decisions` | `?object_id&action=promote\|demote&outcome=done\|already\|refused\|failed\|dry_run&receipt=decided\|applied\|already\|held\|refused\|failed&limit (≤200)&before_id` → `{ decisions, next_before_id }`, newest first; each decision carries its `receipt` (see Receipts above), and `receipt=held` lists only the refusals a hold made. An unknown receipt answers 400 |
 | GET / POST | `/config/media.object_tier`, `…/history`, `…/rollback` | the policy's revisions (`POST …/media.object_tier` `{ values: { active: true }, merge: true, reason }` turns the gate on) |
 
 **With the gate on and then off again,** placement freezes: promoted objects keep playing from R2, and a

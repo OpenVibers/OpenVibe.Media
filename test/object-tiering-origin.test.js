@@ -81,6 +81,10 @@ const crypto = require('crypto');
     origin.record({ objectId: a, provider: 'local', bytes: 5 * GB, now });
     origin.record({ objectId: b, provider: 'b2', bytes: GB, now: now - 9 * 864e5 }); // outside the window and the 8 kept days
     assert.strictEqual(await origin.flush(), 3, 'three (object, hour, provider) rows');
+    // The SDK refuses two migrations with one number at boot: main took 0058 (sound render mark), so this table is 0059.
+    const numbers = fs.readdirSync(path.join(__dirname, '../migrations')).filter((f) => /^\d{4}_.*\.sql$/.test(f)).map((f) => f.slice(0, 4));
+    assert.deepStrictEqual(numbers.filter((n, i) => numbers.indexOf(n) !== i), [], 'no two migrations share a number');
+    assert.ok(fs.existsSync(path.join(__dirname, '../migrations/0059_object_origin_hourly.sql')), 'the origin reads table is migration 0059');
     const cols = (await db.all('SELECT * FROM media_object_origin_hourly ORDER BY object_id, provider')).map((r) => Object.keys(r).sort().join(','));
     assert.deepStrictEqual([...new Set(cols)], ['bytes,hour,misses,object_id,provider'], 'a row names no reader');
     let st = await origin.stats({ ids: [a, b], now });
