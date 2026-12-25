@@ -358,9 +358,9 @@ async function _createRecordingClip(req, res, vod, startTime, endTime, body) {
     const byApp = req.authType === 'app';
     const first = await db.getVodById(rec.vod_id, req.appId) || vod;
     const recObj = await require('../objects/model').getObject(rec.id);
-    // Never more visible than the recording it plays, as on the VOD path above: its first part and its own object
-    // (a missing object counts as private).
-    const visibility = capVisibility(capVisibility(VALID_VIS.has(body.visibility) ? body.visibility : 'public', _sourceVisibility(first)), recObj && recObj.visibility);
+    // Never more visible than the recording it plays, as on the VOD path above: its first part, its own object and
+    // every other part (recordings.visibilityOf; a missing one counts as private).
+    const visibility = capVisibility(capVisibility(VALID_VIS.has(body.visibility) ? body.visibility : 'public', _sourceVisibility(first)), await recordings.visibilityOf(rec.id));
     const timeline = require('../objects/timeline');
     const rows = config.hls.enabled ? timeline.clipRows(await recordings.rowsOf(recObj), Math.round(startTime * 1000), Math.round(endTime * 1000)) : [];
     if (!rows.some((r) => Number(r.seq) > 0)) {

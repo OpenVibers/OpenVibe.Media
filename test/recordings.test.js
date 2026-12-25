@@ -214,6 +214,27 @@ const express = require('express');
     assert.strictEqual((await call('PUT', `/api/v1/live/vods/${p1.id}`, { visibility: 'public' })).status, 200);
     console.log('✅ clips in recording time saved before the cap are capped once at boot');
 
+    // A recording made before #886: its later part was made private on its own share sheet, so the first part and the
+    // recording's object stayed public. A clip across the join plays that private part, so it is private, both when the
+    // boot sweep finds one saved before and when it is cut now.
+    await db.setVodVisibility(p2.id, 'private');   // that part alone, as the share sheet did before #886
+    assert.deepStrictEqual([(await db.getVodById(p1.id)).visibility, (await model.getObject(rec.id)).visibility], ['public', 'public']);
+    assert.strictEqual((await get(`/o/${clipObj}/source/p2-000001.m4s`)).status, 200, 'a public clip saved before plays the private part');
+    await db.run('DELETE FROM media_settings WHERE key = ?', [caps.KEY]);   // a first boot of this release
+    assert.strictEqual((await caps.sweep({ sharing })).capped, 1);
+    assert.strictEqual((await db.getClipById(joinClip)).visibility, 'private', 'the clip saved before over the private part');
+    assert.strictEqual(await audience(), 'private', 'and its share row');
+    assert.strictEqual((await get(`/o/${clipObj}/source/p2-000001.m4s`)).status, 404, 'its segments need a signature');
+    assert.strictEqual((await call('DELETE', `/api/v1/live/clips/${joinClip}`)).status, 200, 'gone, so the next window is no duplicate');
+    r = await call('POST', '/api/v1/live/clips', { vod_id: p2.id, start_s: 9, end_s: 13, recording_time: 1 });
+    assert.strictEqual(r.status, 201, JSON.stringify(r.body));
+    assert.deepStrictEqual([r.body.recording_id, r.body.visibility, r.body.is_public], [rec.id, 'private', false], 'a new clip over the private part');
+    const mixedObj = (await db.getClipById(r.body.id)).object_id;
+    assert.strictEqual((await get(`/o/${mixedObj}/source/p2-000001.m4s`)).status, 404, 'its private part\'s segments need a signature');
+    assert.strictEqual((await call('DELETE', `/api/v1/live/clips/${r.body.id}`)).status, 200);
+    await db.setVodVisibility(p2.id, 'public');
+    console.log('✅ a recording whose later part is private (before #886) caps its clips, cut now or saved before');
+
     // Fewer than two parts: no recording.
     assert.deepStrictEqual((await call('PUT', '/api/v1/live/recordings/stream:2795', { parts: [p1.id] })).body, { recording: null });
     assert.strictEqual((await call('GET', '/api/v1/live/recordings/stream:2795')).status, 404);
