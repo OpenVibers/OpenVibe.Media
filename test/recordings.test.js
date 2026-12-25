@@ -71,6 +71,7 @@ const express = require('express');
     app.use('/api/v1/:app/clips', require('../server/vod/clips-routes'));
     app.use('/api/v1/:app/recordings', require('../server/vod/recordings').router);
     app.use('/o', require('../server/objects/routes').publicRouter);
+    app.use('/', require('../server/public/routes'));
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const api = `http://127.0.0.1:${server.address().port}`;
@@ -150,6 +151,19 @@ const express = require('express');
     assert.strictEqual((await model.getObject(rec.id)).visibility, 'private', 'and the recording');
     assert.strictEqual((await get(`/o/${rec.id}/master.m3u8`)).status, 404, 'a private recording needs its signature');
     assert.strictEqual(model.parseJson((await model.getObject(rec.id)).metadata, {}).title, 'BIRD DRAMA', 'the title without "(Part 1)"');
+    // A clip in recording time of a private recording is private too, asked for nothing or for public.
+    for (const [asked, from] of [[undefined, 1], ['public', 2]]) {
+        r = await call('POST', '/api/v1/live/clips', { vod_id: p2.id, start_s: from, end_s: from + 4, recording_time: 1, visibility: asked });
+        assert.strictEqual(r.status, 201, JSON.stringify(r.body));
+        assert.deepStrictEqual([r.body.recording_id, r.body.visibility, r.body.is_public], [rec.id, 'private', false], `asked ${asked}`);
+        const privClip = await db.getClipById(r.body.id);
+        assert.deepStrictEqual([privClip.visibility, privClip.is_public], ['private', 0], 'the row');
+        assert.strictEqual((await model.getObject(privClip.object_id)).visibility, 'private', 'and its object');
+        assert.strictEqual((await get(`/c/${r.body.id}`)).status, 404, 'its watch URL needs a signature');
+        assert.strictEqual((await get(`/o/${privClip.object_id}/master.m3u8`)).status, 404, 'and its playlist');
+        assert.strictEqual((await get(`/o/${privClip.object_id}/source/p1-000001.m4s`)).status, 404, 'and its segments');
+        assert.strictEqual((await call('DELETE', `/api/v1/live/clips/${r.body.id}`)).status, 200, 'gone, so the next window is no duplicate');
+    }
     await call('PUT', `/api/v1/live/vods/${p1.id}`, { visibility: 'public' });
     assert.strictEqual((await db.getVodById(p2.id)).visibility, 'public');
 

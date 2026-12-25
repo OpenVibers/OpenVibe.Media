@@ -48,8 +48,8 @@ without `DATABASE_URL`, development uses an embedded PGlite database in `data/pg
   export and deletion), OpenVibe.Live (`live.lineage.resolve`), OpenVibe.Events (the outbox relay and
   the account and revocation subscriptions)
 - Backblaze B2 and Cloudflare R2 (S3 API) when configured; `ffmpeg`/`ffprobe` on the host
-- `openvibe-contracts` v0.497.0, `openvibe-sdk` v0.246.0 (tokens, events outbox, usage readings, per-actor limits),
-  `openvibe-shared` v4.519.0, pinned by release tarball
+- `openvibe-contracts` v0.498.0, `openvibe-sdk` v0.246.0 (tokens, events outbox, usage readings, per-actor limits),
+  `openvibe-shared` v4.520.0, pinned by release tarball
 
 ## Capabilities
 
@@ -133,7 +133,7 @@ server/
                          storage.orphans.scan (monthly storage orphan report, service-wide, report only),
                          storage.move.cleanup (the alert for placement moves whose delete keeps failing, service-wide)
   client-ip.js           trust proxy = loopback; req.ip is the only client address
-(openvibe-shared v4.519.0, openvibe-contracts v0.497.0, openvibe-sdk v0.246.0: pinned release tarballs, installed by npm)
+(openvibe-shared v4.520.0, openvibe-contracts v0.498.0, openvibe-sdk v0.246.0: pinned release tarballs, installed by npm)
 scripts/smoke-test.sh    end-to-end smoke test (boots a temp instance)
 scripts/reconcile-objects.js / object-invariant.js / no-good-copy-report.js   object-model operator tools
 scripts/media-jobs.js     list jobs, run the size-invariant scan (dry run by default), approve/cancel proposals
@@ -244,7 +244,7 @@ and in `scripts/smoke-test.sh`.
 
 | method | path | notes |
 |---|---|---|
-| POST | `/vods` | `{ title?, stream_id?, stream_key?, managed_stream_id?, user_id?, meta?, visibility?, clips_only? }` → `{ id }` |
+| POST | `/vods` | `{ title?, stream_id?, stream_key?, managed_stream_id?, user_id?, meta?, visibility?, clips_only? }` → `{ id }` (`visibility`: `public`, `unlisted` or `private`, `public` when absent; any other word is 400 `media.vod.invalid_visibility` and no VOD is made) |
 | POST | `/vods/:id/ingest/rtmp` | `{ rtmp_url }` → **202**; ffmpeg pulls the URL, lossless stream-copy → fragmented `.mp4`. Only allow-listed RTMP servers (`MEDIA_RTMP_PULL_ALLOW`, a list of `host:port` or `host:low-high`, default `127.0.0.1:1935,localhost:1935,[::1]:1935,127.0.0.1:19360-19399`: Live's RTMP server and OpenRestream's loopback play ports on this host) and a plain `rtmp[s]://host[:port]/path` shape (no user info, whitespace or backslash); anything else is **400** and starts nothing |
 | POST | `/vods/:id/ingest/mpegts` | `{ url, audio_url? }` → **202**, same guards and answers as RTMP. Media GETs the `http://` MPEG-TS stream itself (JSMPEG: MPEG-1 video + MP2 audio), follows no redirect, and pipes the bytes into ffmpeg, which never sees the URL: H.264 (`libx264` veryfast, CRF 21, even dimensions, a keyframe every 2 s) + AAC 128k in the same fragmented `.mp4`. `audio_url` is a second source with the sound alone; a source with no picture records as audio only. The recording ends when `url` ends or sends nothing for 15 s (`MEDIA_MPEGTS_IDLE_MS`). Only allow-listed sources (`MEDIA_MPEGTS_PULL_ALLOW`, default `127.0.0.1:9710-9899`: Live's JSMPEG relay ports) and a plain `http://host[:port]/path` shape (no user info, query or fragment); anything else is **400** and starts nothing. The path holds the stream key and is never logged. Ingest status says `kind: "mpegts"` |
 | POST | `/vods/:id/ingest/rtp/start` | `{ video: {payloadType, codec, clockRate, ssrc?, parameters?}, audio?: {…} }` → `{ videoPort, audioPort }` from UDP 12000-12199; point PlainRtpTransports at `127.0.0.1` (RTCP = port+1) |
@@ -256,7 +256,7 @@ and in `scripts/smoke-test.sh`.
 | GET | `/vods/:id` | `{ id, watch_id, title, status, duration, playback_url, hls_url, thumbnail_url, storage_provider, readiness, … }` (`watch_id`: the item's 11-character id on openvibe.video's `/watch?v=` page, [below](#watch-ids); `readiness`: [below](#readiness); `hls_url`, with `hls_expires_at` when signed: the object's master playlist with `MEDIA_HLS_ENABLED`, docs/media-fabric.md §3) |
 | GET | `/vods/:id/rundown-authority?stream_id=…` | Internal Live-only check (`svc:live`, existing `media.object.read` grant, no user delegation). Reads the exact finished Live recording's eligibility and its current share together; 200 returns only `{ exists, visibility }` with `no-store` and `x-ov-fresh-read: 1`. Missing, mismatched or ineligible recordings return `false/null`; a failed check is not proof. |
 | GET | `/vods?limit&offset&user_id&stream_id&managed_stream_id&include_private&order&since` | list; `include_private` app-key only; `order` = newest\|oldest\|views; `since` = created at or after (ISO 8601 or `YYYY-MM-DD HH:MM:SS`, UTC) |
-| PUT | `/vods/:id` | `{ title?, description?, visibility?, stream_id? }` (`stream_id`: the app only, once: files a VOD another service recorded under the app's stream; 409 `media.vod.stream_linked` if it is filed under another) |
+| PUT | `/vods/:id` | `{ title?, description?, visibility?, stream_id? }` (`visibility` is `public`, `unlisted` or `private`; any other word is 400 `media.vod.invalid_visibility` and nothing is saved. `stream_id`: the app only, once: files a VOD another service recorded under the app's stream; 409 `media.vod.stream_linked` if it is filed under another) |
 | DELETE | `/vods/:id` | deletes local + B2 + R2 objects + row |
 
 `status`: `pending → recording → ready | failed` (derived; failures come from
@@ -308,7 +308,7 @@ lossless `.master.mkv` recovery archive. A `.seekable` sidecar is remuxed every
 | POST | `/clips/:id/recut` | `{ materialize? }` → a file-less clip over a timeline turns virtual (200, the clip); otherwise (or `materialize: true`) **202** `{ id, status, job_id }` (`clip.cut`; a virtual clip stays ready while it is cut) |
 | POST | `/clips/:id/trim` | `{ start_s, end_s }`, seconds into the clip (at least 1 s apart) → the clip narrows in place: same id and title, its window of the source shrinks and it is cut again from the source (**202** `{ id, status: 'processing', job_id }`, `clip.cut`, `clip.ready` again; the superseded file is removed), or a virtual clip plays the narrower window at once (200, the clip); the whole clip → 200 `unchanged: true`; a file clip is `processing` from the answer until its cut is in; still being cut (or a queued/running `clip.cut`) → 409; under a retention hold (its own or its VOD's) → 409 `media.object.held`; no source VOD (a browser upload), a file moved to cloud storage or an unreadable source recording → 422; a cut that fails for good gives the clip its previous window and file back (`clip.ready` again) |
 | GET | `/clips?limit&offset&vod_id&stream_id&user_id&channel_user_id&hide_self&include_private&order&auto_generated&status&since` | list; `channel_user_id` = clipped-channel owner; `include_private` app-key only; `auto_generated=1\|0` = cut by the app's automation (AI auto-clips) or made by a person; `status=ready` = playable clips only; `since` as for VODs |
-| PUT | `/clips/:id` | `{ title?, visibility?, auto_generated? }` (`auto_generated` app key only, 403 when acting for a user) |
+| PUT | `/clips/:id` | `{ title?, visibility?, auto_generated? }` (`visibility`: `public`, `unlisted` or `private`, else 400 `media.clip.invalid_visibility`; `auto_generated` app key only, 403 when acting for a user) |
 | DELETE | `/clips/:id` | local + offloaded objects + row; a timeline clip's own rows and edge bytes go with it, while every location the source still names — a materialized clip's interior — stays (docs/materialized-clips.md) |
 
 ### Pastes
@@ -585,7 +585,7 @@ aggregated and stay queued. The runbook is `docs/cutover-media-billing-readings.
 | `GET /sitemap.xml` | the media index and the watch pages Media is the canonical home of: public, playable VODs and clips of apps other than Live (Live lists its own `/vod` and `/clip` pages), never AI clips, private, unlisted, sandbox, recording or failed items; thumbnails as image entries. Every listed page renders `index, follow` |
 | `GET /llms.txt` | a map of the site for language-model crawlers |
 | `GET /llms-full.txt` | the same map plus the full text of the index and the newest watch pages Media is the canonical home of (`openvibe-shared/seo.llmsFull`; rendering stops at 512 KB, and any further pages become its "truncated" line) |
-| `GET /live/:sel/frame.jpg` | **live frame API** — near-realtime JPEG frame of an actively-live stream slot, extracted from its in-progress recording. `:sel` = slot id (`1`), slot **slug** (`whip`), or **`@username`** (that streamer's top-viewed live slot; slug/username resolve via the app's `/api/streams` listing, cached 5s). Optional `?w=64..1920` scales the width, `?app=` selects the tenant (default `live`; internal base URLs from `APP_INTERNAL_URLS` JSON env or `LIVE_APP_INTERNAL_URL`). Cached **5s per slot** (that cache is the rate limit), CORS-open for external APIs/bots/dashboards. Not live → **404 with a styled OFFLINE card** (real JPEG bytes — dev pipelines decode the body as image/jpeg) so `<img>` embeds degrade nicely (`?format=json` for JSON errors); `503` + card when live but a frame can't be cut. |
+| `GET /live/:sel/frame.jpg` | **live frame API** — near-realtime JPEG frame of an actively-live stream slot, extracted from its in-progress recording. `:sel` = slot id (`1`), slot **slug** (`whip`), or **`@username`** (that streamer's top-viewed live slot; slug/username resolve via the app's `/api/streams` listing, cached 5s). Optional `?w=64..1920` scales the width, `?app=` selects the tenant (default `live`; internal base URLs from `APP_INTERNAL_URLS` JSON env or `LIVE_APP_INTERNAL_URL`). Cached **5s per slot** (that cache is the rate limit), CORS-open for external APIs/bots/dashboards. Only a public recording has a frame: a private or unlisted one answers like an idle slot. Not live → **404 with a styled OFFLINE card** (real JPEG bytes — dev pipelines decode the body as image/jpeg) so `<img>` embeds degrade nicely (`?format=json` for JSON errors); `503` + card when live but a frame can't be cut. |
 
 Sitemap entries carry lastmod from the release commit for the index and each watch item's recorded time.
 
@@ -833,7 +833,7 @@ Rollback: ovhost puts the previous sha back by itself when `/api/ready` does not
 restart; afterwards `sudo ovhost rollback media --to <sha>`.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.497.0
+- openvibe-contracts: v0.498.0
 - openvibe-sdk: v0.246.0
-- openvibe-shared: v4.519.0
+- openvibe-shared: v4.520.0
 <!-- versions:end -->
