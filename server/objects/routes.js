@@ -16,7 +16,7 @@
  * DELETE /:id                 soft delete (bytes kept MEDIA_DELETE_RETENTION_DAYS); 409 when held
  * POST   /:id/restore         undo a soft delete inside the retention period
  * POST   /:id/rotate          turn a ready JPEG/PNG/WebP picture 90/180/270 degrees (owner only; audited;
- *                              Idempotency-Key or If-Match: content_hash makes a retry answer once)
+ *                              Idempotency-Key or If-Match: turn_tag makes a retry answer once)
  * GET    /:id/download        302 to the public location, or a signed short-lived URL for private objects
  * GET    /:id/holds           retention holds (?all=1 includes released), and the holds a clip inherits from its VOD
  * POST   /:id/holds           place a hold  { kind, reason, note, placed_by | created_by }   (app key only)
@@ -66,6 +66,7 @@ const { tenantAuth, tenantCors, tenantPath, namespaceGrant } = require('../auth'
 const { announce } = require('../announce');
 const { limits } = require('../actor-limits');
 const review = require('./review');
+const aiTraining = require('../ai-training');
 
 const MB = 1024 * 1024;
 // Each route checks its verb for the namespace it works in (the object's, or the one init names).
@@ -110,7 +111,13 @@ function subjectFrom(req) {
 
 // An app acting for one of its users (X-OV-User-Id) sees public/unlisted objects
 // plus that user's own; the app itself and service principals see the namespace.
+// A sound's render holds its maker's private draft (title, sound id, cuts): a caller acting for a person, also one
+// named only in X-OV-Subject, sees it only when the sound is theirs, as the sounds API asks (sounds/routes.js personOf).
 function canSee(req, obj) {
+    if (require('../jobs/derive').isSoundRender(obj)) {
+        const person = require('../sounds/routes').personOf(req);
+        if (person && !require('../sounds/routes').ownedBy(person, obj)) return false;
+    }
     return req.authType !== 'user' || obj.visibility !== 'private' || (obj.owner_user_id != null && obj.owner_user_id === req.userId);
 }
 function canWrite(req, obj) {
@@ -123,6 +130,8 @@ async function load(req, res, verb = 'read') {
     if (!obj || !canSee(req, obj)) { problem(res, 404, 'media.object.not_found', 'No such object in this namespace'); return null; }
     const g = await namespaceGrant(req, verb, obj.namespace);
     if (!g.allowed) { problem(res, 403, g.code, g.reason); return null; }
+    // A sound's render is read only while its maker may still quote every source (server/sounds/routes.js).
+    if (verb === 'read' && await require('../sounds/routes').renderRefused(req, obj)) { problem(res, 404, 'media.object.not_found', 'No such object in this namespace'); return null; }
     return obj;
 }
 
@@ -404,8 +413,13 @@ router.post('/', upload, uploadLimits('media.object.upload', UPLOAD), async (req
             const ownerWhere = [], ownerParams = [];
             if (subject) { ownerWhere.push('owner_subject = ?'); ownerParams.push(subject); }
             if (userId) { ownerWhere.push('owner_user_id = ?'); ownerParams.push(userId); }
+            // A sound's render is never an upload's duplicate: it is no upload, and the answer would hand out its maker's
+            // draft (title, sound id, cuts) to whoever names the maker's user id in the body and the render's hash, also
+            // an app acting for another person (X-OV-Subject).
+            const sounds = require('../sounds/schema');
             const existing = await db.get(`SELECT * FROM media_objects WHERE app_id = ? AND content_hash = ? AND lifecycle_status = 'ready'
-                AND (${ownerWhere.join(' OR ')}) ORDER BY created_at DESC LIMIT 1`, [req.appId, String(b.content_hash).toLowerCase(), ...ownerParams]);
+                AND (${ownerWhere.join(' OR ')}) AND ${sounds.notRenderSql(await sounds.schema())} ORDER BY created_at DESC LIMIT 1`,
+            [req.appId, String(b.content_hash).toLowerCase(), ...ownerParams]);
             if (existing) {
                 const meta = model.parseJson(existing.metadata, {});
                 const address = `${config.publicUrl}/me/objects/${encodeURIComponent(existing.id)}`;
@@ -788,6 +802,13 @@ router.get('/', list, (() => { const normal = limits('media.object.list'); const
         if (q.owner) { conds.push('owner_subject = ?'); params.push(String(q.owner).replace(/^user:/, '')); }
         if (q.user_id != null) { conds.push('owner_user_id = ?'); params.push(Number(q.user_id)); }
         if (req.authType === 'user') { conds.push("(visibility != 'private' OR owner_user_id = ?)"); params.push(req.userId); }
+        // A sound's renders are listed to a person only when the sound is theirs (canSee).
+        const person = require('../sounds/routes').personOf(req);
+        // A restore drill over a backup from before sounds has no render_of_sound column (sounds/schema.js).
+        if (person) {
+            conds.push(`(${require('../sounds/schema').notRenderSql(await require('../sounds/schema').schema())} OR owner_subject = ? OR owner_user_id = ?)`);
+            params.push(person.subject, person.userId == null ? null : Number(person.userId));
+        }
         const rows = await db.all(`SELECT * FROM media_objects WHERE ${conds.join(' AND ')} ORDER BY id DESC LIMIT ?`, [...params, limit + 1]);
         const page = rows.slice(0, limit);
         res.json({ objects: (await Promise.all(page.map(async o => await model.objectPublic(o, { locations: false })))), next_cursor: rows.length > limit ? page[page.length - 1].id : null, limit });
@@ -846,6 +867,9 @@ router.post('/:id/restore', remove, limits('media.object.restore', { minute: 60,
     if (!obj) return;
     if (!canWrite(req, obj)) return problem(res, 403, 'media.object.forbidden', 'Not your object');
     if (obj.lifecycle_status !== 'deleted' || obj.legacy_ref) return problem(res, 409, 'media.object.not_deleted', 'Only soft-deleted native objects can be restored');
+    // A sound's render (or a job's copy of one) comes back only while it could be read: never after its sound was deleted or
+    // taken back, nor while a source is gone, hidden or no longer the caller's to quote (server/sounds/routes.js).
+    if (await require('../sounds/routes').renderRefused(req, obj, { restoring: true })) return problem(res, 404, 'media.object.not_found', 'No such object in this namespace');
     // A restored object counts again: it needs the room (in a developer project it never stopped counting).
     const md = model.parseJson(obj.metadata, {});
     const back = md.pre_delete_status !== 'uploading' && !md.purged_at
@@ -869,11 +893,12 @@ router.post('/:id/rotate', upload, limits('media.object.rotate', { minute: 60, h
         const owner = (req.authType === 'user' && obj.owner_user_id != null && obj.owner_user_id === req.userId)
             || (Boolean(subject) && Boolean(obj.owner_subject) && subject === obj.owner_subject);
         if (!owner) return problem(res, 403, 'media.rotate.forbidden', 'Only the picture\'s owner can turn it');
-        const { rotateObject, degreesOf, fromHashOf } = require('../images/rotate');
+        const { rotateObject, degreesOf, clickOf } = require('../images/rotate');
         const degrees = degreesOf(req.body);
-        // The picture this click was made on (If-Match or expected_content_hash: the object's content_hash). It
-        // tells a retry of the same click from a new click without an Idempotency-Key (images/rotate.js).
-        const fromHash = fromHashOf(req.get('If-Match') || (req.body && req.body.expected_content_hash));
+        // The picture this click was made on (If-Match or expected_content_hash: the object's turn_tag, or its bare
+        // content_hash). It tells a retry of the same click from a new click without an Idempotency-Key
+        // (images/rotate.js).
+        const click = clickOf(req.get('If-Match') || (req.body && req.body.expected_content_hash));
         const by = subject ? `user:${subject}` : `user_id:${req.userId}`;
         const headerKey = req.get('Idempotency-Key');
         const bodyKey = req.body && (req.body.operation_id != null ? req.body.operation_id : req.body.operationId);
@@ -883,7 +908,7 @@ router.post('/:id/rotate', upload, limits('media.object.rotate', { minute: 60, h
             operationId = String(rawKey);
             if (!/^[\x21-\x7e]{1,200}$/.test(operationId)) return problem(res, 400, 'media.rotate.invalid', 'operation id must be 1-200 visible ASCII characters');
         }
-        const updated = await rotateObject(obj, degrees, { by, ...(operationId ? { operationId } : {}), ...(fromHash ? { fromHash } : {}) });
+        const updated = await rotateObject(obj, degrees, { by, ...(operationId ? { operationId } : {}), ...(click ? { fromHash: click.hash, fromGeneration: click.generation } : {}) });
         await namespaces.reconcileChain(req.appRow, obj.namespace);
         const out = await model.objectPublic(updated);
         return res.json({ ...out, rotation: Number(model.parseJson(updated.metadata, {}).rotation) || 0 });
@@ -1045,6 +1070,19 @@ const HLS_TYPE = 'application/vnd.apple.mpegurl';
 const SEGMENT_NAME = /^(p\d{1,4}-)?(init\.mp4|init-head\.mp4|init-tail\.mp4|init-\d{1,4}\.mp4|\d{6,9}\.m4s)$/;
 const RENDITION_NAME = /^[a-z0-9_-]{1,32}$/;
 const SLICE_FETCH_MS = 15000;   // a ranged read of one packed segment from B2/R2
+const STORAGE_RETRY_S = 30;     // Retry-After of a read whose stored copies could not be served just now
+
+/**
+ * The answer to a read that was allowed and whose bytes are stored, but no copy could be served just now (every
+ * provider holding one is down, refused the read, or has not passed its probe yet): 503 + Retry-After, so a site's
+ * proxy and a browser try again instead of drawing a missing picture. Reached only after the signature, review and
+ * lifecycle checks, so it says nothing a 404 hides. A read with no stored copy at all is still the 404.
+ */
+function storageBusy(res, decision, missing) {
+    if (!(decision && decision.stored > 0)) return res.status(404).json({ error: missing });
+    res.set({ 'Retry-After': String(STORAGE_RETRY_S), 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' });
+    return res.status(503).json({ error: 'Media storage is unavailable right now: try again shortly', code: 'media.storage_unavailable', retry_after_seconds: STORAGE_RETRY_S });
+}
 // clipWindow/timelineOf (a clip's window over its source, and the rows its playlists are written from) live in
 // objects/hls.js, shared with the v1 VOD/clip discovery.
 
@@ -1062,8 +1100,11 @@ async function hlsObject(req, res, next) {
     if (closed && !signed) { res.status(404).json({ error: 'Not found' }); return null; }
     if (obj.lifecycle_status === 'deleted') { res.status(410).json({ error: 'Gone' }); return null; }
     if (obj.lifecycle_status !== 'ready') { res.status(404).json({ error: 'Not found' }); return null; }
+    if (await require('../sounds/routes').renderWithheld(obj)) { res.status(404).json({ error: 'Not found' }); return null; }   // as GET /o/:id
+    // The object's owner and, for a clip, its source's (server/ai-training.js); the kept answer only, as GET /o/:id.
+    const train = await aiTraining.mayTrain(await aiTraining.ownersOfObject(obj.id), { wait: false });
     res.set({
-        'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': 'noindex',
+        'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': aiTraining.robots('noindex', train),
         'Cache-Control': closed ? 'private, no-store' : 'public, max-age=300',
         ...(!closed && { 'Access-Control-Allow-Origin': '*' }),
     });
@@ -1103,7 +1144,7 @@ publicRouter.get('/:id/source/index.m3u8', hlsRoute(async (req, res, { obj, quer
  * A packed segment: bytes [offset, offset + length) of its chunk, from a local file or a ranged GET of a presigned URL,
  * answered as if the segment were its own file (Range over the segment, 206/416, Content-Length).
  */
-async function sendSlice(req, res, { file, url, offset, length, packed = false, headers }) {
+async function sendSlice(req, res, { file, url, provider = null, offset, length, packed = false, headers }) {
     const sliceEnd = offset + length;
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length)
         || length <= 0 || !Number.isSafeInteger(sliceEnd)) return false;
@@ -1133,7 +1174,9 @@ async function sendSlice(req, res, { file, url, offset, length, packed = false, 
         // the wrong bytes, and must fail over to the next copy instead.
         const limits = { minimumLength: sliceEnd, ...(packed ? {} : { exactLength: sliceEnd }) };
         if (up.status === 206 && matchesUpstreamRange(up.headers.get('content-range'), offset + start, offset + end, limits)) {
-            body = Buffer.from(await up.arrayBuffer());
+            // Media reads these bytes itself to pass them on: counted against B2's daily cap as they arrive, so a slice
+            // cut halfway (the viewer seeked away, a timeout) still counts what came.
+            body = await require('../placement/b2-reads').readResponse(provider, 'playback', up);
         } else {
             // Release a failed copy before trying the next one.
             await up.body?.cancel();
@@ -1147,6 +1190,42 @@ async function sendSlice(req, res, { file, url, offset, length, packed = false, 
     if (!body || body.length !== end - start + 1) return false;
     res.writeHead(r ? 206 : 200, head);
     return res.end(body);
+}
+
+/**
+ * A remote copy's bytes passed on through Media, the viewer's byte range forwarded, for an object whose every read is
+ * checked again (a sound's render): a redirect would hand out a storage address that outlives that check. Counted
+ * against B2's daily cap as the bytes pass. → false when the copy did not answer (try the next one).
+ */
+async function streamThrough(req, res, { url, provider, headers }) {
+    const range = /^bytes=\d*-\d*$/.test(String(req.headers.range || '')) ? String(req.headers.range) : null;
+    const ac = new AbortController();
+    const gone = () => ac.abort();
+    res.on('close', gone);
+    const slow = setTimeout(gone, SLICE_FETCH_MS);   // until the copy answers; the body itself runs as long as it takes
+    let up = null;
+    try {
+        up = await fetch(url, { headers: range ? { range } : {}, signal: ac.signal });
+    } catch {
+        up = null;
+    } finally {
+        clearTimeout(slow);
+    }
+    if (!up || ![200, 206, 416].includes(up.status) || (up.status !== 416 && !up.body)) {
+        await up?.body?.cancel().catch(() => {});
+        res.off('close', gone);
+        return res.destroyed ? undefined : false;
+    }
+    if (res.destroyed) { await up.body?.cancel().catch(() => {}); return undefined; }
+    const head = { ...headers, 'Accept-Ranges': 'bytes' };
+    if (up.headers.get('content-length')) head['Content-Length'] = up.headers.get('content-length');
+    if (up.headers.get('content-range')) head['Content-Range'] = up.headers.get('content-range');
+    res.writeHead(up.status, head);
+    if (up.status === 416) { await up.body?.cancel().catch(() => {}); return res.end(); }
+    const { Readable } = require('stream');
+    const body = require('../placement/b2-reads').meter(provider, 'playback', Readable.fromWeb(up.body));
+    await require('stream/promises').pipeline(body, res).catch(() => res.destroy());
+    return undefined;
 }
 
 /**
@@ -1184,7 +1263,7 @@ async function sendSegmentRow(req, res, { obj, closed }, row, rendition) {
             || await require('../vod/vod-storage').presignGet(loc.provider, loc.key, 300, packed ? {} : { contentType: mime }).catch(() => null);
         if (!url) continue;
         if (packed) {
-            if (await sendSlice(req, res, { url, ...slice }) !== false) return;
+            if (await sendSlice(req, res, { url, provider: loc.provider, ...slice }) !== false) return;
             continue;
         }
         // R2 answers without Access-Control-Allow-Origin, so a browser in CORS mode (native HLS and hls.js both)
@@ -1194,14 +1273,14 @@ async function sendSegmentRow(req, res, { obj, closed }, row, rendition) {
             const size = Number(row.byte_length)
                 || Number((await require('../vod/vod-storage').headObject('r2', loc.key).catch(() => null) || {}).size);
             if (!(size > 0)) continue;
-            if (await sendSlice(req, res, { url, offset: 0, length: size, headers }) !== false) return;
+            if (await sendSlice(req, res, { url, provider: loc.provider, offset: 0, length: size, headers }) !== false) return;
             continue;
         }
         res.set('Cache-Control', 'private, max-age=0');
         res.set('X-OV-Media-Provider', loc.provider);
         return res.redirect(302, url);
     }
-    res.status(404).json({ error: 'Segment bytes unavailable' });
+    return storageBusy(res, decision, 'Segment bytes unavailable');
 }
 
 publicRouter.get('/:id/source/:name', hlsRoute(async (req, res, h) => {
@@ -1244,12 +1323,17 @@ publicRouter.get('/:id', async (req, res) => {
     try {
         const obj = await model.getObject(String(req.params.id || ''));
         if (!obj) return res.status(404).json({ error: 'Not found' });
-        const signed = !!req.query.sig && signing.verifyDownload(obj.id, req.query.exp, req.query.sig);
+        // A listener's link to a sound's render (/s/:snd/audio, purpose 'hear') opens that render and nothing else, for
+        // the sound it names (signed with it): the render cache answers several sounds of one maker with one render.
+        const hearOf = require('../jobs/derive').isSoundRender(obj) && !!req.query.sig && typeof req.query.snd === 'string'
+            && signing.verifyHear(obj.id, req.query.snd, req.query.exp, req.query.sig) ? req.query.snd : null;
+        const listener = !!hearOf;
+        const signed = (!!req.query.sig && signing.verifyDownload(obj.id, req.query.exp, req.query.sig)) || listener;
         const operator = !!req.query.sig && signing.verifyOperator(obj.id, req.query.exp, req.query.sig);
         // A pending review, a quarantine and a hidden sex-act object are indistinguishable from missing,
         // exactly like a private object. A signed read opens a sex-act object for its owner; a separate,
         // 60-second operator signature opens either hidden category for the review page (and is logged).
-        if (review.publicBlocked(obj, signed, operator)) return res.status(404).json({ error: 'Not found' });
+        if (review.publicBlocked(obj, signed && !listener, operator)) return res.status(404).json({ error: 'Not found' });
         // Private objects (and every developer-project sandbox object) are indistinguishable from
         // missing ones without a valid signature — checked before the lifecycle answers, or a 410
         // for a deleted private object would still say it existed.
@@ -1257,15 +1341,30 @@ publicRouter.get('/:id', async (req, res) => {
         if ((obj.visibility === 'private' || sandbox) && !signed && !operator) return res.status(404).json({ error: 'Not found' });
         if (obj.lifecycle_status === 'deleted') return res.status(410).json({ error: 'Gone' });
         if (obj.lifecycle_status !== 'ready') return res.status(404).json({ error: 'Not found' });
+        // A sound's render, or a copy of one, asked again on every read: an address signed before its sound was taken back
+        // or a source went private or hidden stops now, not at its expiry (server/sounds/routes.js).
+        if (await require('../sounds/routes').renderWithheld(obj)) return res.status(404).json({ error: 'Not found' });
+        // A listener's link is checked as a listener of the sound it names: it stops once that sound or a source is
+        // private, also by the maker, and plays only a render that sound plays (sounds/routes.js renderServable).
+        if (listener && !await require('../sounds/routes').renderServable(obj, { listener, soundId: hearOf })) return res.status(404).json({ error: 'Not found' });
+        // Such a render is never a redirect to its remote copy either: a presigned storage address would keep serving the
+        // recording for its five minutes after the sound is taken back. Its bytes pass through here (streamThrough).
+        const soundRender = !!(await require('../sounds/routes').renderLineage(obj));
 
+        // The uploader (or, for a clip, the owner of its source) turned off "Use my public posts for AI training": noai,
+        // noimageai, from the answer already kept (server/ai-training.js), never a Network call of this request's own.
+        const robots = aiTraining.robots('noindex', await aiTraining.mayTrain(await aiTraining.ownersOfObject(obj.id), { wait: false }));
         const mime = obj.mime_type || 'application/octet-stream';
         const md = model.parseJson(obj.metadata, {});
+        // A listener's link names the sound they asked for (hearOf); the render may be another sound's of the same maker
+        // (the render cache), a private draft whose id and version its own filename carries: never sent to them.
+        const filename = hearOf ? `${hearOf}${path.extname(String(md.filename || '')).replace(/[^.a-z0-9]/gi, '')}` : (md.filename || obj.id);
         const headers = {
             'Content-Type': mime,
             'X-Content-Type-Options': 'nosniff',
-            'X-Robots-Tag': 'noindex',
+            'X-Robots-Tag': robots,
             'Cache-Control': obj.visibility === 'private' || sandbox ? 'private, no-store' : 'public, max-age=3600',
-            'Content-Disposition': contentDisposition(md.filename || obj.id, { inline: INLINE.test(mime) }),
+            'Content-Disposition': contentDisposition(filename, { inline: INLINE.test(mime) }),
             ...(isSvg(mime) ? { 'Content-Security-Policy': SANDBOX_CSP } : {}),
             // A public object is for any site (2026-11-16): a font in another site's @font-face, a picture a page draws
             // into a canvas. A private or sandbox object never says so.
@@ -1308,7 +1407,7 @@ publicRouter.get('/:id', async (req, res) => {
                 }
             } catch { v = null; }
             if (v) {
-                res.writeHead(200, { ...headers, 'Content-Type': v.type, 'Content-Length': v.size, 'Content-Disposition': contentDisposition(md.filename || obj.id, { inline: true }) });
+                res.writeHead(200, { ...headers, 'Content-Type': v.type, 'Content-Length': v.size, 'Content-Disposition': contentDisposition(filename, { inline: true }) });
                 return pipeFile(res, v.file);
             }
         }
@@ -1318,13 +1417,20 @@ publicRouter.get('/:id', async (req, res) => {
                 if (fs.existsSync(loc.key)) return require('../public/routes').streamFileWithRange(req, res, loc.key, headers);
                 continue;
             }
+            if (soundRender) {
+                const url = (provider === decision.provider && decision.url)
+                    || await require('../vod/vod-storage').presignGet(provider, loc.key, 300, { contentType: mime }).catch(() => null);
+                if (url && await streamThrough(req, res, { url, provider, headers }) !== false) return;
+                if (res.headersSent) return;
+                continue;
+            }
             // The origin shield (placement/shield.js): a public copy on a shielded provider is served by nginx through its
             // slice cache, with a long internal presign that never reaches the viewer (only on the DNS-only edge host).
             const shield = require('../placement/shield');
             const shielded = shield.enabled(provider) && provider !== shieldFailed;
             if (shielded && !sandbox && obj.visibility !== 'private' && !shield.onEdge(req)) {
                 const edge = shield.toEdge(req, provider);
-                if (edge) { res.set('Cache-Control', 'private, max-age=0'); res.set('X-Robots-Tag', 'noindex'); return res.redirect(302, edge); }
+                if (edge) { res.set('Cache-Control', 'private, max-age=0'); res.set('X-Robots-Tag', robots); return res.redirect(302, edge); }
             }
             if (shielded && shield.onEdge(req) && !sandbox && obj.visibility !== 'private') {
                 const inner = await require('../vod/vod-storage').presignGet(provider, loc.key, shield.SHIELD_TTL_SECONDS, { contentType: mime, contentDisposition: headers['Content-Disposition'] }).catch(() => null);
@@ -1333,9 +1439,9 @@ publicRouter.get('/:id', async (req, res) => {
             }
             // The router already signed its first choice; a fallback copy is signed here.
             const url = (provider === decision.provider && decision.url) || await require('../vod/vod-storage').presignGet(provider, loc.key, 300, { contentType: mime, contentDisposition: headers['Content-Disposition'] }).catch(() => null);
-            if (url) { res.set('Cache-Control', 'private, max-age=0'); res.set('X-Robots-Tag', 'noindex'); return res.redirect(302, url); }
+            if (url) { res.set('Cache-Control', 'private, max-age=0'); res.set('X-Robots-Tag', robots); return res.redirect(302, url); }
         }
-        res.status(404).json({ error: 'Object bytes unavailable' });
+        return storageBusy(res, decision, 'Object bytes unavailable');
     } catch (err) {
         console.error('[Objects] /o error:', err.message);
         if (!res.headersSent) res.status(500).json({ error: 'Failed to serve object' });

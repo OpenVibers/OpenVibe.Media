@@ -87,6 +87,8 @@ replay, the transcript merge.
 - A part keeps its id and its own playback, so nothing that linked it breaks.
 - Pages redirect a part to the recording at the right second: `/v/6026` → `/v/<recording>?t=681`.
 - Lists show recordings, not parts. `include_parts=1` lists the parts too, for staff and tools.
+- Who may see a part is who may see the whole video. A change on one part, from `PUT /vods/:id` or the share sheet,
+  goes to the recording's object and to every other part: its row, its object and its share row (`syncPart`).
 
 **When a recording forms.** A part is created with the app's group key (Live: `stream:<id>`; any app may send its own).
 - **The first part** is the recording, with no new row: one id, nothing new to show.
