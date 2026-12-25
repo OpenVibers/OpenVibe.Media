@@ -200,6 +200,59 @@ const path = require('path');
             assert.strictEqual((await db.prepare("SELECT lifecycle_status AS s FROM media_objects WHERE id = ?").get(LEO_RENDER)).s, 'deleted', 'its render');
             assert.deepStrictEqual([(await db.prepare("SELECT COUNT(*) AS n FROM media_sound_renders WHERE owner_subject = 'app:live:user:42'").get()).n,
                 (await db.prepare("SELECT COUNT(*) AS n FROM media_sound_encodes WHERE owner_subject = 'app:live:user:42'").get()).n], [0, 0], 'its cache row and encode');
+
+            // ── Mia (Live's user 50) streamed and made a clip, then deleted her account before the owner-subject job
+            // gave those objects her subject: they carry only owner_app live + owner_user_id 50. Network maps 50 to her,
+            // so her export lists them and her deletion removes the rows, objects and files and counts them. User 43's
+            // object (Xena's) and user 51's (Network does not know 51) stay. A failed lookup erases nothing ──
+            const MIA = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2E8';
+            const MIA_VOD = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2M1', MIA_CLIP = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2M2', MIA_THUMB = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2M3';
+            const XENA_LOCAL = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2M4', UNKNOWN_LOCAL = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2M5';
+            const local = db.prepare("INSERT INTO media_objects (id, app_id, namespace, kind, owner_app, owner_user_id, visibility, lifecycle_status, legacy_ref) VALUES (?, 'live', 'live', ?, 'live', ?, 'public', 'ready', ?)");
+            await local.run(MIA_VOD, 'vod', 50, 'legacy:live:vod:11');
+            await local.run(MIA_CLIP, 'clip', 50, 'legacy:live:clip:12');
+            await local.run(MIA_THUMB, 'thumbnail', 50, 'legacy:live:thumb:11');
+            await local.run(XENA_LOCAL, 'file', 43, null);
+            await local.run(UNKNOWN_LOCAL, 'file', 51, null);
+            const miaVodFile = path.join(tmp, 'vod11.mp4'); fs.writeFileSync(miaVodFile, 'v');
+            const miaClipFile = path.join(tmp, 'clip12.mp4'); fs.writeFileSync(miaClipFile, 'c');
+            await db.prepare("INSERT INTO vods (id, app_id, user_id, title, file_path, object_id) OVERRIDING SYSTEM VALUE VALUES (11, 'live', 50, 'mia live', ?, ?) RETURNING id").run(miaVodFile, MIA_VOD);
+            await db.prepare("INSERT INTO clips (id, app_id, user_id, vod_id, title, file_path, object_id) OVERRIDING SYSTEM VALUE VALUES (12, 'live', 50, 11, 'mia clip', ?, ?) RETURNING id").run(miaClipFile, MIA_CLIP);
+            const miaAsked = [];
+            let jobRunsNow = false;
+            const miaResolve = async (system, list) => {
+                miaAsked.push([system, [...list].sort()]);
+                if (networkDown) throw new Error('Network resolve-batch 503: unavailable');
+                // The owner-subject job gives her clip its subject while the deletion is between lookup and query.
+                if (jobRunsNow) { jobRunsNow = false; await db.prepare('UPDATE media_objects SET owner_subject = ? WHERE id = ? AND owner_subject IS NULL').run(MIA, MIA_CLIP); }
+                return new Map(list.map((id) => [id, { 43: XENA, 50: MIA }[id] || null]));
+            };
+            const miaSent = [];
+            const miaSend = async (p, body) => { miaSent.push({ path: p, body }); return { ok: true, status: 200 }; };
+            const miaExp = ev('network.account.export_requested', { export_id: 'exp_01J8Z3Q4R5S6T7V8W9X0Y1Z2F3', subject: MIA, requested_at: new Date().toISOString(), deadline: new Date(Date.now() + 1800000).toISOString() });
+            const miaDel = ev('network.account.deleted', { deletion_id: 'del_01J8Z3Q4R5S6T7V8W9X0Y1Z2G3', subject: MIA, requested_at: new Date().toISOString(), deleted_at: new Date().toISOString() });
+            networkDown = true;
+            await assert.rejects(accountData.apply(miaExp, { send: miaSend, resolve: miaResolve }), /resolve-batch 503/, 'a failed lookup is no export without her recordings');
+            await assert.rejects(accountData.apply(miaDel, { send: miaSend, resolve: miaResolve }), /resolve-batch 503/, 'nor a deletion confirmed without them');
+            networkDown = false;
+            assert.strictEqual(miaSent.length, 0, 'nothing was sent to Network');
+            assert.strictEqual((await db.prepare('SELECT COUNT(*) AS n FROM vods WHERE id = 11').get()).n, 1, 'and nothing was erased before the lookup');
+            assert.ok(miaAsked.length && miaAsked.every(([system, list]) => system === 'live' && list.includes('50') && list.includes('51')), JSON.stringify(miaAsked));
+            assert.strictEqual(await accountData.apply(miaExp, { send: miaSend, resolve: miaResolve }), 'exported');
+            assert.ok(validate('network.account-export-part@1', miaSent[0].body).valid, JSON.stringify(validate('network.account-export-part@1', miaSent[0].body).errors));
+            const miaFiles = Object.fromEntries(miaSent[0].body.files.map((f) => [f.name, f.content]));
+            assert.deepStrictEqual(miaFiles['objects.json'].map((o) => o.id).sort(), [MIA_VOD, MIA_CLIP, MIA_THUMB].sort(), 'her recording, clip and thumbnail, nobody else\'s');
+            assert.deepStrictEqual(miaFiles['vods.json'].map((v) => v.title), ['mia live']);
+            assert.deepStrictEqual(miaFiles['clips.json'].map((c) => c.title), ['mia clip']);
+            jobRunsNow = true;
+            assert.strictEqual(await accountData.apply(miaDel, { send: miaSend, resolve: miaResolve }), 'erased');
+            assert.strictEqual(jobRunsNow, false, 'the job ran during the deletion');
+            assert.deepStrictEqual(miaSent[1].body.erased, { vods: 1, clips: 1, thumbnails: 1 }, JSON.stringify(miaSent[1].body));
+            assert.deepStrictEqual(miaSent[1].body.retained, {});
+            assert.ok(!fs.existsSync(miaVodFile) && !fs.existsSync(miaClipFile), 'her files are gone');
+            assert.strictEqual((await db.prepare('SELECT COUNT(*) AS n FROM vods WHERE id = 11').get()).n + (await db.prepare('SELECT COUNT(*) AS n FROM clips WHERE id = 12').get()).n, 0, 'and the rows');
+            const miaState = Object.fromEntries((await db.prepare('SELECT id, lifecycle_status AS s FROM media_objects WHERE id IN (?, ?, ?, ?, ?)').all(MIA_VOD, MIA_CLIP, MIA_THUMB, XENA_LOCAL, UNKNOWN_LOCAL)).map((r) => [r.id.slice(-2), r.s]));
+            assert.deepStrictEqual(miaState, { M1: 'deleted', M2: 'deleted', M3: 'deleted', M4: 'ready', M5: 'ready' }, "her objects are deleted; Xena's and the unknown user's stay");
         } finally {
             fs.rmSync(tmp, { recursive: true, force: true });
         }
