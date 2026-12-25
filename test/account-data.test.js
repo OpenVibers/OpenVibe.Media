@@ -387,7 +387,7 @@ const path = require('path');
             assert.deepStrictEqual(await accountData.eraseReleased(db, { resolve: sweepResolve }), { erased: 2, still_held: 0 });
             assert.deepStrictEqual([await statusOf('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D3'), await statusOf('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1')], ['deleted', 'deleted']);
             await obj.run('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2P2', 'file', PAST, null);
-            assert.deepStrictEqual(await accountData.eraseReleased(db, { resolve: sweepResolve }), { erased: 0, still_held: 0 }, 'the old record is done once as many as it kept are erased');
+            assert.deepStrictEqual(await accountData.eraseReleased(db, { resolve: sweepResolve }), { erased: 0, still_held: 0 }, 'the old record is done once its first sweep took up what it kept');
 
             // ── An old record whose kept item is a render under an app-local owner (Live's user 80, whom Network maps to
             // its subject): found the way the deletion found it, and erased once released. A failed lookup erases
@@ -402,6 +402,38 @@ const path = require('path');
             assert.deepStrictEqual(JSON.parse((await db.prepare("SELECT outcome FROM account_data_events WHERE id = 'del_01J8Z3Q4R5S6T7V8W9X0Y1Z2G8'").get()).outcome).after_hold, undefined);
             assert.deepStrictEqual(await accountData.eraseReleased(db, { resolve: sweepResolve }), { erased: 1, still_held: 0 });
             assert.deepStrictEqual([await statusOf(PAST2_RENDER), await statusOf(OTHER_RENDER)], ['deleted', 'ready'], "the old record's app-owned render goes, user 71's stays");
+
+            // ── An old record (counts only) kept one held file; by the first sweep another object of that person also
+            // exists (a finalize that committed after the deletion). The count must not be spent on that one: the held
+            // file is still erased once its hold is released ──
+            const PAST3 = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2EE', PAST3_HELD = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2Q1', PAST3_LATE = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2Q2';
+            await db.prepare("INSERT INTO account_data_events (id, kind, subject, outcome, sent_at) VALUES ('del_01J8Z3Q4R5S6T7V8W9X0Y1Z2G9', 'deletion', ?, ?, ?)")
+                .run(PAST3, JSON.stringify({ erased: {}, retained: { held_media: 1 } }), new Date().toISOString());
+            await obj.run(PAST3_HELD, 'file', PAST3, null);
+            const past3Hold = await model.placeHold({ object_id: PAST3_HELD, kind: 'dmca', reason: 'takedown notice', created_by: 'staff' });
+            await obj.run(PAST3_LATE, 'file', PAST3, null);
+            assert.deepStrictEqual(await accountData.eraseReleased(db, { resolve: sweepResolve }), { erased: 1, still_held: 1 });
+            assert.deepStrictEqual([await statusOf(PAST3_HELD), await statusOf(PAST3_LATE)], ['ready', 'deleted'], 'the held file stays while held; the other one of hers goes');
+            const past3Rec = JSON.parse((await db.prepare("SELECT outcome FROM account_data_events WHERE id = 'del_01J8Z3Q4R5S6T7V8W9X0Y1Z2G9'").get()).outcome);
+            assert.deepStrictEqual(past3Rec.held, [{ id: PAST3_HELD }], 'the old record now lists what it still keeps');
+            await model.releaseHold(past3Hold.id, 'staff');
+            assert.deepStrictEqual(await accountData.eraseReleased(db, { resolve: sweepResolve }), { erased: 1, still_held: 0 });
+            assert.strictEqual(await statusOf(PAST3_HELD), 'deleted', 'the file the old deletion kept goes once its hold is released');
+
+            // ── Olga (Live's user 95) had her Network id on her held recording when she deleted her account; an operator
+            // then rolls the owner-subject backfill back (owner_subject cleared, still Live's user 95). It is still hers ──
+            const OLGA = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2EF', OLGA_FILE = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2Q3';
+            await local.run(OLGA_FILE, 'file', 95, null);
+            await db.prepare('UPDATE media_objects SET owner_subject = ? WHERE id = ?').run(OLGA, OLGA_FILE);
+            const olgaHold = await model.placeHold({ object_id: OLGA_FILE, kind: 'moderation', reason: 'report', created_by: 'staff' });
+            const olgaDel = ev('network.account.deleted', { deletion_id: 'del_01J8Z3Q4R5S6T7V8W9X0Y1Z2GA', subject: OLGA, requested_at: new Date().toISOString(), deleted_at: new Date().toISOString() });
+            const olgaResolve = async (system, list) => new Map(list.map((id) => [id, id === '95' ? OLGA : null]));
+            assert.strictEqual(await accountData.apply(olgaDel, { send: async () => ({ ok: true, status: 200 }), resolve: olgaResolve }), 'erased');
+            await require('../server/objects/owner-subject').rollbackChanges(db, [{ id: OLGA_FILE, owner_subject: OLGA, owner_app: 'live', owner_user_id: 95 }], { apply: true });
+            assert.strictEqual((await db.prepare('SELECT owner_subject FROM media_objects WHERE id = ?').get(OLGA_FILE)).owner_subject, null);
+            await model.releaseHold(olgaHold.id, 'staff');
+            await accountData.eraseReleased(db, { resolve: olgaResolve });
+            assert.strictEqual(await statusOf(OLGA_FILE), 'deleted', 'her file, still Live user 95\'s, goes after its hold');
         } finally {
             fs.rmSync(tmp, { recursive: true, force: true });
         }

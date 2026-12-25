@@ -243,7 +243,9 @@ async function erase(db, subjects, { resolve } = {}) {
  */
 function heldItem(o, subjects) {
     if (o.owner_subject == null) return { id: o.id, app: o.owner_app || o.app_id, user: String(o.owner_user_id) };
-    if (subjects.includes(o.owner_subject)) return { id: o.id };
+    // Found by a subject that the owner-subject job filled in: its tenant's user id is kept too, so an operator rolling
+    // that backfill back (owner_subject cleared, the same user) does not make it someone else's.
+    if (subjects.includes(o.owner_subject)) return o.owner_user_id != null ? { id: o.id, app: o.owner_app || o.app_id, user: String(o.owner_user_id) } : { id: o.id };
     return { id: o.id, app: o.app_id, owner: o.owner_subject };
 }
 
@@ -311,8 +313,9 @@ async function eraseObject(db, o, erased) {
  * the tenant's user id while it had no Network id yet); an item is erased only while it still belongs to the person
  * (their subject, which the owner-subject job may since have filled in, or that same owner in the same tenant), and
  * leaves the list when it is erased or is no longer theirs. A deletion recorded before `held` existed has only the
- * count: its subject's objects, found the way the deletion found them (ownership, Network asked about app-local
- * owners), are erased until as many as it kept are; a failed lookup skips it until the next sweep. What is erased is
+ * count, not which objects: its first sweep takes up every object of the subject still there, found the way the
+ * deletion found them (ownership, Network asked about app-local owners), erases the released ones and lists the ones
+ * still held, so the count is never spent on another object; a failed lookup skips it until the next sweep. What is erased is
  * added up in `after_hold`; the confirmation Network has is unchanged. A failed erase keeps the item for the next
  * sweep. → { erased, still_held }
  */
@@ -321,10 +324,8 @@ async function eraseReleased(db = require('./db/database').getDb(), { resolve = 
     const recs = await db.prepare("SELECT id, subject, outcome FROM account_data_events WHERE kind = 'deletion' AND outcome LIKE '%held_media%' ORDER BY applied_at").all();
     for (const rec of recs) {
         const o = JSON.parse(rec.outcome || '{}');
-        const kept = Number(o.retained?.held_media) || 0;
-        const done = Object.values(o.after_hold || {}).reduce((n, v) => n + (Number(v) || 0), 0);
         const listed = Array.isArray(o.held);
-        if (listed ? !o.held.length : done >= kept) continue;
+        if (listed ? !o.held.length : !(Number(o.retained?.held_media) > 0)) continue;
         const subjects = Array.isArray(o.subjects) && o.subjects.length ? o.subjects : [rec.subject];
         let items = o.held;
         if (!listed) {
@@ -336,7 +337,6 @@ async function eraseReleased(db = require('./db/database').getDb(), { resolve = 
         const after = { ...(o.after_hold || {}) };
         const left = [];
         for (const item of items) {
-            if (!listed && Object.values(after).reduce((n, v) => n + v, 0) >= kept) break;
             const theirs = stillTheirs(subjects, item);
             const obj = await db.prepare(`SELECT * FROM media_objects WHERE id = ? AND lifecycle_status != 'deleted' AND ${theirs.where}`).get(item.id, ...theirs.params);
             if (!obj) continue;
@@ -344,7 +344,7 @@ async function eraseReleased(db = require('./db/database').getDb(), { resolve = 
             try { gone = await eraseObject(db, obj, after); } catch (e) { console.warn(`[AccountData] deletion ${rec.id}: ${item.id} kept for the next sweep:`, e.message); }
             if (gone) out.erased++; else { out.still_held++; left.push(item); }
         }
-        const next = JSON.stringify({ ...o, ...(listed ? { held: left } : {}), after_hold: after });
+        const next = JSON.stringify({ ...o, held: left, after_hold: after });
         if (next === rec.outcome) continue;
         // Written only over the outcome this sweep read: a sweep that ran meanwhile wins, and this one's erasures are
         // found already gone by the next.

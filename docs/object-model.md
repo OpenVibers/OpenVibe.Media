@@ -510,9 +510,11 @@ from before Network ids were resolved) or the Live user id while it had none yet
 deletion would have erased it, as long as it is still the person's: their Network id (which the owner-subject job may
 have filled in since), or that same owner in the same tenant. The row goes before the bytes, so a hold placed in
 between keeps both. A failed erase keeps the object listed for the next sweep. What goes is added up in
-`after_hold`. A deletion recorded before this has only the count, so its subject's objects, found the way a deletion
-finds them (Network asked about app-local owners; a failed lookup waits for the next sweep), are erased until that
-many are gone.
+`after_hold`. A deletion recorded before this has only the count, not which objects: its first sweep takes up every
+object of the subject still there, found the way a deletion finds them (Network asked about app-local owners; a failed
+lookup waits for the next sweep), erases the released ones and lists the ones still held, so the count is never spent
+on another object. The list also keeps the tenant's user id of an object whose Network id the owner-subject job filled
+in, so rolling that backfill back does not make it someone else's.
 
 While any hold applies:
 
