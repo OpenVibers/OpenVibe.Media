@@ -5,8 +5,10 @@
 // - it is never more visible than the recording;
 // - its job waits while a touched part is not cut, then makes the clip virtual over the parts it touches, and the clip
 //   plays both parts' bytes although a part outside its window still has no timeline;
-// - a touched part with no verified copy is still 409 (nothing to recover from), and a touched part whose cut failed
-//   fails the clip.
+// - a touched part with no verified copy is still 409 (nothing to recover from); a touched part whose earlier cut failed
+//   is cut afresh (never the failed job replayed), and only that fresh cut failing fails the clip; a re-cut cuts it
+//   afresh again;
+// - the retry sweep makes a recording clip a restart failed pending again, also when its job was cancelled.
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -60,6 +62,7 @@ const express = require('express');
         return { status: r.status, text: Buffer.from(await r.arrayBuffer()) };
     };
     const cmafJobs = async () => (await db.all("SELECT object_id, status FROM media_jobs WHERE job_type = 'object.cmaf'"));
+    const cutsOf = async (objectId) => (await db.all("SELECT id, status, idempotency_key FROM media_jobs WHERE job_type = 'object.cmaf' AND object_id = ? ORDER BY id", [objectId]));
 
     const row = (seq, start, end) => ({ seq, name: timeline.segmentName(seq), start_ms: start, end_ms: end, keyframe_ms: seq > 0 ? start : null,
         key: `x/source/${timeline.segmentName(seq)}`, local_path: null, durable_provider: null, packed_object_id: null, byte_offset: null,
@@ -140,23 +143,41 @@ const express = require('express');
     assert.deepStrictEqual([r.status, r.body.code], [409, 'media.recording.not_ready'], JSON.stringify(r.body));
     assert.strictEqual((await cmafJobs()).length, n, 'no cut of an unverified part');
 
-    // ── a touched part whose cut failed fails the clip ──
+    // ── a touched part whose earlier cut failed is cut afresh; only that fresh cut failing fails the clip ──
+    // Part 3's cut was queued before and failed (a transient failure): the clip is not failed by it.
     await db.run('UPDATE media_locations SET verified_at = ov_now() WHERE object_id = ?', [p3.objectId]);
+    await require('../server/objects/timeline-queue').queueCmaf('live', p3.objectId);
+    await db.run("UPDATE media_jobs SET status = 'failed' WHERE object_id = ? AND job_type = 'object.cmaf'", [p3.objectId]);
     r = await call('POST', '/api/v1/live/clips', { vod_id: p2.id, start_s: 38, end_s: 42, recording_time: true });
     assert.deepStrictEqual([r.status, r.body.recovering], [202, [p3.id]], JSON.stringify(r.body));
-    await db.run("UPDATE media_jobs SET status = 'failed' WHERE object_id = ? AND job_type = 'object.cmaf'", [p3.objectId]);
-    job = await worker.runNow(r.body.job_id);
+    const failingJob = r.body.job_id;
+    let p3cuts = await cutsOf(p3.objectId);
+    assert.deepStrictEqual(p3cuts.map((c) => [c.status, c.idempotency_key.endsWith(`:retry:${failingJob}`)]), [['failed', false], ['queued', true]],
+        'a fresh cut keyed on the clip\'s job, not the failed one replayed');
+    job = await worker.runNow(failingJob);
+    assert.deepStrictEqual([job.status, job.error_code], ['queued', 'media.recording.pending'], 'it waits for the fresh cut');
+    assert.strictEqual((await db.getClipById(r.body.id)).status, 'processing');
+    assert.strictEqual((await cutsOf(p3.objectId)).length, 2, 'a repeat follows the same fresh cut');
+    await db.run('UPDATE media_jobs SET status = \'failed\' WHERE id = ?', [p3cuts[1].id]);
+    job = await worker.runNow(failingJob);
     assert.deepStrictEqual([job.status, job.error_code], ['failed', 'media.recording.unavailable']);
     assert.strictEqual((await db.getClipById(r.body.id)).status, 'failed');
-    console.log('✅ an unverified part is still 409; a part whose cut failed fails the clip');
+    await require('../server/vod/clip-jobs').sweep();
+    assert.strictEqual((await db.getClipById(r.body.id)).status, 'failed', 'a clip its job gave up on is left for a re-cut, not swept');
+    console.log('✅ an unverified part is still 409; a part whose earlier cut failed is cut afresh, and only that cut failing fails the clip');
 
     // ── a re-cut keeps a recording clip in recording time ──
     // The failed clip (38-42 s of the recording, over parts 2 and 3) is retried as a recording clip: pending again on
     // its parts, its window unchanged, never a cut of its first part's file at recording times.
+    // Part 3's cuts both failed and stay in the queue: the re-cut cuts it afresh again, so the user can recover the clip.
     const failedId = r.body.id;
-    await db.run("DELETE FROM media_jobs WHERE job_type = 'object.cmaf' AND object_id = ?", [p3.objectId]);
     r = await call('POST', `/api/v1/live/clips/${failedId}/recut`, {});
     assert.deepStrictEqual([r.status, r.body.pending, r.body.code, r.body.recovering], [202, true, 'media.recording.pending', [p3.id]], JSON.stringify(r.body));
+    p3cuts = await cutsOf(p3.objectId);
+    assert.deepStrictEqual(p3cuts.map((c) => [c.status, c.idempotency_key.endsWith(`:retry:${r.body.job_id}`)]), [['failed', false], ['failed', false], ['queued', true]],
+        'the re-cut queues a fresh cut of part 3');
+    job = await worker.runNow(r.body.job_id);
+    assert.deepStrictEqual([job.status, job.error_code], ['queued', 'media.recording.pending'], 'the re-cut waits for it, it is not failed by the old cuts');
     const recutJob = await db.get('SELECT params FROM media_jobs WHERE id = ?', [r.body.job_id]);
     assert.strictEqual(JSON.parse(recutJob.params).reason, 'recording', 'the re-cut waits for the parts, it does not cut part 1');
     clip = await db.getClipById(failedId);
@@ -187,6 +208,7 @@ const express = require('express');
     assert.strictEqual((await db.getClipById(failedId)).status, 'processing', 'its job still waits for the parts');
     assert.strictEqual((await db.getClipById(orphanId)).status, 'failed', 'nothing waits for it any more: it is not pending forever');
     assert.strictEqual((await db.getClipById(jobless.id)).status, 'failed');
+    assert.strictEqual(Number((await db.getClipById(orphanId)).cut_attempts || 0), 0);
     console.log('✅ a restart keeps a waiting recording clip pending and fails one whose job was cancelled');
 
     // ── the retry sweep retries a failed recording clip over the recording, never as a clip of its first part ──
@@ -201,16 +223,30 @@ const express = require('express');
     assert.deepStrictEqual(cutCalls, [], 'part 1\'s file is never cut at recording times');
     clip = await db.getClipById(jobless.id);
     assert.deepStrictEqual([clip.status, Number(clip.start_time), Number(clip.end_time)], ['processing', 5, 45], 'pending again, its whole window');
+    // The clip a restart failed after its job was cancelled is retried as well, not left failed for having a job row.
+    clip = await db.getClipById(orphanId);
+    assert.deepStrictEqual([clip.status, Number(clip.cut_attempts)], ['processing', 1], 'a restart-failed clip with a cancelled job is pending again, one attempt spent');
+    const orphanJob = await require('../server/vod/clip-jobs').activeCut('live', orphanId);
+    assert.ok(orphanJob, 'a new clip.cut job follows it');
+    assert.strictEqual(JSON.parse((await db.get('SELECT params FROM media_jobs WHERE id = ?', [orphanJob.id])).params).reason, 'recording');
     const sweptJob = await require('../server/vod/clip-jobs').activeCut('live', jobless.id);
     assert.ok(sweptJob, 'a clip.cut job follows it');
     assert.strictEqual(JSON.parse((await db.get('SELECT params FROM media_jobs WHERE id = ?', [sweptJob.id])).params).reason, 'recording');
+    // Part 3's cut the re-cut queued failed as well before the swept job ran: the swept job (no route queued anything for
+    // it) cuts part 3 afresh too, instead of failing on that cut.
+    await db.run("UPDATE media_jobs SET status = 'failed' WHERE job_type = 'object.cmaf' AND object_id = ? AND status = 'queued'", [p3.objectId]);
     job = await worker.runNow(sweptJob.id);
     assert.deepStrictEqual([job.status, job.error_code], ['queued', 'media.recording.pending'], 'it waits for part 3');
+    assert.deepStrictEqual((await cutsOf(p3.objectId)).filter((c) => c.status === 'queued').map((c) => c.idempotency_key.endsWith(`:retry:${sweptJob.id}`)), [true],
+        'the sweep\'s retry queues a fresh cut of part 3, keyed on its job');
     await cut(p3, [row(0, 0, 0), row(1, 0, 15000), row(2, 15000, 30000)]);
     job = await worker.runNow(sweptJob.id);
     assert.strictEqual(job.status, 'succeeded', JSON.stringify(job));
     clip = await db.getClipById(jobless.id);
     assert.deepStrictEqual([clip.status, clip.storage_provider, Number(clip.start_time), Number(clip.end_time)], ['ready', 'timeline', 5, 45]);
+    job = await worker.runNow(orphanJob.id);
+    assert.strictEqual(job.status, 'succeeded', JSON.stringify(job));
+    assert.strictEqual((await db.getClipById(orphanId)).status, 'ready');
     await require('../server/vod/clip-jobs').sweep();
     assert.strictEqual(await require('../server/vod/clip-jobs').activeCut('live', jobless.id), null, 'retried once, not on every sweep');
     console.log('✅ the retry sweep retries a failed recording clip over the recording\'s parts');
@@ -224,6 +260,15 @@ const express = require('express');
     const trimmed = (await get(`/o/${clipObj}/source/index.m3u8`)).text.toString();
     assert.ok(trimmed.includes('p1-000003.m4s') && trimmed.includes('p2-000001.m4s'), trimmed);
     console.log('✅ a trim of a recording clip stays in recording time');
+
+    // ── two waiters at once after a failed cut: one fresh cut, not two ──
+    await timeline.removeObject(p3.objectId);
+    await db.run("UPDATE media_jobs SET status = 'failed' WHERE job_type = 'object.cmaf' AND object_id = ? AND status IN ('queued', 'running', 'succeeded')", [p3.objectId]);
+    const qc = require('../server/objects/timeline-queue').queueCmaf;
+    const [a, b] = await Promise.all([qc('live', p3.objectId, { retryTag: 'mjob_twice' }), qc('live', p3.objectId, { retryTag: 'mjob_twice' })]);
+    assert.ok(a && a === b, `${a} ${b}`);
+    assert.strictEqual((await cutsOf(p3.objectId)).filter((c) => c.status === 'queued').length, 1);
+    console.log('✅ two waiters at once after a failed cut queue one fresh cut');
 
     server.close();
     console.log('recording-clip-pending: all passed');

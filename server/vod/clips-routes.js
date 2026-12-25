@@ -401,16 +401,18 @@ async function _createRecordingClip(req, res, vod, startTime, endTime, body) {
 }
 
 /**
- * Pending: only the touched parts are cut (each from its verified copy), and the clip.cut job (reason 'recording') makes
- * the clip virtual once they play. The caller follows the job (GET /api/v2/:app/jobs/:id). → the job.
+ * Pending: only the touched parts are cut (each from its verified copy, afresh when an earlier cut failed), and the
+ * clip.cut job (reason 'recording') makes the clip virtual once they play. The caller follows the job (GET /api/v2/:app/jobs/:id). → the job.
  */
 async function _queueRecovery(req, clipId, recover, ownerUserId) {
     const queueCmaf = require('../objects/timeline-queue').queueCmaf;
-    for (const p of recover) await queueCmaf(req.appId, p.object_id).catch((err) => console.warn(`[Clips] queueing part ${p.vod_id}'s cut failed: ${err.message} — the clip's job queues it again`));
     const { job } = await require('./clip-jobs').enqueueCut(req.appId, clipId, {
         reason: 'recording', maxAttempts: 10, ownerUserId,
         createdBy: req.authType === 'user' ? `app:${req.appId}:user:${req.userId}` : `app:${req.appId}`,
     });
+    // Each part's cut is keyed on the clip's job (as settleRecordingClip queues it): a cut that failed before is cut afresh,
+    // not replayed.
+    for (const p of recover) await queueCmaf(req.appId, p.object_id, { retryTag: job.id }).catch((err) => console.warn(`[Clips] queueing part ${p.vod_id}'s cut failed: ${err.message} — the clip's job queues it again`));
     return job;
 }
 

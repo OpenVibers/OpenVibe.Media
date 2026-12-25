@@ -252,14 +252,15 @@ async function retryVirtual(clipId) {
 }
 
 /**
- * The sweep's retry of a failed clip over a recording that no job follows (its job was refused, a restart failed it):
- * processing again (row and object together) under the clip.cut job reason 'recording' (settleRecordingClip), which makes
- * it virtual once the parts its window touches play, or fails it. The job's row keeps the sweep from retrying it again;
- * a queue that refuses the job leaves the clip failed, for the next sweep.
+ * The sweep's retry of a failed clip over a recording that no active job follows (its job was refused, or a restart failed
+ * it after its job was cancelled or failed): processing again (row and object together, one more of its cut_attempts) under
+ * the clip.cut job reason 'recording' (settleRecordingClip), which makes it virtual once the parts its window touches play,
+ * or fails it. The active job keeps the sweep from retrying it again, cut_attempts bounds the retries, and a job that gave
+ * up on it marks it spent; a queue that refuses the job leaves the clip failed, for the next sweep.
  */
 async function retryRecording(row) {
     const set = await objects().withObject('clip', row.id, async () => await db.run(
-        "UPDATE clips SET status = 'processing', cut_error = NULL, cut_next_at = NULL WHERE id = ? AND status = 'failed'", [row.id]));
+        "UPDATE clips SET status = 'processing', cut_attempts = COALESCE(cut_attempts, 0) + 1, cut_error = NULL, cut_next_at = NULL WHERE id = ? AND status = 'failed'", [row.id]));
     if (!(set && set.changes)) return;
     try {
         await enqueueCut(row.app_id, row.id, { reason: 'recording', maxAttempts: 10, ownerUserId: row.user_id ?? null, createdBy: `app:${row.app_id}` });
@@ -277,7 +278,8 @@ async function sweep() {
         const due = await db.all(`SELECT id, app_id, user_id, recording_object_id FROM clips WHERE status = 'failed' AND NOT utc_clip AND vod_id IS NOT NULL
             AND COALESCE(cut_attempts, 0) < ? AND (cut_next_at IS NULL OR cut_next_at <= ov_now())
             AND created_at >= datetime('now', '-30 days')
-            AND NOT EXISTS (SELECT 1 FROM media_jobs j WHERE j.job_type = 'clip.cut' AND j.app_id = clips.app_id AND CAST(json_extract(j.params, '$.clip_id') AS INTEGER) = clips.id)
+            AND NOT EXISTS (SELECT 1 FROM media_jobs j WHERE j.job_type = 'clip.cut' AND j.app_id = clips.app_id AND CAST(json_extract(j.params, '$.clip_id') AS INTEGER) = clips.id
+                AND (clips.recording_object_id IS NULL OR j.status IN ('proposed', 'queued', 'running')))
             ORDER BY created_at DESC LIMIT 4`, [MAX_ATTEMPTS]) || [];
         for (const row of due) {
             try {
@@ -390,13 +392,16 @@ async function settleRecordingClip(clip, job, ctx) {
     const plan = recObj ? await recordings.windowPlan(recObj, startMs, endMs) : null;
     let why = plan && plan.missing.length ? null : 'The recording no longer has these parts';
     for (const p of (why ? [] : plan.missing)) {
-        const cut = await db.get(`SELECT status FROM media_jobs WHERE app_id = ? AND object_id = ? AND job_type = 'object.cmaf'
-            ORDER BY created_at DESC, id DESC LIMIT 1`, [clip.app_id, p.object_id]);
+        // An earlier cut that failed or was cancelled (an old stream's, a transient failure) is not this clip's answer: a
+        // fresh one is queued, keyed on this job (retryTag), and only that cut failing fails the clip.
+        const cutId = await require('../objects/timeline-queue').queueCmaf(clip.app_id, p.object_id, { retryTag: job.id }).catch(() => null);
+        const cut = cutId ? await db.get('SELECT status FROM media_jobs WHERE id = ?', [cutId]) : null;
         if (cut && ['failed', 'cancelled'].includes(cut.status)) { why = `Part ${p.vod_id} could not be recovered`; break; }
-        if (!cut || cut.status === 'succeeded') await require('../objects/timeline-queue').queueCmaf(clip.app_id, p.object_id).catch(() => null);
     }
     if (!why && attempt >= (Number(job.max_attempts) || MAX_ATTEMPTS)) why = 'The recording\'s parts were not recovered in time';
     if (why) {
+        // Given up by its job, not broken by a restart: the retry sweep leaves it (a re-cut starts it again).
+        await db.run('UPDATE clips SET cut_attempts = GREATEST(COALESCE(cut_attempts, 0), ?::integer) WHERE id = ?', [MAX_ATTEMPTS, clip.id]);
         await fail(clip.id, clip, attempt, why, { viaJob: true, hopeless: true });
         throw new JobError('media.recording.unavailable', why, { permanent: true });
     }
