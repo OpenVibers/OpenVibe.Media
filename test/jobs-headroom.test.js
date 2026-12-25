@@ -100,14 +100,20 @@ const host = (batch, reasons = [], code = batch === 'run' ? 0 : 1) => ({ code, s
     const recorder = require('../server/vod/recorder');
     const activeCount = recorder.activeCount;
     recorder.activeCount = () => 1;
+    // The host says defer, and the worker has been round under that answer, before the aged job may be claimed: the
+    // worker polls every 50 ms, so a job aged while the host still said run was taken in between (CI, 12-25).
+    answer = host('defer', ['CPU 95.0% busy over 15 minutes, above 80.0%']);
+    headroom._setRunner(async () => answer);
+    for (let i = 0; i < 2; i++) {
+        const l = (await queue.enqueue({ appId: 'live', type: 'test.hr.light', params: { pre: i } })).job.id;
+        assert.strictEqual((await queue.waitFor(l, 5000)).status, 'succeeded');
+    }
+    const heldBefore = await heldN('heavy_job');
     const young = (await queue.enqueue({ appId: 'live', type: 'test.hr.heavy', params: { n: 'young' } })).job.id;
     const aged = (await queue.enqueue({ appId: 'live', type: 'test.hr.heavy', params: { n: 'aged' } })).job.id;
     await db.run(`UPDATE media_jobs SET created_at = datetime('now', '-61 minutes') WHERE id = ?`, [aged]);
     assert.deepStrictEqual(await queue.dueIds(['test.hr.heavy']), [young, aged], 'no wait: both are due');
     assert.deepStrictEqual(await queue.dueIds(['test.hr.heavy'], { waitedS: 3600 }), [aged], 'an hour: only the job claim() would take');
-    const heldBefore = await heldN('heavy_job');
-    answer = host('defer', ['CPU 95.0% busy over 15 minutes, above 80.0%']);
-    headroom._setRunner(async () => answer);
     for (let i = 0; i < 2; i++) {   // two light jobs one after the other: the worker has been round the heavy lane since
         const l = (await queue.enqueue({ appId: 'live', type: 'test.hr.light', params: { i } })).job.id;
         assert.strictEqual((await queue.waitFor(l, 5000)).status, 'succeeded');
