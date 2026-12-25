@@ -350,6 +350,8 @@ const ready = (async () => {
     // first and hover previews keep working.
     const frameService = require('./frames/service').createFrameService();
     app.use(require('./frames/routes').createRoutes({ service: frameService, enabled: !drill.enabled }));
+    // Sound peaks (media.sound-peaks@1) under the frames' access rules; off unless MEDIA_SOUND_PEAKS=1.
+    app.use(require('./sounds/peaks-routes').createRoutes({ service: require('./sounds/peaks').createPeaksService({ frames: frameService }) }));
     const timeline = require('./timelines/runtime').createRuntime({
         config, recorder: require('./vod/recorder'),
         enabled: !drill.enabled && process.env.MEDIA_TIMELINE_ENABLED === '1',
