@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A live frame only of a public recording (2026-12-24, audit).** `/live/:sel/frame.jpg` now serves a picture only
+  while the slot's newest in-progress recording is public (`is_public = 1` and visibility `public`; a row without a
+  visibility goes by `is_public`). A private or unlisted one answers like an idle slot: 404 and the offline card, as
+  the DVR route and the dev-data slot lookup already do. A recording made private while its frame is being cut, or
+  while a cut frame is still in the 5 s cache, gets no frame either, and a failed visibility check answers 503, never
+  the frame.
 - **No black card when the video has a picture (2026-12-24, the owner: clip 604 on openvibe.live/clips was pure
   black, while 16.6–18.4 s of it showed the scene).** When the frame the picture job picks is nearly black (mean under
   about 2 %), it now tries 16 moments spread over the item's whole length (a virtual clip's own window in its VOD) and
