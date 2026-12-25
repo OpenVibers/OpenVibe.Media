@@ -185,7 +185,7 @@ async function _tierInputs(vod) {
     if (!vod) return {};
     return {
         view_count: Number(vod.view_count) || 0, last_accessed_at: vod.last_accessed_at || null, storage_provider: providerOf(vod),
-        is_recording: !!vod.is_recording, held: await _held(vod), file_size: Number(vod.file_size) || 0, created_at: vod.created_at || null,
+        is_recording: !!vod.is_recording, held: await _held(vod).catch(() => null), file_size: Number(vod.file_size) || 0, created_at: vod.created_at || null,
     };
 }
 
@@ -892,6 +892,20 @@ async function _demoteFromR2(vodId) {
 }
 
 /**
+ * The remotes a vods/clips row says hold a copy, by the rule the object model projects its locations with
+ * (objects/model.js tieredLocations): B2, the canonical copy, once the row left local (a promoted or restored-local one
+ * keeps it), and R2 while playback comes from it. The delete reports one of them that is not configured here as a copy
+ * that stays (deleteVodObjects), and the deletion preview says so before it runs (deletion-preview.js copiesOf).
+ */
+function expectedRemotes(vod) {
+    const primary = providerOf(vod);
+    const expected = new Set();   // the remotes the row says hold a copy (objects/model.js tieredLocations)
+    if (primary !== 'local' || vod.storage_key) expected.add('b2');
+    if (primary === 'r2') expected.add('r2');
+    return expected;
+}
+
+/**
  * Delete a VOD's (or clip's — same columns) media everywhere (local + B2 + R2), and say what really happened:
  *   { state, copies: [{ where, primary, result, retry_in_s?, reason? }] }
  * where is 'local' or a remote ('b2', 'r2'); primary marks the copy playback came from (storage_provider); result is
@@ -911,9 +925,7 @@ async function deleteVodObjects(vod) {
     // Its CMAF segments and timeline rows (F3.1, objects/timeline.js) go with it.
     if (vod.object_id) await require('../objects/timeline').removeObject(vod.object_id).catch((err) => console.warn(`[VodStorage] timeline of ${vod.object_id}: ${err.message}`));
     const primary = providerOf(vod);
-    const expected = new Set();   // the remotes the row says hold a copy (objects/model.js tieredLocations)
-    if (primary !== 'local' || vod.storage_key) expected.add('b2');
-    if (primary === 'r2') expected.add('r2');
+    const expected = expectedRemotes(vod);
     const copies = [];
     const local = localPathForVod(vod);
     // Clips live in the clips dir — also try the record's own absolute path.
@@ -1664,6 +1676,7 @@ async function getStatus() {
 
 module.exports = {
     cleanupStaleDownloads,
+    expectedRemotes,
     emitStorageEvent,
     DEFAULTS,
     REMOTE_PROVIDERS,

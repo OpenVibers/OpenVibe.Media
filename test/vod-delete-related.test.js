@@ -227,6 +227,29 @@ const http = require('http');
     } finally { Object.assign(recorder, { isRecording, stopRecording }); }
     console.log('✅ a delete refused after the plan does not stop the recording; the one that commits does');
 
+    // ── A chosen clip whose hold cannot be read is not "not held" (#903): nothing goes, the VOD included ──
+    {
+        await insVod(20);
+        await insClip(201, 20, { transcript: 't' });
+        await insClip(202, 20);
+        const unreadable = (await clip(201)).object_id;
+        const realGet = db.get;
+        // Only this clip's lookup fails: the VOD's own hold check reads fine, so the plan's check is the one that stops it.
+        db.get = async (sql, params, ...rest) => {
+            if (/media_holds/.test(String(sql)) && params && params.id === unreadable) throw new Error('statement timeout');
+            return await realGet(sql, params, ...rest);
+        };
+        try { r = await call('DELETE', '/api/v1/live/vods/20', { also_delete: ['clips', 'transcript'] }); } finally { db.get = realGet; }
+        assert.strictEqual(r.status, 500, JSON.stringify(r.body));
+        assert.ok(await vod(20) && await clip(201) && await clip(202), 'the VOD and both clips stay');
+        assert.strictEqual((await clip(201)).ai_transcript, 't', 'and the text');
+        assert.deepStrictEqual(['vods/vod-20.webm', 'clips/clip-201.webm', 'clips/clip-202.webm'].map((f) => fs.existsSync(path.join(tmp, f))), [true, true, true], 'and every file');
+        r = await call('DELETE', '/api/v1/live/vods/20', { also_delete: ['clips'] });
+        assert.strictEqual(r.status, 200, 'the next try, with the hold readable, deletes');
+        assert.deepStrictEqual(r.body.related.clips.map((c) => c.result), ['deleted', 'deleted']);
+    }
+    console.log('✅ a chosen clip whose hold cannot be read stops the whole delete before anything changes');
+
     server.close();
     await db.close();
     fs.rmSync(tmp, { recursive: true, force: true });

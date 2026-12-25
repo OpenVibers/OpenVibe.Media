@@ -48,8 +48,8 @@ without `DATABASE_URL`, development uses an embedded PGlite database in `data/pg
   export and deletion), OpenVibe.Live (`live.lineage.resolve`), OpenVibe.Events (the outbox relay and
   the account and revocation subscriptions)
 - Backblaze B2 and Cloudflare R2 (S3 API) when configured; `ffmpeg`/`ffprobe` on the host
-- `openvibe-contracts` v0.499.0, `openvibe-sdk` v0.247.0 (tokens, events outbox, usage readings, per-actor limits),
-  `openvibe-shared` v4.523.0, pinned by release tarball
+- `openvibe-contracts` v0.501.0, `openvibe-sdk` v0.248.0 (tokens, events outbox, usage readings, per-actor limits),
+  `openvibe-shared` v4.524.0, pinned by release tarball
 
 ## Capabilities
 
@@ -133,7 +133,7 @@ server/
                          storage.orphans.scan (monthly storage orphan report, service-wide, report only),
                          storage.move.cleanup (the alert for placement moves whose delete keeps failing, service-wide)
   client-ip.js           trust proxy = loopback; req.ip is the only client address
-(openvibe-shared v4.523.0, openvibe-contracts v0.499.0, openvibe-sdk v0.247.0: pinned release tarballs, installed by npm)
+(openvibe-shared v4.524.0, openvibe-contracts v0.501.0, openvibe-sdk v0.248.0: pinned release tarballs, installed by npm)
 scripts/smoke-test.sh    end-to-end smoke test (boots a temp instance)
 scripts/reconcile-objects.js / object-invariant.js / no-good-copy-report.js   object-model operator tools
 scripts/media-jobs.js     list jobs, run the size-invariant scan (dry run by default), approve/cancel proposals
@@ -257,6 +257,7 @@ and in `scripts/smoke-test.sh`.
 | GET | `/vods/:id/rundown-authority?stream_id=…` | Internal Live-only check (`svc:live`, existing `media.object.read` grant, no user delegation). Reads the exact finished Live recording's eligibility and its current share together; 200 returns only `{ exists, visibility }` with `no-store` and `x-ov-fresh-read: 1`. Missing, mismatched or ineligible recordings return `false/null`; a failed check is not proof. |
 | GET | `/vods?limit&offset&user_id&stream_id&managed_stream_id&include_private&order&since` | list; `include_private` app-key only; `order` = newest\|oldest\|views; `since` = created at or after (ISO 8601 or `YYYY-MM-DD HH:MM:SS`, UTC) |
 | PUT | `/vods/:id` | `{ title?, description?, visibility?, stream_id? }` (`visibility` is `public`, `unlisted` or `private`; any other word is 400 `media.vod.invalid_visibility` and nothing is saved. `stream_id`: the app only, once: files a VOD another service recorded under the app's stream; 409 `media.vod.stream_linked` if it is filed under another) |
+| GET | `/vods/:id/deletion-preview?clips_limit&clips_after` | reads only, the delete's rights (the app key, or acting for the VOD's own user): `{ vod: { id, title, owner_user_id, stream_id, created_at, timezone: 'UTC' }, irreversible: true, can_delete, blocked` (a retention hold: `media.object.held`)`, ongoing: { recording: { state, last_activity_at, authority? }, upload: { state, last_activity_at }, stops_on_delete }` (each `active`, `stale`, `unknown` or `none`; `stops_on_delete` is null when one is unknown; a canonical broadcast part, `authority: 'canonical'`, is `active` while its writer's lease runs and `unknown` otherwise, as `/ingest` answers it)`, goes_with_it: { copies, thumbnail, preview, transcript, ai_overview, timelines: [{ rendition, segments, duration_ms }], timeline_segments, chapters, highlights, derivatives }, copies_unconfirmed, copies_staying, recording: { id, part, parts, parts_staying, plays_now, stops_playing } | null, clips: { scope, total, keeps_playing, stops_playing, cannot_finish, not_playing_now, limit, items[], next_after }, not_counted_here }`. `copies` are the VOD's present copies (`media_locations`, and the file on disk) on the providers this node reaches; `copies_unconfirmed` are reachable providers the delete tries where no present copy is known (one still pending); `copies_staying` are on a provider it does not reach, the remotes the row itself says hold a copy included (B2 once the VOD left local, R2 while it plays from R2: the copies the delete then reports `failed` with `reason: not_configured`). Only playable timelines count (an init and a media segment). A recording plays whole or not at all, so deleting a part stops it; `parts_staying` counts the other parts whose VOD still exists. Clips are never deleted with their VOD: every clip cut from it or over its recording, and every accepted UTC clip over it, its recording or pinned to it (`utc: true`), says what happens to it (its own bytes or timeline keep playing, a virtual clip that plays now (an init and a media segment, read past the recording cache; a file clip plays only while its file is on disk or present on its remote) stops, one still being cut cannot finish, one that plays nothing today stays so) so the caller chooses which to delete too. The app key sees every clip (`scope: 'all'`); acting for a user, only theirs and other people's public, ready ones (`yours_and_public`), with no count of the rest. At most 500 items a page; `next_after` is the next page's `clips_after` |
 | DELETE | `/vods/:id` | deletes local + B2 + R2 objects + row; clips cut from it stay. `deletion` says what happened to each stored copy (`deleted`, `not_there`, `retrying` with `retry_in_s`, `failed`, with `reason: not_configured` when a remote the row says holds a copy — B2 once the VOD left local, R2 while it plays from R2 — is one this host has no access to) and the end state (`deleted`, `retrying`, `in_progress`, `incomplete`, `held`, `nothing_stored`). `also_delete` (body list or `?also_delete=a,b`) names what else goes, the rest stays: `clips` (every clip of this VOD), `clip:<id>`, `transcript` / `analysis` (that text on the clips that stay), `thumbnails` (the VOD's go with it; 422 `media.delete.thumbnails_of_kept_clips` while a clip stays). Answers `related.clips[]` with each clip's `result` (`deleted`, `kept`, `kept_held`, `kept_not_yours`, `already_gone`) and what left it; a wrong list (400), someone else's clip (403), a hold or a clip cut meanwhile (409) change nothing, and the VOD's stored copies go only once the delete committed ([server/vod/related-delete.js](server/vod/related-delete.js)) |
 
 `status`: `pending → recording → ready | failed` (derived; failures come from
@@ -833,7 +834,7 @@ Rollback: ovhost puts the previous sha back by itself when `/api/ready` does not
 restart; afterwards `sudo ovhost rollback media --to <sha>`.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.499.0
-- openvibe-sdk: v0.247.0
-- openvibe-shared: v4.523.0
+- openvibe-contracts: v0.501.0
+- openvibe-sdk: v0.248.0
+- openvibe-shared: v4.524.0
 <!-- versions:end -->
