@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A live frame only of a public recording (2026-12-24, audit).** `/live/:sel/frame.jpg` now serves a picture only
+  while the slot's newest in-progress recording is public (`is_public = 1` and visibility `public`; a row without a
+  visibility goes by `is_public`). A private or unlisted one answers like an idle slot: 404 and the offline card, as
+  the DVR route and the dev-data slot lookup already do. A recording made private while its frame is being cut, or
+  while a cut frame is still in the 5 s cache, gets no frame either, and a failed visibility check answers 503, never
+  the frame.
 - **Each user's identical file upload is their own (2026-12-24).** Two users of one app who uploaded the same bytes
   under the same file name shared one file: the second got the first one's row back (`deduplicated: true`), could not
   delete it, and lost it when the first user deleted theirs. A file uploaded for a user now has a tag of the app and
@@ -9,6 +15,13 @@
   user's repeat upload, also two at once, still answers `deduplicated: true` with their one file. A file stored before
   this keeps its key and is found again by its own owner only; another owner's file under a key answers **409**, never
   as the caller's.
+- **A slow frame strip can answer the frames it finished (2026-12-24, plan 326, off by default).** With
+  `MEDIA_FRAMES_STRIP_PENDING=1`, `GET /v1/frames/:id/strip` that runs out of its work budget answers `202` with
+  `Retry-After` instead of `503`. The body is still `media.frames-strip-result@1`: the finished frames as a `ready`
+  strip whose `to_ms` stops at the first sample not built yet, or a status-only `pending` strip when none finished
+  or the strip was still queued. The cold rebuild now stops a little before the deadline, so there is time to
+  recheck access, source and recording state before answering; access lost meanwhile is still 404. A retry reuses
+  the finished frames. Failed work stays 503, and the MCP strip tool is unchanged.
 - **The frame MCP tools say a frame is still being built (2026-12-24, plan 326).** When the frame service answers that
   a frame is pending (202 `frames.pending`: the build goes on and a retry joins it), `media.frame.at`, `.strip` and
   `.search` now say "The frame is still being built; try again shortly" instead of "Frame data is unavailable". The
