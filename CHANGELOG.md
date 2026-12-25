@@ -9,6 +9,13 @@
   in one transaction, then a private one's pictures get new names. Once no clip failed, `media_settings`
   `clips.recording_caps_swept` is set and later boots skip it, so a clip its owner opens again stays open; a clip whose
   change failed is tried again at the next boot. The boot log says how many were capped.
+- **An uploaded clip is never more visible than its VOD (2026-12-25, audit).** A clip uploaded as a file
+  (`POST /api/v1/:app/clips` with a `video` part) that names a `vod_id` is now capped by that VOD, like a clip cut
+  from it: a private VOD's clip is private and an unlisted one's at most unlisted, also when it asks for `public` or
+  for nothing. The VOD is read right before the clip is saved, so one made private during the remux counts. A
+  `vod_id` that names no VOD of this app, or someone else's private VOD for a call acting for a user, answers 404
+  `VOD not found` and keeps no row or file. Without a `vod_id` nothing changes. Clips stored before this keep their
+  visibility.
 - **A live frame only of a public recording (2026-12-24, audit).** `/live/:sel/frame.jpg` now serves a picture only
   while the slot's newest in-progress recording is public (`is_public = 1` and visibility `public`; a row without a
   visibility goes by `is_public`). A private or unlisted one answers like an idle slot: 404 and the offline card, as

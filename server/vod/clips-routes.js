@@ -2,6 +2,7 @@
  * OpenVibe.Media — Clips API routes (mounted at /api/v1/:app/clips)
  *
  * POST   /        { vod_id, start_s, end_s, title?, user_id? } → { id, status }
+ *                 Multipart `video` uploads a cut clip; a vod_id it names caps its visibility.
  *                 The cut runs in the background (works on the local file or a
  *                 presigned B2/R2 URL); clip.ready|clip.failed events are queued on
  *                 completion. Also accepts a live cut against a still-recording
@@ -416,8 +417,20 @@ async function _createUploadedClip(req, res) {
 
         const startTime = Number.parseFloat(body.start_s ?? body.start_time);
         const endTime = Number.parseFloat(body.end_s ?? body.end_time);
-        const visibility = VALID_VIS.has(body.visibility) ? body.visibility : 'public';
-        const vodId = body.vod_id != null ? parseInt(body.vod_id, 10) || null : null;
+        // A clip that names its VOD is never more visible than it, as on the cut paths above (the default, public,
+        // included). Looked up after the slow remux and probe, right before the write, so a VOD made private meanwhile
+        // counts. A VOD that isn't there, or someone else's private one for an acting user, answers as missing.
+        let visibility = VALID_VIS.has(body.visibility) ? body.visibility : 'public';
+        let vodId = null;
+        if (body.vod_id != null && String(body.vod_id).trim() !== '') {
+            vodId = /^\d+$/.test(String(body.vod_id).trim()) ? Number(String(body.vod_id).trim()) : 0;
+            const vod = vodId > 0 ? await db.getVodById(vodId, req.appId) : null;
+            if (!vod || (req.authType === 'user' && _isPrivate(vod) && !(vod.user_id != null && String(vod.user_id) === String(req.userId)))) {
+                tools.cleanupTempFile(clipPath);
+                return res.status(404).json({ error: 'VOD not found' });
+            }
+            visibility = capVisibility(visibility, _sourceVisibility(vod));
+        }
         const result = await db.createClip({
             app_id: req.appId,
             vod_id: vodId,
