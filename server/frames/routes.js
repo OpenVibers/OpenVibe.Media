@@ -55,14 +55,22 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         const n = Number(raw);
         return Number.isSafeInteger(n) ? n : null;
     };
-    const searchPreflight = (req, res) => {
-        res.set('Allow', 'OPTIONS, POST');
+    const preflight = (allow, methods) => (req, res) => {
+        res.set('Allow', allow);
         res.set('Access-Control-Allow-Origin', '*');
-        res.set('Access-Control-Allow-Methods', 'POST, OPTIONS');
+        res.set('Access-Control-Allow-Methods', methods);
         res.set('Access-Control-Allow-Headers', 'Accept, Authorization, Content-Type, X-OpenVibe-Request-Id, traceparent');
         res.set('Access-Control-Max-Age', '600');
         return res.status(204).end();
     };
+    const searchPreflight = preflight('OPTIONS, POST', 'POST, OPTIONS');
+    // Browser SDK frame reads (at, image, strip, asset) send tracing headers, so they need the same preflight the
+    // search route has; OPTIONS never authenticates or touches a frame.
+    const readPreflight = preflight('OPTIONS, GET', 'GET, OPTIONS');
+    router.options('/:objectId', readPreflight);
+    router.options('/:objectId/image', readPreflight);
+    router.options('/:objectId/strip', readPreflight);
+    router.options('/:objectId/assets/:leaf', readPreflight);
     router.options('/:objectId/search', searchPreflight);
     router.options('/:objectId/batch', searchPreflight);
     // Up to 60 frames at chosen times with one crop/width, from the same cache (a read: anonymous callers see public items).

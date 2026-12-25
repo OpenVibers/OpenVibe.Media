@@ -48,8 +48,8 @@ without `DATABASE_URL`, development uses an embedded PGlite database in `data/pg
   export and deletion), OpenVibe.Live (`live.lineage.resolve`), OpenVibe.Events (the outbox relay and
   the account and revocation subscriptions)
 - Backblaze B2 and Cloudflare R2 (S3 API) when configured; `ffmpeg`/`ffprobe` on the host
-- `openvibe-contracts` v0.490.0, `openvibe-sdk` v0.237.0 (tokens, events outbox, usage readings, per-actor limits),
-  `openvibe-shared` v4.492.0, pinned by release tarball
+- `openvibe-contracts` v0.494.0, `openvibe-sdk` v0.244.0 (tokens, events outbox, usage readings, per-actor limits),
+  `openvibe-shared` v4.515.0, pinned by release tarball
 
 ## Capabilities
 
@@ -72,6 +72,7 @@ Called elsewhere, as the service principal `media` (the OAuth client `media`):
 | Service | Grant | Why |
 |---|---|---|
 | OpenVibe.Network | `identity.subject.resolve`; `network.account.export.contribute`, `network.account.deletion.confirm` | owner subjects for objects; account export and deletion (ADR-033) |
+| OpenVibe.Network | `network.ai_training.read` (only with `MEDIA_AI_TRAINING_SIGNALS=1`) | whether an uploader turned off "Use my public posts for AI training" |
 | OpenVibe.Live | `live.lineage.resolve` | which channel and person a recording belongs to |
 | OpenVibe.Events | `events.event.publish`, `events.subscription.manage` | the outbox relay; its subscriptions |
 
@@ -132,7 +133,7 @@ server/
                          storage.orphans.scan (monthly storage orphan report, service-wide, report only),
                          storage.move.cleanup (the alert for placement moves whose delete keeps failing, service-wide)
   client-ip.js           trust proxy = loopback; req.ip is the only client address
-(openvibe-shared v4.492.0, openvibe-contracts v0.490.0, openvibe-sdk v0.237.0: pinned release tarballs, installed by npm)
+(openvibe-shared v4.515.0, openvibe-contracts v0.494.0, openvibe-sdk v0.244.0: pinned release tarballs, installed by npm)
 scripts/smoke-test.sh    end-to-end smoke test (boots a temp instance)
 scripts/reconcile-objects.js / object-invariant.js / no-good-copy-report.js   object-model operator tools
 scripts/media-jobs.js     list jobs, run the size-invariant scan (dry run by default), approve/cancel proposals
@@ -369,8 +370,9 @@ directories are shared across apps) and responses carry a `note` saying so.
 | POST | `/admin/storage/tiers/bulk-move` | `{ ids: [...], target }` (max 50) → `{ moved, bytes, errors? }` |
 | GET | `/admin/storage/tiers/policy` | **read-only R2 policy**: each threshold (`r2Enabled`, `r2MinViews`, `r2RecentAccessDays`, `r2MaxIdleDays`, `r2MaxPerSweep`) as `{ value, default, source: default\|setting }`, the promote and demote rules in words, the R2/B2 provider status, and this app's decisions: `last_24h` counts per action and outcome and the 20 most recent |
 | GET | `/admin/storage/tiers/decisions?vod_id&action&outcome&limit&before_id` | this app's R2 promote/demote decisions, newest first: `{ id, decided_at, vod_id, object_id, action, from_provider, to_provider, outcome: done\|already\|refused\|failed, trigger: sweep\|admin\|clip\|drill\|manual, reason, inputs, thresholds, error }` → `{ decisions, next_before_id }` |
+| GET | `/admin/storage/b2-reads?days` | what left B2 (the paid store) today against its daily cap (`storage_tier.b2DailyReadCapGb`, 200 GB), by purpose, and the last 14 days (≤60): `{ cap_bytes, cap_source, today: { bytes, reads, share, resets_at, by_purpose }, days, not_counted_yet }`. Service-wide like the cap; counted from each of Media's own B2 reads by the bytes its stream carried (moves, restores, clip fetches, rebuilds, copy checks, the shield's cache refresh, S3 reads and copies, packed playback through Media, packing, previews, drills). Also on `/me/ops` |
 | GET | `/admin/storage/tiers/objects/policy` | native v2 objects' R2 tiering (below): the activation gate, each `media.object_tier` threshold as `{ value, default, source }`, the rules, this app's promotion candidates (with what would refuse each) and its decisions (24-hour counts and the 20 most recent) |
-| GET | `/admin/storage/tiers/objects/decisions?object_id&action&outcome&limit&before_id` | this app's native object decisions, newest first (`outcome`: done\|already\|refused\|failed\|dry_run) → `{ decisions, next_before_id }` |
+| GET | `/admin/storage/tiers/objects/decisions?object_id&action&outcome&receipt&limit&before_id` | this app's native object decisions, newest first, each with its `receipt` (`outcome`: done\|already\|refused\|failed\|dry_run; `receipt`: decided\|applied\|already\|held\|refused\|failed, so `receipt=held` lists the refusals a hold made) → `{ decisions, next_before_id }` |
 | GET / POST | `/admin/storage/config[/media.storage_tier\|/media.object_tier[/history\|/rollback]]` | the revisioned tier policies (openvibe-shared/config): read, apply `{ values, merge, reason }`, history, roll back |
 | GET | `/admin/storage/holds?all&object_id&vod_id&clip_id&limit&before_id` | this app's retention holds, newest first (active only unless `all=1`) |
 | POST | `/admin/storage/holds` | `{ object_id \| vod_id \| clip_id, reason, kind?, note?, placed_by? }` → 201: the object is kept (no delete, no tier move) and so are the clips cut from a held VOD. Not for calls acting for a user (403) |
@@ -573,7 +575,7 @@ aggregated and stay queued. The runbook is `docs/cutover-media-billing-readings.
 | `GET /p/:slug` | **301** to OpenVibe.Community, the canonical home for pastes since 2026-09-22 (every slug, found or not) |
 | `GET /p/:slug/raw` | **301** to Community's raw text |
 | `GET /p/:slug/screenshot` | 301 to a ready, nonprivate legacy screenshot or avatar object; otherwise 301 to Community |
-| `GET /t/:id` | thumbnail (id = filename), `noindex`. **`?w=` and/or `?fmt=`** answer a variant (Media Fabric F4, `server/thumbnails/variants.js`): the width snaps up to 64, 96, 160, 320, 480 or 640 (never wider than the source), the format is `webp` (the default), `avif` or `jpeg`, named in the URL and never negotiated (Cloudflare ignores `Vary`). Made on the first request and kept in a bounded cache (`THUMBNAIL_VARIANTS_PATH`, default `thumbnail-variants` beside the thumbnails; `MEDIA_THUMB_VARIANTS_MAX_BYTES` 512 MiB, least recently used dropped; `MEDIA_THUMB_VARIANTS_CONCURRENCY` 2). The key holds the source's modification time, so a rewritten live thumbnail gets a fresh variant. Same caching as the original; a busy cache answers the original with `max-age=60`; a bad `w` or `fmt` is a 400. A file that cannot be read just now (an I/O error, not a missing file) answers a `503` with `Retry-After: 30` and `no-store` instead of the blank pixel, and a regenerate request keeps the stored picture (`{ url, current: true, unverified: true }`) rather than replacing it. A 640 px VOD thumbnail of about 24 KB is about 13 KB as a 480 px WebP |
+| `GET /t/:id` | thumbnail (id = filename), `noindex`. **`?w=` and/or `?fmt=`** answer a variant (Media Fabric F4, `server/thumbnails/variants.js`): the width snaps up to 64, 96, 160, 320, 480 or 640 (never wider than the source), the format is `webp` (the default), `avif` or `jpeg`, named in the URL and never negotiated (Cloudflare ignores `Vary`). Made on the first request and kept in a bounded cache (`THUMBNAIL_VARIANTS_PATH`, default `thumbnail-variants` beside the thumbnails; `MEDIA_THUMB_VARIANTS_MAX_BYTES` 512 MiB, least recently used dropped; `MEDIA_THUMB_VARIANTS_CONCURRENCY` 2). The key holds the source's modification time, so a rewritten live thumbnail gets a fresh variant. Same caching as the original; a busy cache answers the original with `max-age=60`; a bad `w` or `fmt` is a 400. A file that cannot be read just now (an I/O error, not a missing file) answers a `503` with `Retry-After: 30` and `no-store` instead of the blank pixel, and a regenerate request keeps the stored picture (`{ url, current: true, unverified: true }`) rather than replacing it. A 640 px VOD thumbnail of about 24 KB is about 13 KB as a 480 px WebP. **A private item's pictures** (thumbnail and hover preview, any `vod-<id>-…`/`clip-<id>-…` name) answer only its owning app's key, its owner or staff signed in to Media, its share list, or the signed `?exp=&sig=` URL its own API answer and watch page carry (purpose `gett`, one file, 6 to 12 hours), always `private, no-store`; anybody else gets a `404`. A change to private (`PUT` of a VOD or clip, a recording's other parts, the share sheet, the retire script) gives `thumbnail_url`, `preview_url` and `preview_webm_url` new random names (hard link, row, unlink) and purges the old `/t/` and `/p/` addresses and their variants at Cloudflare when `MEDIA_CLOUDFLARE_PURGE_TOKEN` and `MEDIA_CLOUDFLARE_ZONE_ID` are set (`server/thumbnails/private-pictures.js`); a purge Cloudflare does not confirm stays in `media_picture_purges` and is sent again every 5 minutes (backing off to 6 hours) until it is, or until the old copy's 7-day max-age has passed |
 | `GET /f/:key` | file with stored Content-Type + Range, `noindex` |
 | `GET /live/:sel/transcript.json` | **transcript + AI timeline API** — full audio-transcription log and AI overview timeline. `:sel` = slot id / slot slug → slot-scoped sessions; **`@username`** → user-scoped (all their slots, works while offline). Returns `{ live, current, sessions[] (each: ai_overview, transcript, duration…), streamer (overview + stream memories), user }`. `?limit=1..50` sessions (default 10), `?app=`. Cached **30s** (that's the rate limit), CORS-open. |
 | `GET /live/:sel/chat-insight.json` | **chat insight API** — a user's chat-related AI insight/timeline (`:sel` = `@username` or numeric user id): today-vs-alltime chat overviews, condensed memory, event timeline, plus their streamer overview + stream memories when they stream. Proxied from the app's public chat-AI API over loopback; cached **30s**, CORS-open. |
@@ -612,6 +614,19 @@ private and no-store like the original, which is how openvibe.download shows its
 without a signature is a 404 like any other private one). A native object in the
 R2 popularity cache redirects to its verified R2 copy; a GET of a native object
 counts its viewer for the day, identifying no one (see Storage tiering).
+
+**No AI training, per person** (`MEDIA_AI_TRAINING_SIGNALS=1`, off by default; `server/ai-training.js`): when the uploader
+(the object's `owner_subject`) turned off "Use my public posts for AI training" on OpenVibe.Network, the watch page
+and its Markdown twin, `/o/:id` and its HLS paths, `/v`, `/c` bytes and DVR, the `captions.vtt` and `descriptions.vtt`
+tracks and the `transcript.json` answers (`/v/:id`, `/live/:sel`) say `X-Robots-Tag: noai, noimageai` (beside
+`noindex` on bytes), the page's robots meta says so too, and `/llms-full.txt` leaves the item out. A clip is also its
+source's: an AI clip or another person's clip of that uploader's VOD or recording says no as well. The item stays
+public and indexable. Read with `openvibe-sdk/ai-training`: a page may wait for one check per person (kept 5 minutes);
+bytes use only the answer already kept, so a file request never makes its own Network call (a person not known yet is
+no for that answer while one check runs). `network.ai_training.changed` comes through `/internal/events`. A failed
+read is no, and so is an owner Media cannot name yet: a row with no object, an object that is gone, or one whose person
+is still only an app's user id (the owner-subject job has not resolved them). An item with nobody as owner (`/f/:key`
+files, app items, AI clips of app videos) is unchanged.
 
 ## Unsafe-image review (VIS-6)
 
@@ -662,9 +677,14 @@ model current. Full reference: **[docs/object-model.md](docs/object-model.md)**.
   270 degrees; only its owner (the `X-OV-Subject` or app user it belongs to) may. The stored pixels are turned,
   the uploader's file is kept beside them as `<file>.original`, and every size follows because the variants are
   made from the stored file. Each turn is recorded with who and when in the object's `metadata.rotation_audit`.
-  A retry after a lost reply turns once: send an `Idempotency-Key`, or name the picture the click was made on with
-  `If-Match: "<content_hash>"` (or `expected_content_hash`): the same click again answers from its receipt, a click
-  on a picture that has turned since is 412 `media.rotate.stale`. A purge erases every generation file and receipt.
+  A retry after a lost reply turns once: send an `Idempotency-Key` (yours alone: the same key from another app or
+  person is another turn), or name the picture the click was made on with `If-Match: "<turn_tag>"` (or
+  `expected_content_hash`), the object's `turn_tag` (`<content_hash>.<generation>`, new with every committed turn):
+  the same click again answers from its receipt, even after later turns, and a click on a picture that has turned
+  since is 412 `media.rotate.stale`. A bare `content_hash` still works: its retry while that turn is still the
+  latest is answered from the receipt, but once other turns bring its bytes back (turned right then left) it cannot
+  tell a late retry from a new click, so it is 428 `media.rotate.tag_required`, never guessed. A purge erases every
+  generation file and receipt.
   A picture whose EXIF did not settle its orientation is marked `orientation_status: orientation unknown`;
   with the owner's detector on in OpenVibe.AI (`pics.orientation`; off by default) `server/images/ai-orientation.js`
   asks it about a 256 px copy and turns the picture only above the owner's confidence. `node
@@ -715,7 +735,11 @@ video and image, and an app may declare any class in the object's metadata (`met
 `placement_class`), so each class's budgets, hysteresis band and R2 storage ceiling act on that class alone.
 Decisions:
 `media_object_tier_decisions`, `/admin/storage/tiers/objects/*`, `/me/ops`, and
-`media_tier_decisions_24h{target="object"}` (`test/object-tiering.test.js`).
+`media_tier_decisions_24h{target="object"}` (`test/object-tiering.test.js`); held and waiting-to-retry moves on their own in
+`media_tier_object_receipts_24h{action,receipt}` and `media_tier_object_moves_waiting_retry{action}`
+(`test/object-tiering-receipts-metrics.test.js`). Objects in demand but over
+`promoteMaxSizeMb`: the sweep's `oversize_blocked` and `media_tier_oversize_blocked`
+(`test/object-tiering-oversize-sweep.test.js`).
 
 The storage engine's CLI:
 
@@ -809,7 +833,7 @@ Rollback: ovhost puts the previous sha back by itself when `/api/ready` does not
 restart; afterwards `sudo ovhost rollback media --to <sha>`.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.490.0
-- openvibe-sdk: v0.237.0
-- openvibe-shared: v4.492.0
+- openvibe-contracts: v0.494.0
+- openvibe-sdk: v0.244.0
+- openvibe-shared: v4.515.0
 <!-- versions:end -->
