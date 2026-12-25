@@ -899,7 +899,7 @@ async function _demoteFromR2(vodId) {
  */
 function expectedRemotes(vod) {
     const primary = providerOf(vod);
-    const expected = new Set();
+    const expected = new Set();   // the remotes the row says hold a copy (objects/model.js tieredLocations)
     if (primary !== 'local' || vod.storage_key) expected.add('b2');
     if (primary === 'r2') expected.add('r2');
     return expected;
