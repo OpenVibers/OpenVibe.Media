@@ -109,9 +109,12 @@ async function _getVodForWrite(req, res) {
 }
 
 // ── Create VOD ───────────────────────────────────────────────
+// A visibility is one of three words; anything else (an audience word, a typo) is refused before a row is written.
+const VISIBILITY_WORDS = 'visibility must be public, unlisted or private';
 router.post('/', tenantAuth({ verb: 'write' }), async (req, res) => {
     try {
         const { title, stream_id, stream_key, managed_stream_id, user_id, meta, visibility, clips_only } = req.body || {};
+        if (visibility != null && !db.isVisibility(visibility)) return res.status(400).json({ error: VISIBILITY_WORDS, code: 'media.vod.invalid_visibility' });
         const result = await db.createVod({
             app_id: req.appId,
             stream_id: stream_id != null ? parseInt(stream_id, 10) || null : null,
@@ -451,6 +454,7 @@ router.put('/:id', tenantAuth({ verb: 'write' }), async (req, res) => {
         const vod = await _getVodForWrite(req, res);
         if (!vod) return;
         const { title, description, visibility } = req.body || {};
+        if (visibility !== undefined && !db.isVisibility(visibility)) return res.status(400).json({ error: VISIBILITY_WORDS, code: 'media.vod.invalid_visibility' });
         // L1: the creator sets the labels (a suggestion they confirm leaves `suggested`); labels never hide the VOD.
         const nextLabels = req.body && req.body.labels !== undefined ? labels.parseLabels(req.body.labels) : undefined;
         if (nextLabels === null) return res.status(400).json({ error: 'labels must be a list of known labels' });
@@ -485,7 +489,12 @@ router.put('/:id', tenantAuth({ verb: 'write' }), async (req, res) => {
         });
         // A part of a recording (docs/recordings.md): who may see it is the whole video's, and the first part's title is
         // the recording's.
-        if (visibility !== undefined || title !== undefined) await require('./recordings').syncPart(vod.id, { visibility, title });
+        if (visibility !== undefined || title !== undefined) {
+            const sharing = sharingOf(req);
+            await require('./recordings').syncPart(vod.id, { visibility, title, syncAudience: sharing ? sharing.syncAudience : null });
+        }
+        // Made private: its thumbnail and previews get new names and the old addresses leave Cloudflare's cache.
+        if (visibility !== undefined && (vod.visibility || (vod.is_public ? 'public' : 'private')) !== 'private') await require('../thumbnails/private-pictures').rename('vod', vod.id).catch((err) => console.warn('[VOD] pictures not renamed:', err.message));
         // Made public (or already public): its watch page and the sitemap are indexable now.
         if (visibility !== undefined) await require('../indexnow-notify').pingWatch('vod', await db.getVodById(vod.id));
         res.json(require('../views/real').privateAnswer(res, { vod: await vodPublic(await db.getVodById(vod.id, req.appId), { readiness: true, counts: true, realFor: require('../views/real').tenantRealFor(req) }) }));
