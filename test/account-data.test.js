@@ -332,6 +332,51 @@ const path = require('path');
                 'the record lists nothing left, adds up what went after the hold, and keeps what Network was told');
             assert.strictEqual(await accountData.apply(noraDel, { send: async () => assert.fail('sent twice') }), 'unchanged');
 
+            // ── Remy (Live's user 70) made a sound before the release resolved Network subjects: it and its render are
+            // stored under the app-local owner app:live:user:70 (never rewritten), and the render was under a hold when
+            // he deleted his account. The render is kept, listed with that owner and its tenant, and erased once the
+            // hold is released; user 71's render under the same kind of owner stays ──
+            const REMY = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2EB', REMY_SND = 'snd_01J8Z3Q4R5S6T7V8W9X0Y1Z2S5';
+            const REMY_RENDER = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2R1', OTHER_RENDER = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2R2';
+            await sound(REMY_SND, 'app:live:user:70', 'held remix', ['med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D8']);
+            await db.prepare("UPDATE media_sounds SET owner_user_id = '70' WHERE id = ?").run(REMY_SND);
+            const appOwned = db.prepare("INSERT INTO media_objects (id, app_id, namespace, kind, owner_subject, owner_app, owner_user_id, visibility, lifecycle_status, metadata) VALUES (?, 'live', 'live', 'asset', ?, 'live', ?, 'public', 'ready', ?)");
+            await appOwned.run(REMY_RENDER, 'app:live:user:70', 70, JSON.stringify({ sound_id: REMY_SND }));
+            await appOwned.run(OTHER_RENDER, 'app:live:user:71', 71, '{}');
+            await db.prepare("INSERT INTO media_variants (object_id, variant_name, derived_object_id, recipe) VALUES ('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D8', ?, ?, '{}')").run(`snd-${REMY_RENDER}-m4a`, REMY_RENDER);
+            await db.prepare("INSERT INTO media_sound_renders (app_id, owner_subject, render_key, format, object_id) VALUES ('live', 'app:live:user:70', ?, 'm4a', ?)").run('c'.repeat(64), REMY_RENDER);
+            const remyHold = await model.placeHold({ object_id: REMY_RENDER, kind: 'dmca', reason: 'takedown notice', created_by: 'staff' });
+            const sweepResolve = async (system, list) => new Map(list.map((id) => [id, { 43: XENA, 50: MIA, 60: NORA, 70: REMY, 80: 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2EC' }[id] || null]));
+            const remySent = [];
+            const remyDel = ev('network.account.deleted', { deletion_id: 'del_01J8Z3Q4R5S6T7V8W9X0Y1Z2G6', subject: REMY, requested_at: new Date().toISOString(), deleted_at: new Date().toISOString() });
+            assert.strictEqual(await accountData.apply(remyDel, { send: async (p, body) => { remySent.push(body); return { ok: true, status: 200 }; }, resolve: sweepResolve }), 'erased');
+            assert.deepStrictEqual([remySent[0].erased, remySent[0].retained], [{ sounds: 1 }, { held_media: 1 }], JSON.stringify(remySent[0]));
+            const remyRec = async () => JSON.parse((await db.prepare('SELECT outcome FROM account_data_events WHERE id = ?').get(remyDel.payload.deletion_id)).outcome);
+            assert.deepStrictEqual((await remyRec()).held, [{ id: REMY_RENDER, app: 'live', owner: 'app:live:user:70' }], 'the held render is listed with the owner it was found by');
+            assert.deepStrictEqual(await accountData.eraseReleased(db), { erased: 0, still_held: 2 }, "nothing goes while it is held (his render and Dana's file)");
+            assert.strictEqual(await statusOf(REMY_RENDER), 'ready');
+            await model.releaseHold(remyHold.id, 'staff');
+            assert.deepStrictEqual(await accountData.eraseReleased(db), { erased: 1, still_held: 1 }, 'his render goes once its hold is released');
+            assert.deepStrictEqual([await statusOf(REMY_RENDER), await statusOf(OTHER_RENDER)], ['deleted', 'ready'], "his render, not user 71's");
+            assert.deepStrictEqual([(await remyRec()).held, (await remyRec()).after_hold], [[], { objects: 1 }], 'and the record says so truly');
+
+            // ── Ivy (Live's user 90) deleted her account while her file was held and had no Network id yet: it is listed
+            // with Live's user id and its tenant. Meanwhile the file came to name user 90 of another app (another person):
+            // it is not erased, and leaves the list ──
+            const IVY = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2ED', IVY_FILE = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2I1';
+            await local.run(IVY_FILE, 'file', 90, null);
+            const ivyHold = await model.placeHold({ object_id: IVY_FILE, kind: 'moderation', reason: 'report', created_by: 'staff' });
+            const ivyDel = ev('network.account.deleted', { deletion_id: 'del_01J8Z3Q4R5S6T7V8W9X0Y1Z2G7', subject: IVY, requested_at: new Date().toISOString(), deleted_at: new Date().toISOString() });
+            const ivyResolve = async (system, list) => new Map(list.map((id) => [id, id === '90' ? IVY : null]));
+            assert.strictEqual(await accountData.apply(ivyDel, { send: async () => ({ ok: true, status: 200 }), resolve: ivyResolve }), 'erased');
+            const ivyRec = async () => JSON.parse((await db.prepare('SELECT outcome FROM account_data_events WHERE id = ?').get(ivyDel.payload.deletion_id)).outcome);
+            assert.deepStrictEqual((await ivyRec()).held, [{ id: IVY_FILE, app: 'live', user: '90' }], 'listed with the tenant its user id belongs to');
+            await db.prepare("UPDATE media_objects SET owner_app = 'tools' WHERE id = ?").run(IVY_FILE);
+            await model.releaseHold(ivyHold.id, 'staff');
+            assert.deepStrictEqual(await accountData.eraseReleased(db), { erased: 0, still_held: 1 });
+            assert.strictEqual(await statusOf(IVY_FILE), 'ready', "another app's user 90 is not Ivy");
+            assert.deepStrictEqual((await ivyRec()).held, [], 'and it leaves the list');
+
             // ── A deletion recorded by the release before (counts only, no list) and Dana's held file: both are erased
             // once released, the old one by its subject and only as many as it kept ──
             await db.prepare("UPDATE media_holds SET released_at = ov_now() WHERE object_id = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D3'").run();
@@ -339,10 +384,24 @@ const path = require('path');
             await db.prepare("INSERT INTO account_data_events (id, kind, subject, outcome, sent_at) VALUES ('del_01J8Z3Q4R5S6T7V8W9X0Y1Z2G5', 'deletion', ?, ?, ?)")
                 .run(PAST, JSON.stringify({ erased: {}, retained: { held_media: 1 } }), new Date().toISOString());
             await obj.run('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1', 'file', PAST, null);
-            assert.deepStrictEqual(await accountData.eraseReleased(db), { erased: 2, still_held: 0 });
+            assert.deepStrictEqual(await accountData.eraseReleased(db, { resolve: sweepResolve }), { erased: 2, still_held: 0 });
             assert.deepStrictEqual([await statusOf('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D3'), await statusOf('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1')], ['deleted', 'deleted']);
             await obj.run('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2P2', 'file', PAST, null);
-            assert.deepStrictEqual(await accountData.eraseReleased(db), { erased: 0, still_held: 0 }, 'the old record is done once as many as it kept are erased');
+            assert.deepStrictEqual(await accountData.eraseReleased(db, { resolve: sweepResolve }), { erased: 0, still_held: 0 }, 'the old record is done once as many as it kept are erased');
+
+            // ── An old record whose kept item is a render under an app-local owner (Live's user 80, whom Network maps to
+            // its subject): found the way the deletion found it, and erased once released. A failed lookup erases
+            // nothing and leaves the record for the next sweep ──
+            const PAST2 = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2EC', PAST2_RENDER = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2R3';
+            await db.prepare("INSERT INTO account_data_events (id, kind, subject, outcome, sent_at) VALUES ('del_01J8Z3Q4R5S6T7V8W9X0Y1Z2G8', 'deletion', ?, ?, ?)")
+                .run(PAST2, JSON.stringify({ erased: {}, retained: { held_media: 1 } }), new Date().toISOString());
+            await appOwned.run(PAST2_RENDER, 'app:live:user:80', 80, '{}');
+            const down = async () => { throw new Error('Network resolve-batch 503: unavailable'); };
+            assert.deepStrictEqual(await accountData.eraseReleased(db, { resolve: down }), { erased: 0, still_held: 0 });
+            assert.strictEqual(await statusOf(PAST2_RENDER), 'ready', 'a failed lookup is not "none of theirs"');
+            assert.deepStrictEqual(JSON.parse((await db.prepare("SELECT outcome FROM account_data_events WHERE id = 'del_01J8Z3Q4R5S6T7V8W9X0Y1Z2G8'").get()).outcome).after_hold, undefined);
+            assert.deepStrictEqual(await accountData.eraseReleased(db, { resolve: sweepResolve }), { erased: 1, still_held: 0 });
+            assert.deepStrictEqual([await statusOf(PAST2_RENDER), await statusOf(OTHER_RENDER)], ['deleted', 'ready'], "the old record's app-owned render goes, user 71's stays");
         } finally {
             fs.rmSync(tmp, { recursive: true, force: true });
         }

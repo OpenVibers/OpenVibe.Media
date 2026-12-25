@@ -203,7 +203,7 @@ async function erase(db, subjects, { resolve } = {}) {
     for (const o of objs) {
         if (await eraseObject(db, o, erased)) continue;
         bump(retained, 'held_media');
-        held.push({ id: o.id, user: o.owner_subject == null && o.owner_user_id != null ? String(o.owner_user_id) : null });
+        held.push(heldItem(o, subjects));
     }
     // Chat ownership bindings and legacy Chat creator attribution go with the erased person: Releases/ownership
     // transfers in Chat also clear through the internal route, this is the defense-in-depth Media-side erase. One
@@ -233,6 +233,27 @@ async function erase(db, subjects, { resolve } = {}) {
     }
     try { require('./events').kick(); } catch { /* the relay polls anyway */ }
     return { erased, retained, held };
+}
+
+/**
+ * What a deletion lists of a media object it kept under a hold: its id, and the owner it was found by when that is not
+ * one of the deletion's subjects: an app-local owner (app:<app>:user:<id>, a sound's render made before the release
+ * resolved Network subjects; never rewritten), or the tenant's own user id while the object has no owner_subject yet.
+ * Each with its tenant, so a later sweep matches exactly that owner and nothing in another app.
+ */
+function heldItem(o, subjects) {
+    if (o.owner_subject == null) return { id: o.id, app: o.owner_app || o.app_id, user: String(o.owner_user_id) };
+    if (subjects.includes(o.owner_subject)) return { id: o.id };
+    return { id: o.id, app: o.app_id, owner: o.owner_subject };
+}
+
+/** The SQL that a held item is still the person's: one of their subjects, or the very owner it was listed with. */
+function stillTheirs(subjects, item) {
+    const where = [`owner_subject IN ${inList(subjects)}`];
+    const params = [...subjects];
+    if (item.owner != null && item.app != null) { where.push('(owner_subject = ? AND app_id = ?)'); params.push(String(item.owner), String(item.app)); }
+    if (item.user != null && item.app != null) { where.push('(owner_subject IS NULL AND COALESCE(owner_app, app_id) = ? AND owner_user_id = ?)'); params.push(String(item.app), String(item.user)); }
+    return { where: `(${where.join(' OR ')})`, params };
 }
 
 /**
@@ -286,13 +307,16 @@ async function eraseObject(db, o, erased) {
 /**
  * Media a deletion kept under a retention hold is erased once the hold is released (by any path: the objects and admin
  * routes, a review overruled). The deletion's record (account_data_events.outcome) lists what it kept in `held`, with
- * the app-local user id it was found by when it had no Network id yet; an item is erased only while it still belongs
- * to the person (the owner-subject job may since have filled in their id), and leaves the list when it is erased or is
- * no longer theirs. A deletion recorded before `held` existed has only the count: its subject's objects are erased,
- * until as many as it kept are. What is erased is added up in `after_hold`; the confirmation Network has is unchanged.
- * A failed lookup or erase keeps the item for the next sweep. → { erased, still_held }
+ * the owner it was found by when that was not one of the subjects (heldItem: an app-local owner app:<app>:user:<id>, or
+ * the tenant's user id while it had no Network id yet); an item is erased only while it still belongs to the person
+ * (their subject, which the owner-subject job may since have filled in, or that same owner in the same tenant), and
+ * leaves the list when it is erased or is no longer theirs. A deletion recorded before `held` existed has only the
+ * count: its subject's objects, found the way the deletion found them (ownership, Network asked about app-local
+ * owners), are erased until as many as it kept are; a failed lookup skips it until the next sweep. What is erased is
+ * added up in `after_hold`; the confirmation Network has is unchanged. A failed erase keeps the item for the next
+ * sweep. → { erased, still_held }
  */
-async function eraseReleased(db = require('./db/database').getDb()) {
+async function eraseReleased(db = require('./db/database').getDb(), { resolve = networkResolve } = {}) {
     const out = { erased: 0, still_held: 0 };
     const recs = await db.prepare("SELECT id, subject, outcome FROM account_data_events WHERE kind = 'deletion' AND outcome LIKE '%held_media%' ORDER BY applied_at").all();
     for (const rec of recs) {
@@ -302,14 +326,19 @@ async function eraseReleased(db = require('./db/database').getDb()) {
         const listed = Array.isArray(o.held);
         if (listed ? !o.held.length : done >= kept) continue;
         const subjects = Array.isArray(o.subjects) && o.subjects.length ? o.subjects : [rec.subject];
-        const theirs = `(owner_subject IN ${inList(subjects)} OR (owner_subject IS NULL AND owner_user_id = ?))`;
-        const items = listed ? o.held : (await db.prepare(`SELECT id FROM media_objects WHERE owner_subject IN ${inList(subjects)} AND lifecycle_status != 'deleted' ORDER BY (kind = 'thumbnail'), created_at`)
-            .all(...subjects)).map((r) => ({ id: r.id, user: null }));
+        let items = o.held;
+        if (!listed) {
+            let mine;
+            try { mine = ownedObjects(await ownership(db, subjects, resolve)); } catch (e) { console.warn(`[AccountData] deletion ${rec.id}: owner lookup failed, kept for the next sweep:`, e.message); continue; }
+            items = (await db.prepare(`SELECT * FROM media_objects WHERE ${mine.where} AND lifecycle_status != 'deleted' ORDER BY (kind = 'thumbnail'), created_at`)
+                .all(...mine.params)).map((r) => heldItem(r, subjects));
+        }
         const after = { ...(o.after_hold || {}) };
         const left = [];
         for (const item of items) {
             if (!listed && Object.values(after).reduce((n, v) => n + v, 0) >= kept) break;
-            const obj = await db.prepare(`SELECT * FROM media_objects WHERE id = ? AND lifecycle_status != 'deleted' AND ${theirs}`).get(item.id, ...subjects, item.user ?? null);
+            const theirs = stillTheirs(subjects, item);
+            const obj = await db.prepare(`SELECT * FROM media_objects WHERE id = ? AND lifecycle_status != 'deleted' AND ${theirs.where}`).get(item.id, ...theirs.params);
             if (!obj) continue;
             let gone = false;
             try { gone = await eraseObject(db, obj, after); } catch (e) { console.warn(`[AccountData] deletion ${rec.id}: ${item.id} kept for the next sweep:`, e.message); }
