@@ -86,8 +86,9 @@ async function fileClipPlays(clip) {
  *   removed      a present copy on a provider the delete reaches (the disk copy only while the file is there)
  *   unconfirmed  a provider the delete reaches where the inventory holds no present copy (one still pending):
  *                whatever is there by then goes, nothing is promised
- * A VOD with no inventory yet falls back to its row's own placement.
  *   unreachable  a copy on a provider this node is not configured for: the delete cannot reach it, so it stays
+ * The remotes the row itself says hold a copy (vod-storage.expectedRemotes, the delete's own rule) are always named;
+ * a VOD with no inventory yet has its copies there.
  */
 async function copiesOf(vod) {
     const removed = [], unconfirmed = [], unreachable = [];
@@ -99,10 +100,12 @@ async function copiesOf(vod) {
     const local = (() => { try { return fs.existsSync(vodStorage.localPathForVod(vod)) || fs.existsSync(vod.file_path); } catch { return false; } })();
     const present = new Set(locations.filter((l) => l.state === 'present').map((l) => l.provider));
     const named = new Set(locations.map((l) => l.provider));
-    if (!locations.length) {
-        // No inventory yet: the row's own placement is where its copy is.
-        const provider = vodStorage.providerOf(vod);
-        if (provider !== 'local') { named.add(provider); present.add(provider); }
+    // The remotes the row says hold a copy (vod-storage.expectedRemotes: B2 once the VOD left local, R2 while it plays
+    // from R2) are named even when the inventory lacks them: the delete reports such a copy on a remote this node is
+    // not configured for as failed/not_configured, one that stays. With no inventory yet they are where its copies are.
+    for (const p of vodStorage.expectedRemotes(vod)) {
+        named.add(p);
+        if (!locations.length) present.add(p);
     }
     // The delete removes what is on disk; a stale local row names nothing to remove.
     named.delete('local'); present.delete('local');

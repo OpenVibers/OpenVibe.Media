@@ -891,22 +891,64 @@ async function _demoteFromR2(vodId) {
     }
 }
 
-/** Delete a VOD's (or clip's — same columns) media everywhere (local + B2 + R2). */
+/**
+ * The remotes a vods/clips row says hold a copy, by the rule the object model projects its locations with
+ * (objects/model.js tieredLocations): B2, the canonical copy, once the row left local (a promoted or restored-local one
+ * keeps it), and R2 while playback comes from it. The delete reports one of them that is not configured here as a copy
+ * that stays (deleteVodObjects), and the deletion preview says so before it runs (deletion-preview.js copiesOf).
+ */
+function expectedRemotes(vod) {
+    const primary = providerOf(vod);
+    const expected = new Set();
+    if (primary !== 'local' || vod.storage_key) expected.add('b2');
+    if (primary === 'r2') expected.add('r2');
+    return expected;
+}
+
+/**
+ * Delete a VOD's (or clip's — same columns) media everywhere (local + B2 + R2), and say what really happened:
+ *   { state, copies: [{ where, primary, result, retry_in_s?, reason? }] }
+ * where is 'local' or a remote ('b2', 'r2'); primary marks the copy playback came from (storage_provider); result is
+ * 'deleted', 'not_there' (local only: there was no file), 'retrying' (a remote delete failed and is tried again,
+ * retry_in_s says when) or 'failed' (a local file would not go, and the daily recording clean-up removes it; or the
+ * row says holds a copy is not configured here, reason 'not_configured', and nothing here can remove it). state is
+ * 'deleted' when every copy is gone, 'retrying' while a remote one is still being tried, 'incomplete' when a copy
+ * stayed, 'held' when a retention hold kept every byte, and 'nothing_stored' when the row named no file. The row says a
+ * remote holds a copy by the rule the object model projects its locations with (objects/model.js tieredLocations): B2,
+ * the canonical copy, once the VOD left local (a promoted or restored-local VOD keeps it), and R2 while playback comes
+ * from it. Any other remote that is not configured is not listed.
+ */
 async function deleteVodObjects(vod) {
-    if (!vod?.file_path) return;
+    if (!vod?.file_path) return { state: 'nothing_stored', copies: [] };
     // Last line of defence for every delete path: a held object keeps its bytes.
-    if (await _held(vod)) { console.warn(`[VodStorage] Not deleting media of ${vod.object_id}: under a retention hold`); return; }
+    if (await _held(vod)) { console.warn(`[VodStorage] Not deleting media of ${vod.object_id}: under a retention hold`); return { state: 'held', copies: [] }; }
     // Its CMAF segments and timeline rows (F3.1, objects/timeline.js) go with it.
     if (vod.object_id) await require('../objects/timeline').removeObject(vod.object_id).catch((err) => console.warn(`[VodStorage] timeline of ${vod.object_id}: ${err.message}`));
+    const primary = providerOf(vod);
+    const expected = expectedRemotes(vod);
+    const copies = [];
     const local = localPathForVod(vod);
-    await tools().removeFile(local);
     // Clips live in the clips dir — also try the record's own absolute path.
-    if (vod.file_path !== local) await tools().removeFile(vod.file_path);
+    const paths = vod.file_path !== local ? [local, vod.file_path] : [local];
+    const hadLocal = paths.some((f) => fs.existsSync(f));
+    for (const f of paths) await tools().removeFile(f);
     await cleanupSidecar(local);
+    copies.push({ where: 'local', primary: primary === 'local', result: !hadLocal ? 'not_there' : paths.some((f) => fs.existsSync(f)) ? 'failed' : 'deleted' });
     const key = keyForVod(vod);
     for (const p of REMOTE_PROVIDERS) {
-        if (providerConfigured(p) && !await deleteObject(p, key)) retryDeleteLater(p, key);
+        if (!providerConfigured(p)) {
+            // The row says this remote holds a copy, so it is there and stays (no client, no retry, and the daily
+            // clean-up lists configured remotes only): never report that as gone.
+            if (expected.has(p)) copies.push({ where: p, primary: primary === p, result: 'failed', reason: 'not_configured' });
+            continue;
+        }
+        if (await deleteObject(p, key)) { copies.push({ where: p, primary: primary === p, result: 'deleted' }); continue; }
+        retryDeleteLater(p, key);
+        copies.push({ where: p, primary: primary === p, result: 'retrying', retry_in_s: Math.ceil(DELETE_RETRY_MS[0] / 1000) });
     }
+    const stuck = copies.some((c) => c.reason === 'not_configured');   // no retry or clean-up here will ever remove it
+    const state = stuck ? 'incomplete' : copies.some((c) => c.result === 'retrying') ? 'retrying' : copies.some((c) => c.result === 'failed') ? 'incomplete' : 'deleted';
+    return { state, copies };
 }
 
 // A remote delete that failed is tried again a few times in the background (the owner, 2026-11-03: "retry … up to a
@@ -1634,6 +1676,7 @@ async function getStatus() {
 
 module.exports = {
     cleanupStaleDownloads,
+    expectedRemotes,
     emitStorageEvent,
     DEFAULTS,
     REMOTE_PROVIDERS,

@@ -264,6 +264,26 @@ const http = require('http');
         assert.deepStrictEqual([p.goes_with_it.copies, p.copies_unconfirmed, p.copies_staying], [['local'], ['b2'], []],
             'a pending copy is unconfirmed, not counted as removed');
 
+        // (5) The delete's own rule for the copies that stay (vod-storage.expectedRemotes): B2 once the VOD left local,
+        // R2 while it plays from R2, reported failed/not_configured on a node without them. With no inventory yet
+        // (no object), the preview names the same copies as staying, and the delete then says so of each.
+        const unsynced = async (id, provider) => {
+            await raw.prepare(`INSERT INTO vods (id, app_id, user_id, stream_id, title, file_path, file_size, is_public, visibility, created_at,
+                 storage_provider, storage_key) OVERRIDING SYSTEM VALUE VALUES (?, 'live', 5, 79, 'Moved', ?, 64, 0, 'private', '2026-12-12 21:30:05', ?, ?)`)
+                .run(id, file(process.env.VOD_PATH, `vod-live-${id}.webm`), provider, `vods/vod-live-${id}.webm`);
+        };
+        await unsynced(30, 'local');   // restored to local, its B2 copy kept (storage_key)
+        await unsynced(31, 'r2');      // promoted to R2, its canonical B2 copy kept
+        for (const [id, staying] of [[30, ['b2']], [31, ['b2', 'r2']]]) {
+            p = await preview(id);
+            assert.deepStrictEqual([p.goes_with_it.copies, p.copies_unconfirmed, p.copies_staying], [['local'], [], staying],
+                `VOD ${id}: the copies the delete reports as not configured here are the ones the preview says stay`);
+            const del = await call('DELETE', `/live/vods/${id}`);
+            assert.strictEqual(del.status, 200, JSON.stringify(del.json));
+            assert.deepStrictEqual(del.json.deletion.copies.filter((c) => c.reason === 'not_configured').map((c) => c.where).sort(), staying,
+                `VOD ${id}: the delete keeps what the preview said stays`);
+        }
+
         // Canonical broadcast parts are written by the canonical recorder: the row says is_recording = 0 with no file
         // (broadcasts/authority.js), so only media_broadcast_parts can tell. A writing part under a live lease is
         // active; any other listed part is unknown, as /ingest answers it; a failed lookup is a 500, never "none".
