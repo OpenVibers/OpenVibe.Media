@@ -354,10 +354,12 @@ async function _createRecordingClip(req, res, vod, startTime, endTime, body) {
     if (endTime > total) endTime = total;
     if (endTime - startTime < 1) return res.status(400).json({ error: 'Clip window is outside the video' });
     const userId = body.user_id != null ? body.user_id : (req.userId ?? null);
-    const visibility = VALID_VIS.has(body.visibility) ? body.visibility : 'public';
     const byApp = req.authType === 'app';
     const first = await db.getVodById(rec.vod_id, req.appId) || vod;
     const recObj = await require('../objects/model').getObject(rec.id);
+    // Never more visible than the recording it plays, as on the VOD path above: its first part and its own object
+    // (a missing object counts as private).
+    const visibility = capVisibility(capVisibility(VALID_VIS.has(body.visibility) ? body.visibility : 'public', _sourceVisibility(first)), recObj && recObj.visibility);
     const timeline = require('../objects/timeline');
     const rows = config.hls.enabled ? timeline.clipRows(await recordings.rowsOf(recObj), Math.round(startTime * 1000), Math.round(endTime * 1000)) : [];
     if (!rows.some((r) => Number(r.seq) > 0)) {
