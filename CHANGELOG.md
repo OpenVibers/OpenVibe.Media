@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **The frame MCP tools say a frame is still being built (2026-12-24, plan 326).** When the frame service answers that
+  a frame is pending (202 `frames.pending`: the build goes on and a retry joins it), `media.frame.at`, `.strip` and
+  `.search` now say "The frame is still being built; try again shortly" instead of "Frame data is unavailable". The
+  owner is checked again first, so access withdrawn during the build still answers "Broadcast not found". Failed work
+  keeps its old message. The tools do not ask for pending answers yet, so nothing changes in production.
 - **No black card when the video has a picture (2026-12-24, the owner: clip 604 on openvibe.live/clips was pure
   black, while 16.6–18.4 s of it showed the scene).** When the frame the picture job picks is nearly black (mean under
   about 2 %), it now tries 16 moments spread over the item's whole length (a virtual clip's own window in its VOD) and
