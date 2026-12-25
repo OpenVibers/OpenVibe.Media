@@ -8,6 +8,7 @@
 //   - a pass that did not record a count (the release that runs now has no rebuild count) shows it as not known, not 0;
 //     the host's headroom answer (offloadMode, deferredOffloads) shows when the sweep records one;
 //   - B2 not answering (the sweep skips every pass): "Paused", what waits not known (never "None");
+//   - a pass that threw after one that finished: "Last pass failed", what waits not known, until a pass finishes;
 //   - offload off: "Off", nothing waiting.
 const assert = require('assert');
 const fs = require('fs');
@@ -173,6 +174,30 @@ const s3 = http.createServer((req, res) => {
         await storage.probeProvider('b2');
         assert.notStrictEqual((await page()).o.mode, 'paused', 'back once B2 answers');
         ok('B2 not answering: "Paused", what waits not known');
+
+        // ── 6b. A pass that fails after one that finished: the older pass's mode and counts are not shown as today's ──
+        const good = await storage.runSweep();
+        assert.ok(!good.error && !good.skipped, JSON.stringify(good));
+        assert.notStrictEqual((await page()).o.mode, 'failed');
+        const realAll = db.all;
+        db.all = async (sql, ...rest) => {
+            if (/SELECT id, file_path, file_size FROM vods/.test(sql)) throw new Error('connection terminated');
+            return realAll.call(db, sql, ...rest);
+        };
+        let failed;
+        try { failed = await storage.runSweep(); } finally { db.all = realAll; }
+        assert.strictEqual(failed.error, 'connection terminated', JSON.stringify(failed));
+        p = await page();
+        assert.deepStrictEqual([p.o.mode, p.o.waiting, typeof p.o.at], ['failed', null, 'string'], JSON.stringify(p.o));
+        assert.ok(!JSON.stringify(p.o).includes('connection terminated'), 'the error text stays in the journal');
+        assert.ok(cards(p.html).includes('<b>Last pass failed</b><span>offload mode</span>') && cards(p.html).includes('<b>Not known</b><span>uploads waiting</span>'), cards(p.html));
+        assert.ok(p.html.includes("<dd>Last pass failed: the sweep&#39;s latest pass stopped with an error, so what waits is not known · ")
+            || p.html.includes("<dd>Last pass failed: the sweep's latest pass stopped with an error, so what waits is not known · "), p.html);
+        const recovered = await storage.runSweep();
+        assert.ok(!recovered.error, JSON.stringify(recovered));
+        p = await page();
+        assert.ok(p.o.mode !== 'failed' && p.o.waiting && p.o.waiting.total !== null, JSON.stringify(p.o));
+        ok('a pass that failed: "Last pass failed", what waits not known, until a pass finishes again');
 
         // ── 7. Offload off: "Off", nothing waiting, whatever the last pass said ──
         await storage.setSettings({ enabled: false }, { reason: 'test: off' });

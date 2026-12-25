@@ -384,11 +384,12 @@ function storeCostsHtml(sc) {
 }
 
 /** The VOD sweep's offload mode and the uploads its last pass left waiting (ops.js offloadView), in plain words. */
-const OFFLOAD_MODE = { off: 'Off', paused: 'Paused', usual: 'Usual', pressure: 'Draining', critical: 'Draining, disk critical' };
+const OFFLOAD_MODE = { off: 'Off', paused: 'Paused', failed: 'Last pass failed', usual: 'Usual', pressure: 'Draining', critical: 'Draining, disk critical' };
 const OFFLOAD_HOST = { sooner: 'the host asks to move sooner', wait: 'the host asks to wait' };
 function offloadWords(o) {
     if (!o) return { mode: 'No pass yet', why: 'the sweep has not run since Media started', waiting: 'Not known' };
     const why = { off: 'offload is off or B2 is not configured', paused: 'B2 is not answering, so the sweep skips each pass', usual: 'the usual policy', pressure: 'the disk is over its limit', critical: 'the disk is nearly full' }[o.mode] || o.mode;
+    if (o.mode === 'failed') return { mode: OFFLOAD_MODE.failed, why: `the sweep's latest pass stopped with an error, so what waits is not known${o.at ? ` · ${fmtWhen(o.at)}` : ''}`, waiting: 'Not known' };
     if (!o.waiting) return { mode: OFFLOAD_MODE[o.mode] || o.mode, why, waiting: o.mode === 'off' ? 'None' : 'Not known' };
     const w = o.waiting;
     const parts = [
