@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Clips cut in recording time before the cap are capped once (2026-12-25, audit).** Before #890 a clip cut with
+  `recording_time=1` over a private multi-part recording was saved public. At the first boot of this release, every
+  clip in recording time that is more visible than its recording (its first part, the recording's own object and every
+  other part) is lowered to it, as an owner's `PUT` would: the row, its object and `media.object.visibility_changed`, and its share row
+  in one transaction, then a private one's pictures get new names. Once no clip failed, `media_settings`
+  `clips.recording_caps_swept` is set and later boots skip it, so a clip its owner opens again stays open; a clip whose
+  change failed is tried again at the next boot. The boot log says how many were capped. A recording made before #886
+  can have a later part made private on its own share sheet under a public first part and object; a clip across the
+  join plays that part, so a new clip in recording time is capped by every part as well (`recordings.visibilityOf`).
 - **An uploaded clip is never more visible than its VOD (2026-12-25, audit).** A clip uploaded as a file
   (`POST /api/v1/:app/clips` with a `video` part) that names a `vod_id` is now capped by that VOD, like a clip cut
   from it: a private VOD's clip is private and an unlisted one's at most unlisted, also when it asks for `public` or

@@ -247,6 +247,26 @@ async function setParts(appId, key, parts, { title = null, state = null, timelin
     return objectId ? (timeline ? { id: objectId, key: String(key) } : await get(appId, objectId)) : null;
 }
 
+/**
+ * The most a clip over this recording may show: the lowest visibility of the recording's object and of every part (a
+ * missing object or part row counts as private). A part's visibility is the whole recording's since #886, but one made
+ * private on its own share sheet before that left the first part and the object public, and a clip across the join
+ * plays that part's bytes. visibleRecording above refuses a recording with any private part the same way.
+ */
+async function visibilityOf(objectId) {
+    const rank = { private: 0, unlisted: 1, public: 2 };
+    const shown = (vis, isPublic) => (rank[vis] != null ? vis : (Number(isPublic) ? 'public' : 'private'));
+    const obj = await db.get('SELECT visibility FROM media_objects WHERE id = ?', [String(objectId)]);
+    const parts = await db.all(`SELECT v.id, v.visibility, v.is_public FROM media_recording_parts p LEFT JOIN vods v ON v.id = p.vod_id
+        WHERE p.recording_object_id = ?`, [String(objectId)]);
+    let low = obj && rank[obj.visibility] != null ? obj.visibility : 'private';
+    for (const v of parts) {
+        const vis = v.id == null ? 'private' : shown(v.visibility, v.is_public);
+        if (rank[vis] < rank[low]) low = vis;
+    }
+    return low;
+}
+
 async function attachTimelineVod(vod) {
     const stream = Number(vod?.stream_id), vodId = Number(vod?.id);
     if (vod?.app_id !== 'live' || !Number.isSafeInteger(stream) || stream <= 0 || !Number.isSafeInteger(vodId) || vodId <= 0) throw timelineError();
@@ -383,4 +403,4 @@ router.post('/:key/close', tenantAuth({ verb: 'write' }), async (req, res) => {
     } catch (err) { return fail(res, err); }
 });
 
-module.exports = { isRecording, attachTimelineVod, setParts, close, get, byKey, forVod, summaries, rowsOf, syncPart, present, baseTitle, router };
+module.exports = { isRecording, attachTimelineVod, setParts, close, get, byKey, forVod, summaries, rowsOf, syncPart, visibilityOf, present, baseTitle, router };
