@@ -98,7 +98,10 @@ const crypto = require('crypto');
         assert.strictEqual(count(v, 'canonical_missing_replica_present'), 1);
         assert.deepStrictEqual(v.issues.canonical_missing_replica_present.items[0].present, ['r2'], 'the R2 cache still has it');
         assert.strictEqual(count(v, 'size_mismatch'), 2, 'local vod 1 + remote vod 4');
-        assert.strictEqual(count(v, 'no_present_copy'), 2, 'vod 4 (only copy corrupt) and vod 5 (only copy missing)');
+        // The file's only copy records its real sha256, not the object's (zeroed above): a stale copy, so no copy.
+        assert.strictEqual(count(v, 'stale_copy'), 1);
+        assert.strictEqual(v.issues.stale_copy.items[0].legacy_ref, 'legacy:live:file:k1-f.bin');
+        assert.strictEqual(count(v, 'no_present_copy'), 3, 'vod 4 (only copy corrupt), vod 5 (only copy missing) and the file (only copy stale)');
         const st = async (vodId, p) => await d.prepare('SELECT state, verified_at, size_bytes FROM media_locations WHERE object_id = ? AND provider = ?').get(await objId(vodId), p);
         assert.strictEqual((await st(3, 'b2')).state, 'missing');
         assert.strictEqual((await st(3, 'r2')).state, 'present');
