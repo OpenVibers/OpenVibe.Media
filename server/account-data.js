@@ -26,7 +26,9 @@
  *                                     So are the media objects (a Live VOD, clip, thumbnail or file) that name only
  *                                     the tenant's own user id because the owner-subject job has not filled their
  *                                     owner_subject yet, when Network maps that id to the subject (ownership).
- *                                     Media under a retention hold (ADR-006) is kept and counted.
+ *                                     Media under a retention hold (ADR-006) is kept and counted, and listed in
+ *                                     the deletion's record: once the hold is released, eraseReleased (the hourly
+ *                                     objects sweep) erases it, if it is still the person's.
  *                                     Media then confirms with counts (POST /internal/account-deletions/:id/confirmations).
  */
 const fs = require('fs');
@@ -197,45 +199,11 @@ async function erase(db, subjects, { resolve } = {}) {
     // a render committed meanwhile is erased too.
     const mine = ownedObjects(who);
     const objs = await db.prepare(`SELECT * FROM media_objects WHERE ${mine.where} AND lifecycle_status != 'deleted' ORDER BY (kind = 'thumbnail'), created_at`).all(...mine.params);
+    const held = [];
     for (const o of objs) {
-        if (await model.isHeld(o.id)) { bump(retained, 'held_media'); continue; }
-        try {
-            if (!o.legacy_ref) { await model.softDelete(o, { by: 'account_deleted' }); bump(erased, 'objects'); continue; }
-            if (o.kind === 'vod') {
-                const vod = await db.prepare('SELECT * FROM vods WHERE object_id = ?').get(o.id);
-                if (!vod) continue;
-                if (vod.file_path) {
-                    require('./vod/vod-storage').deleteVodObjects(vod).catch((e) => console.warn(`[AccountData] VOD ${vod.id} remote cleanup:`, e.message));
-                    for (const p of [vod.file_path, vod.master_file_path]) { try { if (p && fs.existsSync(p)) fs.unlinkSync(p); } catch { /* gone */ } }
-                }
-                await db.prepare('DELETE FROM vods WHERE id = ?').run(vod.id);
-                bump(erased, 'vods');
-            } else if (o.kind === 'clip') {
-                const clip = await db.prepare('SELECT * FROM clips WHERE object_id = ?').get(o.id);
-                if (!clip) continue;
-                try { if (clip.file_path && fs.existsSync(clip.file_path)) fs.unlinkSync(clip.file_path); } catch { /* gone */ }
-                if (clip.storage_provider && clip.storage_provider !== 'local' && clip.storage_key) {
-                    require('./vod/vod-storage').deleteVodObjects(clip).catch((e) => console.warn(`[AccountData] clip ${clip.id} remote cleanup:`, e.message));
-                }
-                await db.prepare('DELETE FROM clips WHERE id = ?').run(clip.id);
-                bump(erased, 'clips');
-            } else if (o.kind === 'file') {
-                const row = await db.prepare('SELECT * FROM files WHERE object_id = ?').get(o.id);
-                if (!row) continue;
-                try { const p = require('./files/routes').filePathForKey(row); if (fs.existsSync(p)) fs.unlinkSync(p); } catch { /* gone */ }
-                await db.prepare('DELETE FROM files WHERE key = ?').run(row.key);
-                bump(erased, 'files');
-            } else if (o.kind === 'thumbnail') {
-                await db.prepare("UPDATE media_objects SET lifecycle_status = 'deleted', deleted_at = COALESCE(deleted_at, ov_now()), updated_at = ov_now() WHERE id = ? AND lifecycle_status != 'deleted'").run(o.id);
-                bump(erased, 'thumbnails');
-            } else {
-                await model.softDelete(o, { by: 'account_deleted' });
-                bump(erased, 'objects');
-            }
-        } catch (e) {
-            if (/retention hold/.test(e.message)) { bump(retained, 'held_media'); continue; }
-            throw e;
-        }
+        if (await eraseObject(db, o, erased)) continue;
+        bump(retained, 'held_media');
+        held.push(heldItem(o, subjects));
     }
     // Chat ownership bindings and legacy Chat creator attribution go with the erased person: Releases/ownership
     // transfers in Chat also clear through the internal route, this is the defense-in-depth Media-side erase. One
@@ -264,7 +232,126 @@ async function erase(db, subjects, { resolve } = {}) {
         }
     }
     try { require('./events').kick(); } catch { /* the relay polls anyway */ }
-    return { erased, retained };
+    return { erased, retained, held };
+}
+
+/**
+ * What a deletion lists of a media object it kept under a hold: its id, and the owner it was found by when that is not
+ * one of the deletion's subjects: an app-local owner (app:<app>:user:<id>, a sound's render made before the release
+ * resolved Network subjects; never rewritten), or the tenant's own user id while the object has no owner_subject yet.
+ * Each with its tenant, so a later sweep matches exactly that owner and nothing in another app.
+ */
+function heldItem(o, subjects) {
+    if (o.owner_subject == null) return { id: o.id, app: o.owner_app || o.app_id, user: String(o.owner_user_id) };
+    // Found by a subject that the owner-subject job filled in: its tenant's user id is kept too, so an operator rolling
+    // that backfill back (owner_subject cleared, the same user) does not make it someone else's.
+    if (subjects.includes(o.owner_subject)) return o.owner_user_id != null ? { id: o.id, app: o.owner_app || o.app_id, user: String(o.owner_user_id) } : { id: o.id };
+    return { id: o.id, app: o.app_id, owner: o.owner_subject };
+}
+
+/** The SQL that a held item is still the person's: one of their subjects, or the very owner it was listed with. */
+function stillTheirs(subjects, item) {
+    const where = [`owner_subject IN ${inList(subjects)}`];
+    const params = [...subjects];
+    if (item.owner != null && item.app != null) { where.push('(owner_subject = ? AND app_id = ?)'); params.push(String(item.owner), String(item.app)); }
+    if (item.user != null && item.app != null) { where.push('(owner_subject IS NULL AND COALESCE(owner_app, app_id) = ? AND owner_user_id = ?)'); params.push(String(item.app), String(item.user)); }
+    return { where: `(${where.join(' OR ')})`, params };
+}
+
+/**
+ * One media object of an erased person, as its delete route removes it → true, or false while it is under a retention
+ * hold. The row goes before the bytes: its delete trigger refuses a hold placed since isHeld, and then no byte is gone.
+ */
+async function eraseObject(db, o, erased) {
+    const model = require('./objects/model');
+    const bump = (k) => { erased[k] = (erased[k] || 0) + 1; };
+    if (await model.isHeld(o.id)) return false;
+    try {
+        if (!o.legacy_ref) { await model.softDelete(o, { by: 'account_deleted' }); bump('objects'); return true; }
+        if (o.kind === 'vod') {
+            const vod = await db.prepare('SELECT * FROM vods WHERE object_id = ?').get(o.id);
+            if (!vod) return true;
+            await db.prepare('DELETE FROM vods WHERE id = ?').run(vod.id);
+            if (vod.file_path) {
+                require('./vod/vod-storage').deleteVodObjects(vod).catch((e) => console.warn(`[AccountData] VOD ${vod.id} remote cleanup:`, e.message));
+                for (const p of [vod.file_path, vod.master_file_path]) { try { if (p && fs.existsSync(p)) fs.unlinkSync(p); } catch { /* gone */ } }
+            }
+            bump('vods');
+        } else if (o.kind === 'clip') {
+            const clip = await db.prepare('SELECT * FROM clips WHERE object_id = ?').get(o.id);
+            if (!clip) return true;
+            await db.prepare('DELETE FROM clips WHERE id = ?').run(clip.id);
+            try { if (clip.file_path && fs.existsSync(clip.file_path)) fs.unlinkSync(clip.file_path); } catch { /* gone */ }
+            if (clip.storage_provider && clip.storage_provider !== 'local' && clip.storage_key) {
+                require('./vod/vod-storage').deleteVodObjects(clip).catch((e) => console.warn(`[AccountData] clip ${clip.id} remote cleanup:`, e.message));
+            }
+            bump('clips');
+        } else if (o.kind === 'file') {
+            const row = await db.prepare('SELECT * FROM files WHERE object_id = ?').get(o.id);
+            if (!row) return true;
+            await db.prepare('DELETE FROM files WHERE key = ?').run(row.key);
+            try { const p = require('./files/routes').filePathForKey(row); if (fs.existsSync(p)) fs.unlinkSync(p); } catch { /* gone */ }
+            bump('files');
+        } else if (o.kind === 'thumbnail') {
+            await db.prepare("UPDATE media_objects SET lifecycle_status = 'deleted', deleted_at = COALESCE(deleted_at, ov_now()), updated_at = ov_now() WHERE id = ? AND lifecycle_status != 'deleted'").run(o.id);
+            bump('thumbnails');
+        } else {
+            await model.softDelete(o, { by: 'account_deleted' });
+            bump('objects');
+        }
+        return true;
+    } catch (e) {
+        if (/retention hold/.test(e.message)) return false;
+        throw e;
+    }
+}
+
+/**
+ * Media a deletion kept under a retention hold is erased once the hold is released (by any path: the objects and admin
+ * routes, a review overruled). The deletion's record (account_data_events.outcome) lists what it kept in `held`, with
+ * the owner it was found by when that was not one of the subjects (heldItem: an app-local owner app:<app>:user:<id>, or
+ * the tenant's user id while it had no Network id yet); an item is erased only while it still belongs to the person
+ * (their subject, which the owner-subject job may since have filled in, or that same owner in the same tenant), and
+ * leaves the list when it is erased or is no longer theirs. A deletion recorded before `held` existed has only the
+ * count, not which objects: its first sweep takes up every object of the subject still there, found the way the
+ * deletion found them (ownership, Network asked about app-local owners), erases the released ones and lists the ones
+ * still held, so the count is never spent on another object; a failed lookup skips it until the next sweep. What is erased is
+ * added up in `after_hold`; the confirmation Network has is unchanged. A failed erase keeps the item for the next
+ * sweep. → { erased, still_held }
+ */
+async function eraseReleased(db = require('./db/database').getDb(), { resolve = networkResolve } = {}) {
+    const out = { erased: 0, still_held: 0 };
+    const recs = await db.prepare("SELECT id, subject, outcome FROM account_data_events WHERE kind = 'deletion' AND outcome LIKE '%held_media%' ORDER BY applied_at").all();
+    for (const rec of recs) {
+        const o = JSON.parse(rec.outcome || '{}');
+        const listed = Array.isArray(o.held);
+        if (listed ? !o.held.length : !(Number(o.retained?.held_media) > 0)) continue;
+        const subjects = Array.isArray(o.subjects) && o.subjects.length ? o.subjects : [rec.subject];
+        let items = o.held;
+        if (!listed) {
+            let mine;
+            try { mine = ownedObjects(await ownership(db, subjects, resolve)); } catch (e) { console.warn(`[AccountData] deletion ${rec.id}: owner lookup failed, kept for the next sweep:`, e.message); continue; }
+            items = (await db.prepare(`SELECT * FROM media_objects WHERE ${mine.where} AND lifecycle_status != 'deleted' ORDER BY (kind = 'thumbnail'), created_at`)
+                .all(...mine.params)).map((r) => heldItem(r, subjects));
+        }
+        const after = { ...(o.after_hold || {}) };
+        const left = [];
+        for (const item of items) {
+            const theirs = stillTheirs(subjects, item);
+            const obj = await db.prepare(`SELECT * FROM media_objects WHERE id = ? AND lifecycle_status != 'deleted' AND ${theirs.where}`).get(item.id, ...theirs.params);
+            if (!obj) continue;
+            let gone = false;
+            try { gone = await eraseObject(db, obj, after); } catch (e) { console.warn(`[AccountData] deletion ${rec.id}: ${item.id} kept for the next sweep:`, e.message); }
+            if (gone) out.erased++; else { out.still_held++; left.push(item); }
+        }
+        const next = JSON.stringify({ ...o, held: left, after_hold: after });
+        if (next === rec.outcome) continue;
+        // Written only over the outcome this sweep read: a sweep that ran meanwhile wins, and this one's erasures are
+        // found already gone by the next.
+        await db.prepare('UPDATE account_data_events SET outcome = ? WHERE id = ? AND outcome = ?').run(next, rec.id, rec.outcome);
+        console.log(`[AccountData] deletion ${rec.id}: erased after its hold ${JSON.stringify(after)}`);
+    }
+    return out;
 }
 
 async function networkCall(path, body) {
@@ -313,8 +400,8 @@ async function apply(ev, { db = require('./db/database').getDb(), send = network
             if (pending.some((id) => !initiallyRevoked.has(id))) await erase(db, subjects, { resolve });
             throw Error('Dedicated recorder erasure is pending');
         }
-        await db.prepare('INSERT INTO account_data_events (id, kind, subject, outcome) VALUES (?, ?, ?, ?)').run(p.deletion_id, 'deletion', p.subject, JSON.stringify(counts));
-        console.log(`[AccountData] deletion ${p.deletion_id}: ${JSON.stringify(counts)}`);
+        await db.prepare('INSERT INTO account_data_events (id, kind, subject, outcome) VALUES (?, ?, ?, ?)').run(p.deletion_id, 'deletion', p.subject, JSON.stringify({ ...counts, subjects }));
+        console.log(`[AccountData] deletion ${p.deletion_id}: ${JSON.stringify({ erased: counts.erased, retained: counts.retained })}`);
         rec = await db.prepare('SELECT * FROM account_data_events WHERE id = ?').get(p.deletion_id);
         result = 'erased';
     }
@@ -326,4 +413,4 @@ async function apply(ev, { db = require('./db/database').getDb(), send = network
     return result;
 }
 
-module.exports = { apply, exportPart, erase, ownersOf, TOPICS };
+module.exports = { apply, exportPart, erase, eraseReleased, ownersOf, TOPICS };

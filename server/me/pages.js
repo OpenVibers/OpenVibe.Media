@@ -414,6 +414,11 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     const t = r.tiering;
     const ow = offloadWords(t.offload);
     const no = t.native_objects || null;
+    const big = no && no.oversize_blocked ? no.oversize_blocked : null;
+    const bigWork = (w) => (w.type === 'object.split' ? `split into ${num(w.parts)} parts of about ${fmtBytes(w.part_bytes || w.target_bytes)}`
+        : w.type === 'object.remux' ? 'remux first (length unknown), then split'
+            : w.reason === 'parts_over_bound' ? `cannot split under the bound: ${num(w.parts)} parts of about ${fmtBytes(w.part_bytes)}`
+                : w.reason === 'sound_render' ? "cannot split: a sound's render (its formats come from the sounds API)" : 'cannot split: not video or audio');
     const rc = no && no.receipts_24h ? no.receipts_24h : null;
     const receipt = (x) => `${num(x.decided)} decided (dry run) · ${num(x.applied)} applied · ${num(x.held)} held · ${num(x.refused)} refused · ${num(x.failed)} failed · ${num(x.already)} already`;
     const projection = r.projection;
@@ -519,10 +524,15 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
       <dt>Activation gate</dt><dd>${no.gate.active ? '<strong>on</strong>: the sweep moves objects' : 'off: dry runs only'} (${esc(no.gate.source)})</dd>
       <dt>Policy</dt><dd>promote at ${num(no.policy.promoteMinUniqueViewers7d)} unique viewers in 7 days, viewed within ${esc(no.policy.promoteRecentAccessDays)} d, ${Number(no.policy.promoteMinDaysViewed) > 1 ? `on ${esc(no.policy.promoteMinDaysViewed)} of 7 days, ` : ''}${esc(no.policy.promoteMinSizeMb)} to ${esc(no.policy.promoteMaxSizeMb)} MB · demote after ${esc(no.policy.demoteIdleDays)} idle days</dd>
       <dt>In R2</dt><dd>${num(no.r2_copies.count)} objects, ${esc(fmtBytes(no.r2_copies.bytes))} · eligible to promote now: ${num(no.eligible_to_promote)}</dd>
+      ${big ? `<dt>Too big to promote</dt><dd>${big.count ? `<strong>${num(big.count)} objects</strong>, ${esc(fmtBytes(big.bytes))}` : 'none'}: in demand but over ${esc(no.policy.promoteMaxSizeMb)} MB${big.count ? ` · split: ${num(big.by_work['object.split'])} · remux first: ${num(big.by_work['object.remux'])} · cannot split: ${num(big.by_work.none)}` : ''}</dd>` : ''}
       <dt>Decisions, 24 h</dt><dd>promote: ${kv(no.decisions_24h.promote)} · demote: ${kv(no.decisions_24h.demote)}</dd>
       ${rc ? `<dt>Receipts, 24 h</dt><dd>promote: ${receipt(rc.promote)} · demote: ${receipt(rc.demote)}</dd>
       <dt>Waiting to retry</dt><dd>${rc.backoff.promote + rc.backoff.demote ? `<strong>${num(rc.backoff.promote)} promotions, ${num(rc.backoff.demote)} demotions</strong> after a failed move` : 'none'}</dd>` : ''}
     </dl>
+    ${big && big.objects.length ? table('Objects too big to promote', ['Tenant', 'Object', 'Size', 'Viewers, 7 days', 'Work needed', 'Job'], big.objects.map(o => [
+        esc(o.app_id), `<code class="id">${esc(o.object_id)}</code>`, esc(fmtBytes(o.size_bytes)), num(o.unique_viewers_7d), esc(bigWork(o.work)),
+        o.job ? `${esc(o.job.type.replace('object.', ''))} ${esc(o.job.status)}` : 'none yet',
+    ]), { numeric: [2, 3] }) : ''}
     ${rc && rc.backoff.objects.length ? table('Moves waiting to retry', ['Tenant', 'Object', 'Action', 'Failed', 'Retry after', 'Why'], rc.backoff.objects.map(o => [
         esc(o.app_id || ''), `<code class="id">${esc(o.object_id)}</code>`, esc(o.action), esc(fmtWhen(o.failed_at)), esc(fmtWhen(o.retry_after) || ''), esc(o.error || ''),
     ])) : ''}
