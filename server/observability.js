@@ -30,11 +30,11 @@ const protectedSessions = require('./protected-sessions');
 
 const OUTBOX_BACKLOG_LIMIT = 1000;
 
-// `ready media objects with no good copy` is an anti-join over every ready object and its locations: 56 ms mean,
-// 5,486 calls in 22 h on 2026-11-08 (the /metrics gauge ran it every ~15 s). The metric answers a slow-moving
-// figure, so it is kept for 60 s in production; every call runs elsewhere (tests read their own writes).
-const NO_GOOD_COPY_MS = Math.max(0, Number(process.env.MEDIA_NO_GOOD_COPY_CACHE_MS || (process.env.NODE_ENV === 'production' ? 60_000 : 0)) || 0);
-function kept(read, keepMs = NO_GOOD_COPY_MS, now = () => Date.now()) {
+// The generic receipt cache keeps its existing cadence. The expensive
+// missing-copy count has its own shared five-minute presentation snapshot.
+const NO_GOOD_COPY_MS = copyReport.NO_GOOD_COPY_MS;
+const RECEIPTS_CACHE_MS = Math.max(0, Number(process.env.MEDIA_NO_GOOD_COPY_CACHE_MS || (process.env.NODE_ENV === 'production' ? 60_000 : 0)) || 0);
+function kept(read, keepMs = RECEIPTS_CACHE_MS, now = () => Date.now()) {
     if (!(keepMs > 0)) return read;
     let hold = null;
     return () => {
@@ -123,8 +123,8 @@ async function storeReady(handle) {
     } catch (err) { return { ok: false, error: `${store || 'database'}: ${err.message}` }; }
 }
 
-function noGoodCopyReader(db) {
-    return kept(() => copyReport.countNoGoodCopy(db));
+function noGoodCopyReader(db, opts) {
+    return copyReport.noGoodCopyReader(db, opts);
 }
 
 function domainMetrics(registry, { db: supplied, recorder, events }) {
@@ -186,7 +186,14 @@ function domainMetrics(registry, { db: supplied, recorder, events }) {
     });
     registry.gauge({
         name: 'media_objects_no_good_copy', help: 'Ready media objects with no present or unverified copy anywhere (see scripts/no-good-copy-report.js)',
-        collect: async () => await noGoodCopy(),
+        collect: async () => (await noGoodCopy()).count ?? undefined,
+    });
+    registry.gauge({
+        name: 'media_objects_no_good_copy_as_of_timestamp_seconds', help: 'When the last known missing-copy count was read (Unix seconds)',
+        collect: async () => {
+            const { as_of } = await noGoodCopy();
+            return as_of == null ? undefined : Date.parse(as_of) / 1000;
+        },
     });
     registry.gauge({
         name: 'media_verify_last_run_timestamp_seconds', help: 'When the scheduled copy verification last finished a run',
@@ -270,12 +277,15 @@ function createMediaReadiness({ release, db: supplied, config, auth, recorder, e
         },
     });
     checks.push({
-        name: 'object_copies', required: false, cacheMs: 60 * 1000, description: 'every ready object has a good copy (scheduled verification)',
+        name: 'object_copies', required: false, description: 'every ready object has a good copy (scheduled verification)',
         check: async () => {
-            const n = await copyReport.countNoGoodCopy(db);
+            const sample = await noGoodCopyReader(db)();
+            const n = sample.count;
             const last = await db.get('SELECT id, finished_at, objects_checked, reuploaded FROM media_verify_runs WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1');
-            const detail = { no_good_copy: n, last_verify_run: last ? last.finished_at : null };
+            const detail = { no_good_copy: n, as_of: sample.as_of, stale: sample.stale, last_verify_run: last ? last.finished_at : null };
+            if (n == null) return { ok: false, error: 'Missing-copy count not known yet', detail };
             if (n) return { ok: false, error: `${n} ready object(s) with no good copy (scripts/no-good-copy-report.js)`, detail };
+            if (sample.stale) return { ok: false, error: 'Last missing-copy count is stale', detail };
             return { ok: true, detail };
         },
     });
