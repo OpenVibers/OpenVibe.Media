@@ -105,6 +105,12 @@
   429 with the time to come back past it; pages, pictures, files on our disk and in R2 have no share.
 - **A list keeps one order (2026-12-23).** Clips made in the same second changed places between two pages: one was shown
   twice and another left out. Every vod, clip and asset list ends in the id.
+- **`/api/ready` asks the store it was given (2026-12-22).** The `db` check always went through the database module
+  (`db.getDb().ready()`), so readiness built with the app's own openvibe-sdk/db handle (PGlite or PostgreSQL) failed
+  `db` with "db.getDb is not a function" and answered 503 while the store worked. It now takes the store the caller
+  supplies, the module or the handle, runs that store's `ready()` (or a real round trip when it has none), counts the
+  tenants on it, and the gauges and the protected-session count read the same store. A broken store still fails `db`
+  by name. `test/ready-store.test.js`.
 - **A slow frame can answer "pending" (2026-12-22, off by default).** A cold single-frame rebuild that ran past its
   deadline answered 503, so a client could not tell work still going from work that failed. With
   `MEDIA_FRAMES_PENDING_AFTER_MS` above 0, `GET /v1/frames/:id` and `/image` wait at most that long, then answer 202
