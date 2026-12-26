@@ -43,6 +43,16 @@
   `.search` now say "The frame is still being built; try again shortly" instead of "Frame data is unavailable". The
   owner is checked again first, so access withdrawn during the build still answers "Broadcast not found". Failed work
   keeps its old message. The tools do not ask for pending answers yet, so nothing changes in production.
+- **A thumbnail job checks the stored bytes, and remembers when it gives up (2026-12-24).** The too-small check for a
+  B2 or R2 copy now uses the store's HEAD of the copy it chose, not the size the row recorded. That size was missing on
+  some rows (a 526-byte copy went to ffmpeg every few hours) and out of date on others (a replaced full copy was rated
+  empty). The recorded size is used only when the HEAD fails or gives no length. After three failed draws from the same
+  bytes, the item saves their fingerprint in `thumbnail_gave_up` (migration `0060`). Before, only the week's failed
+  jobs were counted, so after a week or a prune the same file was tried again. Now a later ask, a restart or the
+  backfill makes no job for it, and a replaced file is tried again. A failed HEAD is never saved as given up. Only draws
+  in which ffmpeg read the bytes and found no frame count toward it: a draw the store did not answer (a 5xx, a timeout),
+  one that met another draw of the item, or one where ffmpeg did not start still counts for the week, as before, but is
+  never saved (three such draws during a B2 outage had kept a healthy file from ever getting a picture).
 - **The offload mode and the waiting uploads on `/me/ops` (2026-12-24, plan card 75).** Next to "VODs eligible to
   offload", two cards show how the VOD sweep offloads (Usual, Draining, Draining with the disk critical, Paused while
   B2 does not answer, Off) and how many uploads its last pass left waiting. Under Tiering they are split into uploads

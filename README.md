@@ -49,7 +49,7 @@ without `DATABASE_URL`, development uses an embedded PGlite database in `data/pg
   the account and revocation subscriptions)
 - Backblaze B2 and Cloudflare R2 (S3 API) when configured; `ffmpeg`/`ffprobe` on the host
 - `openvibe-contracts` v0.506.0, `openvibe-sdk` v0.249.0 (tokens, events outbox, usage readings, per-actor limits),
-  `openvibe-shared` v4.528.0, pinned by release tarball
+  `openvibe-shared` v4.532.0, pinned by release tarball
 
 ## Capabilities
 
@@ -120,7 +120,8 @@ server/
                          change's transaction; payload queue.jobEvent: ids, state, ISO times,
                          has_result, never params/result/error text/creator), worker (light/heavy lanes, leases, retries,
                          cancellation), routes (/api/v2/:app/jobs), types: thumbnail.regenerate,
-                         invariant.scan (proposes split/remux), object.split, object.remux, object.waveform, object.sprite,
+                         invariant.scan (proposes split/remux), tiering.oversize.scan (proposes split/remux for objects
+                         in demand over promoteMaxSizeMb; operator-run), object.split, object.remux, object.waveform, object.sprite,
                          object.cmaf (CMAF/HLS segments of a finished video into media_timeline; MEDIA_HLS_ENABLED),
                          object.pack (durable segments packed into ~60 s chunk objects; MEDIA_HLS_ENABLED),
                          rendition.create (an on-demand 720p H.264/AAC rendition of a media object into media_timeline;
@@ -133,7 +134,7 @@ server/
                          storage.orphans.scan (monthly storage orphan report, service-wide, report only),
                          storage.move.cleanup (the alert for placement moves whose delete keeps failing, service-wide)
   client-ip.js           trust proxy = loopback; req.ip is the only client address
-(openvibe-shared v4.528.0, openvibe-contracts v0.506.0, openvibe-sdk v0.249.0: pinned release tarballs, installed by npm)
+(openvibe-shared v4.532.0, openvibe-contracts v0.506.0, openvibe-sdk v0.249.0: pinned release tarballs, installed by npm)
 scripts/smoke-test.sh    end-to-end smoke test (boots a temp instance)
 scripts/reconcile-objects.js / object-invariant.js / no-good-copy-report.js   object-model operator tools
 scripts/media-jobs.js     list jobs, run the size-invariant scan (dry run by default), approve/cancel proposals
@@ -848,5 +849,5 @@ restart; afterwards `sudo ovhost rollback media --to <sha>`.
 <!-- versions:start -->
 - openvibe-contracts: v0.506.0
 - openvibe-sdk: v0.249.0
-- openvibe-shared: v4.528.0
+- openvibe-shared: v4.532.0
 <!-- versions:end -->
