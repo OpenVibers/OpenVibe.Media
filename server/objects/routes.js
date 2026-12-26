@@ -1427,7 +1427,7 @@ publicRouter.get('/:id', async (req, res) => {
             if (soundRender) {
                 const url = (provider === decision.provider && decision.url)
                     || await require('../vod/vod-storage').presignGet(provider, loc.key, 300, { contentType: mime }).catch(() => null);
-                // Passed on from a copy other than R2: a miss of the bytes asked, as the redirect below counts it.
+                // Its bytes come from `provider` through Media: from B2 a miss like a redirect to it (record() skips R2).
                 if (url && await streamThrough(req, res, { url, provider, headers }) !== false) { missed(provider, asked()); return; }
                 if (res.headersSent) return;
                 continue;

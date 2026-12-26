@@ -14,13 +14,33 @@ const crypto = require('crypto');
 (async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-origin-'));
     const dir = (n) => { const d = path.join(tmp, n); fs.mkdirSync(d, { recursive: true }); return d; };
+    // A stub B2: every GET answers the same 3000 bytes (a sound render's copy, streamed through Media in section 3).
+    let b2Gets = 0;
+    const b2 = http.createServer((req, res) => {
+        if (req.method !== 'GET') { res.writeHead(405); return res.end(); }
+        b2Gets += 1;
+        res.writeHead(200, { 'Content-Type': 'audio/ogg', 'Content-Length': 3000 });
+        res.end(Buffer.alloc(3000, 5));
+    });
+    await new Promise((r) => b2.listen(0, '127.0.0.1', r));
+    Object.assign(process.env, {
+        MEDIA_B2_ENDPOINT: `http://127.0.0.1:${b2.address().port}`, MEDIA_B2_BUCKET: 'b2-bucket', MEDIA_B2_KEY_ID: 'k', MEDIA_B2_APP_KEY: 's', MEDIA_B2_REGION: 'us-west-004',
+        AWS_REQUEST_CHECKSUM_CALCULATION: 'WHEN_REQUIRED', AWS_RESPONSE_CHECKSUM_VALIDATION: 'WHEN_REQUIRED',
+    });
     Object.assign(process.env, {
         VOD_PATH: dir('vods'), CLIPS_PATH: dir('clips'), FILES_PATH: dir('files'),
         THUMBNAILS_PATH: dir('thumbnails'), PASTES_PATH: dir('pastes'), OBJECTS_PATH: dir('objects'),
         // A provider nobody answers on: with the gate off nothing is ever sent to it.
         MEDIA_R2_ENDPOINT: 'http://127.0.0.1:9', MEDIA_R2_BUCKET: 'r2-bucket', MEDIA_R2_ACCESS_KEY_ID: 'k', MEDIA_R2_SECRET_ACCESS_KEY: 's',
     });
+    // The service migrates at boot and the SDK refuses two migrations with one number: main took 0054 to 0056.
+    const numbers = fs.readdirSync(path.join(__dirname, '../migrations')).filter((f) => /^\d{4}_.*\.sql$/.test(f)).map((f) => f.slice(0, 4));
+    assert.deepStrictEqual(numbers.filter((n, i) => numbers.indexOf(n) !== i), [], 'no two migrations share a number');
+    assert.ok(fs.existsSync(path.join(__dirname, '../migrations/0059_object_origin_hourly.sql')), 'the hourly origin reads are migration 0059');
+    // Run alone (node test/object-tiering-origin.test.js, no preload): a fresh migrated PGlite of its own, never data/pglite.
+    if (!globalThis.__ovMediaTestDb) process.env.MEDIA_PGLITE_DIR = dir('pglite');
     const db = require('../server/db/database');
+    await db.initDb();
     const model = require('../server/objects/model');
     const storage = require('../server/vod/vod-storage');
     await storage.tierConfig.init(storage.DEFAULTS);
@@ -133,43 +153,22 @@ const crypto = require('crypto');
         [{ provider: 'b2', misses: 1, bytes: 100 }], 'the B2 redirect is one miss of the 100 bytes asked');
     console.log('✅ GET /o/:id redirected to B2: 1 miss, 100 bytes asked, with the uploader\'s noai header');
 
-    // A sound's render is never redirected (main, server/objects/routes.js streamThrough): its B2 copy's bytes pass
-    // through Media. That is a read a copy other than R2 served too, so it is a miss of the bytes asked, as the redirect.
-    const sounds = require('../server/sounds/routes');
-    const realSounds = { renderWithheld: sounds.renderWithheld, renderLineage: sounds.renderLineage };
-    const render = await addObject();
-    const b2 = await new Promise((ok) => {
-        const x = http.createServer((q, s) => {
-            const m = /^bytes=(\d+)-(\d+)$/.exec(String(q.headers.range || ''));
-            const body = m ? render.bytes.subarray(Number(m[1]), Number(m[2]) + 1) : render.bytes;
-            s.writeHead(m ? 206 : 200, { 'Content-Length': body.length, ...(m ? { 'Content-Range': `bytes ${m[1]}-${m[2]}/${render.bytes.length}` } : {}) });
-            s.end(body);
-        }).listen(0, '127.0.0.1', () => ok(x));
-    });
-    router.route = async () => ({ provider: 'b2', url: `http://127.0.0.1:${b2.address().port}/bucket/${render.id}`, candidates: [{ provider: 'b2', key: `live/${render.id}` }] });
-    sounds.renderWithheld = async () => false;
-    sounds.renderLineage = async (o) => (o && o.id === render.id ? { sound: { id: 'snd_test', status: 'active' }, render: o } : null);
-    let through;
-    try {
-        through = await get(`${base}/o/${render.id}`, { Range: 'bytes=0-99' });
-    } finally {
-        Object.assign(router, { route: real.route });
-        Object.assign(sounds, realSounds);
-        b2.close();
-    }
-    assert.strictEqual(through.status, 206, 'the render\'s B2 bytes pass through, no redirect');
-    assert.ok(through.body.equals(render.bytes.subarray(0, 100)), 'the 100 bytes asked');
+    // A sound's render is never a redirect: its B2 copy's bytes pass through Media (streamThrough). That is an origin
+    // read like any other, and one a promotion turns into an R2 read: it counts.
+    await db.run("INSERT INTO media_sounds (id, app_id, namespace, owner_subject, status) VALUES ('snd-origin', 'live', 'live', 'svc:live', 'active')");
+    const render = await model.createObject({ app_id: 'live', namespace: 'live', kind: 'asset', visibility: 'public', lifecycle_status: 'ready',
+        mime_type: 'audio/ogg', size_bytes: 3000, content_hash: 'a'.repeat(64), canonical_provider: 'b2', canonical_key: 'sounds/render.ogg',
+        metadata: { filename: 'render.ogg', sound_id: 'snd-origin', render_key: 'rk-origin' } });
+    // Only the render job marks a render (migration 0058, render_of_sound): metadata naming a sound is no render.
+    await db.run('UPDATE media_objects SET render_of_sound = ? WHERE id = ?', ['snd-origin', render]);
+    await model.upsertLocation(render, { provider: 'b2', key: 'sounds/render.ogg', state: 'present', size_bytes: 3000, checksum: 'a'.repeat(64), verified: true });
+    const heard = await get(`${base}/o/${render}`);
+    assert.deepStrictEqual([heard.status, heard.body.length, b2Gets], [200, 3000, 1], 'the render streamed from the stub B2');
     await origin.flush();
-    assert.deepStrictEqual(await db.all('SELECT provider, misses, bytes FROM media_object_origin_hourly WHERE object_id = ?', [render.id]),
-        [{ provider: 'b2', misses: 1, bytes: 100 }], 'a render passed through from B2 is one miss of the 100 bytes asked');
+    assert.deepStrictEqual(await db.all('SELECT provider, misses, bytes FROM media_object_origin_hourly WHERE object_id = ?', [render]),
+        [{ provider: 'b2', misses: 1, bytes: 3000 }], 'a render streamed from B2 is a miss with its bytes');
     server.close();
-    console.log('✅ GET /o/:id of a sound\'s render passed through from B2: 1 miss, 100 bytes asked');
-
-    // The origin table is a migration of its own number: main took 0049 to 0058 (the SDK refuses two with one number).
-    const numbers = fs.readdirSync(path.join(__dirname, '../migrations')).filter((f) => /^\d{4}_.*\.sql$/.test(f)).map((f) => f.slice(0, 4));
-    assert.deepStrictEqual(numbers.filter((n, i) => numbers.indexOf(n) !== i), [], 'no two migrations share a number');
-    assert.ok(fs.existsSync(path.join(__dirname, '../migrations/0059_object_origin_hourly.sql')), 'the origin counts are migration 0059');
-    console.log('✅ media_object_origin_hourly is migration 0059, no number shared');
+    console.log('✅ GET /o/:id of a sound render streamed from B2: 1 miss, 3000 bytes');
 
     // ── 4. Candidates: viewers alone by default; with the rule on, also measured misses and origin cost ──
     const fromB2 = await addObject();          // B2 origin reads
@@ -244,6 +243,7 @@ const crypto = require('crypto');
     assert.strictEqual((await origin.stats({ ids: [racing.id], now })).get(racing.id).misses, 40);
     console.log('✅ a flush during another one returns after that write commits: the sweep never reads before it');
 
+    b2.close();
     fs.rmSync(tmp, { recursive: true, force: true });
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

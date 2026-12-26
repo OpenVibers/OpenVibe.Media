@@ -18,7 +18,10 @@ const crypto = require('crypto');
         // A provider nobody answers on: with the gate off nothing is ever sent to it.
         MEDIA_R2_ENDPOINT: 'http://127.0.0.1:9', MEDIA_R2_BUCKET: 'r2-bucket', MEDIA_R2_ACCESS_KEY_ID: 'k', MEDIA_R2_SECRET_ACCESS_KEY: 's',
     });
+    // Run alone (node test/object-tiering-origin-score.test.js, no preload): a fresh migrated PGlite of its own, never data/pglite.
+    if (!globalThis.__ovMediaTestDb) process.env.MEDIA_PGLITE_DIR = dir('pglite');
     const db = require('../server/db/database');
+    await db.initDb();
     const model = require('../server/objects/model');
     const storage = require('../server/vod/vod-storage');
     await storage.tierConfig.init(storage.DEFAULTS);
