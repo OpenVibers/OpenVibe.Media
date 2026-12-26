@@ -16,7 +16,10 @@ const path = require('path');
         VOD_PATH: dir('vods'), CLIPS_PATH: dir('clips'), FILES_PATH: dir('files'),
         THUMBNAILS_PATH: dir('thumbnails'), PASTES_PATH: dir('pastes'), OBJECTS_PATH: dir('objects'),
     });
+    // Run alone (node test/object-tiering-origin-view.test.js, no preload): a fresh migrated PGlite of its own, never data/pglite.
+    if (!globalThis.__ovMediaTestDb) process.env.MEDIA_PGLITE_DIR = dir('pglite');
     const db = require('../server/db/database');
+    await db.initDb();
     const model = require('../server/objects/model');
     const storage = require('../server/vod/vod-storage');
     await storage.tierConfig.init(storage.DEFAULTS);
