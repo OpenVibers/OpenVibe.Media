@@ -246,6 +246,10 @@ async function main() {
         // mid-answer fails over to the next or is a 404, which the remux stops on (a redirect handed ffmpeg the short
         // answer, read without a word as a whole segment). Players keep the redirect.
         const remux = { headers: { 'x-ov-remux': 'running-remux' } };
+        // What the remux reads from B2 counts against the daily cap as a clip download's, not as playback (#852).
+        const b2Reads = require('../server/placement/b2-reads');
+        const heldBy = () => Object.fromEntries(b2Reads.held().map((b) => [b.purpose, [b.reads, b.bytes]]));
+        b2Reads._reset();
         const throughMedia = await get(media.url + '/o/b2-init/source/init.mp4', 'bytes=0-', remux);
         assert.equal(throughMedia.status, 206);
         assert.equal(throughMedia.headers['x-ov-media-provider'], 'b2');
@@ -257,6 +261,19 @@ async function main() {
         const failedOver = await get(media.url + '/o/b2-cut-then-whole/source/init.mp4', 'bytes=0-', remux);
         assert.equal(failedOver.status, 206);
         assert.equal(failedOver.body, opening.toString('ascii'), 'the next copy, whole');
+        const packedRemux = await get(media.url + '/o/b2/source/000001.m4s', null, remux);
+        assert.equal(packedRemux.body, chunk.subarray(6, 15).toString('ascii'), 'a packed B2 slice, read by the remux');
+        const downloads = heldBy();
+        assert.deepEqual(Object.keys(downloads), ['download'], `remux reads of B2 are counted as downloads only: ${JSON.stringify(downloads)}`);
+        // Six reads: b2-init twice whole, b2-cut alone, b2-cut then the whole copy, the slice. The cut ones count what
+        // came of their half before they broke off.
+        const [count, read] = downloads.download;
+        assert.equal(count, 6);
+        assert.ok(read >= 3 * opening.length + 9 && read <= 3 * opening.length + 2 * (opening.length >> 1) + 9, `bytes counted: ${read}`);
+        b2Reads._reset();
+        assert.equal((await get(media.url + '/o/b2/source/000001.m4s', null)).status, 200);
+        assert.deepEqual(heldBy(), { playback: [1, 9] }, "a player's packed B2 slice is still playback");
+        b2Reads._reset();
         for (const headers of [{}, { 'x-ov-remux': 'ended-remux' }]) {
             const player = await get(media.url + '/o/b2-cut/source/init.mp4', 'bytes=0-', { headers });
             assert.equal(player.status, 302, 'a player, or a value no running remux sent, keeps the redirect');

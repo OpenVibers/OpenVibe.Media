@@ -112,7 +112,8 @@
   the browser marks the download failed; one that fails before its first bytes stays a 502. A segment whose answer
   breaks off part way counts as unread too: ffmpeg says only "Stream ends prematurely" of it, and nothing at all when
   the connection is reset, so the remux's own reads of a B2 copy now come through Media whole and checked (failing
-  over to the next copy, or a 404 the remux stops on) instead of a redirect. Players keep the redirect.
+  over to the next copy, or a 404 the remux stops on) instead of a redirect. Players keep the redirect. What those
+  reads take from B2 counts against its daily cap as clip downloads (`download`), not as playback.
 - **`/api/ready` asks the store it was given (2026-12-22).** The `db` check always went through the database module
   (`db.getDb().ready()`), so readiness built with the app's own openvibe-sdk/db handle (PGlite or PostgreSQL) failed
   `db` with "db.getDb is not a function" and answered 503 while the store worked. It now takes the store the caller

@@ -4,7 +4,8 @@
  * On 12-23 B2's daily cap was reached and nobody could say from what: only reads through the shield were logged. This
  * counts the reads Media makes itself, by the bytes that actually came through their stream: moves between stores and
  * restores to the disk, fetches to cut a clip, rebuilds (seeking, repair), copy checks, the shield's cache refresh, S3
- * reads and copies Media fetches to pass on, packed playback read through Media, packing, previews and drills.
+ * reads and copies Media fetches to pass on, packed playback read through Media, a clip download's own remux reads,
+ * packing, previews and drills.
  *
  *   add(provider, purpose, bytes, { reads, now })   count bytes read from a provider (only B2 is counted); the day is
  *                                                   the UTC day of `now`, so a flush after midnight keeps it there
@@ -39,6 +40,7 @@ const PURPOSES = {
     cache_refresh: 'Cache refresh',
     s3: 'S3 reads and copies',
     playback: 'Packed playback through Media',
+    download: 'Clip downloads remuxed through Media',
     pack: 'Packing segments',
     preview: 'Previews and sprites',
     drill: 'Drills',
