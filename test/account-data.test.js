@@ -23,8 +23,17 @@ const path = require('path');
     {
         const missing = await uncovered(db, {
             // Media's own exportPart and erase handle these: VODs, clips and files through the objects the person owns,
-            // attachments by subject, sound versions with their sound.
-            tables: ['vods', 'clips', 'files', 'media_attachments', 'media_sound_versions', 'media_timeline_markers'],
+            // attachments by subject, sound versions with their sound. Each names the owner columns that code goes by
+            // (openvibe-sdk 0.252.0 refuses a bare name): a VOD's, clip's or file's user_id is its object's
+            // owner_user_id (objects/model.js), a marker's updated_by is erased with the object or cleared.
+            tables: [
+                { table: 'vods', handles: ['user_id'] },
+                { table: 'clips', handles: ['user_id'] },
+                { table: 'files', handles: ['user_id'] },
+                { table: 'media_attachments', handles: ['subject'] },
+                { table: 'media_sound_versions', handles: ['created_by'] },
+                { table: 'media_timeline_markers', handles: ['updated_by'] },
+            ],
             exempt: {
                 token_revocations: "Network's cutoff for a subject's tokens (network.user.token_valid_after): kept so a token issued before it stays refused, after the account is gone too",
                 account_data_events: 'the ledger of requests itself: which export and deletion Media applied',
