@@ -711,7 +711,8 @@ function createTimelineFindTool({ timeline, transcript, reads } = {}) {
             query: q,
             hits,
             truncated: scanTruncated || matched > hits.length,
-            signals: { speech: signals.speech, sound: signals.sound, markers: 'ok' },
+            // An unrequested signal is named disabled, never ok: markers are only searched when asked for.
+            signals: { speech: signals.speech, sound: signals.sound, markers: kinds.includes('markers') ? 'ok' : 'disabled' },
         };
     }
     return { name: 'media.timeline.find',

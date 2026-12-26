@@ -56,6 +56,15 @@ const transcriptOk = { get: async () => ({
     const filtered = await tool.run({ object_id: OBJECT_ID, q: 'robot', kinds: ['sound'], from_ms: 190000 }, { actor: OWNER });
     assert.deepStrictEqual(filtered.hits, [], 'sound hit at 182000 is before from_ms');
     assert.strictEqual(filtered.signals.speech, 'disabled', 'unrequested signals report disabled, not ok');
+    assert.deepStrictEqual(filtered.signals, { speech: 'disabled', sound: 'ok', markers: 'disabled' },
+        'an unrequested marker search reports disabled, not ok');
+    // A marker-only word with markers left out finds nothing and says markers were not searched.
+    const noMarkers = await tool.run({ object_id: OBJECT_ID, q: 'restart', kinds: ['speech', 'sound'] }, { actor: OWNER });
+    assert.deepStrictEqual(noMarkers.hits, []);
+    assert.deepStrictEqual(noMarkers.signals, { speech: 'ok', sound: 'ok', markers: 'disabled' });
+    const noMarkersNoTx = await createTimelineFindTool({ reads: allowReads, timeline, transcript: null })
+        .run({ object_id: OBJECT_ID, q: 'restart', kinds: ['speech'] }, { actor: OWNER });
+    assert.deepStrictEqual(noMarkersNoTx.signals, { speech: 'disabled', sound: 'disabled', markers: 'disabled' });
 
     // No transcript anywhere: signals name it, markers still answer.
     const noTx = createTimelineFindTool({ reads: allowReads, timeline, transcript: null });
