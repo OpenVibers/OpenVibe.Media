@@ -515,16 +515,17 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
       ${big ? `<dt>Too big to promote</dt><dd>${big.count ? `<strong>${num(big.count)} objects</strong>, ${esc(fmtBytes(big.bytes))}` : 'none'}: in demand but over ${esc(no.policy.promoteMaxSizeMb)} MB${big.count ? ` · split: ${num(big.by_work['object.split'])} · remux first: ${num(big.by_work['object.remux'])} · cannot split: ${num(big.by_work.none)}` : ''}</dd>` : ''}
       <dt>Decisions, 24 h</dt><dd>promote: ${kv(no.decisions_24h.promote)} · demote: ${kv(no.decisions_24h.demote)}</dd>
       ${rc ? `<dt>Receipts, 24 h</dt><dd>promote: ${receipt(rc.promote)} · demote: ${receipt(rc.demote)}</dd>
-      <dt>Waiting to retry</dt><dd>${rc.backoff.promote + rc.backoff.demote ? `<strong>${num(rc.backoff.promote)} promotions, ${num(rc.backoff.demote)} demotions</strong> after a failed move` : 'none'}</dd>` : ''}
+      <dt>Failed, in cooldown</dt><dd>${rc.backoff.promote + rc.backoff.demote ? `${num(rc.backoff.promote)} promotions, ${num(rc.backoff.demote)} demotions failed within ${num(rc.backoff.hours)} h` : 'none'}${no.sweep.last_result ? ` · the last sweep held back ${num(no.sweep.last_result.skipped_backoff)} it had selected` : ''}</dd>` : ''}
       <dt>Reads without R2, 7 days</dt><dd>${originLine(no.origin_7d)}</dd>
     </dl>
     ${big && big.objects.length ? table('Objects too big to promote', ['Tenant', 'Object', 'Size', 'Viewers, 7 days', 'Work needed', 'Job'], big.objects.map(o => [
         esc(o.app_id), `<code class="id">${esc(o.object_id)}</code>`, esc(fmtBytes(o.size_bytes)), num(o.unique_viewers_7d), esc(bigWork(o.work)),
         o.job ? `${esc(o.job.type.replace('object.', ''))} ${esc(o.job.status)}` : 'none yet',
     ]), { numeric: [2, 3] }) : ''}
-    ${rc && rc.backoff.objects.length ? table('Moves waiting to retry', ['Tenant', 'Object', 'Action', 'Failed', 'Retry after', 'Why'], rc.backoff.objects.map(o => [
+    ${rc && rc.backoff.objects.length ? `<p class="hint">Recent failed moves still in their cooldown. The sweep retries one after that only if it still selects it.</p>
+    ${table('Recent failed moves in cooldown', ['Tenant', 'Object', 'Action', 'Failed', 'Cooldown ends', 'Why'], rc.backoff.objects.map(o => [
         esc(o.app_id || ''), `<code class="id">${esc(o.object_id)}</code>`, esc(o.action), esc(fmtWhen(o.failed_at)), esc(fmtWhen(o.retry_after) || ''), esc(o.error || ''),
-    ])) : ''}
+    ]))}` : ''}
     ${no.origin_7d && no.origin_7d.objects.length ? '<p class="hint">Reads a local or B2 copy served, and what they cost at list price. Pick the two origin thresholds from these figures before you turn them on.</p>' : ''}
     ${no.origin_7d ? table('Objects read most without the R2 copy, last 7 days', ['Object', 'Tenant', 'Kind', 'Size', 'Reads', 'From origin', 'Cost'], no.origin_7d.objects.map(o => [
         `<code class="id">${esc(o.object_id)}</code>`, esc(o.app_id), esc(KIND_LABEL[o.kind] || o.kind), esc(fmtBytes(o.size_bytes)), num(o.misses), esc(fmtBytes(o.bytes)), esc(fmtUsd(o.usd)),
