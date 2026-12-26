@@ -136,6 +136,11 @@
   finalize issue, no hold or broadcast-part protection. Otherwise the master stays and the log says why. The health
   job's clean scan only probes, so it decodes the served file's opening seconds itself before it reclaims a master (an
   offloaded file cannot be decoded here and keeps it). The sweep only takes masters of removed, unheld VODs.
+- **A review queue for Network's review inbox (2026-12-22).** Images held by the unsafe-image review had no list a
+  person could read, so Network's review inbox could not show them beside the publications. `GET
+  /api/v1/review-queue` answers the pending and hidden images, oldest first, to staff holding
+  `staff.content.moderate`: ids, tenant, type, state and the reason in words, never the image, a URL, a file name or
+  the owner. It is read-only: Vision's operator route still decides. Quarantines stay with Vision's operator report.
 - **A recording whose chunk segment did not merge is retried, not published short (2026-12-22).** Finalize noted
   `merge_failed` and still made the recording ready from the base file alone, so the tail was missing and no retry ran.
   Now it stays `needs_review` and hidden at the duration measured from what merged (never the wall clock), the
