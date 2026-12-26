@@ -116,6 +116,13 @@ function createSharing({ db = dbModule.getDb(), config = require('./config'), ev
         }
         const changed = row.visibility !== visibility;
         tx.afterCommit(async () => {
+            // A part of a recording (docs/recordings.md): the whole video follows, its recording object and every
+            // other part with its share row, as PUT /vods/:id does. On every save, so a part left behind is caught up.
+            if (ref.kind === 'vod') {
+                try {
+                    await require('./vod/recordings').syncPart(row.id, { visibility, syncAudience });
+                } catch (err) { log.warn('[Sharing] recording parts not synced:', err.message); }
+            }
             if (changed) {
                 const model = require('./objects/model');
                 try {
@@ -130,6 +137,10 @@ function createSharing({ db = dbModule.getDb(), config = require('./config'), ev
                 } catch (err) { log.warn('[Sharing] object sync:', err.message); }
             }
             try { await require('./public/search-documents').syncOne(ref.kind, row.id); } catch (err) { log.warn('[Sharing] search sync:', err.message); }
+            // Made private (or Specific people) on the sheet: its pictures get new names (thumbnails/private-pictures.js).
+            if (changed && visibility === 'private') {
+                try { await require('./thumbnails/private-pictures').rename(ref.kind, row.id); } catch (err) { log.warn('[Sharing] pictures not renamed:', err.message); }
+            }
         });
     }
 

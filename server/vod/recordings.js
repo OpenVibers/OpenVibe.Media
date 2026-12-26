@@ -14,6 +14,7 @@
  *   get(appId, objectId) / byKey(appId, key)        a recording with its parts
  *   rowsOf(obj)                                     the joined source rows of a recording object ([] when a part has
  *                                                    no timeline yet: a recording plays whole or not at all)
+ *   windowRows(obj, startMs, endMs)                 a clip's window of it: needs only the parts the window touches
  *   summaries(vodIds)                               the `recording` field of many VODs in one query (list answers)
  *   syncPart(vodId, { visibility, title })          a part's visibility is every part's and the recording's; the first
  *                                                    part's title is the recording's
@@ -139,10 +140,13 @@ const ROWS_TTL_MS = 20000;
 const ROWS_MAX = 200;
 const rowsCache = new Map();   // object id → { at, rows }
 
-/** The joined source rows of a recording object, or [] (not a recording, a part missing, a part with no timeline). */
-async function rowsOf(obj, { derive = true } = {}) {
+/**
+ * The joined source rows of a recording object, or [] (not a recording, a part missing, a part with no timeline).
+ * `fresh` skips the warm cache (a caller that answers for now, not a player); the fresh rows refill it.
+ */
+async function rowsOf(obj, { derive = true, fresh = false } = {}) {
     if (!isRecording(obj)) return [];
-    const hit = rowsCache.get(obj.id);
+    const hit = fresh ? null : rowsCache.get(obj.id);
     if (hit && Date.now() - hit.at < ROWS_TTL_MS) return hit.rows;
     const rows = await joinedRows(obj, derive);
     if (rows.length) {
@@ -166,6 +170,49 @@ async function joinedRows(obj, derive) {
         return [];
     }
     return timeline.joinRows(rows);
+}
+
+/**
+ * The parts a window [startMs, endMs) of recording time touches, at their place (present()'s lengths): { rows, lengths,
+ * missing } with `rows` each touched part's source rows (null for a part outside the window) and `missing` the touched
+ * parts with no media row yet ({ vod_id, object_id }). Null when obj is not a recording of two or more stored parts.
+ */
+async function windowPlan(obj, startMs, endMs) {
+    if (!isRecording(obj)) return null;
+    const timeline = require('../objects/timeline');
+    const parts = await partsOf(obj.id);
+    if (parts.length < 2 || parts.some((p) => !p.object_id)) return null;
+    const lengths = await partLengths(parts);
+    const rows = [], missing = [];
+    let at = 0;
+    for (const [i, p] of parts.entries()) {
+        const touched = at < endMs && at + lengths[i] > startMs;
+        at += lengths[i];
+        if (!touched) { rows.push(null); continue; }
+        const r = await timeline.list(p.object_id, timeline.SOURCE);
+        if (!r.some((x) => Number(x.seq) > 0)) missing.push({ vod_id: Number(p.vod_id), object_id: p.object_id });
+        rows.push(r);
+    }
+    return { rows, lengths, missing };
+}
+
+/**
+ * The rows of a window of recording time (a clip over a recording): the whole join's window when every part plays,
+ * else the join of only the parts the window touches, so a clip never waits for a part outside it. [] while a touched
+ * part has no timeline; with `derive` that part (and only it) is queued for its cut. `fresh` reads the whole join past
+ * its warm cache (rowsOf); the touched parts' rows are always read from the timeline.
+ */
+async function windowRows(obj, startMs, endMs, { derive = true, fresh = false } = {}) {
+    const timeline = require('../objects/timeline');
+    const whole = await rowsOf(obj, { derive: false, fresh });
+    if (whole.length) return timeline.clipRows(whole, startMs, endMs);
+    const plan = await windowPlan(obj, startMs, endMs);
+    if (!plan) return [];
+    if (plan.missing.length) {
+        if (derive) for (const p of plan.missing) await require('../objects/hls').queueCmafOnce(obj.app_id, p.object_id);
+        return [];
+    }
+    return timeline.clipRows(timeline.joinRows(plan.rows, { lengths: plan.lengths }), startMs, endMs);
 }
 
 /** The title a recording shows: the first part's, without a " (Part 1)" the app may have added. */
@@ -247,6 +294,26 @@ async function setParts(appId, key, parts, { title = null, state = null, timelin
     return objectId ? (timeline ? { id: objectId, key: String(key) } : await get(appId, objectId)) : null;
 }
 
+/**
+ * The most a clip over this recording may show: the lowest visibility of the recording's object and of every part (a
+ * missing object or part row counts as private). A part's visibility is the whole recording's since #886, but one made
+ * private on its own share sheet before that left the first part and the object public, and a clip across the join
+ * plays that part's bytes. visibleRecording above refuses a recording with any private part the same way.
+ */
+async function visibilityOf(objectId) {
+    const rank = { private: 0, unlisted: 1, public: 2 };
+    const shown = (vis, isPublic) => (rank[vis] != null ? vis : (Number(isPublic) ? 'public' : 'private'));
+    const obj = await db.get('SELECT visibility FROM media_objects WHERE id = ?', [String(objectId)]);
+    const parts = await db.all(`SELECT v.id, v.visibility, v.is_public FROM media_recording_parts p LEFT JOIN vods v ON v.id = p.vod_id
+        WHERE p.recording_object_id = ?`, [String(objectId)]);
+    let low = obj && rank[obj.visibility] != null ? obj.visibility : 'private';
+    for (const v of parts) {
+        const vis = v.id == null ? 'private' : shown(v.visibility, v.is_public);
+        if (rank[vis] < rank[low]) low = vis;
+    }
+    return low;
+}
+
 async function attachTimelineVod(vod) {
     const stream = Number(vod?.stream_id), vodId = Number(vod?.id);
     if (vod?.app_id !== 'live' || !Number.isSafeInteger(stream) || stream <= 0 || !Number.isSafeInteger(vodId) || vodId <= 0) throw timelineError();
@@ -269,21 +336,52 @@ async function close(appId, key) {
 
 /**
  * A part changed: its visibility is the whole recording's (every part and the recording object follow; the app sets it
- * on one), and the first part's title is the recording's.
+ * on one, through PUT /vods/:id or the share sheet), and the first part's title is the recording's.
+ *
+ * The visibility applied is the changed part's own column, read under a lock on the recording: two changes to its
+ * parts apply one after the other, and a late call never puts back an older choice. The recording object (it plays
+ * every part) changes first, in its own transaction, so a failure with the parts never leaves it behind; then the
+ * other parts, each row with its object and (given `syncAudience`, sharing.js) its share row, the audience /v/<id>
+ * obeys. The parts made private get new picture names once that commits.
  */
-async function syncPart(vodId, { visibility, title } = {}) {
-    const p = await db.get('SELECT recording_object_id, seq FROM media_recording_parts WHERE vod_id = ?', [Number(vodId)]);
-    if (!p) return;
+async function syncPart(vodId, { visibility, title, syncAudience = null } = {}) {
+    const raw = db.getDb();
+    const outer = raw.inTransaction();
+    const locked = async (fn) => await raw.tx(async () => {
+        const p = await db.get('SELECT recording_object_id, seq FROM media_recording_parts WHERE vod_id = ?', [Number(vodId)]);
+        if (!p) return;
+        await db.get('SELECT object_id FROM media_recordings WHERE object_id = ? FOR UPDATE', [p.recording_object_id]);
+        const own = await db.get('SELECT visibility, is_public FROM vods WHERE id = ?', [Number(vodId)]);
+        const current = own ? (own.visibility || (Number(own.is_public) ? 'public' : 'private')) : 'private';
+        await fn(p, ['public', 'unlisted', 'private'].includes(current) ? current : 'private');
+        if (!outer) await require('../events').recordObjectChanges();
+    });
+    await locked(async (p, vis) => {
+        if (visibility !== undefined) await model.updateObject(p.recording_object_id, { visibility: vis });
+        if (title !== undefined && Number(p.seq) === 1) {
+            const obj = await model.getObject(p.recording_object_id);
+            await model.updateObject(p.recording_object_id, { metadata: { ...model.parseJson(obj.metadata, {}), title: baseTitle(title) } });
+        }
+    });
     if (visibility !== undefined) {
-        const vis = ['public', 'unlisted', 'private'].includes(visibility) ? visibility : 'public';
-        const others = await db.all('SELECT vod_id FROM media_recording_parts WHERE recording_object_id = ? AND vod_id <> ?', [p.recording_object_id, Number(vodId)]);
-        for (const o of others) await db.setVodVisibility(o.vod_id, vis);   // the row and its object together
-        await model.updateObject(p.recording_object_id, { visibility: vis });
+        await locked(async (p, vis) => {
+            const others = await db.all(`SELECT p.vod_id, v.visibility, v.is_public FROM media_recording_parts p JOIN vods v ON v.id = p.vod_id
+                WHERE p.recording_object_id = ? AND p.vod_id <> ?`, [p.recording_object_id, Number(vodId)]);
+            const hidden = [];
+            for (const o of others) {
+                await db.setVodVisibility(o.vod_id, vis);   // the row and its object together
+                if (syncAudience) await syncAudience('vod', o.vod_id, vis);
+                if (vis === 'private' && (o.visibility || (Number(o.is_public) ? 'public' : 'private')) !== 'private') hidden.push(o.vod_id);
+            }
+            // Made private: the parts' pictures get new names (thumbnails/private-pictures.js), once this commits.
+            if (hidden.length) {
+                raw.afterCommit(async () => {
+                    for (const id of hidden) await require('../thumbnails/private-pictures').rename('vod', id).catch((err) => console.warn('[Recordings] pictures not renamed:', err.message));
+                });
+            }
+        });
     }
-    if (title !== undefined && Number(p.seq) === 1) {
-        const obj = await model.getObject(p.recording_object_id);
-        await model.updateObject(p.recording_object_id, { metadata: { ...model.parseJson(obj.metadata, {}), title: baseTitle(title) } });
-    }
+    if (!outer) require('../events').kick();
 }
 
 // ── Routes (/api/v1/:app/recordings) ──
@@ -352,4 +450,4 @@ router.post('/:key/close', tenantAuth({ verb: 'write' }), async (req, res) => {
     } catch (err) { return fail(res, err); }
 });
 
-module.exports = { isRecording, attachTimelineVod, setParts, close, get, byKey, forVod, summaries, rowsOf, syncPart, present, baseTitle, router };
+module.exports = { isRecording, attachTimelineVod, setParts, close, get, byKey, forVod, summaries, rowsOf, windowPlan, windowRows, syncPart, visibilityOf, present, baseTitle, router };
