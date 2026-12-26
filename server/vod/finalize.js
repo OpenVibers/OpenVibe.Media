@@ -303,10 +303,11 @@ async function _doFinalize(vodId, opts) {
         console.warn(`[VOD] vod ${vodId}: ${status} recording under a retention hold — keeping its row and file, quarantined`);
         await _commitVodOutcome(vod, 'vod.failed', async () => await db.run(`UPDATE vods SET is_recording = 0, health_status = ?, health_issues_json = ?,
                 quarantined_at = COALESCE(quarantined_at, datetime('now')), is_public = 0, last_health_scan_at = datetime('now') WHERE id = ?`,
-        [status, JSON.stringify([status, 'retention_hold']), vodId]));
+        [status, JSON.stringify([status, held === 'unknown' ? 'retention_hold_unknown' : 'retention_hold']), vodId]));
         return null;
     };
-    const held = await objects().isHeldRow(vod);
+    // A hold that could not be read counts as one: the row and file stay, for a person to look at.
+    const held = await objects().isHeldRow(vod).catch((err) => { console.warn(`[VOD] vod ${vodId}: could not check for a hold (${err.message})`); return 'unknown'; });
 
     if (!filePath || !fs.existsSync(filePath)) {
         if (held) return await keepHeld('missing_file');

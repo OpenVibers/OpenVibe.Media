@@ -420,7 +420,7 @@ async function runRemux(job, ctx) {
 module.exports = {
     split: { lane: 'heavy', maxAttempts: 3, timeoutMs: 6 * 3600 * 1000, needsObject: true, validate: validateSplit, run: runSplit },
     remux: { lane: 'heavy', maxAttempts: 3, timeoutMs: 3 * 3600 * 1000, needsObject: true, validate: validateRemux, run: runRemux },
-    resolveSource, fileVersion, isMediaObject, isSoundRender, extFor,
+    resolveSource, fileVersion, isMediaObject, isSoundRender, extFor, MAX_PARTS,
     // for the preview jobs (previews.js)
     loadSource, adopt, ffmpeg, inputArgs, probeDuration, workDir, cleanupWork, sweepWork, existing, checkRoom,
     // and object.cmaf (cmaf.js)
