@@ -38,6 +38,11 @@
   or the strip was still queued. The cold rebuild now stops a little before the deadline, so there is time to
   recheck access, source and recording state before answering; access lost meanwhile is still 404. A retry reuses
   the finished frames. Failed work stays 503, and the MCP strip tool is unchanged.
+- **The frame MCP tools say a frame is still being built (2026-12-24, plan 326).** When the frame service answers that
+  a frame is pending (202 `frames.pending`: the build goes on and a retry joins it), `media.frame.at`, `.strip` and
+  `.search` now say "The frame is still being built; try again shortly" instead of "Frame data is unavailable". The
+  owner is checked again first, so access withdrawn during the build still answers "Broadcast not found". Failed work
+  keeps its old message. The tools do not ask for pending answers yet, so nothing changes in production.
 - **The offload mode and the waiting uploads on `/me/ops` (2026-12-24, plan card 75).** Next to "VODs eligible to
   offload", two cards show how the VOD sweep offloads (Usual, Draining, Draining with the disk critical, Paused while
   B2 does not answer, Off) and how many uploads its last pass left waiting. Under Tiering they are split into uploads
