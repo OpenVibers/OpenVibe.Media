@@ -313,6 +313,7 @@ async function frame(objectId, action, ctx) {
     const held = await model().isHeld(obj.id);
     const inputs = await inputsOf(obj, { locs, pop, held, settings });
     if (ctx.valuePerDollar != null) inputs.value_per_dollar = ctx.valuePerDollar;
+    if (ctx.valueBasis) inputs.value_basis = ctx.valueBasis;
     if (ctx.demand) inputs.demand = ctx.demand;
     if (ctx.budget) inputs.budget = ctx.budget;
     if (ctx.origin) inputs.origin_7d = ctx.origin;
@@ -475,15 +476,22 @@ async function demote(objectId, ctx = {}) {
  * or else its 7-day unique viewers, scaled to a month of requests, against R2 Standard's storage, read and retrieval prices (media.cost_tiers) and, for a promotion,
  * the class's minimum residency beyond that month (media.storage_policy), which the copy commits to. Free
  * allowances are not counted: a promotion is priced at the margin.
+ *
+ * With `origin` (a promotion's measured 7 days, ./origin-reads.js; media.object_tier promoteScoreByOriginCost on), the
+ * measurement replaces the viewer estimate: the requests are the reads the origin served, and each is worth its
+ * measured origin dollars, both over a month. The score is then the origin dollars the copy would save per dollar it
+ * costs; an object with no measured origin read, or whose origin costs $0 (a local copy), scores 0.
  */
-function scoreOf(row, cls, { committing = false } = {}) {
+function scoreOf(row, cls, { committing = false, origin = null } = {}) {
     const p = costTiers.settings().r2.standard;
     const storage = Number(p.storagePerGbMonth) || 0;
     const residencyDays = committing ? Math.max(storagePolicy.settings().classes[cls].minResidencyMs / DAY_MS, Number(p.minResidencyDays) || 0) : 0;
+    const misses = origin ? Number(origin.misses) || 0 : 0;
     return value.score({
         // A row that carries a month of counts (the demotion scan) is read as is: an idle copy has no viewer in the
         // 7-day window, so only the longer count tells a copy last viewed 20 days ago from one never viewed.
-        requests: row.reads_1h != null ? (Number(row.reads_1h) || 0) * 24 * MONTH_DAYS
+        requests: origin ? misses * MONTH_DAYS / popularity.WINDOW_DAYS
+            : row.reads_1h != null ? (Number(row.reads_1h) || 0) * 24 * MONTH_DAYS
             : row.unique_viewers_30d != null ? Number(row.unique_viewers_30d) || 0
             : (Number(row.unique_viewers_7d) || 0) * MONTH_DAYS / popularity.WINDOW_DAYS,
         bytes: Number(row.size_bytes) || 0,
@@ -491,9 +499,12 @@ function scoreOf(row, cls, { committing = false } = {}) {
         requestCost: (Number(p.classBPerMillion) || 0) / 1e6,
         retrievalCost: Number(p.retrievalPerGb) || 0,
         residencyCost: storage * Math.max(0, residencyDays - MONTH_DAYS) / MONTH_DAYS,
-        latencyValue: LATENCY_VALUE,
+        latencyValue: origin ? (misses > 0 ? (Number(origin.usd) || 0) / misses : 0) : LATENCY_VALUE,
     });
 }
+
+/** What a promotion's viewer-estimated score was read from: the hour of Valkey reads, or the 7 days of viewers. */
+const valueBasis = (row) => (row.reads_1h != null ? 'reads_1h' : 'unique_viewers_7d');
 
 const fmtScore = (v) => (Number.isFinite(v) ? Number(v.toPrecision(4)).toString() : String(v));
 
@@ -569,21 +580,34 @@ function hotDemand(demand, reads, threshold) {
 
 /** The origin-cost rule is on: promoteMinOriginMisses7d or promoteMinOriginUsd7d above 0. */
 const originRuleOn = (s) => Number(s.promoteMinOriginMisses7d) > 0 || Number(s.promoteMinOriginUsd7d) > 0;
+/** Promotions rank by the measured origin cost, not the viewer estimate: promoteScoreByOriginCost. */
+const originScoreOn = (s) => s.promoteScoreByOriginCost === true;
 
 /**
  * The second promotion requirement (plan new 118): of the rows that passed the audience rules, keep those whose
  * measured origin reads over the 7 days (./origin-reads.js: reads a copy other than R2 served, and their list-price
  * cost) reach promoteMinOriginMisses7d and promoteMinOriginUsd7d; each kept row carries `origin_7d`. One query per
- * page. Off (both keys 0): every row, no query.
+ * page. With promoteScoreByOriginCost, every row is also scored again from those figures (value_basis 'origin_7d').
+ * Off (both keys 0, the score from the viewers): every row, no query. A failed read throws: never "no origin reads".
  */
 async function withOriginDemand(settings, rows, now) {
-    if (!originRuleOn(settings) || !rows.length) return rows;
+    if ((!originRuleOn(settings) && !originScoreOn(settings)) || !rows.length) return rows;
     await originReads.flush();
-    const got = await originReads.stats({ ids: rows.map((r) => r.id), now });
+    let got;
+    try {
+        got = await originReads.stats({ ids: rows.map((r) => r.id), now });
+    } catch (err) {
+        // A PostgreSQL read, not Valkey's: the sweep must fail on it, not fall back to the daily counts (sweepCandidates).
+        throw Object.assign(new Error(`origin reads unreadable: ${err.message}`), { originReads: true, cause: err });
+    }
     const minMisses = Number(settings.promoteMinOriginMisses7d) || 0;
     const minUsd = Number(settings.promoteMinOriginUsd7d) || 0;
     return rows.filter((r) => {
         r.origin_7d = got.get(r.id) || { misses: 0, bytes: 0, usd: 0 };
+        if (originScoreOn(settings)) {
+            r.value_per_dollar = scoreOf(r, r.class, { committing: true, origin: r.origin_7d });
+            r.value_basis = 'origin_7d';
+        }
         return r.origin_7d.misses >= minMisses && r.origin_7d.usd >= minUsd;
     });
 }
@@ -687,8 +711,8 @@ async function demotionCandidates(settings, { now = Date.now(), appId = null, de
 }
 
 /** Where a move stands in its class's ranking and budget: `class video, value per dollar 1234, 1 of budget 3 (maxPromotionsPerSweep)`. */
-function rankNote(cls, score, slot, budgetKey) {
-    return `class ${cls}, value per dollar ${fmtScore(score)}, ${slot} of budget ${storagePolicy.budgetFor(cls)[budgetKey]} (${budgetKey}, media.storage_policy)`;
+function rankNote(cls, score, slot, budgetKey, basis = null) {
+    return `class ${cls}, value per dollar ${fmtScore(score)}${basis === 'origin_7d' ? ' (measured origin cost per R2 dollar, promoteScoreByOriginCost)' : ''}, ${slot} of budget ${storagePolicy.budgetFor(cls)[budgetKey]} (${budgetKey}, media.storage_policy)`;
 }
 
 /** The sustained-demand part of a promotion's reason, or '' while promoteMinDaysViewed is 1 (no such rule). */
@@ -699,8 +723,9 @@ function daysNote(c, s) {
 
 /** The origin-cost part of a promotion's reason, or '' while the rule is off. */
 function originNote(c, s) {
-    if (!originRuleOn(s) || !c.origin_7d) return '';
+    if (!c.origin_7d) return '';
     const o = c.origin_7d;
+    if (!originRuleOn(s)) return `${o.misses} reads served without the R2 copy in 7 days (${(o.bytes / MB).toFixed(1)} MB from the origin), origin cost ${fmtUsd(o.usd)}; `;
     return `${o.misses} reads served without the R2 copy in 7 days (${(o.bytes / MB).toFixed(1)} MB from the origin) >= promoteMinOriginMisses7d ${s.promoteMinOriginMisses7d}, `
         + `origin cost ${fmtUsd(o.usd)} >= promoteMinOriginUsd7d ${fmtUsd(s.promoteMinOriginUsd7d)}; `;
 }
@@ -710,11 +735,11 @@ function promoteReason(c, s, slot) {
         return `${c.reads_1h} reads in the last hour (demand valkey, region ${c.demand.region}) >= promoteReadsPerHour ${c.demand.threshold} (class ${c.class}); `
             + daysNote(c, s)
             + `${(Number(c.size_bytes) / MB).toFixed(1)} MB (promoteMinSizeMb ${s.promoteMinSizeMb} to promoteMaxSizeMb ${s.promoteMaxSizeMb}); `
-            + rankNote(c.class, c.value_per_dollar, slot, 'maxPromotionsPerSweep');
+            + rankNote(c.class, c.value_per_dollar, slot, 'maxPromotionsPerSweep', c.value_basis);
     }
     return `${c.unique_viewers_7d} unique viewers in 7 days >= promoteMinUniqueViewers7d ${s.promoteMinUniqueViewers7d}; last viewed ${c.last_viewed_day} `
         + `(within promoteRecentAccessDays ${s.promoteRecentAccessDays}); ${daysNote(c, s)}${(Number(c.size_bytes) / MB).toFixed(1)} MB (promoteMinSizeMb ${s.promoteMinSizeMb} to promoteMaxSizeMb ${s.promoteMaxSizeMb}); `
-        + rankNote(c.class, c.value_per_dollar, slot, 'maxPromotionsPerSweep');
+        + rankNote(c.class, c.value_per_dollar, slot, 'maxPromotionsPerSweep', c.value_basis);
 }
 
 /** What the policy would promote now, each with what (on record) would refuse it; database only. */
@@ -730,7 +755,7 @@ async function candidates({ appId = null, limit = 20, now = Date.now(), settings
     return await Promise.all(list.map(async (c) => {
         const origin = c.origin_7d || (figures ? figures.get(c.id) || { misses: 0, bytes: 0, usd: 0 } : null);
         return {
-            object_id: c.id, app_id: c.app_id, kind: c.kind, class: c.class, value_per_dollar: c.value_per_dollar,
+            object_id: c.id, app_id: c.app_id, kind: c.kind, class: c.class, value_per_dollar: c.value_per_dollar, value_basis: c.value_basis || valueBasis(c),
             size_bytes: c.size_bytes, unique_viewers_7d: c.unique_viewers_7d, days_viewed_7d: c.days_viewed_7d, last_viewed_day: c.last_viewed_day, origin_7d: origin,
             ...(origin ? {} : { origin_7d_error: 'unreadable' }),
             blocked_by: await promoteRefusal(c, { locs: await model().listLocations(c.id), held: await model().isHeld(c.id) }),
@@ -785,6 +810,9 @@ async function sweepCandidates(settings, now) {
             return { source: 'valkey', fallback, heat, demote: await demotionCandidates(settings, { now, demand: heat }),
                 promote: await promotionCandidates(settings, { now, limit: SWEEP_KEEP, excludeSandbox: true, demand: heat }) };
         } catch (err) {
+            // Unreadable origin counts are not a Valkey failure: the daily-count path reads the same table, so the
+            // sweep fails (no decision) rather than switching its demand signal and blaming Valkey.
+            if (err.originReads) throw err;
             fallback = `Valkey read failed: ${err.message}`;
         }
     }
@@ -883,7 +911,7 @@ async function runSweep({ trigger = 'sweep', now = Date.now() } = {}) {
                 : ceiling != null && exceedsCeiling(projectedBytes[cls] + copyBytes, ceiling, price)
                     ? `class ${cls} R2 storage would reach ${fmtUsd(usdForBytes(projectedBytes[cls] + copyBytes, price))}/month (${fmtUsd(usd)} now + ${fmtUsd(cost)} for this copy) > maxHotUsdPerMonth ${fmtUsd(ceiling)} (media.storage_policy); the class promotes nothing more this sweep`
                     : null;
-            const r = await promote(c.id, { trigger, reason: promoteReason(c, settings, (spent.promote[cls] || 0) + 1), settings, now, residency, valuePerDollar: c.value_per_dollar,
+            const r = await promote(c.id, { trigger, reason: promoteReason(c, settings, (spent.promote[cls] || 0) + 1), settings, now, residency, valuePerDollar: c.value_per_dollar, valueBasis: c.value_basis || valueBasis(c),
                 demand: c.demand, budget, overBudget, origin: c.origin_7d, pop: picked.source === 'pg' ? { unique_viewers: c.unique_viewers_7d, last_viewed_day: c.last_viewed_day, days_viewed: c.days_viewed_7d } : c.pop });
             tally(out, { ...r, action: 'promote' });
             blocked(r);
