@@ -104,19 +104,24 @@ function last() { return cached ? cached.answer : null; }
 /**
  * Count the jobs `work` leaves waiting because the latest answer defers: each id once per defer run, so a job the
  * worker passes over on every poll counts once. Nothing while the gate is off or the latest answer says run. → n new.
- * A caller passes every held id (up to MAX_SEEN): held jobs stay queued, so a list cut shorter would keep returning
- * the same oldest ids and never count a job queued after them.
+ * `all`: `ids` is every id this work holds right now (the worker's heavy lane, queue.dueIds with no limit). Past
+ * MAX_SEEN remembered ids, those not in the list (claimed, cancelled, not due) are forgotten, never one still held: clearing
+ * them all counted every still-held job again at the next poll. Other callers pass the few a pass held (bounded by
+ * their own limits); past MAX_SEEN the oldest remembered are forgotten first.
  */
-function held(work, ids) {
+function held(work, ids, { all = false } = {}) {
     const seen = heldSeen[work];
     if (!seen || !argvOf(cfg().headroomCmd).length || !cached || cached.answer.batch !== 'defer') return 0;
+    const list = (ids || []).map(String);
     let n = 0;
-    for (const id of ids || []) {
-        const k = String(id);
+    for (const k of list) {
         if (seen.has(k)) continue;
-        if (seen.size >= MAX_SEEN) seen.clear();
         seen.add(k);
         n++;
+    }
+    if (seen.size > MAX_SEEN) {
+        if (all) { const now = new Set(list); for (const k of seen) if (!now.has(k)) seen.delete(k); }
+        else for (const k of seen) { if (seen.size <= MAX_SEEN) break; seen.delete(k); }
     }
     if (n && counters) counters.held.inc({ work }, n);
     return n;

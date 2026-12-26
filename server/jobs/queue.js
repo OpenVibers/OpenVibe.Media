@@ -361,11 +361,23 @@ async function claim(types, { leaseS = 120, id = null, waitedS = 0 } = {}) {
     return row;
 }
 
-/** The ids claim() would take next for these types (queued and due; `waitedS` as claim()), oldest first; reads only. */
+/**
+ * The ids claim() would take next for these types (queued and due; `waitedS` as claim()), oldest first; reads only.
+ * `limit` null: every one, read in pages by id (the headroom count needs them all: a held job stays queued, so any cut
+ * keeps returning the same oldest ids and never shows one queued after them).
+ */
 async function dueIds(types, { limit = 100, waitedS = 0 } = {}) {
     if (!types.length) return [];
-    return (await db.all(`SELECT id FROM media_jobs WHERE ${dueWhere(types, waitedS)} ORDER BY id LIMIT ?`, [...types, Math.max(1, Math.floor(limit))])).map((r) => r.id);
+    if (limit != null) return (await db.all(`SELECT id FROM media_jobs WHERE ${dueWhere(types, waitedS)} ORDER BY id LIMIT ?`, [...types, Math.max(1, Math.floor(limit))])).map((r) => r.id);
+    const out = [];
+    for (let after = '';;) {
+        const page = (await db.all(`SELECT id FROM media_jobs WHERE ${dueWhere(types, waitedS)} AND id > ? ORDER BY id LIMIT ?`, [...types, after, DUE_PAGE])).map((r) => r.id);
+        out.push(...page);
+        if (page.length < DUE_PAGE) return out;
+        after = page[page.length - 1];
+    }
 }
+const DUE_PAGE = 5000;
 
 /**
  * Extend a running job's lease, for the holder of `token` only. Returns { running, held, cancelRequested }:

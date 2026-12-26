@@ -225,12 +225,17 @@ const host = (batch, storage, reasons = []) => async () => ({ code: batch === 'r
         const layoutOfBytes = async (buf) => { const f = path.join(tmp, 'peek.mp4'); fs.writeFileSync(f, buf); return await layout.layoutOf({ filePath: f }); };
         const row = async () => await db.get('SELECT storage_provider, layout_checked_at FROM vods WHERE id = 13');
 
+        const heldOffloads = await heldN('vod_offload');
         headroom._setRunner(host('defer', 'offload', ['disk free 12.0% is below 15.0%']));
         s = await storage.runSweep();
         assert.strictEqual(s.offloadMode, 'sooner', JSON.stringify(s));   // (section 6's VOD 11 moves now; VOD 13 must not)
         assert.ok(fs.existsSync(file) && !b2.has(key), 'without pressure the fragmented recording waits, nothing uploaded');
         assert.deepStrictEqual([(await row()).storage_provider, (await row()).layout_checked_at], ['local', null], 'not rebuilt while the host says defer');
         assert.strictEqual((await layout.layoutOf({ filePath: file })).fragmented, true, 'the file is as it was');
+        assert.strictEqual(await heldN('vod_offload') - heldOffloads, 1, 'the offload its rebuild holds for headroom is on /metrics');
+        s = await storage.runSweep();
+        assert.ok(fs.existsSync(file) && !b2.has(key) && s.migrated === 0 && s.offloadMode === 'sooner', JSON.stringify(s));
+        assert.strictEqual(await heldN('vod_offload') - heldOffloads, 1, 'a second deferred sweep holds the same VOD: still one');
 
         // Media's own disk pressure (free space under its floor): the drain never waits, and uploads the file as it is.
         await storage.setSettings({ minFreeGb: 1000000, targetFreeGb: 1000000 }, { reason: 'test: pressure' });

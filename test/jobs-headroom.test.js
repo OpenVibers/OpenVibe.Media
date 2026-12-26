@@ -120,11 +120,13 @@ const host = (batch, reasons = [], code = batch === 'run' ? 0 : 1) => ({ code, s
     }
     assert.deepStrictEqual([(await queue.get(young)).status, (await queue.get(aged)).status], ['queued', 'queued']);
     assert.strictEqual(await heldN('heavy_job') - heldBefore, 1, 'only the job past its hour is held by the host');
+    // Read before the recording ends: the next poll counts young (due from then on), and a baseline read after that
+    // poll left it out of the 101 below (CI, 12-25: 100 !== 101).
+    const heldMany = await heldN('heavy_job');
     recorder.activeCount = activeCount;
 
     // ── 3c. A long defer holds more than 100 heavy jobs (50 per tenant): every one counts, also those queued later.
     //        Held jobs stay queued, so a count of the 100 oldest due ids saw the same 100 on every poll ──
-    const heldMany = await heldN('heavy_job');
     for (const app of ['community', 'tools', 'games']) await db.upsertApp({ app_id: app, api_key: `${app}-key-headroom` });
     const round = async () => {   // two light jobs one after the other: the worker has been round the heavy lane since
         for (let i = 0; i < 2; i++) {
@@ -141,7 +143,28 @@ const host = (batch, reasons = [], code = batch === 'run' ? 0 : 1) => ({ code, s
     assert.strictEqual(await heldN('heavy_job') - heldMany, 121, 'jobs queued later in the same defer run count too');
     await round();
     assert.strictEqual(await heldN('heavy_job') - heldMany, 121, 'still each once');
+
+    // ── 3d. Past 10,000 held jobs (headroom.MAX_SEEN): a read of the oldest 10,000 never saw one queued after them, and
+    //        a full set was cleared, so the next poll counted every still-held job again. Rows written directly (the
+    //        50 per tenant limit is enqueue's), ids before every real one: the oldest due ──
+    await db.upsertApp({ app_id: 'wiki', api_key: 'wiki-key-headroom' });
+    const bulk = headroom.MAX_SEEN;
+    await db.run(`INSERT INTO media_jobs (id, app_id, job_type, status, request_hash, params, max_attempts, created_by)
+                  SELECT 'mjob_0' || lpad(g::text, 25, '0'), 'wiki', 'test.hr.heavy', 'queued', 'h' || g, '{}', 3, 'test'
+                  FROM generate_series(1, ${bulk}) g`);
+    assert.strictEqual((await queue.dueIds(['test.hr.heavy'], { limit: null })).length, bulk + 122, 'limit null reads every due id, in pages (aged too, counted in 3b)');
+    await round();
+    assert.strictEqual(await heldN('heavy_job') - heldMany, bulk + 121, 'each of the 10,000 more counts once');
+    await round();
+    assert.strictEqual(await heldN('heavy_job') - heldMany, bulk + 121, 'past 10,000 held: the next poll counts none again');
+    await db.run("UPDATE media_jobs SET status = 'cancelled' WHERE id = ?", [`mjob_0${'1'.padStart(25, '0')}`]);
+    await queue.enqueue({ appId: 'games', type: 'test.hr.heavy', params: { late: true } });
+    await round();
+    assert.strictEqual(await heldN('heavy_job') - heldMany, bulk + 122, 'one left, one queued after all of them: the late one counts');
+    await round();
+    assert.strictEqual(await heldN('heavy_job') - heldMany, bulk + 122, 'and the next poll counts none of the others again');
     worker.stop();
+    await db.run("DELETE FROM media_jobs WHERE app_id = 'wiki'");
     console.log('✅ worker: defer keeps the heavy job queued, the light job runs; run lets it go');
 
     // ── 4. The tiering sweep: defer holds R2 promotions (gate off: dry runs only, no byte copied) ──

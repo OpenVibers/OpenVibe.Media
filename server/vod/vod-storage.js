@@ -626,7 +626,11 @@ async function moveToCold(vodId, opts = {}) {
  */
 async function _rebuildFirst(vod, { waitForIdle = false, remux = true } = {}) {
     const done = await require('./health-job').layoutBeforeOffload(vod, { waitForIdle, remux });
-    if (done === 'wait') return { refused: { ok: false, deferred: true, error: remux === false ? 'waits for headroom, to be rebuilt for seeking first' : 'waits until nothing records, to be rebuilt for seeking first' } };
+    // byHost: only the host's defer keeps it (nothing records), so the sweep counts it as held (media_headroom_held_total).
+    if (done === 'wait') {
+        const byHost = remux === false && !(require('./recorder').activeCount() > 0);
+        return { refused: { ok: false, deferred: true, byHost, error: remux === false ? 'waits for headroom, to be rebuilt for seeking first' : 'waits until nothing records, to be rebuilt for seeking first' } };
+    }
     if (done === 'gone') return { refused: { ok: false, error: 'VOD not found' } };   // deleted during the rebuild
     if (done !== 'remuxed') return { vod, rebuilt: false };
     const again = await db.get('SELECT * FROM vods WHERE id = ?', [vod.id]);
@@ -1308,6 +1312,8 @@ async function runSweep() {
                 skippedHeld++;
             } else if (result.deferred) {
                 skippedWaiting++;
+                // A fragmented MP4 whose rebuild for seeking waits for the host's headroom: held by the defer like the rest.
+                if (result.byHost) heldByHost('vod_offload', [vod]);
             } else {
                 offloadFailedAt.set(vod.id, Date.now());
                 errors.push({ id: vod.id, error: result.error });
