@@ -41,26 +41,28 @@ async function clipWindow(obj) {
 /**
  * The source rendition an object's playlists are written from: its own rows, or — a clip without its own timeline (a
  * virtual clip, F3.5) — timeline.clipRows over its source's rows, cut to the clip's window. The window is the token's
- * scope: a clip's signature (checked against the clip's own id) reaches only the names these rows carry.
+ * scope: a clip's signature (checked against the clip's own id) reaches only the names these rows carry. `fresh` reads a
+ * recording's joined rows past their warm cache (recordings.rowsOf).
  */
 function isUtcClip(obj) { return obj.kind === 'clip' && model.parseJson(obj.metadata, {}).utc_clip === true; }
 
-async function timelineOf(obj, { derive = true } = {}) {
+async function timelineOf(obj, { derive = true, fresh = false } = {}) {
     const timeline = require('./timeline');
     const recordings = require('../vod/recordings');
     // A recording (docs/recordings.md): its parts' rows joined, never its own; `recording` tells the callers not to
     // queue a cut of it (each part is cut on its own).
-    if (recordings.isRecording(obj)) return { rows: await recordings.rowsOf(obj, { derive }), window: null, recording: true };
+    if (recordings.isRecording(obj)) return { rows: await recordings.rowsOf(obj, { derive, fresh }), window: null, recording: true };
     const own = await timeline.list(obj.id, timeline.SOURCE);
     if (own.some((r) => Number(r.seq) > 0)) return { rows: own, window: null };
     // An accepted UTC proof never authorizes using a newer or differently cut source timeline.
     if (isUtcClip(obj)) return { rows: [], window: null };
     const window = await clipWindow(obj);
     if (!window) return { rows: [], window: null };
-    // A clip over a recording is a window in recording time over the joined rows (it may cross a join).
+    // A clip over a recording is a window in recording time over the joined rows (it may cross a join); it needs only
+    // the parts its window touches.
     const src = await model.getObject(window.sourceId);
-    const srcRows = recordings.isRecording(src) ? await recordings.rowsOf(src, { derive }) : await timeline.list(window.sourceId, timeline.SOURCE);
-    return { rows: timeline.clipRows(srcRows, window.startMs, window.endMs), window };
+    if (recordings.isRecording(src)) return { rows: await recordings.windowRows(src, window.startMs, window.endMs, { derive, fresh }), window };
+    return { rows: timeline.clipRows(await timeline.list(window.sourceId, timeline.SOURCE), window.startMs, window.endMs), window };
 }
 
 /** Whether an object is served openly: not private and not in a developer-project sandbox tenant (GET /o/:id's rule). */

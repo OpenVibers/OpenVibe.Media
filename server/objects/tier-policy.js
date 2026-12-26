@@ -15,6 +15,15 @@
  *                               one-day burst, a single referrer spike, never qualifies alone, and an hour of
  *                               Valkey reads promotes only with the same days on record). 1, the default, adds
  *                               nothing to the other thresholds
+ *   promoteMinOriginMisses7d    …and at least this many reads in the 7 days that a copy other than R2 served (hot-cache
+ *                               misses measured on GET /o/:id, ./origin-reads.js; per object and hour, nothing about
+ *                               who read). 0, the default, is off
+ *   promoteMinOriginUsd7d       …and at least this measured origin cost in dollars over the 7 days (list price,
+ *                               media.cost_tiers: a local canonical copy costs $0, so it never passes). 0 is off
+ *   promoteScoreByOriginCost    rank promotions by the measured origin cost instead of the viewer estimate: the value
+ *                               per dollar becomes the 7 days' measured origin dollars against what the R2 copy would
+ *                               cost, both over a month (an object with no measured origin reads scores 0). It only
+ *                               orders the candidates; who may move is still the thresholds above. Off, the default
  *   promoteMinSizeMb / MaxSizeMb  size bounds: small objects are cheap to serve locally; the upper bound caps
  *                               the bytes one promotion reads back from R2 to verify its sha256
  *   maxPromotionsPerSweep       moves (and would-be moves) per sweep
@@ -33,6 +42,9 @@ const DEFAULTS = {
     promoteMinUniqueViewers7d: 500,
     promoteRecentAccessDays: 3,
     promoteMinDaysViewed: 1,
+    promoteMinOriginMisses7d: 0,
+    promoteMinOriginUsd7d: 0,
+    promoteScoreByOriginCost: false,
     promoteMinSizeMb: 16,
     promoteMaxSizeMb: 4096,
     maxPromotionsPerSweep: 3,
@@ -53,6 +65,9 @@ const SCHEMA = {
         promoteMinUniqueViewers7d: { type: 'integer', minimum: 1, maximum: 1e9 },
         promoteRecentAccessDays: { type: 'integer', minimum: 1, maximum: MAX_LOOKBACK_DAYS },
         promoteMinDaysViewed: { type: 'integer', minimum: 1, maximum: WINDOW_DAYS },
+        promoteMinOriginMisses7d: { type: 'integer', minimum: 0, maximum: 1e9 },
+        promoteMinOriginUsd7d: { type: 'number', minimum: 0, maximum: 1e6 },
+        promoteScoreByOriginCost: { type: 'boolean' },
         promoteMinSizeMb: { type: 'number', minimum: 0, maximum: 1048576 },
         promoteMaxSizeMb: { type: 'number', minimum: 1, maximum: 1048576 },
         maxPromotionsPerSweep: { type: 'integer', minimum: 0, maximum: 100 },
@@ -124,19 +139,31 @@ function thresholds(values = settings()) {
     return out;
 }
 
+/** The origin-cost rule in words, or '' while both of its keys are 0 (off). */
+function originRule(v) {
+    const parts = [];
+    if (Number(v.promoteMinOriginMisses7d) > 0) parts.push(`at least promoteMinOriginMisses7d (${v.promoteMinOriginMisses7d}) reads served without the R2 copy`);
+    if (Number(v.promoteMinOriginUsd7d) > 0) parts.push(`at least promoteMinOriginUsd7d ($${v.promoteMinOriginUsd7d}) origin cost at list price (a local copy costs $0)`);
+    return parts.join(' and ');
+}
+
 /** The rules the sweep applies, in words. */
 function describe(v = settings()) {
     return {
         gate: v.active ? 'active: the sweep moves objects' : 'off (active = false): the sweep moves nothing and records what it would do as dry_run decisions',
         promote: `a ready native (v2) object of a non-sandbox tenant with at least promoteMinUniqueViewers7d (${v.promoteMinUniqueViewers7d}) unique viewers over the last 7 UTC days, `
             + `viewed within promoteRecentAccessDays (${v.promoteRecentAccessDays} days), on at least promoteMinDaysViewed (${v.promoteMinDaysViewed}) of those 7 days`
-            + `${v.promoteMinDaysViewed > 1 ? ' (an hour of Valkey reads also needs these viewed days on record: a one-day burst never promotes alone)' : ''}, between promoteMinSizeMb (${v.promoteMinSizeMb}) and promoteMaxSizeMb (${v.promoteMaxSizeMb}) MB, `
+            + `${v.promoteMinDaysViewed > 1 ? ' (an hour of Valkey reads also needs these viewed days on record: a one-day burst never promotes alone)' : ''}`
+            + `${originRule(v) ? `, with measured origin demand over the 7 days: ${originRule(v)}` : ''}, between promoteMinSizeMb (${v.promoteMinSizeMb}) and promoteMaxSizeMb (${v.promoteMaxSizeMb}) MB, `
             + 'whose canonical copy is verified (present, checked, sha256 on record) and not under a hold; the canonical copy is hashed again, copied to R2, and the R2 copy '
-            + `checked (size and sha256) before it becomes the playback source; at most maxPromotionsPerSweep (${v.maxPromotionsPerSweep}) per sweep`,
+            + `checked (size and sha256) before it becomes the playback source; at most maxPromotionsPerSweep (${v.maxPromotionsPerSweep}) per sweep, `
+            + (v.promoteScoreByOriginCost === true
+                ? 'highest value per dollar first, where value per dollar is the measured origin cost over the 7 days against what the R2 copy would cost, both over a month (promoteScoreByOriginCost; no measured origin reads scores 0)'
+                : 'highest value per dollar first, where value per dollar is the reads estimated from the viewers (or the last hour of Valkey reads) per dollar the R2 copy would cost'),
         demote: `an R2 copy of a native object that is no longer ready (deleted, failed, archived), or whose object has had no viewer for demoteIdleDays (${v.demoteIdleDays} days) `
             + `and has been in R2 at least that long; removed only after the canonical copy is confirmed good (hashed again), so the last good copy is never the one removed, `
             + `and never under a hold; at most maxDemotionsPerSweep (${v.maxDemotionsPerSweep}) per sweep`,
     };
 }
 
-module.exports = { DEFAULTS, SCHEMA, validate, init, get, settings, set, explicitKeys, thresholds, describe, _reset: () => { store = null; explicit = new Set(); } };
+module.exports = { DEFAULTS, SCHEMA, validate, init, get, settings, set, explicitKeys, thresholds, describe, originRule, _reset: () => { store = null; explicit = new Set(); } };

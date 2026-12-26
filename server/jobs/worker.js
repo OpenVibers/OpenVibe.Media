@@ -13,6 +13,8 @@
  *                                                     clip live streams and wait for the result)
  *   playback attachment.playback                        MEDIA_JOBS_PLAYBACK_CONCURRENCY (1); the composer's web copy of a
  *                                                     video (one ffmpeg run; it must not hold the heavy lane)
+ *   sound  sound.render                               MEDIA_JOBS_SOUND_CONCURRENCY (1); runs while recording (an audio-only
+ *                                                     decode is small, and a moment is cut while the stream goes on)
  *
  * A running job holds a lease (MEDIA_JOBS_LEASE_S) that a heartbeat renews; the heartbeat also notices
  * an owner's cancel request. Every write about the job carries the claim's lease_token (queue.js,
@@ -55,6 +57,7 @@ async function sweepWorkDirs() {
 let lastPruneAt = 0;
 let lastThumbBackfillAt = 0;
 let lastPreviewBackfillAt = 0;
+let lastEnrichBackfillAt = 0;
 let kicked = false;
 
 function lanes() {
@@ -66,6 +69,7 @@ function lanes() {
         { name: 'finalize', types: by('finalize'), max: cfg().finalizeConcurrency },
         { name: 'clips', types: by('clips'), max: cfg().clipsConcurrency || 2 },
         { name: 'playback', types: by('playback'), max: cfg().playbackConcurrency || 1 },
+        { name: 'sound', types: by('sound'), max: cfg().soundConcurrency || 1 },
     ];
 }
 
@@ -194,6 +198,10 @@ async function tick() {
                 lastThumbBackfillAt = now;
                 try { await require('./thumbnail').sweepMissing({ now, limit: cfg().thumbnailBackfillBatch }); }
                 catch (err) { console.warn('[Jobs] thumbnail backfill:', err.message); }
+                if (cfg().thumbnailDarkRedo) {
+                    try { await require('./thumbnail').sweepDarkRedo({ now }); }
+                    catch (err) { console.warn('[Jobs] thumbnail dark redo:', err.message); }
+                }
             }
             // Hover previews for recent recordings and clips first: a small batch each time (server/jobs/preview.js).
             const previewMs = cfg().previewBackfillMin * 60 * 1000;
@@ -201,6 +209,13 @@ async function tick() {
                 lastPreviewBackfillAt = now;
                 try { await require('./preview').sweepMissing({ now, limit: cfg().previewBackfillBatch }); }
                 catch (err) { console.warn('[Jobs] preview backfill:', err.message); }
+            }
+            // Media enrichment backfill (enrich-backfill.js; off unless MEDIA_ENRICH_BACKFILL_MIN): live, new, then older.
+            const enrichMs = cfg().enrichBackfillMin * 60 * 1000;
+            if (enrichMs > 0 && now - lastEnrichBackfillAt > enrichMs) {
+                lastEnrichBackfillAt = now;
+                try { await require('./enrich-backfill').sweep({ now }); }
+                catch (err) { console.warn('[Jobs] enrichment backfill:', err.message); }
             }
             if (now - lastSweepAt > 3600 * 1000) {
                 lastSweepAt = now;
@@ -217,7 +232,14 @@ async function tick() {
                 const max = held ? 1 : lane.max;
                 const waited = held ? { waitedS: cfg().heavyMaxWaitMin * 60 } : {};
                 // Batch work asks the host first (headroom.js; off unless MEDIA_HEADROOM_CMD): the other lanes never wait.
-                if (lane.name === 'heavy' && inLane('heavy') < max && (await headroom.ask()).batch === 'defer') continue;
+                if (lane.name === 'heavy' && inLane('heavy') < max && (await headroom.ask()).batch === 'defer') {
+                    // Each job it leaves queued counts once per defer run: media_headroom_held_total{work="heavy_job"}.
+                    // Only the jobs this tick could have claimed (while somebody records, those that waited their hour),
+                    // all of them (limit null): any cut kept returning the same oldest ids, so a job queued after them never
+                    // counted (at 100, then at 10,000). At most 50 per tenant and lane are queued, read every poll only while deferred.
+                    try { headroom.held('heavy_job', await queue.dueIds(lane.types, { ...waited, limit: null }), { all: true }); } catch (err) { console.warn('[Jobs] headroom held count:', err.message); }
+                    continue;
+                }
                 // A stopped worker claims nothing more (11-18: a tick already under way when stop() ran claimed a job
                 // queued after it, so runNow found it taken; at a deploy's stop it left a job leased until expiry).
                 while (started && inLane(lane.name) < max) {

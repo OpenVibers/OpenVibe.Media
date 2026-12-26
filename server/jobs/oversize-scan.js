@@ -42,11 +42,13 @@ const MAX_PROPOSALS = 1000;          // candidates one scan reads; a longer list
 const SYSTEM = 'system:oversize.scan';
 const WORK_TYPES = ['object.split', 'object.remux'];
 
-/** A declared length in seconds: a finite positive number (or numeric string), else 0 (unknown). */
+/**
+ * A declared length in seconds, or 0 (unknown): the invariant scan's rule (./invariant-scan.js declaredDuration), so
+ * both scans believe the same lengths. A number or numeric string, finite, positive and at most MAX_DECLARED_SECONDS
+ * (a year); a longer one ("1e300") would size parts that overflow, so the object gets a remux that measures it.
+ */
 function declaredDuration(value) {
-    if (typeof value !== 'number' && typeof value !== 'string') return 0;
-    const n = Number(value);
-    return Number.isFinite(n) && n > 0 ? n : 0;
+    return require('./invariant-scan').declaredDuration(value);
 }
 
 /**

@@ -10,7 +10,7 @@
  * GET /p/:slug           301 to OpenVibe.Community — pastes live there now
  * GET /p/:slug/raw       301 to OpenVibe.Community's raw text
  * GET /p/:slug/screenshot 301 to the screenshot's or avatar's media object (/o/<id>), else to Community
- * GET /t/:id             thumbnails (id = filename); ?w=&fmt= a resized WebP/AVIF/JPEG variant (F4)
+ * GET /t/:id             thumbnails (id = filename); ?w=&fmt= a resized WebP/AVIF/JPEG variant, or PNG up to 96 px (F4)
  * GET /f/:key            files with correct Content-Type + Range
  * GET /og-image.png      the site's share card
  * GET /robots.txt, /sitemap.xml, /llms.txt, /llms-full.txt   crawler files (crawl.js): the sitemap lists only
@@ -37,6 +37,7 @@ const pages = require('./pages');
 const sharingLib = require('../sharing');
 const sourceVod = require('./source-vod');
 const notFoundPage = require('./not-found-page');
+const aiTraining = require('../ai-training');
 // A restore drill (MEDIA_DRILL) serves no stored bytes: every byte route answers 503 before it looks
 // at a file path (the database's paths are production's files). Watch pages still render.
 const drill = require('../drill');
@@ -161,7 +162,7 @@ function downloadDisposition(req, kind, record, ext) {
  * the clip is closed) into a fragmented MP4 piped to the reader, so it starts at once and no file is kept. The headers
  * go out with the first bytes: a remux that fails before them is a 502 the caller can show.
  */
-function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly = false) {
+function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly = false, robots = 'noindex') {
     if (_remuxing >= REMUX_MAX) {
         res.set('Retry-After', '5');
         return res.status(503).json({ error: 'Other downloads are being prepared: try again in a few seconds' });
@@ -186,7 +187,7 @@ function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly 
         if (!started) {
             started = true;
             res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Disposition': disposition, 'Cache-Control': closed || membersOnly ? 'private, no-store' : 'private, max-age=0',
-                'X-Robots-Tag': 'noindex', 'X-Content-Type-Options': 'nosniff' });
+                'X-Robots-Tag': robots, 'X-Content-Type-Options': 'nosniff' });
         }
         if (!res.write(chunk)) { ff.stdout.pause(); res.once('drain', () => ff.stdout.resume()); }
     });
@@ -208,19 +209,21 @@ function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly 
  */
 async function serveMediaRecord(kind, record, req, res) {
     const vodStorage = require('../vod/vod-storage');
-    const noindex = { 'X-Robots-Tag': 'noindex' };
 
     const visibility = recordVisibility(record);
     const sharing = req.app && req.app.locals ? req.app.locals.sharing : null;
     // The share row is the audience authority for an item that has one; a legacy row keeps the column.
     let audience = visibility === 'private' ? 'private' : visibility === 'unlisted' ? 'link' : 'public';
     let onList = false;
+    // A share read that failed leaves the column's audience for entry (as before), but is not evidence that the
+    // item is public: the page then sends nothing out on its behalf (pages.relatedQueryAllowed).
+    let shareRead = true;
     if (sharing) {
         try {
             const share = await sharing.shareOf(kind, record.id);
             if (share && ['public', 'link', 'people', 'private'].includes(share.audience)) audience = share.audience;
             if (audience === 'people' || audience === 'private') onList = await sharing.canView(kind, record.id, req.shareClaims);
-        } catch (err) { console.warn('[Public] share audience:', err.message); }
+        } catch (err) { shareRead = false; console.warn('[Public] share audience:', err.message); }
     }
     // A member of a Specific-people item reads it like its owner; everybody else gets exactly the answer
     // a missing id gets — on the page as the gate, on the bytes as a 404 (never a 403 that names it).
@@ -244,6 +247,12 @@ async function serveMediaRecord(kind, record, req, res) {
         return notFound(req, res);
     }
 
+    // The uploader (for a clip, also the owner of its source VOD) turned off "Use my public posts for AI training"
+    // (server/ai-training.js): noai, noimageai. The page may wait for the check; bytes take only the answer already
+    // kept, never a Network call of their own.
+    const train = await aiTraining.mayTrain(await aiTraining.ownersOfRecord(kind, record), { wait: pages.wantsHtmlPage(req) });
+    const noindex = { 'X-Robots-Tag': aiTraining.robots('noindex', train) };
+
     // A virtual clip (F3.5) has no file: its bytes are its HLS playlist over the source's timeline. Every reader allowed
     // here (public, the owner, or a 'getc' URL from GET /api/clips/:id/signed-url) is sent to the master playlist,
     // signed for a closed clip with the clip's own 'hls' token, which reaches only the segments inside the clip's
@@ -260,7 +269,7 @@ async function serveMediaRecord(kind, record, req, res) {
         if (!closed && pages.wantsHtmlPage(req)) {
             const canonical = pages.canonicalPageUrl(kind, record);
             if (canonical) {
-                res.set({ 'Cache-Control': audience === 'people' ? 'private, no-store' : 'private, max-age=0', 'X-Robots-Tag': 'noindex' });
+                res.set({ 'Cache-Control': audience === 'people' ? 'private, no-store' : 'private, max-age=0', ...noindex });
                 return res.redirect(302, canonical);
             }
         }
@@ -268,8 +277,8 @@ async function serveMediaRecord(kind, record, req, res) {
         if (!config.hls.enabled || !record.object_id || record.status !== 'ready') return res.status(404).json({ error: 'Media file unavailable' });
         await trackUniqueView(kind, record.id, req, record.user_id);
         const asFile = downloadDisposition(req, kind, record, '.mp4');
-        if (asFile) return sendVirtualClipFile(req, res, record, closed, asFile, audience === 'people');
-        res.set({ 'Cache-Control': audience === 'people' ? 'private, no-store' : 'private, max-age=0', 'X-Robots-Tag': 'noindex' });
+        if (asFile) return sendVirtualClipFile(req, res, record, closed, asFile, audience === 'people', noindex['X-Robots-Tag']);
+        res.set({ 'Cache-Control': audience === 'people' ? 'private, no-store' : 'private, max-age=0', ...noindex });
         return res.redirect(302, closed ? require('../objects/signing').signedPlaylistUrl(record.object_id).url : `${config.publicUrl}/o/${record.object_id}/master.m3u8`);
     }
 
@@ -289,9 +298,12 @@ async function serveMediaRecord(kind, record, req, res) {
         // The one view store's numbers for the page (server/views/unified.js); a legacy row with no store row
         // still shows its view_count, and the store is where the new API's views and engagement land.
         record.counts = await require('../views/unified').countsFor({ service: 'media', kind, id: String(record.id) });
-        res.set('Cache-Control', cache.htmlHeaders(visibility === 'public' ? { maxAge: 60, swr: 0 } : { private: true }));
+        // A shared cache keeps a page only everybody may read: a Specific-people share on a row still marked public
+        // (a grouped VOD whose sibling was made public) is the members' page, kept privately like the bytes.
+        res.set('Cache-Control', cache.htmlHeaders(visibility === 'public' && audience === 'public' && shareRead ? { maxAge: 60, swr: 0 } : { private: true }));
         const captionLangs = await require('./captions').languagesForRecord(kind, record, req).catch(() => []);
-        return res.type('html').send(pages.renderWatchPage(kind, record, await require('../objects/readiness').forRow(record), captionLangs));
+        if (!train) require('openvibe-shared/agent-layer').noTraining(res);
+        return res.type('html').send(pages.renderWatchPage(kind, record, await require('../objects/readiness').forRow(record), captionLangs, { train, audience: shareRead ? audience : null }));
     }
     if (drill.refuseBytes(res)) return;
 
@@ -323,29 +335,31 @@ async function serveMediaRecord(kind, record, req, res) {
         // The shield could not fetch this read (nginx handed it back): another copy, and no shield for this one.
         const shieldFailed = require('../placement/shield').failedOf(req);
         const plan = await vodStorage.resolvePlayback(record, { session: router.sessionFor(req, `${kind}:${record.id}`), exclude: shieldFailed ? [shieldFailed] : [] });
-        // A download: the store's own presigned URL, answered as an attachment (the shield's cache keeps no such header).
         const key = plan?.kind === 'redirect' ? (plan.key || vodStorage.keyForVod(record)) : null;
         const asFile = key && downloadDisposition(req, kind, record, path.extname(key) || path.extname(record.file_path || ''));
-        if (asFile) {
-            const url = await vodStorage.presignGet(plan.provider, key, 900, { contentDisposition: asFile }).catch(() => null);
-            if (url) { res.set({ 'Cache-Control': audience === 'people' ? 'private, no-store' : 'private, max-age=0', 'X-Robots-Tag': 'noindex' }); return res.redirect(302, url); }
+        // The origin shield (placement/shield.js): a public copy on a shielded provider is served by nginx through
+        // its slice cache with a long internal presign (only on the DNS-only edge host), a download too (nginx keeps
+        // this answer's Content-Disposition); everything else keeps the short-lived 302.
+        const shield = require('../placement/shield');
+        const shieldable = plan?.kind === 'redirect' && shield.enabled(plan.provider) && plan.provider !== shieldFailed && visibility !== 'private' && !record.is_recording;
+        const edge = shieldable && shield.toEdge(req, plan.provider);
+        if (plan?.kind === 'redirect') {
+            const crawlerShare = require('../placement/crawler-share');
+            const share = crawlerShare.take(req, { provider: plan.provider, size: record.file_size, count: !edge });
+            if (!share.ok) return crawlerShare.refuse(res, share);
         }
         if (plan?.kind === 'redirect') {
-            // The origin shield (placement/shield.js): a public copy on a shielded provider is served by nginx through
-            // its slice cache with a long internal presign (only on the DNS-only edge host); everything else keeps the
-            // short-lived 302.
-            const shield = require('../placement/shield');
-            const shieldable = shield.enabled(plan.provider) && plan.provider !== shieldFailed && visibility !== 'private' && !record.is_recording;
-            const edge = shieldable && shield.toEdge(req, plan.provider);
-            if (edge) { res.set('Cache-Control', audience === 'people' ? 'private, no-store' : 'private, max-age=0'); res.set('X-Robots-Tag', 'noindex'); return res.redirect(302, edge); }
+            const own = { 'Cache-Control': audience === 'people' ? 'private, no-store' : 'private, max-age=0', ...noindex };
+            if (edge) { res.set(own); return res.redirect(302, edge); }
             if (shieldable && shield.onEdge(req)) {
-                const url = await vodStorage.presignGet(plan.provider, vodStorage.keyForVod(record), shield.SHIELD_TTL_SECONDS).catch(() => null);
+                const url = await vodStorage.presignGet(plan.provider, key, shield.SHIELD_TTL_SECONDS).catch(() => null);
                 const t = url && shield.target({ provider: plan.provider, url, visibility, edge: shield.edgeOf(req) });
-                if (t) return shield.send(res, t, { 'Cache-Control': audience === 'people' ? 'private, no-store' : visibility === 'public' ? 'public, max-age=300' : 'private, max-age=0', 'X-Robots-Tag': 'noindex' });
+                if (t) return shield.send(res, t, { ...own, ...(audience !== 'people' && visibility === 'public' ? { 'Cache-Control': 'public, max-age=300' } : {}), ...(asFile ? { 'Content-Disposition': asFile } : {}) });
             }
-            res.set('Cache-Control', audience === 'people' ? 'private, no-store' : 'private, max-age=0');
-            res.set('X-Robots-Tag', 'noindex');
-            return res.redirect(302, plan.url);
+            // Not through the shield: the store's own presigned URL, a download answered as an attachment.
+            const attached = asFile && await vodStorage.presignGet(plan.provider, key, 900, { contentDisposition: asFile }).catch(() => null);
+            res.set(own);
+            return res.redirect(302, attached || plan.url);
         }
         if (plan?.kind === 'file') filePath = plan.path;
     }
@@ -407,7 +421,8 @@ async function dvrSource(req, res) {
     if (!filePath) { notFoundBytes(res); return null; }
     const index = await require('../vod/fmp4-index').refresh(filePath);
     if (index.broken || !index.initEnd) { notFoundBytes(res); return null; }
-    res.set({ 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin', 'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': 'noindex' });
+    const train = await aiTraining.mayTrain(await aiTraining.ownersOfRecord('vod', vod), { wait: false });   // kept answer only
+    res.set({ 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin', 'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': aiTraining.robots('noindex', train) });
     return { vod, filePath, index };
 }
 const dvrRoute = (fn) => async (req, res) => {
@@ -508,7 +523,7 @@ router.get('/og-image.png', (req, res) => {
 // ── Thumbnails and their hover previews ─────────────────────
 // A preview lives in the same directory and shares the thumbnail route (its file name is vod|clip-<id>-<time>.mp4|webm):
 // /p/ is Community's legacy paste namespace in production, so it cannot be this route's home.
-router.get('/t/:id', sharingLib.attachViewer, async (req, res) => {
+router.get('/t/:id', optionalIdentity, sharingLib.attachViewer, async (req, res) => {
     if (drill.refuseBytes(res)) return;
     // Open to every origin like the other public images: Live's player samples a stream thumbnail's colours on a
     // canvas (an anonymous CORS load), which failed with a console error on every offline channel page (2026-10-23).
@@ -516,12 +531,28 @@ router.get('/t/:id', sharingLib.attachViewer, async (req, res) => {
     res.set('Access-Control-Allow-Origin', '*');
     res.set('Cross-Origin-Resource-Policy', 'cross-origin');
     const previewName = path.basename(String(req.params.id || ''));
-    if (require('../thumbnails/preview-service').NAME_RE.test(previewName)) {
-        return require('../thumbnails/preview-service').servePreview(req, res);
+    // A private item's pictures (thumbnail and hover preview, under any name) answer only its owning app, its owner,
+    // staff, its share list or a signed picture URL, never into a shared cache; everybody else gets a missing file's
+    // answer. Asked on every request: a change to private must close the next one (server/thumbnails/private-pictures.js).
+    let gate = { private: false };
+    const item = /^(vod|clip)-(\d{1,15})-/.exec(previewName);
+    if (item) {
+        try { gate = await require('../thumbnails/private-pictures').gate(req, item[1], Number(item[2]), previewName); } catch (err) {
+            console.warn('[Public] picture access:', err.message);
+            res.set({ 'Cache-Control': 'no-store', 'Retry-After': '30' });
+            return res.status(503).end();
+        }
+        if (!gate.allowed) {
+            res.set('Cache-Control', 'private, no-store');
+            return res.status(404).end();
+        }
     }
+    if (require('../thumbnails/preview-service').NAME_RE.test(previewName)) {
+        return require('../thumbnails/preview-service').servePreview(req, res, { noStore: gate.private });
+    }
+    if (gate.private) return require('../thumbnails/thumbnail-service').serveThumbnail(req, res, { noStore: true });
     // A Specific-people recording's picture is part of it: only the owner and the people on its list may fetch
-    // it, by the same check the watch page and its bytes use. A private thumbnail keeps its old unguessable-URL
-    // behaviour (changing that is not this step).
+    // it, by the same check the watch page and its bytes use.
     try {
         const m = /^(vod|clip)-(\d+)-/i.exec(String(req.params.id || ''));
         const sharing = req.app && req.app.locals ? req.app.locals.sharing : null;
@@ -664,7 +695,7 @@ function _devDataRoute(handler) {
     return async (req, res) => {
         try {
             res.set('Access-Control-Allow-Origin', '*');
-            const { status, body } = await handler(req);
+            const { status, body } = await handler(req, res);
             res.status(status).set('Cache-Control', status >= 500 ? 'no-store' : 'public, max-age=15').json(body);
         } catch (err) {
             console.error('[Public] dev-data error:', err.message);
@@ -673,19 +704,40 @@ function _devDataRoute(handler) {
     };
 }
 
+/**
+ * A transcript answer names recordings (vod_id, current, sessions): their words say noai, noimageai when any of their
+ * uploaders said no to AI training (server/ai-training.js; the kept answer only, as the bytes; an unreadable owner is
+ * off). The body is unchanged. → the answer.
+ */
+async function markTranscripts(res, out) {
+    if (!out || out.status !== 200 || !out.body || !aiTraining.enabled()) return out;
+    const b = out.body;
+    const ids = [...new Set([b.vod_id, b.current && b.current.vod_id, ...(Array.isArray(b.sessions) ? b.sessions.map((v) => v && v.vod_id) : [])]
+        .filter((v) => v != null).map(Number).filter((v) => Number.isSafeInteger(v) && v > 0))];
+    if (!ids.length) return out;
+    let train = false;
+    try {
+        const rows = await db.all(`SELECT id, app_id, object_id, user_id FROM vods WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
+        const owners = rows.length === ids.length ? await aiTraining.ownersOfRows(rows.map((row) => ({ kind: 'vod', row }))) : null;
+        train = owners ? await aiTraining.mayTrain(owners.flat(), { wait: false }) : false;
+    } catch { train = false; }
+    aiTraining.markText(res, train);
+    return out;
+}
+
 // Full transcript log + AI overview timeline for a slot (id/slug) or streamer (@username).
-router.get('/live/:sel/transcript.json', _devDataRoute((req) =>
-    require('./dev-data').getTranscriptTimeline(String(req.query.app || 'live'), req.params.sel, req.query.limit)));
+router.get('/live/:sel/transcript.json', _devDataRoute(async (req, res) =>
+    await markTranscripts(res, await require('./dev-data').getTranscriptTimeline(String(req.query.app || 'live'), req.params.sel, req.query.limit))));
 
 // A user's chat-related AI insight + timeline (@username or numeric user id).
 router.get('/live/:sel/chat-insight.json', _devDataRoute((req) =>
     require('./dev-data').getChatInsight(String(req.query.app || 'live'), req.params.sel)));
 
 // Transcript + AI overview for one existing VOD id.
-router.get('/v/:id/transcript.json', _devDataRoute((req) => {
+router.get('/v/:id/transcript.json', _devDataRoute(async (req, res) => {
     const id = parseInt(req.params.id, 10);
     if (!Number.isFinite(id)) return { status: 400, body: { error: 'Bad VOD id' } };
-    return require('./dev-data').getVodTranscript(id);
+    return await markTranscripts(res, await require('./dev-data').getVodTranscript(id));
 }));
 
 // ── Files ────────────────────────────────────────────────────

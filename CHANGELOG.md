@@ -2,6 +2,169 @@
 
 ## Unreleased
 
+- **Clips cut in recording time before the cap are capped once (2026-12-25, audit).** Before #890 a clip cut with
+  `recording_time=1` over a private multi-part recording was saved public. At the first boot of this release, every
+  clip in recording time that is more visible than its recording (its first part, the recording's own object and every
+  other part) is lowered to it, as an owner's `PUT` would: the row, its object and `media.object.visibility_changed`, and its share row
+  in one transaction, then a private one's pictures get new names. Once no clip failed, `media_settings`
+  `clips.recording_caps_swept` is set and later boots skip it, so a clip its owner opens again stays open; a clip whose
+  change failed is tried again at the next boot. The boot log says how many were capped. A recording made before #886
+  can have a later part made private on its own share sheet under a public first part and object; a clip across the
+  join plays that part, so a new clip in recording time is capped by every part as well (`recordings.visibilityOf`).
+- **An uploaded clip is never more visible than its VOD (2026-12-25, audit).** A clip uploaded as a file
+  (`POST /api/v1/:app/clips` with a `video` part) that names a `vod_id` is now capped by that VOD, like a clip cut
+  from it: a private VOD's clip is private and an unlisted one's at most unlisted, also when it asks for `public` or
+  for nothing. The VOD is read right before the clip is saved, so one made private during the remux counts. A
+  `vod_id` that names no VOD of this app, or someone else's private VOD for a call acting for a user, answers 404
+  `VOD not found` and keeps no row or file. Without a `vod_id` nothing changes. Clips stored before this keep their
+  visibility.
+- **A live frame only of a public recording (2026-12-24, audit).** `/live/:sel/frame.jpg` now serves a picture only
+  while the slot's newest in-progress recording is public (`is_public = 1` and visibility `public`; a row without a
+  visibility goes by `is_public`). A private or unlisted one answers like an idle slot: 404 and the offline card, as
+  the DVR route and the dev-data slot lookup already do. A recording made private while its frame is being cut, or
+  while a cut frame is still in the 5 s cache, gets no frame either, and a failed visibility check answers 503, never
+  the frame.
+- **Each user's identical file upload is their own (2026-12-24).** Two users of one app who uploaded the same bytes
+  under the same file name shared one file: the second got the first one's row back (`deduplicated: true`), could not
+  delete it, and lost it when the first user deleted theirs. A file uploaded for a user now has a tag of the app and
+  the user in its key (`<sha256[0:12]>-<owner tag>-<name>`), so each user gets their own row and `/f/<key>`; the same
+  user's repeat upload, also two at once, still answers `deduplicated: true` with their one file. A file stored before
+  this keeps its key and is found again by its own owner only; another owner's file under a key answers **409**, never
+  as the caller's.
+- **A slow frame strip can answer the frames it finished (2026-12-24, plan 326, off by default).** With
+  `MEDIA_FRAMES_STRIP_PENDING=1`, `GET /v1/frames/:id/strip` that runs out of its work budget answers `202` with
+  `Retry-After` instead of `503`. The body is still `media.frames-strip-result@1`: the finished frames as a `ready`
+  strip whose `to_ms` stops at the first sample not built yet, or a status-only `pending` strip when none finished
+  or the strip was still queued. The cold rebuild now stops a little before the deadline, so there is time to
+  recheck access, source and recording state before answering; access lost meanwhile is still 404. A retry reuses
+  the finished frames. Failed work stays 503, and the MCP strip tool is unchanged.
+- **The frame MCP tools say a frame is still being built (2026-12-24, plan 326).** When the frame service answers that
+  a frame is pending (202 `frames.pending`: the build goes on and a retry joins it), `media.frame.at`, `.strip` and
+  `.search` now say "The frame is still being built; try again shortly" instead of "Frame data is unavailable". The
+  owner is checked again first, so access withdrawn during the build still answers "Broadcast not found". Failed work
+  keeps its old message. The tools do not ask for pending answers yet, so nothing changes in production.
+- **No black card when the video has a picture (2026-12-24, the owner: clip 604 on openvibe.live/clips was pure
+  black, while 16.6–18.4 s of it showed the scene).** When the frame the picture job picks is nearly black (mean under
+  about 2 %), it now tries 16 moments spread over the item's whole length (a virtual clip's own window in its VOD) and
+  keeps the brightest. A clip took one frame at 0.5 s before, so it never tried another. A video black all the way keeps
+  its frame and is marked `picture_dark: true` in the VOD and clip answers (migration `0054`; older rows read false). A
+  dark night scene is not searched or marked, and a recording still live is never searched. A one-time pass
+  (`MEDIA_THUMBNAIL_DARK_REDO`, off by default) redoes the black pictures of the last 30 days, one job at a time, each
+  item once, then stops. A made picture is written only while the row still names the picture it replaces, so one the
+  owner uploads during the search, or before a queued redo runs, stays; and `picture_dark` is said only while the
+  picture is still the judged black frame (a picture the previous release writes does not clear the mark). Among the first seek points the brightest frame that
+  decoded is kept, not the first (a night frame at 6 s of a black 24 s VOD was dropped for the black 3 s one); the redo
+  is not done while another job has one of its items (that job may fail); and a jobs API call that names the item by
+  `params` alone is checked against the item's own object, so a user cannot replace another user's card.
+- **What is read from the paid store, by purpose (2026-12-23).** B2's daily download cap was reached on 12-23 and
+  nobody could say from what: only reads through the shield were logged. Media now counts every read it makes of B2
+  itself, by the bytes that came through the read's stream as they arrive, per UTC day and purpose
+  (`media_b2_read_days`, migration `0052`): moves between stores, restores to the disk for a rebuild or a clip, copy
+  checks, the shield's cache refresh, S3 reads and copies Media fetches to pass on, packed playback read through Media,
+  packing, previews and the R2 eviction drill (which waits for both of its copy checks, writes its counts before it
+  exits, and keeps them in `<dataDir>/b2-reads/` when that write fails, for the service to add once: migration `0053`). `GET
+  /api/v1/:app/admin/storage/b2-reads` and `/me/ops` show today against the cap (`b2DailyReadCapGb`, 200 GB), by
+  purpose, and the last 14 days. Viewers and crawlers through the shield and presigned reads by ffmpeg are not counted
+  yet, and the page says so. Nothing pauses yet.
+- **What each store costs a month (2026-12-23, the owner: use our own disk before paying a store).** `/me/ops`
+  (Tiering) and `GET /api/v1/:app/admin/storage/tiers` (`storeCosts`, service-wide) show each store's storage bill for
+  the copies the database records (our server, R2, B2), the total, and what every item would cost in one store only
+  (each item once). The prices are one table in `media.cost_tiers` with the day each was read and its page
+  (`sources`); `/admin/storage/buckets` carries the same table as `costs.prices`. A size that is not known shows
+  "unknown", never $0: an item's size of 0 is the placeholder a remote-only clip is born with, so until verification
+  measures its copy the store and the one-store totals say "unknown" and how many copies or items are not measured yet,
+  and a measured copy's size counts for its store and its item. `/admin/storage/buckets` no longer sums only the
+  buckets it could scan: when a scan fails, `costs.totalStorageMonthly` is null and `costs.unknown` names the bucket.
+  Prices are unchanged; R2's page says Standard storage goes to $0.0185/GB-month on 2027-03-15.
+- **S3 conditional writes (2026-12-23).** `PutObject`, `CompleteMultipartUpload` and the `CopyObject` target now honour
+  `If-None-Match: *` (write only a new key) and `If-Match: <etag>` (write only over that object), as S3 does: 412
+  `PreconditionFailed`, or 404 `NoSuchKey` for `If-Match` on a missing key. The check is made in the one commit path
+  after the tenant's quota lock, and the key's current object is now read after that lock too. So of two writers
+  racing on one ETag only one commits; before, the second could pass a stale read and end in a 500. A delete that
+  lands between that read and the write (deletes do not take the lock) makes an `If-Match` write `NoSuchKey`, not a new
+  object over the deleted one. A refused Complete keeps its upload. Nothing changes for a write without these headers.
+- **A recording or clip that becomes private takes its pictures with it (2026-12-23, the owner's card).** `/t/<name>`
+  of a thumbnail or hover preview answered anyone who had saved the address, and Cloudflare kept a public copy for a
+  week (1,031 files were renamed by hand on 12-23). A change to private (a VOD's or clip's `PUT`, so Live's single and
+  bulk changes, a recording's other parts, the share sheet and the retire script) now gives `thumbnail_url`,
+  `preview_url` and `preview_webm_url` new random names (a hard link, the row only while it is still private and still
+  names the old files, then the old file unlinked) and purges the old `/t/` and `/p/` addresses and their `?w=&fmt=`
+  variants at Cloudflare (`MEDIA_CLOUDFLARE_PURGE_TOKEN`, `MEDIA_CLOUDFLARE_ZONE_ID`; unset = no purge). The old names
+  are written down first (`media_picture_purges`), and a purge Cloudflare does not confirm (a 5xx, a timeout, a 200
+  that is not a success, a restart) is sent again every 5 minutes, backing off to 6 hours, until it is confirmed or the
+  old copy's 7-day max-age has run out at the edge. A missing file keeps its column and never fails the change. `/t/` of a private item's picture answers only its owning app,
+  its owner or staff signed in to Media, its share list or the signed URL its own API answer and watch page carry,
+  always `private, no-store`; anybody else gets a 404, and a lookup that fails answers 503, never the file.
+
+- **A recording is rebuilt for seeking before it goes to B2, and a rebuild that fails is not tried every hour
+  (2026-12-23).** Five fragmented recordings were moved to B2, fetched back, rebuilt and uploaded again (29.6 GB each
+  way), and 7263, 7260 and 6436 were fetched and rebuilt four or five times that day with the same result, because
+  the outcome lived in memory and each restart forgot it. Now the tier move checks a local MP4's layout first and
+  rebuilds a fragmented one there (not while something records: without disk pressure it waits; under pressure, or
+  critical, it goes up as it is). A rebuild that does not check out is kept on the row for that file version
+  (migration `0051`): two tries, then the recording is left as it is and listed on `/me/ops` under "Not rebuilt for
+  seeking". The check now measures the rebuilt copy against its source, stream by stream; it compared one container
+  length with the row's, and refused those three as "141 s for 148 s" while their sound ends 5 to 7 s before the
+  picture. A tier move and the rebuild never work on one file at once. Only a real verdict counts as a try: a rebuild
+  killed at its time budget or by a restart, or one whose probe timed out, is asked again later, and a recording
+  deleted while it is rebuilt is not brought back by the rebuilt copy.
+
+- **An enrichment backfill that puts live and new videos first (2026-12-23, off).** `MEDIA_ENRICH_BACKFILL_MIN`
+  (default `0`, never) runs `server/jobs/enrich-backfill.js`: it queues seek sprites (`object.sprite`) for ready videos
+  that have none, a stream that just ended first, then new objects, then older ones, newest first, at most
+  `MEDIA_ENRICH_BACKFILL_BATCH` (4) at a time. Each object gets one job ever, so running it twice queues nothing.
+  The worker takes an older object's job only when no other job of its lane is due, so a backlog never delays new
+  work. Audio (also an audio-only recording or clip kept as webm), virtual clips, held, deleted and developer-project
+  objects are skipped, and so is an object whose sprite job already waits. A stream counts as just ended from its end,
+  not its start. A job whose object was held or got its sprite after it was queued ends skipped when it runs. These
+  jobs do not count against a tenant's 50 active jobs, so they never get the tenant's own work refused.
+
+- **Recordings cost less to send (2026-12-23).** The paid store hit its daily download cap and refused every read until
+  midnight UTC. The cache on our own disk grows from 5 GB to 60 GB (it gives way below 40 GB free) and keeps a slice
+  30 days; a download goes through it like playback; replacing a file refreshes only the slices the cache holds, not
+  the whole file. A public recording read from B2 moves to R2, where downloads are free, and a private one leaves R2.
+  Each crawler gets a daily share of B2 (`MEDIA_CRAWLER_DAILY_GB` 10, all together `MEDIA_CRAWLERS_DAILY_GB` 40) and a
+  429 with the time to come back past it; pages, pictures, files on our disk and in R2 have no share.
+- **A list keeps one order (2026-12-23).** Clips made in the same second changed places between two pages: one was shown
+  twice and another left out. Every vod, clip and asset list ends in the id.
+- **A recording's repair copy stays until it is proven unneeded (2026-12-23).** A WebM recording's lossless
+  `.master.mkv` was removed by finalize even when its length could not be measured, the decode check could not run,
+  the merge failed or the recording was under a hold. The health job removed it after any clean probe, without
+  comparing lengths, and the master sweep removed the master of a healthy VOD, or of a removed VOD that was still
+  held, and did the same when it could not read the VOD rows at all. All three now ask one rule
+  (`server/vod/master-retention.js`): a measured master, a served file as long (8 s slack), a passed decode, no
+  finalize issue, no hold or broadcast-part protection. Otherwise the master stays and the log says why. The health
+  job's clean scan only probes, so it decodes the served file's opening seconds itself before it reclaims a master (an
+  offloaded file cannot be decoded here and keeps it). The sweep only takes masters of removed, unheld VODs.
+- **A review queue for Network's review inbox (2026-12-22).** Images held by the unsafe-image review had no list a
+  person could read, so Network's review inbox could not show them beside the publications. `GET
+  /api/v1/review-queue` answers the pending and hidden images, oldest first, to staff holding
+  `staff.content.moderate`: ids, tenant, type, state and the reason in words, never the image, a URL, a file name or
+  the owner. It is read-only: Vision's operator route still decides. Quarantines stay with Vision's operator report.
+- **A recording whose chunk segment did not merge is retried, not published short (2026-12-22).** Finalize noted
+  `merge_failed` and still made the recording ready from the base file alone, so the tail was missing and no retry ran.
+  Now it stays `needs_review` and hidden at the duration measured from what merged (never the wall clock), the
+  segments stay on the disk, and `vod.finalize` merges again with backoff; once the merge works the recording is ready
+  at its full measured length and the quarantine lifts. An empty base file with a segment still waiting is no longer
+  deleted as zero-byte, and its segment becomes the recording (ffmpeg's concat cannot open an empty first file, so
+  that merge failed on every retry). A recording waiting for its merge is not offloaded by the storage sweep, and a
+  finalize never deletes a row whose recording is in B2/R2 (the retry used to delete an offloaded one as "no media").
+  A chunk that arrives after the recording was finished no longer ends the retry: it waits while the late upload is
+  written, then settles the recording. A segment that merges on finalize's second try is no longer flagged.
+- **`/api/ready` asks the store it was given (2026-12-22).** The `db` check always went through the database module
+  (`db.getDb().ready()`), so readiness built with the app's own openvibe-sdk/db handle (PGlite or PostgreSQL) failed
+  `db` with "db.getDb is not a function" and answered 503 while the store worked. It now takes the store the caller
+  supplies, the module or the handle, runs that store's `ready()` (or a real round trip when it has none), counts the
+  tenants on it, and the gauges and the protected-session count read the same store. A broken store still fails `db`
+  by name. `test/ready-store.test.js`.
+- **A slow frame can answer "pending" (2026-12-22, off by default).** A cold single-frame rebuild that ran past its
+  deadline answered 503, so a client could not tell work still going from work that failed. With
+  `MEDIA_FRAMES_PENDING_AFTER_MS` above 0, `GET /v1/frames/:id` and `/image` wait at most that long, then answer 202
+  `frames.pending` with `Retry-After` and no frame URL while the rebuild goes on; a retry joins the same build and the
+  next read after it is a normal 200, or the build's error if it failed. Missing or denied objects stay 404, also when
+  access ends during the wait. This wait covers only the single-frame routes: strips keep their own budget (pending
+  only under `MEDIA_FRAMES_STRIP_PENDING`), and search and the MCP frame tools wait as before.
+  Docs: `docs/on-demand-frames.md`.
 - **MPEG-TS (JSMPEG) streams can be recorded (2026-12-22).** A JSMPEG stream had no VOD, no clips and no transcript,
   because Media had no MPEG-TS ingest. `POST /api/v1/:app/vods/:id/ingest/mpegts { url, audio_url? }` answers 202 like
   `/ingest/rtmp`. Media GETs the allow-listed `http://` source itself (`MEDIA_MPEGTS_PULL_ALLOW`, default

@@ -7,6 +7,8 @@
  * "scheduled verification"):
  *
  *   - it is in the no-good-copy report (listNoGoodCopy: ready, not virtual, no present/pending copy);
+ *   - no copy is present or pending at all: a stale copy (older bytes, see copy-report.js) is no good copy, but it
+ *     may be the last bytes of the item, so it is refused here, not retired;
  *   - it is not public (a native public object, or a v1 row that is public, is refused); a legacy VOD/clip object
  *     counts as not public when its v1 row is not public (is_public 0, even if visibility still says public — the
  *     health quarantine's shape), even when its media_objects envelope still says public;
@@ -88,6 +90,9 @@ async function assess(id, { q = null } = {}) {
     if (size >= MAX_BYTES) return { ok: false, id, obj, reason: `${humanBytes(size)} is not under 1 MiB` };
     if (await model.isHeld(obj.id)) return { ok: false, id, obj, reason: 'it is under a retention hold' };
     if (refs.files.length) return { ok: false, id, obj, reason: `its files/${refs.files[0].key} row is served publicly by /f/:key` };
+    const locations = await model.listLocations(obj.id);
+    const kept = locations.find((l) => ['present', 'pending'].includes(l.state));
+    if (kept) return { ok: false, id, obj, reason: `its ${kept.provider} copy is stale but still holds older bytes` };
 
     return {
         ok: true, id, obj, size,
@@ -95,7 +100,7 @@ async function assess(id, { q = null } = {}) {
             ...refs.vods.map((r) => ({ table: 'vods', id: r.id })),
             ...refs.clips.map((r) => ({ table: 'clips', id: r.id })),
         ],
-        locations: await model.listLocations(obj.id),
+        locations,
     };
 }
 
@@ -126,6 +131,11 @@ async function retire(plans) {
             await model.softDelete(plan.obj, { by: BY });
         }
     });
+    // The hidden rows' pictures get new names and the old addresses leave Cloudflare's cache (private-pictures.js).
+    for (const row of plans.flatMap((p) => p.rows)) {
+        if (row.table !== 'vods' && row.table !== 'clips') continue;
+        await require('../thumbnails/private-pictures').rename(row.table === 'vods' ? 'vod' : 'clip', row.id).catch((err) => console.warn('[Retire] pictures not renamed:', err.message));
+    }
     return await Promise.all(plans.map(async (plan) => {
         const obj = await model.getObject(plan.obj.id);
         const md = model.parseJson(obj.metadata, {});

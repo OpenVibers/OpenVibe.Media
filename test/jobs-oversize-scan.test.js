@@ -187,6 +187,17 @@ const path = require('path');
     assert.ok(oversize.planFor({ kind: 'file', mime_type: 'application/pdf', size_bytes: 3 * MB }, MB).type === null);
     console.log('✅ no loaded policy: the scan fails instead of proposing on default bounds');
 
+    // ── 11. A length is believed as the invariant scan believes it: over a year is unknown, so a remux measures it ──
+    const declared = (d) => oversize.planFor({ kind: 'vod', mime_type: 'video/mp4', size_bytes: 3 * MB, metadata: JSON.stringify({ duration_seconds: d }) }, MB, {}, MB);
+    for (const d of ['1e300', 1e300, invariantScan.MAX_DECLARED_SECONDS + 1]) {
+        assert.strictEqual(declared(d).type, 'object.remux', `declared ${d}: ${JSON.stringify(declared(d))}`);
+        assert.strictEqual(oversize.declaredDuration(d), invariantScan.declaredDuration(d));
+    }
+    const year = declared(invariantScan.MAX_DECLARED_SECONDS);
+    assert.strictEqual(year.type, 'object.split');
+    assert.ok(Number.isSafeInteger(year.params.segment_seconds) && year.params.parts === 3, JSON.stringify(year));
+    console.log('✅ a declared length over a year gets a remux, never a split with segments no job can write');
+
     await db.close();
     fs.rmSync(tmp, { recursive: true, force: true });
     console.log('All oversize scan tests passed.');

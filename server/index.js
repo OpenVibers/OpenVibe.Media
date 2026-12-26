@@ -57,6 +57,9 @@ const ready = (async () => {
     // Demand rollups (F2.4, placement/demand.js): reads per object × region × 5-minute bucket on the same handle.
     require('./placement/demand').useValkey(valkey);
     if (!drill.enabled) await require('./revocations').load();
+    // A restore drill's copy may predate sounds: which of its objects are renders is read once, before it serves
+    // (derive.isSoundRender cannot wait for it; sounds/schema.js).
+    else await require('./sounds/schema').schema();
     await require('./vod/tier-config').init(require('./vod/vod-storage').DEFAULTS);
     await require('./objects/tier-policy').init();
     await require('./placement/cost-tiers').init();
@@ -121,6 +124,9 @@ const ready = (async () => {
     // carry their own parsers and service-token guards.
     const s3 = require('./s3/routes');
     app.use((req, res, next) => (s3.isS3Host(req) ? s3(req, res, next) : next()));
+    // Public streaming capability discovery (Streaming Core order step 8): anonymous metadata before the
+    // credentialed API and page routes; HLS/transcode follow Media's runtime flags.
+    require('./streaming-capabilities').mountPublicCapabilities(app, { config, contracts: require('openvibe-contracts') });
     app.use('/internal/zones', require('./s3/admin-routes').internalRouter());
     app.use('/api/v1/projects/:project/access-keys', require('./s3/admin-routes').keysRouter());
     app.use(express.json({ limit: '2mb' }));
@@ -180,6 +186,8 @@ const ready = (async () => {
         const retire = require('./objects/legacy-paste-retire');
         app.post(retire.PATH, require('./service-guard').guard(retire.CAPABILITY), ...retire.handlers());
     }
+    // ── Internal: trusted Chat ownership for view refs (OpenVibe.Chat only; see server/views/chat-ownership.js). ──
+    app.use('/internal/views/chat-ownership', express.json({ limit: '4mb' }), require('./views/chat-ownership'));
     // ── The owner's Setup reads every service's settings here (Network's /admin/setup and its guide), with a Network
     // service token for media.config.manage (2026-11-13: Media had no such route, so the guide said "OpenVibe.Media did
     // not answer"). Media's settings are its two storage policies (media.storage_tier, media.object_tier); it asks the
@@ -218,15 +226,7 @@ const ready = (async () => {
     app.options(['/api/v1/:app/*', '/api/v2/:app/*'], async (req, res, next) => {
         if (FRAME_SEARCH_OPTIONS.test(req.path) || isFrameReadPreflight(req.path, req.get('Access-Control-Request-Method'))
             || isTimelinePreflight(req.path, req.get('Access-Control-Request-Method'))) return next();
-        const origin = req.headers.origin;
-        const appRow = await db.getApp(String(req.params.app || ''));
-        if (origin && appRow && db.appAllowedOrigins(appRow).includes(origin)) {
-            res.set('Access-Control-Allow-Origin', origin);
-            res.set('Vary', 'Origin');
-            res.set('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Upload-Token, X-Content-SHA256, Idempotency-Key, If-Match, traceparent, X-OpenVibe-Request-Id');
-            res.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-        }
-        res.sendStatus(204);
+        await auth.tenantPreflight(req, res);
     });
 
     // ── Routes ───────────────────────────────────────────────────
@@ -291,6 +291,9 @@ const ready = (async () => {
     const me = require('./me/routes').createMeRoutes({ auth: userAuthClient });
     app.use('/api/v2/me', me.api);
     app.use('/me', me.pages);
+    // The images the unsafe-image review holds for a person (server/objects/review-queue.js), for Network's review
+    // inbox: staff.content.moderate, read-only. Ahead of /api/v1/:app/… so "review-queue" is never a tenant.
+    app.use('/api/v1/review-queue', require('./objects/review-queue').router({ auth: userAuthClient }));
     // The authority resource index (ADR-048 §3, plan T13 step 8; capability media.resource.read): the resources
     // Media owns — its media objects — as common.resource-summary@1, for OpenVibe.Services to fan out and merge.
     // Loopback and a Network service token, like the other first-party routes (server/service-guard.js); mounted
@@ -350,6 +353,8 @@ const ready = (async () => {
     // first and hover previews keep working.
     const frameService = require('./frames/service').createFrameService();
     app.use(require('./frames/routes').createRoutes({ service: frameService, enabled: !drill.enabled }));
+    // Sound peaks (media.sound-peaks@1) under the frames' access rules; off unless MEDIA_SOUND_PEAKS=1.
+    app.use(require('./sounds/peaks-routes').createRoutes({ service: require('./sounds/peaks').createPeaksService({ frames: frameService }) }));
     const timeline = require('./timelines/runtime').createRuntime({
         config, recorder: require('./vod/recorder'),
         enabled: !drill.enabled && process.env.MEDIA_TIMELINE_ENABLED === '1',
@@ -420,8 +425,10 @@ const ready = (async () => {
     app.use('/api/v1/:app/admin/storage', require('./admin/routes'));
     app.use('/api/v2/:app/objects', require('./objects/routes'));   // canonical object API (docs/object-model.md)
     app.use('/api/v2/:app/jobs', require('./jobs/routes'));         // media jobs: thumbnails, split/remux, invariant scans
+    app.use('/api/v2/:app/sounds', require('./sounds/routes'));     // sounds: recipes over moments, rendered and cached (docs/sounds.md)
     app.use('/api/v2/:app/namespaces', require('./objects/namespace-routes'));   // a tenant's namespaces: policy, quotas, usage
     app.use('/o', require('./objects/routes').publicRouter);        // object bytes (public, or signed)
+    app.use(require('./sounds/routes').publicRouter);                // /s/:snd/audio: the playback render, access rechecked
     // The agent layer (openvibe-shared/agent-layer): /.well-known/agent.json, and the Markdown twins of the public
     // pages (the media index and a watch page). Entered only for the manifest and a twin request — a `.md` path,
     // ?format=markdown or an explicit text/markdown preference — because the layer renders every page signed out, and a
@@ -503,12 +510,23 @@ const ready = (async () => {
         // minute, and every closed hour sent as media.usage.recorded (server/s3/usage.js).
         const s3usage = require('./s3/usage');
         every(30 * 1000, async () => { try { await s3usage.flush(); } catch (err) { console.warn('[S3] usage flush:', err.message); } });
+        // Bytes read out of B2 by purpose, against its daily cap (server/placement/b2-reads.js; the admin storage page),
+        // and what a script kept on disk because its own last write failed (scripts/r2-eviction-drill.js).
+        every(30 * 1000, async () => { try { await require('./placement/b2-reads').flush({ spooled: true }); } catch (err) { console.warn('[B2] read counts flush:', err.message); } });
         every(60 * 1000, async () => { try { await s3usage.sample(); } catch (err) { console.warn('[S3] usage sample:', err.message); } });
         every(5 * 60 * 1000, async () => {
             try { const n = await s3usage.emit(); if (n) console.log(`[S3] ${n} usage rollup(s) sent`); } catch (err) { console.warn('[S3] usage rollups:', err.message); }
             try { await s3usage.prune(); } catch (err) { console.warn('[S3] usage prune:', err.message); }
         });
         every(60 * 60 * 1000, () => thumbService.cleanupOldThumbnails());  // stale live thumbs
+        // A private item's old picture addresses whose Cloudflare purge has not been confirmed: sent again until it is
+        // (server/thumbnails/private-pictures.js; nothing is written down while the purge is not configured).
+        every(5 * 60 * 1000, async () => {
+            try {
+                const r = await require('./thumbnails/private-pictures').sweepPurges();
+                if (r.sent || r.failed || r.expired) console.log(`[Pictures] purge retry: ${r.sent} sent, ${r.failed} still failing, ${r.expired} past the edge's max-age`);
+            } catch (err) { console.warn('[Pictures] purge retry:', err.message); }
+        });
         // On-demand frames of deleted or missing objects: their cached files, variants and retained index are erased.
         // One sweep at a time; an object whose removal failed keeps its folder and is retried by the next sweep.
         every(10 * 60 * 1000, async () => {
@@ -521,6 +539,8 @@ const ready = (async () => {
         // Object model: purge native objects whose soft-delete retention has passed (held ones are kept).
         every(60 * 60 * 1000, async () => {
             try { const n = await require('./objects/model').purgeExpired(); if (n) console.log(`[Objects] Purged ${n} expired deleted object(s)`); } catch (err) { console.warn('[Objects] purge:', err.message); }
+            // A deleted account's media that a retention hold kept: erased once the hold is released (server/account-data.js).
+            try { const r = await require('./account-data').eraseReleased(); if (r.erased) console.log(`[AccountData] Erased ${r.erased} item(s) of deleted accounts after their hold, ${r.still_held} still held`); } catch (err) { console.warn('[AccountData] after-hold sweep:', err.message); }
             // A projected object (a deleted clip's/VOD's) whose durable timeline delete failed keeps its rows; retry them.
             try { const r = await require('./objects/timeline').sweepPendingRemovals(); if (r.objects) console.log(`[Objects] Timeline retry: ${r.removed} row(s) of ${r.objects} gone object(s) removed, ${r.pending} still pending`); } catch (err) { console.warn('[Objects] timeline retry:', err.message); }
             try {
@@ -597,6 +617,11 @@ const ready = (async () => {
         require('./watch-ids').backfillAll({ log: console })
             .then((r) => console.log(`[WatchId] backfill done: ${r.filled} row(s) filled, ${r.remaining} left without an id`))
             .catch((err) => console.warn('[WatchId] backfill stopped:', err.message));
+        // Clips cut in recording time before #890 were saved public over a private recording: once, each is brought
+        // down to its recording's visibility (vod/recording-clip-caps.js); a failure leaves it for the next boot.
+        require('./vod/recording-clip-caps').sweep({ sharing: app.locals.sharing, log: console })
+            .then((r) => { if (!r.skipped) console.log(`[Clips] recording clips: ${r.capped} of ${r.checked} capped at their recording's visibility${r.failed ? `, ${r.failed} left for the next boot` : ''}`); })
+            .catch((err) => console.warn('[Clips] recording clip sweep stopped (tried again at the next boot):', err.message));
     });
 
     // A drill whose port is taken stops instead of running unready.
@@ -637,8 +662,12 @@ const ready = (async () => {
             () => { const v = require('./actor-limits').valkey(); if (v) v.close().catch(() => {}); },
             () => { for (const t of timers) clearInterval(t); },
             () => require('./s3/usage').flush().catch((err) => console.warn('[S3] usage flush at stop:', err.message)),
+            () => require('./placement/b2-reads').flush().catch((err) => console.warn('[B2] read counts flush at stop:', err.message)),
         ],
-        close: [async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); }, () => db.close()],
+        // The origin reads GET /o/:id buffered (objects/origin-reads.js) are written after the drain, so the reads the
+        // drain served count too, and before the database closes.
+        close: [async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); },
+            () => require('./objects/origin-reads').flush(), () => db.close()],
         deadlineMs: 70000,
         deadlineExitCode: 0,
     });

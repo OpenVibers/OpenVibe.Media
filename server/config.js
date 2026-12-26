@@ -19,6 +19,12 @@ const config = {
     host: process.env.HOST || '0.0.0.0',
     nodeEnv: process.env.NODE_ENV || 'development',
     publicUrl: (process.env.MEDIA_PUBLIC_URL || 'https://openvibe.media').replace(/\/$/, ''),
+    // A recording or clip made private: its old picture addresses are purged from Cloudflare's cache
+    // (server/thumbnails/private-pictures.js). A Cache Purge-only token and openvibe.media's zone id; unset = off.
+    cloudflare: {
+        purgeToken: process.env.MEDIA_CLOUDFLARE_PURGE_TOKEN || '',
+        zoneId: process.env.MEDIA_CLOUDFLARE_ZONE_ID || '',
+    },
 
     // PostgreSQL (ADR-035): DATABASE_URL serves (PgBouncer), DATABASE_DIRECT_URL migrates (owner). Without them,
     // development uses an embedded PGlite database in data/pglite (MEDIA_PGLITE_DIR overrides it).
@@ -111,6 +117,16 @@ const config = {
         maxChildNamespaces: Math.max(0, intEnv('MEDIA_NAMESPACE_MAX_CHILDREN', 100)),   // children per tenant
     },
 
+    // On-demand frames (server/frames/service.js, docs/on-demand-frames.md): with MEDIA_FRAMES_STRIP_PENDING=1 a strip
+    // that runs out of its work budget answers 202 with the frames it finished (or a status-only pending strip)
+    // instead of 503. Off (the default) keeps the 503. With MEDIA_FRAMES_PENDING_AFTER_MS > 0 a single-frame read
+    // waits at most that long; a rebuild still running then answers 202 frames.pending with Retry-After while the
+    // work goes on. 0 (the default) keeps waiting for the whole work deadline.
+    frames: {
+        stripPending: process.env.MEDIA_FRAMES_STRIP_PENDING === '1',
+        pendingAfterMs: Math.max(0, intEnv('MEDIA_FRAMES_PENDING_AFTER_MS', 0)),
+    },
+
     // Per-actor limits at the capability boundaries (server/actor-limits.js, roadmap WS-R task 4): what a
     // read route allows each caller. Uploads, deletes and jobs set tighter numbers where they are mounted.
     limits: {
@@ -151,13 +167,15 @@ const config = {
         finalizeConcurrency: Math.max(1, intEnv('MEDIA_JOBS_FINALIZE_CONCURRENCY', 1)),   // vod.finalize retries
         clipsConcurrency: Math.max(1, intEnv('MEDIA_JOBS_CLIPS_CONCURRENCY', 2)),   // clip.cut (runs while recording)
         playbackConcurrency: Math.max(1, intEnv('MEDIA_JOBS_PLAYBACK_CONCURRENCY', 1)),   // attachment.playback (the composer's web copy)
+        soundConcurrency: Math.max(1, intEnv('MEDIA_JOBS_SOUND_CONCURRENCY', 1)),   // sound.render (runs while recording)
         // Heavy jobs wait while a recording is running (as the health job does), unless this is on.
         heavyWhileRecording: ['1', 'true', 'on'].includes(String(process.env.MEDIA_JOBS_HEAVY_WHILE_RECORDING || '').toLowerCase()),
         // … but no longer than this many minutes each (0 = as long as recordings run). Somebody streams nearly all day, so
         // new recordings had no timeline for hours, and at the per-tenant cap the next requests were refused.
         heavyMaxWaitMin: Math.max(0, intEnv('MEDIA_JOBS_HEAVY_MAX_WAIT_MIN', 60)),
         // Ask the host before batch work (server/jobs/headroom.js): e.g. `ovhost headroom --json`. Empty (default) = never
-        // ask, batch work runs as before. On, the heavy lane and the tiering sweep's R2 promotions wait while it says defer.
+        // ask, batch work runs as before. On, the heavy lane, the tiering sweep's R2 promotions and routine VOD offloads
+        // to B2 wait while it says defer; when it says storage offload, finished recordings move to B2 after a few hours.
         headroomCmd: String(process.env.MEDIA_HEADROOM_CMD || '').trim(),
         headroomCacheS: Math.max(10, intEnv('MEDIA_HEADROOM_CACHE_S', 60)),
         leaseS: Math.max(30, intEnv('MEDIA_JOBS_LEASE_S', 120)),
@@ -168,10 +186,19 @@ const config = {
         // picture is missing or gone, so the home's replay rows stop showing a grey 1×1.
         thumbnailBackfillMin: intEnv('MEDIA_THUMBNAIL_BACKFILL_MIN', 2),
         thumbnailBackfillBatch: Math.max(1, Math.min(20, intEnv('MEDIA_THUMBNAIL_BACKFILL_BATCH', 10))),
+        // The one-time redo of black pictures of the last 30 days (server/jobs/thumbnail.js sweepDarkRedo), one job at a
+        // time on the backfill's clock. Off by default.
+        thumbnailDarkRedo: ['1', 'true', 'on'].includes(String(process.env.MEDIA_THUMBNAIL_DARK_REDO || '').toLowerCase()),
         // The hover-preview backfill (server/jobs/preview.js sweepMissing): a small batch this often (minutes; 0 =
         // never), newest items first. Each is a 6 s 320 px encode in the light lane.
         previewBackfillMin: intEnv('MEDIA_PREVIEW_BACKFILL_MIN', 5),
         previewBackfillBatch: Math.max(1, Math.min(10, intEnv('MEDIA_PREVIEW_BACKFILL_BATCH', 2))),
+        // The media enrichment backfill (server/jobs/enrich-backfill.js): seek sprites for ready videos, live then new
+        // then older ones, this often (minutes; 0 = never, the default). At most BATCH of its jobs queued or running at
+        // a time; NEW_HOURS is how recent an object must be to go before the backfill.
+        enrichBackfillMin: Math.max(0, intEnv('MEDIA_ENRICH_BACKFILL_MIN', 0)),
+        enrichBackfillBatch: Math.max(1, Math.min(20, intEnv('MEDIA_ENRICH_BACKFILL_BATCH', 4))),
+        enrichNewHours: Math.max(1, intEnv('MEDIA_ENRICH_NEW_HOURS', 24)),
         retentionDays: intEnv('MEDIA_JOBS_RETENTION_DAYS', 30),     // finished thumbnail jobs are pruned after this
     },
 

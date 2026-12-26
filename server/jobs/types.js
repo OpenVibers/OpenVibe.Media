@@ -20,6 +20,7 @@
  *   storage.orphans.scan   light   the storage orphan report, service-wide (report only; never deletes)
  *   storage.move.cleanup   light   the alert for placement moves whose delete keeps failing (3+ failed decisions), service-wide
  *   attachment.playback    playback the web copy of a video attachment no browser can play (the composer's video)
+ *   sound.render           sound   a sound recipe (cut, join, fade, loudness) rendered to one audio format (server/sounds/, docs/sounds.md)
  */
 'use strict';
 
@@ -47,5 +48,6 @@ queue.register('storage.orphans.scan', require('./storage-orphans').spec);
 queue.register('storage.move.cleanup', require('./move-cleanup').spec);
 queue.register('storage.recordings.cleanup', require('./recording-cleanup').spec);
 queue.register('attachment.playback', require('./attachment-playback').spec);
+queue.register('sound.render', require('./sound-render').spec);
 
 module.exports = { names: () => queue.typeNames() };

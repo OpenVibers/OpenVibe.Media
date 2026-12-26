@@ -41,6 +41,7 @@ function isFinalizing(vodId) {
 // `hls` selects the playlist fields: undefined = discover
 // them for this row (a single-item read), false = omit them (an event payload must never carry a signed
 // URL into the outbox), an object = the answer the list route already batched (objects/hls.discoveryMany).
+const pictureUrl = (...a) => require('../thumbnails/private-pictures').pictureUrl(...a);
 async function vodPublic(vod, { readiness = false, revision = false, hls, counts = false, realFor = null } = {}) {
     if (!vod) return null;
     // The distinct-visitor count (how many different people looked) is the creator's number as much as the real
@@ -73,12 +74,16 @@ async function vodPublic(vod, { readiness = false, revision = false, hls, counts
         // Absolute URLs — consumers on other origins (app SPAs) render these
         // directly; relative paths resolved against the app's origin and broke.
         playback_url: `${config.publicUrl}/v/${vod.id}`,
-        thumbnail_url: _absUrl(vod.thumbnail_url),
+        // A private row's pictures are signed for the item's own answer (its route refuses strangers), never an event's.
+        thumbnail_url: pictureUrl('vod', vod, _absUrl(vod.thumbnail_url), { hls }),
         // The hover preview (preview.make): 6 s muted MP4, with the WebM of the same moment beside it. Null until made.
-        preview_url: _absUrl(require('../thumbnails/preview-service').normalizePreviewUrl(vod.preview_url)),
-        preview_webm_url: _absUrl(require('../thumbnails/preview-service').normalizePreviewUrl(vod.preview_webm_url)),
+        preview_url: pictureUrl('vod', vod, _absUrl(require('../thumbnails/preview-service').normalizePreviewUrl(vod.preview_url)), { hls }),
+        preview_webm_url: pictureUrl('vod', vod, _absUrl(require('../thumbnails/preview-service').normalizePreviewUrl(vod.preview_webm_url)), { hls }),
         // No picture in the source (an audio-only browser broadcast, Media#240): one probe at finalize says so once.
         audio_only: !!vod.audio_only,
+        // The video is black all the way (its picture job looked over the whole length): the card can say so. Only
+        // while the picture is still that judged frame (thumbnail-service pictureDark).
+        picture_dark: require('../thumbnails/thumbnail-service').pictureDark(vod),
         storage_provider: vod.storage_provider || 'local',
         visibility: vod.visibility || 'public',
         // The share.v1 audience, when the caller looked it up: `people` has no visibility column of its own
@@ -260,7 +265,7 @@ async function _queueRetry(vodId, reason, opts = {}) {
 
 // Health issues finalize itself records when it cannot settle a recording. A later successful
 // finalize (the vod.finalize retry job) lifts the quarantine they caused.
-const FINALIZE_ISSUES = ['probe_failed', 'inflated_duration', 'stat_failed', 'finalize_failed', 'decode_failed'];
+const FINALIZE_ISSUES = ['probe_failed', 'inflated_duration', 'stat_failed', 'finalize_failed', 'decode_failed', 'merge_failed'];
 
 function _issuesOf(vod) {
     try { const v = JSON.parse(vod.health_issues_json || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
@@ -298,13 +303,20 @@ async function _doFinalize(vodId, opts) {
         console.warn(`[VOD] vod ${vodId}: ${status} recording under a retention hold — keeping its row and file, quarantined`);
         await _commitVodOutcome(vod, 'vod.failed', async () => await db.run(`UPDATE vods SET is_recording = 0, health_status = ?, health_issues_json = ?,
                 quarantined_at = COALESCE(quarantined_at, datetime('now')), is_public = 0, last_health_scan_at = datetime('now') WHERE id = ?`,
-        [status, JSON.stringify([status, 'retention_hold']), vodId]));
+        [status, JSON.stringify([status, held === 'unknown' ? 'retention_hold_unknown' : 'retention_hold']), vodId]));
         return null;
     };
-    const held = await objects().isHeldRow(vod);
+    // A hold that could not be read counts as one: the row and file stay, for a person to look at.
+    const held = await objects().isHeldRow(vod).catch((err) => { console.warn(`[VOD] vod ${vodId}: could not check for a hold (${err.message})`); return 'unknown'; });
 
     if (!filePath || !fs.existsSync(filePath)) {
         if (held) return await keepHeld('missing_file');
+        // Not on this disk because the storage sweep moved it to B2/R2 (a recording waiting for a retry is a finished
+        // row it may offload): that is media, not a recording that never got any. Nothing to do here; the row stays.
+        if (filePath && require('./vod-storage').isRemote(vod)) {
+            console.warn(`[VOD] vod ${vodId}: the recording is on ${vod.storage_provider}, not this disk — left as it is`);
+            return vod;
+        }
         // No media was ever written (ingest started but produced nothing, or the
         // process died before ffmpeg opened the file). Nothing to review — delete
         // the row so a 0:00 ghost never reaches listings.
@@ -314,17 +326,18 @@ async function _doFinalize(vodId, opts) {
     }
 
     const issues = [];
-    // Merge any pending browser-chunk segments before remuxing.
-    if (opts.segmentPath && opts.segmentPath !== filePath) {
-        if (!(await tools.concatWebmFiles(filePath, opts.segmentPath))) issues.push('merge_failed');
-    }
-    if (await tools.mergePendingSegments(filePath)) { if (!issues.includes('merge_failed')) issues.push('merge_failed'); }
+    // Merge any pending browser-chunk segments before remuxing. A segment that would not merge stays on the disk and
+    // mergePendingSegments tries it once more; one still there afterwards is not in the recording yet.
+    const segment = opts.segmentPath && opts.segmentPath !== filePath ? opts.segmentPath : null;
+    if (segment) await tools.concatWebmFiles(filePath, segment);
+    if ((await tools.mergePendingSegments(filePath)) > 0 || (segment && fs.existsSync(segment))) issues.push('merge_failed');
 
     // A recording that never received media (e.g. an RTP ingest that was
     // started and stopped without packets) leaves a zero-byte file. There is
     // nothing to review, so treat it like a missing file: report the failure and
-    // delete the row and file — a 0:00 ghost must never reach listings.
-    if (tools.getFileSizeSafe(filePath) === 0) {
+    // delete the row and file — a 0:00 ghost must never reach listings. Not while a segment that did not merge is
+    // still waiting: that is media, and the retry below may still merge it.
+    if (tools.getFileSizeSafe(filePath) === 0 && !issues.includes('merge_failed')) {
         if (held) return await keepHeld('zero_byte');
         console.warn(`[VOD] vod ${vodId}: zero-byte recording — deleting empty recording`);
         await tools.removeFile(filePath);
@@ -408,6 +421,17 @@ async function _doFinalize(vodId, opts) {
         return await db.getVodById(vodId);
     }
 
+    // A chunk segment that would not merge is still on the disk, so the file is not the whole recording: it is not
+    // published as ready. It keeps the duration measured from what did merge (never the wall clock), waits hidden in
+    // needs_review, and the vod.finalize job merges again (the segments stay for it). A later good finalize lifts it.
+    if (issues.includes('merge_failed')) {
+        console.warn(`[VOD] vod ${vodId}: a chunk segment did not merge — ${stored}s (${durationSource}) measured so far, needs_review until a retry merges it`);
+        await _commitVodOutcome(vod, 'vod.failed', async () => await db.run(`UPDATE vods SET is_recording = 0, duration_seconds = ?, duration_source = ?, health_status = 'needs_review', health_issues_json = ?, probe_duration_seconds = ?, probe_format_json = ?, last_health_scan_at = datetime('now'), quarantined_at = COALESCE(quarantined_at, datetime('now')), is_public = 0 WHERE id = ?`,
+            [stored, durationSource, JSON.stringify(issues), measured, probeFormatJson, vodId]));
+        await _queueRetry(vodId, 'merge_failed', opts);
+        return await db.getVodById(vodId);
+    }
+
     // Very short recordings are quarantined for review instead of deleted.
     const MIN_VOD_SECONDS = parseInt(process.env.MIN_VOD_SECONDS || '2', 10);
     if (durationSeconds < MIN_VOD_SECONDS) {
@@ -423,7 +447,8 @@ async function _doFinalize(vodId, opts) {
     // 2026-11-10). Decode the opening seconds before the ready transition. A recording that fails is marked
     // needs_repair and hidden; the health job re-encodes it (server/vod/vod-repair.js), lifts the quarantine and
     // re-cuts its timeline. Failure here is never fatal to the bytes: the file stays for that repair.
-    let decode = { ok: true };
+    // A check that could not run proves nothing: it is not a pass (the master below stays for the health job).
+    let decode = { ok: false };
     try { decode = await require('./decode-check').scan(filePath); }
     catch (err) { console.warn(`[VOD] vod ${vodId}: decode check could not run (${err.message})`); }
     if (decode.fault) {
@@ -445,18 +470,20 @@ async function _doFinalize(vodId, opts) {
         await _queueRetry(vodId, 'stat_failed', opts);
         return null;
     }
-    // The lossless .master.mkv archive is only a fallback. Delete it ONLY once
-    // the served webm is confirmed complete; if recovery failed, KEEP it.
+    // The lossless .master.mkv archive is the crash-repair copy. Delete it ONLY on positive evidence
+    // (server/vod/master-retention.js): the master was measured, the served webm is as long, it decoded, finalize
+    // noted nothing and no hold applies. Otherwise KEEP it; the health job's clean scan asks again later.
     if (masterPath) {
         try {
-            const webmComplete = !masterDur || durationSeconds >= masterDur - 8;
             if (fs.existsSync(masterPath)) {
-                if (webmComplete) {
+                const v = await require('./master-retention').verdict(await db.getVodById(vodId) || vod,
+                    { masterPath, masterSeconds: masterDur, servedSeconds: durationSeconds, issues, decodeOk: !!decode.ok });
+                if (v.remove) {
                     await fs.promises.unlink(masterPath);
-                    console.log(`[VOD] Removed master archive for vod ${vodId} (${path.basename(masterPath)})`);
+                    console.log(`[VOD] Removed master archive for vod ${vodId} (${path.basename(masterPath)}, ${v.reason})`);
                     await db.run('UPDATE vods SET master_file_path = NULL WHERE id = ?', [vodId]);   // not projected: no object change
                 } else {
-                    console.warn(`[VOD] vod ${vodId}: KEEPING master (webm ${durationSeconds}s still < master ${masterDur}s)`);
+                    console.warn(`[VOD] vod ${vodId}: KEEPING master (${v.reason}; webm ${durationSeconds}s, master ${masterDur}s)`);
                 }
             } else {
                 await db.run('UPDATE vods SET master_file_path = NULL WHERE id = ?', [vodId]);

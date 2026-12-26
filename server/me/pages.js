@@ -76,6 +76,7 @@ const CSS = `
   .grid thead th { color: var(--muted); font-weight: 600; font-size: .8rem; }
   .grid td.n, .grid th.n { text-align: right; white-space: nowrap; }
   .grid tr.total td, .grid tr.total th { font-weight: 600; }
+  .grid a.src { display: inline-flex; align-items: center; min-height: 44px; }
   .id { font: 12px/1.4 ui-monospace, Menlo, monospace; color: var(--muted); display: block; }
   .sub { color: var(--muted); font-size: .8rem; display: block; }
   .tag { display: inline-block; font-size: .74rem; line-height: 1.5; padding: 0 .45rem; border-radius: 999px; border: 1px solid var(--line); margin: 0 .25rem .25rem 0; white-space: nowrap; }
@@ -328,6 +329,75 @@ function renderDetail({ person, obj }) {
 
 // ── Operator views (/me/ops) ─────────────────────────────────
 
+/** Dollars as an operator reads them: cents from $0.01, else up to six decimals, and a tiny cost never shown as $0. */
+function fmtUsd(v) {
+    v = Number(v) || 0;
+    if (v >= 0.01) return `$${v.toFixed(2)}`;
+    if (v > 0 && v < 1e-6) return 'under $0.000001';
+    return `$${Number(v.toFixed(6))}`;
+}
+
+/** The 7-day origin reads in one line: unreadable and "none yet" are said apart, never as zero. */
+function originLine(o) {
+    if (!o || o.error) return '<strong>could not be read</strong>';
+    if (!o.totals.objects) return 'none counted yet';
+    return `${num(o.totals.objects)} object${o.totals.objects === 1 ? '' : 's'}, ${num(o.totals.misses)} reads, ${esc(fmtBytes(o.totals.bytes))} from the origin, ${esc(fmtUsd(o.totals.usd))}`;
+}
+
+/** Decimal GB, as B2 counts its cap. */
+const gb = (n) => `${(Number(n) || 0) >= 1e11 ? Math.round(n / 1e9) : ((Number(n) || 0) / 1e9).toFixed(2)} GB`;
+const pct = (share) => (share == null ? '' : `${Math.round(share * 100)} %`);
+
+/** What left the paid store (B2) today against its daily cap, by purpose, and the last days. */
+function b2ReadsSection(b) {
+    if (!b) return '';
+    if (!b.available) return `<section aria-labelledby="b2-h"><h2 id="b2-h">Paid store reads</h2><p class="empty">${esc(b.note)}</p></section>`;
+    const t = b.today;
+    const label = (p) => esc((b.purposes && b.purposes[p]) || p);
+    const top = (d) => Object.entries(d.by_purpose).sort((x, y) => y[1].bytes - x[1].bytes)[0];
+    return `<section aria-labelledby="b2-h">
+    <h2 id="b2-h">Paid store reads</h2>
+    <p class="hint">Bytes read out of B2 today (UTC), against its daily cap. ${esc(b.note)}</p>
+    <dl class="facts">
+      <dt>Today</dt><dd><strong>${esc(gb(t.bytes))}</strong>${b.cap_bytes ? ` of ${esc(gb(b.cap_bytes))} · ${esc(pct(t.share))} of the cap` : ' · no cap set'} · ${num(t.reads)} reads</dd>
+      <dt>Resets</dt><dd>${esc(fmtWhen(t.resets_at))}</dd>
+      <dt>Not counted yet</dt><dd>${(b.not_counted_yet || []).map(esc).join(' · ')}</dd>
+    </dl>
+    <h3>Today by purpose</h3>
+    ${table('Paid store reads today by purpose', ['Purpose', 'Read', 'Reads'], t.by_purpose.map(x => [esc(x.label), esc(gb(x.bytes)), num(x.reads)]), { numeric: [1, 2] }) || '<p class="empty">Nothing read today.</p>'}
+    <h3>Last ${num(b.days.length)} days</h3>
+    ${table('Paid store reads by day', ['Day', 'Read', 'Of the cap', 'Most from'], b.days.map(d => {
+        const m = top(d);
+        return [esc(d.day), esc(gb(d.bytes)), esc(b.cap_bytes ? pct(d.bytes / b.cap_bytes) : ''), m ? `${label(m[0])} <span class="sub">${esc(gb(m[1].bytes))}</span>` : 'none'];
+    }), { numeric: [1, 2] })}
+  </section>`;
+}
+
+const usd = (v) => (v === null || v === undefined ? 'unknown' : v > 0 && v < 0.005 ? 'under $0.01' : `$${Number(v).toFixed(2)}`);
+
+/** Each store's month for what it holds, the month if every item stood in one store, and the prices with their day and page. */
+function storeCostsHtml(sc) {
+    const unmeasured = (n) => (n > 0 ? `<span class="sub">${esc(num(n))} ${n === 1 ? 'copy' : 'copies'} not measured yet</span>` : '');
+    const holds = (b, n = 0) => (b === null ? `unknown${unmeasured(n)}` : esc(fmtBytes(b)));
+    const held = sc.stores.every(x => x.bytes !== null) ? sc.stores.reduce((a, x) => a + x.bytes, 0) : null;
+    return `<h3>Cost a month by store</h3>
+    <p class="hint">${esc(sc.note)}</p>
+    ${table('Cost a month by store', ['Store', 'Holds', 'A month'], [
+        ...sc.stores.map(x => [esc(x.name), holds(x.bytes, x.unsized_copies), esc(usd(x.usd))]),
+    ], { numeric: [1, 2] }).replace('</tbody>', `<tr class="total"><td data-label="Store">All stores</td><td data-label="Holds" class="n">${holds(held)}</td><td data-label="A month" class="n">${esc(usd(sc.total_usd))}</td></tr></tbody>`)}
+    <h3>If every item stood in one store</h3>
+    <p class="hint">${sc.all_bytes === null ? `The size of all items is unknown${sc.unsized_items > 0 ? `: ${esc(num(sc.unsized_items))} ${sc.unsized_items === 1 ? 'item is' : 'items are'} not measured yet` : ''}.` : `${esc(fmtBytes(sc.all_bytes))} in all, each item once.`}</p>
+    ${table('If every item stood in one store', ['Store', 'A month'], sc.if_all_in.map(x => [esc(x.name), esc(usd(x.usd))]), { numeric: [1] })}
+    <h3>Prices</h3>
+    ${table('Storage prices', ['Store', 'Per GB a month', 'Free', 'Read on', 'Source'], sc.prices.map(p => [
+        esc(p.name),
+        p.store === 'local' ? 'already paid' : esc(`$${p.usd_per_gb_month}`),
+        p.free_gb ? `${esc(p.free_gb)} GB` : 'none',
+        p.checked_on ? esc(p.checked_on) : '',
+        p.source_url ? `<span><a class="src" href="${esc(p.source_url)}" rel="noopener noreferrer">price page</a>${p.note ? `<span class="sub">${esc(p.note)}</span>` : ''}</span>` : '',
+    ]), { numeric: [1, 2] })}`;
+}
+
 function renderOps({ person, report, canRecompute, recomputed = null }) {
     const r = report;
     const opt = (v, label) => `<option value="${esc(v)}"${(r.scope === 'all' ? '' : r.scope) === v ? ' selected' : ''}>${esc(label)}</option>`;
@@ -336,6 +406,13 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     const kv = (obj) => Object.entries(obj || {}).map(([k, v]) => `${esc(k.replace(/_/g, ' '))} ${num(v)}`).join(' · ') || 'none';
     const t = r.tiering;
     const no = t.native_objects || null;
+    const big = no && no.oversize_blocked ? no.oversize_blocked : null;
+    const bigWork = (w) => (w.type === 'object.split' ? `split into ${num(w.parts)} parts of about ${fmtBytes(w.part_bytes || w.target_bytes)}`
+        : w.type === 'object.remux' ? 'remux first (length unknown), then split'
+            : w.reason === 'parts_over_bound' ? `cannot split under the bound: ${num(w.parts)} parts of about ${fmtBytes(w.part_bytes)}`
+                : w.reason === 'sound_render' ? "cannot split: a sound's render (its formats come from the sounds API)" : 'cannot split: not video or audio');
+    const rc = no && no.receipts_24h ? no.receipts_24h : null;
+    const receipt = (x) => `${num(x.decided)} decided (dry run) · ${num(x.applied)} applied · ${num(x.held)} held · ${num(x.refused)} refused · ${num(x.failed)} failed · ${num(x.already)} already`;
     const projection = r.projection;
     const m = r.missing;
     const body = `
@@ -353,6 +430,8 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     ${card(num(Object.values(projection.unprojected).reduce((a, b) => a + b, 0)), 'rows without an object')}
     ${card(num(t.pending_offload), 'VODs eligible to offload')}
   </div>
+
+  ${b2ReadsSection(r.b2_reads)}
 
   <section aria-labelledby="jobs-h">
     <h2 id="jobs-h">Failed jobs</h2>
@@ -392,6 +471,11 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     ${table('Copies recorded missing or corrupt', ['Object', 'Tenant', 'Kind', 'Provider', 'State', 'Checked'], m.locations.missing_or_corrupt.map(l => [
         `<code class="id">${esc(l.object_id)}</code>${l.legacy_ref ? `<span class="sub">${esc(l.legacy_ref)}</span>` : ''}`, esc(l.app_id), esc(l.kind), esc(l.provider), esc(l.state), esc(fmtWhen(l.verified_at)),
     ])) || '<p class="empty">None.</p>'}
+    <h3>Not rebuilt for seeking</h3>
+    <p class="hint">Two rebuilds did not check out, so the file stays as it is. It plays, but seeking waits.</p>
+    ${!m.layout_left ? '<p class="empty">Not known.</p>' : table('Recordings not rebuilt for seeking', ['VOD', 'Tenant', 'Size', 'Tries', 'Why'], m.layout_left.vods.map(v => [
+        `<code class="id">${esc(v.id)}</code>`, esc(v.app_id), esc(fmtBytes(v.file_size)), num(v.tries), v.error ? `<pre class="err">${esc(v.error)}</pre>` : '',
+    ]), { numeric: [2, 3] }) || '<p class="empty">None.</p>'}
     <h3>Copies by provider and state</h3>
     ${table('Copies by provider and state', ['Provider', 'State', 'Copies'], m.locations.by_provider_state.map(x => [esc(x.provider), esc(x.state), num(x.count)]), { numeric: [2] }) || '<p class="empty">None.</p>'}
   </section>
@@ -418,6 +502,7 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     </dl>
     ${table('VODs by provider', ['Provider', 'VODs', 'Bytes'], Object.entries(t.vods).map(([p, v]) => [esc(p), num(v.count), esc(fmtBytes(v.bytes))]), { numeric: [1, 2] })}
     ${table('Objects by canonical copy', ['Origin', 'Canonical copy', 'Objects', 'Bytes'], t.objects.map(o => [esc(o.origin), esc(o.canonical_provider), num(o.count), esc(fmtBytes(o.bytes))]), { numeric: [2, 3] })}
+    ${t.store_costs ? storeCostsHtml(t.store_costs) : ''}
     <h3>Recent refused or failed moves</h3>
     ${table('Recent refused or failed tier moves', ['When', 'Tenant', 'VOD', 'Move', 'Outcome', 'Why'], t.recent_problems.map(d => [
         esc(fmtWhen(d.decided_at)), esc(d.app_id || ''), esc(d.vod_id), `${esc(d.action)} ${esc(d.from_provider || '')} to ${esc(d.to_provider || '')}`, esc(d.outcome), esc(d.error || d.reason || ''),
@@ -425,10 +510,26 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     ${no ? `<h3>Native objects</h3>
     <dl class="facts">
       <dt>Activation gate</dt><dd>${no.gate.active ? '<strong>on</strong>: the sweep moves objects' : 'off: dry runs only'} (${esc(no.gate.source)})</dd>
-      <dt>Policy</dt><dd>promote at ${num(no.policy.promoteMinUniqueViewers7d)} unique viewers in 7 days, viewed within ${esc(no.policy.promoteRecentAccessDays)} d, ${Number(no.policy.promoteMinDaysViewed) > 1 ? `on ${esc(no.policy.promoteMinDaysViewed)} of 7 days, ` : ''}${esc(no.policy.promoteMinSizeMb)} to ${esc(no.policy.promoteMaxSizeMb)} MB · demote after ${esc(no.policy.demoteIdleDays)} idle days</dd>
+      <dt>Policy</dt><dd>promote at ${num(no.policy.promoteMinUniqueViewers7d)} unique viewers in 7 days, viewed within ${esc(no.policy.promoteRecentAccessDays)} d, ${Number(no.policy.promoteMinDaysViewed) > 1 ? `on ${esc(no.policy.promoteMinDaysViewed)} of 7 days, ` : ''}${Number(no.policy.promoteMinOriginMisses7d) > 0 ? `${num(no.policy.promoteMinOriginMisses7d)} reads without R2 in 7 days, ` : ''}${Number(no.policy.promoteMinOriginUsd7d) > 0 ? `$${esc(no.policy.promoteMinOriginUsd7d)} origin cost in 7 days, ` : ''}${no.policy.promoteScoreByOriginCost === true ? 'ranked by measured origin cost, ' : ''}${esc(no.policy.promoteMinSizeMb)} to ${esc(no.policy.promoteMaxSizeMb)} MB · demote after ${esc(no.policy.demoteIdleDays)} idle days</dd>
       <dt>In R2</dt><dd>${num(no.r2_copies.count)} objects, ${esc(fmtBytes(no.r2_copies.bytes))} · eligible to promote now: ${num(no.eligible_to_promote)}</dd>
+      ${big ? `<dt>Too big to promote</dt><dd>${big.count ? `<strong>${num(big.count)} objects</strong>, ${esc(fmtBytes(big.bytes))}` : 'none'}: in demand but over ${esc(no.policy.promoteMaxSizeMb)} MB${big.count ? ` · split: ${num(big.by_work['object.split'])} · remux first: ${num(big.by_work['object.remux'])} · cannot split: ${num(big.by_work.none)}` : ''}</dd>` : ''}
       <dt>Decisions, 24 h</dt><dd>promote: ${kv(no.decisions_24h.promote)} · demote: ${kv(no.decisions_24h.demote)}</dd>
+      ${rc ? `<dt>Receipts, 24 h</dt><dd>promote: ${receipt(rc.promote)} · demote: ${receipt(rc.demote)}</dd>
+      <dt>Failed, in cooldown</dt><dd>${rc.backoff.promote + rc.backoff.demote ? `${num(rc.backoff.promote)} promotions, ${num(rc.backoff.demote)} demotions failed within ${num(rc.backoff.hours)} h` : 'none'}${no.sweep.last_result ? ` · the last sweep held back ${num(no.sweep.last_result.skipped_backoff)} it had selected` : ''}</dd>` : ''}
+      <dt>Reads without R2, 7 days</dt><dd>${originLine(no.origin_7d)}</dd>
     </dl>
+    ${big && big.objects.length ? table('Objects too big to promote', ['Tenant', 'Object', 'Size', 'Viewers, 7 days', 'Work needed', 'Job'], big.objects.map(o => [
+        esc(o.app_id), `<code class="id">${esc(o.object_id)}</code>`, esc(fmtBytes(o.size_bytes)), num(o.unique_viewers_7d), esc(bigWork(o.work)),
+        o.job ? `${esc(o.job.type.replace('object.', ''))} ${esc(o.job.status)}` : 'none yet',
+    ]), { numeric: [2, 3] }) : ''}
+    ${rc && rc.backoff.objects.length ? `<p class="hint">Recent failed moves still in their cooldown. The sweep retries one after that only if it still selects it.</p>
+    ${table('Recent failed moves in cooldown', ['Tenant', 'Object', 'Action', 'Failed', 'Cooldown ends', 'Why'], rc.backoff.objects.map(o => [
+        esc(o.app_id || ''), `<code class="id">${esc(o.object_id)}</code>`, esc(o.action), esc(fmtWhen(o.failed_at)), esc(fmtWhen(o.retry_after) || ''), esc(o.error || ''),
+    ]))}` : ''}
+    ${no.origin_7d && no.origin_7d.objects.length ? '<p class="hint">Reads a local or B2 copy served, and what they cost at list price. Pick the two origin thresholds from these figures before you turn them on.</p>' : ''}
+    ${no.origin_7d ? table('Objects read most without the R2 copy, last 7 days', ['Object', 'Tenant', 'Kind', 'Size', 'Reads', 'From origin', 'Cost'], no.origin_7d.objects.map(o => [
+        `<code class="id">${esc(o.object_id)}</code>`, esc(o.app_id), esc(KIND_LABEL[o.kind] || o.kind), esc(fmtBytes(o.size_bytes)), num(o.misses), esc(fmtBytes(o.bytes)), esc(fmtUsd(o.usd)),
+    ]), { numeric: [3, 4, 5, 6] }) : ''}
     ${table('Recent native object tier decisions', ['When', 'Tenant', 'Object', 'Action', 'Outcome', 'Why'], no.recent.map(d => [
         esc(fmtWhen(d.decided_at)), esc(d.app_id || ''), `<code class="id">${esc(d.object_id)}</code>`, esc(d.action), esc(d.outcome.replace('_', ' ')), esc(d.error || d.reason || ''),
     ])) || '<p class="empty">None.</p>'}` : ''}

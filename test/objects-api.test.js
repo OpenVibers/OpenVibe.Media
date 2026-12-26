@@ -150,6 +150,12 @@ const crypto = require('crypto');
         const vmeta = await require('sharp')(vbuf).metadata();
         assert.deepStrictEqual([vmeta.format, vmeta.width, vmeta.height], ['webp', 96, 64]);
         assert.ok(vbuf.length < realPng.length, 'smaller than the original');
+        // A lossless 64 px copy, the pixels Network's brand readback compares with the approved mark.
+        const pngV = await fetch(`${base}/o/${imgId}?w=64&fmt=png`);
+        const pngMeta = await require('sharp')(Buffer.from(await pngV.arrayBuffer())).metadata();
+        assert.deepStrictEqual([pngV.status, pngV.headers.get('content-type'), pngMeta.format, pngMeta.width, pngMeta.height], [200, 'image/png', 'png', 64, 43]);
+        r = await call('GET', `/o/${imgId}?w=320&fmt=png`, { bearer: null });
+        assert.strictEqual(r.status, 400, 'a png wider than 96 px is a 400');
         r = await call('GET', `/o/${imgId}?w=96&fmt=gif`, { bearer: null });
         assert.strictEqual(r.status, 400, 'a bad format is a 400');
         r = await call('GET', `/o/${pubId}?w=96`, { bearer: null });

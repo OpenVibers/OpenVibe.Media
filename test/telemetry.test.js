@@ -15,7 +15,8 @@ const { pruneTelemetry } = require('openvibe-sdk/telemetry');
     assert.ok(src.indexOf('app.use(telemetry.middleware)') > src.indexOf('observability.instrument(app'), 'the middleware follows the metrics');
     assert.match(src, /if \(!drill\.enabled\) \{\n\s+telemetry\.init\(\{ service: 'media', sink: createPgTelemetrySink\(/, 'init, never under a drill');
     assert.match(src, /telemetryRetention = startTelemetryRetention\(\{ db: db\.getDb\(\), log: console, olderThanDays: 14 \}\)/);
-    assert.match(src, /close: \[async \(\) => \{ if \(telemetryRetention\) await telemetryRetention\.stop\(\); await telemetry\.stop\(\); \}, \(\) => db\.close\(\)\]/, 'the flush runs before the database closes');
+    // The buffered origin reads (objects/origin-reads.js) flush between the two; the database still closes last.
+    assert.match(src, /close: \[async \(\) => \{ if \(telemetryRetention\) await telemetryRetention\.stop\(\); await telemetry\.stop\(\); \},\s*\(\) => require\('\.\/objects\/origin-reads'\)\.flush\(\), \(\) => db\.close\(\)\]/, 'the flush runs before the database closes');
 
     const app = express();
     app.use(telemetry.middleware);
