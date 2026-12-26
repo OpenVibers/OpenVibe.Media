@@ -61,6 +61,12 @@
   count a pass did not record, the page says "not known", never 0. When a pass left one count out, the total is "not
   known" too (`partial`, `missing` in the JSON) and the page names the missing count, never the sum of the ones it has. The JSON is `tiering.offload` in `/api/v2/me/ops` and
   `/api/v1/:app/admin/storage/ops`. Nothing changes what the sweep does.
+- **A new video is queued for enrichment straight away (2026-12-24, off).** With `MEDIA_ENRICH_ON_READY=1` a
+  recording that finalizes, a clip that is cut and a video upload that completes have their seek sprite queued at
+  once, in the live or new lane, instead of waiting for the timed run. It uses the backfill's rules and its one key per
+  object, so the timed run never queues it again. At most `MEDIA_ENRICH_BACKFILL_BATCH` (4) of these are queued or
+  running; past that the timed run takes the object. No frames are drawn from an object under review (pending, hidden
+  or quarantined), on either path, and a job whose object went under review after it was queued ends skipped.
 - **No black card when the video has a picture (2026-12-24, the owner: clip 604 on openvibe.live/clips was pure
   black, while 16.6–18.4 s of it showed the scene).** When the frame the picture job picks is nearly black (mean under
   about 2 %), it now tries 16 moments spread over the item's whole length (a virtual clip's own window in its VOD) and
