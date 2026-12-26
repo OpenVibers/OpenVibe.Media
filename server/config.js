@@ -119,9 +119,12 @@ const config = {
 
     // On-demand frames (server/frames/service.js, docs/on-demand-frames.md): with MEDIA_FRAMES_STRIP_PENDING=1 a strip
     // that runs out of its work budget answers 202 with the frames it finished (or a status-only pending strip)
-    // instead of 503. Off (the default) keeps the 503.
+    // instead of 503. Off (the default) keeps the 503. With MEDIA_FRAMES_PENDING_AFTER_MS > 0 a single-frame read
+    // waits at most that long; a rebuild still running then answers 202 frames.pending with Retry-After while the
+    // work goes on. 0 (the default) keeps waiting for the whole work deadline.
     frames: {
         stripPending: process.env.MEDIA_FRAMES_STRIP_PENDING === '1',
+        pendingAfterMs: Math.max(0, intEnv('MEDIA_FRAMES_PENDING_AFTER_MS', 0)),
     },
 
     // Per-actor limits at the capability boundaries (server/actor-limits.js, roadmap WS-R task 4): what a

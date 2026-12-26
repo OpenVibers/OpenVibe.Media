@@ -38,6 +38,11 @@
   or the strip was still queued. The cold rebuild now stops a little before the deadline, so there is time to
   recheck access, source and recording state before answering; access lost meanwhile is still 404. A retry reuses
   the finished frames. Failed work stays 503, and the MCP strip tool is unchanged.
+- **The frame MCP tools say a frame is still being built (2026-12-24, plan 326).** When the frame service answers that
+  a frame is pending (202 `frames.pending`: the build goes on and a retry joins it), `media.frame.at`, `.strip` and
+  `.search` now say "The frame is still being built; try again shortly" instead of "Frame data is unavailable". The
+  owner is checked again first, so access withdrawn during the build still answers "Broadcast not found". Failed work
+  keeps its old message. The tools do not ask for pending answers yet, so nothing changes in production.
 - **No black card when the video has a picture (2026-12-24, the owner: clip 604 on openvibe.live/clips was pure
   black, while 16.6–18.4 s of it showed the scene).** When the frame the picture job picks is nearly black (mean under
   about 2 %), it now tries 16 moments spread over the item's whole length (a virtual clip's own window in its VOD) and
@@ -131,12 +136,30 @@
   finalize issue, no hold or broadcast-part protection. Otherwise the master stays and the log says why. The health
   job's clean scan only probes, so it decodes the served file's opening seconds itself before it reclaims a master (an
   offloaded file cannot be decoded here and keeps it). The sweep only takes masters of removed, unheld VODs.
+- **A recording whose chunk segment did not merge is retried, not published short (2026-12-22).** Finalize noted
+  `merge_failed` and still made the recording ready from the base file alone, so the tail was missing and no retry ran.
+  Now it stays `needs_review` and hidden at the duration measured from what merged (never the wall clock), the
+  segments stay on the disk, and `vod.finalize` merges again with backoff; once the merge works the recording is ready
+  at its full measured length and the quarantine lifts. An empty base file with a segment still waiting is no longer
+  deleted as zero-byte, and its segment becomes the recording (ffmpeg's concat cannot open an empty first file, so
+  that merge failed on every retry). A recording waiting for its merge is not offloaded by the storage sweep, and a
+  finalize never deletes a row whose recording is in B2/R2 (the retry used to delete an offloaded one as "no media").
+  A chunk that arrives after the recording was finished no longer ends the retry: it waits while the late upload is
+  written, then settles the recording. A segment that merges on finalize's second try is no longer flagged.
 - **`/api/ready` asks the store it was given (2026-12-22).** The `db` check always went through the database module
   (`db.getDb().ready()`), so readiness built with the app's own openvibe-sdk/db handle (PGlite or PostgreSQL) failed
   `db` with "db.getDb is not a function" and answered 503 while the store worked. It now takes the store the caller
   supplies, the module or the handle, runs that store's `ready()` (or a real round trip when it has none), counts the
   tenants on it, and the gauges and the protected-session count read the same store. A broken store still fails `db`
   by name. `test/ready-store.test.js`.
+- **A slow frame can answer "pending" (2026-12-22, off by default).** A cold single-frame rebuild that ran past its
+  deadline answered 503, so a client could not tell work still going from work that failed. With
+  `MEDIA_FRAMES_PENDING_AFTER_MS` above 0, `GET /v1/frames/:id` and `/image` wait at most that long, then answer 202
+  `frames.pending` with `Retry-After` and no frame URL while the rebuild goes on; a retry joins the same build and the
+  next read after it is a normal 200, or the build's error if it failed. Missing or denied objects stay 404, also when
+  access ends during the wait. This wait covers only the single-frame routes: strips keep their own budget (pending
+  only under `MEDIA_FRAMES_STRIP_PENDING`), and search and the MCP frame tools wait as before.
+  Docs: `docs/on-demand-frames.md`.
 - **MPEG-TS (JSMPEG) streams can be recorded (2026-12-22).** A JSMPEG stream had no VOD, no clips and no transcript,
   because Media had no MPEG-TS ingest. `POST /api/v1/:app/vods/:id/ingest/mpegts { url, audio_url? }` answers 202 like
   `/ingest/rtmp`. Media GETs the allow-listed `http://` source itself (`MEDIA_MPEGTS_PULL_ALLOW`, default
