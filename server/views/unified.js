@@ -236,6 +236,27 @@ async function activateChatOwnerReads() {
 const PROFILE_SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const isNetworkProfile = (ref) => !!ref && ref.service === 'network' && ref.kind === 'profile';
 const stableProfileSubject = (id) => PROFILE_SUBJECT_RE.test(String(id || '')) ? String(id) : null;
+/**
+ * The filter "this row's effective creator is `subject`": the same rule as effectiveCreator (a stable-subject Network
+ * profile is its subject; a Chat ref Chat bound, or any Chat ref once its owner reads are active, is its trusted owner;
+ * everything else its stored creator), written so the creator_subject index, the item-key primary key and the Chat
+ * owner table still serve it. effectiveCreator(alias) = ? in WHERE reads every row of the rollup, which makes a
+ * creator's Report slow as the tables grow. The query must join CHAT_JOIN(alias) (`co`). Returns { sql, params }.
+ */
+function creatorIs(alias, subject) {
+    const s = String(subject);
+    const profile = `${alias}.service = 'network' AND ${alias}.kind = 'profile'`;
+    const chatOwned = `${alias}.service = 'chat' AND (co.item_id IS NOT NULL OR ${CHAT_READS_ACTIVE_SQL})`;
+    const stored = `(${alias}.creator_subject = ? AND NOT (${profile} AND ${alias}.item_id ~ '^usr_[0-9A-HJKMNP-TV-Z]{26}$') AND NOT (${chatOwned}))`;
+    // The two arrays only narrow the primary-key lookup to the refs Chat bound to this subject; co decides.
+    const owned = (col) => `ARRAY(SELECT o.${col} FROM content_view_chat_owners o WHERE o.service = 'chat' AND o.owner_subject = ?)`;
+    const chat = `(${alias}.service = 'chat' AND ${alias}.kind = ANY(${owned('kind')}) AND ${alias}.item_id = ANY(${owned('item_id')}) AND co.owner_subject = ?)`;
+    const parts = [stored];
+    const params = [s];
+    if (stableProfileSubject(s)) { parts.push(`(${profile} AND ${alias}.item_id = ?)`); params.push(s); }
+    parts.push(chat); params.push(s, s, s);
+    return { sql: `(${parts.join(' OR ')})`, params };
+}
 
 /** Validate a ref. Returns { ok, ref, error }. */
 function normalizeRef(input) {
@@ -473,7 +494,7 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
         const creator = isChat ? await chatCreatorForWrite(ref) : knownCreator;
         // Audience refs read the old actor table: every writer version writes it, so it holds the latest window.
         const prior = await db.get(
-            `SELECT last_view_ms, last_public_ms, people_ms, completed_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms
+            `SELECT last_view_ms, last_public_ms, people_ms, completed_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms, live_seconds
              FROM content_view_actors WHERE service = ? AND kind = ? AND item_id = ? AND actor = ?`,
             [ref.service, ref.kind, ref.id, actor]);
         const since = (v) => (v == null ? Infinity : now - Number(v));
@@ -523,30 +544,41 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
             if (prevBucket == null || b > prevBucket) bucket = b;
         }
         const movedBucket = bucket !== prevBucket;
+        // Watching-now follows progress within this page load, not the all-time maximum: a viewer who watched 20
+        // minutes before and reloads at 5 s is still watching. A real play/replay resets the page baseline; a
+        // heartbeat renews only while this page's playback advances. Until then, from the very first row on, the
+        // viewer is not live: no live flag, no freshness, no peak (a first beat at 0 s without a start is not playback).
+        const prevLiveSeconds = Number(prior && prior.live_seconds) || 0;
+        const liveStart = how === 'live' && event.start === true;
+        const renewSeen = how === 'live' && (liveStart || seconds > prevLiveSeconds);
 
-        // Same order as the old-write trigger: old actor row first, then the audience actor row.
+        // Same order as the old-write trigger: old actor row first, then the audience actor row. Both carry the
+        // live-heartbeat rule (newest last_seen_ms, renewed only by live progress); the page baseline is read
+        // from content_view_actors above.
         const actorTables = audience ? ['content_view_actors', actorTable] : [actorTable];
         for (const table of actorTables) {
             await db.run(`INSERT INTO ${table} (service, kind, item_id, actor, first_ms, last_view_ms, last_public_ms, people_ms,
-                        completed_ms, last_seen_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        completed_ms, last_seen_ms, watched_seconds, engaged_ms, live, furthest_bucket, chat_ms, live_seconds)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(service, kind, item_id, actor) DO UPDATE SET
-                        last_view_ms = COALESCE(excluded.last_view_ms, ${table}.last_view_ms),
+                        last_view_ms = CASE WHEN excluded.last_view_ms IS NULL THEN ${table}.last_view_ms WHEN ${table}.last_view_ms IS NULL OR excluded.last_view_ms > ${table}.last_view_ms THEN excluded.last_view_ms ELSE ${table}.last_view_ms END,
                         last_public_ms = COALESCE(excluded.last_public_ms, ${table}.last_public_ms),
                         people_ms = COALESCE(${table}.people_ms, excluded.people_ms),
                         completed_ms = COALESCE(${table}.completed_ms, excluded.completed_ms),
-                        last_seen_ms = excluded.last_seen_ms,
+                        last_seen_ms = CASE WHEN ? THEN CASE WHEN ${table}.last_seen_ms IS NULL OR excluded.last_seen_ms > ${table}.last_seen_ms THEN excluded.last_seen_ms ELSE ${table}.last_seen_ms END ELSE ${table}.last_seen_ms END,
                         watched_seconds = GREATEST(${table}.watched_seconds, excluded.watched_seconds),
                         engaged_ms = COALESCE(${table}.engaged_ms, excluded.engaged_ms),
                         chat_ms = CASE WHEN ? THEN excluded.chat_ms ELSE ${table}.chat_ms END,
                         live = CASE WHEN ? THEN true ELSE ${table}.live END,
+                        live_seconds = CASE WHEN ? THEN excluded.live_seconds WHEN ? THEN GREATEST(${table}.live_seconds, excluded.live_seconds) ELSE ${table}.live_seconds END,
                         furthest_bucket = CASE
                             WHEN excluded.furthest_bucket IS NULL THEN ${table}.furthest_bucket
                             WHEN ${table}.furthest_bucket IS NULL OR excluded.furthest_bucket > ${table}.furthest_bucket
                                 THEN excluded.furthest_bucket
                             ELSE ${table}.furthest_bucket END`,
             [ref.service, ref.kind, ref.id, actor, now, real ? now : null, pub ? now : null, newPerson ? now : null,
-                completed ? now : null, now, watched, engaged ? now : null, how === 'live', bucket, how === 'chat' ? now : null, how === 'chat', how === 'live']);
+                completed ? now : null, how !== 'live' || renewSeen ? now : null, watched, engaged ? now : null, renewSeen, bucket,
+                how === 'chat' ? now : null, how === 'live' ? seconds : 0, renewSeen, how === 'chat', renewSeen, liveStart, how === 'live']);
         }
 
         if (movedBucket) {
@@ -559,11 +591,12 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
             [ref.service, ref.kind, ref.id, bucket]);
         }
 
+        // The peak is raised only by a viewer who is watching now (this event renewed them).
         let livePeak = null;
-        if (how === 'live') {
+        if (renewSeen) {
             const seen = await db.get(
-                `SELECT COUNT(*) AS n FROM ${actorTable} WHERE service = ? AND kind = ? AND item_id = ? AND live = true AND last_seen_ms >= ?`,
-                [ref.service, ref.kind, ref.id, now - LIVE_WINDOW_MS]);
+                `SELECT COUNT(*) AS n FROM ${actorTable} WHERE service = ? AND kind = ? AND item_id = ? AND live = true AND last_seen_ms >= ? AND last_seen_ms <= ?`,
+                [ref.service, ref.kind, ref.id, now - LIVE_WINDOW_MS, now]);
             livePeak = Math.max(1, n(seen && seen.n));
         }
 
@@ -891,13 +924,18 @@ async function countsMany(refs, { realFor = () => false } = {}) {
  * (for instance one item's views by site: scope=site&service=&kind=&item_id=). `scope=creator` without `id` lists every
  * creator (the route allows it to a service or an admin only). `offset_days=N` moves the window N days back (the period
  * before); `by_day: true` adds `daily: [{ day, views, peak_concurrent, …real }]` for the same window and filters.
+ *
+ * `computed_at` (ISO time) is the one clock the answer was computed from: the window's days, the 48 hours and the
+ * watching-now window all come from it, so a day or hour boundary never splits one answer, and a reader (Report's
+ * "Updated …" line) can say how old a copy is, even one a shared cache kept. `now` sets it (tests); default Date.now().
  */
-async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false, by_agent = false, by_hour = false, by_kind = false, by_kind_real = null, people = false, live_now = false, wiki_allowed = false, creator_visible = true } = {}) {
+async function aggregate({ now = null, scope = 'item', id = null, days = 30, offset_days = 0, service = null, kind = null, item_id = null, creator = null, limit = 100, real = false, by_day = false, by_agent = false, by_hour = false, by_kind = false, by_kind_real = null, people = false, live_now = false, wiki_allowed = false, creator_visible = true } = {}) {
     if (!['item', 'creator', 'site'].includes(scope)) return { error: 'views.scope' };
+    const at = Number.isSafeInteger(now) && now > 0 ? now : Date.now();
     const d = Math.max(1, Math.min(365, parseInt(days, 10) || 30));
     const shift = Math.max(0, Math.min(3650, parseInt(offset_days, 10) || 0));
-    const to = dayOf(Date.now() - shift * 86_400_000);
-    const from = dayOf(Date.now() - (shift + d - 1) * 86_400_000);
+    const to = dayOf(at - shift * 86_400_000);
+    const from = dayOf(at - (shift + d - 1) * 86_400_000);
     const where = ['t.day >= ?', 't.day <= ?', NON_AUDIENCE_SQL('t')];
     const params = [from, to];
     const owner = creator == null || creator === '' ? null : String(creator);
@@ -905,7 +943,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     // from the item days. Chat creator attribution is always read through Chat's trusted owner table, never the
     // browser-supplied creator_subject stored by legacy rows.
     const table = scope === 'site' ? 'content_view_site_days' : 'content_view_days';
-    if (scope === 'creator' && id != null && id !== '') { where.push(`${effectiveCreator('t')} = ?`); params.push(String(id)); }
+    if (scope === 'creator' && id != null && id !== '') { const c = creatorIs('t', id); where.push(c.sql); params.push(...c.params); }
     if (scope === 'site' && id) { where.push('t.site = ?'); params.push(String(id)); }
     if (scope === 'item' && !owner) {
         where.push('t.service = ?', 't.kind = ?', 't.item_id = ?');
@@ -915,7 +953,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         if (kind) { where.push('t.kind = ?'); params.push(String(kind)); }
         if (item_id != null && item_id !== '') { where.push('t.item_id = ?'); params.push(String(item_id)); }
     }
-    if (owner) { where.push(`${effectiveCreator('t')} = ?`); params.push(owner); }
+    if (owner) { const c = creatorIs('t', owner); where.push(c.sql); params.push(...c.params); }
     // Restricted Wiki rows: block historical/untrusted Wiki attribution from creator grouping/filters everywhere, block
     // restricted real breakdowns unless the caller is the trusted Wiki service or an admin, and gate live actor counts
     // independently of `real`. Public views use one public row set (including ordinary Wiki views) at every grouping
@@ -973,7 +1011,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     const realTotalsRow = restrictReal ? (restrictedRow(totalsRow) || {}) : totalsRow;
     const totals = { views: n(totalsRow && totalsRow.views), peak_concurrent: totalsRow && totalsRow.live_peak != null ? n(totalsRow.live_peak) : null,
         ...(real ? realOfRow(realTotalsRow || {}) : {}) };
-    const answer = { scope, id: id || null, days: d, from, to, real: !!real, rows: out, totals };
+    const answer = { scope, id: id || null, days: d, from, to, computed_at: new Date(at).toISOString(), real: !!real, rows: out, totals };
     // By kind (12-17, plan views step 4: Report's by-kind breakdown): the same filtered days grouped by service and kind.
     if (by_kind) {
         const kindPeak = table === 'content_view_days' ? 'MAX(t.live_peak) AS live_peak' : 'NULL AS live_peak';
@@ -1020,7 +1058,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
         const bw = ['b.day >= ?', 'b.day <= ?', NON_AUDIENCE_SQL('b')];
         const bp = [from, to];
         if (oneItem) { bw.push('b.service = ?', 'b.kind = ?', 'b.item_id = ?'); bp.push(String(service || ''), String(kind || ''), String(id || '')); }
-        else { bw.push(`${effectiveCreator('b')} = ?`); bp.push(String(id)); }
+        else { const c = creatorIs('b', id); bw.push(c.sql); bp.push(...c.params); }
         if (excludeWikiBreakdown) bw.push("b.service <> 'wiki'");
         const botRows = await db.all(
             `SELECT b.agent, SUM(b.views) AS views FROM content_view_bot_days b ${CHAT_JOIN('b')} WHERE ${bw.join(' AND ')} GROUP BY b.agent ORDER BY SUM(b.views) DESC, b.agent ASC LIMIT 20`,
@@ -1030,14 +1068,14 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     // Views by hour (Task D; 0037): the last 48 UTC hours, oldest first, zero hours included, item or one creator only.
     if (by_hour && real && (oneItem || oneCreator)) {
         const HOUR_MS = 3_600_000;
-        const endMs = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
+        const endMs = Math.floor(at / HOUR_MS) * HOUR_MS;
         const startMs = endMs - 47 * HOUR_MS;
         const hw = ['h.hour >= ?', 'h.hour <= ?', NON_AUDIENCE_SQL('h')];
         const hp = [hourOf(startMs), hourOf(endMs)];
         if (oneItem) {
             hw.push('h.service = ?', 'h.kind = ?', 'h.item_id = ?');
             hp.push(String(service || ''), String(kind || ''), String(id || ''));
-        } else { hw.push(`${effectiveCreator('h')} = ?`); hp.push(String(id)); }
+        } else { const c = creatorIs('h', id); hw.push(c.sql); hp.push(...c.params); }
         if (excludeWikiBreakdown) hw.push("h.service <> 'wiki'");
         const hourRows = await db.all(
             `SELECT h.hour, SUM(h.views) AS views, SUM(h.engaged) AS engaged FROM content_view_hours h ${CHAT_JOIN('h')} WHERE ${hw.join(' AND ')} GROUP BY h.hour`,
@@ -1090,10 +1128,11 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
                  FROM actors WHERE seen = 1`,
                 [fromMs, toMs, fromMs, toMs, ...ap, fromMs, toMs]);
         } else {
+            const c = creatorIs('d', id);
             row = await db.get(
                 `WITH creator_items AS (
                      SELECT DISTINCT d.service, d.kind, d.item_id FROM content_view_days d ${CHAT_JOIN('d')}
-                     WHERE ${effectiveCreator('d')} = ? AND ${NON_AUDIENCE_SQL('d')}${excludeWikiBreakdown ? " AND d.service <> 'wiki'" : ''}
+                     WHERE ${c.sql} AND ${NON_AUDIENCE_SQL('d')}${excludeWikiBreakdown ? " AND d.service <> 'wiki'" : ''}
                  ), actors AS (
                      SELECT a.actor, MIN(a.first_ms) AS first_ms,
                             MAX(CASE WHEN a.last_view_ms >= ? AND a.last_view_ms < ? THEN 1 ELSE 0 END) AS seen,
@@ -1106,7 +1145,7 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
                         SUM(CASE WHEN first_ms >= ? AND first_ms < ? THEN 1 ELSE 0 END) AS new_people,
                         SUM(CASE WHEN chatted = 1 THEN 1 ELSE 0 END) AS chatters
                  FROM actors WHERE seen = 1`,
-                [String(id), fromMs, toMs, fromMs, toMs, fromMs, toMs]);
+                [...c.params, fromMs, toMs, fromMs, toMs, fromMs, toMs]);
         }
         const total = n(row && row.total);
         const fresh = n(row && row.new_people);
@@ -1124,17 +1163,19 @@ async function aggregate({ scope = 'item', id = null, days = 30, offset_days = 0
     // scope narrows through that creator's items; which delivering site a viewer came through cannot narrow it.
     // The route decides who may ask (bare site totals are open stats; anything narrower is a real answer only).
     if (live_now) {
-        const aw = ['a.live = true', 'a.last_seen_ms >= ?'];
+        const aw = ['a.live = true', 'a.last_seen_ms >= ?', 'a.last_seen_ms <= ?'];
         const ap = [];
         let join = '';
         if (oneCreator || owner) {
+            const c = creatorIs('d', oneCreator ? id : owner);
             join = `JOIN (SELECT DISTINCT d.service, d.kind, d.item_id FROM content_view_days d ${CHAT_JOIN('d')}
-                    WHERE ${effectiveCreator('d')} = ? AND ${NON_AUDIENCE_SQL('d')}${excludeWikiLive ? " AND d.service <> 'wiki'" : ''}) ci
+                    WHERE ${c.sql} AND ${NON_AUDIENCE_SQL('d')}${excludeWikiLive ? " AND d.service <> 'wiki'" : ''}) ci
                     ON ci.service = a.service AND ci.kind = a.kind AND ci.item_id = a.item_id`;
-            ap.push(oneCreator ? String(id) : owner);
+            ap.push(...c.params);
         }
         if (excludeWikiLive) aw.push("a.service <> 'wiki'");
-        ap.push(Date.now() - LIVE_WINDOW_MS);
+        ap.push(at - LIVE_WINDOW_MS);
+        ap.push(at);
         if (oneItem) {
             aw.push('a.service = ?', 'a.kind = ?', 'a.item_id = ?');
             ap.push(String(service || ''), String(kind || ''), String(id || ''));
