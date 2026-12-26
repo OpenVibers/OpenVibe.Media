@@ -8,7 +8,7 @@
   "domain": "openvibe.media",
   "contracts": "openvibe-contracts v0.503.0",
   "sdk": "openvibe-sdk v0.248.0",
-  "shared": "openvibe-shared v4.525.0",
+  "shared": "openvibe-shared v4.526.0",
   "capabilities": [
     "media.object.upload",
     "media.object.read",
