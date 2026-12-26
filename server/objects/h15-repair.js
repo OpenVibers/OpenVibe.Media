@@ -87,17 +87,18 @@ async function apply(h, step, facts = {}) {
     const tx = async () => await h.tx(async () => {
         if (step.action === 'rebaseline' || step.action === 'regenerate' || step.action === 'resize') {
             const provider = step.action === 'regenerate' ? 'local' : step.provider;
-            const loc = await h.prepare('SELECT id, state, size_bytes FROM media_locations WHERE object_id = ? AND provider = ?').get(obj.id, provider);
+            const loc = await h.prepare('SELECT id, state, size_bytes, checksum FROM media_locations WHERE object_id = ? AND provider = ?').get(obj.id, provider);
             if (!loc) return { ...step, skipped: `no ${provider} location` };
             if (step.action === 'resize' && facts.sha256 !== obj.content_hash) return { ...step, skipped: 'the copy does not hash to the object\'s content_hash' };
             const r = await h.prepare("UPDATE media_objects SET size_bytes = ?, content_hash = ?, updated_at = ov_now() WHERE id = ? AND size_bytes IS NOT DISTINCT FROM ? AND content_hash IS NOT DISTINCT FROM ?")
                 .run(facts.size, facts.sha256, obj.id, obj.size_bytes, obj.content_hash);
             if (!r.changes) return { ...step, skipped: 'the object changed since it was read' };
-            await h.prepare("UPDATE media_locations SET state = 'present', size_bytes = ?, verified_at = ov_now(), updated_at = ov_now() WHERE id = ?").run(facts.size, loc.id);
+            // The copy records the sha256 of the bytes just read: an older checksum would leave it stale (copy-report.js).
+            await h.prepare("UPDATE media_locations SET state = 'present', size_bytes = ?, checksum = ?, verified_at = ov_now(), updated_at = ov_now() WHERE id = ?").run(facts.size, facts.sha256, loc.id);
             const legacy = step.action === 'regenerate' ? null : await legacySize(h, step.legacy_ref, facts.size);
             return {
                 ...step,
-                old: { size_bytes: obj.size_bytes, content_hash: obj.content_hash, location_state: loc.state, location_size: loc.size_bytes, ...(legacy ? { legacy_file_size: legacy.old } : {}) },
+                old: { size_bytes: obj.size_bytes, content_hash: obj.content_hash, location_state: loc.state, location_size: loc.size_bytes, location_checksum: loc.checksum ?? null, ...(legacy ? { legacy_file_size: legacy.old } : {}) },
                 new: { size_bytes: facts.size, content_hash: facts.sha256, location_state: 'present', ...(legacy ? { legacy_file_size: facts.size } : {}) },
             };
         }
@@ -138,6 +139,8 @@ async function rollback(h, change) {
         if (!r.changes) return { ...change, skipped: 'the row changed since' };
         const provider = change.action === 'regenerate' ? 'local' : change.provider;
         await h.prepare('UPDATE media_locations SET state = ?, size_bytes = ? WHERE object_id = ? AND provider = ?').run(change.old.location_state, change.old.location_size, change.object_id, provider);
+        // A rollback file written before the checksum was recorded has no location_checksum: that run left it as it was.
+        if ('location_checksum' in change.old) await h.prepare('UPDATE media_locations SET checksum = ? WHERE object_id = ? AND provider = ?').run(change.old.location_checksum, change.object_id, provider);
         const m = VOD_REF.exec(String(change.legacy_ref || ''));
         if (m && 'legacy_file_size' in change.old) await h.prepare('UPDATE vods SET file_size = ? WHERE id = ? AND file_size IS NOT DISTINCT FROM ?').run(change.old.legacy_file_size, Number(m[1]), change.new.legacy_file_size);
         return { ...change, restored: true };
