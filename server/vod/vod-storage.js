@@ -1163,6 +1163,7 @@ const sweepState = {
     stalledPasses: 0,   // consecutive pressure passes that freed nothing although they could have (assessDrain)
     stalled: false,
     nothingEligible: false,   // last pass was under pressure with nothing old enough to move (logged once per change)
+    lastFailure: null,   // { at } of a pass that threw after the last one that finished (/me/ops: its counts are out of date)
     offloadMode: null,   // the host's effect on the last pass: null | 'sooner' | 'wait' (hostOffloadPlan; logged once per change)
 };
 const alertLastSentAt = new Map(); // kind → epoch ms
@@ -1437,6 +1438,8 @@ async function runSweep() {
             underPressure,
             critical,
             stillNeedsDrain,
+            // Uploads this pass left for a rebuild for seeking (moveToCold { deferred }); /me/ops shows them as waiting.
+            skippedWaiting,
             skippedBackoff,
             skippedHeld,
             quarantined,
@@ -1452,12 +1455,14 @@ async function runSweep() {
         };
         sweepState.lastRunAt = Date.now();
         sweepState.lastResult = summary;
+        sweepState.lastFailure = null;
         if (migrated || promoted || demoted) {
             console.log(`[VodStorage] Sweep: ${migrated} migrated to B2, ${promoted} promoted to R2, ${demoted} demoted R2 to B2, ${(bytesFreed / 1048576).toFixed(1)} MB freed locally`);
         }
         return summary;
     } catch (err) {
         console.error('[VodStorage] Sweep error:', err.message);
+        sweepState.lastFailure = { at: Date.now() };
         return { error: err.message };
     } finally {
         sweepRunning = false;
@@ -1704,6 +1709,10 @@ function sweepInfo() {
         lastResult: sweepState.lastResult,
         stalled: sweepState.stalled,
         stalledPasses: sweepState.stalledPasses,
+        // false once the B2 check failed: runSweep then skips every pass ('B2 unhealthy') until it answers again
+        b2Healthy: providerHealthy.b2 !== false,
+        // a pass that threw after the last one that finished: lastResult is then older than what the sweep does now
+        lastFailure: sweepState.lastFailure ? { at: iso(sweepState.lastFailure.at) } : null,
     };
 }
 
