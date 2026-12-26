@@ -16,7 +16,20 @@ function invalid(message) {
     return err;
 }
 
+// A pending answer (the frame service's 202 frames.pending: the rebuild goes on and a retry joins it) is not failed
+// work; the caller is told to come back instead of being told the frame data is unavailable.
+const PENDING_MESSAGE = 'The frame is still being built; try again shortly';
+function isPending(err) {
+    return Boolean(err) && !err.mcpMessage && (err.status === 202 || err.code === 'frames.pending');
+}
+
 function frameError(err) {
+    if (isPending(err)) {
+        const out = new Error(PENDING_MESSAGE);
+        out.status = 503;
+        out.mcpMessage = PENDING_MESSAGE;
+        return out;
+    }
     const raw = err && Number.isInteger(err.status) ? err.status : 503;
     const status = raw === 400 ? 400 : raw === 410 ? 410 : raw === 429 ? 429 : raw === 401 ? 401
         : raw === 403 || raw === 404 ? 404 : 503;
@@ -178,6 +191,8 @@ function createFrameTools({ frames, reads, objects } = {}) {
             await requireObjectOwner(reads, objects, context, objectId);
         } catch (err) {
             if (err && err.status && err.mcpMessage) throw err;
+            // Access may have been withdrawn while the build ran: check ownership again before saying it is pending.
+            if (isPending(err)) await requireObjectOwner(reads, objects, context, objectId);
             throw frameError(err);
         }
         return out;
@@ -206,6 +221,8 @@ function createFrameTools({ frames, reads, objects } = {}) {
         } catch (err) {
             if (out && typeof out.release === 'function') { try { out.release(); } catch { /* best effort */ } }
             if (err && err.status && err.mcpMessage) throw err;
+            // Access may have been withdrawn while the build ran: check ownership again before saying it is pending.
+            if (isPending(err)) await requireObjectOwner(reads, objects, context, objectId);
             throw frameError(err);
         }
         return out;
@@ -242,6 +259,8 @@ function createFrameTools({ frames, reads, objects } = {}) {
         } catch (err) {
             if (out && typeof out.release === 'function') { try { out.release(); } catch { /* best effort */ } }
             if (err && err.status && err.mcpMessage) throw err;
+            // Access may have been withdrawn while the build ran: check ownership again before saying it is pending.
+            if (isPending(err)) await requireObjectOwner(reads, objects, context, objectId);
             throw frameError(err);
         }
         return out;
