@@ -143,7 +143,9 @@ async function projection(appId) {
  * known), else from the last pass: 'critical' or 'pressure' (the disk drain), 'usual'; null before the first pass of
  * this process; 'failed' when the latest pass threw after the last one that finished (at is that failure's time; the last
  * result's counts are out of date, so what waits is not known; the error text stays in the journal). host: what the host's headroom answer made of the
- * pass ('sooner' | 'wait'), when the sweep records one. Each waiting count is null when the pass did not record it, never 0.
+ * pass ('sooner' | 'wait'), when the sweep records one. Each waiting count is null when the pass did not record it, never 0;
+ * waiting.host only counts while the host's headroom gate is on (the pass records `headroom`): with it off (the default)
+ * the sweep still writes deferredOffloads 0, which is no wait at all, so it is null and not shown.
  */
 function offloadView(last, { enabled, b2, b2Healthy, failure = null }) {
     if (!enabled || !b2) return { mode: 'off', host: null, at: null, waiting: null };
@@ -151,7 +153,7 @@ function offloadView(last, { enabled, b2, b2Healthy, failure = null }) {
     if (failure) return { mode: 'failed', host: null, at: failure.at || null, waiting: null };
     if (!last) return null;
     const count = (v) => (v === null || v === undefined || !Number.isFinite(Number(v)) ? null : Number(v));
-    const waiting = { back_off: count(last.skippedBackoff), rebuild: count(last.skippedWaiting), host: count(last.deferredOffloads) };
+    const waiting = { back_off: count(last.skippedBackoff), rebuild: count(last.skippedWaiting), host: last.headroom ? count(last.deferredOffloads) : null };
     const known = Object.values(waiting).filter((v) => v !== null);
     return {
         mode: last.underPressure ? (last.critical ? 'critical' : 'pressure') : 'usual',

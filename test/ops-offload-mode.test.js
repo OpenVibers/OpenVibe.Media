@@ -114,6 +114,9 @@ const s3 = http.createServer((req, res) => {
         let release = health.claimLayout(3);   // the health job is rebuilding VOD 3's file
         const first = await storage.runSweep();
         assert.deepStrictEqual([first.migrated, (first.errors || []).length, first.skippedWaiting], [1, 1, 1], JSON.stringify(first));
+        // The host's headroom gate is off (MEDIA_HEADROOM_CMD empty, the default): the pass still writes deferredOffloads 0
+        // (#818) and no headroom; that is no wait, so the page shows no host count rather than "0 for the host's headroom".
+        assert.deepStrictEqual([first.deferredOffloads, first.headroom], [0, undefined], JSON.stringify(first));
         p = await page();
         assert.deepStrictEqual(p.o.waiting, { total: 1, back_off: 0, rebuild: 1, host: null }, JSON.stringify(p.o));
         assert.deepStrictEqual([p.o.mode, p.o.host], ['usual', null]);
@@ -153,7 +156,7 @@ const s3 = http.createServer((req, res) => {
         p = await page();
         assert.deepStrictEqual(p.o.waiting, { total: last.skippedBackoff, back_off: last.skippedBackoff, rebuild: null, host: null });
         assert.ok(!p.html.includes('to be rebuilt for seeking first</dd>'), 'no "0 to be rebuilt" for a pass that did not count them');
-        storage.sweepInfo = () => ({ ...real(), lastResult: { ...last, underPressure: false, critical: false, offloadMode: 'wait', deferredOffloads: 4, skippedBackoff: 0, skippedWaiting: 0 } });
+        storage.sweepInfo = () => ({ ...real(), lastResult: { ...last, underPressure: false, critical: false, offloadMode: 'wait', deferredOffloads: 4, headroom: { batch: 'defer', storage: 'ok', reasons: ['load high'] }, skippedBackoff: 0, skippedWaiting: 0 } });
         p = await page();
         assert.deepStrictEqual([p.o.mode, p.o.host, p.o.waiting.total, p.o.waiting.host], ['usual', 'wait', 4, 4]);
         assert.ok(cards(p.html).includes('<b>Usual (the host asks to wait)</b><span>offload mode</span>'), cards(p.html));
