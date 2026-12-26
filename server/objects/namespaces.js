@@ -342,7 +342,7 @@ async function publicShape(app, row, fresh = null) {
 module.exports = {
     SEGMENT_RE, POLICY_KEYS, parsePolicy, validatePolicy,
     get, listForTenant, within, chain, effectivePolicy, isStrict, resolveName, ensure,
-    usage, limitsOf, checkQuota,
+    usage, limitsOf, lockQuota, checkQuota,
     reservation, reserve, touch, settle, release, expireReservations,
     reconcile, reconcileChain, reconcileAll, publicShape,
 };
