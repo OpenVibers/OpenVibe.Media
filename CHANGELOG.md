@@ -38,6 +38,11 @@
   or the strip was still queued. The cold rebuild now stops a little before the deadline, so there is time to
   recheck access, source and recording state before answering; access lost meanwhile is still 404. A retry reuses
   the finished frames. Failed work stays 503, and the MCP strip tool is unchanged.
+- **The frame MCP tools say a frame is still being built (2026-12-24, plan 326).** When the frame service answers that
+  a frame is pending (202 `frames.pending`: the build goes on and a retry joins it), `media.frame.at`, `.strip` and
+  `.search` now say "The frame is still being built; try again shortly" instead of "Frame data is unavailable". The
+  owner is checked again first, so access withdrawn during the build still answers "Broadcast not found". Failed work
+  keeps its old message. The tools do not ask for pending answers yet, so nothing changes in production.
 - **A new video is queued for enrichment straight away (2026-12-24, off).** With `MEDIA_ENRICH_ON_READY=1` a
   recording that finalizes, a clip that is cut and a video upload that completes have their seek sprite queued at
   once, in the live or new lane, instead of waiting for the timed run. It uses the backfill's rules and its one key per
