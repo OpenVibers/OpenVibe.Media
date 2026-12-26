@@ -16,6 +16,9 @@
  *                                     - VODs, clips and files are removed like their delete routes do (the bytes
  *                                       everywhere, the row, and the object through the row-delete trigger);
  *                                     - the thumbnails of those VODs and clips are marked deleted;
+ *                                     - the timeline markers of every object erased go with it (only the owner
+ *                                       writes them, and updated_by names that owner); on an object that is
+ *                                       someone else's now (an ownership transfer) they stay without the person's id;
  *                                     - the sounds the subject made go with their renders, versions and moments,
  *                                       and the ledger of what they encoded.
  *                                     - other people's sounds over their objects no longer name them as the
@@ -218,6 +221,11 @@ async function erase(db, subjects, { resolve } = {}) {
     // Other people's sounds over the person's media no longer name the person as the source's owner (those sounds were
     // marked deleted with their source, trigger 0055).
     await db.prepare(`UPDATE media_sound_inputs SET source_owner_subject = NULL WHERE source_owner_subject IN ${inList(subjects)}`).run(...subjects);
+    // Markers the person set on a recording they have since handed over stay the new owner's, without the person's id.
+    // Their own objects' markers went with them above; a held one's stay as they are until eraseReleased takes them.
+    const markerKeys = subjects.map((s) => `user:${s}`);
+    await db.prepare(`UPDATE media_timeline_markers m SET updated_by = NULL FROM media_objects o
+        WHERE o.id = m.object_id AND m.updated_by IN ${inList(markerKeys)} AND NOT COALESCE(${mine.where}, false)`).run(...markerKeys, ...mine.params);
     // The recording's share.v1 row goes with the recording: ownership, memberships, requests and transfers.
     // share_log is the append-only audit trail and stays (ids only, no titles or content).
     for (const subject of subjects) {
@@ -263,6 +271,14 @@ function stillTheirs(subjects, item) {
  * hold. The row goes before the bytes: its delete trigger refuses a hold placed since isHeld, and then no byte is gone.
  */
 async function eraseObject(db, o, erased) {
+    const done = await eraseObjectRow(db, o, erased);
+    // Its timeline markers (highlights, chapters) go with it: an erased object's row stays (soft-deleted), and so would
+    // updated_by, the owner who set them.
+    if (done) await db.prepare('DELETE FROM media_timeline_markers WHERE object_id = ?').run(o.id);
+    return done;
+}
+
+async function eraseObjectRow(db, o, erased) {
     const model = require('./objects/model');
     const bump = (k) => { erased[k] = (erased[k] || 0) + 1; };
     if (await model.isHeld(o.id)) return false;
