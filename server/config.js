@@ -181,7 +181,8 @@ const config = {
         // new recordings had no timeline for hours, and at the per-tenant cap the next requests were refused.
         heavyMaxWaitMin: Math.max(0, intEnv('MEDIA_JOBS_HEAVY_MAX_WAIT_MIN', 60)),
         // Ask the host before batch work (server/jobs/headroom.js): e.g. `ovhost headroom --json`. Empty (default) = never
-        // ask, batch work runs as before. On, the heavy lane and the tiering sweep's R2 promotions wait while it says defer.
+        // ask, batch work runs as before. On, the heavy lane, the tiering sweep's R2 promotions and routine VOD offloads
+        // to B2 wait while it says defer; when it says storage offload, finished recordings move to B2 after a few hours.
         headroomCmd: String(process.env.MEDIA_HEADROOM_CMD || '').trim(),
         headroomCacheS: Math.max(10, intEnv('MEDIA_HEADROOM_CACHE_S', 60)),
         leaseS: Math.max(30, intEnv('MEDIA_JOBS_LEASE_S', 120)),
@@ -199,6 +200,12 @@ const config = {
         // never), newest items first. Each is a 6 s 320 px encode in the light lane.
         previewBackfillMin: intEnv('MEDIA_PREVIEW_BACKFILL_MIN', 5),
         previewBackfillBatch: Math.max(1, Math.min(10, intEnv('MEDIA_PREVIEW_BACKFILL_BATCH', 2))),
+        // The media enrichment backfill (server/jobs/enrich-backfill.js): seek sprites for ready videos, live then new
+        // then older ones, this often (minutes; 0 = never, the default). At most BATCH of its jobs queued or running at
+        // a time; NEW_HOURS is how recent an object must be to go before the backfill.
+        enrichBackfillMin: Math.max(0, intEnv('MEDIA_ENRICH_BACKFILL_MIN', 0)),
+        enrichBackfillBatch: Math.max(1, Math.min(20, intEnv('MEDIA_ENRICH_BACKFILL_BATCH', 4))),
+        enrichNewHours: Math.max(1, intEnv('MEDIA_ENRICH_NEW_HOURS', 24)),
         retentionDays: intEnv('MEDIA_JOBS_RETENTION_DAYS', 30),     // finished thumbnail jobs are pruned after this
     },
 
