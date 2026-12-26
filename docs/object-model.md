@@ -1072,6 +1072,7 @@ deleted object's R2 copy stays (so its purge waits) until the gate is on again.
 | `MEDIA_JOBS_POLL_MS` | 5000 | worker poll interval |
 | `MEDIA_JOBS_LIGHT_CONCURRENCY` / `_HEAVY_CONCURRENCY` / `_FINALIZE_CONCURRENCY` | 2 / 1 / 1 | jobs per lane |
 | `MEDIA_FINALIZE_ORPHAN_GRACE_S` / `MEDIA_FINALIZE_SWEEP_S` | 180 / 120 | an orphaned recording's file must be idle this long; the orphan sweep runs this often |
+| `MEDIA_ENRICH_BACKFILL_MIN` / `_BATCH` / `MEDIA_ENRICH_NEW_HOURS` | 0 / 4 / 24 | the enrichment backfill (`server/jobs/enrich-backfill.js`, off at `0`): this often, queue `object.sprite` for ready videos with no `sprite` yet, live (a stream that ended in the last `NEW_HOURS`) then new then older objects, newest first; never an audio-only recording or clip, nor an object whose `object.sprite` job already waits; a stream counts from its end (created_at + duration); at most `BATCH` queued or running, none counted in a tenant's active-job cap; a job whose object was held or got its sprite since it was queued ends skipped; one job per object ever (key `enrich.sprite:<id>`), so a second run queues nothing; an older object's job is claimed only after other due work of its lane |
 | `MEDIA_HASH_INTERVAL_MIN` | 15 | queue `object.hash` per tenant this often (`0` = only on demand) |
 | `MEDIA_HASH_BUDGET_MB` / `_MAX_FILE_MB` / `_SETTLE_S` | 4096 / 20480 / 120 | bytes read per run; largest file hashed; a file changed this recently waits |
 | `MEDIA_ORPHAN_SCAN_DAYS` | 30 | queue the storage orphan report this often (`0` = only on demand) |

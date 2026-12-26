@@ -190,6 +190,12 @@ const config = {
         // never), newest items first. Each is a 6 s 320 px encode in the light lane.
         previewBackfillMin: intEnv('MEDIA_PREVIEW_BACKFILL_MIN', 5),
         previewBackfillBatch: Math.max(1, Math.min(10, intEnv('MEDIA_PREVIEW_BACKFILL_BATCH', 2))),
+        // The media enrichment backfill (server/jobs/enrich-backfill.js): seek sprites for ready videos, live then new
+        // then older ones, this often (minutes; 0 = never, the default). At most BATCH of its jobs queued or running at
+        // a time; NEW_HOURS is how recent an object must be to go before the backfill.
+        enrichBackfillMin: Math.max(0, intEnv('MEDIA_ENRICH_BACKFILL_MIN', 0)),
+        enrichBackfillBatch: Math.max(1, Math.min(20, intEnv('MEDIA_ENRICH_BACKFILL_BATCH', 4))),
+        enrichNewHours: Math.max(1, intEnv('MEDIA_ENRICH_NEW_HOURS', 24)),
         retentionDays: intEnv('MEDIA_JOBS_RETENTION_DAYS', 30),     // finished thumbnail jobs are pruned after this
     },
 

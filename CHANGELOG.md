@@ -104,6 +104,16 @@
   killed at its time budget or by a restart, or one whose probe timed out, is asked again later, and a recording
   deleted while it is rebuilt is not brought back by the rebuilt copy.
 
+- **An enrichment backfill that puts live and new videos first (2026-12-23, off).** `MEDIA_ENRICH_BACKFILL_MIN`
+  (default `0`, never) runs `server/jobs/enrich-backfill.js`: it queues seek sprites (`object.sprite`) for ready videos
+  that have none, a stream that just ended first, then new objects, then older ones, newest first, at most
+  `MEDIA_ENRICH_BACKFILL_BATCH` (4) at a time. Each object gets one job ever, so running it twice queues nothing.
+  The worker takes an older object's job only when no other job of its lane is due, so a backlog never delays new
+  work. Audio (also an audio-only recording or clip kept as webm), virtual clips, held, deleted and developer-project
+  objects are skipped, and so is an object whose sprite job already waits. A stream counts as just ended from its end,
+  not its start. A job whose object was held or got its sprite after it was queued ends skipped when it runs. These
+  jobs do not count against a tenant's 50 active jobs, so they never get the tenant's own work refused.
+
 - **Recordings cost less to send (2026-12-23).** The paid store hit its daily download cap and refused every read until
   midnight UTC. The cache on our own disk grows from 5 GB to 60 GB (it gives way below 40 GB free) and keeps a slice
   30 days; a download goes through it like playback; replacing a file refreshes only the slices the cache holds, not
