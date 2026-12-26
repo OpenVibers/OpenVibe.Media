@@ -35,8 +35,8 @@
  *   report({ appId })       the operator views' part (database only), with the objects over promoteMaxSizeMb
  *                           that have the demand to promote counted apart (oversizeBlocked)
  *   receipts24h({ appId })  the last day's decisions as receipts: decided (a dry run) apart from applied (a move
- *                           made), a hold apart from other refusals, and the objects waiting out a failed move's
- *                           back-off with when the sweep may retry them (database only)
+ *                           made), a hold apart from other refusals, and the recent failed moves still within their
+ *                           back-off, with when it ends (database only; not a retry queue)
  *   oversizeBlockedCount(settings, { demand })  how many objects have the demand to promote but are over
  *                           promoteMaxSizeMb; each sweep records it (oversize_blocked) for /metrics
  *
@@ -434,6 +434,10 @@ async function demote(objectId, ctx = {}) {
     // so it proposes (and projects the freed R2 cost of) only the demotions a live sweep could make.
     const check = await confirmCanonical(obj, canon);
     if (!check.ok) return await log('refused', `${why}; refused: ${check.why}; the R2 copy is kept (it may be the last good copy)`, { error: check.why });
+    // A hold placed while the canonical copy was checked wins: placement stays as it is, the R2 copy is kept.
+    if (await model().isHeld(obj.id)) {
+        return await log('refused', `${why}; refused: the object was put under a hold while its canonical copy was checked (the R2 copy is kept)`, { error: 'held', held: true });
+    }
     if (!settings.active) return await log('dry_run', `gate off (active = false): would demote: ${why}`);
     await db.getDb().tx(async () => {
         await events().recordPlacement('media.replica.draining', obj.app_id, subjectOf(obj), {
@@ -900,20 +904,23 @@ async function counts24h(appId = null) {
 
 /**
  * The last day's decisions as receipts, by action (appId narrows them): { promote: { decided, applied, already, held,
- * refused, failed }, demote: {…}, backoff: { promote, demote, objects: [{ object_id, app_id, action, failed_at,
- * retry_after, error }] } }. backoff is now, not 24 hours: the objects whose move is still open (a ready object not
- * yet in R2, an R2 copy still on record) and failed within FAILED_BACKOFF_H hours (as inBackoff reads it), so the
- * sweep skips them, newest failure first, at most `limit` listed (none with list false: the counts alone, as /metrics reads them).
+ * refused, failed }, demote: {…}, backoff: { hours, promote, demote, objects: [{ object_id, app_id, action, failed_at,
+ * retry_after, error }] } }. backoff is now, not 24 hours: the recent failures still within FAILED_BACKOFF_H hours
+ * (as inBackoff reads it) whose move is still open (a ready object not yet in R2, an R2 copy still on record), newest
+ * failure first, at most `limit` listed (none with list false: the counts alone, as /metrics reads them). It is not a
+ * retry queue: retry_after is when the back-off ends, and the sweep checks the back-off only for the objects it
+ * selects (demand first), so one whose demand has fallen is never tried again. What the sweep actually held back is
+ * its result's skipped_backoff.
  */
 async function receipts24h({ appId = null, limit = 20, list = true } = {}) {
     const empty = () => Object.fromEntries(RECEIPTS.map((k) => [k, 0]));
-    const out = { promote: empty(), demote: empty(), backoff: { promote: 0, demote: 0, objects: [] } };
+    const out = { promote: empty(), demote: empty(), backoff: { hours: FAILED_BACKOFF_H, promote: 0, demote: 0, objects: [] } };
     const scope = appId ? ' AND app_id = ?' : '';
     for (const r of await db.all(`SELECT action, ${RECEIPT_SQL} AS receipt, COUNT(*) AS n
                             FROM media_object_tier_decisions WHERE decided_at >= ov_now_iso('-1 day')${scope} GROUP BY 1, 2`, appId ? [appId] : [])) {
         if (out[r.action] && RECEIPTS.includes(r.receipt)) out[r.action][r.receipt] += Number(r.n) || 0;
     }
-    // Only a move still open waits: a promotion of a ready native object with no R2 copy yet, a demotion of an R2
+    // Only a move still open is listed: a promotion of a ready native object with no R2 copy yet, a demotion of an R2
     // copy still on record. A deleted object, or a move made since (manually or by the next try), retries nothing.
     const waiting = await db.all(`SELECT d.object_id, MAX(d.app_id) AS app_id, d.action, MAX(d.decided_at) AS failed_at, MAX(d.id) AS last_id
                             FROM media_object_tier_decisions d JOIN media_objects o ON o.id = d.object_id
