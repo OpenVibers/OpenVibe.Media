@@ -330,6 +330,12 @@ async function cancel(id, { by = null, reason = null } = {}) {
 
 // ── Worker side ──────────────────────────────────────────────
 
+/** The WHERE of a queued, due job of these types (one ? per type) that claim() may take; `waitedS` as claim(). */
+function dueWhere(types, waitedS = 0) {
+    return `status = 'queued' AND job_type IN (${types.map(() => '?').join(', ')})
+                        AND (run_after IS NULL OR run_after <= datetime('now'))${waitedS > 0 ? ` AND COALESCE(decided_at, created_at) <= datetime('now', '-${Math.round(waitedS)} seconds')` : ''}`;
+}
+
 /**
  * Take the oldest due queued job of these types (or exactly `id`): running, attempts + 1, leased, with
  * a fresh lease_token. Returns the row (its lease_token is the holder's fence) or null. `waitedS`: only a job
@@ -343,8 +349,7 @@ async function claim(types, { leaseS = 120, id = null, waitedS = 0 } = {}) {
     await db.getDb().tx(async () => {
         const next = id
             ? await db.get("SELECT id FROM media_jobs WHERE id = ? AND status = 'queued'", [id])
-            : await db.get(`SELECT id FROM media_jobs WHERE status = 'queued' AND job_type IN (${types.map(() => '?').join(', ')})
-                        AND (run_after IS NULL OR run_after <= datetime('now'))${waitedS > 0 ? ` AND COALESCE(decided_at, created_at) <= datetime('now', '-${Math.round(waitedS)} seconds')` : ''}
+            : await db.get(`SELECT id FROM media_jobs WHERE ${dueWhere(types, waitedS)}
                         ORDER BY CASE WHEN created_by = 'system:enrich-backfill' THEN 1 ELSE 0 END, id LIMIT 1`, types);
         if (!next) return;
         if (!await update(next.id, 'queued', `status = 'running', attempts = attempts + 1, started_at = COALESCE(started_at, ov_now()),
@@ -355,6 +360,24 @@ async function claim(types, { leaseS = 120, id = null, waitedS = 0 } = {}) {
     if (row) { events.kick(); bus.emit('change', row); }
     return row;
 }
+
+/**
+ * The ids claim() would take next for these types (queued and due; `waitedS` as claim()), oldest first; reads only.
+ * `limit` null: every one, read in pages by id (the headroom count needs them all: a held job stays queued, so any cut
+ * keeps returning the same oldest ids and never shows one queued after them).
+ */
+async function dueIds(types, { limit = 100, waitedS = 0 } = {}) {
+    if (!types.length) return [];
+    if (limit != null) return (await db.all(`SELECT id FROM media_jobs WHERE ${dueWhere(types, waitedS)} ORDER BY id LIMIT ?`, [...types, Math.max(1, Math.floor(limit))])).map((r) => r.id);
+    const out = [];
+    for (let after = '';;) {
+        const page = (await db.all(`SELECT id FROM media_jobs WHERE ${dueWhere(types, waitedS)} AND id > ? ORDER BY id LIMIT ?`, [...types, after, DUE_PAGE])).map((r) => r.id);
+        out.push(...page);
+        if (page.length < DUE_PAGE) return out;
+        after = page[page.length - 1];
+    }
+}
+const DUE_PAGE = 5000;
 
 /**
  * Extend a running job's lease, for the holder of `token` only. Returns { running, held, cancelRequested }:
@@ -519,5 +542,5 @@ module.exports = {
     register, typeSpec, typeNames, typesInLane, requestHash, parseJson, canonical,
     get, getForApp, jobPublic, jobEvent, list, counts,
     enqueue, approve, cancel,
-    claim, renew, saveCheckpoint, succeed, fail, markCancelled, recoverInterrupted, waitFor, prune, staleStats,
+    claim, dueIds, renew, saveCheckpoint, succeed, fail, markCancelled, recoverInterrupted, waitFor, prune, staleStats,
 };
