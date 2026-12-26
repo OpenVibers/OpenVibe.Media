@@ -53,6 +53,14 @@
   in which ffmpeg read the bytes and found no frame count toward it: a draw the store did not answer (a 5xx, a timeout),
   one that met another draw of the item, or one where ffmpeg did not start still counts for the week, as before, but is
   never saved (three such draws during a B2 outage had kept a healthy file from ever getting a picture).
+- **The offload mode and the waiting uploads on `/me/ops` (2026-12-24, plan card 75).** Next to "VODs eligible to
+  offload", two cards show how the VOD sweep offloads (Usual, Draining, Draining with the disk critical, Paused while
+  B2 does not answer, Off) and how many uploads its last pass left waiting. Under Tiering they are split into uploads
+  waiting after a failed upload and uploads waiting to be rebuilt for seeking first. The sweep's result now keeps that
+  second count (`skippedWaiting`). It was only logged before. Before the first pass, while paused, after a pass that failed, or for a
+  count a pass did not record, the page says "not known", never 0. When a pass left one count out, the total is "not
+  known" too (`partial`, `missing` in the JSON) and the page names the missing count, never the sum of the ones it has. The JSON is `tiering.offload` in `/api/v2/me/ops` and
+  `/api/v1/:app/admin/storage/ops`. Nothing changes what the sweep does.
 - **No black card when the video has a picture (2026-12-24, the owner: clip 604 on openvibe.live/clips was pure
   black, while 16.6–18.4 s of it showed the scene).** When the frame the picture job picks is nearly black (mean under
   about 2 %), it now tries 16 moments spread over the item's whole length (a virtual clip's own window in its VOD) and
