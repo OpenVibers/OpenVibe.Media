@@ -160,6 +160,15 @@
   finalize issue, no hold or broadcast-part protection. Otherwise the master stays and the log says why. The health
   job's clean scan only probes, so it decodes the served file's opening seconds itself before it reclaims a master (an
   offloaded file cannot be decoded here and keeps it). The sweep only takes masters of removed, unheld VODs.
+- **A clip download with a missing piece fails instead of saving a broken file (2026-12-23).** A virtual clip is
+  downloaded as its playlist remuxed by ffmpeg as it is sent. ffmpeg skips a segment it cannot read with only a
+  warning and still exits 0, and a remux that failed or was stopped after its first bytes ended the answer normally,
+  so the browser saved a clip with a hole or a missing end as a whole file. Now such a remux cuts the connection, and
+  the browser marks the download failed; one that fails before its first bytes stays a 502. A segment whose answer
+  breaks off part way counts as unread too: ffmpeg says only "Stream ends prematurely" of it, and nothing at all when
+  the connection is reset, so the remux's own reads of a B2 copy now come through Media whole and checked (failing
+  over to the next copy, or a 404 the remux stops on) instead of a redirect. Players keep the redirect. What those
+  reads take from B2 counts against its daily cap as clip downloads (`download`), not as playback.
 - **A review queue for Network's review inbox (2026-12-22).** Images held by the unsafe-image review had no list a
   person could read, so Network's review inbox could not show them beside the publications. `GET
   /api/v1/review-queue` answers the pending and hidden images, oldest first, to staff holding

@@ -1150,7 +1150,7 @@ publicRouter.get('/:id/source/index.m3u8', hlsRoute(async (req, res, { obj, quer
  * A packed segment: bytes [offset, offset + length) of its chunk, from a local file or a ranged GET of a presigned URL,
  * answered as if the segment were its own file (Range over the segment, 206/416, Content-Length).
  */
-async function sendSlice(req, res, { file, url, provider = null, offset, length, packed = false, headers }) {
+async function sendSlice(req, res, { file, url, provider = null, purpose = 'playback', offset, length, packed = false, headers }) {
     const sliceEnd = offset + length;
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length)
         || length <= 0 || !Number.isSafeInteger(sliceEnd)) return false;
@@ -1182,7 +1182,7 @@ async function sendSlice(req, res, { file, url, provider = null, offset, length,
         if (up.status === 206 && matchesUpstreamRange(up.headers.get('content-range'), offset + start, offset + end, limits)) {
             // Media reads these bytes itself to pass them on: counted against B2's daily cap as they arrive, so a slice
             // cut halfway (the viewer seeked away, a timeout) still counts what came.
-            body = await require('../placement/b2-reads').readResponse(provider, 'playback', up);
+            body = await require('../placement/b2-reads').readResponse(provider, purpose, up);
         } else {
             // Release a failed copy before trying the next one.
             await up.body?.cancel();
@@ -1254,6 +1254,10 @@ async function sendSegmentRow(req, res, { obj, closed }, row, rendition) {
         purpose: 'playback', session: router.sessionFor(req, `${obj.id}/${rendition}`),
         contentType: mime, expiresIn: 300, presign: !packed,
         preferredProvider: require('../jobs/startup-tier').playbackPreference(row) });
+    // A clip download's own remux (public/routes.js): its B2 bytes count against the daily cap as a download's, not as
+    // playback (placement/b2-reads.js).
+    const remuxRead = require('../public/routes').isRemuxRead(req);
+    const purpose = remuxRead ? 'download' : 'playback';
     for (const loc of decision.candidates || []) {
         headers['X-OV-Media-Provider'] = loc.provider;
         if (loc.provider === 'local') {
@@ -1269,17 +1273,19 @@ async function sendSegmentRow(req, res, { obj, closed }, row, rendition) {
             || await require('../vod/vod-storage').presignGet(loc.provider, loc.key, 300, packed ? {} : { contentType: mime }).catch(() => null);
         if (!url) continue;
         if (packed) {
-            if (await sendSlice(req, res, { url, provider: loc.provider, ...slice }) !== false) return;
+            if (await sendSlice(req, res, { url, provider: loc.provider, purpose, ...slice }) !== false) return;
             continue;
         }
         // R2 answers without Access-Control-Allow-Origin, so a browser in CORS mode (native HLS and hls.js both)
         // cannot read a cross-origin redirect to it; an init segment would fail and the page falls back to the file.
         // Stream an unpacked opening row through Media like a packed slice, which carries Media's CORS headers.
-        if (loc.provider === 'r2') {
+        // A clip download's own remux (public/routes.js) reads every cloud copy this way too: a copy that breaks off
+        // mid-answer then fails over or is a 404 the remux stops on, where a redirect gave ffmpeg a short segment.
+        if (loc.provider === 'r2' || remuxRead) {
             const size = Number(row.byte_length)
-                || Number((await require('../vod/vod-storage').headObject('r2', loc.key).catch(() => null) || {}).size);
+                || Number((await require('../vod/vod-storage').headObject(loc.provider, loc.key).catch(() => null) || {}).size);
             if (!(size > 0)) continue;
-            if (await sendSlice(req, res, { url, provider: loc.provider, offset: 0, length: size, headers }) !== false) return;
+            if (await sendSlice(req, res, { url, provider: loc.provider, purpose, offset: 0, length: size, headers }) !== false) return;
             continue;
         }
         res.set('Cache-Control', 'private, max-age=0');

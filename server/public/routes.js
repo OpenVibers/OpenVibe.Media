@@ -142,6 +142,19 @@ function streamFileWithRange(req, res, filePath, extraHeaders = {}, { completeOp
 const REMUX_MAX = 2;               // virtual clips remuxed at once; more wait (503, Retry-After)
 const REMUX_KILL_MS = 120000;      // a clip is at most a minute or two: a remux that runs longer is stuck
 let _remuxing = 0;
+// ffmpeg's HLS reader on a segment it could not read: it skips the segment and still exits 0, so the file has a hole.
+// A segment whose answer ended before its Content-Length is read only as far as it came, with nothing else said.
+const REMUX_SKIPPED = /Failed to open segment|failed too many times, skipping|Stream ends prematurely/;
+// The X-OV-Remux header each running remux sends on its own reads (ffmpeg -headers), a random value per remux. A
+// segment it reads from a cloud copy is then fetched whole and checked by Media (objects/routes.js sendSegmentRow)
+// instead of redirected: a copy reset in the middle of its answer is read by ffmpeg as a short segment without a word.
+const _remuxReads = new Set();
+
+/** Whether this request is one of a running download remux's own reads (its X-OV-Remux value). */
+function isRemuxRead(req) {
+    const value = req && req.headers ? req.headers['x-ov-remux'] : null;
+    return typeof value === 'string' && _remuxReads.has(value);
+}
 
 /** The file name ?name asks for: no control, quote or path characters, at most 150 characters. '' when none. */
 function downloadBase(name) {
@@ -160,7 +173,9 @@ function downloadDisposition(req, kind, record, ext) {
 /**
  * A virtual clip as one MP4: ffmpeg copies its own playlist (/o/<object>/source/index.m3u8 over loopback, signed when
  * the clip is closed) into a fragmented MP4 piped to the reader, so it starts at once and no file is kept. The headers
- * go out with the first bytes: a remux that fails before them is a 502 the caller can show.
+ * go out with the first bytes: a remux that fails before them is a 502 the caller can show. One that fails after them
+ * (a segment it could not read, ffmpeg's own error, the stuck-remux kill) cuts the connection instead of ending the
+ * answer, so the browser marks the download failed rather than saving a clip with a hole or a missing end as whole.
  */
 function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly = false, robots = 'noindex') {
     if (_remuxing >= REMUX_MAX) {
@@ -174,16 +189,29 @@ function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly 
     }
     const src = `http://127.0.0.1:${config.port}/o/${encodeURIComponent(record.object_id)}/source/index.m3u8${query}`;
     _remuxing++;
+    const readToken = require('crypto').randomBytes(16).toString('hex');
+    _remuxReads.add(readToken);
     let released = false;
-    const release = () => { if (!released) { released = true; _remuxing--; } };
-    const ff = require('child_process').spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', src,
+    const release = () => { if (!released) { released = true; _remuxing--; _remuxReads.delete(readToken); } };
+    // 'warning', not 'error': ffmpeg's HLS reader skips a segment it cannot open with only a warning and exits 0.
+    const ff = require('child_process').spawn('ffmpeg', ['-hide_banner', '-loglevel', 'warning', '-headers', `X-OV-Remux: ${readToken}\r\n`, '-i', src,
         '-map', '0:v:0?', '-map', '0:a:0?', '-c', 'copy', '-movflags', '+frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1'],
     { stdio: ['ignore', 'pipe', 'pipe'] });
     let started = false;
     let lastErr = '';
+    let broken = false;
     const timer = setTimeout(() => { try { ff.kill('SIGKILL'); } catch { /* */ } }, REMUX_KILL_MS);
-    ff.stderr.on('data', (d) => { lastErr = String(d).trim().split('\n').pop().slice(0, 200) || lastErr; });
+    ff.stderr.on('data', (d) => {
+        const text = String(d);
+        lastErr = text.trim().split('\n').pop().slice(0, 200) || lastErr;
+        if (!broken && REMUX_SKIPPED.test(text)) {
+            broken = true;
+            lastErr = text.trim().split('\n').find((l) => REMUX_SKIPPED.test(l)).slice(0, 200);
+            try { ff.kill('SIGKILL'); } catch { /* */ }
+        }
+    });
     ff.stdout.on('data', (chunk) => {
+        if (broken) return;
         if (!started) {
             started = true;
             res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Disposition': disposition, 'Cache-Control': closed || membersOnly ? 'private, no-store' : 'private, max-age=0',
@@ -194,8 +222,11 @@ function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly 
     const end = (code) => {
         clearTimeout(timer);
         release();
-        if (started) return res.end();
-        if (code !== 0) console.warn(`[Public] clip ${record.id} download remux failed: ${lastErr || `exit ${code}`}`);
+        const ok = code === 0 && !broken;
+        if (started && ok) return res.end();
+        if (!ok) console.warn(`[Public] clip ${record.id} download remux failed${started ? ' after it started' : ''}: ${lastErr || `exit ${code}`}`);
+        // The headers (and some bytes) are out: only a cut connection tells the browser the file is not whole.
+        if (started) return res.destroy();
         if (!res.headersSent) res.status(502).json({ error: 'The clip could not be prepared for download' });
     };
     ff.on('close', end);
@@ -838,4 +869,5 @@ router.get('/p/:slug/screenshot', async (req, res) => {
 
 module.exports = router;
 module.exports.streamFileWithRange = streamFileWithRange;
+module.exports.isRemuxRead = isRemuxRead;
 module.exports.recordVisibility = recordVisibility;
