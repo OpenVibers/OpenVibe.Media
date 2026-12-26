@@ -20,6 +20,10 @@
  *                               who read). 0, the default, is off
  *   promoteMinOriginUsd7d       …and at least this measured origin cost in dollars over the 7 days (list price,
  *                               media.cost_tiers: a local canonical copy costs $0, so it never passes). 0 is off
+ *   promoteScoreByOriginCost    rank promotions by the measured origin cost instead of the viewer estimate: the value
+ *                               per dollar becomes the 7 days' measured origin dollars against what the R2 copy would
+ *                               cost, both over a month (an object with no measured origin reads scores 0). It only
+ *                               orders the candidates; who may move is still the thresholds above. Off, the default
  *   promoteMinSizeMb / MaxSizeMb  size bounds: small objects are cheap to serve locally; the upper bound caps
  *                               the bytes one promotion reads back from R2 to verify its sha256
  *   maxPromotionsPerSweep       moves (and would-be moves) per sweep
@@ -40,6 +44,7 @@ const DEFAULTS = {
     promoteMinDaysViewed: 1,
     promoteMinOriginMisses7d: 0,
     promoteMinOriginUsd7d: 0,
+    promoteScoreByOriginCost: false,
     promoteMinSizeMb: 16,
     promoteMaxSizeMb: 4096,
     maxPromotionsPerSweep: 3,
@@ -62,6 +67,7 @@ const SCHEMA = {
         promoteMinDaysViewed: { type: 'integer', minimum: 1, maximum: WINDOW_DAYS },
         promoteMinOriginMisses7d: { type: 'integer', minimum: 0, maximum: 1e9 },
         promoteMinOriginUsd7d: { type: 'number', minimum: 0, maximum: 1e6 },
+        promoteScoreByOriginCost: { type: 'boolean' },
         promoteMinSizeMb: { type: 'number', minimum: 0, maximum: 1048576 },
         promoteMaxSizeMb: { type: 'number', minimum: 1, maximum: 1048576 },
         maxPromotionsPerSweep: { type: 'integer', minimum: 0, maximum: 100 },
@@ -150,7 +156,10 @@ function describe(v = settings()) {
             + `${v.promoteMinDaysViewed > 1 ? ' (an hour of Valkey reads also needs these viewed days on record: a one-day burst never promotes alone)' : ''}`
             + `${originRule(v) ? `, with measured origin demand over the 7 days: ${originRule(v)}` : ''}, between promoteMinSizeMb (${v.promoteMinSizeMb}) and promoteMaxSizeMb (${v.promoteMaxSizeMb}) MB, `
             + 'whose canonical copy is verified (present, checked, sha256 on record) and not under a hold; the canonical copy is hashed again, copied to R2, and the R2 copy '
-            + `checked (size and sha256) before it becomes the playback source; at most maxPromotionsPerSweep (${v.maxPromotionsPerSweep}) per sweep`,
+            + `checked (size and sha256) before it becomes the playback source; at most maxPromotionsPerSweep (${v.maxPromotionsPerSweep}) per sweep, `
+            + (v.promoteScoreByOriginCost === true
+                ? 'highest value per dollar first, where value per dollar is the measured origin cost over the 7 days against what the R2 copy would cost, both over a month (promoteScoreByOriginCost; no measured origin reads scores 0)'
+                : 'highest value per dollar first, where value per dollar is the reads estimated from the viewers (or the last hour of Valkey reads) per dollar the R2 copy would cost'),
         demote: `an R2 copy of a native object that is no longer ready (deleted, failed, archived), or whose object has had no viewer for demoteIdleDays (${v.demoteIdleDays} days) `
             + `and has been in R2 at least that long; removed only after the canonical copy is confirmed good (hashed again), so the last good copy is never the one removed, `
             + `and never under a hold; at most maxDemotionsPerSweep (${v.maxDemotionsPerSweep}) per sweep`,

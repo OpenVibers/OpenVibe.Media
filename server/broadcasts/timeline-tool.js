@@ -525,4 +525,199 @@ function createTimelineSnapshotTool({ timeline, reads } = {}) {
 }
 
 
-module.exports = { createTimelineAtTool, inputSchema, createTimelineRangeTool, rangeInputSchema, createTimelineMarkerTools, markerSetSchema, markerRemoveSchema, createTimelineSnapshotTool, snapshotInputSchema };
+
+const FIND_KINDS = ['speech', 'sound', 'markers'];
+// Bound the scan and the retained matches so a huge transcript or marker list cannot make find
+// unbounded work or memory: scan at most this many entries per signal and keep only the earliest
+// `limit` matches (stable by signal), reporting `truncated: true` when either bound dropped data.
+const FIND_SCAN_MAX = 2000;
+const findInputSchema = { type: 'object', additionalProperties: false, required: ['object_id', 'q'], properties: {
+    object_id: { type: 'string', pattern: OBJECT.source },
+    q: { type: 'string', minLength: 1, maxLength: 120 },
+    kinds: { type: 'array', items: { type: 'string', enum: FIND_KINDS }, maxItems: 3 },
+    from_ms: { type: 'integer', minimum: 0, maximum: MAX_DATE_MS },
+    to_ms: { type: 'integer', minimum: 0, maximum: MAX_DATE_MS },
+    limit: { type: 'integer', minimum: 1, maximum: 50 },
+} };
+
+const FIND_TERMS_MAX = 12;
+// Every distinct term must match; a query with more than FIND_TERMS_MAX distinct terms is rejected rather than
+// silently matching on a prefix of it.
+function findTerms(q) {
+    return [...new Set(String(q).toLowerCase().split(/\s+/).filter(Boolean))];
+}
+function findSnippet(text, max = 200) {
+    const s = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+    return s.length > max ? s.slice(0, max - 1).trimEnd() + '…' : s;
+}
+
+/**
+ * media.timeline.find (plan item 126): one owner path that finds a named moment — "when does the robot
+ * appear?" — across every text signal the verified reads expose: spoken words (transcript segments),
+ * sound labels (transcript events) and marker kinds. Every signal reports its own availability
+ * (ok | missing | unavailable | disabled) so a silent signal is named, never read as "no match".
+ * Hits are elapsed-timeline instants; the frame tool (`media.frame.at`) is how a caller then looks.
+ * Marker kinds carry no prose, so a marker matches when every query term appears in its kind.
+ */
+function createTimelineFindTool({ timeline, transcript, reads } = {}) {
+    async function requireOwner(context, objectId) {
+        if (!reads || typeof reads.get !== 'function') {
+            const err = new Error('Verified broadcast data is unavailable');
+            err.status = 503;
+            err.mcpMessage = 'Verified broadcast data is unavailable';
+            throw err;
+        }
+        try {
+            await reads.get(context.actor, objectId);
+        } catch (err) {
+            const status = err?.status === 404 ? 404 : err?.status === 400 ? 400 : 503;
+            const out = new Error(status === 404 ? 'Media object not found' : 'Verified broadcast data is unavailable');
+            out.status = status;
+            out.mcpMessage = status === 404 ? 'Media object not found'
+                : status === 400 ? 'Invalid tool arguments' : 'Verified broadcast data is unavailable';
+            throw out;
+        }
+    }
+
+    async function run(args, context = {}) {
+        if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalid('Expected tool arguments');
+        const objectId = String(args.object_id || '');
+        if (!OBJECT.test(objectId)) throw invalid('Expected a canonical media object ID');
+        const q = String(args.q == null ? '' : args.q).trim();
+        if (!q || q.length > 120) throw invalid('Expected q of 1..120 characters');
+        const terms = findTerms(q);
+        if (!terms.length) throw invalid('Expected q of 1..120 characters');
+        if (terms.length > FIND_TERMS_MAX) throw invalid(`Expected at most ${FIND_TERMS_MAX} distinct words in q`);
+        let kinds = FIND_KINDS;
+        if (args.kinds != null) {
+            if (!Array.isArray(args.kinds) || !args.kinds.length || args.kinds.some((k) => !FIND_KINDS.includes(k))) {
+                throw invalid('Expected kinds to be a subset of speech, sound, markers');
+            }
+            kinds = [...new Set(args.kinds)];
+        }
+        const fromMs = args.from_ms == null ? 0 : args.from_ms;
+        const toMs = args.to_ms == null ? MAX_DATE_MS : args.to_ms;
+        if (!Number.isSafeInteger(fromMs) || !Number.isSafeInteger(toMs) || fromMs < 0 || toMs < fromMs) {
+            throw invalid('Expected 0 <= from_ms <= to_ms');
+        }
+        const limit = args.limit == null ? 20 : args.limit;
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw invalid('Expected limit between 1 and 50');
+        await requireOwner(context, objectId);
+        const principal = { type: 'user', subject: context.actor, key: context.actor, staff: false };
+        let snap;
+        try {
+            if (!timeline || typeof timeline.snapshotReadOnly !== 'function') {
+                const err = new Error('Verified broadcast data is unavailable');
+                err.status = 503;
+                throw err;
+            }
+            snap = await timeline.snapshotReadOnly(objectId, principal);
+        } catch (err) {
+            const status = err?.status === 404 ? 404 : err?.status === 400 ? 400 : 503;
+            const out = new Error(status === 404 ? 'Media object not found' : 'Verified broadcast data is unavailable');
+            out.status = status;
+            out.mcpMessage = status === 404 ? 'Media object not found'
+                : status === 400 ? 'Invalid tool arguments' : 'Verified broadcast data is unavailable';
+            throw out;
+        }
+        const matchesAll = (text) => {
+            const h = String(text || '').toLowerCase();
+            return terms.every((t) => h.includes(t));
+        };
+        const compareHits = (a, b) => ((a.start_ms ?? a.at_ms) - (b.start_ms ?? b.at_ms))
+            || String(a.signal).localeCompare(String(b.signal));
+        const hits = [];
+        let matched = 0;
+        let scanTruncated = false;
+        // Keep only the earliest `limit` hits in a bounded sorted array; memory never exceeds limit.
+        const addHit = (hit) => {
+            matched++;
+            if (hits.length < limit) {
+                hits.push(hit);
+                hits.sort(compareHits);
+            } else if (compareHits(hit, hits[hits.length - 1]) < 0) {
+                hits[hits.length - 1] = hit;
+                hits.sort(compareHits);
+            }
+        };
+        const boundedList = (value) => {
+            const list = Array.isArray(value) ? value : [];
+            if (list.length > FIND_SCAN_MAX) {
+                scanTruncated = true;
+                return list.slice(0, FIND_SCAN_MAX);
+            }
+            return list;
+        };
+        const inRange = (at) => at >= fromMs && at < toMs;
+        // Transcript hits are held aside until timeline access is confirmed again: a recording part made private
+        // during the transcript read must withhold everything read before it (parent ownership is not access to the
+        // source recording, and a 404 from the transcript may be the first sign of it).
+        const transcriptHits = [];
+        let signals;
+        let finalSnap = snap;
+        if (kinds.includes('speech') || kinds.includes('sound')) {
+            if (!transcript || typeof transcript.get !== 'function') {
+                signals = { speech: 'disabled', sound: 'disabled' };
+            } else {
+                try {
+                    const doc = await transcript.get(objectId, principal, { authorization: context.authorization || null, viewer: null });
+                    if (kinds.includes('speech')) {
+                        for (const seg of boundedList(doc?.segments)) {
+                            const start = Number(seg?.start_ms), end = Number(seg?.end_ms);
+                            if (!Number.isFinite(start) || !Number.isFinite(end) || !inRange(start)) continue;
+                            const text = String(seg?.text ?? '');
+                            if (matchesAll(text)) transcriptHits.push({ signal: 'speech', start_ms: start, end_ms: end, text: findSnippet(text) });
+                        }
+                    }
+                    if (kinds.includes('sound')) {
+                        // The transcript service names its sound labels `sound_events`.
+                        for (const ev of boundedList(doc?.sound_events)) {
+                            const start = Number(ev?.start_ms), end = Number(ev?.end_ms);
+                            if (!Number.isFinite(start) || !Number.isFinite(end) || !inRange(start)) continue;
+                            const label = String(ev?.label ?? '');
+                            if (matchesAll(label)) transcriptHits.push({ signal: 'sound', start_ms: start, end_ms: end, label: findSnippet(label) });
+                        }
+                    }
+                    signals = { speech: kinds.includes('speech') ? 'ok' : 'disabled', sound: kinds.includes('sound') ? 'ok' : 'disabled' };
+                } catch (err) {
+                    transcriptHits.length = 0;
+                    const state = err && err.status === 404 ? 'missing' : 'unavailable';
+                    signals = { speech: kinds.includes('speech') ? state : 'disabled', sound: kinds.includes('sound') ? state : 'disabled' };
+                }
+                // Recheck timeline access after the transcript attempt; a failed fresh read withholds every result.
+                try {
+                    finalSnap = await timeline.snapshotReadOnly(objectId, principal);
+                } catch (err) {
+                    throw snapshotToolError(err);
+                }
+                if (!finalSnap || String(finalSnap.object_id || objectId) !== String(snap.object_id || objectId)) {
+                    throw snapshotToolError({ status: 503 });
+                }
+            }
+        } else {
+            signals = { speech: 'disabled', sound: 'disabled' };
+        }
+        for (const hit of transcriptHits) addHit(hit);
+        if (kinds.includes('markers')) {
+            for (const raw of boundedList(finalSnap.markers)) {
+                const at = Number(raw && raw.at_ms);
+                if (!Number.isSafeInteger(at) || !inRange(at)) continue;
+                if (matchesAll(raw.kind)) addHit({ signal: 'markers', at_ms: at, kind: String(raw.kind || '') });
+            }
+        }
+        await requireOwner(context, objectId);
+        return {
+            object_id: snap.object_id || objectId,
+            query: q,
+            hits,
+            truncated: scanTruncated || matched > hits.length,
+            // An unrequested signal is named disabled, never ok: markers are only searched when asked for.
+            signals: { speech: signals.speech, sound: signals.sound, markers: kinds.includes('markers') ? 'ok' : 'disabled' },
+        };
+    }
+    return { name: 'media.timeline.find',
+        description: 'Find a named moment in one of your broadcasts across every text signal at once: spoken words, sound labels and marker kinds. Returns elapsed-timeline instants with the signal each hit came from; use the frame tool to look at one.',
+        inputSchema: findInputSchema, annotations, run };
+}
+
+module.exports = { createTimelineAtTool, inputSchema, createTimelineRangeTool, rangeInputSchema, createTimelineMarkerTools, markerSetSchema, markerRemoveSchema, createTimelineSnapshotTool, snapshotInputSchema , createTimelineFindTool, findInputSchema };

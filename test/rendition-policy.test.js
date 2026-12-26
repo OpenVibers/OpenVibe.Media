@@ -20,6 +20,11 @@ const http = require('http');
     process.env.MEDIA_HLS_STARTUP_SECONDS = '0';
     for (const p of ['B2', 'R2']) for (const k of ['ENDPOINT', 'BUCKET', 'KEY_ID', 'APP_KEY', 'ACCESS_KEY_ID', 'SECRET_ACCESS_KEY']) process.env[`MEDIA_${p}_${k}`] = '';
 
+    // The approvals table is migration 0061, after main's 0060 (thumbnail give-up), and no other migration shares 0061.
+    const migDir = path.join(__dirname, '../migrations');
+    assert.ok(fs.existsSync(path.join(migDir, '0061_rendition_grants.sql')), 'the approvals are migration 0061');
+    assert.deepStrictEqual(fs.readdirSync(migDir).filter((f) => f.startsWith('0061_')), ['0061_rendition_grants.sql'], 'one migration numbered 0061');
+
     const config = require('../server/config');
     const db = require('../server/db/database');
     await db.upsertApp({ app_id: 'live', api_key: 'live-key-policy' });

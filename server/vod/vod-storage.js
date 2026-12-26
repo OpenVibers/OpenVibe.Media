@@ -626,7 +626,11 @@ async function moveToCold(vodId, opts = {}) {
  */
 async function _rebuildFirst(vod, { waitForIdle = false, remux = true } = {}) {
     const done = await require('./health-job').layoutBeforeOffload(vod, { waitForIdle, remux });
-    if (done === 'wait') return { refused: { ok: false, deferred: true, error: remux === false ? 'waits for headroom, to be rebuilt for seeking first' : 'waits until nothing records, to be rebuilt for seeking first' } };
+    // byHost: only the host's defer keeps it (nothing records), so the sweep counts it as held (media_headroom_held_total).
+    if (done === 'wait') {
+        const byHost = remux === false && !(require('./recorder').activeCount() > 0);
+        return { refused: { ok: false, deferred: true, byHost, error: remux === false ? 'waits for headroom, to be rebuilt for seeking first' : 'waits until nothing records, to be rebuilt for seeking first' } };
+    }
     if (done === 'gone') return { refused: { ok: false, error: 'VOD not found' } };   // deleted during the rebuild
     if (done !== 'remuxed') return { vod, rebuilt: false };
     const again = await db.get('SELECT * FROM vods WHERE id = ?', [vod.id]);
@@ -1024,12 +1028,15 @@ function dirStats(dirPath) {
  * missing" — and under disk pressure they filled the whole candidate LIMIT every
  * sweep, so the real multi-GB recordings behind them were never reached and the
  * disk sat at 96%+ while the log said "draining" every 15 minutes.
+ * A recording whose chunk segment did not merge (needs_review, merge_failed) stays here too: its segments are on this
+ * disk and the vod.finalize retry merges them into this file, which it cannot do once the file is in B2.
  */
 const OFFLOADABLE_WHERE = `
     COALESCE(storage_provider, 'local') = 'local'
     AND COALESCE(is_recording, 0) = 0
     AND file_path IS NOT NULL
-    AND COALESCE(health_status, 'ok') NOT IN ('missing_file', 'zero_byte')`;
+    AND COALESCE(health_status, 'ok') NOT IN ('missing_file', 'zero_byte')
+    AND NOT (COALESCE(health_status, '') = 'needs_review' AND COALESCE(health_issues_json, '') LIKE '%"merge_failed"%')`;
 
 async function quarantineMissing(vodId, reason) {
     try {
@@ -1156,6 +1163,7 @@ const sweepState = {
     stalledPasses: 0,   // consecutive pressure passes that freed nothing although they could have (assessDrain)
     stalled: false,
     nothingEligible: false,   // last pass was under pressure with nothing old enough to move (logged once per change)
+    lastFailure: null,   // { at } of a pass that threw after the last one that finished (/me/ops: its counts are out of date)
     offloadMode: null,   // the host's effect on the last pass: null | 'sooner' | 'wait' (hostOffloadPlan; logged once per change)
 };
 const alertLastSentAt = new Map(); // kind → epoch ms
@@ -1205,6 +1213,8 @@ async function runSweep() {
         // The host's measured answer (server/jobs/headroom.js; off unless MEDIA_HEADROOM_CMD): see hostOffloadPlan. A pass
         // can upload for an hour, so it is asked again (cached for MEDIA_HEADROOM_CACHE_S) before each move and promotion.
         const askHost = require('../jobs/headroom').ask;
+        // Each VOD a defer holds back counts once per defer run: media_headroom_held_total{work="vod_offload"|"vod_r2_promotion"}.
+        const heldByHost = (work, vods) => require('../jobs/headroom').held(work, vods.map((v) => v.id));
         let headroom = await askHost();
         const plan = hostOffloadPlan(headroom, underPressure);
         let offloadMode = plan.mode;
@@ -1259,7 +1269,7 @@ async function runSweep() {
                 LIMIT ?
             `, [`-${settings.minAgeDays} days`, settings.maxViewsForCold, `-${settings.minLastAccessDays} days`, settings.maxPerSweep]);
             // The host says defer: routine uploads are batch work and wait for the next pass (counted, not lost).
-            if (plan.wait) { deferredOffloads = candidates.length; candidates = []; }
+            if (plan.wait) { deferredOffloads = candidates.length; heldByHost('vod_offload', candidates); candidates = []; }
         }
         noteOffloadMode(plan.mode);
 
@@ -1273,7 +1283,7 @@ async function runSweep() {
             if (!underPressure) {
                 const now = hostOffloadPlan(headroom, false);
                 if (now.wait || (plan.sooner && !now.sooner)) {
-                    if (now.wait) deferredOffloads += candidates.length - i;
+                    if (now.wait) { deferredOffloads += candidates.length - i; heldByHost('vod_offload', candidates.slice(i)); }
                     offloadMode = now.mode;
                     noteOffloadMode(now.mode);
                     break;
@@ -1303,6 +1313,8 @@ async function runSweep() {
                 skippedHeld++;
             } else if (result.deferred) {
                 skippedWaiting++;
+                // A fragmented MP4 whose rebuild for seeking waits for the host's headroom: held by the defer like the rest.
+                if (result.byHost) heldByHost('vod_offload', [vod]);
             } else {
                 offloadFailedAt.set(vod.id, Date.now());
                 errors.push({ id: vod.id, error: result.error });
@@ -1390,7 +1402,7 @@ async function runSweep() {
                 // A promotion is batch work (an upload to B2 and R2, a rebuild for seeking first): it waits while the host
                 // says defer, as the native objects' promotions do (objects/tiering.js). Demotions only delete, and still run.
                 headroom = await askHost();
-                if (headroom.batch === 'defer') { deferredPromotions = popular.length - i; break; }
+                if (headroom.batch === 'defer') { deferredPromotions = popular.length - i; heldByHost('vod_r2_promotion', popular.slice(i)); break; }
                 const result = await promoteToR2(vod.id, { trigger: 'sweep',
                     reason: `${(vod.view_count || 0) >= settings.r2MinViews ? `view_count ${vod.view_count || 0} >= r2MinViews ${settings.r2MinViews}` : 'public and read from B2, which charges per download,'} and last accessed ${vod.last_accessed_at} (within r2RecentAccessDays ${settings.r2RecentAccessDays})` });
                 if (result.ok && !result.already) { promoted++; bytesFreed += result.bytes || 0; }
@@ -1426,6 +1438,8 @@ async function runSweep() {
             underPressure,
             critical,
             stillNeedsDrain,
+            // Uploads this pass left for a rebuild for seeking (moveToCold { deferred }); /me/ops shows them as waiting.
+            skippedWaiting,
             skippedBackoff,
             skippedHeld,
             quarantined,
@@ -1441,12 +1455,14 @@ async function runSweep() {
         };
         sweepState.lastRunAt = Date.now();
         sweepState.lastResult = summary;
+        sweepState.lastFailure = null;
         if (migrated || promoted || demoted) {
             console.log(`[VodStorage] Sweep: ${migrated} migrated to B2, ${promoted} promoted to R2, ${demoted} demoted R2 to B2, ${(bytesFreed / 1048576).toFixed(1)} MB freed locally`);
         }
         return summary;
     } catch (err) {
         console.error('[VodStorage] Sweep error:', err.message);
+        sweepState.lastFailure = { at: Date.now() };
         return { error: err.message };
     } finally {
         sweepRunning = false;
@@ -1693,6 +1709,10 @@ function sweepInfo() {
         lastResult: sweepState.lastResult,
         stalled: sweepState.stalled,
         stalledPasses: sweepState.stalledPasses,
+        // false once the B2 check failed: runSweep then skips every pass ('B2 unhealthy') until it answers again
+        b2Healthy: providerHealthy.b2 !== false,
+        // a pass that threw after the last one that finished: lastResult is then older than what the sweep does now
+        lastFailure: sweepState.lastFailure ? { at: iso(sweepState.lastFailure.at) } : null,
     };
 }
 
