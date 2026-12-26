@@ -42,6 +42,12 @@
  * POST   /ops/recompute    refresh this app's namespaces' usage snapshot from the rows
  * GET    /ops/object       ?object_id (med_… or legacy ref) | vod_id | clip_id: what that object really has stored,
  *                           its thumbnail, hover preview and CMAF timeline (server/objects/derivative-state.js)
+ * GET    /renditions/:objectId          each optional lower rung (720p) of one object: its CPU/storage estimate
+ *                           (estimate_id), whether it is approved and by whom, and its readiness (off | waiting | queued |
+ *                           running | failed | skipped | ready, with the actual bytes once ready). Source is the default.
+ * PUT    /renditions/:objectId/:rung    { estimate_id, approved_by } approve that rung for that object; the estimate_id
+ *                           must be the one just read (409 media.rendition.estimate_changed otherwise). Queues its job.
+ * DELETE /renditions/:objectId/:rung    withdraw: no new job, not listed; stored rows and the source stay
  */
 'use strict';
 
@@ -731,6 +737,65 @@ router.get('/buckets', async (req, res) => {
     } catch (err) {
         console.error('[Admin] Bucket status error:', err.message);
         res.status(500).json({ error: 'Failed to check buckets' });
+    }
+});
+
+// ── Optional renditions (server/objects/rendition-grants.js): source-only unless approved here, per object ──
+async function renditionTarget(req, res) {
+    const obj = await objectsModel().resolveObject(String(req.params.objectId || ''), req.appId);
+    if (!obj || obj.lifecycle_status === 'deleted') { res.status(404).json({ error: 'No such object', code: 'media.object.not_found' }); return null; }
+    if (req.params.rung != null && !Object.prototype.hasOwnProperty.call(require('../jobs/rendition').RENDITIONS, req.params.rung)) {
+        res.status(404).json({ error: 'No such rendition', code: 'media.rendition.unknown' });
+        return null;
+    }
+    return obj;
+}
+const renditionsOn = () => config.hls.enabled && config.hls.renditions;
+
+router.get('/renditions/:objectId', async (req, res) => {
+    try {
+        const obj = await renditionTarget(req, res);
+        if (!obj) return;
+        res.json({ object_id: obj.id, default: 'source', renditions_enabled: renditionsOn(), renditions: await require('../objects/rendition-grants').status(obj) });
+    } catch (err) {
+        console.error('[Admin] Rendition status error:', err.message);
+        res.status(500).json({ error: 'Failed to read the renditions' });
+    }
+});
+
+router.put('/renditions/:objectId/:rung', async (req, res) => {
+    try {
+        if (!renditionsOn()) return res.status(409).json({ error: 'Renditions are off on this server (MEDIA_HLS_ENABLED, MEDIA_RENDITIONS)', code: 'media.renditions.disabled' });
+        const obj = await renditionTarget(req, res);
+        if (!obj) return;
+        const b = req.body || {};
+        const by = typeof b.approved_by === 'string' ? b.approved_by.trim() : '';
+        if (!by || by.length > 200) return res.status(400).json({ error: 'approved_by names who approves (1-200 characters)', code: 'media.rendition.invalid' });
+        const grants = require('../objects/rendition-grants');
+        const r = await grants.approve(obj, req.params.rung, { estimateId: b.estimate_id, by });
+        if (r.error) return res.status(409).json({ error: r.error === 'media.rendition.estimate_changed' ? 'The estimate changed: read it again before approving' : `Not possible: ${r.estimate.reason}`, code: r.error, estimate: r.estimate });
+        if (r.created) console.log(`[Admin] Rendition ${req.params.rung} approved for ${obj.id} (${req.appId})`);
+        // The approval stands even if queueing fails now: the next play request queues it (timeline-queue.queueRendition).
+        await require('../objects/timeline-queue').queueRendition(obj.app_id, obj.id, { rendition: req.params.rung })
+            .catch((err) => console.warn(`[Admin] Rendition queue failed for ${obj.id}:`, err.message));
+        res.status(r.created ? 201 : 200).json({ object_id: obj.id, created: r.created, renditions: await grants.status(obj) });
+    } catch (err) {
+        console.error('[Admin] Rendition approve error:', err.message);
+        res.status(500).json({ error: 'Failed to approve the rendition' });
+    }
+});
+
+router.delete('/renditions/:objectId/:rung', async (req, res) => {
+    try {
+        const obj = await renditionTarget(req, res);
+        if (!obj) return;
+        const grants = require('../objects/rendition-grants');
+        const withdrawn = await grants.withdraw(obj.id, req.params.rung);
+        if (withdrawn) console.log(`[Admin] Rendition ${req.params.rung} withdrawn for ${obj.id} (${req.appId})`);
+        res.json({ object_id: obj.id, withdrawn, renditions: await grants.status(obj) });
+    } catch (err) {
+        console.error('[Admin] Rendition withdraw error:', err.message);
+        res.status(500).json({ error: 'Failed to withdraw the rendition' });
     }
 });
 

@@ -1064,8 +1064,9 @@ const objectVariants = () => _objectVariants || (_objectVariants = require('../t
 // object's media_timeline rows (objects/timeline.js), never read from files. Every one passes the same check as
 // GET /o/:id: public and unlisted objects openly, private and sandbox ones only with the object's valid ?exp&sig
 // (a playlist token from /download's hls_url, or a download signature), which a signed playlist carries onto each URI;
-// deleted 410, not ready 404. Off, these paths 404. The master playlist lists a rendition only once its rows exist
-// and queues the missing ones on demand (objects/hls.js, MEDIA_RENDITIONS).
+// deleted 410, not ready 404. Off, these paths 404. The master playlist lists a rendition only once its rows exist and
+// an administrator approved it for the object, and queues the approved missing ones on demand (objects/hls.js,
+// MEDIA_RENDITIONS, objects/rendition-grants.js).
 // Like GET /o/:id, a private or sandbox answer carries no Access-Control-Allow-Origin; a public one may be read cross-origin.
 // A segment's copy is the placement router's choice; a packed one (F3.3) is a ranged read of its ~60 s chunk.
 const HLS_TYPE = 'application/vnd.apple.mpegurl';
@@ -1309,6 +1310,8 @@ publicRouter.get('/:id/:rendition/index.m3u8', hlsRoute(async (req, res, { obj, 
     const timeline = require('./timeline');
     const rendition = String(req.params.rendition || '');
     if (!RENDITION_NAME.test(rendition) || rendition === timeline.SOURCE) return res.status(404).json({ error: 'Not found' });
+    // Not approved for this object (now): not offered, as the master playlist does not list it (objects/rendition-grants.js).
+    if (!await require('./rendition-grants').grantOf(obj.id, rendition)) return res.status(404).json({ error: 'Not found' });
     const rows = await timeline.list(obj.id, rendition);
     if (!rows.some((r) => Number(r.seq) > 0)) return res.status(404).json({ error: 'No timeline' });
     res.type(HLS_TYPE).send(timeline.mediaPlaylist(rows, { query }));
@@ -1319,6 +1322,8 @@ publicRouter.get('/:id/:rendition/:name', hlsRoute(async (req, res, h) => {
     const rendition = String(req.params.rendition || '');
     const name = String(req.params.name || '');
     if (!RENDITION_NAME.test(rendition) || rendition === timeline.SOURCE) return res.status(404).json({ error: 'Not found' });
+    // As its playlist: an unapproved or withdrawn rung's stored init/segments are not served by their predictable names.
+    if (!await require('./rendition-grants').grantOf(h.obj.id, rendition)) return res.status(404).json({ error: 'Not found' });
     const row = SEGMENT_NAME.test(name) ? await timeline.byName(h.obj.id, rendition, name) : null;
     if (!row) return res.status(404).json({ error: 'Not found' });
     return sendSegmentRow(req, res, h, row, rendition);

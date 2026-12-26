@@ -132,6 +132,16 @@
   picture. A tier move and the rebuild never work on one file at once. Only a real verdict counts as a try: a rebuild
   killed at its time budget or by a restart, or one whose probe timed out, is asked again later, and a recording
   deleted while it is rebuilt is not brought back by the rebuilt copy.
+- **Lower renditions are approved per video, after their cost is shown (2026-12-23, plan 327).** With
+  `MEDIA_RENDITIONS=1`, every video anyone played was queued a 720p re-encode: CPU and storage nobody had approved.
+  Source quality is now the default for every video. An administrator, through the app's key, reads
+  `GET /api/v1/:app/admin/storage/renditions/:objectId` (the CPU seconds and storage bytes the rung would cost, and
+  its readiness) and approves it with `PUT …/:objectId/720p { estimate_id, approved_by }`. A creator acting through
+  the app cannot approve, and neither can a play request or analytics. Without an approval no job is queued or run,
+  the master playlist lists only the source, and the rung's own playlist, init and segment URLs are 404. 720p rows
+  made before this change stay stored but unlisted and unserved until someone approves them. A failed rung leaves the
+  source playing. `DELETE` withdraws an approval: the rung leaves the playlist and its segments stop being served at
+  once, a queued job is refused when it runs, and the source and stored rows stay. Migration `0061_rendition_grants`.
 
 - **An enrichment backfill that puts live and new videos first (2026-12-23, off).** `MEDIA_ENRICH_BACKFILL_MIN`
   (default `0`, never) runs `server/jobs/enrich-backfill.js`: it queues seek sprites (`object.sprite`) for ready videos
