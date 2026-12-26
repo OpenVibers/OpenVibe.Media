@@ -1,7 +1,8 @@
 'use strict';
 // The recording clean-up (server/vod/recording-cleanup.js; job storage.recordings.cleanup) and the retried remote
 // delete (vod-storage.js deleteVodObjects). Against a fake S3 spoken to by the real AWS SDK:
-//   - a file of a deleted VOD goes (B2, R2 and local), unless it is under the grace period or its VOD is held;
+//   - a file of a deleted VOD goes (B2, R2 and local), unless it is under the grace period or its VOD is held, and also
+//     when its deleted object still has the location row (a copy every delete missed);
 //   - a duplicate of a living VOD goes only when the VOD's own copy is there with the same size;
 //   - a name with no VOD id, a different-size copy and every other prefix (backups, vods-orphans/) stay;
 //   - a dry run deletes nothing; the job is service-wide only and queued daily;
@@ -140,6 +141,28 @@ const http = require('http');
     await storage.deleteVodObjects({ id: 20, file_path: '/old/vod-live-20-1758000000020.webm', storage_key: 'vods/vod-live-20-1758000000020.webm' });
     for (let i = 0; i < 50 && buckets['b2-bucket'].has('vods/vod-live-20-1758000000020.webm'); i++) await new Promise((res) => setTimeout(res, 20));
     assert.ok(!buckets['b2-bucket'].has('vods/vod-live-20-1758000000020.webm'), 'the B2 copy went on a retry');
+
+    // ── A copy every delete of a deleted VOD missed goes (DELETE /vods/:id promises it) ──
+    // VOD 30 has its object and B2 location, as every VOD does. Its delete fails (no retries left), the row goes the way
+    // DELETE /vods/:id deletes it, and the object, marked deleted, keeps its location row: that must not keep the copy.
+    // A deleted native object's location (restorable during its retention) still keeps its key.
+    storage._setDeleteRetryDelays([]);
+    await ins.run(30, 'deleted', '/old/vod-live-30-1758000000030.webm', 25, 'b2', 'vods/vod-live-30-1758000000030.webm');
+    put('b2-bucket', 'vods/vod-live-30-1758000000030.webm', 25);
+    await model.sync('vod', 30);
+    failDeletes = 3;   // the SDK's three attempts at the B2 delete all fail
+    const outcome = await storage.deleteVodObjects(await db.get('SELECT * FROM vods WHERE id = 30'));
+    failDeletes = 0;
+    assert.strictEqual(outcome.copies.find((c) => c.where === 'b2').result, 'retrying');
+    await db.run('DELETE FROM vods WHERE id = ?', [30]);
+    assert.ok(await db.get("SELECT l.id FROM media_locations l JOIN media_objects o ON o.id = l.object_id WHERE l.key = 'vods/vod-live-30-1758000000030.webm' AND o.lifecycle_status = 'deleted'"));
+    const native = await model.createObject({ app_id: 'live', kind: 'file', lifecycle_status: 'deleted', visibility: 'private', size_bytes: 5 });
+    await model.upsertLocation(native, { provider: 'b2', key: 'vods/vod-live-31-1758000000031.webm', state: 'present' });
+    put('b2-bucket', 'vods/vod-live-31-1758000000031.webm', 5);
+    deletes.length = 0;
+    const again = await cleanup.run();
+    assert.deepStrictEqual(deletes, ['b2-bucket:vods/vod-live-30-1758000000030.webm'], JSON.stringify(again.items));
+    assert.ok(buckets['b2-bucket'].has('vods/vod-live-31-1758000000031.webm'), "a deleted native object's copy stays");
 
     console.log('recording clean-up: all checks passed');
     s3.close();
