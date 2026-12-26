@@ -329,6 +329,35 @@ function renderDetail({ person, obj }) {
 
 // ── Operator views (/me/ops) ─────────────────────────────────
 
+/** Decimal GB, as B2 counts its cap. */
+const gb = (n) => `${(Number(n) || 0) >= 1e11 ? Math.round(n / 1e9) : ((Number(n) || 0) / 1e9).toFixed(2)} GB`;
+const pct = (share) => (share == null ? '' : `${Math.round(share * 100)} %`);
+
+/** What left the paid store (B2) today against its daily cap, by purpose, and the last days. */
+function b2ReadsSection(b) {
+    if (!b) return '';
+    if (!b.available) return `<section aria-labelledby="b2-h"><h2 id="b2-h">Paid store reads</h2><p class="empty">${esc(b.note)}</p></section>`;
+    const t = b.today;
+    const label = (p) => esc((b.purposes && b.purposes[p]) || p);
+    const top = (d) => Object.entries(d.by_purpose).sort((x, y) => y[1].bytes - x[1].bytes)[0];
+    return `<section aria-labelledby="b2-h">
+    <h2 id="b2-h">Paid store reads</h2>
+    <p class="hint">Bytes read out of B2 today (UTC), against its daily cap. ${esc(b.note)}</p>
+    <dl class="facts">
+      <dt>Today</dt><dd><strong>${esc(gb(t.bytes))}</strong>${b.cap_bytes ? ` of ${esc(gb(b.cap_bytes))} · ${esc(pct(t.share))} of the cap` : ' · no cap set'} · ${num(t.reads)} reads</dd>
+      <dt>Resets</dt><dd>${esc(fmtWhen(t.resets_at))}</dd>
+      <dt>Not counted yet</dt><dd>${(b.not_counted_yet || []).map(esc).join(' · ')}</dd>
+    </dl>
+    <h3>Today by purpose</h3>
+    ${table('Paid store reads today by purpose', ['Purpose', 'Read', 'Reads'], t.by_purpose.map(x => [esc(x.label), esc(gb(x.bytes)), num(x.reads)]), { numeric: [1, 2] }) || '<p class="empty">Nothing read today.</p>'}
+    <h3>Last ${num(b.days.length)} days</h3>
+    ${table('Paid store reads by day', ['Day', 'Read', 'Of the cap', 'Most from'], b.days.map(d => {
+        const m = top(d);
+        return [esc(d.day), esc(gb(d.bytes)), esc(b.cap_bytes ? pct(d.bytes / b.cap_bytes) : ''), m ? `${label(m[0])} <span class="sub">${esc(gb(m[1].bytes))}</span>` : 'none'];
+    }), { numeric: [1, 2] })}
+  </section>`;
+}
+
 const usd = (v) => (v === null || v === undefined ? 'unknown' : v > 0 && v < 0.005 ? 'under $0.01' : `$${Number(v).toFixed(2)}`);
 
 /** Each store's month for what it holds, the month if every item stood in one store, and the prices with their day and page. */
@@ -362,6 +391,13 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     const kv = (obj) => Object.entries(obj || {}).map(([k, v]) => `${esc(k.replace(/_/g, ' '))} ${num(v)}`).join(' · ') || 'none';
     const t = r.tiering;
     const no = t.native_objects || null;
+    const big = no && no.oversize_blocked ? no.oversize_blocked : null;
+    const bigWork = (w) => (w.type === 'object.split' ? `split into ${num(w.parts)} parts of about ${fmtBytes(w.part_bytes || w.target_bytes)}`
+        : w.type === 'object.remux' ? 'remux first (length unknown), then split'
+            : w.reason === 'parts_over_bound' ? `cannot split under the bound: ${num(w.parts)} parts of about ${fmtBytes(w.part_bytes)}`
+                : w.reason === 'sound_render' ? "cannot split: a sound's render (its formats come from the sounds API)" : 'cannot split: not video or audio');
+    const rc = no && no.receipts_24h ? no.receipts_24h : null;
+    const receipt = (x) => `${num(x.decided)} decided (dry run) · ${num(x.applied)} applied · ${num(x.held)} held · ${num(x.refused)} refused · ${num(x.failed)} failed · ${num(x.already)} already`;
     const projection = r.projection;
     const m = r.missing;
     const body = `
@@ -379,6 +415,8 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     ${card(num(Object.values(projection.unprojected).reduce((a, b) => a + b, 0)), 'rows without an object')}
     ${card(num(t.pending_offload), 'VODs eligible to offload')}
   </div>
+
+  ${b2ReadsSection(r.b2_reads)}
 
   <section aria-labelledby="jobs-h">
     <h2 id="jobs-h">Failed jobs</h2>
@@ -457,10 +495,21 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     ${no ? `<h3>Native objects</h3>
     <dl class="facts">
       <dt>Activation gate</dt><dd>${no.gate.active ? '<strong>on</strong>: the sweep moves objects' : 'off: dry runs only'} (${esc(no.gate.source)})</dd>
-      <dt>Policy</dt><dd>promote at ${num(no.policy.promoteMinUniqueViewers7d)} unique viewers in 7 days, viewed within ${esc(no.policy.promoteRecentAccessDays)} d, ${Number(no.policy.promoteMinDaysViewed) > 1 ? `on ${esc(no.policy.promoteMinDaysViewed)} of 7 days, ` : ''}${esc(no.policy.promoteMinSizeMb)} to ${esc(no.policy.promoteMaxSizeMb)} MB · demote after ${esc(no.policy.demoteIdleDays)} idle days</dd>
+      <dt>Policy</dt><dd>promote at ${num(no.policy.promoteMinUniqueViewers7d)} unique viewers in 7 days, viewed within ${esc(no.policy.promoteRecentAccessDays)} d, ${Number(no.policy.promoteMinDaysViewed) > 1 ? `on ${esc(no.policy.promoteMinDaysViewed)} of 7 days, ` : ''}${Number(no.policy.promoteMinOriginMisses7d) > 0 ? `${num(no.policy.promoteMinOriginMisses7d)} reads without R2 in 7 days, ` : ''}${Number(no.policy.promoteMinOriginUsd7d) > 0 ? `$${esc(no.policy.promoteMinOriginUsd7d)} origin cost in 7 days, ` : ''}${esc(no.policy.promoteMinSizeMb)} to ${esc(no.policy.promoteMaxSizeMb)} MB · demote after ${esc(no.policy.demoteIdleDays)} idle days</dd>
       <dt>In R2</dt><dd>${num(no.r2_copies.count)} objects, ${esc(fmtBytes(no.r2_copies.bytes))} · eligible to promote now: ${num(no.eligible_to_promote)}</dd>
+      ${big ? `<dt>Too big to promote</dt><dd>${big.count ? `<strong>${num(big.count)} objects</strong>, ${esc(fmtBytes(big.bytes))}` : 'none'}: in demand but over ${esc(no.policy.promoteMaxSizeMb)} MB${big.count ? ` · split: ${num(big.by_work['object.split'])} · remux first: ${num(big.by_work['object.remux'])} · cannot split: ${num(big.by_work.none)}` : ''}</dd>` : ''}
       <dt>Decisions, 24 h</dt><dd>promote: ${kv(no.decisions_24h.promote)} · demote: ${kv(no.decisions_24h.demote)}</dd>
+      ${rc ? `<dt>Receipts, 24 h</dt><dd>promote: ${receipt(rc.promote)} · demote: ${receipt(rc.demote)}</dd>
+      <dt>Failed, in cooldown</dt><dd>${rc.backoff.promote + rc.backoff.demote ? `${num(rc.backoff.promote)} promotions, ${num(rc.backoff.demote)} demotions failed within ${num(rc.backoff.hours)} h` : 'none'}${no.sweep.last_result ? ` · the last sweep held back ${num(no.sweep.last_result.skipped_backoff)} it had selected` : ''}</dd>` : ''}
     </dl>
+    ${big && big.objects.length ? table('Objects too big to promote', ['Tenant', 'Object', 'Size', 'Viewers, 7 days', 'Work needed', 'Job'], big.objects.map(o => [
+        esc(o.app_id), `<code class="id">${esc(o.object_id)}</code>`, esc(fmtBytes(o.size_bytes)), num(o.unique_viewers_7d), esc(bigWork(o.work)),
+        o.job ? `${esc(o.job.type.replace('object.', ''))} ${esc(o.job.status)}` : 'none yet',
+    ]), { numeric: [2, 3] }) : ''}
+    ${rc && rc.backoff.objects.length ? `<p class="hint">Recent failed moves still in their cooldown. The sweep retries one after that only if it still selects it.</p>
+    ${table('Recent failed moves in cooldown', ['Tenant', 'Object', 'Action', 'Failed', 'Cooldown ends', 'Why'], rc.backoff.objects.map(o => [
+        esc(o.app_id || ''), `<code class="id">${esc(o.object_id)}</code>`, esc(o.action), esc(fmtWhen(o.failed_at)), esc(fmtWhen(o.retry_after) || ''), esc(o.error || ''),
+    ]))}` : ''}
     ${table('Recent native object tier decisions', ['When', 'Tenant', 'Object', 'Action', 'Outcome', 'Why'], no.recent.map(d => [
         esc(fmtWhen(d.decided_at)), esc(d.app_id || ''), `<code class="id">${esc(d.object_id)}</code>`, esc(d.action), esc(d.outcome.replace('_', ' ')), esc(d.error || d.reason || ''),
     ])) || '<p class="empty">None.</p>'}` : ''}

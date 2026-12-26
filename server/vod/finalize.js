@@ -81,6 +81,9 @@ async function vodPublic(vod, { readiness = false, revision = false, hls, counts
         preview_webm_url: pictureUrl('vod', vod, _absUrl(require('../thumbnails/preview-service').normalizePreviewUrl(vod.preview_webm_url)), { hls }),
         // No picture in the source (an audio-only browser broadcast, Media#240): one probe at finalize says so once.
         audio_only: !!vod.audio_only,
+        // The video is black all the way (its picture job looked over the whole length): the card can say so. Only
+        // while the picture is still that judged frame (thumbnail-service pictureDark).
+        picture_dark: require('../thumbnails/thumbnail-service').pictureDark(vod),
         storage_provider: vod.storage_provider || 'local',
         visibility: vod.visibility || 'public',
         // The share.v1 audience, when the caller looked it up: `people` has no visibility column of its own
@@ -300,10 +303,11 @@ async function _doFinalize(vodId, opts) {
         console.warn(`[VOD] vod ${vodId}: ${status} recording under a retention hold — keeping its row and file, quarantined`);
         await _commitVodOutcome(vod, 'vod.failed', async () => await db.run(`UPDATE vods SET is_recording = 0, health_status = ?, health_issues_json = ?,
                 quarantined_at = COALESCE(quarantined_at, datetime('now')), is_public = 0, last_health_scan_at = datetime('now') WHERE id = ?`,
-        [status, JSON.stringify([status, 'retention_hold']), vodId]));
+        [status, JSON.stringify([status, held === 'unknown' ? 'retention_hold_unknown' : 'retention_hold']), vodId]));
         return null;
     };
-    const held = await objects().isHeldRow(vod);
+    // A hold that could not be read counts as one: the row and file stay, for a person to look at.
+    const held = await objects().isHeldRow(vod).catch((err) => { console.warn(`[VOD] vod ${vodId}: could not check for a hold (${err.message})`); return 'unknown'; });
 
     if (!filePath || !fs.existsSync(filePath)) {
         if (held) return await keepHeld('missing_file');

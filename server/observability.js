@@ -5,7 +5,8 @@
  *   GET /metrics     Prometheus text; direct loopback callers only (404 through nginx)
  *   GET /api/ready   named checks; 503 only when a required one fails, optional failures → degraded
  *
- * Required (Media cannot serve without them): the PostgreSQL database answers a real query, and every
+ * Required (Media cannot serve without them): the store the app serves from (PostgreSQL, or PGlite in development and
+ * tests) answers a real query, and every
  * local storage directory accepts a write. Optional (one capability degrades, the rest keeps
  * working): the Network public key (user-JWT and service-token routes; app-key tenants are
  * unaffected), each CONFIGURED remote tier (B2 cold storage, R2 cache; a HeadBucket at most once a
@@ -95,16 +96,60 @@ function storageDirs(config) {
     };
 }
 
+/**
+ * The store the app serves from, taken from what the caller supplied: the database module (server/db/database.js,
+ * its process-wide handle, as server/index.js passes it) or an openvibe-sdk/db handle itself (PGlite or PostgreSQL).
+ * Every readiness check and gauge asks that store; a working one is never reported down or degraded because the
+ * readiness code reached for a different shape or a second handle.
+ */
+function storeOf(db) {
+    if (db && typeof db.getDb === 'function') {
+        return { handle: () => db.getDb(), get: (sql, params) => db.get(sql, params), all: (sql, params) => db.all(sql, params) };
+    }
+    if (db && typeof db.prepare === 'function') {
+        const args = (params = []) => (Array.isArray(params) ? params : [params]);
+        return { handle: () => db, get: async (sql, params) => await db.prepare(sql).get(...args(params)), all: async (sql, params) => await db.prepare(sql).all(...args(params)) };
+    }
+    throw new TypeError('readiness: db must be the database module or an openvibe-sdk/db handle');
+}
+
+/** A real round trip on the supplied store that names it (postgresql / pglite); its own ready() when it has one. */
+async function storeReady(handle) {
+    if (typeof handle.ready === 'function') return await handle.ready();
+    const store = handle.store || null;
+    try {
+        const r = await handle.prepare('SELECT 1 AS ok').get();
+        return r && Number(r.ok) === 1 ? { ok: true, detail: { store } } : { ok: false, error: 'unexpected answer' };
+    } catch (err) { return { ok: false, error: `${store || 'database'}: ${err.message}` }; }
+}
+
 function noGoodCopyReader(db) {
     return kept(() => copyReport.countNoGoodCopy(db));
 }
 
-function domainMetrics(registry, { db, recorder, events }) {
+function domainMetrics(registry, { db: supplied, recorder, events }) {
+    const db = storeOf(supplied);
     const noGoodCopy = noGoodCopyReader(db);
     registry.gauge({ name: 'media_recordings_in_progress', help: 'Recordings ffmpeg is writing right now', collect: () => recorder.activeCount() });
     const timelineCache = require('./objects/timeline-cache');
     registry.gauge({ name: 'media_timeline_local_bytes', help: 'Bytes used by local timeline files, including orphan files', collect: () => timelineCache.status().bytes });
     registry.gauge({ name: 'media_timeline_local_evictions', help: 'Local timeline files evicted since process start', collect: () => timelineCache.evictions() });
+    // Receipts (plan new 118, objects/tiering.js receipts24h, the reader /me/ops and the tiering report use): the native
+    // object decisions of the last 24 hours by action and receipt, so an alert can watch held and failed moves on their
+    // own, and the moves waiting out a failed move's back-off now. One read serves both gauges (kept 60 s in
+    // production). A read that fails leaves both out of the scrape: unknown, never 0 (alert on absent() as well).
+    const receipts = kept(() => require('./objects/tiering').receipts24h({ list: false }));
+    registry.gauge({
+        name: 'media_tier_object_receipts_24h', help: 'Native object R2 decisions of the last 24 hours as receipts, by action (promote, demote) and receipt (decided = dry run, applied, already, held, refused = other refusals, failed)', labelNames: ['action', 'receipt'],
+        collect: async () => {
+            const r = await receipts();
+            return ['promote', 'demote'].flatMap((action) => Object.entries(r[action]).map(([receipt, n]) => ({ labels: { action, receipt }, value: n })));
+        },
+    });
+    registry.gauge({
+        name: 'media_tier_object_moves_waiting_retry', help: 'Native object R2 moves still open whose last try failed within the back-off, so the sweep skips them now, by action', labelNames: ['action'],
+        collect: async () => { const r = await receipts(); return ['promote', 'demote'].map((action) => ({ labels: { action }, value: r.backoff[action] })); },
+    });
     // target vod: media_tier_decisions (VODs); object: media_object_tier_decisions (native v2 objects), whose
     // outcome dry_run is what the object sweep would have done while its activation gate is off.
     registry.gauge({
@@ -118,6 +163,18 @@ function domainMetrics(registry, { db, recorder, events }) {
             }
             return out;
         },
+    });
+    // The last object sweep's count of objects with the demand to promote but over promoteMaxSizeMb (plan new 118,
+    // objects/tiering.js oversizeBlockedCount). No series before the first sweep or when its count failed: unknown,
+    // never 0. Alert on it together with the sweep's timestamp: the count holds still while no sweep completes.
+    const lastObjectSweep = () => require('./objects/tiering').lastSweep();
+    registry.gauge({
+        name: 'media_tier_oversize_blocked', help: 'Native objects the last object sweep found with the demand to promote to R2 but over promoteMaxSizeMb',
+        collect: () => { const s = lastObjectSweep(); const o = s && s.result.oversize_blocked; return o && Number.isFinite(o.count) ? o.count : null; },
+    });
+    registry.gauge({
+        name: 'media_tier_object_sweep_last_run_timestamp_seconds', help: 'When the native object tiering sweep last completed in this process',
+        collect: () => { const s = lastObjectSweep(); return s && s.at ? Math.floor(s.at / 1000) : null; },
     });
     registry.gauge({
         name: 'media_object_locations', help: 'Stored copies of media objects by provider and verification state', labelNames: ['provider', 'state'],
@@ -169,14 +226,16 @@ function domainMetrics(registry, { db, recorder, events }) {
     placement.bind(registry);
 }
 
-function createMediaReadiness({ release, db, config, auth, recorder, events, remote, drill = false }) {
+function createMediaReadiness({ release, db: supplied, config, auth, recorder, events, remote, drill = false }) {
+    const db = storeOf(supplied);
     const checks = [
-        // A real round trip that names the store (postgresql / pglite), and the tenants it holds.
+        // A real round trip on the store the app serves from, naming it (postgresql / pglite), and the tenants it holds.
         { name: 'db', required: true, check: async () => {
-            const r = await db.getDb().ready();
-            if (!r.ok) return r.error;
-            const n = Number((await db.get('SELECT COUNT(*) AS n FROM apps')).n);
-            return { ok: Number.isInteger(n), detail: { ...r.detail, apps: n } };
+            const handle = db.handle();
+            const r = await storeReady(handle);
+            if (!r || !r.ok) return (r && r.error) || 'no answer';
+            const n = Number((await handle.prepare('SELECT COUNT(*) AS n FROM apps').get()).n);
+            return Number.isInteger(n) ? { ok: true, detail: { ...r.detail, apps: n } } : { ok: false, error: 'apps count unreadable', detail: r.detail };
         } },
         { name: 'valkey', required: false, check: async () => { const v = require('./actor-limits').valkey(); return v ? v.ready() : { skipped: 'VALKEY_URL not set (or a drill): per-actor limits count in this process only' }; } },
     ];
@@ -248,4 +307,4 @@ function mountReady(app, registry, deps) {
     return readiness;
 }
 
-module.exports = { instrument, mountReady, createMediaReadiness, domainMetrics, storageDirs, kept, noGoodCopyReader, NO_GOOD_COPY_MS };
+module.exports = { instrument, mountReady, createMediaReadiness, domainMetrics, storageDirs, kept, noGoodCopyReader, storeOf, NO_GOOD_COPY_MS };

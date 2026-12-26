@@ -16,6 +16,8 @@
  * POST   /tiers/move       { vod_id, target: local|hot|b2|cold|r2 }
  * POST   /tiers/bulk-move  { ids: [...], target } (max 50)
  * GET    /buckets          sanitized B2/R2 bucket config + live reachability probe
+ * GET    /b2-reads         what left B2 (the paid store) today against its daily cap, by purpose, and the last
+ *                           14 days (?days≤60); service-wide, as the cap is (server/placement/b2-reads.js)
  * GET    /tiers/policy     read-only R2 popularity policy: each threshold with its source (default |
  *                           setting), the promote/demote rules, providers, and this app's recent
  *                           decisions (media_tier_decisions) with 24-hour counts
@@ -25,7 +27,8 @@
  *                           threshold with its source, the rules, this app's promotion candidates (and what
  *                           would refuse each), and its decisions (media_object_tier_decisions) with 24-hour counts
  * GET    /tiers/objects/decisions  this app's native object decisions, newest first
- *                           (?object_id&action&outcome=done|already|refused|failed|dry_run&limit≤200&before_id)
+ *                           (?object_id&action&outcome=done|already|refused|failed|dry_run
+ *                           &receipt=decided|applied|already|held|refused|failed&limit≤200&before_id)
  * GET    /config…          the revisioned policies media.storage_tier and media.object_tier (openvibe-shared/config)
  * GET    /holds            this app's retention holds, newest first (?all=1 includes released;
  *                           ?object_id|vod_id|clip_id; ?limit≤200&before_id)
@@ -248,7 +251,8 @@ router.delete('/vods/bulk', async (req, res) => {
                 // Delete media everywhere (local + B2 + R2) + sidecars/master
                 if (vod.file_path) {
                     freed += vod.file_size || 0;
-                    await vodStorage.deleteVodObjects(vod);
+                    // What happened to each stored copy, as the single delete reports it (DELETE /vods/:id `deletion`).
+                    result.deletion = await vodStorage.deleteVodObjects(vod);
                     tools.cleanupSeekableFile(vod.file_path);
                     try { if (vod.master_file_path && fs.existsSync(vod.master_file_path)) fs.unlinkSync(vod.master_file_path); } catch { /* */ }
                 }
@@ -444,7 +448,7 @@ router.get('/tiers/objects/policy', async (req, res) => {
             rules: policy.describe(settings),
             provider: { r2: { configured: vodStorage.providerConfigured('r2'), available: vodStorage.providerAvailable('r2') } },
             candidates: await objectTiers().candidates({ appId: req.appId, limit: req.query.limit, settings }),
-            decisions: { last_24h: await objectTiers().counts24h(req.appId), recent: (await objectTiers().listDecisions({ appId: req.appId, limit: 20 })).decisions },
+            decisions: { last_24h: await objectTiers().counts24h(req.appId), receipts_24h: await objectTiers().receipts24h({ appId: req.appId }), recent: (await objectTiers().listDecisions({ appId: req.appId, limit: 20 })).decisions },
             note: 'Read-only. The policy (media.object_tier) changes through /config/media.object_tier; candidates and decisions are this app\'s only.',
         });
     } catch (err) {
@@ -458,8 +462,9 @@ router.get('/tiers/objects/decisions', async (req, res) => {
         const q = req.query;
         if (q.action && !['promote', 'demote'].includes(String(q.action))) return res.status(400).json({ error: 'action must be promote or demote' });
         if (q.outcome && !objectTiers().OUTCOMES.includes(String(q.outcome))) return res.status(400).json({ error: `outcome must be one of ${objectTiers().OUTCOMES.join(', ')}` });
+        if (q.receipt && !objectTiers().RECEIPTS.includes(String(q.receipt))) return res.status(400).json({ error: `receipt must be one of ${objectTiers().RECEIPTS.join(', ')}` });
         res.json(await objectTiers().listDecisions({ appId: req.appId, objectId: q.object_id ? String(q.object_id) : null, action: q.action ? String(q.action) : null,
-            outcome: q.outcome ? String(q.outcome) : null, beforeId: q.before_id != null ? parseInt(q.before_id, 10) || 0 : null, limit: q.limit }));
+            outcome: q.outcome ? String(q.outcome) : null, receipt: q.receipt ? String(q.receipt) : null, beforeId: q.before_id != null ? parseInt(q.before_id, 10) || 0 : null, limit: q.limit }));
     } catch (err) {
         console.error('[Admin] Object tier decisions error:', err.message);
         res.status(500).json({ error: 'Failed to list object tier decisions' });
@@ -682,6 +687,17 @@ router.post('/ops/recompute', async (req, res) => {
     } catch (err) {
         console.error('[Admin] Usage recompute error:', err.message);
         res.status(500).json({ error: 'Failed to recompute usage' });
+    }
+});
+
+// ── GET /b2-reads — the paid store's reads by purpose against its daily cap ──
+router.get('/b2-reads', async (req, res) => {
+    try {
+        res.json(await require('../placement/b2-reads').report({ days: req.query.days }));
+    } catch (err) {
+        // Never an empty day: a report that could not be read is an error, not "nothing was read".
+        console.error('[Admin] B2 reads report error:', err.message);
+        res.status(500).json({ error: 'Failed to read the B2 read counts', code: 'media.b2_reads.unavailable' });
     }
 });
 

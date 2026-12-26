@@ -458,6 +458,25 @@ function watchIndexable(kind, record) {
     return visibility === 'public' && !pageElsewhere && !isAiClip(kind, record);
 }
 
+// The health states finalize, the recorder and the health job quarantine a recording with (crawl.js WATCH_WHERE).
+const UNPUBLISHED_HEALTH = new Set(['corrupt', 'zero_byte', 'missing_file', 'needs_review']);
+
+/**
+ * May this watch page send its title to Search as the "Elsewhere on OpenVibe" query? Only when the route enforced a
+ * public audience (`audience`, from the share row when there is one: a grouped VOD can keep a Specific-people share
+ * while a sibling's update marks its row public) and the row is published: public in the column and in is_public
+ * (a quarantine clears is_public and leaves visibility), not quarantined, not in a quarantined health state, titled.
+ * A caller that did not read the audience (null, or a failed share read) gets no query.
+ */
+function relatedQueryAllowed(kind, record, audience) {
+    if (audience !== 'public' || !record || !String(record.title || '').trim()) return false;
+    if ((record.visibility || (Number(record.is_public) ? 'public' : 'private')) !== 'public') return false;
+    // vods.is_public is the publication switch (WATCH_WHERE: = 1); a clip row with none is public (COALESCE 1).
+    if (kind === 'vod' ? Number(record.is_public) !== 1 : (record.is_public != null && Number(record.is_public) !== 1)) return false;
+    if (record.quarantined_at || UNPUBLISHED_HEALTH.has(String(record.health_status || ''))) return false;
+    return true;
+}
+
 /**
  * The source VOD link for an AI clip, or null. `record.source_vod` is read with the clip
  * (server/public/source-vod.js): it must be a row /v/:id answers 200 for — not private, not a
@@ -502,7 +521,9 @@ function unavailableText(kind, reason) {
  * available), offers no player or download, carries no video metadata and is noindex. Without it
  * (callers that vouch for the bytes themselves) the player is rendered.
  */
-function renderWatchPage(kind, record, readiness = null, captionLangs = null) {
+/** opts.train: false when the uploader said no to AI training (robots meta noai, noimageai; server/ai-training.js). */
+/** opts.audience: the audience the route enforced (the share row's, else the column's); null when it was not read. */
+function renderWatchPage(kind, record, readiness = null, captionLangs = null, { train = true, audience = null } = {}) {
     const isVod = kind === 'vod';
     const id = record.id;
     const self = `${config.publicUrl}/${isVod ? 'v' : 'c'}/${id}`;
@@ -585,6 +606,15 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null) {
 
     // Next steps on other OpenVibe products (Shared ADR 0002, D94): real pages that work signed out, no
     // identity in the URL; the kit keeps at most four and appends ?ov_from=media.
+    // Elsewhere on OpenVibe (plan 10r(c)): Shared ov-related.js fills this place with relatives from the other
+    // sites (the navbar loads it for the mark; at Media's current Shared pin the place simply stays empty and
+    // takes no room). Its data-q is sent to Search, so only an item everybody may see carries it
+    // (relatedQueryAllowed): never a private, unlisted, Specific-people or quarantined item's title.
+    const mediaHost = (() => { try { return new URL(config.publicUrl).hostname; } catch { return 'openvibe.media'; } })();
+    const related = relatedQueryAllowed(kind, record, audience)
+        ? `<section class="ovm-related" data-ov-related data-q="${esc(snip(record.title, 120))}" data-site="${esc(mediaHost)}" data-limit="6"></section>\n  `
+        : '';
+
     const nextSteps = showcase.nextSteps({ id: 'after-watch', title: 'What next?', items: [
         ownedByLive ? { what: 'Watch on OpenVibe.Video', text: 'The watch page for this video.', href: canonical, to: 'video', from: 'media' } : null,
         sourceVod ? { what: 'See the VOD this clip came from', text: 'The full stream, auto-recorded.', href: sourceVod, from: 'media' } : null,
@@ -604,7 +634,7 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null) {
   </div>
   ${record.description ? `<p class="desc">${esc(snip(record.description, 2000))}</p>` : ''}
   ${record.ai_overview && record.ai_overview !== record.description ? `<section><h2 class="h2">Overview</h2><p class="desc">${esc(snip(record.ai_overview, 3000))}</p></section>` : ''}
-  ${nextSteps}`;
+  ${related}${nextSteps}`;
 
     const css = `
   .player { position: relative; background: #000; border-radius: 12px; overflow: hidden; border: 1px solid var(--line); margin: 0 0 1rem; }
@@ -623,6 +653,7 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null) {
     // Structured data and the AI summary describe public items only; unlisted and private pages carry none.
     const described = playable && (record.visibility || (record.is_public ? 'public' : 'private')) === 'public' && (ai || !!ownerUrl);
     return pageFrame.page({
+        ...(train === false ? { train: false } : {}),
         seo: {
             title: `${title} — ${SITE_NAME}`, description, canonical, robots,
             image: thumb || undefined, ogType: playable ? 'video.other' : 'website',
@@ -672,4 +703,4 @@ function renderShareGate(kind, id, { signedInAs = null, signInUrl = '/auth/login
     });
 }
 
-module.exports = { wantsHtmlPage, renderWatchPage, renderShareGate, sourcePage, canonicalPageUrl, watchIndexable, isAiClip };
+module.exports = { wantsHtmlPage, renderWatchPage, renderShareGate, sourcePage, canonicalPageUrl, watchIndexable, relatedQueryAllowed, isAiClip };

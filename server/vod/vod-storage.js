@@ -122,6 +122,9 @@ const DEFAULTS = {
     r2RecentAccessDays: 3,
     r2MaxIdleDays: 14,
     r2MaxPerSweep: 5,
+    // B2's daily download cap, in GB (decimal, as B2 counts): what the admin storage page holds the day's reads
+    // against (server/placement/b2-reads.js). Only a measure for now; 0 = no cap known.
+    b2DailyReadCapGb: 200,
 };
 
 let sweepTimer = null;
@@ -182,7 +185,7 @@ async function _tierInputs(vod) {
     if (!vod) return {};
     return {
         view_count: Number(vod.view_count) || 0, last_accessed_at: vod.last_accessed_at || null, storage_provider: providerOf(vod),
-        is_recording: !!vod.is_recording, held: await _held(vod), file_size: Number(vod.file_size) || 0, created_at: vod.created_at || null,
+        is_recording: !!vod.is_recording, held: await _held(vod).catch(() => null), file_size: Number(vod.file_size) || 0, created_at: vod.created_at || null,
     };
 }
 
@@ -387,7 +390,7 @@ async function copyBetweenProviders(srcProvider, dstProvider, key) {
         params: {
             Bucket: PROVIDER_ENV[dstProvider].bucket,
             Key: key,
-            Body: obj.Body,
+            Body: require('../placement/b2-reads').meter(srcProvider, 'move', obj.Body),
             ContentType: obj.ContentType || 'video/webm',
         },
         partSize: 64 * 1024 * 1024,
@@ -424,7 +427,11 @@ async function sha256Object(provider, key) {
     }
     const hash = require('crypto').createHash('sha256');
     let size = 0;
-    for await (const chunk of obj.Body) { hash.update(chunk); size += chunk.length; }
+    // Counted as each chunk comes, like meter(): a long check that runs past midnight, a flush or a stop is on the
+    // day and in the counts its bytes were read in, not only once it ends.
+    const reads = require('../placement/b2-reads');
+    reads.add(provider, 'verify', 0);
+    for await (const chunk of obj.Body) { hash.update(chunk); size += chunk.length; reads.add(provider, 'verify', chunk.length, { reads: 0 }); }
     return { sha256: hash.digest('hex'), size };
 }
 
@@ -704,7 +711,7 @@ async function moveToHot(vodId, ctx = {}) {
     return result;
 }
 
-async function _moveToHot(vodId, { copies = null } = {}) {
+async function _moveToHot(vodId, { copies = null, trigger = null } = {}) {
     const vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
     if (!vod || !vod.file_path) return { ok: false, error: 'VOD not found' };
     // A hold freezes placement: restoring would flip the row to local and drop an R2 copy.
@@ -725,6 +732,8 @@ async function _moveToHot(vodId, { copies = null } = {}) {
     // below exists for (it HEADs every configured remote).
     if (!REMOTE_PROVIDERS.some((p) => providerConfigured(p))) return { ok: false, error: 'No remote provider configured' };
 
+    // The partial download, until it is renamed into place: any failure removes it, so a retry on a tight disk has its room.
+    let tmp = null;
     try {
         loadSdk();
         // Walk the router's ranked copies, then any other configured remote (the row's
@@ -747,7 +756,9 @@ async function _moveToHot(vodId, { copies = null } = {}) {
 
         const client = clientFor(provider);
         const obj = await client.send(new S3.GetObjectCommand({ Bucket: PROVIDER_ENV[provider].bucket, Key: key }));
-        const tmp = local + '.download';
+        // What the paid store is read for (admin storage page): the health job fetches a recording to rebuild it.
+        const body = require('../placement/b2-reads').meter(provider, { health: 'rebuild', clip: 'clip' }[trigger] || 'move', obj.Body);
+        tmp = local + '.download';
         // A cloud stream can simply stop mid-file without ever erroring (seen at 7.1 of 8.9 GB),
         // which used to hang this promise — and everything queued behind it — forever. Watch the
         // file grow; no growth for STALL_MS, or blowing the overall budget, aborts the download.
@@ -757,15 +768,15 @@ async function _moveToHot(vodId, { copies = null } = {}) {
             const out = fs.createWriteStream(tmp);
             const started = Date.now();
             let lastSize = -1, lastGrowth = Date.now(), done = false;
-            const finish = (err) => { if (done) return; done = true; clearInterval(watch); if (err) { try { obj.Body.destroy(); } catch { /* */ } try { out.destroy(); } catch { /* */ } reject(err); } else resolve(); };
+            const finish = (err) => { if (done) return; done = true; clearInterval(watch); if (err) { try { body.destroy(); } catch { /* */ } try { out.destroy(); } catch { /* */ } reject(err); } else resolve(); };
             const watch = setInterval(() => {
                 let size = 0; try { size = fs.statSync(tmp).size; } catch { size = 0; }
                 if (size !== lastSize) { lastSize = size; lastGrowth = Date.now(); }
                 if (Date.now() - lastGrowth > STALL_MS) finish(new Error(`download stalled at ${(size / 1048576).toFixed(0)} MB of ${(head.size / 1048576).toFixed(0)} MB`));
                 else if (Date.now() - started > budgetMs) finish(new Error(`download exceeded ${Math.round(budgetMs / 60000)} min`));
             }, 5000);
-            obj.Body.pipe(out);
-            obj.Body.on('error', finish);
+            body.pipe(out);
+            body.on('error', finish);
             out.on('error', finish);
             out.on('finish', () => finish(null));
         }).catch(async (err) => { await tools().removeFile(tmp); throw err; });
@@ -773,7 +784,14 @@ async function _moveToHot(vodId, { copies = null } = {}) {
             await tools().removeFile(tmp);
             return { ok: false, error: 'Download verification failed' };
         }
+        // A hold placed (or a delete made) during the download wins: nothing moves, the R2 copy and the row stay.
+        const again = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
+        if (!again || await _held(again)) {
+            await tools().removeFile(tmp);
+            return again ? { ok: false, held: true, error: 'VOD is under a retention hold' } : { ok: false, error: 'VOD not found' };
+        }
         await fs.promises.rename(tmp, local);
+        tmp = null;
 
         // Restoring to local keeps the B2 canonical copy; drop any R2 copy.
         if (providerOf(vod) === 'r2' && providerConfigured('r2')) await deleteObject('r2', key);
@@ -781,6 +799,7 @@ async function _moveToHot(vodId, { copies = null } = {}) {
         console.log(`[VodStorage] VOD ${vodId} restored to local (${(head.size / 1048576).toFixed(1)} MB)`);
         return { ok: true, bytes: head.size };
     } catch (err) {
+        if (tmp) await tools().removeFile(tmp);
         console.error(`[VodStorage] Restore of VOD ${vodId} failed:`, err.message);
         return { ok: false, error: err.message };
     }
@@ -873,6 +892,10 @@ async function _demoteFromR2(vodId) {
             const copied = await copyBetweenProviders('r2', 'b2', key).catch(() => null);
             if (!copied) return { ok: false, error: 'No B2 canonical and copy-back failed' };
         }
+        // A hold placed while the B2 copy was checked (or copied back) wins: the R2 copy and the row stay as they are.
+        const again = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
+        if (!again) return { ok: false, error: 'VOD not found' };
+        if (await _held(again)) return { ok: false, held: true, error: 'VOD is under a retention hold' };
         await deleteObject('r2', key);
         await _moved(vodId, ['b2'], async () => await db.run("UPDATE vods SET storage_provider = 'b2' WHERE id = ?", [vodId]));
         console.log(`[VodStorage] VOD ${vodId} demoted from R2 to B2`);
@@ -882,22 +905,64 @@ async function _demoteFromR2(vodId) {
     }
 }
 
-/** Delete a VOD's (or clip's — same columns) media everywhere (local + B2 + R2). */
+/**
+ * The remotes a vods/clips row says hold a copy, by the rule the object model projects its locations with
+ * (objects/model.js tieredLocations): B2, the canonical copy, once the row left local (a promoted or restored-local one
+ * keeps it), and R2 while playback comes from it. The delete reports one of them that is not configured here as a copy
+ * that stays (deleteVodObjects), and the deletion preview says so before it runs (deletion-preview.js copiesOf).
+ */
+function expectedRemotes(vod) {
+    const primary = providerOf(vod);
+    const expected = new Set();   // the remotes the row says hold a copy (objects/model.js tieredLocations)
+    if (primary !== 'local' || vod.storage_key) expected.add('b2');
+    if (primary === 'r2') expected.add('r2');
+    return expected;
+}
+
+/**
+ * Delete a VOD's (or clip's — same columns) media everywhere (local + B2 + R2), and say what really happened:
+ *   { state, copies: [{ where, primary, result, retry_in_s?, reason? }] }
+ * where is 'local' or a remote ('b2', 'r2'); primary marks the copy playback came from (storage_provider); result is
+ * 'deleted', 'not_there' (local only: there was no file), 'retrying' (a remote delete failed and is tried again,
+ * retry_in_s says when) or 'failed' (a local file would not go, and the daily recording clean-up removes it; or the
+ * row says holds a copy is not configured here, reason 'not_configured', and nothing here can remove it). state is
+ * 'deleted' when every copy is gone, 'retrying' while a remote one is still being tried, 'incomplete' when a copy
+ * stayed, 'held' when a retention hold kept every byte, and 'nothing_stored' when the row named no file. The row says a
+ * remote holds a copy by the rule the object model projects its locations with (objects/model.js tieredLocations): B2,
+ * the canonical copy, once the VOD left local (a promoted or restored-local VOD keeps it), and R2 while playback comes
+ * from it. Any other remote that is not configured is not listed.
+ */
 async function deleteVodObjects(vod) {
-    if (!vod?.file_path) return;
+    if (!vod?.file_path) return { state: 'nothing_stored', copies: [] };
     // Last line of defence for every delete path: a held object keeps its bytes.
-    if (await _held(vod)) { console.warn(`[VodStorage] Not deleting media of ${vod.object_id}: under a retention hold`); return; }
+    if (await _held(vod)) { console.warn(`[VodStorage] Not deleting media of ${vod.object_id}: under a retention hold`); return { state: 'held', copies: [] }; }
     // Its CMAF segments and timeline rows (F3.1, objects/timeline.js) go with it.
     if (vod.object_id) await require('../objects/timeline').removeObject(vod.object_id).catch((err) => console.warn(`[VodStorage] timeline of ${vod.object_id}: ${err.message}`));
+    const primary = providerOf(vod);
+    const expected = expectedRemotes(vod);
+    const copies = [];
     const local = localPathForVod(vod);
-    await tools().removeFile(local);
     // Clips live in the clips dir — also try the record's own absolute path.
-    if (vod.file_path !== local) await tools().removeFile(vod.file_path);
+    const paths = vod.file_path !== local ? [local, vod.file_path] : [local];
+    const hadLocal = paths.some((f) => fs.existsSync(f));
+    for (const f of paths) await tools().removeFile(f);
     await cleanupSidecar(local);
+    copies.push({ where: 'local', primary: primary === 'local', result: !hadLocal ? 'not_there' : paths.some((f) => fs.existsSync(f)) ? 'failed' : 'deleted' });
     const key = keyForVod(vod);
     for (const p of REMOTE_PROVIDERS) {
-        if (providerConfigured(p) && !await deleteObject(p, key)) retryDeleteLater(p, key);
+        if (!providerConfigured(p)) {
+            // The row says this remote holds a copy, so it is there and stays (no client, no retry, and the daily
+            // clean-up lists configured remotes only): never report that as gone.
+            if (expected.has(p)) copies.push({ where: p, primary: primary === p, result: 'failed', reason: 'not_configured' });
+            continue;
+        }
+        if (await deleteObject(p, key)) { copies.push({ where: p, primary: primary === p, result: 'deleted' }); continue; }
+        retryDeleteLater(p, key);
+        copies.push({ where: p, primary: primary === p, result: 'retrying', retry_in_s: Math.ceil(DELETE_RETRY_MS[0] / 1000) });
     }
+    const stuck = copies.some((c) => c.reason === 'not_configured');   // no retry or clean-up here will ever remove it
+    const state = stuck ? 'incomplete' : copies.some((c) => c.result === 'retrying') ? 'retrying' : copies.some((c) => c.result === 'failed') ? 'incomplete' : 'deleted';
+    return { state, copies };
 }
 
 // A remote delete that failed is tried again a few times in the background (the owner, 2026-11-03: "retry … up to a
@@ -1625,6 +1690,7 @@ async function getStatus() {
 
 module.exports = {
     cleanupStaleDownloads,
+    expectedRemotes,
     emitStorageEvent,
     DEFAULTS,
     REMOTE_PROVIDERS,
@@ -1676,6 +1742,7 @@ module.exports = {
     estimateCloudCosts,
     getSettings,
     setSettings,
+    settingSource,
     tierConfig,
     diskUsage,
     dirStats,

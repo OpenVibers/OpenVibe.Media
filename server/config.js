@@ -117,6 +117,13 @@ const config = {
         maxChildNamespaces: Math.max(0, intEnv('MEDIA_NAMESPACE_MAX_CHILDREN', 100)),   // children per tenant
     },
 
+    // On-demand frames (server/frames/service.js, docs/on-demand-frames.md): with MEDIA_FRAMES_STRIP_PENDING=1 a strip
+    // that runs out of its work budget answers 202 with the frames it finished (or a status-only pending strip)
+    // instead of 503. Off (the default) keeps the 503.
+    frames: {
+        stripPending: process.env.MEDIA_FRAMES_STRIP_PENDING === '1',
+    },
+
     // Per-actor limits at the capability boundaries (server/actor-limits.js, roadmap WS-R task 4): what a
     // read route allows each caller. Uploads, deletes and jobs set tighter numbers where they are mounted.
     limits: {
@@ -157,6 +164,7 @@ const config = {
         finalizeConcurrency: Math.max(1, intEnv('MEDIA_JOBS_FINALIZE_CONCURRENCY', 1)),   // vod.finalize retries
         clipsConcurrency: Math.max(1, intEnv('MEDIA_JOBS_CLIPS_CONCURRENCY', 2)),   // clip.cut (runs while recording)
         playbackConcurrency: Math.max(1, intEnv('MEDIA_JOBS_PLAYBACK_CONCURRENCY', 1)),   // attachment.playback (the composer's web copy)
+        soundConcurrency: Math.max(1, intEnv('MEDIA_JOBS_SOUND_CONCURRENCY', 1)),   // sound.render (runs while recording)
         // Heavy jobs wait while a recording is running (as the health job does), unless this is on.
         heavyWhileRecording: ['1', 'true', 'on'].includes(String(process.env.MEDIA_JOBS_HEAVY_WHILE_RECORDING || '').toLowerCase()),
         // … but no longer than this many minutes each (0 = as long as recordings run). Somebody streams nearly all day, so
@@ -174,6 +182,9 @@ const config = {
         // picture is missing or gone, so the home's replay rows stop showing a grey 1×1.
         thumbnailBackfillMin: intEnv('MEDIA_THUMBNAIL_BACKFILL_MIN', 2),
         thumbnailBackfillBatch: Math.max(1, Math.min(20, intEnv('MEDIA_THUMBNAIL_BACKFILL_BATCH', 10))),
+        // The one-time redo of black pictures of the last 30 days (server/jobs/thumbnail.js sweepDarkRedo), one job at a
+        // time on the backfill's clock. Off by default.
+        thumbnailDarkRedo: ['1', 'true', 'on'].includes(String(process.env.MEDIA_THUMBNAIL_DARK_REDO || '').toLowerCase()),
         // The hover-preview backfill (server/jobs/preview.js sweepMissing): a small batch this often (minutes; 0 =
         // never), newest items first. Each is a 6 s 320 px encode in the light lane.
         previewBackfillMin: intEnv('MEDIA_PREVIEW_BACKFILL_MIN', 5),
