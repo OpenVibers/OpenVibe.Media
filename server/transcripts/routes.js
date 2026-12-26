@@ -140,6 +140,20 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
     if (!enabled) return root;
     const router = express.Router();
     router.use(noStore);
+    // Browser SDK transcript, caption, translation and audio-event reads send tracing headers, so they answer the
+    // same GET preflight as the frame reads. OPTIONS never authenticates or reads a transcript; a path that is not a
+    // canonical Media ID (such as POST /access) falls through to its own handling.
+    const preflight = (idPattern) => (req, res, next) => {
+        if (!idPattern.test(String(req.params.objectId || ''))) return next();
+        res.set('Allow', 'OPTIONS, GET');
+        res.set('Access-Control-Allow-Origin', '*');
+        res.set('Access-Control-Allow-Methods', 'GET, OPTIONS');
+        res.set('Access-Control-Allow-Headers', 'Accept, Authorization, Content-Type, Idempotency-Key, X-OpenVibe-Request-Id, traceparent');
+        res.set('Access-Control-Max-Age', '600');
+        return res.status(204).end();
+    };
+    router.options('/:objectId', preflight(OBJECT_EXT));
+    router.options('/:objectId/translations/:lang', preflight(OBJECT_ID));
     router.post('/access', createAccessHandler({ service, accessPrincipal }));
     // Both representations read the same verified document: a service token keeps its namespace/capability scope and
     // may read a private object as a verified owner only with the explicit viewer delegation as /access.
@@ -215,6 +229,7 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
     // windows as the transcript document, without speech segments/text.
     const audio = express.Router();
     audio.use(noStore);
+    audio.options('/:objectId', preflight(OBJECT_ID));
     audio.get('/:objectId', (req, res, next) => {
         Promise.resolve().then(async () => {
             const objectId = String(req.params.objectId || '');

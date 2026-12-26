@@ -72,7 +72,7 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         res.set('Allow', allow);
         res.set('Access-Control-Allow-Origin', '*');
         res.set('Access-Control-Allow-Methods', methods);
-        res.set('Access-Control-Allow-Headers', 'Accept, Authorization, Content-Type, X-OpenVibe-Request-Id, traceparent');
+        res.set('Access-Control-Allow-Headers', 'Accept, Authorization, Content-Type, Idempotency-Key, X-OpenVibe-Request-Id, traceparent');
         res.set('Access-Control-Max-Age', '600');
         return res.status(204).end();
     };

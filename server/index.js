@@ -216,15 +216,18 @@ const ready = (async () => {
     app.use('/auth', userAuth.createAuthRoutes(userAuthConfig, userAuthClient));
     app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
-    // CORS preflight for tenant API routes (per-app allow-list; auth-less OPTIONS). The frame search, frame read and
-    // canonical timeline routes below are not tenant routes: their route-scoped preflight must answer on the /api/v1
-    // alias too. Frame reads (server/frames/preflight.js) pass only for a canonical Media ID and a GET preflight, so tenant
-    // overlap paths and other methods keep the tenant preflight.
+    // CORS preflight for tenant API routes (per-app allow-list; auth-less OPTIONS). The frame search, frame read,
+    // transcript/audio-event read and canonical timeline routes below are not tenant routes: their route-scoped preflight
+    // must answer on the /api/v1 alias too. Frame reads (server/frames/preflight.js) and transcript/audio-event reads
+    // (server/transcripts/preflight.js) pass only for a canonical Media ID and a GET preflight, so tenant overlap paths
+    // and other methods keep the tenant preflight.
     const FRAME_SEARCH_OPTIONS = /^\/api\/v1\/frames\/[^/]+\/search\/?$/;
     const { isFrameReadPreflight } = require('./frames/preflight');
+    const { isTranscriptReadPreflight } = require('./transcripts/preflight');
     const { isTimelinePreflight } = require('./timelines/preflight');
     app.options(['/api/v1/:app/*', '/api/v2/:app/*'], async (req, res, next) => {
         if (FRAME_SEARCH_OPTIONS.test(req.path) || isFrameReadPreflight(req.path, req.get('Access-Control-Request-Method'))
+            || isTranscriptReadPreflight(req.path, req.get('Access-Control-Request-Method'))
             || isTimelinePreflight(req.path, req.get('Access-Control-Request-Method'))) return next();
         await auth.tenantPreflight(req, res);
     });
