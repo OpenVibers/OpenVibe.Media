@@ -22,8 +22,11 @@ const path = require('path');
     const db = require('../server/db/database').getDb();
     {
         const missing = await uncovered(db, {
-            taskKeyed: ['vods', 'clips', 'files', 'media_attachments', 'media_sound_versions'],
+            // Media's own exportPart and erase handle these: VODs, clips and files through the objects the person owns,
+            // attachments by subject, sound versions with their sound.
+            tables: ['vods', 'clips', 'files', 'media_attachments', 'media_sound_versions', 'media_timeline_markers'],
             exempt: {
+                token_revocations: "Network's cutoff for a subject's tokens (network.user.token_valid_after): kept so a token issued before it stays refused, after the account is gone too",
                 account_data_events: 'the ledger of requests itself: which export and deletion Media applied',
                 assets: 'legacy rows keyed by Live\'s numeric user id, not a Network subject',
                 media_access_keys: 'project-scoped S3 keys; the project owns them and created_by is the issuer audit trail',
@@ -58,6 +61,12 @@ const path = require('path');
     await obj.run('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D8', 'file', XENA, null);                          // someone else's
     await obj.run('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D9', 'asset', DANA, null);                         // the render of her sound: goes with it
     await db.prepare("INSERT INTO media_holds (object_id, kind, reason) VALUES ('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D3', 'moderation', 'report under review') RETURNING id").run();
+    // Timeline markers: on her erased object, on her held one, and on Xena's D8 (one Dana set before handing it over).
+    const marker = db.prepare("INSERT INTO media_timeline_markers (object_id, marker_id, at_ms, kind, updated_by) VALUES (?, ?, 1000, 'highlight', ?)");
+    await marker.run('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D1', 'm1', `user:${DANA}`);
+    await marker.run('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D3', 'm3', `user:${DANA}`);
+    await marker.run('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D8', 'm8dana', `user:${DANA}`);
+    await marker.run('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D8', 'm8xena', `user:${XENA}`);
     // Sounds: Dana's quotes Xena's file and has two versions (and a render, D9); Xena's quotes Dana's file and is Xena's.
     const recipes = require('../server/sounds/recipe');
     const DANA_SND = 'snd_01J8Z3Q4R5S6T7V8W9X0Y1Z2S1', XENA_SND = 'snd_01J8Z3Q4R5S6T7V8W9X0Y1Z2S2';
@@ -141,6 +150,9 @@ const path = require('path');
             assert.strictEqual((await db.prepare('SELECT COUNT(*) AS n FROM media_sound_encodes WHERE owner_subject = ?').get(DANA)).n, 0, 'nor the ledger of what she encoded');
             assert.strictEqual((await db.prepare("SELECT COUNT(*) AS n FROM media_variants WHERE derived_object_id = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D9'").get()).n, 0, 'restoring a source brings no render back');
             assert.ok(!fs.existsSync(vodFile) && !fs.existsSync(clipFile), 'the bytes are gone');
+            assert.deepStrictEqual((await db.prepare('SELECT object_id, marker_id, updated_by FROM media_timeline_markers ORDER BY object_id, marker_id').all()).map((r) => [r.object_id.slice(-2), r.marker_id, r.updated_by]),
+                [['D3', 'm3', `user:${DANA}`], ['D8', 'm8dana', null], ['D8', 'm8xena', `user:${XENA}`]],
+                'her erased object\'s markers go with it, the held one keeps its own, and on Xena\'s object hers stay without her id');
             assert.strictEqual((await db.prepare('SELECT COUNT(*) AS n FROM vods').get()).n + (await db.prepare('SELECT COUNT(*) AS n FROM clips').get()).n, 0);
             assert.strictEqual(await accountData.apply(del, { send }), 'confirmed', 'the retry confirms without erasing again');
             const conf = sent[1];
@@ -386,6 +398,7 @@ const path = require('path');
             await obj.run('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1', 'file', PAST, null);
             assert.deepStrictEqual(await accountData.eraseReleased(db, { resolve: sweepResolve }), { erased: 2, still_held: 0 });
             assert.deepStrictEqual([await statusOf('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D3'), await statusOf('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1')], ['deleted', 'deleted']);
+            assert.strictEqual((await db.prepare("SELECT COUNT(*) AS n FROM media_timeline_markers WHERE object_id = 'med_01J8Z3Q4R5S6T7V8W9X0Y1Z2D3'").get()).n, 0, 'its markers go with it once the hold is released');
             await obj.run('med_01J8Z3Q4R5S6T7V8W9X0Y1Z2P2', 'file', PAST, null);
             assert.deepStrictEqual(await accountData.eraseReleased(db, { resolve: sweepResolve }), { erased: 0, still_held: 0 }, 'the old record is done once its first sweep took up what it kept');
 
