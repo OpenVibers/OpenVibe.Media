@@ -23,7 +23,8 @@
  *   1. offloads unpopular local VODs to B2 (age + views + last access);
  *      under disk pressure it drains oldest/least-watched VODs down to a
  *      low-water mark regardless of the popularity thresholds
- *   2. promotes popular VODs to R2
+ *      (the host's headroom answer moves them sooner on 'offload' and holds routine ones on 'defer')
+ *   2. promotes popular VODs to R2 (not while the host's headroom says defer)
  *   3. demotes stale R2 VODs back to B2-only
  *   4. tiers native v2 objects (server/objects/tiering.js: its own policy and activation gate)
  */
@@ -185,7 +186,7 @@ async function _tierInputs(vod) {
     if (!vod) return {};
     return {
         view_count: Number(vod.view_count) || 0, last_accessed_at: vod.last_accessed_at || null, storage_provider: providerOf(vod),
-        is_recording: !!vod.is_recording, held: await _held(vod), file_size: Number(vod.file_size) || 0, created_at: vod.created_at || null,
+        is_recording: !!vod.is_recording, held: await _held(vod).catch(() => null), file_size: Number(vod.file_size) || 0, created_at: vod.created_at || null,
     };
 }
 
@@ -609,7 +610,8 @@ async function cleanupSidecar(localPath) {
  * move (a request) and the CLI drain pass false; opts.waitForIdle (the sweep without disk pressure) lets a fragmented one
  * wait until nothing records rather than go up as it is. The move holds the VOD's file (health-job claimLayout): while
  * the health job rebuilds it the move is refused ({ deferred }), a later pass moves it; the rebuild's own put-back passes
- * opts.rebuilding.
+ * opts.rebuilding. opts.remux false (the sweep while the host's headroom says defer): the rebuild is heavy work and does
+ * not run now, as while something records (it waits with waitForIdle, else the file goes up as it is).
  */
 async function moveToCold(vodId, opts = {}) {
     const health = require('./health-job');
@@ -622,9 +624,9 @@ async function moveToCold(vodId, opts = {}) {
  * A local MP4 is rebuilt for seeking before it is uploaded (health-job layoutBeforeOffload; the caller holds the file).
  * After a rebuild (minutes) the row is read again and asked again what a move asks. → { vod, rebuilt } or { refused }.
  */
-async function _rebuildFirst(vod, { waitForIdle = false } = {}) {
-    const done = await require('./health-job').layoutBeforeOffload(vod, { waitForIdle });
-    if (done === 'wait') return { refused: { ok: false, deferred: true, error: 'waits until nothing records, to be rebuilt for seeking first' } };
+async function _rebuildFirst(vod, { waitForIdle = false, remux = true } = {}) {
+    const done = await require('./health-job').layoutBeforeOffload(vod, { waitForIdle, remux });
+    if (done === 'wait') return { refused: { ok: false, deferred: true, error: remux === false ? 'waits for headroom, to be rebuilt for seeking first' : 'waits until nothing records, to be rebuilt for seeking first' } };
     if (done === 'gone') return { refused: { ok: false, error: 'VOD not found' } };   // deleted during the rebuild
     if (done !== 'remuxed') return { vod, rebuilt: false };
     const again = await db.get('SELECT * FROM vods WHERE id = ?', [vod.id]);
@@ -634,14 +636,14 @@ async function _rebuildFirst(vod, { waitForIdle = false } = {}) {
     return { vod: again, rebuilt: true };
 }
 
-async function _moveToCold(vodId, { layout = true, waitForIdle = false } = {}) {
+async function _moveToCold(vodId, { layout = true, waitForIdle = false, remux = true } = {}) {
     let vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
     if (!vod || !vod.file_path) return { ok: false, error: 'VOD not found' };
     if (vod.is_recording) return { ok: false, error: 'VOD is currently recording' };
     if (await _held(vod)) return { ok: false, held: true, error: 'VOD is under a retention hold' };
     if (!providerConfigured('b2')) return { ok: false, error: 'B2 not configured' };
     if (layout) {
-        const first = await _rebuildFirst(vod, { waitForIdle });
+        const first = await _rebuildFirst(vod, { waitForIdle, remux });
         if (first.refused) return first.refused;
         vod = first.vod;
     }
@@ -732,6 +734,8 @@ async function _moveToHot(vodId, { copies = null, trigger = null } = {}) {
     // below exists for (it HEADs every configured remote).
     if (!REMOTE_PROVIDERS.some((p) => providerConfigured(p))) return { ok: false, error: 'No remote provider configured' };
 
+    // The partial download, until it is renamed into place: any failure removes it, so a retry on a tight disk has its room.
+    let tmp = null;
     try {
         loadSdk();
         // Walk the router's ranked copies, then any other configured remote (the row's
@@ -756,7 +760,7 @@ async function _moveToHot(vodId, { copies = null, trigger = null } = {}) {
         const obj = await client.send(new S3.GetObjectCommand({ Bucket: PROVIDER_ENV[provider].bucket, Key: key }));
         // What the paid store is read for (admin storage page): the health job fetches a recording to rebuild it.
         const body = require('../placement/b2-reads').meter(provider, { health: 'rebuild', clip: 'clip' }[trigger] || 'move', obj.Body);
-        const tmp = local + '.download';
+        tmp = local + '.download';
         // A cloud stream can simply stop mid-file without ever erroring (seen at 7.1 of 8.9 GB),
         // which used to hang this promise — and everything queued behind it — forever. Watch the
         // file grow; no growth for STALL_MS, or blowing the overall budget, aborts the download.
@@ -782,7 +786,14 @@ async function _moveToHot(vodId, { copies = null, trigger = null } = {}) {
             await tools().removeFile(tmp);
             return { ok: false, error: 'Download verification failed' };
         }
+        // A hold placed (or a delete made) during the download wins: nothing moves, the R2 copy and the row stay.
+        const again = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
+        if (!again || await _held(again)) {
+            await tools().removeFile(tmp);
+            return again ? { ok: false, held: true, error: 'VOD is under a retention hold' } : { ok: false, error: 'VOD not found' };
+        }
         await fs.promises.rename(tmp, local);
+        tmp = null;
 
         // Restoring to local keeps the B2 canonical copy; drop any R2 copy.
         if (providerOf(vod) === 'r2' && providerConfigured('r2')) await deleteObject('r2', key);
@@ -790,6 +801,7 @@ async function _moveToHot(vodId, { copies = null, trigger = null } = {}) {
         console.log(`[VodStorage] VOD ${vodId} restored to local (${(head.size / 1048576).toFixed(1)} MB)`);
         return { ok: true, bytes: head.size };
     } catch (err) {
+        if (tmp) await tools().removeFile(tmp);
         console.error(`[VodStorage] Restore of VOD ${vodId} failed:`, err.message);
         return { ok: false, error: err.message };
     }
@@ -882,6 +894,10 @@ async function _demoteFromR2(vodId) {
             const copied = await copyBetweenProviders('r2', 'b2', key).catch(() => null);
             if (!copied) return { ok: false, error: 'No B2 canonical and copy-back failed' };
         }
+        // A hold placed while the B2 copy was checked (or copied back) wins: the R2 copy and the row stay as they are.
+        const again = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
+        if (!again) return { ok: false, error: 'VOD not found' };
+        if (await _held(again)) return { ok: false, held: true, error: 'VOD is under a retention hold' };
         await deleteObject('r2', key);
         await _moved(vodId, ['b2'], async () => await db.run("UPDATE vods SET storage_provider = 'b2' WHERE id = ?", [vodId]));
         console.log(`[VodStorage] VOD ${vodId} demoted from R2 to B2`);
@@ -891,22 +907,64 @@ async function _demoteFromR2(vodId) {
     }
 }
 
-/** Delete a VOD's (or clip's — same columns) media everywhere (local + B2 + R2). */
+/**
+ * The remotes a vods/clips row says hold a copy, by the rule the object model projects its locations with
+ * (objects/model.js tieredLocations): B2, the canonical copy, once the row left local (a promoted or restored-local one
+ * keeps it), and R2 while playback comes from it. The delete reports one of them that is not configured here as a copy
+ * that stays (deleteVodObjects), and the deletion preview says so before it runs (deletion-preview.js copiesOf).
+ */
+function expectedRemotes(vod) {
+    const primary = providerOf(vod);
+    const expected = new Set();   // the remotes the row says hold a copy (objects/model.js tieredLocations)
+    if (primary !== 'local' || vod.storage_key) expected.add('b2');
+    if (primary === 'r2') expected.add('r2');
+    return expected;
+}
+
+/**
+ * Delete a VOD's (or clip's — same columns) media everywhere (local + B2 + R2), and say what really happened:
+ *   { state, copies: [{ where, primary, result, retry_in_s?, reason? }] }
+ * where is 'local' or a remote ('b2', 'r2'); primary marks the copy playback came from (storage_provider); result is
+ * 'deleted', 'not_there' (local only: there was no file), 'retrying' (a remote delete failed and is tried again,
+ * retry_in_s says when) or 'failed' (a local file would not go, and the daily recording clean-up removes it; or the
+ * row says holds a copy is not configured here, reason 'not_configured', and nothing here can remove it). state is
+ * 'deleted' when every copy is gone, 'retrying' while a remote one is still being tried, 'incomplete' when a copy
+ * stayed, 'held' when a retention hold kept every byte, and 'nothing_stored' when the row named no file. The row says a
+ * remote holds a copy by the rule the object model projects its locations with (objects/model.js tieredLocations): B2,
+ * the canonical copy, once the VOD left local (a promoted or restored-local VOD keeps it), and R2 while playback comes
+ * from it. Any other remote that is not configured is not listed.
+ */
 async function deleteVodObjects(vod) {
-    if (!vod?.file_path) return;
+    if (!vod?.file_path) return { state: 'nothing_stored', copies: [] };
     // Last line of defence for every delete path: a held object keeps its bytes.
-    if (await _held(vod)) { console.warn(`[VodStorage] Not deleting media of ${vod.object_id}: under a retention hold`); return; }
+    if (await _held(vod)) { console.warn(`[VodStorage] Not deleting media of ${vod.object_id}: under a retention hold`); return { state: 'held', copies: [] }; }
     // Its CMAF segments and timeline rows (F3.1, objects/timeline.js) go with it.
     if (vod.object_id) await require('../objects/timeline').removeObject(vod.object_id).catch((err) => console.warn(`[VodStorage] timeline of ${vod.object_id}: ${err.message}`));
+    const primary = providerOf(vod);
+    const expected = expectedRemotes(vod);
+    const copies = [];
     const local = localPathForVod(vod);
-    await tools().removeFile(local);
     // Clips live in the clips dir — also try the record's own absolute path.
-    if (vod.file_path !== local) await tools().removeFile(vod.file_path);
+    const paths = vod.file_path !== local ? [local, vod.file_path] : [local];
+    const hadLocal = paths.some((f) => fs.existsSync(f));
+    for (const f of paths) await tools().removeFile(f);
     await cleanupSidecar(local);
+    copies.push({ where: 'local', primary: primary === 'local', result: !hadLocal ? 'not_there' : paths.some((f) => fs.existsSync(f)) ? 'failed' : 'deleted' });
     const key = keyForVod(vod);
     for (const p of REMOTE_PROVIDERS) {
-        if (providerConfigured(p) && !await deleteObject(p, key)) retryDeleteLater(p, key);
+        if (!providerConfigured(p)) {
+            // The row says this remote holds a copy, so it is there and stays (no client, no retry, and the daily
+            // clean-up lists configured remotes only): never report that as gone.
+            if (expected.has(p)) copies.push({ where: p, primary: primary === p, result: 'failed', reason: 'not_configured' });
+            continue;
+        }
+        if (await deleteObject(p, key)) { copies.push({ where: p, primary: primary === p, result: 'deleted' }); continue; }
+        retryDeleteLater(p, key);
+        copies.push({ where: p, primary: primary === p, result: 'retrying', retry_in_s: Math.ceil(DELETE_RETRY_MS[0] / 1000) });
     }
+    const stuck = copies.some((c) => c.reason === 'not_configured');   // no retry or clean-up here will ever remove it
+    const state = stuck ? 'incomplete' : copies.some((c) => c.result === 'retrying') ? 'retrying' : copies.some((c) => c.result === 'failed') ? 'incomplete' : 'deleted';
+    return { state, copies };
 }
 
 // A remote delete that failed is tried again a few times in the background (the owner, 2026-11-03: "retry … up to a
@@ -1059,6 +1117,20 @@ function assessDrain({ underPressure, candidates, migrated, disk }, settings) {
     return { nothingEligible, stalled, belowRecorderGuard };
 }
 
+/**
+ * What the host's headroom answer (server/jobs/headroom.js, plan card 75) does to this pass's B2 offloads. Pure.
+ *   storage 'offload' → sooner: finished recordings move after criticalMinAgeHours, not a day, whatever their views
+ *   batch 'defer'     → wait: routine (not pressure) uploads wait for the next pass
+ * Media's own disk-pressure drain never waits: it frees the disk the host shares with every service, which is what a
+ * low-disk defer asks for. With the gate off (MEDIA_HEADROOM_CMD empty, the default) nothing changes.
+ */
+function hostOffloadPlan(headroom, underPressure) {
+    if (!headroom || headroom.gate !== 'on') return { mode: null, sooner: false, wait: false };
+    if (headroom.storage === 'offload') return { mode: 'sooner', sooner: true, wait: false };
+    if (headroom.batch === 'defer' && !underPressure) return { mode: 'wait', sooner: false, wait: true };
+    return { mode: null, sooner: false, wait: false };
+}
+
 function isCritical(disk, settings) {
     return !!disk && !!disk.total && disk.usePct >= settings.criticalDiskPct;
 }
@@ -1084,6 +1156,7 @@ const sweepState = {
     stalledPasses: 0,   // consecutive pressure passes that freed nothing although they could have (assessDrain)
     stalled: false,
     nothingEligible: false,   // last pass was under pressure with nothing old enough to move (logged once per change)
+    offloadMode: null,   // the host's effect on the last pass: null | 'sooner' | 'wait' (hostOffloadPlan; logged once per change)
 };
 const alertLastSentAt = new Map(); // kind → epoch ms
 
@@ -1121,7 +1194,7 @@ async function runSweep() {
         if (!providerConfigured('b2')) return { skipped: true, reason: 'B2 not configured' };
         if (providerHealthy.b2 === false) return { skipped: true, reason: 'B2 unhealthy' };
 
-        let migrated = 0, bytesFreed = 0, promoted = 0, demoted = 0;
+        let migrated = 0, bytesFreed = 0, promoted = 0, demoted = 0, deferredPromotions = 0;
         const errors = [];
 
         sweepState.startedAt = Date.now();
@@ -1129,11 +1202,25 @@ async function runSweep() {
         const underPressure = needsDrain(disk, settings);
         const critical = isCritical(disk, settings);
         const ghosts = await reconcileGhosts();
+        // The host's measured answer (server/jobs/headroom.js; off unless MEDIA_HEADROOM_CMD): see hostOffloadPlan. A pass
+        // can upload for an hour, so it is asked again (cached for MEDIA_HEADROOM_CACHE_S) before each move and promotion.
+        const askHost = require('../jobs/headroom').ask;
+        let headroom = await askHost();
+        const plan = hostOffloadPlan(headroom, underPressure);
+        let offloadMode = plan.mode;
+        const noteOffloadMode = (mode) => {
+            if (mode === sweepState.offloadMode) return;
+            if (mode === 'sooner') console.log(`[VodStorage] The host says offload: finished recordings older than ${settings.criticalMinAgeHours} h move to B2`);
+            else if (mode === 'wait') console.warn(`[VodStorage] Routine offloads to B2 wait for headroom: ${headroom.reasons.join('; ') || 'defer'}`);
+            else if (sweepState.offloadMode) console.log('[VodStorage] Offloads to B2 follow the usual policy again');
+            sweepState.offloadMode = mode;
+        };
 
         // 1) Cold offload to B2
         let candidates;
+        let deferredOffloads = 0;
         if (underPressure) {
-            const minAge = critical ? `-${settings.criticalMinAgeHours} hours` : '-1 day';
+            const minAge = critical || plan.sooner ? `-${settings.criticalMinAgeHours} hours` : '-1 day';
             // Under pressure the bytes come first: the largest finished recordings, then the least recently watched.
             // It was never-watched first, then oldest-watched, size last: on 2026-10-24 the drain moved 2 MB uploads one
             // by one while a 6.3 GB recording watched once sat behind them, and the disk reached 0 GB free.
@@ -1149,6 +1236,17 @@ async function runSweep() {
                 console.log(`[VodStorage] Disk at ${disk.usePct}%, ${(disk.available / GB).toFixed(1)} GB free (${critical ? 'CRITICAL' : 'pressure'}) — draining to ≤${settings.localLowWaterPct}% / ≥${settings.targetFreeGb} GB free`
                     + (ghosts ? `; quarantined ${ghosts} file-less VOD row(s)` : ''));
             }
+        } else if (plan.sooner) {
+            if (ghosts) console.log(`[VodStorage] Quarantined ${ghosts} file-less VOD row(s)`);
+            // The host says offload: finished recordings leave after criticalMinAgeHours, largest first, whatever
+            // their views (a watched one plays from B2, and R2 copies the popular ones), at most maxPerSweep a pass.
+            candidates = await db.all(`
+                SELECT id, file_path, file_size FROM vods
+                WHERE ${OFFLOADABLE_WHERE}
+                  AND created_at <= datetime('now', ?)
+                ORDER BY COALESCE(file_size, 0) DESC, view_count ASC
+                LIMIT ?
+            `, [`-${settings.criticalMinAgeHours} hours`, settings.maxPerSweep]);
         } else {
             if (ghosts) console.log(`[VodStorage] Quarantined ${ghosts} file-less VOD row(s)`);
             candidates = await db.all(`
@@ -1160,11 +1258,27 @@ async function runSweep() {
                 ORDER BY view_count ASC, file_size DESC
                 LIMIT ?
             `, [`-${settings.minAgeDays} days`, settings.maxViewsForCold, `-${settings.minLastAccessDays} days`, settings.maxPerSweep]);
+            // The host says defer: routine uploads are batch work and wait for the next pass (counted, not lost).
+            if (plan.wait) { deferredOffloads = candidates.length; candidates = []; }
         }
+        noteOffloadMode(plan.mode);
 
         let skippedBackoff = 0, skippedHeld = 0, skippedWaiting = 0, quarantined = ghosts;
-        for (const vod of candidates) {
+        for (let i = 0; i < candidates.length; i++) {
+            const vod = candidates[i];
             if (underPressure && drainSatisfied(diskUsage(config.vod.path), settings)) break;
+            // Asked again before each move: a defer that came while earlier ones uploaded holds the rest of a routine pass
+            // (counted), and a pass chosen on 'offload' stops when the host no longer says it. The drain never waits.
+            headroom = await askHost();
+            if (!underPressure) {
+                const now = hostOffloadPlan(headroom, false);
+                if (now.wait || (plan.sooner && !now.sooner)) {
+                    if (now.wait) deferredOffloads += candidates.length - i;
+                    offloadMode = now.mode;
+                    noteOffloadMode(now.mode);
+                    break;
+                }
+            }
             const failedAt = offloadFailedAt.get(vod.id);
             if (failedAt && Date.now() - failedAt < OFFLOAD_RETRY_BACKOFF_MS) { skippedBackoff++; continue; }
             // Verify the file before spending an upload slot on it; a row whose file is
@@ -1180,7 +1294,8 @@ async function runSweep() {
                 continue;
             }
             // Under critical pressure the bytes come first: no rebuild before the upload. Without pressure one waits for it.
-            const result = await moveToCold(vod.id, { layout: !critical, waitForIdle: !underPressure });
+            // The rebuild is heavy work: while the host says defer it does not run (as while something records).
+            const result = await moveToCold(vod.id, { layout: !critical, waitForIdle: !underPressure, remux: headroom.batch !== 'defer' });
             if (result.ok) {
                 offloadFailedAt.delete(vod.id);
                 if (!result.already) { migrated++; bytesFreed += result.bytes || 0; }
@@ -1208,7 +1323,7 @@ async function runSweep() {
                 + (underPressure ? `, disk now ${diskAfter.usePct}%` : ''));
             for (const e of errors.slice(0, 5)) console.warn(`[VodStorage]   VOD ${e.id}: ${e.error}`);
             if (nothingEligibleNews) {
-                console.warn(`[VodStorage] Disk is under pressure but nothing is eligible to offload (recordings under ${critical ? `${settings.criticalMinAgeHours} hours` : 'a day'} old stay local); `
+                console.warn(`[VodStorage] Disk is under pressure but nothing is eligible to offload (recordings under ${critical || plan.sooner ? `${settings.criticalMinAgeHours} hours` : 'a day'} old stay local); `
                     + `not logged again until that changes. Alerts only below ${settings.recorderWarnGb} GB free (VOD_DISK_WARN_GB).`);
             }
         }
@@ -1270,7 +1385,12 @@ async function runSweep() {
                 ORDER BY last_accessed_at DESC, id DESC
                 LIMIT ?
             `, [settings.r2MinViews, `-${settings.r2RecentAccessDays} days`, settings.r2MaxPerSweep]);
-            for (const vod of popular) {
+            for (let i = 0; i < popular.length; i++) {
+                const vod = popular[i];
+                // A promotion is batch work (an upload to B2 and R2, a rebuild for seeking first): it waits while the host
+                // says defer, as the native objects' promotions do (objects/tiering.js). Demotions only delete, and still run.
+                headroom = await askHost();
+                if (headroom.batch === 'defer') { deferredPromotions = popular.length - i; break; }
                 const result = await promoteToR2(vod.id, { trigger: 'sweep',
                     reason: `${(vod.view_count || 0) >= settings.r2MinViews ? `view_count ${vod.view_count || 0} >= r2MinViews ${settings.r2MinViews}` : 'public and read from B2, which charges per download,'} and last accessed ${vod.last_accessed_at} (within r2RecentAccessDays ${settings.r2RecentAccessDays})` });
                 if (result.ok && !result.already) { promoted++; bytesFreed += result.bytes || 0; }
@@ -1309,6 +1429,10 @@ async function runSweep() {
             skippedBackoff,
             skippedHeld,
             quarantined,
+            offloadMode,
+            deferredOffloads,
+            deferredPromotions,
+            headroom: headroom.gate === 'on' ? { batch: headroom.batch, storage: headroom.storage, reasons: headroom.reasons } : undefined,
             diskPct: diskAfter.usePct,
             freeGb: Number((diskAfter.available / GB).toFixed(1)),
             errors: errors.length ? errors : undefined,
@@ -1634,6 +1758,7 @@ async function getStatus() {
 
 module.exports = {
     cleanupStaleDownloads,
+    expectedRemotes,
     emitStorageEvent,
     DEFAULTS,
     REMOTE_PROVIDERS,
@@ -1642,6 +1767,7 @@ module.exports = {
     drainSatisfied,
     isCritical,
     assessDrain,
+    hostOffloadPlan,
     planNextDelayMs,
     uploadTimeoutMs,
     providerOf,

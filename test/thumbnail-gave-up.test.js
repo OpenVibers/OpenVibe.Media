@@ -29,6 +29,11 @@ const express = require('express');
     await db.upsertApp({ app_id: 'gu', api_key: 'gu-key-gaveup' });
     const V = process.env.VOD_PATH;
 
+    // The service migrates at boot and the SDK refuses two migrations with one number: main took 0059.
+    const numbers = fs.readdirSync(path.join(__dirname, '../migrations')).filter((f) => /^\d{4}_.*\.sql$/.test(f)).map((f) => f.slice(0, 4));
+    assert.deepStrictEqual(numbers.filter((n, i) => numbers.indexOf(n) !== i), [], 'no two migrations share a number');
+    assert.ok(fs.existsSync(path.join(__dirname, '../migrations/0060_thumbnail_gave_up.sql')), 'the give-up is migration 0060');
+
     // The stores and ffmpeg are stubs: a HEAD answer per key, and a frame drawer that counts its runs.
     const heads = new Map();
     let draws = 0, drawOk = false;

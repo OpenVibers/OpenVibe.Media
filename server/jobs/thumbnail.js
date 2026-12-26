@@ -133,7 +133,7 @@ async function fingerprint(resolved, row, heads = null) {
 function verifiedSig(sig) {
     return sig != null && !String(sig).endsWith(':unknown') && !/:none(:|$)/.test(String(sig));
 }
-/** The item gave up on exactly these bytes before (vods/clips.thumbnail_gave_up, 0059): no new draw, no new job. */
+/** The item gave up on exactly these bytes before (vods/clips.thumbnail_gave_up, 0060): no new draw, no new job. */
 function gaveUpOn(row, sig) {
     return Boolean(row && row.thumbnail_gave_up != null && verifiedSig(sig) && String(row.thumbnail_gave_up) === String(sig));
 }
@@ -366,7 +366,7 @@ const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** This recording's thumbnail jobs that failed to draw a frame (generate_failed) in the last week, for one verified
  *  source generation when sourceSig is given: failures of an older/replaced source never exhaust a replacement.
- *  noFrame: only those where ffmpeg read the bytes and found no frame (result.no_frame; none before 0059's release). */
+ *  noFrame: only those where ffmpeg read the bytes and found no frame (result.no_frame; none before 0060's release). */
 async function failedBefore(appId, kind, id, sourceSig = null, { noFrame = false } = {}) {
     const since = new Date(Date.now() - WEEK_MS).toISOString().replace('T', ' ').slice(0, 19);
     const rows = await db.all(`SELECT result FROM media_jobs WHERE job_type = 'thumbnail.regenerate' AND status = 'failed'
