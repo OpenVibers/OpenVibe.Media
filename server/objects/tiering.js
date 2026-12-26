@@ -63,6 +63,7 @@ const costTiers = require('../placement/cost-tiers');
 const value = require('../placement/value');
 const providers = require('../placement/providers');
 const popularity = require('./popularity');
+const originReads = require('./origin-reads');
 
 const MB = 1024 * 1024;
 const FAILED_BACKOFF_H = 6;
@@ -314,6 +315,7 @@ async function frame(objectId, action, ctx) {
     if (ctx.valuePerDollar != null) inputs.value_per_dollar = ctx.valuePerDollar;
     if (ctx.demand) inputs.demand = ctx.demand;
     if (ctx.budget) inputs.budget = ctx.budget;
+    if (ctx.origin) inputs.origin_7d = ctx.origin;
     const canon = canonicalLocation(obj, locs);
     // The provider class the move relies on: R2 as online-hot for a promotion, the canonical copy's provider for a demotion.
     const gate = action === 'promote' ? providers.placementGate('r2', 'online-hot')
@@ -532,7 +534,7 @@ async function promotionCandidates(settings, { now = Date.now(), appId = null, l
             r.days_viewed_7d = Number(r.days_viewed_7d) || 0;
             r.demand = { source: 'pg', metric: 'unique_viewers_7d', value: Number(r.unique_viewers_7d) || 0, threshold: settings.promoteMinUniqueViewers7d };
         }
-        best = best.concat(rows).sort(rank).slice(0, limit);
+        best = best.concat(await withOriginDemand(settings, rows, now)).sort(rank).slice(0, limit);
         if (rows.length < SCAN_PAGE) return best;
         after = rows[rows.length - 1].id;
     }
@@ -563,6 +565,27 @@ async function oversizeRows(settings, { now = Date.now(), appId = null, demand =
 /** The demand fields a decision records for a Valkey reading: source, the hourly reads and the class's threshold. */
 function hotDemand(demand, reads, threshold) {
     return { source: 'valkey', metric: 'reads_1h', value: reads, threshold, region: demand.region, window_s: demand.window_s };
+}
+
+/** The origin-cost rule is on: promoteMinOriginMisses7d or promoteMinOriginUsd7d above 0. */
+const originRuleOn = (s) => Number(s.promoteMinOriginMisses7d) > 0 || Number(s.promoteMinOriginUsd7d) > 0;
+
+/**
+ * The second promotion requirement (plan new 118): of the rows that passed the audience rules, keep those whose
+ * measured origin reads over the 7 days (./origin-reads.js: reads a copy other than R2 served, and their list-price
+ * cost) reach promoteMinOriginMisses7d and promoteMinOriginUsd7d; each kept row carries `origin_7d`. One query per
+ * page. Off (both keys 0): every row, no query.
+ */
+async function withOriginDemand(settings, rows, now) {
+    if (!originRuleOn(settings) || !rows.length) return rows;
+    await originReads.flush();
+    const got = await originReads.stats({ ids: rows.map((r) => r.id), now });
+    const minMisses = Number(settings.promoteMinOriginMisses7d) || 0;
+    const minUsd = Number(settings.promoteMinOriginUsd7d) || 0;
+    return rows.filter((r) => {
+        r.origin_7d = got.get(r.id) || { misses: 0, bytes: 0, usd: 0 };
+        return r.origin_7d.misses >= minMisses && r.origin_7d.usd >= minUsd;
+    });
 }
 
 /** promoteMinDaysViewed as a whole number of days (1 when unset: no sustained-demand rule beyond the others). */
@@ -609,7 +632,7 @@ async function hotPromotionCandidates(settings, demand, { now = Date.now(), appI
             }
             sustained = hot.filter((r) => r.days_viewed_7d >= minDays);
         }
-        best = best.concat(sustained).sort(rank).slice(0, limit);
+        best = best.concat(await withOriginDemand(settings, sustained, now)).sort(rank).slice(0, limit);
         if (rows.length < SCAN_PAGE) return best;
         after = rows[rows.length - 1].id;
     }
@@ -671,7 +694,15 @@ function rankNote(cls, score, slot, budgetKey) {
 /** The sustained-demand part of a promotion's reason, or '' while promoteMinDaysViewed is 1 (no such rule). */
 function daysNote(c, s) {
     const min = minDaysViewed(s);
-    return min > 1 ? `viewed on ${c.days_viewed_7d} of the last 7 days >= promoteMinDaysViewed ${min}; ` : '';
+    return (min > 1 ? `viewed on ${c.days_viewed_7d} of the last 7 days >= promoteMinDaysViewed ${min}; ` : '') + originNote(c, s);
+}
+
+/** The origin-cost part of a promotion's reason, or '' while the rule is off. */
+function originNote(c, s) {
+    if (!originRuleOn(s) || !c.origin_7d) return '';
+    const o = c.origin_7d;
+    return `${o.misses} reads served without the R2 copy in 7 days (${(o.bytes / MB).toFixed(1)} MB from the origin) >= promoteMinOriginMisses7d ${s.promoteMinOriginMisses7d}, `
+        + `origin cost ${fmtUsd(o.usd)} >= promoteMinOriginUsd7d ${fmtUsd(s.promoteMinOriginUsd7d)}; `;
 }
 
 function promoteReason(c, s, slot) {
@@ -690,7 +721,7 @@ function promoteReason(c, s, slot) {
 async function candidates({ appId = null, limit = 20, now = Date.now(), settings = policy.settings() } = {}) {
     return (await Promise.all((await promotionCandidates(settings, { now, appId, limit: Math.min(Math.max(parseInt(limit, 10) || 20, 1), 200) })).map(async (c) => ({
         object_id: c.id, app_id: c.app_id, kind: c.kind, class: c.class, value_per_dollar: c.value_per_dollar,
-        size_bytes: c.size_bytes, unique_viewers_7d: c.unique_viewers_7d, days_viewed_7d: c.days_viewed_7d, last_viewed_day: c.last_viewed_day,
+        size_bytes: c.size_bytes, unique_viewers_7d: c.unique_viewers_7d, days_viewed_7d: c.days_viewed_7d, last_viewed_day: c.last_viewed_day, origin_7d: c.origin_7d || null,
         blocked_by: await promoteRefusal(c, { locs: await model().listLocations(c.id), held: await model().isHeld(c.id) }),
     }))));
 }
@@ -763,6 +794,8 @@ async function runSweep({ trigger = 'sweep', now = Date.now() } = {}) {
         const settings = policy.settings();
         const out = { gate: !!settings.active, promoted: 0, demoted: 0, would_promote: 0, would_demote: 0, already: 0, refused: 0, held: 0, failed: 0,
             repeats: 0, skipped_backoff: 0, candidates: { promote: 0, demote: 0 }, rotated: await popularity.rotate({ now }), errors: [] };
+        // Origin reads past their 8 days go; nothing in them names a reader, so nothing else must go first.
+        await originReads.prune({ now }).catch((err) => console.warn('[ObjectTiers] origin reads not pruned:', err.message));
 
         const picked = await sweepCandidates(settings, now);
         out.demand_source = picked.source;
@@ -839,7 +872,7 @@ async function runSweep({ trigger = 'sweep', now = Date.now() } = {}) {
                     ? `class ${cls} R2 storage would reach ${fmtUsd(usdForBytes(projectedBytes[cls] + copyBytes, price))}/month (${fmtUsd(usd)} now + ${fmtUsd(cost)} for this copy) > maxHotUsdPerMonth ${fmtUsd(ceiling)} (media.storage_policy); the class promotes nothing more this sweep`
                     : null;
             const r = await promote(c.id, { trigger, reason: promoteReason(c, settings, (spent.promote[cls] || 0) + 1), settings, now, residency, valuePerDollar: c.value_per_dollar,
-                demand: c.demand, budget, overBudget, pop: picked.source === 'pg' ? { unique_viewers: c.unique_viewers_7d, last_viewed_day: c.last_viewed_day, days_viewed: c.days_viewed_7d } : c.pop });
+                demand: c.demand, budget, overBudget, origin: c.origin_7d, pop: picked.source === 'pg' ? { unique_viewers: c.unique_viewers_7d, last_viewed_day: c.last_viewed_day, days_viewed: c.days_viewed_7d } : c.pop });
             tally(out, { ...r, action: 'promote' });
             blocked(r);
             if (r.blocked === 'budget') closed.add(cls);
