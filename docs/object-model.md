@@ -571,11 +571,12 @@ The exit code is 1 when issues were found.
 | issue | meaning |
 |---|---|
 | `no_canonical_location` | a ready object with no location row for its canonical provider |
-| `canonical_missing_replica_present` | the canonical copy is missing or corrupt while another copy is present (for example B2 lost it but R2 has it) |
-| `no_present_copy` | a ready object whose every copy is missing or corrupt |
+| `canonical_missing_replica_present` | the canonical copy is missing, corrupt or stale while another copy is present (for example B2 lost it but R2 has it) |
+| `no_present_copy` | a ready object whose every copy is missing, corrupt or stale |
 | `missing_local_file` | a ready object's local copy is not on disk |
 | `remote_missing` | a ready object's B2/R2 copy answered 404 (`--verify`) |
 | `size_mismatch` / `hash_mismatch` | the bytes differ from the object's size or sha256 |
+| `stale_copy` | a ready object's present copy whose recorded checksum is not the object's sha256: older bytes, for example a B2/R2 copy left from before a picture turn (same size, so a HEAD cannot tell). A local copy that `--hash` proves is not stale. Reported only, never rewritten |
 | `orphan_location` | a location row whose object does not exist |
 | `deleted_publicly_reachable` | a deleted object whose inherited row still serves it, or a thumbnail of a deleted object that is still served by name |
 | `missing_projection` | an inherited row with no object yet (investigate the write path) |
@@ -648,7 +649,12 @@ remux, a re-cut, a regenerated thumbnail) drops a hash this job made, so it neve
 that only moved to B2/R2 keeps it. Test: `test/content-hash.test.js`.
 
 **No good copy.** A ready object has *no good copy* when none of its locations is `present` or
-`pending`. This includes ready objects with no location row at all. They show up in three places:
+`pending` without a stale checksum (a recorded checksum that is not the object's sha256). The verify job
+marks such a copy `stale` in its detail, never counts it good, never re-uploads from it, and a copy it
+restores records the checksum of the bytes it got. Stale is what the row records, so a stale copy whose provider
+answers an error or is not configured is still no good copy. A local copy the job (or `reconcile-objects.js --verify
+--hash`) hashes to the object's sha256 records that sha256, and so does a copy `scripts/h15-repair.js` rebaselines,
+resizes or regenerates. This includes ready objects with no location row at all. They show up in three places:
 
 - `media_objects_no_good_copy` on `/metrics`, next to `media_verify_last_run_timestamp_seconds`.
 - The optional `object_copies` check in `/api/ready`. It is degraded while the count is above zero and never makes Media not-ready.
