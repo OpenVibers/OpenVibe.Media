@@ -49,7 +49,7 @@ without `DATABASE_URL`, development uses an embedded PGlite database in `data/pg
   the account and revocation subscriptions)
 - Backblaze B2 and Cloudflare R2 (S3 API) when configured; `ffmpeg`/`ffprobe` on the host
 - `openvibe-contracts` v0.503.0, `openvibe-sdk` v0.249.0 (tokens, events outbox, usage readings, per-actor limits),
-  `openvibe-shared` v4.525.0, pinned by release tarball
+  `openvibe-shared` v4.526.0, pinned by release tarball
 
 ## Capabilities
 
@@ -133,7 +133,7 @@ server/
                          storage.orphans.scan (monthly storage orphan report, service-wide, report only),
                          storage.move.cleanup (the alert for placement moves whose delete keeps failing, service-wide)
   client-ip.js           trust proxy = loopback; req.ip is the only client address
-(openvibe-shared v4.525.0, openvibe-contracts v0.503.0, openvibe-sdk v0.249.0: pinned release tarballs, installed by npm)
+(openvibe-shared v4.526.0, openvibe-contracts v0.503.0, openvibe-sdk v0.249.0: pinned release tarballs, installed by npm)
 scripts/smoke-test.sh    end-to-end smoke test (boots a temp instance)
 scripts/reconcile-objects.js / object-invariant.js / no-good-copy-report.js   object-model operator tools
 scripts/media-jobs.js     list jobs, run the size-invariant scan (dry run by default), approve/cancel proposals
@@ -298,7 +298,10 @@ always `.webm`): RTMP and RTP-H.264 record by lossless stream copy into a
 fragmented **`.mp4`** (audio → AAC on the RTP path); RTP-VP8/VP9 copies into
 **`.webm`** (Opus copied); exotic codecs fall back to a libvpx re-encode with a
 lossless `.master.mkv` recovery archive. A `.seekable` sidecar is remuxed every
-60 s during recording so `/v/:id` is DVR-seekable while live.
+60 s during recording so `/v/:id` is DVR-seekable while live. The master is removed
+only when it was measured, the served file is as long and decoded, finalize noted no
+failure and no hold applies (`server/vod/master-retention.js`); anything less keeps it
+for the health job's next scan.
 
 ### Clips
 
@@ -381,6 +384,7 @@ directories are shared across apps) and responses carry a `note` saying so.
 | GET | `/admin/storage/buckets` | sanitized bucket status per provider: `{ configured, endpoint, bucket, region, healthy, reachable }` via a live HeadBucket probe — **credentials are never returned** |
 | GET | `/admin/storage/ops` | this app's operator report (as `/me/ops` shows it to Network staff): failed jobs, missing media, projection, tiering, the namespaces' usage snapshot. Not for calls acting for a user (403) |
 | POST | `/admin/storage/ops/recompute` | refresh this app's namespaces' usage snapshot from the rows |
+| GET | `/admin/storage/ops/object` | `?object_id` (med_ id or legacy ref), `vod_id` or `clip_id`: what that object really has stored, its thumbnail, hover preview and CMAF timeline, read from its rows and this disk (`server/objects/derivative-state.js`). Reads only |
 
 ### Outcome events
 
@@ -844,5 +848,5 @@ restart; afterwards `sudo ovhost rollback media --to <sha>`.
 <!-- versions:start -->
 - openvibe-contracts: v0.503.0
 - openvibe-sdk: v0.249.0
-- openvibe-shared: v4.525.0
+- openvibe-shared: v4.526.0
 <!-- versions:end -->
