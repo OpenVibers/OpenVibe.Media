@@ -381,6 +381,7 @@ directories are shared across apps) and responses carry a `note` saying so.
 | GET | `/admin/storage/buckets` | sanitized bucket status per provider: `{ configured, endpoint, bucket, region, healthy, reachable }` via a live HeadBucket probe — **credentials are never returned** |
 | GET | `/admin/storage/ops` | this app's operator report (as `/me/ops` shows it to Network staff): failed jobs, missing media, projection, tiering, the namespaces' usage snapshot. Not for calls acting for a user (403) |
 | POST | `/admin/storage/ops/recompute` | refresh this app's namespaces' usage snapshot from the rows |
+| GET | `/admin/storage/ops/object` | `?object_id` (med_ id or legacy ref), `vod_id` or `clip_id`: what that object really has stored, its thumbnail, hover preview and CMAF timeline, read from its rows and this disk (`server/objects/derivative-state.js`). Reads only |
 
 ### Outcome events
 
