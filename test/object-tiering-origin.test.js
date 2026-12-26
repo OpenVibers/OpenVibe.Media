@@ -135,6 +135,8 @@ const crypto = require('crypto');
     const render = await model.createObject({ app_id: 'live', namespace: 'live', kind: 'asset', visibility: 'public', lifecycle_status: 'ready',
         mime_type: 'audio/ogg', size_bytes: 3000, content_hash: 'a'.repeat(64), canonical_provider: 'b2', canonical_key: 'sounds/render.ogg',
         metadata: { filename: 'render.ogg', sound_id: 'snd-origin', render_key: 'rk-origin' } });
+    // Only the render job marks a render (migration 0058, render_of_sound): metadata naming a sound is no render.
+    await db.run('UPDATE media_objects SET render_of_sound = ? WHERE id = ?', ['snd-origin', render]);
     await model.upsertLocation(render, { provider: 'b2', key: 'sounds/render.ogg', state: 'present', size_bytes: 3000, checksum: 'a'.repeat(64), verified: true });
     const heard = await get(`${base}/o/${render}`);
     assert.deepStrictEqual([heard.status, heard.body.length, b2Gets], [200, 3000, 1], 'the render streamed from the stub B2');
