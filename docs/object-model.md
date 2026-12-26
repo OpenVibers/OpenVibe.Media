@@ -442,7 +442,7 @@ cheap and renders in a drill.
 - `jobs`: counts by status; failed jobs of the last 7 days by type and error code; the most recent failures with their error text.
 - `missing`: ready objects with no good copy; copies recorded missing or corrupt; copies by provider and state; quarantined VODs; the last verification run.
 - `projection`: rows with no object yet; objects whose owner subject is unresolved; whether upload reservations were seeded.
-- `tiering`: providers and policy; VODs and clips per provider; objects per canonical copy (native or projected); VODs eligible to offload; `offload`: the VOD sweep's offload mode (`off` | `paused` while the B2 check fails | `failed` with the failure's `at` when the latest pass threw after the last one that finished | from the last pass `usual` | `pressure` | `critical`, and `host`: `sooner` | `wait` when the sweep records the host's headroom answer; null before the first pass of the process) and the uploads it left `waiting` (`back_off` after a failed upload, `rebuild` for seeking first, `host` for the host's headroom, null while its gate is off, `total`; a count the pass did not record is null, never 0); R2 decisions of the last 24 h and recent refusals and failures; the sweep's state in this process; and `native_objects`: the [object tiering](#tiering-of-native-objects)'s activation gate and policy, native objects in R2, how many are eligible to promote now, `oversize_blocked` (the native objects with the demand to promote on the daily counts but over `promoteMaxSizeMb`, the same rows the sweep's `oversize_blocked` count reads on the daily counts, counted apart so the eligible count never hides them: their count and bytes (`capped` at 100000 objects), how many need an `object.split` into parts under the bound, an `object.remux` first (length unknown: no declared length, or one that is not a finite positive number or numeric string of at most a year) or cannot be split under it (not video or audio, a sound's render, which neither job takes, or no whole-second segment cuts it into at most 1000 parts under the bound; a part is estimated at the object's average rate over the longest segment the split job cuts, and a shorter segment than the invariant plan's is taken when that one leaves a part over the bound), and per object the work and the latest split or remux job on record; it proposes and queues nothing), its decisions of the last 24 h (dry runs included), the same as `receipts_24h` (decided apart from applied, held apart from refused, and the recent failed moves still in their back-off) and the most recent ones, and its last sweep (with `held` and `skipped_backoff`).
+- `tiering`: providers and policy; VODs and clips per provider; objects per canonical copy (native or projected); VODs eligible to offload; `offload`: the VOD sweep's offload mode (`off` | `paused` while the B2 check fails | `failed` with the failure's `at` when the latest pass threw after the last one that finished | from the last pass `usual` | `pressure` | `critical`, and `host`: `sooner` | `wait` when the sweep records the host's headroom answer; null before the first pass of the process) and the uploads it left `waiting` (`back_off` after a failed upload, `rebuild` for seeking first, `host` for the host's headroom, null while its gate is off, `total`; a count the pass did not record is null, never 0); R2 decisions of the last 24 h and recent refusals and failures; the sweep's state in this process; and `native_objects`: the [object tiering](#tiering-of-native-objects)'s activation gate and policy, native objects in R2, how many are eligible to promote now, `oversize_blocked` (the native objects with the demand to promote on the daily counts but over `promoteMaxSizeMb`, the same rows the sweep's `oversize_blocked` count reads on the daily counts, counted apart so the eligible count never hides them: their count and bytes (`capped` at 100000 objects), how many need an `object.split` into parts under the bound, an `object.remux` first (length unknown: no declared length, or one that is not a finite positive number or numeric string of at most a year) or cannot be split under it (not video or audio, a sound's render, which neither job takes, or no whole-second segment cuts it into at most 1000 parts under the bound; a part is estimated at the object's average rate over the longest segment the split job cuts, and a shorter segment than the invariant plan's is taken when that one leaves a part over the bound), and per object the work and the latest split or remux job on record; it proposes and queues nothing), `origin_7d` (the measured reads a local or B2 copy served over the last 7 UTC days and their list-price cost: `totals` of every object and the objects with the most misses first, each with `misses`, `bytes` and `usd`, so the two origin thresholds are picked from real figures before either is on; `error: "unreadable"` when the counts cannot be read, never an empty list), its decisions of the last 24 h (dry runs included), the same as `receipts_24h` (decided apart from applied, held apart from refused, and the recent failed moves still in their back-off) and the most recent ones, and its last sweep (with `held` and `skipped_backoff`).
 - `namespaces`: every namespace with quota and usage snapshot.
 
 The object report (`server/objects/derivative-state.js`) answers what one recording or clip really has stored, because a
@@ -571,11 +571,12 @@ The exit code is 1 when issues were found.
 | issue | meaning |
 |---|---|
 | `no_canonical_location` | a ready object with no location row for its canonical provider |
-| `canonical_missing_replica_present` | the canonical copy is missing or corrupt while another copy is present (for example B2 lost it but R2 has it) |
-| `no_present_copy` | a ready object whose every copy is missing or corrupt |
+| `canonical_missing_replica_present` | the canonical copy is missing, corrupt or stale while another copy is present (for example B2 lost it but R2 has it) |
+| `no_present_copy` | a ready object whose every copy is missing, corrupt or stale |
 | `missing_local_file` | a ready object's local copy is not on disk |
 | `remote_missing` | a ready object's B2/R2 copy answered 404 (`--verify`) |
 | `size_mismatch` / `hash_mismatch` | the bytes differ from the object's size or sha256 |
+| `stale_copy` | a ready object's present copy whose recorded checksum is not the object's sha256: older bytes, for example a B2/R2 copy left from before a picture turn (same size, so a HEAD cannot tell). A local copy that `--hash` proves is not stale. Reported only, never rewritten |
 | `orphan_location` | a location row whose object does not exist |
 | `deleted_publicly_reachable` | a deleted object whose inherited row still serves it, or a thumbnail of a deleted object that is still served by name |
 | `missing_projection` | an inherited row with no object yet (investigate the write path) |
@@ -648,7 +649,12 @@ remux, a re-cut, a regenerated thumbnail) drops a hash this job made, so it neve
 that only moved to B2/R2 keeps it. Test: `test/content-hash.test.js`.
 
 **No good copy.** A ready object has *no good copy* when none of its locations is `present` or
-`pending`. This includes ready objects with no location row at all. They show up in three places:
+`pending` without a stale checksum (a recorded checksum that is not the object's sha256). The verify job
+marks such a copy `stale` in its detail, never counts it good, never re-uploads from it, and a copy it
+restores records the checksum of the bytes it got. Stale is what the row records, so a stale copy whose provider
+answers an error or is not configured is still no good copy. A local copy the job (or `reconcile-objects.js --verify
+--hash`) hashes to the object's sha256 records that sha256, and so does a copy `scripts/h15-repair.js` rebaselines,
+resizes or regenerates. This includes ready objects with no location row at all. They show up in three places:
 
 - `media_objects_no_good_copy` on `/metrics`, next to `media_verify_last_run_timestamp_seconds`.
 - The optional `object_copies` check in `/api/ready`. It is degraded while the count is above zero and never makes Media not-ready.
@@ -767,6 +773,10 @@ recording runs unless `MEDIA_JOBS_HEAVY_WHILE_RECORDING=1`, but a job that has w
 (`MEDIA_JOBS_FINALIZE_CONCURRENCY`, 1; runs while recording, as the recorder's own finalize does). A running job holds a lease
 (`MEDIA_JOBS_LEASE_S`) renewed by a heartbeat; at start, jobs the previous process left `running` are
 requeued (or failed when out of attempts). Handlers checkpoint progress and resume from it.
+`node scripts/headroom-load.js` measures that gate offline: the same synthetic jobs with the gate off, then just
+inside and just past each host limit (disk, CPU, event loop, alert), then one B2 offload that fails and its retry,
+each with CPU, event-loop delay and cost per successful job. Its own temporary database, folders and loopback fake
+S3; it refuses `DATABASE_URL`, production and a set `MEDIA_HEADROOM_CMD`, in the environment or named in `./.env`.
 **Fencing:** a claim writes a fresh random `lease_token` on the row and hands it to its holder; renewing
 the lease, saving a checkpoint and every way out of `running` (succeed, fail, cancel) match the job id
 **and** that token. A holder that lost the job (its lease ran out, recovery requeued it, maybe another
@@ -1037,7 +1047,7 @@ sweep. It only counts: nothing is moved, split or proposed.
 
 | method | path | notes |
 |---|---|---|
-| GET | `/tiers/objects/policy` | `gate`, each threshold as `{ value, default, source }`, the rules in words, R2's status, `candidates` (what would be promoted now: `object_id`, `unique_viewers_7d`, `last_viewed_day`, `blocked_by` when something on record would refuse it; `?limit`), `decisions.last_24h` per action and outcome, `decisions.receipts_24h` (see Receipts above) and the 20 most recent |
+| GET | `/tiers/objects/policy` | `gate`, each threshold as `{ value, default, source }`, the rules in words, R2's status, `candidates` (what would be promoted now: `object_id`, `unique_viewers_7d`, `last_viewed_day`, `origin_7d` (`misses`, `bytes`, `usd` over the 7 days, whether or not the origin rule is on; null with `origin_7d_error` when unreadable), `blocked_by` when something on record would refuse it; `?limit`), `decisions.last_24h` per action and outcome, `decisions.receipts_24h` (see Receipts above) and the 20 most recent |
 | GET | `/tiers/objects/decisions` | `?object_id&action=promote\|demote&outcome=done\|already\|refused\|failed\|dry_run&receipt=decided\|applied\|already\|held\|refused\|failed&limit (≤200)&before_id` → `{ decisions, next_before_id }`, newest first; each decision carries its `receipt` (see Receipts above), and `receipt=held` lists only the refusals a hold made. An unknown receipt answers 400 |
 | GET / POST | `/config/media.object_tier`, `…/history`, `…/rollback` | the policy's revisions (`POST …/media.object_tier` `{ values: { active: true }, merge: true, reason }` turns the gate on) |
 
@@ -1066,6 +1076,7 @@ deleted object's R2 copy stays (so its purge waits) until the gate is on again.
 | `MEDIA_JOBS_POLL_MS` | 5000 | worker poll interval |
 | `MEDIA_JOBS_LIGHT_CONCURRENCY` / `_HEAVY_CONCURRENCY` / `_FINALIZE_CONCURRENCY` | 2 / 1 / 1 | jobs per lane |
 | `MEDIA_FINALIZE_ORPHAN_GRACE_S` / `MEDIA_FINALIZE_SWEEP_S` | 180 / 120 | an orphaned recording's file must be idle this long; the orphan sweep runs this often |
+| `MEDIA_ENRICH_BACKFILL_MIN` / `_BATCH` / `MEDIA_ENRICH_NEW_HOURS` | 0 / 4 / 24 | the enrichment backfill (`server/jobs/enrich-backfill.js`, off at `0`): this often, queue `object.sprite` for ready videos with no `sprite` yet, live (a stream that ended in the last `NEW_HOURS`) then new then older objects, newest first; never an audio-only recording or clip, nor an object whose `object.sprite` job already waits; a stream counts from its end (created_at + duration); at most `BATCH` queued or running, none counted in a tenant's active-job cap; a job whose object was held or got its sprite since it was queued ends skipped; one job per object ever (key `enrich.sprite:<id>`), so a second run queues nothing; an older object's job is claimed only after other due work of its lane |
 | `MEDIA_HASH_INTERVAL_MIN` | 15 | queue `object.hash` per tenant this often (`0` = only on demand) |
 | `MEDIA_HASH_BUDGET_MB` / `_MAX_FILE_MB` / `_SETTLE_S` | 4096 / 20480 / 120 | bytes read per run; largest file hashed; a file changed this recently waits |
 | `MEDIA_ORPHAN_SCAN_DAYS` | 30 | queue the storage orphan report this often (`0` = only on demand) |

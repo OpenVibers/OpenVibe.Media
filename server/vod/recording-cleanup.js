@@ -141,4 +141,4 @@ function summarize(r) {
     return `${r.dry_run ? 'would delete' : 'deleted'} ${r.deleted.row_gone} file(s) of deleted VODs and ${r.deleted.duplicate} duplicate(s), ${gb} GB; kept ${kept}${r.failed ? `; ${r.failed} delete(s) failed` : ''} (${r.checked} checked)`;
 }
 
-module.exports = { run, summarize, vodIdOf, PREFIXES, GRACE_DAYS };
+module.exports = { run, summarize, vodIdOf, heldVod, PREFIXES, GRACE_DAYS };

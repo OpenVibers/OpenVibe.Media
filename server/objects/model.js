@@ -228,6 +228,16 @@ async function setLocationState(locationId, { state, size_bytes, verified = true
                    updated_at = ov_now() WHERE id = ?`, [state, size_bytes ?? null, locationId]);
 }
 
+/** This run hashed the bytes at `loc` to the object's sha256 `hash`, so the copy records it instead of the older
+ *  checksum it carried (else it stays stale on record). Written only while the copy and the object still hold
+ *  what was read: a picture turn or a move in between wins. */
+async function recordCopyChecksum(loc, hash) {
+    if (!loc || !loc.checksum || !hash || loc.checksum === hash) return;
+    await db.run(`UPDATE media_locations SET checksum = ?, updated_at = ov_now() WHERE id = ? AND key = ? AND checksum = ?
+                   AND EXISTS (SELECT 1 FROM media_objects o WHERE o.id = media_locations.object_id AND o.content_hash = ?)`,
+    [hash, loc.id, loc.key, loc.checksum, hash]);
+}
+
 async function setRelationship(fromId, relation, toId, metadata = {}) {
     await db.run(`INSERT INTO media_relationships (from_object_id, relation, to_object_id, metadata) VALUES (?, ?, ?, ?)
             ON CONFLICT(from_object_id, relation, to_object_id) DO UPDATE SET metadata = excluded.metadata RETURNING id`,
@@ -929,7 +939,7 @@ module.exports = {
     mimeFor, parseJson, legacyRef, parseLegacyRef, thumbFileFromUrl,
     getObject, getObjectByLegacyRef, resolveObject, listLocations, listHolds, inheritedHolds, isHeld, isHeldBelow, isHeldRow, contentRevisionOf,
     avatarRef, avatarRefsForSubject, adoptAvatar, releaseAvatar,
-    createObject, updateObject, upsertLocation, setLocationState, setRelationship, setVariant, getVariant,
+    createObject, updateObject, upsertLocation, setLocationState, recordCopyChecksum, setRelationship, setVariant, getVariant,
     vodProjection, clipProjection, fileProjection, thumbnailProjection,
     project, syncVod, syncClip, syncFile, sync, safeSync, withObject, withObjectOrRow, afterTierMove,
     placeHold, releaseHold, holdPublic,
