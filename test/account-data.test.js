@@ -22,9 +22,17 @@ const path = require('path');
     const db = require('../server/db/database').getDb();
     {
         const missing = await uncovered(db, {
-            // Media's own exportPart and erase handle these: VODs, clips and files through the objects the person owns,
-            // attachments by subject, sound versions with their sound.
-            tables: ['vods', 'clips', 'files', 'media_attachments', 'media_sound_versions', 'media_timeline_markers'],
+            // Media's own exportPart and erase handle these, by the owner columns named: VODs, clips and files through the
+            // objects the person owns (the row's user_id is its object's owner_user_id), attachments by subject, sound
+            // versions with their sound (created_by is its owner), timeline markers with their object or by updated_by.
+            tables: [
+                { table: 'vods', handles: ['user_id'] },
+                { table: 'clips', handles: ['user_id'] },
+                { table: 'files', handles: ['user_id'] },
+                { table: 'media_attachments', handles: ['subject'] },
+                { table: 'media_sound_versions', handles: ['created_by'] },
+                { table: 'media_timeline_markers', handles: ['updated_by'] },
+            ],
             exempt: {
                 token_revocations: "Network's cutoff for a subject's tokens (network.user.token_valid_after): kept so a token issued before it stays refused, after the account is gone too",
                 account_data_events: 'the ledger of requests itself: which export and deletion Media applied',
