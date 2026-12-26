@@ -27,3 +27,30 @@ jobs:
   # Secret scan (gitleaks) and dependency audit, shared by every OpenVibers repo (Track Q).
   security:
     uses: OpenVibers/OpenVibe.Shared/.github/workflows/security.yml@0584043496d2b737dc667380b1bf2f700aaafcda
+  c2pa:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap ffmpeg
+          # The ephemeral runner must let Bubblewrap configure loopback inside its isolated user/network namespaces.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          curl -fLsS -o /tmp/c2patool.tar.gz https://github.com/contentauth/c2patool/releases/download/v0.29.1/v0.29.1-x86_64-unknown-linux-gnu.tar.gz
+          echo '04f801bf0213ea0bc687a75eecf25ee91ba82d8a1e1cd54b6cfedb8fbfcb5ed3  /tmp/c2patool.tar.gz' | sha256sum -c -
+          tar -xzf /tmp/c2patool.tar.gz -C /tmp
+          npm ci
+      - run: |
+          node --import ./test/helpers/pg-preload.mjs test/c2pa-sign.test.js
+          node --import ./test/helpers/pg-preload.mjs test/thumbnail-publication.test.js
+          node --import ./test/helpers/pg-preload.mjs test/thumbnail-audio-source.test.js
+          node --import ./test/helpers/pg-preload.mjs test/thumbnail-commit-proof.test.js
+        env:
+          C2PA_TEST_REQUIRED: '1'
+          C2PA_TEST_TOOL: /tmp/c2patool/c2patool
+          C2PA_TEST_CERT: /tmp/c2patool/sample/es256_certs.pem
+          C2PA_TEST_KEY: /tmp/c2patool/sample/es256_private.key

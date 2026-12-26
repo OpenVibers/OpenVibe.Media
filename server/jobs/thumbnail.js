@@ -129,6 +129,13 @@ async function fingerprint(resolved, row, heads = null) {
     if (head && head !== 'unknown' && head.etag != null) version = `${String(head.etag)}:${Number(head.size) || 0}`;
     return `${id}:${src.kind || ''}:${provider}:${key}:${version}`;
 }
+// The old row may have acquired an object ID through normal projection (e.g. a custom cover).
+// Other changes to which media this row names invalidate a pending probe; cover and title changes do not.
+function sameMediaSource(before, after) {
+    return after && ['id', 'app_id', 'file_path', 'storage_provider', 'storage_key', 'vod_id', 'recording_object_id']
+        .every(key => before[key] === after[key]) && (!before.object_id || before.object_id === after.object_id);
+}
+
 /** A fingerprint of bytes that were really seen (a file's identity, a provider ETag): never a failed HEAD or no source. */
 function verifiedSig(sig) {
     return sig != null && !String(sig).endsWith(':unknown') && !/:none(:|$)/.test(String(sig));
@@ -157,8 +164,7 @@ async function resolveSource(kind, row, target, virtual, heads = null) {
     let remotePart = null;
     if (kind !== 'clip') {
         // A missing or zero-byte original (local or R2) may still have a healthy sibling part; keep looking before giving up.
-        const rows = await db.all(`SELECT v.id, v.object_id, v.app_id, v.file_path, v.file_size, v.health_status, v.storage_provider, v.storage_key, v.is_recording
-            FROM media_recording_parts p JOIN vods v ON v.id = p.vod_id
+        const rows = await db.all(`SELECT v.* FROM media_recording_parts p JOIN vods v ON v.id = p.vod_id
             WHERE p.recording_object_id = (SELECT recording_object_id FROM media_recording_parts WHERE vod_id = ?)
               AND v.app_id = ?`, [Number(target.id), target.app_id]);
         for (const v of rows) {
@@ -229,9 +235,10 @@ async function run(job) {
 
 async function runInner(job) {
     const { kind, id } = targetOf(null, job.params);
+    const thumbService = require('../thumbnails/thumbnail-service');
+    const thumbnailVersion = thumbService.reserveThumbnailVersion();
     const row = await rowOf(job.app_id, kind, id);
     if (!row) throw new JobError('not_found', `${kind} ${id} not found`, { permanent: true });
-    const thumbService = require('../thumbnails/thumbnail-service');
     // A job of the dark redo pass redoes the black picture it was queued for, and nothing else: one the owner uploaded,
     // or one judged, since it was queued stays (checked again here, before anything is read, and by the write below).
     const redo = job.created_by === DARK_REDO_BY;
@@ -332,16 +339,40 @@ async function runInner(job) {
     // streamer's avatar card, made once here and stored like any thumbnail, and the row is marked audio_only. This used
     // to be a permanent `no_video` failure, which every page then asked about again (Live backed off to once a day).
     if (await thumbService.hasVideoStream(source.value) === false) {
+        const verifyAudioSource = async (current) => {
+            const changed = () => new JobError('storage_unavailable', 'The thumbnail source changed; retry with the current media', { status: 503 });
+            if (!sameMediaSource(row, current)) throw changed();
+            // The source recording's bytes are being replaced (health-job _replaceBytes): what FFprobe read is no proof
+            // of what it holds next. The repair cleared the fact; a later job proves the bytes it then holds.
+            if (!(virtual || Number(sourceRow.id) !== id) && current.bytes_replacing_since != null) throw changed();
+            if (virtual || Number(sourceRow.id) !== id) {
+                const part = await db.get('SELECT * FROM vods WHERE id = ? AND app_id = ? FOR SHARE', [sourceRow.id, job.app_id]);
+                if (!sameMediaSource(sourceRow, part)) throw changed();
+                if (part.bytes_replacing_since != null) throw changed();
+                if (!virtual && !await db.get(`SELECT 1 FROM media_recording_parts a
+                    JOIN media_recording_parts b ON a.recording_object_id = b.recording_object_id
+                    WHERE a.vod_id = ? AND b.vod_id = ?`, [id, part.id])) throw changed();
+            }
+            // The proof holds only for the revision FFprobe read: the same file on disk, or the same stored object
+            // version at the same key (a storage repair can replace the bytes and the ETag under an unchanged key and row).
+            // Checked under the row lock; a repair that lands after this commit re-proves the fact itself (health-job).
+            // An unknown remote version proves nothing about which bytes were read.
+            const revision = source.kind === 'file'
+                ? `${Number(sourceRow.id)}:file:${fileFingerprint(source.value)}`
+                : await fingerprint({ source }, sourceRow);
+            if (revision == null || revision !== failedSourceSig || revision.endsWith(':unknown')) throw changed();
+        };
+        const options = { audioOnly: true, thumbnailVersion, verifyAudioSource };
         const url = kind === 'vod'
-            ? await thumbService.generateVodThumbnail(id, source.value, { audioOnly: true })
-            : await thumbService.generateClipThumbnail(id, source.value, { audioOnly: true, ...(virtual ? { seekSeconds: (Number(row.start_time) || 0) + 0.5 } : {}) });
+            ? await thumbService.generateVodThumbnail(id, source.value, options)
+            : await thumbService.generateClipThumbnail(id, source.value, options);
         if (!url) throw generationFailed('Failed to make the audio-only picture');
         return { url, kind, id, audio_only: true };
     }
     const outcome = {};
     const url = kind === 'vod'
-        ? await thumbService.generateVodThumbnail(id, source.value, { ...replaces, outcome })
-        : await thumbService.generateClipThumbnail(id, source.value, { ...replaces, outcome, ...(virtual ? { seekSeconds: (Number(row.start_time) || 0) + 0.5, window: clipWindow(row) } : {}) });
+        ? await thumbService.generateVodThumbnail(id, source.value, { thumbnailVersion, ...replaces, outcome })
+        : await thumbService.generateClipThumbnail(id, source.value, { thumbnailVersion, ...replaces, outcome, ...(virtual ? { seekSeconds: (Number(row.start_time) || 0) + 0.5, window: clipWindow(row) } : {}) });
     // A recording the health scan flagged for review that gives no frame is damaged where the frame was taken (VOD 6013,
     // 2026-10-27: no duration, VP9 data ffmpeg cannot decode): that is not going to change by asking again.
     if (!url && recording && recording.health_status === 'needs_review') {

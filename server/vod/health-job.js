@@ -433,7 +433,61 @@ async function _putBackServing(vod, local) {
     catch (e) { console.warn(`[VOD-Health] layout: vod ${vod.id} repaired but not put back on ${serving}: ${e.message}`); return 'failed'; }
 }
 
-async function _publishRepaired(vodId, { offload = true } = {}) {
+/** Put the repaired file back (_publishRepairedBytes), its audio-only fact set aside first (_replaceBytes): the remux
+ *  and the same-key uploads change what the recording's path and key hold. */
+async function _publishRepaired(vodId, opts = {}) {
+    const storage = require('./vod-storage');
+    const vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
+    if (!vod) return 'failed';
+    const local = storage.localPathForVod(vod);
+    const hasVideo = local && fs.existsSync(local) ? await require('../thumbnails/thumbnail-service').hasVideoStream(local) : null;
+    return await _replaceBytes(vodId, hasVideo, () => _publishRepairedBytes(vodId, opts));
+}
+
+// Recordings whose bytes this process is replacing now: the settle pass leaves their mark alone.
+const _replacing = new Set();
+
+/**
+ * Replace a recording's bytes (replace() → 'published' | … | 'failed') with its audio-only fact kept true. Unless
+ * FFprobe says the new bytes have no video stream either, the fact is cleared and the replacement marked first, in one
+ * transaction (beginByteReplacement); when that cannot be written the bytes are not replaced ('failed', the republish
+ * pass asks again). The mark is cleared after; when that write fails (the database unavailable just then) it stays, the
+ * fact stays cleared (unknown until a thumbnail job proves the new bytes), and the next pass clears it
+ * (_settleByteReplacements). A proof of the new revision made after that is the winner and is never undone here.
+ */
+async function _replaceBytes(vodId, hasVideo, replace) {
+    if (hasVideo === false) return await replace();   // still audio: the proof holds for the new bytes as well
+    const thumbs = require('../thumbnails/thumbnail-service');
+    _replacing.add(vodId);
+    try {
+        try { await thumbs.beginByteReplacement(vodId); } catch (e) {
+            console.warn(`[VOD-Health] layout: vod ${vodId} not put back: its audio-only fact could not be set aside first (${e.message})`);
+            return 'failed';
+        }
+        try { return await replace(); } finally {
+            try { await thumbs.endByteReplacement(vodId); } catch (e) {
+                console.warn(`[VOD-Health] layout: vod ${vodId}'s replacement mark stays for the next pass: ${e.message}`);
+            }
+        }
+    } finally { _replacing.delete(vodId); }
+}
+
+/** Clear the replacement marks a replacement could not clear itself (a failed write, a restart in between). Their
+ *  audio-only fact was cleared with the mark, so nothing else is written. → the number cleared. */
+async function _settleByteReplacements() {
+    let rows;
+    try { rows = await db.all('SELECT id FROM vods WHERE bytes_replacing_since IS NOT NULL ORDER BY id LIMIT 200'); } catch { return 0; }
+    const thumbs = require('../thumbnails/thumbnail-service');
+    let n = 0;
+    for (const { id } of rows) {
+        if (_replacing.has(Number(id))) continue;
+        try { if (await thumbs.endByteReplacement(Number(id))) n++; } catch (e) { console.warn(`[VOD-Health] vod ${id}'s replacement mark not cleared: ${e.message}`); }
+    }
+    if (n) console.log(`[VOD-Health] cleared ${n} replacement mark(s) left by an earlier pass`);
+    return n;
+}
+
+async function _publishRepairedBytes(vodId, { offload = true } = {}) {
     const storage = require('./vod-storage');
     const vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
     if (!vod) return 'failed';
@@ -562,9 +616,11 @@ async function _republishFromR2(vod) {
     if (!r2Url || !b2Url) return null;
     const [mine, canonical] = await Promise.all([layout.layoutOf({ url: r2Url }), layout.layoutOf({ url: b2Url })]);
     if (!mine.ok || mine.fragmented || !mine.moovFirst || !canonical.ok || !canonical.fragmented) return null;
-    let published = 'published';
-    try { await storage.copyBetweenProviders('r2', 'b2', key); }
-    catch (e) { published = 'failed'; console.warn(`[VOD-Health] layout: vod ${vod.id}'s R2 copy not copied to B2: ${e.message}`); }
+    const hasVideo = await require('../thumbnails/thumbnail-service').hasVideoStream(r2Url);
+    const published = await _replaceBytes(vod.id, hasVideo, async () => {
+        try { await storage.copyBetweenProviders('r2', 'b2', key); return 'published'; }
+        catch (e) { console.warn(`[VOD-Health] layout: vod ${vod.id}'s R2 copy not copied to B2: ${e.message}`); return 'failed'; }
+    });
     console.log(`[VOD-Health] layout: vod ${vod.id}'s B2 copy was still fragmented; R2's repaired copy put over it (${published})`);
     return { id: vod.id, status: 'republished', published };
 }
@@ -653,6 +709,7 @@ async function _tick() {
     _busy = true;
     try {
         const deep = !_anyRecording();     // full decode + recovery only while idle
+        await _settleByteReplacements();
         await _scanPass(deep);
         if (deep) { await _cleanupPass(deep); await _masterSweep(); await _layoutSweep(); }
     } catch (e) {
@@ -715,4 +772,4 @@ function stop() {
     if (_timer) { clearInterval(_timer); _timer = null; }
 }
 
-module.exports = { start, stop, layoutBeforeOffload, claimLayout, LAYOUT_MAX_TRIES, _tick, _scanOne, _masterSweep, _repairBackoff, _repairWaiting, _repairFailed, _layoutSweep, _checkLayout, _remuxVerified, _publishRepaired, _republishPass, _republishFromR2 };
+module.exports = { start, stop, layoutBeforeOffload, claimLayout, LAYOUT_MAX_TRIES, _tick, _scanOne, _masterSweep, _repairBackoff, _repairWaiting, _repairFailed, _layoutSweep, _checkLayout, _remuxVerified, _publishRepaired, _republishPass, _republishFromR2, _settleByteReplacements };

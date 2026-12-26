@@ -19,10 +19,11 @@
 
 const path = require('path');
 const fs = require('fs');
-const { pipeFile } = require('../objects/pipe-file');
+const { pipeline } = require('node:stream/promises');
 const { spawn } = require('child_process');
 const config = require('../config');
 const db = require('../db/database');
+const { signJpegFile } = require('../c2pa/sign');
 
 // ── Constants ────────────────────────────────────────────────
 const THUMB_DIR = path.resolve(config.thumbnails.path);
@@ -133,12 +134,34 @@ function colourFromName(name) {
     return m ? `#${m[1].toLowerCase()}` : null;
 }
 
-/** Rename a just-written thumbnail to carry its colour; the name it ends up with (the same one when that fails). */
-async function nameWithColour(outPath, outFilename) {
-    const hex = await colourOf(outPath);
-    if (!hex) return outFilename;
-    const named = outFilename.replace(/\.jpg$/, `-${hex}.jpg`);
-    try { fs.renameSync(outPath, path.join(THUMB_DIR, named)); return named; } catch { return outFilename; }
+async function prepareVideoName(file, filename) {
+    const hex = await colourOf(file);
+    await signJpegFile(file, { action: 'c2pa.created' });
+    return hex ? filename.replace(/\.jpg$/, `-${hex}.jpg`) : filename;
+}
+
+/** Sign a staged frame, then publish the complete file under its final name. */
+async function nameWithColour(file, filename) {
+    const name = await prepareVideoName(file, filename);
+    fs.renameSync(file, path.join(THUMB_DIR, name));
+    return name;
+}
+
+let lastThumbnailStamp = 0;
+// Take a shared version at the start of the operation, not after an input lookup, render or sign.
+function reserveThumbnailVersion() {
+    lastThumbnailStamp = Math.max(lastThumbnailStamp + 1, Date.now());
+    return lastThumbnailStamp;
+}
+
+function thumbnailWorkDir() {
+    return fs.mkdtempSync(path.join(THUMB_DIR, '.thumb-'));
+}
+
+function isPublishedThumbnailName(name) {
+    return /\.(?:jpe?g|png|webp|avif)$/i.test(name) &&
+        !name.startsWith('.') && !name.includes('.c2pa-') &&
+        !/^(?:vod|clip)-\d+-\d+-try\d+\.jpg$/i.test(name);
 }
 
 /**
@@ -306,6 +329,7 @@ function generatePicture(videoPath, prefix, entityId, opts = {}) {
     outcome.reason = 'unread';
     const read = { unread: false };
 
+    let workDir;
     return new Promise((resolve) => {
         const isUrl = /^https?:\/\//i.test(String(videoPath || ''));
         if (!videoPath || (!isUrl && !fs.existsSync(videoPath))) {
@@ -313,9 +337,17 @@ function generatePicture(videoPath, prefix, entityId, opts = {}) {
             return resolve(null);
         }
 
-        const stamp = Date.now();
-        const outFilename = `${prefix}-${entityId}-${stamp}.jpg`;
-        const outPath = path.join(THUMB_DIR, outFilename);
+        const version = opts.thumbnailVersion ?? reserveThumbnailVersion();
+        const outFilename = `${prefix}-${entityId}-${version}.jpg`;
+        // The chosen frame, staged in workDir: signed, named for its colour, then published by opts.publish (→ the URL
+        // the row names now) or renamed into the gallery. → { url, dark }.
+        const finish = async (file, dark) => {
+            if (!opts.publish) return resolve({ url: `/t/${await nameWithColour(file, outFilename)}`, dark });
+            const name = await prepareVideoName(file, outFilename);
+            // Adopt the publication promise so a DB/write failure still rejects the caller,
+            // while the close handler below can turn failed frame extraction into null.
+            return resolve(Promise.resolve(opts.publish(file, name, dark)).then((url) => (url ? { url, dark } : null)));
+        };
 
         // First, probe the duration
         const probe = spawn('ffprobe', [
@@ -344,13 +376,14 @@ function generatePicture(videoPath, prefix, entityId, opts = {}) {
                 lastPts = await _probeLastPts(videoPath);
             }
             const candidates = frameSeekCandidates(duration, { liveEdge: !!opts.liveEdge, lastPts, seekSeconds: opts.seekSeconds });
+            workDir = thumbnailWorkDir();
             // The brightest frame that decoded, kept when every candidate is black. Not the first one: a night scene a
             // later point decoded (luma 12, under BLACK_LUMA but well above NEARLY_BLACK_LUMA) is a usable picture, and
-            // the search below may never land on it again.
+            // the search below may never land on it again. Every try is staged in workDir, never under the gallery root.
             let fallback = null;
             let picked = null, pickedLuma = null;
             for (let i = 0; i < candidates.length; i++) {
-                const tryPath = candidates.length > 1 ? path.join(THUMB_DIR, `${prefix}-${entityId}-${stamp}-try${i}.jpg`) : outPath;
+                const tryPath = path.join(workDir, `frame-${i}.jpg`);
                 const made = await grabFrame(videoPath, isUrl, candidates[i], tryPath, read);
                 if (!made) continue;
                 const luma = await frameLuma(tryPath);
@@ -379,18 +412,21 @@ function generatePicture(videoPath, prefix, entityId, opts = {}) {
                 if (pickedLuma >= NEARLY_BLACK_LUMA) dark = false;
                 else if (opts.window !== false) {
                     const window = opts.window || { start: 0, end: duration || lastPts };
-                    ({ file: picked, dark } = await brightestOverWindow({ videoPath, isUrl, picked, pickedLuma, window, tmpBase: path.join(THUMB_DIR, `${prefix}-${entityId}-${stamp}`) }));
+                    ({ file: picked, dark } = await brightestOverWindow({ videoPath, isUrl, picked, pickedLuma, window, tmpBase: path.join(workDir, 'frame') }));
                 }
             }
-            if (picked !== outPath) { try { fs.renameSync(picked, outPath); } catch { /* */ } }
-            const name = await nameWithColour(outPath, outFilename);
-            return resolve({ url: `/t/${name}`, dark });
+            return finish(picked, dark);
         };
         // A throw inside the handler (e.g. spawn failing) must resolve the request, not hang it.
-        probe.on('close', (probeCode) => { onProbeClose(probeCode).catch(() => resolve(null)); });
-
-        probe.on('error', () => resolve(null));
-    }).finally(() => _activeThumbJobs.delete(jobKey));
+        let probeFailed = false;
+        probe.once('error', () => { probeFailed = true; resolve(null); });
+        probe.once('close', (probeCode) => {
+            if (!probeFailed) onProbeClose(probeCode).catch(() => resolve(null));
+        });
+    }).finally(() => {
+        _activeThumbJobs.delete(jobKey);
+        if (workDir) fs.rmSync(workDir, { recursive: true, force: true });
+    });
 }
 
 /** generatePicture's URL alone (/t/<file>), or null. */
@@ -406,38 +442,28 @@ async function generateFromVideo(videoPath, prefix, entityId, opts = {}) {
 // produced the identical 1-second frame and the card looked frozen for the whole
 // broadcast. An in-progress recording therefore grabs the live edge instead.
 async function generateVodThumbnail(vodId, filePath, opts = {}) {
+    const thumbnailVersion = opts.thumbnailVersion ?? reserveThumbnailVersion();
     const row = await db.get('SELECT is_recording, audio_only, thumbnail_url, title, user_id, object_id FROM vods WHERE id = ?', [vodId]);
-    if (opts.audioOnly || (row && row.audio_only)) return await generateAudioThumbnail('vod', vodId, row);
-    const isRecording = opts.liveEdge != null ? !!opts.liveEdge : !!(row && row.is_recording);
-    const pic = await generatePicture(filePath, 'vod', vodId,
-        { ...(isRecording ? { liveEdge: true } : { seekPercent: 10 }), outcome: opts.outcome });
-    if (!pic || !pic.url) return null;
-    return await _storePicture('vod', vodId, row, pic, opts);
+    if (!row) return null;
+    if (opts.audioOnly || row.audio_only) return generateAudioThumbnail('vod', vodId, row, thumbnailVersion, opts.verifyAudioSource);
+    const isRecording = opts.liveEdge != null ? !!opts.liveEdge : !!row.is_recording;
+    const expect = pictureReadBefore(row, opts);
+    return generateFromVideo(filePath, 'vod', vodId, {
+        ...(isRecording ? { liveEdge: true } : { seekPercent: 10 }), thumbnailVersion, outcome: opts.outcome,
+        publish: (file, name, dark) => publishItemThumbnail('vod', vodId, file, name, { dark, expect }),
+    });
 }
 
 /**
- * Write a picture just made onto its row, only while the row still names the picture it had when the making began
- * (compare and set). The search over a nearly black item's length can take most of a minute (and the dark redo pass
- * asks for items nobody is looking at): a picture the owner uploaded, a private rename or another release's picture
- * that came in meanwhile wins, and the one made here is dropped (12-24: an upload during the search was overwritten by
- * the black frame, marked picture_dark, and the uploaded file was left behind). → the URL the row names now, or null.
- * The row and its objects (the item's, and the thumbnail object that follows the picture) are written together;
- * picture_dark goes with the picture it judged (null: not judged, e.g. at the live edge). opts.replaces: the picture
- * the caller read before it decided to redo it (the dark redo job), compared instead of the one read here.
+ * The picture a frame being made may replace (compare and set at publication): the one the row named when the making
+ * began. The search over a nearly black item's length can take most of a minute (and the dark redo pass asks for items
+ * nobody is looking at): a picture the owner uploaded, a private rename or another release's picture that came in
+ * meanwhile wins, and the one made here is dropped (12-24: an upload during the search was overwritten by the black
+ * frame, marked picture_dark, and the uploaded file was left behind). opts.replaces: the picture the caller read before
+ * it decided to redo it (the dark redo job), compared instead of the one read here.
  */
-async function _storePicture(kind, id, row, pic, opts = {}) {
-    const table = kind === 'vod' ? 'vods' : 'clips';
-    const old = opts.replaces !== undefined ? opts.replaces ?? null : (row ? row.thumbnail_url ?? null : null);
-    const won = row && await db.withObject(kind, id, async () => await db.get(
-        `UPDATE ${table} SET thumbnail_url = ?, picture_dark = ? WHERE id = ? AND thumbnail_url IS NOT DISTINCT FROM ? RETURNING id`,
-        [pic.url, pic.dark, id, old]));
-    if (won) {
-        _removeOldThumb(old, pic.url);   // the previous picture goes once nothing names it
-        return pic.url;
-    }
-    _removeOldThumb(pic.url, null);   // nothing names the picture made here
-    const now = await db.get(`SELECT thumbnail_url FROM ${table} WHERE id = ?`, [id]);
-    return (now && now.thumbnail_url) || null;
+function pictureReadBefore(row, opts = {}) {
+    return opts.replaces !== undefined ? opts.replaces ?? null : (row ? row.thumbnail_url ?? null : null);
 }
 
 /**
@@ -451,36 +477,140 @@ function pictureDark(row) {
     return luma != null && luma < NEARLY_BLACK_LUMA;
 }
 
-// An audio-only recording has no frame to take (Media#240): its picture is the streamer's avatar card, made once and
-// stored like any thumbnail. The row is marked audio_only, so no page asks again and the player knows there is no video.
-async function generateAudioThumbnail(kind, id, row = null) {
+// An audio-only recording has no frame. The avatar card and custom image use the same private
+// staging and row publication as video, including when they complete in the opposite order.
+async function generateAudioThumbnail(kind, id, row = null, version = reserveThumbnailVersion(), verifyAudioSource) {
     const table = kind === 'vod' ? 'vods' : 'clips';
-    const r = row || await db.get(`SELECT thumbnail_url, title, user_id, channel_user_id, object_id, audio_only FROM ${table} WHERE id = ?`, [id]);
+    const r = row || await db.get(`SELECT title, user_id, object_id${kind === 'clip' ? ', channel_user_id' : ''} FROM ${table} WHERE id = ?`, [id]);
     if (!r) return null;
-    const thumbUrl = await require('./audio-card').writeAudioCard({
-        kind, id, title: r.title,
+    const buffer = await require('./audio-card').renderItemAudioCard({
+        title: r.title,
         userId: kind === 'clip' ? (r.channel_user_id != null ? r.channel_user_id : r.user_id) : r.user_id,
         objectId: r.object_id || null,
     });
-    if (!thumbUrl) return null;
-    const old = r.thumbnail_url;
-    await db.withObject(kind, id, async () => await db.run(`UPDATE ${table} SET thumbnail_url = ?, audio_only = true, picture_dark = NULL WHERE id = ?`, [thumbUrl, id]));
-    _removeOldThumb(old, thumbUrl);
-    return thumbUrl;
+    return stageItemThumbnail(kind, id, buffer, version, { title: r.title || undefined, audioOnly: true, verifyAudioSource });
 }
 
 // ── Generate Clip Thumbnail (first frames) ───────────────────
 // opts.seekSeconds: where the clip starts in filePath (a virtual clip's picture comes from its VOD).
 // opts.audioOnly: the clip has no picture (an audio-only recording's clip); the avatar card is its picture.
 async function generateClipThumbnail(clipId, filePath, opts = {}) {
+    const thumbnailVersion = opts.thumbnailVersion ?? reserveThumbnailVersion();
     const row = await db.get('SELECT audio_only, thumbnail_url, title, user_id, channel_user_id, object_id FROM clips WHERE id = ?', [clipId]);
-    if (opts.audioOnly || (row && row.audio_only)) return await generateAudioThumbnail('clip', clipId, row);
+    if (!row) return null;
+    if (opts.audioOnly || row.audio_only) return generateAudioThumbnail('clip', clipId, row, thumbnailVersion, opts.verifyAudioSource);
     // opts.window: where a virtual clip (opts.seekSeconds into its VOD) lies, searched when its frame is nearly black.
     // A clip's own file is searched whole; a seek into a file with no window is never searched beyond its clip.
     const window = opts.seekSeconds ? (opts.window || false) : undefined;
-    const pic = await generatePicture(filePath, 'clip', clipId, { seekSeconds: opts.seekSeconds || 0.5, window, outcome: opts.outcome });
-    if (!pic || !pic.url) return null;
-    return await _storePicture('clip', clipId, row, pic, opts);
+    const expect = pictureReadBefore(row, opts);
+    return generateFromVideo(filePath, 'clip', clipId, {
+        seekSeconds: opts.seekSeconds || 0.5, window, thumbnailVersion, outcome: opts.outcome,
+        publish: (file, name, dark) => publishItemThumbnail('clip', clipId, file, name, { dark, expect }),
+    });
+}
+
+function storedThumbStamp(url, kind, id) {
+    const name = path.basename(String(url || '').split('?')[0]);
+    const prefix = `${kind}-${id}-`;
+    if (!name.startsWith(prefix)) return 0;
+    return Number(/^\d+/.exec(name.slice(prefix.length))?.[0] || 0);
+}
+
+/**
+ * Publish a staged picture onto its row under the row lock; → the URL the row names now. A newer operation's picture
+ * (by its reserved version) wins. expect: a frame made from the video is written only while the row still names the
+ * picture read when the making began (pictureReadBefore), so anything that came in meanwhile wins. dark: picture_dark
+ * goes with the picture it judged (null: not judged, e.g. at the live edge; an upload or an audio card clears it).
+ */
+async function publishItemThumbnail(kind, id, file, name, { audioOnly = false, verifyAudioSource, dark = null, expect } = {}) {
+    const table = kind === 'vod' ? 'vods' : 'clips';
+    const url = `/t/${name}`;
+    const stamp = storedThumbStamp(url, kind, id);
+    let linked = false;
+    let result;
+    try {
+        result = await db.withObject(kind, id, async () => {
+            const row = await db.get(`SELECT * FROM ${table} WHERE id = ? FOR UPDATE`, [id]);
+            if (!row) return { current: null };
+            if (verifyAudioSource) await verifyAudioSource(row);
+            const old = row.thumbnail_url;
+            const replaced = expect !== undefined && (old ?? null) !== (expect ?? null);
+            if (replaced || storedThumbStamp(old, kind, id) >= stamp) {
+                // A newer cover wins the picture, not the fact FFprobe established about this same source.
+                if (verifyAudioSource && !row.audio_only) await db.run(`UPDATE ${table} SET audio_only = TRUE WHERE id = ?`, [id]);
+                return { current: old };
+            }
+            await db.run(`UPDATE ${table} SET thumbnail_url = ?, picture_dark = ?${audioOnly ? ', audio_only = TRUE' : ''} WHERE id = ?`, [url, dark ?? null, id]);
+            // The update is still private to this transaction. Link the complete signed (or intentionally
+            // unsigned) file before commit, without replacing bytes at any previously issued URL.
+            fs.linkSync(file, path.join(THUMB_DIR, name));
+            linked = true;
+            return { current: url, old };
+        });
+    } catch (err) {
+        // The transaction failed after the file was linked (a projection or the commit): the bytes may name nothing.
+        if (linked) await _dropUncommittedThumb(table, id, url, name);
+        throw err;
+    }
+    if (result.current === url) _removeOldThumb(result.old, url);
+    return result.current;
+}
+
+/** A linked file whose transaction failed goes unless the row names it: when the commit landed but its acknowledgement
+ *  was lost, it is the winner. When the row cannot be read the outcome is unknown and the file stays (the gallery lists
+ *  only the revision a row names). The row's current picture, whichever it is, is never touched here. */
+async function _dropUncommittedThumb(table, id, url, name) {
+    let row;
+    try { row = await db.get(`SELECT thumbnail_url FROM ${table} WHERE id = ?`, [id]); } catch { return; }
+    if (row && row.thumbnail_url === url) return;
+    try { fs.unlinkSync(path.join(THUMB_DIR, name)); } catch { /* already gone */ }
+}
+
+/**
+ * A recording's bytes are about to be replaced where they lie (an in-place remux put back over the same key): the
+ * audio-only fact proved for the old revision will no longer hold. One transaction clears it on the VOD and on the
+ * virtual clips that read it, and marks the replacement (bytes_replacing_since); it throws, with nothing written, when
+ * it cannot be made, and the bytes must then stay as they are. Call it before the replacement, unless FFprobe says the
+ * new bytes have no video stream either. While the mark stands the thumbnail job's audio proof of this recording is
+ * refused under the row lock (jobs/thumbnail.js), so neither a proof of the old revision committed in between nor a
+ * write after the replacement can be lost. The picture is left as it is, so a newer cover keeps winning.
+ */
+async function beginByteReplacement(vodId) {
+    const since = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    await db.withObject('vod', vodId, async () => {
+        // The VOD row first: its lock holds back a clip proof (which reads it FOR SHARE) until this commits.
+        await db.run('UPDATE vods SET audio_only = FALSE, bytes_replacing_since = ? WHERE id = ?', [since, vodId]);
+        const clips = await db.all('SELECT id FROM clips WHERE vod_id = ? AND file_path IS NULL AND audio_only', [vodId]);
+        if (clips.length) {
+            await db.withObject('clip', clips.map((c) => c.id), async () => await db.run(
+                'UPDATE clips SET audio_only = FALSE WHERE vod_id = ? AND file_path IS NULL AND audio_only', [vodId]));
+        }
+    });
+}
+
+/** The replacement is over (done, or given up): proofs of the bytes the recording now holds may commit again. Only the
+ *  mark is cleared: a fact proved since is the current revision's and stays. → true when a mark was cleared. */
+async function endByteReplacement(vodId) {
+    const r = await db.withObject('vod', vodId, async () => await db.run(
+        'UPDATE vods SET bytes_replacing_since = NULL WHERE id = ? AND bytes_replacing_since IS NOT NULL', [vodId]));
+    return Number(r && r.changes) > 0;
+}
+
+async function stageItemThumbnail(kind, id, buffer, version, { title, audioOnly = false, verifyAudioSource } = {}) {
+    const name = `${kind}-${id}-${version}.jpg`;
+    const dir = thumbnailWorkDir();
+    try {
+        const input = path.join(dir, name);
+        fs.writeFileSync(input, buffer);
+        await signJpegFile(input, title ? { title } : undefined);
+        return await publishItemThumbnail(kind, id, input, name, { audioOnly, verifyAudioSource });
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+function saveItemThumbnail(kind, id, buffer, version = reserveThumbnailVersion()) {
+    return stageItemThumbnail(kind, id, buffer, version);
 }
 
 function _removeOldThumb(oldUrl, newUrl) {
@@ -530,7 +660,15 @@ function saveLiveThumbnail(appId, streamId, imageData) {
             }
         }
 
-        fs.writeFileSync(outPath, buffer);
+        const dir = thumbnailWorkDir();
+        try {
+            const staged = path.join(dir, filename);
+            fs.writeFileSync(staged, buffer);
+            fs.renameSync(staged, outPath);
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+        signJpegFile(outPath).catch(() => {});
         return `/t/${filename}`;
     } catch (err) {
         console.error('[Thumbnails] Save live thumbnail error:', err.message);
@@ -544,10 +682,32 @@ const variants = () => _variants || (_variants = require('./variants').createVar
     dir: config.thumbnails.variants.path, maxBytes: config.thumbnails.variants.maxBytes, concurrency: config.thumbnails.variants.concurrency,
 }));
 
-/** Stream one file with the thumbnail headers. */
-function sendFile(res, filePath, size, contentType, cacheControl) {
-    res.writeHead(200, { 'Content-Type': contentType, 'Content-Length': size, 'Cache-Control': cacheControl, 'X-Robots-Tag': 'noindex' });
-    pipeFile(res, filePath);
+/** Open before collecting metadata: live publication replaces the pathname, never the open file. */
+async function openThumbnail(filePath) {
+    let file;
+    try {
+        file = await fs.promises.open(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+        const stat = await file.stat({ bigint: true });
+        if (stat.isFile()) {
+            const opened = { file, stat };
+            file = null;
+            return opened;
+        }
+    } catch (err) {
+        if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err;
+    } finally {
+        if (file) await file.close();
+    }
+    return null;
+}
+
+/** Both headers and the payload come from the same open file, including after an atomic rename. */
+async function sendFile(req, res, { file, stat }, contentType, cacheControl) {
+    if (res.destroyed) return;
+    res.writeHead(200, { 'Content-Type': contentType, 'Content-Length': String(stat.size), 'Cache-Control': cacheControl, 'X-Robots-Tag': 'noindex' });
+    if (req.method === 'HEAD') return res.end();
+    // Start from byte zero even if a failed variant already read this handle.
+    await pipeline(file.createReadStream({ start: 0 }), res);
 }
 
 // A recording's or clip's thumbnail is named for it (vod-<id>-<time>.jpg, clip-<id>-<time>.jpg). Once the item is deleted
@@ -624,23 +784,29 @@ async function currentThumbFor(filename) {
 
 async function serveThumbnail(req, res, { noStore = false } = {}) {
     if (require('../drill').refuseBytes(res)) return;   // a restore drill serves no stored file
+    let original;
+    let derivative;
     try {
         const filename = path.basename(req.params.id || req.params.filename || ''); // prevent traversal
+        const publishable = isPublishedThumbnailName(filename);
         const filePath = path.join(THUMB_DIR, filename);
         // ?w=&fmt= asks for a variant (Media Fabric F4): a bad value is a 400; the original answers when no variant is
         // asked, the cache is busy, or the variant cannot be made.
         const spec = require('./variants').parse(req.query);
         if (spec && spec.error) return res.status(400).json({ error: spec.error });
 
-        const state = filename ? fileState(filename) : 'absent';
+        // Only a file proven gone (ENOENT inside a readable folder) is missing; any other failed read is a short 503
+        // the page's onerror sees and no cache keeps, never the blank pixel or a redirect away from a picture still there.
+        let state = publishable ? fileState(filename) : 'absent';
+        if (state === 'present') {
+            try { original = await openThumbnail(filePath); } catch { original = null; state = 'unknown'; }
+            if (!original && state === 'present') state = fileState(filename) === 'unknown' ? 'unknown' : 'absent';
+        }
         if (state === 'unknown') {
-            // The file could not be read just now: not a missing picture. A short 503 the page's onerror sees and no
-            // cache keeps, instead of a 200 blank pixel or a redirect away from a picture that is still there.
             res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '30', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' });
             return res.end('Thumbnail storage is unavailable right now');
         }
-        const onDisk = state === 'present';
-        if (filename && !onDisk && !noStore) {
+        if (publishable && !original && !noStore) {
             const current = await currentThumbFor(filename);
             if (current) {
                 const qs = String(req.originalUrl || req.url || '').split('?')[1];
@@ -653,7 +819,7 @@ async function serveThumbnail(req, res, { noStore = false } = {}) {
                 return res.end();
             }
         }
-        if (!onDisk || await thumbnailItemGone(filename)) {
+        if (!original || await thumbnailItemGone(filename)) {
             // Return a 1x1 transparent pixel JPEG as fallback
             const pixel = Buffer.from(
                 '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AKwA=',
@@ -668,7 +834,6 @@ async function serveThumbnail(req, res, { noStore = false } = {}) {
             return res.end(pixel);
         }
 
-        const stat = fs.statSync(filePath);
         const ext = path.extname(filename).toLowerCase();
         const contentType = ext === '.png' ? 'image/png' : 'image/jpeg';
 
@@ -682,14 +847,20 @@ async function serveThumbnail(req, res, { noStore = false } = {}) {
 
         if (spec) {
             let v = null;
-            try { v = await variants().get(filePath, spec); } catch { v = null; }
-            if (v) return sendFile(res, v.file, v.size, v.type, cacheControl);
+            try {
+                v = await variants().getThumbnail(filename, original.stat, spec, () => original.file.readFile());
+                if (v) derivative = await openThumbnail(v.file);
+            } catch { /* busy, retired or unmakeable variant */ }
+            if (derivative) return await sendFile(req, res, derivative, v.type, cacheControl);
             // Busy or unmakeable: the original, cached briefly so the variant is made on a later request.
-            return sendFile(res, filePath, stat.size, contentType, noStore ? 'private, no-store' : 'public, max-age=60');
+            return await sendFile(req, res, original, contentType, noStore ? 'private, no-store' : 'public, max-age=60');
         }
-        sendFile(res, filePath, stat.size, contentType, cacheControl);
+        await sendFile(req, res, original, contentType, cacheControl);
     } catch (err) {
-        if (!res.headersSent) res.status(500).json({ error: 'Failed to serve thumbnail' });
+        if (!res.headersSent && !res.destroyed) res.status(500).json({ error: 'Failed to serve thumbnail' });
+    } finally {
+        if (derivative) await derivative.file.close();
+        if (original) await original.file.close();
     }
 }
 
@@ -754,6 +925,11 @@ module.exports = {
     colourOf,
     colourFromName,
     nameWithColour,
+    isPublishedThumbnailName,
+    reserveThumbnailVersion,
+    saveItemThumbnail,
+    beginByteReplacement,
+    endByteReplacement,
     hasVideoStream,
     generateVodThumbnail,
     generateClipThumbnail,
