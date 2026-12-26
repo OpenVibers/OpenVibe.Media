@@ -136,6 +136,16 @@
   finalize issue, no hold or broadcast-part protection. Otherwise the master stays and the log says why. The health
   job's clean scan only probes, so it decodes the served file's opening seconds itself before it reclaims a master (an
   offloaded file cannot be decoded here and keeps it). The sweep only takes masters of removed, unheld VODs.
+- **A recording whose chunk segment did not merge is retried, not published short (2026-12-22).** Finalize noted
+  `merge_failed` and still made the recording ready from the base file alone, so the tail was missing and no retry ran.
+  Now it stays `needs_review` and hidden at the duration measured from what merged (never the wall clock), the
+  segments stay on the disk, and `vod.finalize` merges again with backoff; once the merge works the recording is ready
+  at its full measured length and the quarantine lifts. An empty base file with a segment still waiting is no longer
+  deleted as zero-byte, and its segment becomes the recording (ffmpeg's concat cannot open an empty first file, so
+  that merge failed on every retry). A recording waiting for its merge is not offloaded by the storage sweep, and a
+  finalize never deletes a row whose recording is in B2/R2 (the retry used to delete an offloaded one as "no media").
+  A chunk that arrives after the recording was finished no longer ends the retry: it waits while the late upload is
+  written, then settles the recording. A segment that merges on finalize's second try is no longer flagged.
 - **`/api/ready` asks the store it was given (2026-12-22).** The `db` check always went through the database module
   (`db.getDb().ready()`), so readiness built with the app's own openvibe-sdk/db handle (PGlite or PostgreSQL) failed
   `db` with "db.getDb is not a function" and answered 503 while the store worked. It now takes the store the caller
