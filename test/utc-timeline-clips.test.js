@@ -219,6 +219,8 @@ test('HTTP exact capabilities, canonical Location, problem JSON, duplicate key r
             return a;
         },
     }));
+    // What sits behind the canonical router in the server: a non-canonical id must reach it unauthenticated.
+    app.use((_req, res) => res.status(404).set('X-Fallthrough', '1').end());
     const server = app.listen(0, '127.0.0.1');
     await once(server, 'listening');
     const url = 'http://127.0.0.1:' + server.address().port + '/v1/clips';
@@ -243,11 +245,98 @@ test('HTTP exact capabilities, canonical Location, problem JSON, duplicate key r
         const get = await fetch(url + '/' + clipId(1), { headers });
         assert.equal(get.status, 200);
         assert.equal((await get.json()).clip.visibility, 'private');
-        assert.equal((await fetch(url + '/1', { headers })).status, 404, 'legacy ids are not timeline status ids');
-        assert.deepEqual(seen.map(Object.keys), [['capability'], ['capability'], ['capability'], ['capability'], ['capability']]);
+        // A legacy numeric id is not a canonical clip id: the read does not match it, so it falls through
+        // to the routes behind without authenticating here (actual GET agrees with OPTIONS, review #762 (2)).
+        const legacy = await fetch(url + '/1', { headers });
+        assert.equal(legacy.status, 404, 'legacy ids are not timeline status ids');
+        assert.equal(legacy.headers.get('x-fallthrough'), '1', 'a legacy id falls through to the routes behind');
+        assert.deepEqual(seen.map(Object.keys), [['capability'], ['capability'], ['capability'], ['capability']], 'no authentication for the fallen-through legacy id');
         assert.deepEqual(seen.at(-1), { capability: 'media.timeline.read' });
         assert.equal(seen[0].capability, 'media.timeline.clip.create');
         assert.equal(state.seq, 1);
+    } finally {
+        server.closeAllConnections();
+        await new Promise((resolve) => server.close(resolve));
+    }
+});
+
+test('canonical clip create and read check their own scope on both mounts', async () => {
+    const { service } = fixture();
+    const grants = { 'Bearer create-only': ['media.timeline.clip.create'], 'Bearer read-only': ['media.timeline.read'] };
+    const seen = [];
+    // One router on both mounts, as server/timelines/routes.js mounts it.
+    const clips = createUtcClipRouter({
+        service, authenticate(req, { capability }) {
+            seen.push([req.baseUrl, req.method, capability]);
+            if (!(grants[req.get('Authorization')] || []).includes(capability)) throw Object.assign(new Error('scope'), { status: 403 });
+            return a;
+        },
+    });
+    const app = express();
+    app.use('/v1/clips', clips);
+    app.use('/api/v1/clips', clips);
+    const server = app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    const send = (mount, token, idem) => fetch(origin + mount, { method: 'POST', body: JSON.stringify(body),
+        headers: { Authorization: token, 'Content-Type': 'application/json', 'Idempotency-Key': idem } });
+    try {
+        for (const [n, mount] of [[1, '/v1/clips'], [2, '/api/v1/clips']]) {
+            const denied = await send(mount, 'Bearer read-only', 'clip-scope-denied-' + n);
+            assert.equal(denied.status, 403, mount + ' POST without the create scope');
+            assert.equal((await denied.json()).code, 'capability.denied');
+            const accepted = await send(mount, 'Bearer create-only', 'clip-scope-' + n);
+            assert.equal(accepted.status, 202, mount + ' POST with the create scope');
+            const id = (await accepted.json()).clip_object_id;
+            const unread = await fetch(origin + mount + '/' + id, { headers: { Authorization: 'Bearer create-only' } });
+            assert.equal(unread.status, 403, mount + ' GET without the read scope');
+            const read = await fetch(origin + mount + '/' + id, { headers: { Authorization: 'Bearer read-only' } });
+            assert.equal(read.status, 200, mount + ' GET with the read scope');
+            assert.equal((await read.json()).clip_object_id, id);
+        }
+        const CREATE = 'media.timeline.clip.create', READ = 'media.timeline.read';
+        assert.deepEqual(seen, [
+            ['/v1/clips', 'POST', CREATE], ['/v1/clips', 'POST', CREATE], ['/v1/clips', 'GET', READ], ['/v1/clips', 'GET', READ],
+            ['/api/v1/clips', 'POST', CREATE], ['/api/v1/clips', 'POST', CREATE], ['/api/v1/clips', 'GET', READ], ['/api/v1/clips', 'GET', READ],
+        ]);
+    } finally {
+        server.closeAllConnections();
+        await new Promise((resolve) => server.close(resolve));
+    }
+});
+
+test('a cross-origin 429 exposes Retry-After to browser clients without allowing credentials', async () => {
+    const busy = Object.assign(new Error('busy'), { status: 429, retryAfterS: 7 });
+    const clips = createUtcClipRouter({
+        service: { create: async () => { throw busy; }, read: async () => { throw busy; } },
+        authenticate: () => a,
+    });
+    const app = express();
+    app.use('/v1/clips', clips);
+    app.use('/api/v1/clips', clips);
+    const server = app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    const base = { Origin: 'https://openvibe.live', Authorization: 'Bearer fixture-valid' };
+    try {
+        for (const mount of ['/v1/clips', '/api/v1/clips']) {
+            for (const [method, path] of [['POST', mount], ['GET', mount + '/' + clipId(1)]]) {
+                const init = method === 'POST'
+                    ? { method, body: JSON.stringify(body), headers: { ...base, 'Content-Type': 'application/json', 'Idempotency-Key': key } }
+                    : { method, headers: base };
+                const res = await fetch(origin + path, init);
+                assert.equal(res.status, 429, method + ' ' + path);
+                assert.equal(res.headers.get('retry-after'), '7');
+                assert.equal(res.headers.get('access-control-allow-origin'), '*');
+                assert.match(res.headers.get('access-control-expose-headers') || '', /(^|,\s*)Retry-After(\s*,|$)/i, method + ' ' + path + ' exposes Retry-After');
+                assert.equal(res.headers.get('access-control-allow-credentials'), null, 'never credentialed');
+                const cookied = await fetch(origin + path, { ...init, headers: { ...init.headers, Cookie: 'session=x' } });
+                assert.equal(cookied.status, 429);
+                assert.equal(cookied.headers.get('access-control-allow-origin'), null, 'a cookie-bearing call gets no wildcard');
+                assert.equal(cookied.headers.get('access-control-expose-headers'), null, 'nor exposed headers');
+                assert.equal(cookied.headers.get('access-control-allow-credentials'), null);
+            }
+        }
     } finally {
         server.closeAllConnections();
         await new Promise((resolve) => server.close(resolve));

@@ -3,33 +3,51 @@
 const express = require('express');
 const { http } = require('openvibe-contracts');
 const { ClipProblem, createUtcClipService } = require('./utc-service');
+const { clipEndpointMethods, isClipPreflight, setClipCors } = require('./preflight');
 
 const CREATE = 'media.timeline.clip.create';
 const READ = 'media.timeline.read';
+// The paths the tenant /api/v1/:app/* OPTIONS handler (server/index.js) also matches, with app "clips".
+const TENANT_OVERLAP = /^\/api\/v1\/clips\//;
 
 function createUtcClipRouter({ service, authenticate }) {
     if (!service || typeof authenticate !== 'function') throw new TypeError('UTC clips require an authenticated service');
     const router = express.Router();
-    router.use((_req, res, next) => {
+    router.use((_req, res, next) => { res.set('Cache-Control', 'private, no-store'); next(); });
+    // Route-scoped preflight only for the real clip endpoint/method pairs (mirrors timelines): the
+    // tenant /api/v1/:app preflight keeps every other clips path (server/index.js excludes these pairs).
+    router.options('*', (req, res, next) => {
+        const path = `${req.baseUrl || ''}${req.path || ''}`;
+        const methods = clipEndpointMethods(path);
+        if (!methods) return next();
+        // A method this pair does not serve stays with the tenant /api/v1/:app/* preflight where that one
+        // matches (/api/v1/clips/<x>); the bare roots and /v1/clips/:id have no other preflight, so they
+        // answer naming only the methods they serve (main #753, test/clips-cors.test.js).
+        if (!isClipPreflight(path, req.get('Access-Control-Request-Method')) && TENANT_OVERLAP.test(String(req.originalUrl || '').split('?')[0])) return next();
         res.set('Cache-Control', 'private, no-store');
-        res.set('Access-Control-Allow-Origin', '*');
-        res.set('Access-Control-Expose-Headers', 'Location, Retry-After, X-OpenVibe-Request-Id');
-        next();
-    });
-    const preflight = (methods, headers) => (req, res) => {
-        res.set('Allow', `OPTIONS, ${methods}`);
-        res.set('Access-Control-Allow-Origin', '*');
-        res.set('Access-Control-Allow-Methods', `${methods}, OPTIONS`);
-        res.set('Access-Control-Allow-Headers', headers);
-        res.set('Access-Control-Max-Age', '600');
-        res.set('Vary', 'Access-Control-Request-Method, Access-Control-Request-Headers');
+        res.set({
+            Allow: [...methods, 'OPTIONS'].join(', '),
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': [...methods, 'OPTIONS'].join(', '),
+            'Access-Control-Allow-Headers': 'Accept, Authorization, Content-Type, Idempotency-Key, X-OpenVibe-Request-Id, traceparent',
+            'Access-Control-Max-Age': '600',
+            // main's #753 contract: the cached preflight answer depends on the requested method and headers.
+            Vary: 'Access-Control-Request-Method, Access-Control-Request-Headers',
+        });
         return res.status(204).end();
-    };
-    router.options('/', preflight('POST', 'Accept, Authorization, Content-Type, Idempotency-Key, X-OpenVibe-Request-Id, traceparent'));
-    router.options('/:clipObjectId', preflight('GET', 'Accept, Authorization, X-OpenVibe-Request-Id, traceparent'));
+    });
 
+    const CLIP_OBJECT_ID = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
     function run(capability, fn) {
         return (req, res, next) => {
+            // Actual GET and OPTIONS agree on canonical IDs (review #762 (2)): a non-canonical segment
+            // is not this route at all — fall through to the tenant routing behind us, with no wildcard.
+            // (Tenant paths like /api/v1/clips/files keep their existing handlers.)
+            if (capability === READ && !CLIP_OBJECT_ID.test(String(req.params.clipObjectId || ''))) return next();
+            // Browser SDK calls use bearer auth with credentials omitted; matched routes answer CORS
+            // to cookie-less calls (fallthrough answers get no wildcard) and expose Location,
+            // Retry-After and the request id so a 202's link and a 429's back-off are readable.
+            setClipCors(req, res);
             Promise.resolve().then(async () => {
                 // The authenticated principal and canonical object grant bind the tenant, never an input app hint.
                 const principal = await authenticate(req, { capability });
@@ -67,7 +85,12 @@ function createUtcClipRouter({ service, authenticate }) {
         res.json(await service.read({ clipObjectId: req.params.clipObjectId, principal }));
     }));
 
-    router.use((error, _req, res, next) => {
+    router.use((error, req, res, next) => {
+        // Parse failures never reached run()'s CORS: answer them with the same scoped headers (#762 (1)).
+        if (error?.type === 'entity.parse.failed' || error?.type === 'entity.too.large') {
+            setClipCors(req, res);
+            res.set('Cache-Control', 'private, no-store');
+        }
         if (error?.type === 'entity.parse.failed') return http.sendProblem(res, 400, 'timeline.invalid_window', { detail: 'A JSON clip window is required' });
         if (error?.type === 'entity.too.large') return http.sendProblem(res, 413, 'request.too_large', { detail: 'The clip request is too large' });
         next(error);
