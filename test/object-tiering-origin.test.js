@@ -131,14 +131,45 @@ const crypto = require('crypto');
     await origin.flush();
     assert.deepStrictEqual(await db.all('SELECT provider, misses, bytes FROM media_object_origin_hourly WHERE object_id = ?', [remote.id]),
         [{ provider: 'b2', misses: 1, bytes: 100 }], 'the B2 redirect is one miss of the 100 bytes asked');
-    server.close();
     console.log('✅ GET /o/:id redirected to B2: 1 miss, 100 bytes asked, with the uploader\'s noai header');
 
-    // The origin table is a migration of its own number: main took 0049 to 0053 (the SDK refuses two with one number).
+    // A sound's render is never redirected (main, server/objects/routes.js streamThrough): its B2 copy's bytes pass
+    // through Media. That is a read a copy other than R2 served too, so it is a miss of the bytes asked, as the redirect.
+    const sounds = require('../server/sounds/routes');
+    const realSounds = { renderWithheld: sounds.renderWithheld, renderLineage: sounds.renderLineage };
+    const render = await addObject();
+    const b2 = await new Promise((ok) => {
+        const x = http.createServer((q, s) => {
+            const m = /^bytes=(\d+)-(\d+)$/.exec(String(q.headers.range || ''));
+            const body = m ? render.bytes.subarray(Number(m[1]), Number(m[2]) + 1) : render.bytes;
+            s.writeHead(m ? 206 : 200, { 'Content-Length': body.length, ...(m ? { 'Content-Range': `bytes ${m[1]}-${m[2]}/${render.bytes.length}` } : {}) });
+            s.end(body);
+        }).listen(0, '127.0.0.1', () => ok(x));
+    });
+    router.route = async () => ({ provider: 'b2', url: `http://127.0.0.1:${b2.address().port}/bucket/${render.id}`, candidates: [{ provider: 'b2', key: `live/${render.id}` }] });
+    sounds.renderWithheld = async () => false;
+    sounds.renderLineage = async (o) => (o && o.id === render.id ? { sound: { id: 'snd_test', status: 'active' }, render: o } : null);
+    let through;
+    try {
+        through = await get(`${base}/o/${render.id}`, { Range: 'bytes=0-99' });
+    } finally {
+        Object.assign(router, { route: real.route });
+        Object.assign(sounds, realSounds);
+        b2.close();
+    }
+    assert.strictEqual(through.status, 206, 'the render\'s B2 bytes pass through, no redirect');
+    assert.ok(through.body.equals(render.bytes.subarray(0, 100)), 'the 100 bytes asked');
+    await origin.flush();
+    assert.deepStrictEqual(await db.all('SELECT provider, misses, bytes FROM media_object_origin_hourly WHERE object_id = ?', [render.id]),
+        [{ provider: 'b2', misses: 1, bytes: 100 }], 'a render passed through from B2 is one miss of the 100 bytes asked');
+    server.close();
+    console.log('✅ GET /o/:id of a sound\'s render passed through from B2: 1 miss, 100 bytes asked');
+
+    // The origin table is a migration of its own number: main took 0049 to 0058 (the SDK refuses two with one number).
     const numbers = fs.readdirSync(path.join(__dirname, '../migrations')).filter((f) => /^\d{4}_.*\.sql$/.test(f)).map((f) => f.slice(0, 4));
     assert.deepStrictEqual(numbers.filter((n, i) => numbers.indexOf(n) !== i), [], 'no two migrations share a number');
-    assert.ok(fs.existsSync(path.join(__dirname, '../migrations/0054_object_origin_hourly.sql')), 'the origin counts are migration 0054');
-    console.log('✅ media_object_origin_hourly is migration 0054, no number shared');
+    assert.ok(fs.existsSync(path.join(__dirname, '../migrations/0059_object_origin_hourly.sql')), 'the origin counts are migration 0059');
+    console.log('✅ media_object_origin_hourly is migration 0059, no number shared');
 
     // ── 4. Candidates: viewers alone by default; with the rule on, also measured misses and origin cost ──
     const fromB2 = await addObject();          // B2 origin reads

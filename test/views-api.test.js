@@ -1126,20 +1126,117 @@ const http = require('http');
     });
 
     await check('watching now: live heartbeats inside 90 seconds, distinct people, busiest item named', async () => {
+        const raw = db.getDb();
         const now = Date.now();
         await recordAt('test', 'stream', 'n1', 'live', 5, 'now_session_a1', { now, ip: '10.9.4.1', start: true });
         await recordAt('test', 'stream', 'n1', 'live', 5, 'now_session_a2', { now, ip: '10.9.4.2', start: true });
         await recordAt('test', 'stream', 'n1', 'live', 5, 'now_session_stale', { now: now - 120000, ip: '10.9.4.3', start: true });
         await recordAt('test', 'stream', 'n2', 'live', 5, 'now_session_b1', { now, ip: '10.9.4.4', start: true });
         await recordAt('test', 'stream', 'n1', 'watch', 5, 'now_session_watch', { now, ip: '10.9.4.5', start: true });
+        // Ordinary traffic from an expired live viewer must not refresh live freshness without a new live heartbeat.
+        await recordAt('test', 'stream', 'n1', 'watch', 5, 'now_session_stale', { now, ip: '10.9.4.3', start: true });
         const item = (await getAuthed('/aggregate?scope=item&service=test&kind=stream&id=n1&days=7&real=1&now=1', SERVICE)).json;
-        assert.strictEqual(item.totals.live_now, 2, 'two fresh live viewers; the stale heartbeat and the VOD watch are not watching live');
+        assert.strictEqual(item.totals.live_now, 2, 'two fresh live viewers; the stale heartbeat (even after ordinary traffic) and the VOD watch are not watching live');
         assert.deepStrictEqual(item.live_busiest, { service: 'test', kind: 'stream', item_id: 'n1', live_now: 2 });
         assert.strictEqual((await get('/aggregate?scope=item&service=test&kind=stream&id=n1&days=7&now=1')).json.totals.live_now, undefined, 'a narrower now is never public');
         const site = (await get('/aggregate?scope=site&days=7&now=1')).json;
         assert.ok(site.totals.live_now >= 3, 'the bare site total is public open stats');
         assert.ok(site.live_busiest && site.live_busiest.live_now >= 2, 'and it names the busiest live item, never a person');
         assert.ok(!JSON.stringify(site.live_busiest).includes('now_session'), 'never actor ids, only counts');
+
+        // A viewer who watched for 20 minutes before and reloads starts at 5 s again: a real start renews
+        // watching-now even though 5 s is far below their all-time watched_seconds (600).
+        const restartedAt = Date.now();
+        await recordAt('test', 'stream', 'n_restart', 'live', 600, 'restart_session', { now: restartedAt - 120000, ip: '10.9.4.10', start: true });
+        await recordAt('test', 'stream', 'n_restart', 'live', 5, 'restart_session', { now: restartedAt, ip: '10.9.4.10', start: true });
+        const restarted = (await getAuthed('/aggregate?scope=item&service=test&kind=stream&id=n_restart&days=7&real=1&now=1', SERVICE)).json;
+        assert.strictEqual(restarted.totals.live_now, 1, 'a new play at 5 s renews a viewer with 600 s of past watch time');
+        // The baseline follows this page load: a later heartbeat at 20 s renews after an earlier start at 5 s,
+        // even when the stored all-time max is 600. Before the fix both the start and the beat were ignored.
+        const beatAt = restartedAt - 100000;
+        await recordAt('test', 'stream', 'n_renew', 'live', 600, 'renew_session', { now: restartedAt - 120000, ip: '10.9.4.11', start: true });
+        await recordAt('test', 'stream', 'n_renew', 'live', 5, 'renew_session', { now: beatAt, ip: '10.9.4.11', start: true });
+        await recordAt('test', 'stream', 'n_renew', 'live', 20, 'renew_session', { now: restartedAt - 70000, ip: '10.9.4.11' });
+        const renewed = (await getAuthed('/aggregate?scope=item&service=test&kind=stream&id=n_renew&days=7&real=1&now=1', SERVICE)).json;
+        assert.strictEqual(renewed.totals.live_now, 1, 'live heartbeat progress renews within the 90 s window');
+
+        const ooo = Date.now();
+        await recordAt('test', 'stream', 'n_ooo', 'live', 5, 'ooo_session', { now: ooo, ip: '10.9.4.6', start: true });
+        await recordAt('test', 'stream', 'n_ooo', 'live', 6, 'ooo_session', { now: ooo - 5000, ip: '10.9.4.6', start: true });
+        const oooRow = await raw.prepare("SELECT last_seen_ms, watched_seconds FROM content_view_actors WHERE service = 'test' AND kind = 'stream' AND item_id = 'n_ooo'").get();
+        assert.strictEqual(Number(oooRow.last_seen_ms), ooo, 'a delayed heartbeat cannot pull the newest timestamp back');
+        assert.strictEqual(Number(oooRow.watched_seconds), 6, 'newer watched seconds still advance');
+
+        const stall = Date.now();
+        await recordAt('test', 'stream', 'n_stall', 'live', 5, 'stall_session', { now: stall, ip: '10.9.4.7', start: true });
+        await recordAt('test', 'stream', 'n_stall', 'live', 5, 'stall_session', { now: stall + 15000, ip: '10.9.4.7' });
+        const stallRow = await raw.prepare("SELECT last_seen_ms FROM content_view_actors WHERE service = 'test' AND kind = 'stream' AND item_id = 'n_stall'").get();
+        assert.strictEqual(Number(stallRow.last_seen_ms), stall, 'a non-progress beat or terminal does not renew watching-now');
+
+        const fut = Date.now();
+        await recordAt('test', 'stream', 'future_peak', 'live', 5, 'future_session', { now: fut, ip: '10.9.4.8', start: true });
+        await raw.prepare("UPDATE content_view_actors SET last_seen_ms = ? WHERE service = 'test' AND kind = 'stream' AND item_id = 'future_peak'").run(fut + 600000);
+        await recordAt('test', 'stream', 'future_peak', 'live', 5, 'fresh_future', { now: fut, ip: '10.9.4.9', start: true });
+        const future = (await getAuthed('/aggregate?scope=item&service=test&kind=stream&id=future_peak&days=7&real=1&now=1', SERVICE)).json;
+        assert.strictEqual(future.totals.live_now, 1, 'a future-skewed heartbeat is not watching now');
+        assert.strictEqual(future.totals.peak_concurrent, 1, 'and cannot bake into the permanent peak');
+
+        // Chat audience refs dual-write the old and the audience actor tables (0049): both follow the same
+        // live-heartbeat rule, so a stalled beat renews neither and live progress renews both.
+        const aud = Date.now();
+        const audStart = await recordAt('chat', 'server', 'live_srv', 'live', 5, 'aud_live_session', { now: aud, ip: '10.9.4.12', start: true });
+        assert.ok(!audStart.results[0].reason, `the audience live heartbeat is recorded (${audStart.results[0].reason})`);
+        await recordAt('chat', 'server', 'live_srv', 'live', 5, 'aud_live_session', { now: aud + 15000, ip: '10.9.4.12' });
+        const audSeen = async () => Promise.all(['content_view_actors', 'content_view_audience_actors'].map(async (t) => {
+            const r = await raw.prepare(`SELECT last_seen_ms, live_seconds FROM ${t} WHERE service = 'chat' AND kind = 'server' AND item_id = 'live_srv'`).get();
+            return [Number(r.last_seen_ms), Number(r.live_seconds)];
+        }));
+        assert.deepStrictEqual(await audSeen(), [[aud, 5], [aud, 5]], 'a stalled audience beat renews neither actor table');
+        await recordAt('chat', 'server', 'live_srv', 'live', 20, 'aud_live_session', { now: aud + 30000, ip: '10.9.4.12' });
+        assert.deepStrictEqual(await audSeen(), [[aud + 30000, 20], [aud + 30000, 20]], 'audience live progress renews both actor tables');
+    });
+
+    await check('initial-non-progress: a first live observation without playback or a start is not watching now and raises no peak', async () => {
+        const raw = db.getDb();
+        const liveNow = async (service, kind, id) => (await getAuthed(`/aggregate?scope=item&service=${service}&kind=${kind}&id=${id}&days=7&real=1&now=1`, SERVICE)).json.totals;
+        const t = Date.now() - 60000;   // every beat below lands in the past 90 s (a future beat is never watching now)
+        // 1. The very first live heartbeat at 0 s and no confirmed start: a row is born, but nobody is watching yet.
+        await recordAt('test', 'stream', 'inp_first', 'live', 0, 'inp_first_s', { now: t, ip: '10.9.5.1' });
+        let totals = await liveNow('test', 'stream', 'inp_first');
+        assert.strictEqual(totals.live_now, 0, 'no watching-now before real playback');
+        assert.strictEqual(totals.peak_concurrent, null, 'and no live peak before real playback');
+        const firstRow = await raw.prepare("SELECT live, last_seen_ms FROM content_view_actors WHERE service = 'test' AND kind = 'stream' AND item_id = 'inp_first'").get();
+        assert.deepStrictEqual([firstRow.live, firstRow.last_seen_ms], [false, null], 'the born row carries no live freshness');
+        // A repeat at 0 s is still no playback.
+        await recordAt('test', 'stream', 'inp_first', 'live', 0, 'inp_first_s', { now: t + 15000, ip: '10.9.5.1' });
+        totals = await liveNow('test', 'stream', 'inp_first');
+        assert.deepStrictEqual([totals.live_now, totals.peak_concurrent], [0, null], 'a non-progress repeat changes nothing');
+        // Real playback then counts at once, from its own time.
+        await recordAt('test', 'stream', 'inp_first', 'live', 5, 'inp_first_s', { now: t + 30000, ip: '10.9.5.1' });
+        totals = await liveNow('test', 'stream', 'inp_first');
+        assert.deepStrictEqual([totals.live_now, totals.peak_concurrent], [1, 1], 'the first progress makes the viewer watching now and the peak 1');
+
+        // 2. A fresh non-live row (a VOD watch) followed by a non-progress live beat must not turn into a live viewer.
+        await recordAt('test', 'stream', 'inp_watch', 'watch', 5, 'inp_watch_s', { now: t, ip: '10.9.5.2', start: true });
+        await recordAt('test', 'stream', 'inp_watch', 'live', 0, 'inp_watch_s', { now: t + 1000, ip: '10.9.5.2' });
+        totals = await liveNow('test', 'stream', 'inp_watch');
+        assert.deepStrictEqual([totals.live_now, totals.peak_concurrent], [0, null], 'a watch row is not made live by a non-progress beat');
+
+        // 3. A confirmed start is real playback even at 0 s.
+        await recordAt('test', 'stream', 'inp_start', 'live', 0, 'inp_start_s', { now: t, ip: '10.9.5.3', start: true });
+        totals = await liveNow('test', 'stream', 'inp_start');
+        assert.deepStrictEqual([totals.live_now, totals.peak_concurrent], [1, 1], 'a confirmed start counts');
+
+        // 4. Chat audience refs write both actor tables and the audience rollup: the same rule holds in each.
+        await recordAt('chat', 'server', 'inp_srv', 'live', 0, 'inp_srv_s', { now: t, ip: '10.9.5.4' });
+        for (const table of ['content_view_actors', 'content_view_audience_actors']) {
+            const r = await raw.prepare(`SELECT live, last_seen_ms FROM ${table} WHERE service = 'chat' AND kind = 'server' AND item_id = 'inp_srv'`).get();
+            assert.deepStrictEqual([r.live, r.last_seen_ms], [false, null], `${table}: no live freshness before real playback`);
+        }
+        for (const table of ['content_view_counts', 'content_view_audience_counts']) {
+            const r = await raw.prepare(`SELECT live_peak FROM ${table} WHERE service = 'chat' AND kind = 'server' AND item_id = 'inp_srv'`).get();
+            assert.strictEqual(r ? r.live_peak : null, null, `${table}: no live peak before real playback`);
+        }
     });
 
     await check('anonymous site live summary never names profile activity (stable, legacy or withdrawn)', async () => {

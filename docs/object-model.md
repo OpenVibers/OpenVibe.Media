@@ -181,6 +181,10 @@ To stop or pace the job: `MEDIA_OWNER_SUBJECT_SYNC=0` turns it off, `MEDIA_OWNER
 (10) sets the interval. There is no rollback command; PostgreSQL's point-in-time recovery (pgBackRest) is
 the safety net.
 
+Account export and deletion (`server/account-data.js`) do not wait for the job: an object that still names
+only `owner_app` + `owner_user_id` of a `SOURCE_SYSTEMS` tenant is the person's when Network maps that id to
+them, through the same resolver. A lookup that fails fails the export or deletion, so it is redelivered.
+
 ## Object API v2
 
 All routes live under `/api/v2/:app/objects`.
@@ -437,7 +441,7 @@ cheap and renders in a drill.
 - `jobs`: counts by status; failed jobs of the last 7 days by type and error code; the most recent failures with their error text.
 - `missing`: ready objects with no good copy; copies recorded missing or corrupt; copies by provider and state; quarantined VODs; the last verification run.
 - `projection`: rows with no object yet; objects whose owner subject is unresolved; whether upload reservations were seeded.
-- `tiering`: providers and policy; VODs and clips per provider; objects per canonical copy (native or projected); VODs eligible to offload; R2 decisions of the last 24 h and recent refusals and failures; the sweep's state in this process; and `native_objects`: the [object tiering](#tiering-of-native-objects)'s activation gate and policy, native objects in R2, how many are eligible to promote now, its decisions of the last 24 h (dry runs included) and the most recent ones, and its last sweep.
+- `tiering`: providers and policy; VODs and clips per provider; objects per canonical copy (native or projected); VODs eligible to offload; R2 decisions of the last 24 h and recent refusals and failures; the sweep's state in this process; and `native_objects`: the [object tiering](#tiering-of-native-objects)'s activation gate and policy, native objects in R2, how many are eligible to promote now, `oversize_blocked` (the native objects with the demand to promote on the daily counts but over `promoteMaxSizeMb`, the same rows the sweep's `oversize_blocked` count reads on the daily counts, counted apart so the eligible count never hides them: their count and bytes (`capped` at 100000 objects), how many need an `object.split` into parts under the bound, an `object.remux` first (length unknown: no declared length, or one that is not a finite positive number or numeric string of at most a year) or cannot be split under it (not video or audio, a sound's render, which neither job takes, or no whole-second segment cuts it into at most 1000 parts under the bound; a part is estimated at the object's average rate over the longest segment the split job cuts, and a shorter segment than the invariant plan's is taken when that one leaves a part over the bound), and per object the work and the latest split or remux job on record; it proposes and queues nothing), its decisions of the last 24 h (dry runs included), the same as `receipts_24h` (decided apart from applied, held apart from refused, and the moves waiting out a failed move's back-off) and the most recent ones, and its last sweep (with `held` and `skipped_backoff`).
 - `namespaces`: every namespace with quota and usage snapshot.
 
 ## Readiness
@@ -497,6 +501,20 @@ table for the v2 routes (`/:id/holds`) and the staff routes (`/api/v1/:app/admin
 or its row's `vod_id` when the clip has no object yet. One SQL rule (`database.js heldSql`) serves the
 triggers and `model.isHeld()`. `GET /:id/holds` on a clip lists the VOD's holds under `inherited_holds`.
 A hold on a clip does not hold its VOD.
+
+**A deleted account's held media goes after the hold.** Account deletion keeps a held object and counts it
+(`retained.held_media`), and its record (`account_data_events.outcome`) lists it under `held`, with the owner it was
+found by when that was not a Network id, and its tenant: an app-local owner (`app:<app>:user:<id>`, a sound's render
+from before Network ids were resolved) or the Live user id while it had none yet. Every hour (`eraseReleased` in
+`server/account-data.js`, the objects sweep) each listed object whose holds are all released is erased the way the
+deletion would have erased it, as long as it is still the person's: their Network id (which the owner-subject job may
+have filled in since), or that same owner in the same tenant. The row goes before the bytes, so a hold placed in
+between keeps both. A failed erase keeps the object listed for the next sweep. What goes is added up in
+`after_hold`. A deletion recorded before this has only the count, not which objects: its first sweep takes up every
+object of the subject still there, found the way a deletion finds them (Network asked about app-local owners; a failed
+lookup waits for the next sweep), erases the released ones and lists the ones still held, so the count is never spent
+on another object. The list also keeps the tenant's user id of an object whose Network id the owner-subject job filled
+in, so rolling that backfill back does not make it someone else's.
 
 While any hold applies:
 
@@ -916,7 +934,7 @@ Revision 1 sets nothing, so every key is its built-in default until a revision s
 | `promoteMinOriginMisses7d` | 0 | …and at least this many reads over the same 7 days that a copy other than R2 served (hot-cache misses, measured on `GET /o/:id` per object, UTC hour and origin provider in `media_object_origin_hourly`, kept 8 days; no address, hash, agent or session). 0 is off |
 | `promoteMinOriginUsd7d` | 0 | …and at least this measured origin cost in dollars over the 7 days, at list price (`media.cost_tiers`: reads × Class B price + bytes asked × egress price, no free allowance; B2 egress is $0 with `partnerEgressFree`; a local copy costs $0, so a local canonical object never passes). Bytes asked are the Range length, else the whole object (an upper bound for an aborted redirect); a read through the origin shield is a miss with 0 bytes. 0 is off. With either key above 0, each promotion decision records `inputs.origin_7d` (`misses`, `bytes`, `usd`) and the reason names both |
 | `promoteScoreByOriginCost` | false | Rank promotions by the measured origin cost instead of the viewer estimate. The value per dollar becomes the 7 days' measured origin dollars (the `promoteMinOriginUsd7d` figure) against what the R2 copy would cost, both over a month: the origin dollars the copy saves per dollar it costs. An object with no measured origin read, or a local copy ($0), scores 0 and goes last (ties by viewers, then reads). It only orders the candidates within each class budget; the thresholds still decide who may move. Each promotion decision records `inputs.value_basis` (`origin_7d`, else `unique_viewers_7d` or `reads_1h`) and `inputs.origin_7d`; demotion keeps the viewer score (an R2 copy has no origin reads to measure). A failed read of the counts fails the sweep, never scores 0 |
-| `promoteMinSizeMb` / `promoteMaxSizeMb` | 16 / 4096 | size bounds: a small object is cheap to serve locally; the upper bound caps the bytes one promotion hashes and reads back |
+| `promoteMinSizeMb` / `promoteMaxSizeMb` | 16 / 4096 | size bounds: a small object is cheap to serve locally; the upper bound caps the bytes one promotion hashes and reads back. An object in demand above it is never promoted: the operator views count it apart (`oversize_blocked`) with the split or remux it needs |
 | `maxPromotionsPerSweep` | 3 | promotions (and dry runs) per sweep (0-100) |
 | `demoteIdleDays` | 14 | no viewer for this many days, and in R2 at least that long: demote (1-30) |
 | `maxDemotionsPerSweep` | 10 | demotions per sweep (0-500) |
@@ -976,12 +994,35 @@ log shows what successive sweeps would move. An object whose move failed waits 6
 in `media_tier_decisions_24h{target="object",action,outcome}` on `/metrics` (VOD decisions are
 `target="vod"`) and shown in the [operator views](#operator-views).
 
+**Receipts.** The same rows are also read as receipts (`tiering.receipts24h`), so a held or backed-off move is
+never lost among refusals: per action, `decided` (a dry run: what the sweep would move), `applied` (a move made),
+`already`, `held` (refused because a hold froze placement, including a hold placed during the copy; the row's
+`error` is `held`, or for a hold during the copy logged by an earlier release, `changed during the copy` with a
+reason saying the object was put under a hold), `refused` (every other refusal) and `failed`. A sweep's refusal is logged once a day per kind,
+a hold's or any other, so a hold placed after another refusal that day is still logged and counted as held.
+`backoff` is now, not 24 hours: how many objects per action the sweep skips because a move of theirs failed within
+6 hours and is still open (a ready object not yet in R2, an R2 copy still on record; a deleted object or a move
+made since waits for nothing), and each one's `failed_at`, `retry_after` and error. The sweep's result also counts
+`held` (of its refusals) and `skipped_backoff`. No outcome or move changes. On `/metrics`, for every tenant:
+`media_tier_object_receipts_24h{action,receipt}` (the six receipts) and `media_tier_object_moves_waiting_retry{action}`
+(the back-off count), so an alert can watch held and waiting moves on their own. Every series is there from the
+start at 0; a read that fails leaves both out of the scrape (unknown, never 0), so alert on `absent()` as well.
+
+**Too big to promote.** Each sweep also counts the objects that pass the promotion's demand rules on the
+demand source it used (hourly Valkey reads, or the daily counts) but are over `promoteMaxSizeMb`, so no
+sweep ever ranks them: `oversize_blocked: { count, bytes, max_bytes, demand_source, capped }` in the
+sweep's result (sandbox tenants and objects already in R2 are left out). A count that could not be read is
+`count: null` with its `error`, never 0. `/metrics` shows the last sweep's count as
+`media_tier_oversize_blocked` (no series before the first sweep or after a failed count) beside
+`media_tier_object_sweep_last_run_timestamp_seconds`, so an alert can tell a still count from a stalled
+sweep. It only counts: nothing is moved, split or proposed.
+
 **Admin API** (`/api/v1/:app/admin/storage`, the app key, this app's objects only):
 
 | method | path | notes |
 |---|---|---|
-| GET | `/tiers/objects/policy` | `gate`, each threshold as `{ value, default, source }`, the rules in words, R2's status, `candidates` (what would be promoted now: `object_id`, `unique_viewers_7d`, `last_viewed_day`, `blocked_by` when something on record would refuse it; `?limit`), `decisions.last_24h` per action and outcome and the 20 most recent |
-| GET | `/tiers/objects/decisions` | `?object_id&action=promote\|demote&outcome=done\|already\|refused\|failed\|dry_run&limit (≤200)&before_id` → `{ decisions, next_before_id }`, newest first |
+| GET | `/tiers/objects/policy` | `gate`, each threshold as `{ value, default, source }`, the rules in words, R2's status, `candidates` (what would be promoted now: `object_id`, `unique_viewers_7d`, `last_viewed_day`, `blocked_by` when something on record would refuse it; `?limit`), `decisions.last_24h` per action and outcome, `decisions.receipts_24h` (see Receipts above) and the 20 most recent |
+| GET | `/tiers/objects/decisions` | `?object_id&action=promote\|demote&outcome=done\|already\|refused\|failed\|dry_run&receipt=decided\|applied\|already\|held\|refused\|failed&limit (≤200)&before_id` → `{ decisions, next_before_id }`, newest first; each decision carries its `receipt` (see Receipts above), and `receipt=held` lists only the refusals a hold made. An unknown receipt answers 400 |
 | GET / POST | `/config/media.object_tier`, `…/history`, `…/rollback` | the policy's revisions (`POST …/media.object_tier` `{ values: { active: true }, merge: true, reason }` turns the gate on) |
 
 **With the gate on and then off again,** placement freezes: promoted objects keep playing from R2, and a

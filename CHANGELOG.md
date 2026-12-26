@@ -2,6 +2,55 @@
 
 ## Unreleased
 
+- **Clips cut in recording time before the cap are capped once (2026-12-25, audit).** Before #890 a clip cut with
+  `recording_time=1` over a private multi-part recording was saved public. At the first boot of this release, every
+  clip in recording time that is more visible than its recording (its first part, the recording's own object and every
+  other part) is lowered to it, as an owner's `PUT` would: the row, its object and `media.object.visibility_changed`, and its share row
+  in one transaction, then a private one's pictures get new names. Once no clip failed, `media_settings`
+  `clips.recording_caps_swept` is set and later boots skip it, so a clip its owner opens again stays open; a clip whose
+  change failed is tried again at the next boot. The boot log says how many were capped. A recording made before #886
+  can have a later part made private on its own share sheet under a public first part and object; a clip across the
+  join plays that part, so a new clip in recording time is capped by every part as well (`recordings.visibilityOf`).
+- **An uploaded clip is never more visible than its VOD (2026-12-25, audit).** A clip uploaded as a file
+  (`POST /api/v1/:app/clips` with a `video` part) that names a `vod_id` is now capped by that VOD, like a clip cut
+  from it: a private VOD's clip is private and an unlisted one's at most unlisted, also when it asks for `public` or
+  for nothing. The VOD is read right before the clip is saved, so one made private during the remux counts. A
+  `vod_id` that names no VOD of this app, or someone else's private VOD for a call acting for a user, answers 404
+  `VOD not found` and keeps no row or file. Without a `vod_id` nothing changes. Clips stored before this keep their
+  visibility.
+- **A live frame only of a public recording (2026-12-24, audit).** `/live/:sel/frame.jpg` now serves a picture only
+  while the slot's newest in-progress recording is public (`is_public = 1` and visibility `public`; a row without a
+  visibility goes by `is_public`). A private or unlisted one answers like an idle slot: 404 and the offline card, as
+  the DVR route and the dev-data slot lookup already do. A recording made private while its frame is being cut, or
+  while a cut frame is still in the 5 s cache, gets no frame either, and a failed visibility check answers 503, never
+  the frame.
+- **Each user's identical file upload is their own (2026-12-24).** Two users of one app who uploaded the same bytes
+  under the same file name shared one file: the second got the first one's row back (`deduplicated: true`), could not
+  delete it, and lost it when the first user deleted theirs. A file uploaded for a user now has a tag of the app and
+  the user in its key (`<sha256[0:12]>-<owner tag>-<name>`), so each user gets their own row and `/f/<key>`; the same
+  user's repeat upload, also two at once, still answers `deduplicated: true` with their one file. A file stored before
+  this keeps its key and is found again by its own owner only; another owner's file under a key answers **409**, never
+  as the caller's.
+- **A slow frame strip can answer the frames it finished (2026-12-24, plan 326, off by default).** With
+  `MEDIA_FRAMES_STRIP_PENDING=1`, `GET /v1/frames/:id/strip` that runs out of its work budget answers `202` with
+  `Retry-After` instead of `503`. The body is still `media.frames-strip-result@1`: the finished frames as a `ready`
+  strip whose `to_ms` stops at the first sample not built yet, or a status-only `pending` strip when none finished
+  or the strip was still queued. The cold rebuild now stops a little before the deadline, so there is time to
+  recheck access, source and recording state before answering; access lost meanwhile is still 404. A retry reuses
+  the finished frames. Failed work stays 503, and the MCP strip tool is unchanged.
+- **No black card when the video has a picture (2026-12-24, the owner: clip 604 on openvibe.live/clips was pure
+  black, while 16.6–18.4 s of it showed the scene).** When the frame the picture job picks is nearly black (mean under
+  about 2 %), it now tries 16 moments spread over the item's whole length (a virtual clip's own window in its VOD) and
+  keeps the brightest. A clip took one frame at 0.5 s before, so it never tried another. A video black all the way keeps
+  its frame and is marked `picture_dark: true` in the VOD and clip answers (migration `0054`; older rows read false). A
+  dark night scene is not searched or marked, and a recording still live is never searched. A one-time pass
+  (`MEDIA_THUMBNAIL_DARK_REDO`, off by default) redoes the black pictures of the last 30 days, one job at a time, each
+  item once, then stops. A made picture is written only while the row still names the picture it replaces, so one the
+  owner uploads during the search, or before a queued redo runs, stays; and `picture_dark` is said only while the
+  picture is still the judged black frame (a picture the previous release writes does not clear the mark). Among the first seek points the brightest frame that
+  decoded is kept, not the first (a night frame at 6 s of a black 24 s VOD was dropped for the black 3 s one); the redo
+  is not done while another job has one of its items (that job may fail); and a jobs API call that names the item by
+  `params` alone is checked against the item's own object, so a user cannot replace another user's card.
 - **What is read from the paid store, by purpose (2026-12-23).** B2's daily download cap was reached on 12-23 and
   nobody could say from what: only reads through the shield were logged. Media now counts every read it makes of B2
   itself, by the bytes that came through the read's stream as they arrive, per UTC day and purpose

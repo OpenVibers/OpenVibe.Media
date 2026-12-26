@@ -27,7 +27,8 @@
  *                           threshold with its source, the rules, this app's promotion candidates (and what
  *                           would refuse each), and its decisions (media_object_tier_decisions) with 24-hour counts
  * GET    /tiers/objects/decisions  this app's native object decisions, newest first
- *                           (?object_id&action&outcome=done|already|refused|failed|dry_run&limit≤200&before_id)
+ *                           (?object_id&action&outcome=done|already|refused|failed|dry_run
+ *                           &receipt=decided|applied|already|held|refused|failed&limit≤200&before_id)
  * GET    /config…          the revisioned policies media.storage_tier and media.object_tier (openvibe-shared/config)
  * GET    /holds            this app's retention holds, newest first (?all=1 includes released;
  *                           ?object_id|vod_id|clip_id; ?limit≤200&before_id)
@@ -250,7 +251,8 @@ router.delete('/vods/bulk', async (req, res) => {
                 // Delete media everywhere (local + B2 + R2) + sidecars/master
                 if (vod.file_path) {
                     freed += vod.file_size || 0;
-                    await vodStorage.deleteVodObjects(vod);
+                    // What happened to each stored copy, as the single delete reports it (DELETE /vods/:id `deletion`).
+                    result.deletion = await vodStorage.deleteVodObjects(vod);
                     tools.cleanupSeekableFile(vod.file_path);
                     try { if (vod.master_file_path && fs.existsSync(vod.master_file_path)) fs.unlinkSync(vod.master_file_path); } catch { /* */ }
                 }
@@ -446,7 +448,7 @@ router.get('/tiers/objects/policy', async (req, res) => {
             rules: policy.describe(settings),
             provider: { r2: { configured: vodStorage.providerConfigured('r2'), available: vodStorage.providerAvailable('r2') } },
             candidates: await objectTiers().candidates({ appId: req.appId, limit: req.query.limit, settings }),
-            decisions: { last_24h: await objectTiers().counts24h(req.appId), recent: (await objectTiers().listDecisions({ appId: req.appId, limit: 20 })).decisions },
+            decisions: { last_24h: await objectTiers().counts24h(req.appId), receipts_24h: await objectTiers().receipts24h({ appId: req.appId }), recent: (await objectTiers().listDecisions({ appId: req.appId, limit: 20 })).decisions },
             note: 'Read-only. The policy (media.object_tier) changes through /config/media.object_tier; candidates and decisions are this app\'s only.',
         });
     } catch (err) {
@@ -460,8 +462,9 @@ router.get('/tiers/objects/decisions', async (req, res) => {
         const q = req.query;
         if (q.action && !['promote', 'demote'].includes(String(q.action))) return res.status(400).json({ error: 'action must be promote or demote' });
         if (q.outcome && !objectTiers().OUTCOMES.includes(String(q.outcome))) return res.status(400).json({ error: `outcome must be one of ${objectTiers().OUTCOMES.join(', ')}` });
+        if (q.receipt && !objectTiers().RECEIPTS.includes(String(q.receipt))) return res.status(400).json({ error: `receipt must be one of ${objectTiers().RECEIPTS.join(', ')}` });
         res.json(await objectTiers().listDecisions({ appId: req.appId, objectId: q.object_id ? String(q.object_id) : null, action: q.action ? String(q.action) : null,
-            outcome: q.outcome ? String(q.outcome) : null, beforeId: q.before_id != null ? parseInt(q.before_id, 10) || 0 : null, limit: q.limit }));
+            outcome: q.outcome ? String(q.outcome) : null, receipt: q.receipt ? String(q.receipt) : null, beforeId: q.before_id != null ? parseInt(q.before_id, 10) || 0 : null, limit: q.limit }));
     } catch (err) {
         console.error('[Admin] Object tier decisions error:', err.message);
         res.status(500).json({ error: 'Failed to list object tier decisions' });
