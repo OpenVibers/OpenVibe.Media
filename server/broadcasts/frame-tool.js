@@ -1,6 +1,6 @@
 'use strict';
 
-const { normalizeFormat } = require('../frames/service');
+const { normalizeFormat, frameShape } = require('../frames/service');
 
 const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 const MAX_SAFE = 9007199254740991;
@@ -99,14 +99,43 @@ function formatOf(args) {
     return normalized;
 }
 
+const fraction = { type: 'number', minimum: 0, maximum: 1 };
+const cropSchema = {
+    type: 'object', additionalProperties: false, required: ['x', 'y', 'w', 'h'],
+    description: 'A part of the picture as fractions from 0 to 1 (at most 4 decimals): left, top, width, height.',
+    properties: { x: fraction, y: fraction, w: fraction, h: fraction },
+};
+
 const atSchema = {
     type: 'object', additionalProperties: false, required: ['object_id', 'at_ms'],
     properties: {
         object_id: { type: 'string', pattern: OBJECT.source },
         at_ms: { type: 'integer', minimum: 0, maximum: MAX_SAFE },
         format: { type: 'string', pattern: '^(webp|jpe?g|avif)$' },
+        crop: cropSchema,
+        width: { type: 'integer', minimum: 160, maximum: 640 },
     },
 };
+
+const batchSchema = {
+    type: 'object', additionalProperties: false, required: ['object_id', 'times_ms'],
+    properties: {
+        object_id: { type: 'string', pattern: OBJECT.source },
+        times_ms: { type: 'array', minItems: 1, maxItems: 60, items: { type: 'integer', minimum: 0, maximum: MAX_SAFE } },
+        format: { type: 'string', pattern: '^(webp|jpe?g|avif)$' },
+        crop: cropSchema,
+        width: { type: 'integer', minimum: 160, maximum: 1920 },
+    },
+};
+
+function shapeOf(args, maxWidth) {
+    if (args.width !== undefined && (!Number.isInteger(args.width) || args.width > maxWidth)) throw invalid(`width must be an integer from 160 to ${maxWidth}`);
+    try { frameShape({ crop: args.crop, width: args.width }); } catch { throw invalid('crop or width is invalid'); }
+    const shape = {};
+    if (args.crop !== undefined) shape.crop = args.crop;
+    if (args.width !== undefined) shape.width = args.width;
+    return shape;
+}
 
 const stripSchema = {
     type: 'object', additionalProperties: false, required: ['object_id', 'from_ms', 'to_ms'],
@@ -136,6 +165,7 @@ function createFrameTools({ frames, reads, objects } = {}) {
         const objectId = objectIdOf(args);
         if (!Number.isSafeInteger(args.at_ms) || args.at_ms < 0) throw invalid('at_ms must be a nonnegative safe integer');
         const format = formatOf(args);
+        const shape = shapeOf(args, 640);
         if (!frames || typeof frames.frameAt !== 'function') {
             const err = new Error('Frame data is unavailable'); err.status = 503; err.mcpMessage = err.message; throw err;
         }
@@ -143,7 +173,7 @@ function createFrameTools({ frames, reads, objects } = {}) {
         const principal = { type: 'user', subject: context.actor, key: context.actor, staff: false };
         let out;
         try {
-            out = await frames.frameAt(objectId, args.at_ms, principal, { format });
+            out = await frames.frameAt(objectId, args.at_ms, principal, { format, ...shape });
             if (out && out.active) throw activeError();
             await requireObjectOwner(reads, objects, context, objectId);
         } catch (err) {
@@ -217,9 +247,35 @@ function createFrameTools({ frames, reads, objects } = {}) {
         return out;
     }
 
+    async function runBatch(args, context = {}) {
+        if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalid('Expected tool arguments');
+        const objectId = objectIdOf(args);
+        if (!Array.isArray(args.times_ms) || args.times_ms.length < 1 || args.times_ms.length > 60
+            || !args.times_ms.every((t) => Number.isSafeInteger(t) && t >= 0)) throw invalid('times_ms must be 1 to 60 nonnegative safe integers');
+        const format = formatOf(args);
+        const shape = shapeOf(args, 1920);
+        if (!frames || typeof frames.frameBatch !== 'function') {
+            const err = new Error('Frame data is unavailable'); err.status = 503; err.mcpMessage = err.message; throw err;
+        }
+        await requireObjectOwner(reads, objects, context, objectId);
+        const principal = { type: 'user', subject: context.actor, key: context.actor, staff: false };
+        const request = { times_ms: args.times_ms, format, ...shape };
+        let out;
+        try {
+            out = await frames.frameBatch(objectId, request, principal);
+            if (out && out.active) throw activeError();
+            await requireObjectOwner(reads, objects, context, objectId);
+        } catch (err) {
+            if (out && typeof out.release === 'function') { try { out.release(); } catch { /* best effort */ } }
+            if (err && err.status && err.mcpMessage) throw err;
+            throw frameError(err);
+        }
+        return out;
+    }
+
     return [
         { name: 'media.frame.at',
-            description: 'Rebuild the frame on screen in one of your completed broadcasts at one elapsed millisecond, with current access and source-generation checks.',
+            description: 'Rebuild the frame on screen in one of your completed broadcasts at one elapsed millisecond, optionally cropped and at most 640 px, with current access and source-generation checks.',
             inputSchema: atSchema, annotations, run: runAt },
         { name: 'media.frame.strip',
             description: 'Return a deterministic thinned strip of rebuilt frames for one elapsed window (at most four hours, 1–60 frames) of one of your completed broadcasts.',
@@ -227,7 +283,10 @@ function createFrameTools({ frames, reads, objects } = {}) {
         { name: 'media.frame.search',
             description: 'Search the retained timeline-marker evidence of one of your completed broadcasts in an elapsed window and return rebuilt frames at matching markers, paged with a cursor.',
             inputSchema: searchSchema, annotations, run: runSearch },
+        { name: 'media.frame.batch',
+            description: 'Rebuild up to 60 frames at chosen elapsed milliseconds of one of your completed broadcasts, with one optional crop and width (up to 1920 px, never upscaled).',
+            inputSchema: batchSchema, annotations, run: runBatch },
     ];
 }
 
-module.exports = { createFrameTools, atSchema, stripSchema, searchSchema };
+module.exports = { createFrameTools, atSchema, stripSchema, searchSchema, batchSchema };
