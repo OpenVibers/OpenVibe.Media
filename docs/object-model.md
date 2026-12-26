@@ -434,6 +434,7 @@ recomputes. The same report is in the admin routes for an app's own server (app 
 | GET | `/api/v2/me/ops`, `/me/ops` | `?app` narrows it to one tenant; `?limit` (≤200, 50) per list |
 | POST | `/api/v2/me/ops/recompute`, `/me/ops/recompute` | refresh every namespace's usage snapshot (or one tenant's) from the rows. With the cookie only from this site's own pages (`Sec-Fetch-Site: same-origin`, else `Origin`); the page form redirects back (303) |
 | GET / POST | `/api/v1/:app/admin/storage/ops`, `/ops/recompute` | the app key, not acting for a user |
+| GET | `/api/v2/me/ops/object`, `/api/v1/:app/admin/storage/ops/object` | one object's stored derivatives: `?object_id` (med_ id or legacy ref), `vod_id` or `clip_id`; `?app` narrows the staff route to one tenant |
 
 The report (`server/me/ops.js`) reads the database only: no provider, file or directory, so it stays
 cheap and renders in a drill.
@@ -443,6 +444,18 @@ cheap and renders in a drill.
 - `projection`: rows with no object yet; objects whose owner subject is unresolved; whether upload reservations were seeded.
 - `tiering`: providers and policy; VODs and clips per provider; objects per canonical copy (native or projected); VODs eligible to offload; `offload`: the VOD sweep's offload mode (`off` | `paused` while the B2 check fails | `failed` with the failure's `at` when the latest pass threw after the last one that finished | from the last pass `usual` | `pressure` | `critical`, and `host`: `sooner` | `wait` when the sweep records the host's headroom answer; null before the first pass of the process) and the uploads it left `waiting` (`back_off` after a failed upload, `rebuild` for seeking first, `host` for the host's headroom, `total`; a count the pass did not record is null, never 0); R2 decisions of the last 24 h and recent refusals and failures; the sweep's state in this process; and `native_objects`: the [object tiering](#tiering-of-native-objects)'s activation gate and policy, native objects in R2, how many are eligible to promote now, `oversize_blocked` (the native objects with the demand to promote on the daily counts but over `promoteMaxSizeMb`, the same rows the sweep's `oversize_blocked` count reads on the daily counts, counted apart so the eligible count never hides them: their count and bytes (`capped` at 100000 objects), how many need an `object.split` into parts under the bound, an `object.remux` first (length unknown: no declared length, or one that is not a finite positive number or numeric string of at most a year) or cannot be split under it (not video or audio, a sound's render, which neither job takes, or no whole-second segment cuts it into at most 1000 parts under the bound; a part is estimated at the object's average rate over the longest segment the split job cuts, and a shorter segment than the invariant plan's is taken when that one leaves a part over the bound), and per object the work and the latest split or remux job on record; it proposes and queues nothing), its decisions of the last 24 h (dry runs included), the same as `receipts_24h` (decided apart from applied, held apart from refused, and the recent failed moves still in their back-off) and the most recent ones, and its last sweep (with `held` and `skipped_backoff`).
 - `namespaces`: every namespace with quota and usage snapshot.
+
+The object report (`server/objects/derivative-state.js`) answers what one recording or clip really has stored, because a
+valid tier policy and an empty orphan list say nothing about it. It reads the rows and stats files on this disk; it
+writes, queues and repairs nothing and calls no provider:
+
+- `thumbnail`, `preview` (`mp4`, `webm`): `present`, `absent` (the URL's file is gone), `unknown` (a read failed: not
+  proof it is gone), `none` (no URL), or for the preview `not_expected` (private, audio only, under 1.5 s).
+- `cmaf`: the source timeline: `none`, `no_init`, `files_missing` (a local-only segment's file is gone), `unknown`,
+  `short` (the last segment ends more than 10 s, or 2% when that is longer, before the item's duration), `local_only`, or `durable` (every row
+  confirmed by its provider). Up to 2000 local files are checked. A materialized clip's own rows are judged the same
+  way; a virtual clip or recording with no rows of its own is `not_applicable` (it plays from its source).
+- `bytes`: the object's own [readiness](#readiness), reported apart; `stored` sums up the three derivatives.
 
 ## Readiness
 
@@ -931,6 +944,8 @@ Revision 1 sets nothing, so every key is its built-in default until a revision s
 | `promoteMinUniqueViewers7d` | 500 | unique viewers over the last 7 UTC days to promote (1 to 10⁹) |
 | `promoteRecentAccessDays` | 3 | …and viewed within this many days, today included (1-30) |
 | `promoteMinDaysViewed` | 1 | …and viewed on at least this many distinct UTC days of those 7 (1-7): days with at least one viewer, from today − 6 through today (a zero count or a row dated after the sweep's day is not a viewed day). Sustained demand: above 1, a one-day burst (a single referrer spike, say) never promotes alone, and with Valkey demand an hour of reads promotes only when the daily counts show these days too. 1 adds nothing to the other thresholds. Each promotion decision records `inputs.days_viewed_7d`, the same counts the sweep chose it on |
+| `promoteMinOriginMisses7d` | 0 | …and at least this many reads over the same 7 days that a copy other than R2 served (hot-cache misses, measured on `GET /o/:id` per object, UTC hour and origin provider in `media_object_origin_hourly`, kept 8 days; no address, hash, agent or session). 0 is off |
+| `promoteMinOriginUsd7d` | 0 | …and at least this measured origin cost in dollars over the 7 days, at list price (`media.cost_tiers`: reads × Class B price + bytes asked × egress price, no free allowance; B2 egress is $0 with `partnerEgressFree`; a local copy costs $0, so a local canonical object never passes). Bytes asked are the Range length, else the whole object (an upper bound for an aborted redirect); a read through the origin shield is a miss with 0 bytes. 0 is off. With either key above 0, each promotion decision records `inputs.origin_7d` (`misses`, `bytes`, `usd`) and the reason names both |
 | `promoteMinSizeMb` / `promoteMaxSizeMb` | 16 / 4096 | size bounds: a small object is cheap to serve locally; the upper bound caps the bytes one promotion hashes and reads back. An object in demand above it is never promoted: the operator views count it apart (`oversize_blocked`) with the split or remux it needs |
 | `maxPromotionsPerSweep` | 3 | promotions (and dry runs) per sweep (0-100) |
 | `demoteIdleDays` | 14 | no viewer for this many days, and in R2 at least that long: demote (1-30) |
@@ -1058,7 +1073,7 @@ deleted object's R2 copy stays (so its purge waits) until the gate is on again.
 | `MEDIA_DURATION_RECONCILE_APPLY` / `_BATCH` | off / 25 | scheduled runs repair (`1`) or only report; VODs per scheduled run |
 | `MEDIA_JOBS_HEAVY_WHILE_RECORDING` | off | `1` lets split/remux run while a recording is being written |
 | `MEDIA_JOBS_HEAVY_MAX_WAIT_MIN` | 60 | while a recording runs, a heavy job waits at most this long, then runs alone (`0` = until no recording runs) |
-| `MEDIA_HEADROOM_CMD` / `_CACHE_S` | empty / 60 | a command (e.g. `ovhost headroom --json`) asked at most once per `_CACHE_S` before batch work: while its `batch` answer is `defer` (or it gives none) the heavy lane claims nothing and the tiering sweep promotes nothing; light, finalize, clips and playback never wait. Empty = never asked |
+| `MEDIA_HEADROOM_CMD` / `_CACHE_S` | empty / 60 | a command (e.g. `ovhost headroom --json`) asked at most once per `_CACHE_S` before batch work: while its `batch` answer is `defer` (or it gives none) the heavy lane claims nothing, the tiering sweep promotes nothing, and the VOD sweep's routine B2 offloads, its R2 promotions and the rebuild for seeking before a move wait (its disk-pressure drain never does, and uploads a fragmented file as it is); the answer is asked again before each move and promotion, so a defer that comes mid-pass holds the rest; its `storage` answer `offload` moves finished recordings to B2 after `criticalMinAgeHours` (2 h) instead of a day, whatever their views. Light, finalize, clips and playback never wait. Empty = never asked |
 | `MEDIA_JOBS_LEASE_S` | 120 | running-job lease (renewed by the heartbeat) |
 | `MEDIA_INVARIANT_SCAN_HOURS` | 24 | the size-invariant validator's schedule per tenant (`0` = on demand only) |
 | `MEDIA_JOBS_RETENTION_DAYS` | 30 | finished thumbnail jobs are pruned after this |
