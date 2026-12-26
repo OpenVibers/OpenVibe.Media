@@ -120,7 +120,8 @@ server/
                          change's transaction; payload queue.jobEvent: ids, state, ISO times,
                          has_result, never params/result/error text/creator), worker (light/heavy lanes, leases, retries,
                          cancellation), routes (/api/v2/:app/jobs), types: thumbnail.regenerate,
-                         invariant.scan (proposes split/remux), object.split, object.remux, object.waveform, object.sprite,
+                         invariant.scan (proposes split/remux), tiering.oversize.scan (proposes split/remux for objects
+                         in demand over promoteMaxSizeMb; operator-run), object.split, object.remux, object.waveform, object.sprite,
                          object.cmaf (CMAF/HLS segments of a finished video into media_timeline; MEDIA_HLS_ENABLED),
                          object.pack (durable segments packed into ~60 s chunk objects; MEDIA_HLS_ENABLED),
                          rendition.create (an on-demand 720p H.264/AAC rendition of a media object into media_timeline;
