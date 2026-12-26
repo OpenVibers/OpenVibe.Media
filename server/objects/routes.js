@@ -1322,6 +1322,8 @@ publicRouter.get('/:id/:rendition/:name', hlsRoute(async (req, res, h) => {
     const rendition = String(req.params.rendition || '');
     const name = String(req.params.name || '');
     if (!RENDITION_NAME.test(rendition) || rendition === timeline.SOURCE) return res.status(404).json({ error: 'Not found' });
+    // As its playlist: an unapproved or withdrawn rung's stored init/segments are not served by their predictable names.
+    if (!await require('./rendition-grants').grantOf(h.obj.id, rendition)) return res.status(404).json({ error: 'Not found' });
     const row = SEGMENT_NAME.test(name) ? await timeline.byName(h.obj.id, rendition, name) : null;
     if (!row) return res.status(404).json({ error: 'Not found' });
     return sendSegmentRow(req, res, h, row, rendition);

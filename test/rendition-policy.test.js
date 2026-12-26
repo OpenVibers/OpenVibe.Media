@@ -49,13 +49,19 @@ const http = require('http');
     };
     const master = async (id) => { const r = await fetch(`${api}/o/${id}/master.m3u8`); return { status: r.status, text: await r.text() }; };
     const rendJobs = async (id) => db.all("SELECT * FROM media_jobs WHERE job_type = 'rendition.create' AND object_id = ? ORDER BY created_at, id", [id]);
+    // Each row names a real local file, so a segment the route may serve answers 200 with its bytes.
     const rows = async (id, rendition, n) => {
         for (let seq = 0; seq <= n; seq++) {
-            await db.run(`INSERT INTO media_timeline (object_id, rendition, seq, name, start_ms, end_ms, key, byte_length, sha256)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [id, rendition, seq, seq ? `00000${seq}.m4s` : 'init.mp4', seq ? (seq - 1) * 2000 : 0, seq * 2000,
-                `${id}/${rendition}/${seq}`, seq ? 100000 : 900, `${rendition}${seq}`.padEnd(64, '0')]);
+            const name = seq ? `00000${seq}.m4s` : 'init.mp4';
+            const local = path.join(dir(`segs/${id}/${rendition}`), name);
+            fs.writeFileSync(local, `${id}/${rendition}/${name}`);
+            await db.run(`INSERT INTO media_timeline (object_id, rendition, seq, name, start_ms, end_ms, key, byte_length, sha256, local_path)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [id, rendition, seq, name, seq ? (seq - 1) * 2000 : 0, seq * 2000,
+                `${id}/${rendition}/${seq}`, seq ? 100000 : 900, `${rendition}${seq}`.padEnd(64, '0'), local]);
         }
     };
+    // The rung's init and a media segment, fetched by their predictable names: [status, status].
+    const segs = async (id, rendition = '720p') => Promise.all(['init.mp4', '000001.m4s'].map(async (n) => (await fetch(`${api}/o/${id}/${rendition}/${n}`)).status));
     // A ready 1080p video with a 6 s source timeline.
     const video = async (extraRows = null) => {
         const id = await model.createObject({ app_id: 'live', owner_user_id: 5, visibility: 'public', lifecycle_status: 'ready', kind: 'file', mime_type: 'video/mp4', size_bytes: 50000000,
@@ -72,11 +78,13 @@ const http = require('http');
     assert.strictEqual(m0.status, 200);
     assert.ok(m0.text.includes('source/index.m3u8') && !m0.text.includes('720p'), m0.text);
     assert.strictEqual((await fetch(`${api}/o/${old}/720p/index.m3u8`)).status, 404, 'an unapproved rung is not offered by its own URL');
+    assert.deepStrictEqual(await segs(old), [404, 404], 'nor are its stored init and segments served by their names');
+    assert.deepStrictEqual(await segs(old, 'source'), [200, 200], 'while the source segments play');
     assert.strictEqual((await rendJobs(old)).length, 0, 'neither the download nor the master path queued a job');
     const posted = await call('POST', '/api/v2/live/jobs', { body: { type: 'rendition.create', object_id: old, params: { rendition: '720p' } } });
     assert.deepStrictEqual([posted.status, posted.body && posted.body.code], [409, 'media.rendition.not_approved'], JSON.stringify(posted.body));
     assert.strictEqual((await rendJobs(old)).length, 0, 'a posted job is refused too');
-    console.log('✅ no approval: no job (lazy or posted), no playlist entry, and the stored 720p rows are not served');
+    console.log('✅ no approval: no job (lazy or posted), no playlist entry, and the stored 720p init/segments are not served');
 
     // ── The estimate comes first, and approval must name it ──
     const v = await video();
@@ -130,15 +138,19 @@ const http = require('http');
     const mr = await master(v);
     assert.ok(mr.text.includes('source/index.m3u8') && mr.text.includes('720p/index.m3u8'), mr.text);
     assert.strictEqual((await fetch(`${api}/o/${v}/720p/index.m3u8`)).status, 200);
+    assert.deepStrictEqual(await segs(v), [200, 200], 'approved: its init and segments are served');
+    assert.strictEqual(await (await fetch(`${api}/o/${v}/720p/000001.m4s`)).text(), `${v}/720p/000001.m4s`, 'with the stored bytes');
     const sr = (await call('GET', `/api/v1/live/admin/storage/renditions/${v}`)).body.renditions[0];
     assert.deepStrictEqual([sr.readiness, sr.actual.segments, sr.actual.storage_bytes], ['ready', 3, 300000]);
-    console.log('✅ an approved rung that exists is listed, with its actual storage');
+    console.log('✅ an approved rung that exists is listed and its segments served, with its actual storage');
 
     // ── Withdrawn: unlisted at once, rows and source kept; its queued job is refused when it runs ──
     const w = await call('DELETE', `/api/v1/live/admin/storage/renditions/${v}/720p`);
     assert.deepStrictEqual([w.status, w.body.withdrawn, w.body.renditions[0].readiness, w.body.renditions[0].stored_bytes], [200, true, 'off', 300000]);
     assert.ok(!(await master(v)).text.includes('720p'), 'withdrawn: not listed');
     assert.strictEqual((await fetch(`${api}/o/${v}/720p/index.m3u8`)).status, 404);
+    assert.deepStrictEqual(await segs(v), [404, 404], 'withdrawn: its kept init and segments are no longer served');
+    assert.strictEqual((await db.all("SELECT * FROM media_timeline WHERE object_id = ? AND rendition = '720p'", [v])).length, 4, 'the 720p rows are kept');
     assert.strictEqual((await db.all("SELECT * FROM media_timeline WHERE object_id = ? AND rendition = 'source'", [v])).length, 4, 'the source is untouched');
 
     const q = await video();
@@ -155,7 +167,7 @@ const http = require('http');
     assert.strictEqual(jobs.length, 2, 'the new approval queued a new job');
     assert.notStrictEqual(jobs[1].idempotency_key, jobs[0].idempotency_key);
     assert.strictEqual(jobs[1].status, 'queued');
-    console.log('✅ withdrawing unlists at once, keeps rows and source, stops the queued job; a new approval gets a new job');
+    console.log('✅ withdrawing unlists and stops serving its segments at once, keeps rows and source, stops the queued job; a new approval gets a new job');
 
     // ── The approval lookup fails while the job runs: the job is retried, not failed for good as "not approved" ──
     // (its idempotency key would otherwise answer every later play request with that failed job until re-approval)
@@ -187,6 +199,20 @@ const http = require('http');
         assert.strictEqual((await rendJobs(unmade)).length, 0);
     } finally { db.all = realAll; }
     console.log('✅ an approval lookup that fails is read as "not approved": source only, nothing queued');
+    // The single-row lookup of the playlist and segment routes fails: not approved, 404, while the source plays.
+    {
+        const granted = await video('720p');
+        await db.run("INSERT INTO media_rendition_grants (app_id, object_id, rendition, grant_id, estimate, granted_by) VALUES ('live', ?, '720p', 'g', '{}', 'a')", [granted]);
+        assert.deepStrictEqual(await segs(granted), [200, 200], 'approved: served');
+        const realGet = db.get;
+        db.get = async (sql, params) => (/media_rendition_grants/.test(sql) ? Promise.reject(new Error('lookup down')) : realGet(sql, params));
+        try {
+            assert.deepStrictEqual(await segs(granted), [404, 404], 'an unreadable approval serves no rung segment');
+            assert.strictEqual((await fetch(`${api}/o/${granted}/720p/index.m3u8`)).status, 404, 'nor its playlist');
+            assert.deepStrictEqual(await segs(granted, 'source'), [200, 200], 'the source still plays');
+        } finally { db.get = realGet; }
+    }
+    console.log('✅ an approval lookup that fails serves no rung playlist or segment; the source plays');
 
     server.close();
     fs.rmSync(tmp, { recursive: true, force: true });

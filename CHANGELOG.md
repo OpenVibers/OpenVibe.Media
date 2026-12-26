@@ -138,10 +138,10 @@
   `GET /api/v1/:app/admin/storage/renditions/:objectId` (the CPU seconds and storage bytes the rung would cost, and
   its readiness) and approves it with `PUT …/:objectId/720p { estimate_id, approved_by }`. A creator acting through
   the app cannot approve, and neither can a play request or analytics. Without an approval no job is queued or run,
-  the master playlist lists only the source, and the rung's own playlist URL is 404. 720p rows made before this
-  change stay stored but unlisted until someone approves them. A failed rung leaves the source playing. `DELETE`
-  withdraws an approval: the rung leaves the playlist at once, a queued job is refused when it runs, and the source
-  and stored rows stay. Migration `0061_rendition_grants`.
+  the master playlist lists only the source, and the rung's own playlist, init and segment URLs are 404. 720p rows
+  made before this change stay stored but unlisted and unserved until someone approves them. A failed rung leaves the
+  source playing. `DELETE` withdraws an approval: the rung leaves the playlist and its segments stop being served at
+  once, a queued job is refused when it runs, and the source and stored rows stay. Migration `0061_rendition_grants`.
 
 - **An enrichment backfill that puts live and new videos first (2026-12-23, off).** `MEDIA_ENRICH_BACKFILL_MIN`
   (default `0`, never) runs `server/jobs/enrich-backfill.js`: it queues seek sprites (`object.sprite`) for ready videos

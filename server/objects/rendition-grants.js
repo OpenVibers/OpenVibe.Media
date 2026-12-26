@@ -7,7 +7,8 @@
  * is refused. Without an approval row (media_rendition_grants) the rung is off for that object everywhere:
  *   - timeline-queue.queueRendition (the lazy path of /o/:id/master.m3u8 and download?format=json) queues no job,
  *   - jobs/rendition.js refuses the job when it is posted, when it runs, and in the transaction that publishes its rows,
- *   - objects/hls.js renditionsFor leaves it out of the master playlist, and /o/:id/<rung>/index.m3u8 is 404.
+ *   - objects/hls.js renditionsFor leaves it out of the master playlist, and /o/:id/<rung>/index.m3u8 and its init and
+ *     segments (/o/:id/<rung>/<name>) are 404.
  * A lookup that fails counts as "not approved" for listing and queueing; inside the job it throws (grantNow), so the job
  * is retried rather than refused for good. Withdrawing an approval keeps the stored rows (cleanup is a separate
  * decision) and never touches the source. Analytics or a play request never approve anything.

@@ -529,7 +529,13 @@ const { spawn, spawnSync } = require('child_process');
         // ── F4 slice 1: the master playlist lists a rendition only once its rows exist and it is approved, and serves it then ──
         {
             const two = await model.createObject({ app_id: 'live', owner_user_id: 5, visibility: 'public', lifecycle_status: 'ready', kind: 'file', mime_type: 'video/mp4', size_bytes: 1, metadata: { duration_seconds: 3 } });
-            const rrow = (rendition, seq, start, end, len) => ({ ...row(seq, start, end, len), key: `${two}/${rendition}/${timeline.segmentName(seq)}` });
+            // Each 720p row names a real local file, so a segment the route may serve answers 200 with its bytes.
+            const rrow = (rendition, seq, start, end, len) => {
+                const local = path.join(dir(`rungs/${two}/${rendition}`), timeline.segmentName(seq));
+                fs.writeFileSync(local, `${rendition}-${seq}`);
+                return { ...row(seq, start, end, len), key: `${two}/${rendition}/${timeline.segmentName(seq)}`, local_path: local };
+            };
+            const rungSegs = async () => [(await get(`/o/${two}/720p/init.mp4`)).status, (await get(`/o/${two}/720p/000001.m4s`)).status];
             await timeline.replace(two, 'source', [row(0, 0, 0, 500), row(1, 0, 3000, 30000)]);
             config.hls.renditions = false;   // off: no lazy enqueue while the negative case is asserted
             assert.ok(!(await get(`/o/${two}/master.m3u8`)).buf.toString().includes('720p/index.m3u8'), 'no 720p rows: source only');
@@ -539,6 +545,7 @@ const { spawn, spawnSync } = require('child_process');
             // Rows alone are not enough: a rung is offered only once an administrator approved it for this object.
             assert.ok(!(await get(`/o/${two}/master.m3u8`)).buf.toString().includes('720p/index.m3u8'), 'unapproved 720p rows: source only');
             assert.strictEqual((await get(`/o/${two}/720p/index.m3u8`)).status, 404, 'and the unapproved rung playlist is 404');
+            assert.deepStrictEqual(await rungSegs(), [404, 404], 'and its init and segments are not served by their names');
             const grants = require('../server/objects/rendition-grants');
             const est = await grants.estimate(await model.getObject(two), '720p');
             assert.strictEqual((await grants.approve(await model.getObject(two), '720p', { estimateId: est.estimate_id, by: 'test' })).created, true, 'approved after reading its estimate');
@@ -549,6 +556,10 @@ const { spawn, spawnSync } = require('child_process');
             assert.strictEqual(r720.status, 200);
             assert.ok(r720.buf.toString().includes('#EXT-X-MAP:URI="init.mp4"') && r720.buf.toString().includes('000001.m4s'), 'the 720p media playlist comes from its rows');
             assert.strictEqual((await get(`/o/${two}/720p/000009.m4s`)).status, 404, 'a name with no row is 404');
+            assert.deepStrictEqual(await rungSegs(), [200, 200], 'approved: its init and segments are served');
+            assert.strictEqual((await get(`/o/${two}/720p/000001.m4s`)).buf.toString(), '720p-1', 'with the stored bytes');
+            assert.strictEqual(await grants.withdraw(two, '720p'), true);
+            assert.deepStrictEqual(await rungSegs(), [404, 404], 'withdrawn: the kept init and segments are no longer served');
             config.hls.renditions = false;
         }
 
