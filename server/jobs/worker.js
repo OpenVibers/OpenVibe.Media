@@ -232,7 +232,14 @@ async function tick() {
                 const max = held ? 1 : lane.max;
                 const waited = held ? { waitedS: cfg().heavyMaxWaitMin * 60 } : {};
                 // Batch work asks the host first (headroom.js; off unless MEDIA_HEADROOM_CMD): the other lanes never wait.
-                if (lane.name === 'heavy' && inLane('heavy') < max && (await headroom.ask()).batch === 'defer') continue;
+                if (lane.name === 'heavy' && inLane('heavy') < max && (await headroom.ask()).batch === 'defer') {
+                    // Each job it leaves queued counts once per defer run: media_headroom_held_total{work="heavy_job"}.
+                    // Only the jobs this tick could have claimed (while somebody records, those that waited their hour),
+                    // all of them (limit null): any cut kept returning the same oldest ids, so a job queued after them never
+                    // counted (at 100, then at 10,000). At most 50 per tenant and lane are queued, read every poll only while deferred.
+                    try { headroom.held('heavy_job', await queue.dueIds(lane.types, { ...waited, limit: null }), { all: true }); } catch (err) { console.warn('[Jobs] headroom held count:', err.message); }
+                    continue;
+                }
                 // A stopped worker claims nothing more (11-18: a tick already under way when stop() ran claimed a job
                 // queued after it, so runNow found it taken; at a deploy's stop it left a job leased until expiry).
                 while (started && inLane(lane.name) < max) {

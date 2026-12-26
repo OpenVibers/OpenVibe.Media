@@ -894,7 +894,10 @@ async function runSweep({ trigger = 'sweep', now = Date.now() } = {}) {
         if (headroom.gate === 'on') out.headroom = { batch: headroom.batch, storage: headroom.storage, reasons: headroom.reasons };
         const promote_ = headroom.batch === 'defer' ? [] : picked.promote;
         out.candidates.promote = picked.promote.length;
-        if (headroom.batch === 'defer') out.deferred_promotions = picked.promote.length;
+        if (headroom.batch === 'defer') {
+            out.deferred_promotions = picked.promote.length;
+            require('../jobs/headroom').held('r2_promotion', picked.promote.map((c) => c.id));   // media_headroom_held_total
+        }
         for (const c of promote_) {
             const cls = c.class;
             if (!room('promote', cls) || closed.has(cls)) continue;

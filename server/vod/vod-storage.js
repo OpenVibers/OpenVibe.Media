@@ -626,7 +626,11 @@ async function moveToCold(vodId, opts = {}) {
  */
 async function _rebuildFirst(vod, { waitForIdle = false, remux = true } = {}) {
     const done = await require('./health-job').layoutBeforeOffload(vod, { waitForIdle, remux });
-    if (done === 'wait') return { refused: { ok: false, deferred: true, error: remux === false ? 'waits for headroom, to be rebuilt for seeking first' : 'waits until nothing records, to be rebuilt for seeking first' } };
+    // byHost: only the host's defer keeps it (nothing records), so the sweep counts it as held (media_headroom_held_total).
+    if (done === 'wait') {
+        const byHost = remux === false && !(require('./recorder').activeCount() > 0);
+        return { refused: { ok: false, deferred: true, byHost, error: remux === false ? 'waits for headroom, to be rebuilt for seeking first' : 'waits until nothing records, to be rebuilt for seeking first' } };
+    }
     if (done === 'gone') return { refused: { ok: false, error: 'VOD not found' } };   // deleted during the rebuild
     if (done !== 'remuxed') return { vod, rebuilt: false };
     const again = await db.get('SELECT * FROM vods WHERE id = ?', [vod.id]);
@@ -1208,6 +1212,8 @@ async function runSweep() {
         // The host's measured answer (server/jobs/headroom.js; off unless MEDIA_HEADROOM_CMD): see hostOffloadPlan. A pass
         // can upload for an hour, so it is asked again (cached for MEDIA_HEADROOM_CACHE_S) before each move and promotion.
         const askHost = require('../jobs/headroom').ask;
+        // Each VOD a defer holds back counts once per defer run: media_headroom_held_total{work="vod_offload"|"vod_r2_promotion"}.
+        const heldByHost = (work, vods) => require('../jobs/headroom').held(work, vods.map((v) => v.id));
         let headroom = await askHost();
         const plan = hostOffloadPlan(headroom, underPressure);
         let offloadMode = plan.mode;
@@ -1262,7 +1268,7 @@ async function runSweep() {
                 LIMIT ?
             `, [`-${settings.minAgeDays} days`, settings.maxViewsForCold, `-${settings.minLastAccessDays} days`, settings.maxPerSweep]);
             // The host says defer: routine uploads are batch work and wait for the next pass (counted, not lost).
-            if (plan.wait) { deferredOffloads = candidates.length; candidates = []; }
+            if (plan.wait) { deferredOffloads = candidates.length; heldByHost('vod_offload', candidates); candidates = []; }
         }
         noteOffloadMode(plan.mode);
 
@@ -1276,7 +1282,7 @@ async function runSweep() {
             if (!underPressure) {
                 const now = hostOffloadPlan(headroom, false);
                 if (now.wait || (plan.sooner && !now.sooner)) {
-                    if (now.wait) deferredOffloads += candidates.length - i;
+                    if (now.wait) { deferredOffloads += candidates.length - i; heldByHost('vod_offload', candidates.slice(i)); }
                     offloadMode = now.mode;
                     noteOffloadMode(now.mode);
                     break;
@@ -1306,6 +1312,8 @@ async function runSweep() {
                 skippedHeld++;
             } else if (result.deferred) {
                 skippedWaiting++;
+                // A fragmented MP4 whose rebuild for seeking waits for the host's headroom: held by the defer like the rest.
+                if (result.byHost) heldByHost('vod_offload', [vod]);
             } else {
                 offloadFailedAt.set(vod.id, Date.now());
                 errors.push({ id: vod.id, error: result.error });
@@ -1393,7 +1401,7 @@ async function runSweep() {
                 // A promotion is batch work (an upload to B2 and R2, a rebuild for seeking first): it waits while the host
                 // says defer, as the native objects' promotions do (objects/tiering.js). Demotions only delete, and still run.
                 headroom = await askHost();
-                if (headroom.batch === 'defer') { deferredPromotions = popular.length - i; break; }
+                if (headroom.batch === 'defer') { deferredPromotions = popular.length - i; heldByHost('vod_r2_promotion', popular.slice(i)); break; }
                 const result = await promoteToR2(vod.id, { trigger: 'sweep',
                     reason: `${(vod.view_count || 0) >= settings.r2MinViews ? `view_count ${vod.view_count || 0} >= r2MinViews ${settings.r2MinViews}` : 'public and read from B2, which charges per download,'} and last accessed ${vod.last_accessed_at} (within r2RecentAccessDays ${settings.r2RecentAccessDays})` });
                 if (result.ok && !result.already) { promoted++; bytesFreed += result.bytes || 0; }

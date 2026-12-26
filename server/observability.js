@@ -224,6 +224,8 @@ function domainMetrics(registry, { db: supplied, recorder, events }) {
     // source of truth (one HELP/TYPE per metric name across the whole process).
     const placement = require('./placement/metrics-binding');
     placement.bind(registry);
+    // The host's headroom answers and the batch jobs they held back (plan card 75; off unless MEDIA_HEADROOM_CMD).
+    require('./jobs/headroom').bind(registry);
 }
 
 function createMediaReadiness({ release, db: supplied, config, auth, recorder, events, remote, drill = false }) {
