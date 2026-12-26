@@ -145,7 +145,10 @@ async function projection(appId) {
  * result's counts are out of date, so what waits is not known; the error text stays in the journal). host: what the host's headroom answer made of the
  * pass ('sooner' | 'wait'), when the sweep records one. Each waiting count is null when the pass did not record it, never 0;
  * waiting.host only counts while the host's headroom gate is on (the pass records `headroom`): with it off (the default)
- * the sweep still writes deferredOffloads 0, which is no wait at all, so it is null and not shown.
+ * the sweep still writes deferredOffloads 0, which is no wait at all, so it is null and not shown. waiting.total is the
+ * sum only when every count that applies is known; when one is missing (a pass that did not record it) the total is
+ * null, waiting.partial is true and waiting.missing names the counts not recorded, so a known subset is never shown as
+ * the whole.
  */
 function offloadView(last, { enabled, b2, b2Healthy, failure = null }) {
     if (!enabled || !b2) return { mode: 'off', host: null, at: null, waiting: null };
@@ -154,12 +157,15 @@ function offloadView(last, { enabled, b2, b2Healthy, failure = null }) {
     if (!last) return null;
     const count = (v) => (v === null || v === undefined || !Number.isFinite(Number(v)) ? null : Number(v));
     const waiting = { back_off: count(last.skippedBackoff), rebuild: count(last.skippedWaiting), host: last.headroom ? count(last.deferredOffloads) : null };
-    const known = Object.values(waiting).filter((v) => v !== null);
+    // The counts that apply to this pass: the host's only while its headroom gate was on.
+    const applies = ['back_off', 'rebuild', ...(last.headroom ? ['host'] : [])];
+    const missing = applies.filter((k) => waiting[k] === null);
+    const partial = missing.length > 0;
     return {
         mode: last.underPressure ? (last.critical ? 'critical' : 'pressure') : 'usual',
         host: last.offloadMode === 'sooner' || last.offloadMode === 'wait' ? last.offloadMode : null,
         at: last.timestamp || null,
-        waiting: { total: known.length ? known.reduce((a, b) => a + b, 0) : null, ...waiting },
+        waiting: { total: partial ? null : applies.reduce((a, k) => a + waiting[k], 0), partial, missing, ...waiting },
     };
 }
 

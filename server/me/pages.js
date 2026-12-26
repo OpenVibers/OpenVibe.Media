@@ -407,15 +407,19 @@ function offloadWords(o) {
     if (o.mode === 'failed') return { mode: OFFLOAD_MODE.failed, why: `the sweep's latest pass stopped with an error, so what waits is not known${o.at ? ` · ${fmtWhen(o.at)}` : ''}`, waiting: 'Not known' };
     if (!o.waiting) return { mode: OFFLOAD_MODE[o.mode] || o.mode, why, waiting: o.mode === 'off' ? 'None' : 'Not known' };
     const w = o.waiting;
+    // A count the pass should have recorded but did not is named as not recorded, so the known ones are not read as all.
+    const gone = new Set(w.missing || []);
+    const part = (k, v, words) => (gone.has(k) ? `${words}: not recorded` : v === null ? null : `${num(v)} ${words}`);
     const parts = [
-        w.back_off === null ? null : `${num(w.back_off)} after a failed upload`,
-        w.rebuild === null ? null : `${num(w.rebuild)} to be rebuilt for seeking first`,
-        w.host === null ? null : `${num(w.host)} for the host's headroom`,
+        part('back_off', w.back_off, 'after a failed upload'),
+        part('rebuild', w.rebuild, 'to be rebuilt for seeking first'),
+        part('host', w.host, "for the host's headroom"),
     ].filter(Boolean);
     return {
         mode: `${OFFLOAD_MODE[o.mode] || o.mode}${o.host ? ` (${OFFLOAD_HOST[o.host]})` : ''}`,
         why: `${why}${o.host ? ` · ${OFFLOAD_HOST[o.host]}` : ''}${o.at ? ` · last pass ${fmtWhen(o.at)}` : ''}`,
         waiting: w.total === null ? 'Not known' : num(w.total),
+        partial: !!w.partial,
         parts: parts.length ? parts.join(' · ') : 'not known',
     };
 }
@@ -524,7 +528,7 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
       <dt>Sweep</dt><dd>${t.sweep.running ? 'running' : 'idle'}${t.sweep.stalled ? ` · <strong>stalled</strong> (${num(t.sweep.stalled_passes)} passes)` : ''}; last ${esc(fmtWhen(t.sweep.last_run_at) || 'not in this process')}${t.sweep.next_run_at ? `; next ${esc(fmtWhen(t.sweep.next_run_at))}` : ''}${t.sweep.last_result ? `; moved ${num(t.sweep.last_result.migrated)} to B2, ${num(t.sweep.last_result.promoted)} to R2, ${num(t.sweep.last_result.demoted)} back, ${num(t.sweep.last_result.errors)} errors` : ''}</dd>
       <dt>Eligible to offload</dt><dd>${num(t.pending_offload)} VODs</dd>
       <dt>Offload mode</dt><dd>${esc(ow.mode)}: ${esc(ow.why)}</dd>
-      <dt>Uploads waiting</dt><dd>${esc(ow.waiting)}${ow.waiting === 'Not known' || ow.waiting === 'None' ? '' : `: ${esc(ow.parts)}`}</dd>
+      <dt>Uploads waiting</dt><dd>${esc(ow.waiting)}${ow.partial ? ` (the last pass did not record every count): ${esc(ow.parts)}` : ow.waiting === 'Not known' || ow.waiting === 'None' ? '' : `: ${esc(ow.parts)}`}</dd>
       <dt>R2 decisions, 24 h</dt><dd>promote: ${kv(t.decisions_24h.promote)} · demote: ${kv(t.decisions_24h.demote)}</dd>
     </dl>
     ${table('VODs by provider', ['Provider', 'VODs', 'Bytes'], Object.entries(t.vods).map(([p, v]) => [esc(p), num(v.count), esc(fmtBytes(v.bytes))]), { numeric: [1, 2] })}

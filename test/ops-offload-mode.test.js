@@ -5,7 +5,8 @@
 //   - a usual pass: one upload fails, one VOD's file is being rebuilt for seeking (the health job holds it): 1 waiting;
 //   - a pressure pass: the failed one is in retry back-off, the held one still waits: "Draining", 2 waiting;
 //   - the disk nearly full: "Draining, disk critical";
-//   - a pass that did not record a count (the release that runs now has no rebuild count) shows it as not known, not 0;
+//   - a pass that did not record a count (the release that runs now has no rebuild count) shows it as not known, not 0,
+//     and the total as not known (partial), never the sum of the counts it did record;
 //     the host's headroom answer (offloadMode, deferredOffloads) shows when the sweep records one;
 //   - B2 not answering (the sweep skips every pass): "Paused", what waits not known (never "None");
 //   - a pass that threw after one that finished: "Last pass failed", what waits not known, until a pass finishes;
@@ -118,7 +119,7 @@ const s3 = http.createServer((req, res) => {
         // (#818) and no headroom; that is no wait, so the page shows no host count rather than "0 for the host's headroom".
         assert.deepStrictEqual([first.deferredOffloads, first.headroom], [0, undefined], JSON.stringify(first));
         p = await page();
-        assert.deepStrictEqual(p.o.waiting, { total: 1, back_off: 0, rebuild: 1, host: null }, JSON.stringify(p.o));
+        assert.deepStrictEqual(p.o.waiting, { total: 1, partial: false, missing: [], back_off: 0, rebuild: 1, host: null }, JSON.stringify(p.o));
         assert.deepStrictEqual([p.o.mode, p.o.host], ['usual', null]);
         assert.ok(cards(p.html).includes('<b>Usual</b><span>offload mode</span>') && cards(p.html).includes('<b>1</b><span>uploads waiting</span>'), cards(p.html));
         assert.ok(p.html.includes('<dt>Uploads waiting</dt><dd>1: 0 after a failed upload · 1 to be rebuilt for seeking first</dd>'), p.html);
@@ -151,19 +152,30 @@ const s3 = http.createServer((req, res) => {
         // ── 5. A count the pass did not record stays not known; the host's answer shows when the sweep records one ──
         const real = storage.sweepInfo;
         const last = real().lastResult;
-        const older = { ...last }; delete older.skippedWaiting;
+        // missing-rebuild-count-zero-is-partial: an older pass recorded skippedBackoff 0 and no skippedWaiting. The known
+        // 0 is not the whole: the total is not known and the view says it is partial, never "0 uploads waiting".
+        const older = { ...last, skippedBackoff: 0 }; delete older.skippedWaiting;
         storage.sweepInfo = () => ({ ...real(), lastResult: older });
         p = await page();
-        assert.deepStrictEqual(p.o.waiting, { total: last.skippedBackoff, back_off: last.skippedBackoff, rebuild: null, host: null });
-        assert.ok(!p.html.includes('to be rebuilt for seeking first</dd>'), 'no "0 to be rebuilt" for a pass that did not count them');
+        assert.deepStrictEqual(p.o.waiting, { total: null, partial: true, missing: ['rebuild'], back_off: 0, rebuild: null, host: null }, JSON.stringify(p.o));
+        assert.ok(cards(p.html).includes('<b>Not known</b><span>uploads waiting</span>'), cards(p.html));
+        assert.ok(!cards(p.html).includes('<b>0</b><span>uploads waiting</span>'), 'a known subset is not shown as the total');
+        assert.ok(p.html.includes('<dt>Uploads waiting</dt><dd>Not known (the last pass did not record every count): 0 after a failed upload · to be rebuilt for seeking first: not recorded</dd>'), p.html);
+        assert.ok(!p.html.includes('0 to be rebuilt for seeking first'), 'no "0 to be rebuilt" for a pass that did not count them');
+        // The host's headroom gate on, its count not recorded: partial too.
+        storage.sweepInfo = () => ({ ...real(), lastResult: { ...last, skippedBackoff: 2, skippedWaiting: 1, deferredOffloads: undefined, headroom: { batch: 'ok', storage: 'ok', reasons: [] } } });
+        p = await page();
+        assert.deepStrictEqual([p.o.waiting.total, p.o.waiting.partial, p.o.waiting.missing], [null, true, ['host']], JSON.stringify(p.o));
+        assert.ok(p.html.includes("2 after a failed upload · 1 to be rebuilt for seeking first · for the host&#39;s headroom: not recorded</dd>")
+            || p.html.includes("2 after a failed upload · 1 to be rebuilt for seeking first · for the host's headroom: not recorded</dd>"), p.html);
         storage.sweepInfo = () => ({ ...real(), lastResult: { ...last, underPressure: false, critical: false, offloadMode: 'wait', deferredOffloads: 4, headroom: { batch: 'defer', storage: 'ok', reasons: ['load high'] }, skippedBackoff: 0, skippedWaiting: 0 } });
         p = await page();
-        assert.deepStrictEqual([p.o.mode, p.o.host, p.o.waiting.total, p.o.waiting.host], ['usual', 'wait', 4, 4]);
+        assert.deepStrictEqual([p.o.mode, p.o.host, p.o.waiting.total, p.o.waiting.host, p.o.waiting.partial], ['usual', 'wait', 4, 4, false]);
         assert.ok(cards(p.html).includes('<b>Usual (the host asks to wait)</b><span>offload mode</span>'), cards(p.html));
         assert.ok(p.html.includes("4: 0 after a failed upload · 0 to be rebuilt for seeking first · 4 for the host&#39;s headroom")
             || p.html.includes("4: 0 after a failed upload · 0 to be rebuilt for seeking first · 4 for the host's headroom"), p.html);
         storage.sweepInfo = real;
-        ok("a count the pass did not record is not known, and the host's wait is shown with its uploads");
+        ok("a count the pass did not record is not known, the total too (partial), and the host's wait is shown with its uploads");
 
         // ── 6. B2 not answering: every pass is skipped, so the last pass's counts are not shown as today's ──
         bucketDown = true;
