@@ -66,13 +66,13 @@ function fileCard(f) {
 function assetCard(a) {
     const isEmote = a.kind === 'emote';
     const channel = a.channel_username || a.username || '';
-    const by = /^[A-Za-z0-9_.-]{1,40}$/.test(String(a.username || '')) ? a.username : null;
     return {
         kind: a.kind, title: isEmote ? a.name : `!${a.name}`, date: a.created_at, app: a.app_id,
         thumb: isEmote ? `${config.publicUrl}/a/${a.id}` : null,
         duration: !isEmote ? a.duration_seconds : null,
         text: `uploaded by ${a.username || 'unknown'}${channel ? ` · channel @${channel}` : ''}`,
-        by: by || null, channel: /^[A-Za-z0-9_.-]{1,40}$/.test(String(channel || '')) ? channel : null,
+        // A name that is only blanks is no name: "unknown" for the uploader, no channel part (as before plan 185).
+        names: { by: String(a.username || '').trim() ? String(a.username) : '', channel: String(channel).trim() ? String(channel) : '' },
         view: `${config.publicUrl}/a/${a.id}`,
         ref: { service: 'media', kind: /^[a-z][a-z0-9_]{1,39}$/.test(String(a.kind || '')) ? a.kind : 'asset', id: String(a.id) },
         source: channel ? `${appUrl(a.app_id)}/@${encodeURIComponent(channel)}` : null,
@@ -209,7 +209,7 @@ function browseJsonLd(tab, cards) {
     const abs = (u) => { try { return new URL(u, `${config.publicUrl}/`).toString(); } catch { return null; } };
     const items = cards.map((c) => ({ name: c.title || 'Untitled', url: abs(c.view) })).filter((it) => it.url);
     return [
-        tab === 'all' ? seo.jsonLd.website({ name: 'OpenVibe.Media', url: `${config.publicUrl}/`, description: 'Every public file on the OpenVibe network: videos, clips, files and thumbnails.' }) : null,
+        tab === 'all' ? seo.jsonLd.website({ name: 'OpenVibe.Media', url: `${config.publicUrl}/`, description: 'Video hosting for the OpenVibe network: public videos, clips and files to watch without an account.' }) : null,
         tab === 'all' ? seo.jsonLd.organization() : null,
         items.length ? seo.jsonLd.itemList(tab === 'all' ? 'Latest public media' : `Latest public ${tab}`, items, { url: `${config.publicUrl}/${tab === 'all' ? '' : `?tab=${tab}`}` }) : null,
     ].filter(Boolean);
@@ -218,6 +218,14 @@ function browseJsonLd(tab, cards) {
 const refKey = (r) => `${r.service}:${r.kind}:${r.id}`;
 const viewAttrs = (c) => (c.ref ? ` data-ov-view="${esc(refKey(c.ref))}" data-ov-view-site="media"` : '');
 const viewLabel = (n) => `${Number(n).toLocaleString('en-US')} ${Number(n) === 1 ? 'view' : 'views'}`;
+
+// An asset card's "uploaded by X · channel @Y". Each name is marked for the shared items.js when it is a valid
+// username, else it still shows as plain text: one bad name never hides the other or turns into "unknown" (plan 185).
+const nameHtml = (n, prefix = '') => {
+    const mark = nameAttr({ username: n });
+    return mark ? `<span${mark}>${prefix}${esc(n)}</span>` : `${prefix}${esc(n)}`;
+};
+const byline = ({ by, channel }) => `uploaded by ${by ? nameHtml(by) : 'unknown'}${channel ? ` · channel ${nameHtml(channel, '@')}` : ''}`;
 
 function renderCard(c) {
     const preview = c.thumb
@@ -229,7 +237,7 @@ function renderCard(c) {
     <span class="kind">${esc(c.kind)}</span></a>
   <div class="meta">
     <div class="title" title="${esc(c.title)}">${esc(c.title)}</div>
-    ${c.by || c.channel ? `<div class="desc">uploaded by ${c.by ? `<span${nameAttr({ username: c.by })}>${esc(c.by)}</span>` : 'unknown'}${c.channel ? ` · channel <span${nameAttr({ username: c.channel })}>@${esc(c.channel)}</span>` : ''}</div>` : c.text ? `<div class="desc">${esc(c.text)}</div>` : ''}
+    ${c.names ? `<div class="desc">${byline(c.names)}</div>` : c.text ? `<div class="desc">${esc(c.text)}</div>` : ''}
     <div class="foot">
       <span>${esc(String(c.date || '').slice(0, 16))}${c.lang ? ` · ${esc(c.lang)}` : ''}${c.app ? ` · ${esc(c.app)}` : ''}${c.views != null ? ` · ${esc(viewLabel(c.views))}` : ''}</span>
       <span class="links"><a href="${esc(c.view)}">Open</a>${c.source ? `<a href="${esc(c.source)}" title="${esc(c.sourceLabel || 'source')}">Source ${kit.icon('open')}</a>` : ''}</span>
@@ -321,8 +329,8 @@ a.sc-card:focus,.sc-card:focus-visible,a.card:focus,a.card:focus-visible{outline
 }
 `;
 
-const DESCRIPTION = 'Videos, clips, pictures and files for every OpenVibe site, and the same API for your apps: objects, S3, thumbnails in any size and HLS.';
-const TITLE = 'OpenVibe.Media: open media and object storage';
+const DESCRIPTION = 'Watch public videos, clips and files online: every recording and clip on the OpenVibe network, playable and downloadable without an account.';
+const TITLE = 'OpenVibe.Media: video hosting, clips and public media';
 
 /** The home's questions: shown on the first page and given to search engines as FAQPage data (the same text). */
 const HOME_FAQ = [

@@ -51,6 +51,35 @@ const http = require('http');
     assert.deepStrictEqual([historyMeta.type, historyMeta.title, historyMeta.private, historyMeta.mature], ['vod', 'Late night <build>', false, false]);
     assert.ok(historyMeta.image_url, 'the history row carries the video thumbnail');
     assert.ok(html.includes('data-variant="compact"'), 'the server-rendered footer is compact');
+    // Elsewhere on OpenVibe (plan 10r(c)): public titled items carry the related place; private, unlisted,
+    // Specific-people, quarantined and untitled items never send their title out as a search query.
+    const pub = { audience: 'public' };
+    const publicHtml = pages.renderWatchPage('vod', vod, null, null, pub);
+    assert.ok(publicHtml.includes('data-ov-related data-q="Late night &lt;build&gt;"'), 'related queries the public VOD title (escaped)');
+    assert.ok(publicHtml.includes('data-site="media.test"'), 'related excludes this site by its configured host');
+    assert.ok(publicHtml.indexOf('data-ov-related') < publicHtml.indexOf('What next?'), 'related sits with the content, before the product next steps');
+    assert.ok(!html.includes('data-ov-related'), 'a caller that did not read the audience (crawl renders) sends no query');
+    const privateHtml = pages.renderWatchPage('vod', { ...vod, id: 43, visibility: 'private', is_public: 0 }, null, null, pub);
+    assert.ok(!privateHtml.includes('data-ov-related'), 'no related place on a private item');
+    const unlistedHtml = pages.renderWatchPage('clip', { ...vod, id: 44, visibility: 'unlisted', is_public: 0, title: 'Secret "cut" <x>' }, null, null, pub);
+    assert.ok(!unlistedHtml.includes('data-ov-related'), 'no related place on an unlisted item');
+    const untitledHtml = pages.renderWatchPage('vod', { ...vod, id: 45, title: '' }, null, null, pub);
+    assert.ok(!untitledHtml.includes('data-ov-related'), 'no related place without a title to query with');
+    const clipHtml = pages.renderWatchPage('clip', { ...vod, id: 46, title: 'A "quoted" clip' }, null, null, pub);
+    assert.ok(clipHtml.includes('data-ov-related data-q="A &quot;quoted&quot; clip"'), 'a public clip relates too, quote escaped in the attribute');
+    // A grouped VOD keeps its Specific-people share while a sibling's update marks its row public: the route enforces
+    // the share, and the title stays out of Search. A link-only share is no more public.
+    for (const audience of ['people', 'link', 'private']) {
+        const shared = pages.renderWatchPage('vod', { ...vod, id: 47, title: 'Members only <people>' }, null, null, { audience });
+        assert.ok(!shared.includes('data-ov-related') && !shared.includes('data-q='), `no related place on a ${audience} share over a public row`);
+    }
+    // A failed finalize quarantines: is_public 0 and quarantined_at set, visibility left 'public'.
+    const quarantined = { ...vod, id: 48, title: 'Delisted <corrupt>', is_public: 0, visibility: 'public', quarantined_at: '2026-12-20 10:00:00', health_status: 'corrupt' };
+    assert.ok(!pages.renderWatchPage('vod', quarantined, null, null, pub).includes('data-ov-related'), 'no related place on a quarantined VOD');
+    assert.ok(!pages.renderWatchPage('vod', { ...quarantined, is_public: 1 }, null, null, pub).includes('data-ov-related'), 'quarantined_at alone keeps it out');
+    assert.ok(!pages.renderWatchPage('vod', { ...quarantined, quarantined_at: null, health_status: 'ok' }, null, null, pub).includes('data-ov-related'), 'is_public 0 alone keeps it out');
+    assert.ok(!pages.renderWatchPage('vod', { ...quarantined, is_public: 1, quarantined_at: null, health_status: 'needs_review' }, null, null, pub).includes('data-ov-related'), 'a quarantined health state alone keeps it out');
+    assert.ok(pages.renderWatchPage('clip', { ...vod, id: 49, is_public: null, title: 'Old clip' }, null, null, pub).includes('data-q="Old clip"'), 'a clip row born before is_public was set is public (COALESCE 1)');
     // openvibe-shared/shell v2.10.0 boots the navbar but not the footer; page-frame adds the init so
     // the "shipped X ago" line fills and the site's links survive a client render.
     assert.ok(html.includes('OpenVibeFooter.init('), 'the footer is initialised client-side');
@@ -179,6 +208,44 @@ const http = require('http');
         assert.ok(r.headers['content-type'].startsWith('application/json'));
         r = await get('/v/42', { accept: 'video/webm,video/ogg,video/*;q=0.9,*/*;q=0.5', 'sec-fetch-dest': 'video' });
         assert.strictEqual(r.status, 404, 'a <video> element never gets HTML');
+        // The related place through the real route (Elsewhere on OpenVibe, plan 10r(c)): the audience is the share
+        // row's, so a public row under a Specific-people share, a failed share read and a quarantined row send no title.
+        const relatedQ = (body) => (/data-ov-related data-q="([^"]*)"/.exec(body) || [])[1] || null;
+        r = await get('/v/42', nav);
+        assert.strictEqual(relatedQ(r.body), 'Router VOD', 'a public VOD with no share row queries its title');
+        assert.match(String(r.headers['cache-control']), /^public, max-age=60/, 'and a shared cache may keep it');
+        const shareOfCalls = [];
+        app.locals.sharing = {
+            shareOf: async (kind, id) => { shareOfCalls.push([kind, Number(id)]); return { audience: 'people' }; },
+            canView: async () => true,   // the viewer is on the list: they enter like the owner
+        };
+        for (let visit = 1; visit <= 2; visit++) {
+            r = await get('/v/42', nav);
+            assert.strictEqual(r.status, 200, `visit ${visit}: a member enters the Specific-people VOD`);
+            assert.ok(r.body.includes('Router VOD'), `visit ${visit}: the member sees the title`);
+            assert.ok(!r.body.includes('data-ov-related') && !r.body.includes('data-q='), `visit ${visit}: a people share over a public row sends no title to Search`);
+            assert.match(String(r.headers['cache-control']), /private/, `visit ${visit}: the members' page is not kept by a shared cache`);
+        }
+        assert.deepStrictEqual(shareOfCalls, [['vod', 42], ['vod', 42]], 'the share row decided each visit');
+        app.locals.sharing = { shareOf: async () => ({ audience: 'link' }), canView: async () => false };
+        r = await get('/v/42', nav);
+        assert.deepStrictEqual([r.status, relatedQ(r.body)], [200, null], 'a link-only share over a public row: the page, no query');
+        app.locals.sharing = { shareOf: async () => { throw new Error('share store down'); }, canView: async () => true };
+        r = await get('/v/42', nav);
+        assert.strictEqual(r.status, 200, 'a failed share read still serves the public row (unchanged)');
+        assert.strictEqual(relatedQ(r.body), null, 'but a failed share read is no evidence of a public audience: no query');
+        assert.match(String(r.headers['cache-control']), /private/, 'nor a shared-cache page');
+        app.locals.sharing = { shareOf: async () => ({ audience: 'public' }), canView: async () => false };
+        r = await get('/v/42', nav);
+        assert.strictEqual(relatedQ(r.body), 'Router VOD', 'a public share over a public row queries its title');
+        // The failed-finalize quarantine (vod/finalize.js): is_public 0, quarantined_at set, visibility left 'public'.
+        await raw.prepare(`INSERT INTO vods (id, app_id, title, file_path, is_public, visibility, duration_seconds, health_status, quarantined_at) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?, 0, 'public', 10, 'corrupt', datetime('now')) RETURNING id`).run(50, 'games', 'Quarantined VOD', '/nonexistent/vod-50.mp4');
+        for (let visit = 1; visit <= 2; visit++) {
+            r = await get('/v/50', nav);
+            assert.strictEqual(r.status, 200, `visit ${visit}: the quarantined VOD's page still answers (unchanged)`);
+            assert.strictEqual(relatedQ(r.body), null, `visit ${visit}: a quarantined VOD sends no title to Search`);
+        }
+        delete app.locals.sharing;
         r = await get('/p/slug1', nav);
         assert.deepStrictEqual([r.status, r.headers.location], [301, 'https://openvibe.community/p/slug1'], 'the paste page is a redirect, no row needed');
         r = await get('/', nav);
@@ -215,7 +282,7 @@ const http = require('http');
         assert.ok(r.body.includes('<meta name="robots" content="index, follow">'));
         // The front page is also Media's public home for developers: what it does, how an app uses it, the limits it
         // enforces (limitsOf, the same numbers as /limits.json) and the questions, which are FAQPage data too.
-        assert.ok(r.body.includes('<title>OpenVibe.Media: open media and object storage'), 'the title says what it is');
+        assert.ok(r.body.includes('<title>OpenVibe.Media: video hosting, clips and public media'), 'the title says what it is');
         for (const id of ['media', 'what', 'api', 'questions']) assert.ok(r.body.includes(`id="${id}"`), `the home has #${id}`);
         assert.ok(r.body.includes('sc-limits') && r.body.includes('/limits.json'), 'the limits table and its source');
         const faq = ld.find((x) => x['@type'] === 'FAQPage');

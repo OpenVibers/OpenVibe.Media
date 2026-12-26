@@ -27,8 +27,9 @@
  *
  * An object written here is an ordinary Media object: a med_ id in the zone's namespace, with `zone_id` and its key.
  * A write stores the bytes first, then in one transaction under the tenant's quota lock tombstones the key's previous
- * object (Media's deletion path; refused while it is held) and makes the new one ready. The default zone also lists
- * the environment's native objects, under a derived key: the child namespace path and the med_ id.
+ * object (Media's deletion path; refused while it is held) and makes the new one ready. If-None-Match: * and If-Match on
+ * PutObject, CompleteMultipartUpload and the CopyObject target are checked there, under that lock. The default zone
+ * also lists the environment's native objects, under a derived key: the child namespace path and the med_ id.
  *
  * Responses never run in a browser: every one carries a sandbox CSP and nosniff, whatever type the object declares.
  */
@@ -149,16 +150,23 @@ function keyOf(rest) {
     return bytes >= 1 && bytes <= MAX_KEY_BYTES ? k : null;
 }
 
-/** The ready object a key names in a zone (S3-written, or a native object's derived key in the default zone). */
+/**
+ * The ready object a key names in a zone (S3-written, or a native object's derived key in the default zone). A sound's
+ * render (render_of_sound) is never one: it is handed out only through the sounds and objects APIs, which check its
+ * sources on every read, and an access key reads by namespace alone (nor may CopyObject make a copy that outlives
+ * that check).
+ */
 async function findObject(zone, tenantId, key) {
-    const row = await db.get(`SELECT * FROM media_objects WHERE zone_id = ? AND object_key = ? AND lifecycle_status = 'ready'`, [zone.id, key]);
+    const notRender = require('../sounds/schema').notRenderSql(await require('../sounds/schema').schema());   // a drill's copy may predate it
+    const row = await db.get(`SELECT * FROM media_objects WHERE zone_id = ? AND object_key = ? AND lifecycle_status = 'ready'
+        AND ${notRender}`, [zone.id, key]);
     if (row) return row;
     if (!zone.is_default || !DERIVED_KEY.test(key)) return null;
     const parts = key.split('/');
     const id = parts.pop();
     const ns = parts.length ? `${zone.namespace}.${parts.join('.')}` : zone.namespace;
     return await db.get(`SELECT * FROM media_objects WHERE id = ? AND app_id = ? AND namespace = ? AND object_key IS NULL
-        AND lifecycle_status = 'ready'`, [id, tenantId, ns]) || null;
+        AND lifecycle_status = 'ready' AND ${notRender}`, [id, tenantId, ns]) || null;
 }
 
 /** SQL for the key every object of a zone lists under (its own, or the derived one in the default zone). */
@@ -338,18 +346,50 @@ function objectMeta(req, key, meta) {
     return md;
 }
 
+const bareEtag = (s) => String(s).trim().replace(/^W\//, '').replace(/^"|"$/g, '').toLowerCase();
+
+/**
+ * A write's conditions on the object it replaces (PutObject, CompleteMultipartUpload, the CopyObject target), as S3's
+ * conditional writes: `If-None-Match: *` (only when no object is under the key) and `If-Match: <etag>[, …]` (only
+ * over that object). → { none, match } | { error: [code, message] }.
+ */
+function writeConditions(req) {
+    const inm = req.headers['if-none-match'], im = req.headers['if-match'];
+    if (inm !== undefined && String(inm).trim() !== '*') return { error: ['NotImplemented', 'If-None-Match on a write takes only *'] };
+    const match = im === undefined ? null : String(im).split(',').map(bareEtag).filter(Boolean);
+    if (match && !match.length) return { error: ['InvalidArgument', 'If-Match names no ETag'] };
+    return { none: inm !== undefined, match };
+}
+
+/** Do the conditions hold over `previous` (the ready object under the key, or null)? → null | [code, message, extra] */
+function conditionFails(cond, previous, key) {
+    if (cond.none && previous) return ['PreconditionFailed', 'At least one of the preconditions you specified did not hold'];
+    if (cond.match && !previous) return ['NoSuchKey', 'The specified key does not exist.', `<Key>${esc(key)}</Key>`];
+    if (cond.match && !cond.match.includes('*') && !cond.match.includes(bareEtag(etagOf(previous)))) {
+        return ['PreconditionFailed', 'At least one of the preconditions you specified did not hold'];
+    }
+    return null;
+}
+
 /**
  * Make stored bytes (the file at `tmp`) the object under `key`, in one transaction under the tenant's quota lock: the
- * quota with the real size, the zone still active, the key's previous object through the deletion path (refused while
- * held), then the new object, ready, with its location, invariant and media.object.uploaded event. PutObject and
- * CompleteMultipartUpload both end here. → { obj } | { error: [code, message] } (the caller removes `tmp` on error).
+ * request's If-None-Match / If-Match over the key's current object (read under the lock, so of two writers racing on
+ * one ETag only the first commits), the quota with the real size, the zone still active, the key's previous object
+ * through the deletion path (refused while held), then the new object, ready, with its location, invariant and
+ * media.object.uploaded event. PutObject, CompleteMultipartUpload and CopyObject all end here.
+ * → { obj } | { error: [code, message, extra?] } (the caller removes `tmp` on error).
  */
 async function commitObject(req, zone, key, { tmp, bytes, sha256, mime, md }) {
+    const cond = writeConditions(req);
+    if (cond.error) return cond;
     let outcome;
     try {
         const events = require('../events');
         outcome = await db.getDb().tx(async () => {
+            await namespaces.lockQuota(req.appRow.app_id);
             const previous = await db.get(`SELECT * FROM media_objects WHERE zone_id = ? AND object_key = ? AND lifecycle_status = 'ready'`, [zone.id, key]);
+            const failed = conditionFails(cond, previous, key);
+            if (failed) return { error: failed };
             const q = await namespaces.checkQuota(req.appRow, zone.namespace, { bytes, objects: 1, excludeId: previous ? previous.id : null });
             if (q) return { error: ['QuotaExceeded', q.detail] };
             const fresh = await zones.byId(zone.id);
@@ -360,9 +400,16 @@ async function commitObject(req, zone, key, { tmp, bytes, sha256, mime, md }) {
                 pmd.pre_delete_status = previous.lifecycle_status;
                 pmd.retention_until = new Date(Date.now() + config.objects.retentionDays * 864e5).toISOString();
                 pmd.deleted_by = `${req.s3.key.id} (overwrite)`;
-                await db.run(`UPDATE media_objects SET lifecycle_status = 'deleted', deleted_at = ov_now(), metadata = ?, updated_at = ov_now() WHERE id = ?`,
-                    [JSON.stringify(pmd), previous.id]);
-                await namespaces.settle(previous.id);
+                // Only while it is still ready: a DeleteObject (or the native API's delete) does not take the quota
+                // lock, so it can tombstone the object after the read above. Then the key is empty and the
+                // conditions are checked again over that (If-Match on a deleted object is NoSuchKey).
+                const gone = await db.run(`UPDATE media_objects SET lifecycle_status = 'deleted', deleted_at = ov_now(), metadata = ?, updated_at = ov_now()
+                    WHERE id = ? AND lifecycle_status = 'ready'`, [JSON.stringify(pmd), previous.id]);
+                if (gone.changes) await namespaces.settle(previous.id);
+                else {
+                    const now = conditionFails(cond, null, key);
+                    if (now) return { error: now };
+                }
             }
             await namespaces.ensure(req.appRow, db.rootNamespace(req.appRow));
             const id = await model.createObject({
@@ -403,6 +450,8 @@ async function putObject(req, res, zone, key) {
     }
     const meta = userMeta(req);
     if (!meta) { req.resume(); return s3error(req, res, 'InvalidArgument', `User metadata is limited to ${MAX_META_BYTES} bytes`); }
+    const cond = writeConditions(req);
+    if (cond.error) { req.resume(); return s3error(req, res, ...cond.error); }
     const declared = Number(sigv4.isStreaming(parsed) ? req.headers['x-amz-decoded-content-length'] : req.headers['content-length']);
     const cap = config.objects.maxUploadMb * 1024 * 1024;
     if (!Number.isFinite(declared)) { req.resume(); return s3error(req, res, 'MissingContentLength', 'You must provide the Content-Length HTTP header'); }
@@ -423,7 +472,7 @@ async function putObject(req, res, zone, key) {
 
     const md = { ...objectMeta(req, key, meta), md5: got.md5.toString('hex') };
     const outcome = await commitObject(req, zone, key, { tmp, bytes: got.bytes, sha256: got.sha256, mime: mimeOf(req), md });
-    if (outcome.error) { drop(); return s3error(req, res, outcome.error[0], outcome.error[1]); }
+    if (outcome.error) { drop(); return s3error(req, res, ...outcome.error); }
     baseHeaders(res);
     res.set('ETag', etagOf(outcome.obj));
     for (const k of ['x-amz-checksum-crc32', 'x-amz-checksum-sha256']) if (req.headers[k] || got.trailers[k]) res.set(k, req.headers[k] || got.trailers[k]);
@@ -491,6 +540,8 @@ async function copyBytes(req, obj, from) {
 }
 
 async function copyObject(req, res, zone, key) {
+    const cond = writeConditions(req);
+    if (cond.error) return s3error(req, res, ...cond.error);
     const src = await copySource(req, res);
     if (!src) return;
     const directive = String(req.headers['x-amz-metadata-directive'] || 'COPY').toUpperCase();
@@ -518,7 +569,7 @@ async function copyObject(req, res, zone, key) {
     const got = await copyBytes(req, src.obj, size ? { start: 0, end: size - 1 } : null);
     if (got.error) return s3error(req, res, got.error[0], got.error[1]);
     const outcome = await commitObject(req, zone, key, { tmp: got.tmp, bytes: got.bytes, sha256: got.sha256, mime, md: { ...md, md5: got.md5 } });
-    if (outcome.error) { try { fs.unlinkSync(got.tmp); } catch { /* */ } return s3error(req, res, outcome.error[0], outcome.error[1]); }
+    if (outcome.error) { try { fs.unlinkSync(got.tmp); } catch { /* */ } return s3error(req, res, ...outcome.error); }
     xml(res, 200, `<CopyObjectResult xmlns="${XMLNS}"><ETag>${esc(etagOf(outcome.obj))}</ETag><LastModified>${isoOf(lastModified(outcome.obj))}</LastModified></CopyObjectResult>`);
 }
 
@@ -615,6 +666,8 @@ async function completeMultipart(req, res, zone, key) {
     if (!mayWrite(req.s3.key)) { req.resume(); return s3error(req, res, 'AccessDenied', 'This access key is read-only'); }
     const up = await mp.find(req.query.uploadId, zone, key);
     if (!up) { req.resume(); return s3error(req, res, 'NoSuchUpload', 'The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed.'); }
+    const cond = writeConditions(req);
+    if (cond.error) { req.resume(); return s3error(req, res, ...cond.error); }
     const body = await readXmlBody(req).catch((err) => ({ error: [err.code && STATUS[err.code] ? err.code : 'IncompleteBody', err.message] }));
     if (body.error) return s3error(req, res, body.error[0], body.error[1]);
     const items = body.text.match(/<Part>[\s\S]*?<\/Part>/g) || [];
@@ -626,7 +679,7 @@ async function completeMultipart(req, res, zone, key) {
     const kept = up.metadata && typeof up.metadata === 'object' ? up.metadata : model.parseJson(up.metadata, {});   // jsonb
     const md = { ...kept, etag: joined.etag };
     const outcome = await commitObject(req, zone, key, { tmp: joined.tmp, bytes: joined.bytes, sha256: joined.sha256, mime: up.content_type, md });
-    if (outcome.error) { try { fs.unlinkSync(joined.tmp); } catch { /* moved or gone */ } return s3error(req, res, outcome.error[0], outcome.error[1]); }
+    if (outcome.error) { try { fs.unlinkSync(joined.tmp); } catch { /* moved or gone */ } return s3error(req, res, ...outcome.error); }
     await mp.abort(up);
     const host = String(req.headers.host || '');
     xml(res, 200, `<CompleteMultipartUploadResult xmlns="${XMLNS}"><Location>https://${esc(host)}/${esc(zone.name)}/${esc(sigv4.awsEncode(key, true))}</Location>`
@@ -703,8 +756,9 @@ async function listObjects(req, res, zone, { v2 }) {
     const ek = effectiveKeySql(zone);
     const named = zone.is_default ? '' : ' AND o.zone_id = ?';
     const like = `${prefix.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+    const notRender = require('../sounds/schema').notRenderSql(await require('../sounds/schema').schema(), 'o');   // a drill's copy may predate it
     const page = (cursor, limit) => db.all(`SELECT * FROM (SELECT o.*, ${ek} AS s3_key FROM media_objects o WHERE ${scope.where}${named}
-        AND o.lifecycle_status = 'ready') x WHERE x.s3_key > ? AND x.s3_key LIKE ? ESCAPE '\\' ORDER BY x.s3_key LIMIT ?`,
+        AND o.lifecycle_status = 'ready' AND ${notRender}) x WHERE x.s3_key > ? AND x.s3_key LIKE ? ESCAPE '\\' ORDER BY x.s3_key LIMIT ?`,
     [...scope.args, ...(zone.is_default ? [] : [zone.id]), cursor, like, limit]);
     // Keys come in byte order. A delimiter folds every key below a common prefix into that prefix, so the cursor jumps
     // past the whole prefix (its last possible key) once the prefix is listed. A marker that is a common prefix itself

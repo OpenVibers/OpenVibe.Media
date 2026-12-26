@@ -20,10 +20,24 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         if (err && err.status === 400) return http.sendProblem(res, 400, err.code || 'frames.invalid_request', { detail: err.message || 'Invalid frame request' });
         if (err && err.status === 403) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Frame not found' });
         if (err && err.status === 404) return http.sendProblem(res, 404, err.code || 'resource.not_found', { detail: err.message || 'Frame not found' });
+        if (err && err.status === 413) return http.sendProblem(res, 413, err.code || 'media.quota.exceeded', { detail: err.message || 'The storage quota would be exceeded' });
         if (err && err.status === 410) return http.sendProblem(res, 410, err.code || 'frames.vod_gone', { detail: err.message || 'The source video is gone' });
         if (err && err.status === 429) { res.set('Retry-After', '5'); return http.sendProblem(res, 429, err.code || 'frames.busy', { detail: err.message || 'Frame rebuild queue is busy' }); }
         if (err && err.status === 503) return http.sendProblem(res, 503, err.code || 'frames.unavailable', { detail: err.message || 'Frame is unavailable' });
         return http.sendProblem(res, 503, 'frames.unavailable', { detail: 'Frame is unavailable' });
+    };
+    // A rebuild still running after the answer wait (service pendingAfterMs) is pending, not failed: 202 with a
+    // retry hint and no frame URL; an anonymous browser reader of a public object can read it like the 200.
+    const pendingOf = async (req, res, actor, at, run) => {
+        try { return await run(); } catch (err) {
+            if (!err || err.status !== 202 || res.headersSent) throw err;
+            const retryAfterS = Number.isSafeInteger(err.retryAfterS) && err.retryAfterS > 0 ? err.retryAfterS : 1;
+            if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
+            res.set('Retry-After', String(retryAfterS));
+            res.status(202).json({ object_id: req.params.objectId, at_ms: at, status: 'pending', code: 'frames.pending',
+                detail: 'The frame is still being built; retry shortly', retry_after_s: retryAfterS });
+            return null;
+        }
     };
     const atOf = (req) => {
         const raw = req.query.at_ms;
@@ -71,6 +85,32 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
     router.options('/:objectId/strip', readPreflight);
     router.options('/:objectId/assets/:leaf', readPreflight);
     router.options('/:objectId/search', searchPreflight);
+    router.options('/:objectId/batch', searchPreflight);
+    // Up to 60 frames at chosen times with one crop/width, from the same cache (a read: anonymous callers see public items).
+    router.post('/:objectId/batch', express.json({ limit: '16kb' }), async (req, res, next) => {
+        let actor = null;
+        try {
+            actor = await actorOf(req);
+            const out = await service.frameBatch(req.params.objectId, req.body, actor);
+            if (out && out.active) return next();
+            if (out && typeof out.release === 'function') {
+                const done = () => { try { out.release(); } catch { /* */ } };
+                if (res.destroyed || res.writableEnded || res.closed) done();
+                else { res.once('finish', done); res.once('close', done); res.once('error', done); }
+            }
+            if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
+            return res.json(out);
+        } catch (err) {
+            if (actor && actor.type === 'anonymous' && err && [400, 429, 503].includes(err.status)) res.set('Access-Control-Allow-Origin', '*');
+            return fail(res, next, err);
+        }
+    });
+    // Keep one frame as a private derived image of its owner (a write: a verified owner, never anonymous or delegated).
+    router.post('/:objectId/keep', express.json({ limit: '4kb' }), wrap(async (req, res) => {
+        const actor = await authenticate(req, { allowAnonymous: false, capability: 'media.derivative.create' });
+        const out = await service.frameKeep(req.params.objectId, req.body, actor);
+        return res.status(out.created ? 201 : 200).json(out);
+    }));
     router.post('/:objectId/search', async (req, res, next) => {
         let actor = null;
         try {
@@ -97,7 +137,8 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         const format = formatOf(req, res, next);
         if (format == null) return;
         const actor = await actorOf(req);
-        const out = await service.frameAt(req.params.objectId, at, actor, { format });
+        const out = await pendingOf(req, res, actor, at, () => service.frameAt(req.params.objectId, at, actor, { format, pending: true }));
+        if (out === null) return;
         if (out && out.active) return next();
         if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
         return res.json(out);
@@ -108,7 +149,8 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
         const format = formatOf(req, res, next);
         if (format == null) return;
         const actor = await actorOf(req);
-        const out = await service.frameImage(req.params.objectId, at, actor, { format });
+        const out = await pendingOf(req, res, actor, at, () => service.frameImage(req.params.objectId, at, actor, { format, crop: req.query.crop, width: req.query.w, pending: true }));
+        if (out === null) return;
         if (out && out.active) return next();
         if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
         res.type(out.mime || 'image/webp');
@@ -134,7 +176,7 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
             return fail(res, next, Object.assign(new Error('strip window must be at most four hours'), { status: 400, code: 'frames.invalid_request' }));
         }
         const actor = await actorOf(req);
-        const out = await service.frameStrip(req.params.objectId, from, to, actor, { limit });
+        const out = await service.frameStrip(req.params.objectId, from, to, actor, { limit, pending: true });
         if (out && out.active) return next();
         if (out && typeof out.release === 'function') {
             const done = () => { try { out.release(); } catch { /* */ } };
@@ -142,6 +184,12 @@ function createRoutes({ service = createFrameService(), authenticate = access.au
             else { res.once('finish', done); res.once('close', done); res.once('error', done); }
         }
         if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
+        // A strip that ran out of its work budget (MEDIA_FRAMES_STRIP_PENDING): 202 with the finished frames, or a
+        // status-only pending strip, and a retry hint; never 200, so a client does not take it for the whole window.
+        if (out && out.pending) {
+            res.set('Retry-After', String(out.pending.retry_after_s));
+            return res.status(202).json(out);
+        }
         return res.json(out);
     }));
     router.get('/:objectId/assets/:leaf', wrap(async (req, res, next) => {

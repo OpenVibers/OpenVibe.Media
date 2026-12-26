@@ -224,6 +224,21 @@ function createTimelineAtTool({ timeline, transcript, reads } = {}) {
                     segments.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
                     transcriptDoc = { language: doc?.language ?? null, segments: segments.slice(0, 200) };
                 } catch { transcriptUnavailable = true; }
+                // As in media.timeline.range: broadcast ownership is not access to the source recording, and a
+                // transcript denial may be the first sign it was hidden or withdrawn. Read timeline access again after
+                // the transcript attempt; a failed fresh read withholds the markers and ranges read before it, and a
+                // changed minute mapping withholds the captions.
+                let confirm;
+                try {
+                    confirm = await timeline.snapshotReadOnly(objectId, principal);
+                } catch (err) {
+                    throw snapshotToolError(err);
+                }
+                const sameMapping = !!confirm
+                    && String(confirm.object_id || objectId) === String(snap.object_id || objectId)
+                    && JSON.stringify(rangePieces(confirm, minuteStart, minuteEnd).map(selectedSpanKey))
+                        === JSON.stringify(rangePieces(snap, minuteStart, minuteEnd).map(selectedSpanKey));
+                if (transcriptDoc && !sameMapping) { transcriptDoc = null; transcriptUnavailable = true; }
             } else transcriptUnavailable = true;
         }
         await requireOwner(context, objectId);

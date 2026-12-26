@@ -27,7 +27,8 @@
  *                           threshold with its source, the rules, this app's promotion candidates (and what
  *                           would refuse each), and its decisions (media_object_tier_decisions) with 24-hour counts
  * GET    /tiers/objects/decisions  this app's native object decisions, newest first
- *                           (?object_id&action&outcome=done|already|refused|failed|dry_run&limit≤200&before_id)
+ *                           (?object_id&action&outcome=done|already|refused|failed|dry_run
+ *                           &receipt=decided|applied|already|held|refused|failed&limit≤200&before_id)
  * GET    /config…          the revisioned policies media.storage_tier and media.object_tier (openvibe-shared/config)
  * GET    /holds            this app's retention holds, newest first (?all=1 includes released;
  *                           ?object_id|vod_id|clip_id; ?limit≤200&before_id)
@@ -39,6 +40,8 @@
  * GET    /ops              this app's operator report (server/me/ops.js, as openvibe.media/me/ops shows
  *                           it to Network staff): failed jobs, missing media, projection, tiering, namespaces
  * POST   /ops/recompute    refresh this app's namespaces' usage snapshot from the rows
+ * GET    /ops/object       ?object_id (med_… or legacy ref) | vod_id | clip_id: what that object really has stored,
+ *                           its thumbnail, hover preview and CMAF timeline (server/objects/derivative-state.js)
  */
 'use strict';
 
@@ -250,7 +253,8 @@ router.delete('/vods/bulk', async (req, res) => {
                 // Delete media everywhere (local + B2 + R2) + sidecars/master
                 if (vod.file_path) {
                     freed += vod.file_size || 0;
-                    await vodStorage.deleteVodObjects(vod);
+                    // What happened to each stored copy, as the single delete reports it (DELETE /vods/:id `deletion`).
+                    result.deletion = await vodStorage.deleteVodObjects(vod);
                     tools.cleanupSeekableFile(vod.file_path);
                     try { if (vod.master_file_path && fs.existsSync(vod.master_file_path)) fs.unlinkSync(vod.master_file_path); } catch { /* */ }
                 }
@@ -446,7 +450,7 @@ router.get('/tiers/objects/policy', async (req, res) => {
             rules: policy.describe(settings),
             provider: { r2: { configured: vodStorage.providerConfigured('r2'), available: vodStorage.providerAvailable('r2') } },
             candidates: await objectTiers().candidates({ appId: req.appId, limit: req.query.limit, settings }),
-            decisions: { last_24h: await objectTiers().counts24h(req.appId), recent: (await objectTiers().listDecisions({ appId: req.appId, limit: 20 })).decisions },
+            decisions: { last_24h: await objectTiers().counts24h(req.appId), receipts_24h: await objectTiers().receipts24h({ appId: req.appId }), recent: (await objectTiers().listDecisions({ appId: req.appId, limit: 20 })).decisions },
             note: 'Read-only. The policy (media.object_tier) changes through /config/media.object_tier; candidates and decisions are this app\'s only.',
         });
     } catch (err) {
@@ -460,8 +464,9 @@ router.get('/tiers/objects/decisions', async (req, res) => {
         const q = req.query;
         if (q.action && !['promote', 'demote'].includes(String(q.action))) return res.status(400).json({ error: 'action must be promote or demote' });
         if (q.outcome && !objectTiers().OUTCOMES.includes(String(q.outcome))) return res.status(400).json({ error: `outcome must be one of ${objectTiers().OUTCOMES.join(', ')}` });
+        if (q.receipt && !objectTiers().RECEIPTS.includes(String(q.receipt))) return res.status(400).json({ error: `receipt must be one of ${objectTiers().RECEIPTS.join(', ')}` });
         res.json(await objectTiers().listDecisions({ appId: req.appId, objectId: q.object_id ? String(q.object_id) : null, action: q.action ? String(q.action) : null,
-            outcome: q.outcome ? String(q.outcome) : null, beforeId: q.before_id != null ? parseInt(q.before_id, 10) || 0 : null, limit: q.limit }));
+            outcome: q.outcome ? String(q.outcome) : null, receipt: q.receipt ? String(q.receipt) : null, beforeId: q.before_id != null ? parseInt(q.before_id, 10) || 0 : null, limit: q.limit }));
     } catch (err) {
         console.error('[Admin] Object tier decisions error:', err.message);
         res.status(500).json({ error: 'Failed to list object tier decisions' });
@@ -684,6 +689,21 @@ router.post('/ops/recompute', async (req, res) => {
     } catch (err) {
         console.error('[Admin] Usage recompute error:', err.message);
         res.status(500).json({ error: 'Failed to recompute usage' });
+    }
+});
+
+// GET /ops/object?object_id|vod_id|clip_id — one object's stored thumbnail, preview and CMAF state, read from its
+// rows and this disk (a clean tier policy and an empty orphan list say nothing about them). Reads only.
+router.get('/ops/object', async (req, res) => {
+    try {
+        if (!_opsStaffOnly(req, res)) return;
+        const ds = require('../objects/derivative-state');
+        const t = await ds.target({ appId: req.appId, object_id: req.query.object_id, vod_id: req.query.vod_id, clip_id: req.query.clip_id });
+        if (!t.obj) return res.status(t.status).json({ error: t.error });
+        res.json(await ds.report(t.obj));
+    } catch (err) {
+        console.error('[Admin] Object derivative report error:', err.message);
+        res.status(500).json({ error: 'Failed to build the object report' });
     }
 });
 

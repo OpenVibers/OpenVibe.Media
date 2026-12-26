@@ -10,7 +10,7 @@
  * GET /p/:slug           301 to OpenVibe.Community — pastes live there now
  * GET /p/:slug/raw       301 to OpenVibe.Community's raw text
  * GET /p/:slug/screenshot 301 to the screenshot's or avatar's media object (/o/<id>), else to Community
- * GET /t/:id             thumbnails (id = filename); ?w=&fmt= a resized WebP/AVIF/JPEG variant (F4)
+ * GET /t/:id             thumbnails (id = filename); ?w=&fmt= a resized WebP/AVIF/JPEG variant, or PNG up to 96 px (F4)
  * GET /f/:key            files with correct Content-Type + Range
  * GET /og-image.png      the site's share card
  * GET /robots.txt, /sitemap.xml, /llms.txt, /llms-full.txt   crawler files (crawl.js): the sitemap lists only
@@ -215,12 +215,15 @@ async function serveMediaRecord(kind, record, req, res) {
     // The share row is the audience authority for an item that has one; a legacy row keeps the column.
     let audience = visibility === 'private' ? 'private' : visibility === 'unlisted' ? 'link' : 'public';
     let onList = false;
+    // A share read that failed leaves the column's audience for entry (as before), but is not evidence that the
+    // item is public: the page then sends nothing out on its behalf (pages.relatedQueryAllowed).
+    let shareRead = true;
     if (sharing) {
         try {
             const share = await sharing.shareOf(kind, record.id);
             if (share && ['public', 'link', 'people', 'private'].includes(share.audience)) audience = share.audience;
             if (audience === 'people' || audience === 'private') onList = await sharing.canView(kind, record.id, req.shareClaims);
-        } catch (err) { console.warn('[Public] share audience:', err.message); }
+        } catch (err) { shareRead = false; console.warn('[Public] share audience:', err.message); }
     }
     // A member of a Specific-people item reads it like its owner; everybody else gets exactly the answer
     // a missing id gets — on the page as the gate, on the bytes as a 404 (never a 403 that names it).
@@ -295,10 +298,12 @@ async function serveMediaRecord(kind, record, req, res) {
         // The one view store's numbers for the page (server/views/unified.js); a legacy row with no store row
         // still shows its view_count, and the store is where the new API's views and engagement land.
         record.counts = await require('../views/unified').countsFor({ service: 'media', kind, id: String(record.id) });
-        res.set('Cache-Control', cache.htmlHeaders(visibility === 'public' ? { maxAge: 60, swr: 0 } : { private: true }));
+        // A shared cache keeps a page only everybody may read: a Specific-people share on a row still marked public
+        // (a grouped VOD whose sibling was made public) is the members' page, kept privately like the bytes.
+        res.set('Cache-Control', cache.htmlHeaders(visibility === 'public' && audience === 'public' && shareRead ? { maxAge: 60, swr: 0 } : { private: true }));
         const captionLangs = await require('./captions').languagesForRecord(kind, record, req).catch(() => []);
         if (!train) require('openvibe-shared/agent-layer').noTraining(res);
-        return res.type('html').send(pages.renderWatchPage(kind, record, await require('../objects/readiness').forRow(record), captionLangs, { train }));
+        return res.type('html').send(pages.renderWatchPage(kind, record, await require('../objects/readiness').forRow(record), captionLangs, { train, audience: shareRead ? audience : null }));
     }
     if (drill.refuseBytes(res)) return;
 

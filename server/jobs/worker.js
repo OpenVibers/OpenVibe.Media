@@ -57,6 +57,7 @@ async function sweepWorkDirs() {
 let lastPruneAt = 0;
 let lastThumbBackfillAt = 0;
 let lastPreviewBackfillAt = 0;
+let lastEnrichBackfillAt = 0;
 let kicked = false;
 
 function lanes() {
@@ -129,7 +130,7 @@ async function execute(row, laneName) {
             const code = (err && err.code) || null;
             const more = !permanent && code !== 'media_unavailable' && attempts < (fresh ? fresh.max_attempts : row.max_attempts);
             const retryIn = err && err.retryAfterS != null ? err.retryAfterS : backoffS(spec || {}, attempts);
-            const provenance = { ...(err && err.sourceId != null ? { source_id: Number(err.sourceId) } : {}), ...(err && err.sourceSig != null ? { source_sig: String(err.sourceSig) } : {}) };
+            const provenance = { ...(err && err.sourceId != null ? { source_id: Number(err.sourceId) } : {}), ...(err && err.sourceSig != null ? { source_sig: String(err.sourceSig) } : {}), ...(err && err.noFrame === true ? { no_frame: true } : {}) };
             const failResult = code === 'media_unavailable'
                 ? { skipped: true, reason: 'media_unavailable', message: (err && err.message) || String(err), ...provenance }
                 : (Object.keys(provenance).length ? provenance : null);
@@ -209,6 +210,13 @@ async function tick() {
                 try { await require('./preview').sweepMissing({ now, limit: cfg().previewBackfillBatch }); }
                 catch (err) { console.warn('[Jobs] preview backfill:', err.message); }
             }
+            // Media enrichment backfill (enrich-backfill.js; off unless MEDIA_ENRICH_BACKFILL_MIN): live, new, then older.
+            const enrichMs = cfg().enrichBackfillMin * 60 * 1000;
+            if (enrichMs > 0 && now - lastEnrichBackfillAt > enrichMs) {
+                lastEnrichBackfillAt = now;
+                try { await require('./enrich-backfill').sweep({ now }); }
+                catch (err) { console.warn('[Jobs] enrichment backfill:', err.message); }
+            }
             if (now - lastSweepAt > 3600 * 1000) {
                 lastSweepAt = now;
                 await sweepWorkDirs();
@@ -224,7 +232,14 @@ async function tick() {
                 const max = held ? 1 : lane.max;
                 const waited = held ? { waitedS: cfg().heavyMaxWaitMin * 60 } : {};
                 // Batch work asks the host first (headroom.js; off unless MEDIA_HEADROOM_CMD): the other lanes never wait.
-                if (lane.name === 'heavy' && inLane('heavy') < max && (await headroom.ask()).batch === 'defer') continue;
+                if (lane.name === 'heavy' && inLane('heavy') < max && (await headroom.ask()).batch === 'defer') {
+                    // Each job it leaves queued counts once per defer run: media_headroom_held_total{work="heavy_job"}.
+                    // Only the jobs this tick could have claimed (while somebody records, those that waited their hour),
+                    // all of them (limit null): any cut kept returning the same oldest ids, so a job queued after them never
+                    // counted (at 100, then at 10,000). At most 50 per tenant and lane are queued, read every poll only while deferred.
+                    try { headroom.held('heavy_job', await queue.dueIds(lane.types, { ...waited, limit: null }), { all: true }); } catch (err) { console.warn('[Jobs] headroom held count:', err.message); }
+                    continue;
+                }
                 // A stopped worker claims nothing more (11-18: a tick already under way when stop() ran claimed a job
                 // queued after it, so runNow found it taken; at a deploy's stop it left a job leased until expiry).
                 while (started && inLane(lane.name) < max) {

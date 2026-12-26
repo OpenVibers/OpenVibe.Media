@@ -17,6 +17,8 @@
  *
  *   GET  /api/v2/me/ops[?app]            failed jobs, missing media, projection, tiering, namespaces (me/ops.js)
  *   POST /api/v2/me/ops/recompute[?app]  refresh the namespaces' usage snapshot
+ *   GET  /api/v2/me/ops/object[?app]&object_id|vod_id|clip_id   one object's stored thumbnail, preview and CMAF
+ *                                        state (objects/derivative-state.js)
  *   GET  /me/ops, POST /me/ops/recompute the page and its form
  *
  * The app-key twin of the operator report is GET/POST /api/v1/:app/admin/storage/ops (admin/routes.js).
@@ -171,6 +173,22 @@ function createMeRoutes({ auth }) {
         }
     });
 
+    api.get('/ops/object', limits('media.me.ops_object'), async (req, res) => {
+        if (!needPerson(req, res)) return;
+        if (!can(req.person, 'staff.site.view')) return problem(res, 403, 'capability.denied', 'staff.site.view not granted');
+        const s = opsScope(req);
+        if (s.error) return problem(res, 400, 'media.me.invalid', s.error);
+        try {
+            const ds = require('../objects/derivative-state');
+            const t = await ds.target({ appId: s.appId, object_id: req.query.object_id, vod_id: req.query.vod_id, clip_id: req.query.clip_id });
+            if (!t.obj) return problem(res, t.status, t.status === 404 ? 'media.object.not_found' : 'media.me.invalid', t.error);
+            res.json(await ds.report(t.obj));
+        } catch (err) {
+            console.error('[Me] object report error:', err.message);
+            problem(res, 500, 'media.ops.report_failed', 'Failed to build the object report');
+        }
+    });
+
     // A recompute counts every namespace's rows again: a staff button, pressed a few times at most.
     api.post('/ops/recompute', limits('media.me.ops_recompute', { minute: 6, hour: 60 }), async (req, res) => {
         if (!needPerson(req, res)) return;
@@ -253,4 +271,4 @@ function createMeRoutes({ auth }) {
     return { api, pages: site };
 }
 
-module.exports = { createMeRoutes, personFromClaims, sameOrigin };
+module.exports = { createMeRoutes, personFromClaims, sameOrigin, identify };

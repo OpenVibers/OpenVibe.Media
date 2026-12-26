@@ -57,6 +57,9 @@ const ready = (async () => {
     // Demand rollups (F2.4, placement/demand.js): reads per object × region × 5-minute bucket on the same handle.
     require('./placement/demand').useValkey(valkey);
     if (!drill.enabled) await require('./revocations').load();
+    // A restore drill's copy may predate sounds: which of its objects are renders is read once, before it serves
+    // (derive.isSoundRender cannot wait for it; sounds/schema.js).
+    else await require('./sounds/schema').schema();
     await require('./vod/tier-config').init(require('./vod/vod-storage').DEFAULTS);
     await require('./objects/tier-policy').init();
     await require('./placement/cost-tiers').init();
@@ -288,6 +291,9 @@ const ready = (async () => {
     const me = require('./me/routes').createMeRoutes({ auth: userAuthClient });
     app.use('/api/v2/me', me.api);
     app.use('/me', me.pages);
+    // The images the unsafe-image review holds for a person (server/objects/review-queue.js), for Network's review
+    // inbox: staff.content.moderate, read-only. Ahead of /api/v1/:app/… so "review-queue" is never a tenant.
+    app.use('/api/v1/review-queue', require('./objects/review-queue').router({ auth: userAuthClient }));
     // The authority resource index (ADR-048 §3, plan T13 step 8; capability media.resource.read): the resources
     // Media owns — its media objects — as common.resource-summary@1, for OpenVibe.Services to fan out and merge.
     // Loopback and a Network service token, like the other first-party routes (server/service-guard.js); mounted
@@ -347,6 +353,8 @@ const ready = (async () => {
     // first and hover previews keep working.
     const frameService = require('./frames/service').createFrameService();
     app.use(require('./frames/routes').createRoutes({ service: frameService, enabled: !drill.enabled }));
+    // Sound peaks (media.sound-peaks@1) under the frames' access rules; off unless MEDIA_SOUND_PEAKS=1.
+    app.use(require('./sounds/peaks-routes').createRoutes({ service: require('./sounds/peaks').createPeaksService({ frames: frameService }) }));
     const timeline = require('./timelines/runtime').createRuntime({
         config, recorder: require('./vod/recorder'),
         enabled: !drill.enabled && process.env.MEDIA_TIMELINE_ENABLED === '1',
@@ -536,6 +544,8 @@ const ready = (async () => {
         // Object model: purge native objects whose soft-delete retention has passed (held ones are kept).
         every(60 * 60 * 1000, async () => {
             try { const n = await require('./objects/model').purgeExpired(); if (n) console.log(`[Objects] Purged ${n} expired deleted object(s)`); } catch (err) { console.warn('[Objects] purge:', err.message); }
+            // A deleted account's media that a retention hold kept: erased once the hold is released (server/account-data.js).
+            try { const r = await require('./account-data').eraseReleased(); if (r.erased) console.log(`[AccountData] Erased ${r.erased} item(s) of deleted accounts after their hold, ${r.still_held} still held`); } catch (err) { console.warn('[AccountData] after-hold sweep:', err.message); }
             // A projected object (a deleted clip's/VOD's) whose durable timeline delete failed keeps its rows; retry them.
             try { const r = await require('./objects/timeline').sweepPendingRemovals(); if (r.objects) console.log(`[Objects] Timeline retry: ${r.removed} row(s) of ${r.objects} gone object(s) removed, ${r.pending} still pending`); } catch (err) { console.warn('[Objects] timeline retry:', err.message); }
             try {
@@ -612,6 +622,11 @@ const ready = (async () => {
         require('./watch-ids').backfillAll({ log: console })
             .then((r) => console.log(`[WatchId] backfill done: ${r.filled} row(s) filled, ${r.remaining} left without an id`))
             .catch((err) => console.warn('[WatchId] backfill stopped:', err.message));
+        // Clips cut in recording time before #890 were saved public over a private recording: once, each is brought
+        // down to its recording's visibility (vod/recording-clip-caps.js); a failure leaves it for the next boot.
+        require('./vod/recording-clip-caps').sweep({ sharing: app.locals.sharing, log: console })
+            .then((r) => { if (!r.skipped) console.log(`[Clips] recording clips: ${r.capped} of ${r.checked} capped at their recording's visibility${r.failed ? `, ${r.failed} left for the next boot` : ''}`); })
+            .catch((err) => console.warn('[Clips] recording clip sweep stopped (tried again at the next boot):', err.message));
     });
 
     // A drill whose port is taken stops instead of running unready.
@@ -654,7 +669,10 @@ const ready = (async () => {
             () => require('./s3/usage').flush().catch((err) => console.warn('[S3] usage flush at stop:', err.message)),
             () => require('./placement/b2-reads').flush().catch((err) => console.warn('[B2] read counts flush at stop:', err.message)),
         ],
-        close: [async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); }, () => db.close()],
+        // The origin reads GET /o/:id buffered (objects/origin-reads.js) are written after the drain, so the reads the
+        // drain served count too, and before the database closes.
+        close: [async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); },
+            () => require('./objects/origin-reads').flush(), () => db.close()],
         deadlineMs: 70000,
         deadlineExitCode: 0,
     });
