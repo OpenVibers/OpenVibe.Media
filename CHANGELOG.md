@@ -145,6 +145,11 @@
   the connection is reset, so the remux's own reads of a B2 copy now come through Media whole and checked (failing
   over to the next copy, or a 404 the remux stops on) instead of a redirect. Players keep the redirect. What those
   reads take from B2 counts against its daily cap as clip downloads (`download`), not as playback.
+- **A review queue for Network's review inbox (2026-12-22).** Images held by the unsafe-image review had no list a
+  person could read, so Network's review inbox could not show them beside the publications. `GET
+  /api/v1/review-queue` answers the pending and hidden images, oldest first, to staff holding
+  `staff.content.moderate`: ids, tenant, type, state and the reason in words, never the image, a URL, a file name or
+  the owner. It is read-only: Vision's operator route still decides. Quarantines stay with Vision's operator report.
 - **A recording whose chunk segment did not merge is retried, not published short (2026-12-22).** Finalize noted
   `merge_failed` and still made the recording ready from the base file alone, so the tail was missing and no retry ran.
   Now it stays `needs_review` and hidden at the duration measured from what merged (never the wall clock), the
@@ -161,6 +166,14 @@
   supplies, the module or the handle, runs that store's `ready()` (or a real round trip when it has none), counts the
   tenants on it, and the gauges and the protected-session count read the same store. A broken store still fails `db`
   by name. `test/ready-store.test.js`.
+- **A slow frame can answer "pending" (2026-12-22, off by default).** A cold single-frame rebuild that ran past its
+  deadline answered 503, so a client could not tell work still going from work that failed. With
+  `MEDIA_FRAMES_PENDING_AFTER_MS` above 0, `GET /v1/frames/:id` and `/image` wait at most that long, then answer 202
+  `frames.pending` with `Retry-After` and no frame URL while the rebuild goes on; a retry joins the same build and the
+  next read after it is a normal 200, or the build's error if it failed. Missing or denied objects stay 404, also when
+  access ends during the wait. This wait covers only the single-frame routes: strips keep their own budget (pending
+  only under `MEDIA_FRAMES_STRIP_PENDING`), and search and the MCP frame tools wait as before.
+  Docs: `docs/on-demand-frames.md`.
 - **MPEG-TS (JSMPEG) streams can be recorded (2026-12-22).** A JSMPEG stream had no VOD, no clips and no transcript,
   because Media had no MPEG-TS ingest. `POST /api/v1/:app/vods/:id/ingest/mpegts { url, audio_url? }` answers 202 like
   `/ingest/rtmp`. Media GETs the allow-listed `http://` source itself (`MEDIA_MPEGTS_PULL_ALLOW`, default

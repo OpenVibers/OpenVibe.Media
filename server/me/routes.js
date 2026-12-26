@@ -271,4 +271,4 @@ function createMeRoutes({ auth }) {
     return { api, pages: site };
 }
 
-module.exports = { createMeRoutes, personFromClaims, sameOrigin };
+module.exports = { createMeRoutes, personFromClaims, sameOrigin, identify };
