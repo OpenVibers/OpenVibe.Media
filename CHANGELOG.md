@@ -122,6 +122,15 @@
   429 with the time to come back past it; pages, pictures, files on our disk and in R2 have no share.
 - **A list keeps one order (2026-12-23).** Clips made in the same second changed places between two pages: one was shown
   twice and another left out. Every vod, clip and asset list ends in the id.
+- **A recording's repair copy stays until it is proven unneeded (2026-12-23).** A WebM recording's lossless
+  `.master.mkv` was removed by finalize even when its length could not be measured, the decode check could not run,
+  the merge failed or the recording was under a hold. The health job removed it after any clean probe, without
+  comparing lengths, and the master sweep removed the master of a healthy VOD, or of a removed VOD that was still
+  held, and did the same when it could not read the VOD rows at all. All three now ask one rule
+  (`server/vod/master-retention.js`): a measured master, a served file as long (8 s slack), a passed decode, no
+  finalize issue, no hold or broadcast-part protection. Otherwise the master stays and the log says why. The health
+  job's clean scan only probes, so it decodes the served file's opening seconds itself before it reclaims a master (an
+  offloaded file cannot be decoded here and keeps it). The sweep only takes masters of removed, unheld VODs.
 - **`/api/ready` asks the store it was given (2026-12-22).** The `db` check always went through the database module
   (`db.getDb().ready()`), so readiness built with the app's own openvibe-sdk/db handle (PGlite or PostgreSQL) failed
   `db` with "db.getDb is not a function" and answered 503 while the store worked. It now takes the store the caller
