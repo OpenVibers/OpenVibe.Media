@@ -6,7 +6,8 @@
  *   batch    run | defer (with each reason)
  *   storage  offload | keep | unknown
  * Media asks it before it takes batch work: the worker's heavy lane (split, remux, CMAF, pack, renditions) and the R2
- * promotions of the tiering sweep wait while it says defer. Critical work keeps its own lanes and never asks:
+ * promotions of the tiering sweep wait while it says defer, and so do routine VOD offloads to B2 (vod-storage.js
+ * hostOffloadPlan; its disk-pressure drain never waits). Storage offload moves finished recordings to B2 sooner. Critical work keeps its own lanes and never asks:
  * thumbnails and hashes (light), finalize, clip cuts, the composer's playback copy, and a thumbnail a request runs now.
  *
  * Off by default: with MEDIA_HEADROOM_CMD empty nothing is run and batch work goes on exactly as before. On, the

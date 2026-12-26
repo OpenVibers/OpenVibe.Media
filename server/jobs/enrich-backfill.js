@@ -1,0 +1,116 @@
+/**
+ * OpenVibe.Media — the media enrichment backfill queue (plan-media-brain §4: live first, then new, then backfill).
+ *
+ * Each run queues one enrichment step, the seek sprite (object.sprite, server/jobs/previews.js; the storyboard of
+ * server/timelines/storyboard.js reads it), for a few ready video objects that do not have one yet. Eligible: ready
+ * and not deleted, a vod/clip or a video/* object (never audio-only), not a virtual clip or recording (they play their
+ * source's bytes), not an audio-only recording or clip (vods/clips.audio_only: their file is still video/webm), not
+ * under a hold, not a developer project's tenant (a project pays for its own compute), no `sprite` variant yet, no
+ * object.sprite job of anyone's already waiting or running, and never queued by this backfill before. At run time a
+ * backfill job whose object has since been held or got its sprite ends skipped (skipReason, previews.js runSprite).
+ * Its jobs do not count against a tenant's active-job cap (queue.js enqueue), so they never refuse the tenant's work.
+ *
+ * Order, in three lanes: `live` (made in the last MEDIA_ENRICH_NEW_HOURS from a live stream: a recording that has
+ * just ended), then `new` (any other object made in that window), then `backfill` (older), newest first within each.
+ * The jobs say their lane in created_by (system:enrich-live|new|backfill); the worker's claim takes a
+ * system:enrich-backfill job only when no other job of its lane is due (queue.js claim), so a backlog of old objects
+ * never delays a live or a new one, even one queued after it.
+ *
+ * Idempotent: the key `enrich.sprite:<object id>` is used once per object, so a second run (or two at once) queues
+ * nothing new for an object already queued, done, failed or skipped, and an object that has a sprite is never
+ * picked. At most MEDIA_ENRICH_BACKFILL_BATCH of these jobs are queued or running at a time; a run fills the room.
+ *
+ * Off by default: MEDIA_ENRICH_BACKFILL_MIN = 0 (the worker never runs it). sweep() → { queued: [{ id, app_id,
+ * lane, job_id }], active, room }.
+ */
+'use strict';
+
+const db = require('../db/database');
+const config = require('../config');
+
+const STEP = 'sprite';
+const TYPE = 'object.sprite';
+const LANES = ['live', 'new', 'backfill'];
+const keyFor = (objectId) => `enrich.${STEP}:${objectId}`;
+
+/** created_at text (YYYY-MM-DD HH:MM:SS UTC, or ISO) → ms, NaN when unreadable. */
+function timeMs(value) {
+    if (!value) return NaN;
+    const t = String(value);
+    return Date.parse(/Z$|[+-]\d\d:?\d\d$/.test(t) ? t : t.replace(' ', 'T') + 'Z');
+}
+
+/** Which lane an object is in: live, new or backfill. Pure. A stream's recording counts from when it ended (its
+ *  start, created_at, plus its duration): a 30 h stream that ended a minute ago is live, not a day-old backlog item. */
+function laneOf(row, { now = Date.now(), newHours = config.jobs.enrichNewHours } = {}) {
+    const created = timeMs(row.created_at);
+    if (!Number.isFinite(created)) return 'backfill';
+    let md = {};
+    try { md = JSON.parse(row.metadata || '{}') || {}; } catch { /* no metadata */ }
+    const stream = md.managed_stream_id != null || md.recording === true;
+    const since = stream ? created + Math.max(0, Number(md.duration_seconds) || 0) * 1000 : created;
+    if (now - since > newHours * 3600 * 1000) return 'backfill';
+    return stream ? 'live' : 'new';
+}
+
+/** The eligible objects, newest first: at most `window` rows. */
+async function candidates(window) {
+    return await db.all(`SELECT o.id, o.app_id, o.kind, o.mime_type, o.metadata, o.created_at FROM media_objects o
+        WHERE o.lifecycle_status = 'ready' AND o.deleted_at IS NULL
+          AND (o.kind IN ('vod', 'clip') OR o.mime_type LIKE 'video/%')
+          AND COALESCE(o.mime_type, '') NOT LIKE 'audio/%'
+          AND o.app_id NOT LIKE 'prj\\_%'
+          AND o.metadata NOT LIKE '%"virtual":true%'
+          AND NOT ${db.heldSql('o.id')}
+          AND NOT EXISTS (SELECT 1 FROM vods vo WHERE vo.object_id = o.id AND vo.audio_only)
+          AND NOT EXISTS (SELECT 1 FROM clips c WHERE c.object_id = o.id AND c.audio_only)
+          AND NOT EXISTS (SELECT 1 FROM media_variants v WHERE v.object_id = o.id AND v.variant_name = ?)
+          AND NOT EXISTS (SELECT 1 FROM media_jobs j WHERE j.app_id = o.app_id AND j.idempotency_key = ? || o.id)
+          AND NOT EXISTS (SELECT 1 FROM media_jobs s WHERE s.object_id = o.id AND s.job_type = ? AND s.status IN ('proposed', 'queued', 'running'))
+        ORDER BY o.created_at DESC, o.id DESC LIMIT ?`, [STEP, `enrich.${STEP}:`, TYPE, window]);
+}
+
+/** A backfill job about to run: why it should not, or null. Checked again at run time (previews.js runSprite), since
+ *  between the queueing and the run the object may have been put under a hold or got its sprite another way. */
+async function skipReason(job, src) {
+    if (!job || !String(job.created_by || '').startsWith('system:enrich-')) return null;
+    if (await require('../objects/model').isHeld(src.id)) return 'held';
+    if (await db.get('SELECT 1 AS x FROM media_variants WHERE object_id = ? AND variant_name = ?', [src.id, STEP])) return 'has_sprite';
+    return null;
+}
+
+/** The objects a run would queue, in order (live, new, backfill; newest first in each). */
+async function plan({ limit, now = Date.now() } = {}) {
+    const rows = await candidates(Math.max(100, limit * 10));
+    const ranked = rows.map((row, i) => ({ row, i, lane: laneOf(row, { now }) }))
+        .sort((a, b) => LANES.indexOf(a.lane) - LANES.indexOf(b.lane) || a.i - b.i);
+    return ranked.slice(0, limit).map(({ row, lane }) => ({ id: row.id, app_id: row.app_id, lane, row }));
+}
+
+async function sweep({ now = Date.now(), batch = config.jobs.enrichBackfillBatch } = {}) {
+    const active = Number((await db.get(`SELECT COUNT(*) AS n FROM media_jobs
+        WHERE created_by LIKE 'system:enrich-%' AND status IN ('queued', 'running')`)).n);
+    const room = Math.max(0, batch - active);
+    const queued = [];
+    if (!room) return { queued, active, room };
+    const queue = require('./queue');
+    const spec = require('./previews').sprite;
+    for (const { row, ...item } of await plan({ limit: room, now })) {
+        try {
+            const r = await queue.enqueue({
+                appId: item.app_id, type: TYPE, objectId: item.id, params: spec.validate({ obj: row, params: {} }),
+                idempotencyKey: keyFor(item.id), createdBy: `system:enrich-${item.lane}`,
+            });
+            if (r.created) queued.push({ ...item, job_id: r.job.id });
+        } catch (err) {
+            console.warn(`[Enrich] backfill could not queue ${item.id}: ${err.message}`);
+        }
+    }
+    if (queued.length) {
+        console.log(`[Enrich] backfill: queued ${queued.length} sprite job(s) (${LANES.map((l) => `${l} ${queued.filter((q) => q.lane === l).length}`).join(', ')})`);
+        try { require('./worker').kick(); } catch { /* the next tick */ }
+    }
+    return { queued, active, room };
+}
+
+module.exports = { sweep, plan, laneOf, keyFor, skipReason, LANES, BACKFILL_CREATOR: 'system:enrich-backfill' };

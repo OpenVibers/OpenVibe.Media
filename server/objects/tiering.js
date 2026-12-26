@@ -744,11 +744,23 @@ function promoteReason(c, s, slot) {
 
 /** What the policy would promote now, each with what (on record) would refuse it; database only. */
 async function candidates({ appId = null, limit = 20, now = Date.now(), settings = policy.settings() } = {}) {
-    return (await Promise.all((await promotionCandidates(settings, { now, appId, limit: Math.min(Math.max(parseInt(limit, 10) || 20, 1), 200) })).map(async (c) => ({
-        object_id: c.id, app_id: c.app_id, kind: c.kind, class: c.class, value_per_dollar: c.value_per_dollar, value_basis: c.value_basis || valueBasis(c),
-        size_bytes: c.size_bytes, unique_viewers_7d: c.unique_viewers_7d, days_viewed_7d: c.days_viewed_7d, last_viewed_day: c.last_viewed_day, origin_7d: c.origin_7d || null,
-        blocked_by: await promoteRefusal(c, { locs: await model().listLocations(c.id), held: await model().isHeld(c.id) }),
-    }))));
+    const list = await promotionCandidates(settings, { now, appId, limit: Math.min(Math.max(parseInt(limit, 10) || 20, 1), 200) });
+    // Each candidate's measured 7-day origin reads and cost, whether or not the origin rule is on: the figures an
+    // operator picks promoteMinOriginMisses7d and promoteMinOriginUsd7d from. A failed read is null with
+    // origin_7d_error, never 0 misses.
+    let figures = null;
+    try { figures = await originReads.stats({ ids: list.filter((c) => !c.origin_7d).map((c) => c.id), now }); } catch (err) {
+        console.warn('[ObjectTiers] origin reads not readable:', err.message);
+    }
+    return await Promise.all(list.map(async (c) => {
+        const origin = c.origin_7d || (figures ? figures.get(c.id) || { misses: 0, bytes: 0, usd: 0 } : null);
+        return {
+            object_id: c.id, app_id: c.app_id, kind: c.kind, class: c.class, value_per_dollar: c.value_per_dollar, value_basis: c.value_basis || valueBasis(c),
+            size_bytes: c.size_bytes, unique_viewers_7d: c.unique_viewers_7d, days_viewed_7d: c.days_viewed_7d, last_viewed_day: c.last_viewed_day, origin_7d: origin,
+            ...(origin ? {} : { origin_7d_error: 'unreadable' }),
+            blocked_by: await promoteRefusal(c, { locs: await model().listLocations(c.id), held: await model().isHeld(c.id) }),
+        };
+    }));
 }
 
 // ── The sweep ────────────────────────────────────────────────
@@ -1120,6 +1132,13 @@ async function report({ appId = null, limit = 20 } = {}) {
     for (const c of await promotionCandidates(settings, { appId, limit: 100000 })) if (!await db.isSandboxTenant(c.app_id)) eligible++;
     const n = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 50);
     const last = sweepState.lastResult;
+    // Every object's measured 7-day origin reads and cost (./origin-reads.js), the most misses first. Unreadable is
+    // said as such: an empty list would read as "no object missed the hot copy".
+    let origin;
+    try { origin = await originReads.summary({ appId, limit: n }); } catch (err) {
+        console.warn('[ObjectTiers] origin reads not readable:', err.message);
+        origin = { days: popularity.WINDOW_DAYS, error: 'unreadable', totals: null, objects: [] };
+    }
     return {
         gate: { active: !!settings.active, source: policy.thresholds(settings).active.source },
         policy: Object.fromEntries(Object.keys(policy.DEFAULTS).filter((k) => k !== 'active').map((k) => [k, settings[k]])),
@@ -1127,6 +1146,7 @@ async function report({ appId = null, limit = 20 } = {}) {
         eligible_to_promote: eligible,
         // Kept apart from the eligible count: demand enough to promote, but over promoteMaxSizeMb (see oversizeBlocked).
         oversize_blocked: await oversizeBlocked(settings, { appId, limit: n }),
+        origin_7d: origin,
         decisions_24h: await counts24h(appId),
         receipts_24h: await receipts24h({ appId, limit: n }),
         recent: (await listDecisions({ appId, limit: n })).decisions.map((d) => ({ id: d.id, decided_at: d.decided_at, app_id: d.app_id, object_id: d.object_id,

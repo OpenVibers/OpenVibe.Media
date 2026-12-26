@@ -71,6 +71,13 @@
   and a measured copy's size counts for its store and its item. `/admin/storage/buckets` no longer sums only the
   buckets it could scan: when a scan fails, `costs.totalStorageMonthly` is null and `costs.unknown` names the bucket.
   Prices are unchanged; R2's page says Standard storage goes to $0.0185/GB-month on 2027-03-15.
+- **S3 conditional writes (2026-12-23).** `PutObject`, `CompleteMultipartUpload` and the `CopyObject` target now honour
+  `If-None-Match: *` (write only a new key) and `If-Match: <etag>` (write only over that object), as S3 does: 412
+  `PreconditionFailed`, or 404 `NoSuchKey` for `If-Match` on a missing key. The check is made in the one commit path
+  after the tenant's quota lock, and the key's current object is now read after that lock too. So of two writers
+  racing on one ETag only one commits; before, the second could pass a stale read and end in a 500. A delete that
+  lands between that read and the write (deletes do not take the lock) makes an `If-Match` write `NoSuchKey`, not a new
+  object over the deleted one. A refused Complete keeps its upload. Nothing changes for a write without these headers.
 - **A recording or clip that becomes private takes its pictures with it (2026-12-23, the owner's card).** `/t/<name>`
   of a thumbnail or hover preview answered anyone who had saved the address, and Cloudflare kept a public copy for a
   week (1,031 files were renamed by hand on 12-23). A change to private (a VOD's or clip's `PUT`, so Live's single and
@@ -97,6 +104,16 @@
   killed at its time budget or by a restart, or one whose probe timed out, is asked again later, and a recording
   deleted while it is rebuilt is not brought back by the rebuilt copy.
 
+- **An enrichment backfill that puts live and new videos first (2026-12-23, off).** `MEDIA_ENRICH_BACKFILL_MIN`
+  (default `0`, never) runs `server/jobs/enrich-backfill.js`: it queues seek sprites (`object.sprite`) for ready videos
+  that have none, a stream that just ended first, then new objects, then older ones, newest first, at most
+  `MEDIA_ENRICH_BACKFILL_BATCH` (4) at a time. Each object gets one job ever, so running it twice queues nothing.
+  The worker takes an older object's job only when no other job of its lane is due, so a backlog never delays new
+  work. Audio (also an audio-only recording or clip kept as webm), virtual clips, held, deleted and developer-project
+  objects are skipped, and so is an object whose sprite job already waits. A stream counts as just ended from its end,
+  not its start. A job whose object was held or got its sprite after it was queued ends skipped when it runs. These
+  jobs do not count against a tenant's 50 active jobs, so they never get the tenant's own work refused.
+
 - **Recordings cost less to send (2026-12-23).** The paid store hit its daily download cap and refused every read until
   midnight UTC. The cache on our own disk grows from 5 GB to 60 GB (it gives way below 40 GB free) and keeps a slice
   30 days; a download goes through it like playback; replacing a file refreshes only the slices the cache holds, not
@@ -105,6 +122,15 @@
   429 with the time to come back past it; pages, pictures, files on our disk and in R2 have no share.
 - **A list keeps one order (2026-12-23).** Clips made in the same second changed places between two pages: one was shown
   twice and another left out. Every vod, clip and asset list ends in the id.
+- **A recording's repair copy stays until it is proven unneeded (2026-12-23).** A WebM recording's lossless
+  `.master.mkv` was removed by finalize even when its length could not be measured, the decode check could not run,
+  the merge failed or the recording was under a hold. The health job removed it after any clean probe, without
+  comparing lengths, and the master sweep removed the master of a healthy VOD, or of a removed VOD that was still
+  held, and did the same when it could not read the VOD rows at all. All three now ask one rule
+  (`server/vod/master-retention.js`): a measured master, a served file as long (8 s slack), a passed decode, no
+  finalize issue, no hold or broadcast-part protection. Otherwise the master stays and the log says why. The health
+  job's clean scan only probes, so it decodes the served file's opening seconds itself before it reclaims a master (an
+  offloaded file cannot be decoded here and keeps it). The sweep only takes masters of removed, unheld VODs.
 - **`/api/ready` asks the store it was given (2026-12-22).** The `db` check always went through the database module
   (`db.getDb().ready()`), so readiness built with the app's own openvibe-sdk/db handle (PGlite or PostgreSQL) failed
   `db` with "db.getDb is not a function" and answered 503 while the store worked. It now takes the store the caller
