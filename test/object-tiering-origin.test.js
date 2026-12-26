@@ -252,6 +252,24 @@ const crypto = require('crypto');
     assert.strictEqual((await origin.stats({ ids: [racing.id], now })).get(racing.id).misses, 40);
     console.log('✅ a flush during another one returns after that write commits: the sweep never reads before it');
 
+    // ── 7. Too big to promote (main's oversize_blocked): the same demand rules, so the origin rule counts there too ──
+    const bigObject = async () => model.createObject({ app_id: 'live', namespace: 'live', kind: 'file', visibility: 'public', lifecycle_status: 'ready',
+        mime_type: 'application/octet-stream', size_bytes: 3 * 1024 * 1024, canonical_provider: 'local', metadata: { filename: 'big.bin' } });
+    const bigB2 = await bigObject();           // in demand, over the 1 MB bound, 40 B2 reads of 1 GB: $0.40
+    const bigQuiet = await bigObject();        // in demand, over the bound, no origin reads
+    for (const id of [bigB2, bigQuiet]) await steadyViews(id);
+    for (let i = 0; i < 40; i++) origin.record({ objectId: bigB2, provider: 'b2', bytes: GB, now });
+    const blocked = async () => {
+        const r = await tiering.report({ appId: 'live' });
+        const swept = await tiering.oversizeBlockedCount(policy.settings(), { now });
+        assert.strictEqual(r.oversize_blocked.count, swept.count, 'the report and the sweep count read the same rows');
+        return [r.oversize_blocked.objects.map((o) => o.object_id).sort(), r.origin_7d.objects.some((o) => o.object_id === bigB2)];
+    };
+    assert.deepStrictEqual(await blocked(), [[bigB2], true], 'rule on: only the object with the misses and cost is blocked by size alone; its reads are listed');
+    await policy.set({ promoteMinOriginMisses7d: 0, promoteMinOriginUsd7d: 0 }, { actor, reason: 'test: origin rule off' });
+    assert.deepStrictEqual(await blocked(), [[bigB2, bigQuiet].sort(), true], 'rule off: viewers alone, as main counts them');
+    console.log('✅ oversize_blocked beside origin_7d: with the origin rule on it counts only objects that pass it; off, viewers alone');
+
     fs.rmSync(tmp, { recursive: true, force: true });
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });
