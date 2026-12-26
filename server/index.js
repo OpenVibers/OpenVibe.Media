@@ -291,6 +291,9 @@ const ready = (async () => {
     const me = require('./me/routes').createMeRoutes({ auth: userAuthClient });
     app.use('/api/v2/me', me.api);
     app.use('/me', me.pages);
+    // The images the unsafe-image review holds for a person (server/objects/review-queue.js), for Network's review
+    // inbox: staff.content.moderate, read-only. Ahead of /api/v1/:app/… so "review-queue" is never a tenant.
+    app.use('/api/v1/review-queue', require('./objects/review-queue').router({ auth: userAuthClient }));
     // The authority resource index (ADR-048 §3, plan T13 step 8; capability media.resource.read): the resources
     // Media owns — its media objects — as common.resource-summary@1, for OpenVibe.Services to fan out and merge.
     // Loopback and a Network service token, like the other first-party routes (server/service-guard.js); mounted

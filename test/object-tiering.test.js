@@ -195,7 +195,7 @@ const crypto = require('crypto');
         console.log('✅ a finished day\'s hashes and salt are deleted (counts stay); the 7-day window sums the daily counts; counts go after 30 days');
 
         // ── 3. The policy: revisioned, validated, the gate off by default ──
-        assert.deepStrictEqual(policy.DEFAULTS, { active: false, promoteMinUniqueViewers7d: 500, promoteRecentAccessDays: 3, promoteMinDaysViewed: 1, promoteMinOriginMisses7d: 0, promoteMinOriginUsd7d: 0, promoteMinSizeMb: 16,
+        assert.deepStrictEqual(policy.DEFAULTS, { active: false, promoteMinUniqueViewers7d: 500, promoteRecentAccessDays: 3, promoteMinDaysViewed: 1, promoteMinOriginMisses7d: 0, promoteMinOriginUsd7d: 0, promoteScoreByOriginCost: false, promoteMinSizeMb: 16,
             promoteMaxSizeMb: 4096, maxPromotionsPerSweep: 3, demoteIdleDays: 14, maxDemotionsPerSweep: 10 });
         assert.strictEqual(policy.settings().active, false);
         const rev0 = policy.get().revision();

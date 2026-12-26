@@ -265,7 +265,7 @@ async function _queueRetry(vodId, reason, opts = {}) {
 
 // Health issues finalize itself records when it cannot settle a recording. A later successful
 // finalize (the vod.finalize retry job) lifts the quarantine they caused.
-const FINALIZE_ISSUES = ['probe_failed', 'inflated_duration', 'stat_failed', 'finalize_failed', 'decode_failed'];
+const FINALIZE_ISSUES = ['probe_failed', 'inflated_duration', 'stat_failed', 'finalize_failed', 'decode_failed', 'merge_failed'];
 
 function _issuesOf(vod) {
     try { const v = JSON.parse(vod.health_issues_json || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
@@ -311,6 +311,12 @@ async function _doFinalize(vodId, opts) {
 
     if (!filePath || !fs.existsSync(filePath)) {
         if (held) return await keepHeld('missing_file');
+        // Not on this disk because the storage sweep moved it to B2/R2 (a recording waiting for a retry is a finished
+        // row it may offload): that is media, not a recording that never got any. Nothing to do here; the row stays.
+        if (filePath && require('./vod-storage').isRemote(vod)) {
+            console.warn(`[VOD] vod ${vodId}: the recording is on ${vod.storage_provider}, not this disk — left as it is`);
+            return vod;
+        }
         // No media was ever written (ingest started but produced nothing, or the
         // process died before ffmpeg opened the file). Nothing to review — delete
         // the row so a 0:00 ghost never reaches listings.
@@ -320,17 +326,18 @@ async function _doFinalize(vodId, opts) {
     }
 
     const issues = [];
-    // Merge any pending browser-chunk segments before remuxing.
-    if (opts.segmentPath && opts.segmentPath !== filePath) {
-        if (!(await tools.concatWebmFiles(filePath, opts.segmentPath))) issues.push('merge_failed');
-    }
-    if (await tools.mergePendingSegments(filePath)) { if (!issues.includes('merge_failed')) issues.push('merge_failed'); }
+    // Merge any pending browser-chunk segments before remuxing. A segment that would not merge stays on the disk and
+    // mergePendingSegments tries it once more; one still there afterwards is not in the recording yet.
+    const segment = opts.segmentPath && opts.segmentPath !== filePath ? opts.segmentPath : null;
+    if (segment) await tools.concatWebmFiles(filePath, segment);
+    if ((await tools.mergePendingSegments(filePath)) > 0 || (segment && fs.existsSync(segment))) issues.push('merge_failed');
 
     // A recording that never received media (e.g. an RTP ingest that was
     // started and stopped without packets) leaves a zero-byte file. There is
     // nothing to review, so treat it like a missing file: report the failure and
-    // delete the row and file — a 0:00 ghost must never reach listings.
-    if (tools.getFileSizeSafe(filePath) === 0) {
+    // delete the row and file — a 0:00 ghost must never reach listings. Not while a segment that did not merge is
+    // still waiting: that is media, and the retry below may still merge it.
+    if (tools.getFileSizeSafe(filePath) === 0 && !issues.includes('merge_failed')) {
         if (held) return await keepHeld('zero_byte');
         console.warn(`[VOD] vod ${vodId}: zero-byte recording — deleting empty recording`);
         await tools.removeFile(filePath);
@@ -411,6 +418,17 @@ async function _doFinalize(vodId, opts) {
         await _commitVodOutcome(vod, 'vod.failed', async () => await db.run(`UPDATE vods SET is_recording = 0, duration_seconds = 0, duration_source = 'unknown', health_status = 'needs_review', health_issues_json = ?, probe_duration_seconds = 0, probe_format_json = ?, last_health_scan_at = datetime('now'), quarantined_at = datetime('now'), is_public = 0 WHERE id = ?`,
             [JSON.stringify(issues), probeFormatJson, vodId]));
         await _queueRetry(vodId, issues.includes('probe_failed') ? 'probe_failed' : 'inflated_duration', opts);
+        return await db.getVodById(vodId);
+    }
+
+    // A chunk segment that would not merge is still on the disk, so the file is not the whole recording: it is not
+    // published as ready. It keeps the duration measured from what did merge (never the wall clock), waits hidden in
+    // needs_review, and the vod.finalize job merges again (the segments stay for it). A later good finalize lifts it.
+    if (issues.includes('merge_failed')) {
+        console.warn(`[VOD] vod ${vodId}: a chunk segment did not merge — ${stored}s (${durationSource}) measured so far, needs_review until a retry merges it`);
+        await _commitVodOutcome(vod, 'vod.failed', async () => await db.run(`UPDATE vods SET is_recording = 0, duration_seconds = ?, duration_source = ?, health_status = 'needs_review', health_issues_json = ?, probe_duration_seconds = ?, probe_format_json = ?, last_health_scan_at = datetime('now'), quarantined_at = COALESCE(quarantined_at, datetime('now')), is_public = 0 WHERE id = ?`,
+            [stored, durationSource, JSON.stringify(issues), measured, probeFormatJson, vodId]));
+        await _queueRetry(vodId, 'merge_failed', opts);
         return await db.getVodById(vodId);
     }
 
