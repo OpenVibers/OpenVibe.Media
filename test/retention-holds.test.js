@@ -188,6 +188,32 @@ const http = require('http');
         assert.strictEqual((await call('DELETE', '/api/v1/live/vods/1')).status, 200, 'the VOD can be deleted once released');
         console.log('✅ release by the staff route: on record with released_by/at and the note; deletes work again');
 
+        // ── A hold lookup that fails is not "no hold": nothing is deleted, the bytes included ──
+        {
+            await insVod(6, 'vod-live-6-6.webm');
+            await model.sync('vod', 6);
+            await insClip(16, 6, 'clip-16.webm');
+            await model.sync('clip', 16);
+            const paths = [(await vod(6)).file_path, (await clip(16)).file_path];
+            const realGet = db.get;
+            db.get = async (sql, ...rest) => {
+                if (/media_holds/.test(String(sql))) throw new Error('statement timeout');
+                return await realGet(sql, ...rest);
+            };
+            let answers;
+            try {
+                answers = [(await call('DELETE', '/api/v1/live/vods/6')).status, (await call('DELETE', '/api/v1/live/clips/16')).status];
+                await assert.rejects(model.isHeldRow({ object_id: 'med_x' }), /statement timeout/);
+                await assert.rejects(vodStorage.deleteVodObjects(await vod(6)), /statement timeout/);
+            } finally { db.get = realGet; }
+            assert.deepStrictEqual(answers, [500, 500], 'the delete says it failed');
+            await new Promise((r) => setTimeout(r, 300));   // a storage delete started beside the answer would be done by now
+            assert.ok(await vod(6) && await clip(16), 'both rows stay');
+            assert.deepStrictEqual(paths.map((p) => fs.existsSync(p)), [true, true], 'and both files');
+            assert.strictEqual((await call('DELETE', '/api/v1/live/vods/6')).status, 200, 'the next try, with the hold readable, deletes');
+        }
+        console.log('✅ a hold that cannot be read stops the delete before any byte goes');
+
         // ── The v2 route takes a note too ──
         r = await call('POST', `/api/v2/live/objects/${(await vod(2)).object_id}/holds`, { kind: 'admin', reason: 'r', note: 'n' });
         assert.deepStrictEqual([r.status, r.body.note, r.body.placed_by], [201, 'n', 'app:live']);

@@ -434,8 +434,12 @@ async function countVods(appId, filters = {}) {
     return (await get(`SELECT COUNT(*) AS count FROM vods WHERE ${conds.join(' AND ')}`, params))?.count || 0;
 }
 
+// A word outside the three (an audience word like 'people' or 'link', a typo like 'Private') is private: the share
+// sheet reads it the same way (sharing.js TO_SDK), so the row, its object and the sheet never disagree.
 const VALID_VISIBILITY = new Set(['public', 'unlisted', 'private']);
-function _normVisibility(v) { return VALID_VISIBILITY.has(v) ? v : 'public'; }
+function _normVisibility(v) { return VALID_VISIBILITY.has(v) ? v : 'private'; }
+/** Whether a write may name this visibility (the routes answer 400 for any other word). */
+function isVisibility(v) { return VALID_VISIBILITY.has(v); }
 
 // Set VOD/clip visibility; is_public mirrors (1 iff public) so listing filters hold. Row and object together.
 async function setVodVisibility(vodId, visibility) {
@@ -656,7 +660,7 @@ module.exports = {
     // namespaces
     rootNamespace, namespaceOwner, ensureRootNamespace,
     // vods
-    createVod, getVodById, getVodByFileBasename, listVods, countVods, setVodVisibility, vodStatus,
+    createVod, getVodById, getVodByFileBasename, listVods, countVods, setVodVisibility, isVisibility, vodStatus,
     latestVodThumbsByManagedStreams, getAppStats, getAppStatSeries,
     upsertAsset, getAssetById, listAssets, countAssets, deleteAsset,
     updateVodHealth, repairVodDuration, getVodsNeedingHealthScan, getQuarantinedVodsForCleanup,

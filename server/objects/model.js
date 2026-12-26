@@ -148,17 +148,16 @@ async function isHeldBelow(objectId) {
 /**
  * Hold check for an inherited row (vods/clips/files). A clip row also follows its source VOD's
  * hold before it has an object of its own; any other row with no object yet is not held.
+ * A lookup that fails throws: "could not check" is never "not held", so a delete or a move stops before it touches bytes.
  */
 async function isHeldRow(row) {
-    try {
-        if (!row) return false;
-        if (row.object_id && await isHeld(row.object_id)) return true;
-        if (row.vod_id != null) {
-            const vod = await db.get('SELECT object_id FROM vods WHERE id = ?', [row.vod_id]);
-            return !!(vod && vod.object_id && await isHeld(vod.object_id));
-        }
-        return false;
-    } catch { return false; }
+    if (!row) return false;
+    if (row.object_id && await isHeld(row.object_id)) return true;
+    if (row.vod_id != null) {
+        const vod = await db.get('SELECT object_id FROM vods WHERE id = ?', [row.vod_id]);
+        return !!(vod && vod.object_id && await isHeld(vod.object_id));
+    }
+    return false;
 }
 
 // ── Writes ───────────────────────────────────────────────────
