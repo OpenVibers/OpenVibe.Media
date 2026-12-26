@@ -116,7 +116,7 @@ const crypto = require('crypto');
     const server = await new Promise((ok) => { const x = app.listen(0, '127.0.0.1', () => ok(x)); });
     const get = (url, headers = {}, method = 'GET') => new Promise((resolve, reject) => {
         http.request(url, { method, headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) Chrome/130.0 Safari/537.36', ...headers } }, (res) => {
-            const c = []; res.on('data', (d) => c.push(d)); res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(c) }));
+            const c = []; res.on('data', (d) => c.push(d)); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(c) }));
         }).on('error', reject).end();
     });
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -128,6 +128,27 @@ const crypto = require('crypto');
     assert.deepStrictEqual(await db.all('SELECT provider, misses, bytes FROM media_object_origin_hourly WHERE object_id = ?', [served.id]),
         [{ provider: 'local', misses: 2, bytes: 4096 + 100 }], 'two GETs; a HEAD sends no bytes and is not counted');
     console.log('✅ GET /o/:id served from the local copy: 2 misses, 4196 bytes asked; HEAD not counted');
+
+    // A copy on B2 only: the signed redirect is a B2 miss with the bytes asked, and it keeps the uploader's no-AI-training
+    // signal (server/ai-training.js, main #863) beside the count. No answer kept for the owner yet counts as off.
+    const b2Key = 'objects/live/b2-only.bin';
+    const onB2 = await model.createObject({ app_id: 'live', namespace: 'live', kind: 'file', visibility: 'public', lifecycle_status: 'ready',
+        mime_type: 'application/octet-stream', size_bytes: 4096, canonical_provider: 'b2', canonical_key: b2Key, metadata: { filename: 'b.bin' } });
+    await model.upsertLocation(onB2, { provider: 'b2', bucket: 'b2-bucket', key: b2Key, state: 'present', size_bytes: 4096, verified: true });
+    await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', ['usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2A9', onB2]);
+    let r = await get(`${base}/o/${onB2}`);
+    assert.strictEqual(r.status, 302, 'a B2-only copy is a signed redirect');
+    assert.strictEqual(r.headers['x-robots-tag'], 'noindex', 'MEDIA_AI_TRAINING_SIGNALS unset: unchanged');
+    process.env.MEDIA_AI_TRAINING_SIGNALS = '1';
+    try {
+        r = await get(`${base}/o/${onB2}`, { Range: 'bytes=0-999' });
+    } finally { delete process.env.MEDIA_AI_TRAINING_SIGNALS; require('../server/ai-training')._reset(); }
+    assert.strictEqual(r.status, 302);
+    assert.strictEqual(r.headers['x-robots-tag'], 'noindex, noai, noimageai', 'the redirect says no to AI training');
+    await origin.flush();
+    assert.deepStrictEqual(await db.all('SELECT provider, misses, bytes FROM media_object_origin_hourly WHERE object_id = ?', [onB2]),
+        [{ provider: 'b2', misses: 2, bytes: 4096 + 1000 }], 'both redirects counted as B2 misses');
+    console.log('✅ GET /o/:id redirected to B2: 2 B2 misses, 5096 bytes asked, and noai, noimageai when the owner said no');
 
     // A sound's render is never a redirect: its B2 copy's bytes pass through Media (streamThrough). That is an origin
     // read like any other, and one a promotion turns into an R2 read: it counts.
@@ -218,6 +239,24 @@ const crypto = require('crypto');
     await Promise.all([timerFlush, sweepFlush]);
     assert.strictEqual((await origin.stats({ ids: [racing.id], now })).get(racing.id).misses, 40);
     console.log('✅ a flush during another one returns after that write commits: the sweep never reads before it');
+
+    // ── 7. Too big to promote (main's oversize_blocked): the same demand rules, so the origin rule counts there too ──
+    const bigObject = async () => model.createObject({ app_id: 'live', namespace: 'live', kind: 'file', visibility: 'public', lifecycle_status: 'ready',
+        mime_type: 'application/octet-stream', size_bytes: 3 * 1024 * 1024, canonical_provider: 'local', metadata: { filename: 'big.bin' } });
+    const bigB2 = await bigObject();           // in demand, over the 1 MB bound, 40 B2 reads of 1 GB: $0.40
+    const bigQuiet = await bigObject();        // in demand, over the bound, no origin reads
+    for (const id of [bigB2, bigQuiet]) await steadyViews(id);
+    for (let i = 0; i < 40; i++) origin.record({ objectId: bigB2, provider: 'b2', bytes: GB, now });
+    const blocked = async () => {
+        const r = await tiering.report({ appId: 'live' });
+        const swept = await tiering.oversizeBlockedCount(policy.settings(), { now });
+        assert.strictEqual(r.oversize_blocked.count, swept.count, 'the report and the sweep count read the same rows');
+        return [r.oversize_blocked.objects.map((o) => o.object_id).sort(), r.origin_7d.objects.some((o) => o.object_id === bigB2)];
+    };
+    assert.deepStrictEqual(await blocked(), [[bigB2], true], 'rule on: only the object with the misses and cost is blocked by size alone; its reads are listed');
+    await policy.set({ promoteMinOriginMisses7d: 0, promoteMinOriginUsd7d: 0 }, { actor, reason: 'test: origin rule off' });
+    assert.deepStrictEqual(await blocked(), [[bigB2, bigQuiet].sort(), true], 'rule off: viewers alone, as main counts them');
+    console.log('✅ oversize_blocked beside origin_7d: with the origin rule on it counts only objects that pass it; off, viewers alone');
 
     b2.close();
     fs.rmSync(tmp, { recursive: true, force: true });

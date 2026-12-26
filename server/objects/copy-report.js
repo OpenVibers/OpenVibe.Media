@@ -2,7 +2,7 @@
  * OpenVibe.Media — "no good copy" query and report (docs/object-model.md#scheduled-verification).
  *
  * A ready object has NO GOOD COPY when none of its locations is `present` (verified there) or
- * `pending` (not verified yet, so possibly fine). That covers objects whose every copy was found
+ * `pending` (not verified yet, so possibly fine) with a recorded checksum that agrees with the object's. That covers objects whose every copy was found
  * missing/corrupt, and ready objects with no location row at all, except virtual objects (readiness.js isVirtual:
  * a clip over its VOD, a recording over its stream's parts).
  *
@@ -13,12 +13,13 @@
  */
 'use strict';
 
-const { virtualSql } = require('./readiness');
+const { virtualSql, checksumAgreesSql } = require('./readiness');
 
 // A virtual object has no copy of its own by design: its bytes are its sources', each checked on its own. The same
-// test as verify-job's selection (readiness.js virtualSql).
+// test as verify-job's selection (readiness.js virtualSql). A stale copy (its recorded checksum is not the object's
+// sha256) holds older bytes, so it is no good copy either.
 const NO_GOOD_COPY_WHERE = `o.lifecycle_status = 'ready'
-    AND NOT EXISTS (SELECT 1 FROM media_locations l WHERE l.object_id = o.id AND l.state IN ('present', 'pending'))
+    AND NOT EXISTS (SELECT 1 FROM media_locations l WHERE l.object_id = o.id AND l.state IN ('present', 'pending') AND ${checksumAgreesSql('l', 'o')})
     AND NOT ${virtualSql('o')}`;
 
 async function countNoGoodCopy(q, { appId = null } = {}) {

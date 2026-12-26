@@ -40,6 +40,8 @@
  * GET    /ops              this app's operator report (server/me/ops.js, as openvibe.media/me/ops shows
  *                           it to Network staff): failed jobs, missing media, projection, tiering, namespaces
  * POST   /ops/recompute    refresh this app's namespaces' usage snapshot from the rows
+ * GET    /ops/object       ?object_id (med_… or legacy ref) | vod_id | clip_id: what that object really has stored,
+ *                           its thumbnail, hover preview and CMAF timeline (server/objects/derivative-state.js)
  */
 'use strict';
 
@@ -687,6 +689,21 @@ router.post('/ops/recompute', async (req, res) => {
     } catch (err) {
         console.error('[Admin] Usage recompute error:', err.message);
         res.status(500).json({ error: 'Failed to recompute usage' });
+    }
+});
+
+// GET /ops/object?object_id|vod_id|clip_id — one object's stored thumbnail, preview and CMAF state, read from its
+// rows and this disk (a clean tier policy and an empty orphan list say nothing about them). Reads only.
+router.get('/ops/object', async (req, res) => {
+    try {
+        if (!_opsStaffOnly(req, res)) return;
+        const ds = require('../objects/derivative-state');
+        const t = await ds.target({ appId: req.appId, object_id: req.query.object_id, vod_id: req.query.vod_id, clip_id: req.query.clip_id });
+        if (!t.obj) return res.status(t.status).json({ error: t.error });
+        res.json(await ds.report(t.obj));
+    } catch (err) {
+        console.error('[Admin] Object derivative report error:', err.message);
+        res.status(500).json({ error: 'Failed to build the object report' });
     }
 });
 

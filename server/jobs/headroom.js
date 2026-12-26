@@ -6,7 +6,8 @@
  *   batch    run | defer (with each reason)
  *   storage  offload | keep | unknown
  * Media asks it before it takes batch work: the worker's heavy lane (split, remux, CMAF, pack, renditions) and the R2
- * promotions of the tiering sweep wait while it says defer. Critical work keeps its own lanes and never asks:
+ * promotions of the tiering sweep wait while it says defer, and so do routine VOD offloads to B2 (vod-storage.js
+ * hostOffloadPlan; its disk-pressure drain never waits). Storage offload moves finished recordings to B2 sooner. Critical work keeps its own lanes and never asks:
  * thumbnails and hashes (light), finalize, clip cuts, the composer's playback copy, and a thumbnail a request runs now.
  *
  * Off by default: with MEDIA_HEADROOM_CMD empty nothing is run and batch work goes on exactly as before. On, the
@@ -19,7 +20,8 @@
  *   media_headroom_batch{action}                        1 on the latest answer's action (run | defer), 0 on the other
  *   media_headroom_defer_seconds                        how long batch work has been deferred, up to the latest answer
  *   media_headroom_held_total{work}                     each job held back while deferred, once per defer run
- *                                                       (heavy_job: the worker's heavy lane; r2_promotion: tiering)
+ *                                                       (heavy_job: the worker's heavy lane; r2_promotion: tiering;
+ *                                                       vod_offload / vod_r2_promotion: the VOD sweep, vod-storage.js)
  * With MEDIA_HEADROOM_CMD empty or before the first answer the two gauges have no series: never a made-up value.
  */
 'use strict';
@@ -37,7 +39,7 @@ let runner = defaultRunner;
 let deferSinceMs = null;  // the first answer of the current defer run
 let lastAtMs = null;      // the latest answer
 let counters = null;      // { answers, held } once bind() has a registry
-const HELD_WORK = ['heavy_job', 'r2_promotion'];
+const HELD_WORK = ['heavy_job', 'r2_promotion', 'vod_offload', 'vod_r2_promotion'];
 const MAX_SEEN = 10000;
 const heldSeen = Object.fromEntries(HELD_WORK.map((w) => [w, new Set()]));   // ids counted in this defer run
 
@@ -125,7 +127,7 @@ function bind(registry) {
     const gateOn = () => argvOf(cfg().headroomCmd).length > 0 && !!cached;
     counters = {
         answers: registry.counter({ name: 'media_headroom_answers_total', help: "The host's headroom answers Media asked for batch work, by batch action, storage action and whether the command gave a decision (answered false: no decision, which defers too)", labelNames: ['batch', 'storage', 'answered'] }),
-        held: registry.counter({ name: 'media_headroom_held_total', help: 'Batch jobs held back while the host said defer, each once per defer run: heavy_job (worker heavy lane) or r2_promotion (tiering sweep)', labelNames: ['work'] }),
+        held: registry.counter({ name: 'media_headroom_held_total', help: 'Batch jobs held back while the host said defer, each once per defer run: heavy_job (worker heavy lane), r2_promotion (tiering sweep), vod_offload or vod_r2_promotion (VOD sweep)', labelNames: ['work'] }),
     };
     for (const work of HELD_WORK) counters.held.inc({ work }, 0);
     registry.gauge({

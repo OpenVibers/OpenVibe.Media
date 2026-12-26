@@ -57,6 +57,7 @@ async function sweepWorkDirs() {
 let lastPruneAt = 0;
 let lastThumbBackfillAt = 0;
 let lastPreviewBackfillAt = 0;
+let lastEnrichBackfillAt = 0;
 let kicked = false;
 
 function lanes() {
@@ -208,6 +209,13 @@ async function tick() {
                 lastPreviewBackfillAt = now;
                 try { await require('./preview').sweepMissing({ now, limit: cfg().previewBackfillBatch }); }
                 catch (err) { console.warn('[Jobs] preview backfill:', err.message); }
+            }
+            // Media enrichment backfill (enrich-backfill.js; off unless MEDIA_ENRICH_BACKFILL_MIN): live, new, then older.
+            const enrichMs = cfg().enrichBackfillMin * 60 * 1000;
+            if (enrichMs > 0 && now - lastEnrichBackfillAt > enrichMs) {
+                lastEnrichBackfillAt = now;
+                try { await require('./enrich-backfill').sweep({ now }); }
+                catch (err) { console.warn('[Jobs] enrichment backfill:', err.message); }
             }
             if (now - lastSweepAt > 3600 * 1000) {
                 lastSweepAt = now;
