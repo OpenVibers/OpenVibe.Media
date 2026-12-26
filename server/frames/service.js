@@ -53,6 +53,8 @@ const SEARCH_BUDGET_MS = 15000;
 const SEARCH_MAX_WINDOW_MS = 24 * 3600 * 1000;
 const SEARCH_CURSOR = /^fs2\.([0-9a-z]{1,12})\.([0-9]{1,40})\.([a-f0-9]{16})$/;
 const SEARCH_FIELDS = new Set(['from_ms', 'to_ms', 'query', 'limit', 'cursor']);
+const BATCH_FIELDS = new Set(['times_ms', 'crop', 'width', 'format']);
+const KEEP_FIELDS = new Set(['at_ms', 'crop', 'width']);
 const MAX_PREVIEW_DISTANCE_MS = 30000;
 const MAX_MEMORY_ENTRIES = 64;
 const MAX_MEMORY_BYTES = 32 * 1024 * 1024;
@@ -80,6 +82,37 @@ function normalizeFormat(raw) {
     if (f === 'avif') return 'avif';
     return null;
 }
+// A frame's shape: the default (the whole picture inside 640 px, as before) or a crop of fractions x,y,w,h (at most 4
+// decimals) and/or a longest edge of 160..1920 px. A shaped frame is never upscaled: the width is the smaller of the
+// one asked for and the crop's real pixels. The shape key is part of every cache key and of the asset leaf hash.
+const FRACTION = /^(?:0(?:\.[0-9]{1,4})?|1(?:\.0{1,4})?|0?\.[0-9]{1,4})$/;
+const DEFAULT_SHAPE = Object.freeze({ crop: null, width: 640, key: '' });
+function frameShape({ crop, width } = {}) {
+    let c = null, w = 640;
+    if (crop !== undefined && crop !== null) {
+        const parts = typeof crop === 'string' ? crop.split(',')
+            : typeof crop === 'object' && !Array.isArray(crop) && Object.keys(crop).every((k) => 'xywh'.includes(k) && k.length === 1)
+                ? ['x', 'y', 'w', 'h'].map((k) => (typeof crop[k] === 'number' ? String(crop[k]) : null)) : [];
+        const n = parts.length === 4 && parts.every((v) => typeof v === 'string' && FRACTION.test(v)) ? parts.map((v) => Math.round(Number(v) * 1e4)) : null;
+        if (!n || n[2] < 1 || n[3] < 1 || n[0] + n[2] > 1e4 || n[1] + n[3] > 1e4) {
+            throw invalid('crop must be x,y,w,h fractions from 0 to 1 (at most 4 decimals) with w and h above 0, inside the picture');
+        }
+        if (n.join() !== '0,0,10000,10000') c = n;
+    }
+    if (width !== undefined && width !== null) {
+        const v = typeof width === 'string' && /^[0-9]{1,4}$/.test(width) ? Number(width) : width;
+        if (!Number.isInteger(v) || v < 160 || v > 1920) throw invalid('width must be an integer from 160 to 1920');
+        w = v;
+    }
+    return c || w !== 640 ? { crop: c, width: w, key: `c${c ? c.join('.') : 'full'}w${w}` } : DEFAULT_SHAPE;
+}
+function shapeFilter(shape) {
+    if (!shape.key) return 'scale=640:640:force_original_aspect_ratio=decrease';
+    const f = (n) => (n / 1e4).toFixed(4), c = shape.crop, b = shape.width;
+    const crop = c ? `crop='max(1,trunc(iw*${f(c[2])}))':'max(1,trunc(ih*${f(c[3])}))':'trunc(iw*${f(c[0])})':'trunc(ih*${f(c[1])})',` : '';
+    return `${crop}scale='min(${b},iw)':'min(${b},ih)':force_original_aspect_ratio=decrease`;
+}
+const shapedKey = (format, shape) => (shape && shape.key ? `${format}|${shape.key}` : format);
 const MIME_OF = { webp: 'image/webp', jpeg: 'image/jpeg', avif: 'image/avif' };
 const EXT_OF = { webp: 'webp', jpeg: 'jpg', avif: 'avif' };
 
@@ -318,7 +351,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             await fs.unlink(tmp).catch(() => {});
         }
     }
-    async function recordRetained(obj, atMs, format, got, epoch = epochOf(obj)) {
+    async function recordRetained(obj, atMs, format, got, epoch = epochOf(obj), shape = DEFAULT_SHAPE) {
         const file = indexPath(obj);
         if (!file) return;
         try {
@@ -326,7 +359,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                 if (retired(obj, epoch)) return;   // removed meanwhile: a retired result recreates nothing
                 await fs.mkdir(path.dirname(file), { recursive: true });
                 const frames = await readIndex(obj);
-                frames[`${atMs}|${format}`] = { leaf: got.leaf, width: got.width, height: got.height };
+                frames[`${atMs}|${shapedKey(format, shape)}`] = { leaf: got.leaf, width: got.width, height: got.height };
                 const keys = Object.keys(frames);
                 if (keys.length > MAX_INDEX_ENTRIES) {
                     for (const k of keys.slice(0, keys.length - MAX_INDEX_ENTRIES)) delete frames[k];
@@ -335,14 +368,14 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             });
         } catch { /* retained index is a convenience; the frame itself was already served and written */ }
     }
-    async function retainedFrame(obj, atMs, format) {
-        const entry = (await readIndex(obj))[`${atMs}|${format}`];
+    async function retainedFrame(obj, atMs, format, shape = DEFAULT_SHAPE) {
+        const entry = (await readIndex(obj))[`${atMs}|${shapedKey(format, shape)}`];
         if (!entry || typeof entry !== 'object') return null;
         const leaf = String(entry.leaf || '');
         const width = Number(entry.width), height = Number(entry.height);
         if (!LEAF.test(leaf) || mimeOfLeaf(leaf) !== MIME_OF[format]
-            || !Number.isInteger(width) || width < 1 || width > 640
-            || !Number.isInteger(height) || height < 1 || height > 640) return null;
+            || !Number.isInteger(width) || width < 1 || width > shape.width
+            || !Number.isInteger(height) || height < 1 || height > shape.width) return null;
         if (!assetPresent(obj, leaf)) return null;
         return { leaf, width, height };
     }
@@ -483,7 +516,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return await work;   // own probe work: the worker slot stays held until it really stops
     }
 
-    async function extract(obj, atMs, source, generation, format = 'webp', timeoutMs = 30000, epoch = epochOf(obj)) {
+    async function extract(obj, atMs, source, generation, format = 'webp', timeoutMs = 30000, epoch = epochOf(obj), shape = DEFAULT_SHAPE) {
         const dir = path.join(root(), '.work');
         await fs.mkdir(dir, { recursive: true });
         const tmp = path.join(dir, `frame-${crypto.randomUUID()}.png`);
@@ -491,7 +524,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         try {
             const r = await deriveJobs.ffmpeg(['-y', '-nostdin', '-v', 'error', ...deriveJobs.inputArgs(source),
                 ...(still ? [] : ['-ss', (atMs / 1000).toFixed(3)]), '-i', source.input, '-frames:v', '1', '-an', '-sn', '-dn',
-                '-vf', 'scale=640:640:force_original_aspect_ratio=decrease', '-f', 'image2', '-c:v', 'png', tmp,
+                '-vf', shapeFilter(shape), '-f', 'image2', '-c:v', 'png', tmp,
             ], { timeoutMs });
             const made = r.ok ? deriveJobs.existing(tmp) : null;
             const madeSize = made ? fsSync.statSync(tmp).size : 0;
@@ -506,13 +539,14 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                     : Object.assign(frameError(503, 'frames.unavailable', 'Frame extraction failed'), { timedOut: /\[timed out\]/.test(String(r.stderr || '')) });
             }
             const png = await fs.readFile(tmp);
-            const meta = await sharp(png, { limitInputPixels: 640 * 640 }).metadata().catch(() => null);
+            const meta = await sharp(png, { limitInputPixels: shape.width * shape.width }).metadata().catch(() => null);
             if (!meta || !meta.width || !meta.height) throw frameError(503, 'frames.unavailable', 'Frame encoding failed');
-            const image = sharp(png, { limitInputPixels: 640 * 640 });
+            const image = sharp(png, { limitInputPixels: shape.width * shape.width });
             const bytes = format === 'jpeg' ? await image.jpeg({ quality: 82, progressive: true }).toBuffer()
                 : format === 'avif' ? await image.avif({ quality: 50, effort: 4 }).toBuffer()
                     : await image.webp({ quality: 72 }).toBuffer();
-            const leaf = `f${generation.slice(0, 12)}-${sha256(bytes).slice(0, 32)}.${EXT_OF[format] || 'webp'}`;
+            const digest = shape.key ? sha256(Buffer.concat([Buffer.from(`${shape.key}\n`), bytes])) : sha256(bytes);
+            const leaf = `f${generation.slice(0, 12)}-${digest.slice(0, 32)}.${EXT_OF[format] || 'webp'}`;
             const dest = framePath(obj.app_id, obj.id, leaf);
             if (!within(root(), dest)) throw frameError(503, 'frames.unavailable', 'Frame cache path is invalid');
             if (!fsSync.existsSync(dest)) {
@@ -537,8 +571,8 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         }
     }
 
-    function memoryLookup(obj, atMs, generation, format = 'webp') {
-        const key = `${obj.id}|${atMs}|${generation}|${format}`;
+    function memoryLookup(obj, atMs, generation, format = 'webp', shape = DEFAULT_SHAPE) {
+        const key = `${obj.id}|${atMs}|${generation}|${shapedKey(format, shape)}`;
         const hit = memoryHit(key);
         if (!hit) return null;
         // A disk-cache prune may have removed the asset while the in-memory copy was still present: only reuse it
@@ -548,9 +582,9 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return null;
     }
 
-    async function frameNow(obj, atMs, source, generation, format = 'webp', { timeoutMs = 30000, deadline: hardDeadline = 0 } = {}) {
-        const key = `${obj.id}|${atMs}|${generation}|${format}`;
-        const hit = memoryLookup(obj, atMs, generation, format);
+    async function frameNow(obj, atMs, source, generation, format = 'webp', { timeoutMs = 30000, deadline: hardDeadline = 0, shape = DEFAULT_SHAPE } = {}) {
+        const key = `${obj.id}|${atMs}|${generation}|${shapedKey(format, shape)}`;
+        const hit = memoryLookup(obj, atMs, generation, format, shape);
         if (hit) return hit;
         const epoch = epochOf(obj);
         if (retired(obj, epoch)) throw notFound();
@@ -566,10 +600,10 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
                 const { maxMs } = await probeOnce(obj, source, generation, left());
                 if (atMs >= maxMs) throw notAvailable('at_ms is outside the playable duration');
             }
-            const got = await extract(obj, atMs, source, generation, format, left(), epoch);
+            const got = await extract(obj, atMs, source, generation, format, left(), epoch, shape);
             if (retired(obj, epoch)) throw notFound();
             remember(key, got);
-            await recordRetained(obj, atMs, format, got, epoch);
+            await recordRetained(obj, atMs, format, got, epoch, shape);
             if (retired(obj, epoch)) throw notFound();
             return got;
         })();
@@ -585,11 +619,11 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return await work;
     }
 
-    async function buildFrame(obj, atMs, source, generation, format = 'webp', timeoutMs = 30000, deadline = 0, answerPending = false) {
+    async function buildFrame(obj, atMs, source, generation, format = 'webp', timeoutMs = 30000, deadline = 0, shape = DEFAULT_SHAPE, answerPending = false) {
         // A warm frame is served before taking a worker slot; only a miss waits in the bounded rebuild queue.
-        const hit = memoryLookup(obj, atMs, generation, format);
+        const hit = memoryLookup(obj, atMs, generation, format, shape);
         if (hit) return hit;
-        const flight = `${obj.id}|${atMs}|${generation}|${format}|${epochOf(obj)}`;
+        const flight = `${obj.id}|${atMs}|${generation}|${shapedKey(format, shape)}|${epochOf(obj)}`;
         // Pending mode, only for a caller that can answer 202 (the single-frame HTTP routes; search and the MCP tools
         // keep waiting, and strips have their own budget and MEDIA_FRAMES_STRIP_PENDING): the caller waits at most
         // pendingMs (shorter than the work deadline); the build keeps its own deadline and slot, and a retry joins the
@@ -603,7 +637,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             let entry = building.get(flight);
             if (!entry) {
                 const promise = inflight.get(flight)
-                    || limited(() => frameNow(obj, atMs, source, generation, format, { timeoutMs, deadline }), { timeoutMs, deadline });
+                    || limited(() => frameNow(obj, atMs, source, generation, format, { timeoutMs, deadline, shape }), { timeoutMs, deadline });
                 const own = { promise, abandoned: false };
                 entry = own;
                 building.set(flight, own);
@@ -617,7 +651,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
             return await answerOrPending(entry, pendingMs);
         }
         if (inflight.has(flight)) return await timedWait(inflight.get(flight), timeoutMs, 'Frame rebuild did not finish within the work deadline');
-        return await limited(() => frameNow(obj, atMs, source, generation, format, { timeoutMs, deadline }), { timeoutMs, deadline });
+        return await limited(() => frameNow(obj, atMs, source, generation, format, { timeoutMs, deadline, shape }), { timeoutMs, deadline });
     }
 
     function answerOrPending(entry, waitMs) {
@@ -668,10 +702,13 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         throw err;
     }
 
-    async function frameAt(objectId, atMs, principal, { format, pending: answerPending = false } = {}) {
+    async function frameAt(objectId, atMs, principal, { format, crop, width, pending: answerPending = false } = {}) {
         if (!Number.isSafeInteger(atMs) || atMs < 0 || atMs > MAX_AT_MS) throw invalid();
         const fmt = normalizeFormat(format);
         if (!fmt) throw invalid('format must be webp, jpeg or avif');
+        // media.frames-at-result@1 describes frames of at most 640 px; larger shapes are served by /image and /batch.
+        const shape = frameShape({ crop, width });
+        if (shape.width > 640) throw invalid('width above 640 is served by the image and batch routes');
         // Authorize first; active state is never disclosed before access is confirmed. Active recordings stay with the
         // live timeline/DVR frame handler: the cold path must not advertise leaves the live handler cannot serve.
         let authorized = await authorize(objectId, principal);
@@ -679,7 +716,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         if (await isActiveRecordingId(objectId)) return { active: true };
         let source = await resolveSourceForFrame(authorized);
         if (!source) {
-            const retained = await retainedFrame(authorized, atMs, fmt);
+            const retained = await retainedFrame(authorized, atMs, fmt, shape);
             if (!retained) throw vodGone();
             const current = await authorize(objectId, principal);
             if (await isActiveRecordingId(current.id)) return { active: true };
@@ -691,23 +728,24 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         }
         const generation = await sourceGeneration(authorized, source);
         let got;
-        try { got = await buildFrame(authorized, atMs, source, generation, fmt, 30000, 0, answerPending === true); }
+        try { got = await buildFrame(authorized, atMs, source, generation, fmt, 30000, 0, shape, answerPending === true); }
         catch (err) { return await recheckBeforePending(objectId, principal, err); }
         const current = await recheckAfterBuild(objectId, principal, generation);
         if (!current) return { active: true };
         return frameResult(current, atMs, got.width, got.height, got.leaf);
     }
 
-    async function frameImage(objectId, atMs, principal, { format, pending: answerPending = false } = {}) {
+    async function frameImage(objectId, atMs, principal, { format, crop, width, pending: answerPending = false } = {}) {
         if (!Number.isSafeInteger(atMs) || atMs < 0 || atMs > MAX_AT_MS) throw invalid();
         const fmt = normalizeFormat(format);
         if (!fmt) throw invalid('format must be webp, jpeg or avif');
+        const shape = frameShape({ crop, width });
         let authorized = await authorize(objectId, principal);
         if (isStillImage(authorized) && atMs !== 0) throw notAvailable('A still image has one frame at elapsed 0');
         if (await isActiveRecordingId(objectId)) return { active: true };   // live image handler serves this route
         let source = await resolveSourceForFrame(authorized);
         if (!source) {
-            const retained = await retainedFrame(authorized, atMs, fmt);
+            const retained = await retainedFrame(authorized, atMs, fmt, shape);
             if (!retained) throw vodGone();
             let bytes;
             try { bytes = await fs.readFile(framePath(authorized.app_id, authorized.id, retained.leaf)); }
@@ -721,7 +759,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         }
         const generation = await sourceGeneration(authorized, source);
         let got;
-        try { got = await buildFrame(authorized, atMs, source, generation, fmt, 30000, 0, answerPending === true); }
+        try { got = await buildFrame(authorized, atMs, source, generation, fmt, 30000, 0, shape, answerPending === true); }
         catch (err) { return await recheckBeforePending(objectId, principal, err); }
         if (!await recheckAfterBuild(objectId, principal, generation)) return { active: true };
         return { bytes: got.bytes, mime: mimeOfLeaf(got.leaf) };
@@ -1161,6 +1199,129 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         }
     }
 
+    /**
+     * Frames at up to 60 chosen elapsed times with one shape (crop/width) and format, from the same cache and inside
+     * the strip's work budget (15 s). Times with no picture are listed in missing_ms; the answer keeps its assets
+     * pinned until the response is written, and access and the source generation are rechecked at the end.
+     */
+    async function frameBatch(objectId, request, principal) {
+        if (!request || typeof request !== 'object' || Array.isArray(request)) throw invalid('batch needs a JSON object body');
+        if (Object.keys(request).some((k) => !BATCH_FIELDS.has(k))) throw invalid('batch body has an unexpected field');
+        const times = request.times_ms;
+        if (!Array.isArray(times) || times.length < 1 || times.length > STRIP_MAX_LIMIT
+            || !times.every((t) => Number.isSafeInteger(t) && t >= 0)) throw invalid(`times_ms must be 1 to ${STRIP_MAX_LIMIT} nonnegative integers`);
+        const fmt = normalizeFormat(request.format);
+        if (!fmt) throw invalid('format must be webp, jpeg or avif');
+        const shape = frameShape({ crop: request.crop, width: request.width });
+        const started = Date.now(), deadline = started + stripBudgetMs;
+        const left = () => Math.max(1, deadline - Date.now());
+        const budget = 'Frame batch could not be rebuilt within the work budget';
+        const authorized = await timedWait(authorize(objectId, principal), left(), budget);
+        if (await timedWait(isActiveRecordingId(objectId), left(), budget)) return { active: true };
+        const source = await timedWait(resolveSourceForFrame(authorized), left(), budget);
+        if (!source) throw vodGone();
+        const generation = await timedWait(sourceGeneration(authorized, source), left(), budget);
+        const batch = makePinBatch();
+        try {
+            const frames = [], missing = [];
+            for (const at of [...new Set(times)].sort((a, b) => a - b)) {
+                if (Date.now() >= deadline) throw frameError(503, 'frames.unavailable', budget);
+                if (isStillImage(authorized) && at !== 0) { missing.push(at); continue; }
+                const cached = !!memoryLookup(authorized, at, generation, fmt, shape);
+                let got;
+                try { got = await timedWait(buildFrame(authorized, at, source, generation, fmt, left(), deadline, shape), left(), budget); }
+                catch (err) { if (err && err.code === 'frames.not_available') { missing.push(at); continue; } throw err; }
+                batch.pin(framePath(authorized.app_id, authorized.id, got.leaf));
+                frames.push({ at_ms: at, actual_ms: at, width: got.width, height: got.height, mime: mimeOfLeaf(got.leaf), cached,
+                    url: `/v1/frames/${authorized.id}/assets/${got.leaf}` });
+            }
+            if (!frames.length) throw notAvailable('None of the times has a picture inside the playable duration');
+            for (const f of frames) if (!assetPresent(authorized, f.url.split('/').pop())) throw frameError(503, 'frames.unavailable', 'An emitted frame is no longer available');
+            const current = await timedWait(recheckAfterBuild(objectId, principal, generation), left(), budget);
+            if (!current) return { active: true };
+            const result = { schema: 'media.frames-batch-result@1', object_id: current.id, frames, missing_ms: missing, budget_ms_used: Date.now() - started };
+            batch.handoff(result);
+            return result;
+        } finally {
+            if (!batch.handedOff) batch.release();
+        }
+    }
+
+    /**
+     * Keep one frame (optionally a crop and width) as a real image: a private JPEG `asset` owned like its source, with a
+     * derived_from relationship and a variant row, so it is deleted with the source (migration 0013) and can be placed
+     * in a figure block. Only the source's owner may keep; anyone else gets the missing answer. Keeping the same frame
+     * and shape again returns the object already kept.
+     */
+    async function frameKeep(objectId, request, principal) {
+        if (!request || typeof request !== 'object' || Array.isArray(request)) throw invalid('keep needs a JSON object body');
+        if (Object.keys(request).some((k) => !KEEP_FIELDS.has(k))) throw invalid('keep body has an unexpected field');
+        const atMs = request.at_ms;
+        if (!Number.isSafeInteger(atMs) || atMs < 0) throw invalid();
+        const shape = frameShape({ crop: request.crop, width: request.width });
+        const obj = await authorize(objectId, principal);
+        if (!objectAccess.owns(obj, principal)) throw notFound();
+        if (isStillImage(obj) && atMs !== 0) throw notAvailable('A still image has one frame at elapsed 0');
+        if (await isActiveRecordingId(objectId)) throw notAvailable('A recording in progress has no frames to keep yet');
+        const source = await resolveSourceForFrame(obj);
+        if (!source) throw vodGone();
+        const generation = await sourceGeneration(obj, source);
+        const recipe = `frames.keep@1 at_ms=${atMs} shape=${shape.key || 'default'}`;
+        const answer = (id, created, got) => ({ schema: 'media.frame-kept@1', object_id: id, source_id: obj.id, at_ms: atMs,
+            width: got.width, height: got.height, mime: 'image/jpeg', created });
+        const got = await buildFrame(obj, atMs, source, generation, 'jpeg', 30000, 0, shape);
+        const current = await recheckAfterBuild(objectId, principal, generation);
+        if (!current || !objectAccess.owns(current, principal)) throw notFound();
+        const keptNow = () => database.get(`SELECT o.id FROM media_variants v JOIN media_objects o ON o.id = v.derived_object_id
+            WHERE v.object_id = ? AND v.recipe = ? AND o.lifecycle_status = 'ready' LIMIT 1`, [current.id, recipe]);
+        const kept = await keptNow();
+        if (kept) return answer(kept.id, false, got);
+        try { await deriveJobs.checkRoom(current, got.bytes.length); }
+        catch (err) {
+            if (err && err.code === 'quota_exceeded') throw frameError(413, 'media.quota.exceeded', 'The storage quota would be exceeded');
+            throw frameError(503, 'frames.unavailable', 'There is no room to keep this frame now');
+        }
+        const dir = path.join(root(), '.work');
+        await fs.mkdir(dir, { recursive: true });
+        const file = path.join(dir, `keep-${crypto.randomUUID()}.jpg`);
+        await fs.writeFile(file, got.bytes, { mode: 0o640, flag: 'wx' });
+        try {
+            const made = await deriveJobs.adopt({
+                src: current, file, ext: '.jpg', job: { id: 'frames.keep', type: 'frames.keep' }, kind: 'asset', suffix: `frame-${atMs}`,
+                relation: { method: 'frame', at_ms: atMs, crop: shape.crop, width: shape.width },
+                metadata: { frame: { at_ms: atMs, crop: shape.crop && shape.crop.map((n) => n / 1e4), width: got.width, height: got.height } },
+                checkpointFor: (id, size) => ({ object_id: id, size }),
+                // One transaction under the tenant's quota lock (held to commit): the quota is checked with the row it
+                // admits, and a keep of the same frame and shape that committed meanwhile is answered instead of a second
+                // object, so two keeps at once (a double click, a retry after a timeout) neither duplicate nor overrun.
+                // The variant row makes the kept frame follow its source's deletion (0013); one row per kept object.
+                saveCheckpoint: (cp, inTx) => database.getDb().tx(async () => {
+                    const app = await database.getApp(current.app_id);
+                    if (!app) throw frameError(503, 'frames.unavailable', 'There is no room to keep this frame now');
+                    const over = await require('../objects/namespaces').checkQuota(app, current.namespace || database.rootNamespace(app), { bytes: cp.size, objects: 1 });
+                    // The source again, under its row lock (after the quota lock, the order uploads use): a delete, a
+                    // moderation decision or an ownership change that committed while this keep waited gets no kept
+                    // frame. The deletion trigger (0013) only follows deletes that come after the kept row exists, and
+                    // the row is written with the owner and namespace read before the wait.
+                    const row = await database.get('SELECT * FROM media_objects WHERE id = ? FOR UPDATE', [current.id]);
+                    if (!row || row.app_id !== current.app_id || row.namespace !== current.namespace
+                        || row.owner_subject !== current.owner_subject || row.owner_app !== current.owner_app
+                        || String(row.owner_user_id ?? '') !== String(current.owner_user_id ?? '')
+                        || !objectAccess.owns(row, principal) || !await objectAccess.allow({ object: row, principal })) throw notFound();
+                    if (over) throw frameError(413, 'media.quota.exceeded', 'The storage quota would be exceeded');
+                    const already = await keptNow();
+                    if (already) throw Object.assign(new Error('Already kept'), { keptId: already.id });
+                    await inTx();
+                    await model.setVariant(current.id, `frame-${cp.object_id}`, cp.object_id, recipe);
+                }),
+            });
+            return answer(made.id, true, got);
+        } catch (err) {
+            if (err && typeof err.keptId === 'string') return answer(err.keptId, false, got);
+            throw err;
+        } finally { await fs.unlink(file).catch(() => {}); }
+    }
+
     /** The object's current row, read inside a transaction that holds its row lock while fn runs (a restore or
      *  re-delete waits for it), or a plain read when the database offers no transactions. */
     async function withCurrentRow(id, fn) {
@@ -1250,7 +1411,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         return { checked: candidates.length, removed, failed };
     }
 
-    return { authorize, authorizeSound, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset, frameStrip, frameSearch, sweepRemoved };
+    return { authorize, authorizeSound, isActiveRecording, isActiveRecordingId, frameAt, frameImage, frameAsset, frameStrip, frameSearch, frameBatch, frameKeep, sweepRemoved };
 }
 
-module.exports = { createFrameService, normalizeFormat, LEAF, frameError, limits: { MAX_WORKERS, MAX_QUEUE, MAX_MEMORY_BYTES, MAX_DISK_BYTES, MAX_DISK_ENTRIES, STRIP_BUDGET_MS, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SEARCH_MAX_ATTEMPTS, SEARCH_MAX_MARKERS, SEARCH_BUDGET_MS } };
+module.exports = { createFrameService, normalizeFormat, frameShape, LEAF, frameError, limits: { MAX_WORKERS, MAX_QUEUE, MAX_MEMORY_BYTES, MAX_DISK_BYTES, MAX_DISK_ENTRIES, STRIP_BUDGET_MS, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SEARCH_MAX_ATTEMPTS, SEARCH_MAX_MARKERS, SEARCH_BUDGET_MS } };

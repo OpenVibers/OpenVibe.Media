@@ -15,6 +15,8 @@
  * failed-build-answers-error: a build that fails after its caller got 202 gives its error (503) to the next read,
  * instead of starting another build and answering 202 again for as long as the source keeps failing.
  * pending-rechecks-access: an object made private while its rebuild runs answers 404 when the wait ends, not 202.
+ * shaped-image-pending: a cropped image read (main's crop/w on /image) can answer 202 too; a read of the whole frame
+ * does not join the cropped build (each shape is its own build), and once built each serves its own picture.
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -114,7 +116,7 @@ const { spawnSync } = require('child_process');
             const res = await fetch(base + p, { ...init, signal: AbortSignal.timeout(10000) });   // a blocked answer fails, not hangs
             const buf = Buffer.from(await res.arrayBuffer());
             let body = null; try { body = JSON.parse(buf.toString('utf8')); } catch { /* bytes */ }
-            return { status: res.status, headers: res.headers, body, text: buf.toString('utf8') };
+            return { status: res.status, headers: res.headers, body, bytes: buf, text: buf.toString('utf8') };
         };
         const get = (p) => send(p);
         get.post = (p, body) => send(p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -214,6 +216,29 @@ const { spawnSync } = require('child_process');
         assert.strictEqual(failed.body.code, 'frames.unavailable');
         assert.strictEqual(stepped.calls, 3, 'reading the failure starts no new build');
         stepped.release(2); stepped.release(3);
+
+        // ── shaped-image-pending ──
+        // The answer wait is longer than any encode, so a read after the gate opens joins the finishing build instead
+        // of needing a sleep; while the gate is shut every read is still 202.
+        const shaped = gatedDerive();
+        const requestShaped = await serve(createFrameService({ deriveJobs: shaped.derive, pendingAfterMs: 500 }));
+        const shapedId = await mkImage('shaped');
+        const cropped = await requestShaped(`/v1/frames/${shapedId}/image?at_ms=0&crop=0,0,0.5,0.5`);
+        assert.strictEqual(cropped.status, 202, 'a slow cropped frame is pending: ' + cropped.text.slice(0, 300));
+        assert.strictEqual(cropped.body.code, 'frames.pending');
+        assert.strictEqual(shaped.calls, 1);
+        const whole = await requestShaped(`/v1/frames/${shapedId}/image?at_ms=0`);
+        assert.strictEqual(whole.status, 202, whole.text.slice(0, 300));
+        assert.strictEqual(shaped.calls, 2, 'the whole frame is its own build, not the cropped one');
+        shaped.open();
+        const croppedReady = await requestShaped(`/v1/frames/${shapedId}/image?at_ms=0&crop=0,0,0.5,0.5`);
+        assert.strictEqual(croppedReady.status, 200, croppedReady.text.slice(0, 300));
+        const wholeReady = await requestShaped(`/v1/frames/${shapedId}/image?at_ms=0`);
+        assert.strictEqual(wholeReady.status, 200, wholeReady.text.slice(0, 300));
+        const sizeOf = async (r) => { const m = await sharp(r.bytes).metadata(); return `${m.width}x${m.height}`; };
+        assert.strictEqual(await sizeOf(croppedReady), '160x120', 'the cropped read gets the top left quarter');
+        assert.strictEqual(await sizeOf(wholeReady), '640x480', 'the whole read gets the whole picture in the default 640 px box');
+        assert.strictEqual(shaped.calls, 2, 'the finished builds are served, not rebuilt');
 
         // ── pending-rechecks-access ──
         // The object is made private while its rebuild runs: when the answer wait ends, the anonymous reader gets the
