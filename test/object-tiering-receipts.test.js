@@ -74,16 +74,16 @@ const crypto = require('crypto');
     const r = await tiering.receipts24h({ appId: 'live' });
     assert.deepStrictEqual(r.promote, { decided: 1, applied: 1, already: 0, held: 1, refused: 1, failed: 2 }, JSON.stringify(r.promote));
     assert.deepStrictEqual(r.demote, { decided: 0, applied: 0, already: 0, held: 0, refused: 0, failed: 0 });
-    assert.deepStrictEqual([r.backoff.promote, r.backoff.demote, r.backoff.objects.map((o) => o.object_id)], [1, 0, [retrying]], 'only the recent failure waits');
+    assert.deepStrictEqual([r.backoff.hours, r.backoff.promote, r.backoff.demote, r.backoff.objects.map((o) => o.object_id)], [tiering.FAILED_BACKOFF_H, 1, 0, [retrying]], 'only the recent failure is in cooldown');
     const w = r.backoff.objects[0];
     assert.deepStrictEqual([w.app_id, w.action, w.error], ['live', 'promote', 'the R2 copy read back does not match']);
     const failedAt = Date.parse(/[zZ]$/.test(w.failed_at) ? w.failed_at : `${w.failed_at.replace(' ', 'T')}Z`);
-    assert.strictEqual(Date.parse(w.retry_after) - failedAt, tiering.FAILED_BACKOFF_H * 36e5, 'retry after the back-off window');
+    assert.strictEqual(Date.parse(w.retry_after) - failedAt, tiering.FAILED_BACKOFF_H * 36e5, 'retry_after is when the back-off ends');
     const c = await tiering.counts24h('live');
     assert.strictEqual(c.promote.refused, r.promote.held + r.promote.refused, 'counts by outcome stay as they were');
     const all = await tiering.receipts24h();
     assert.deepStrictEqual([all.promote.failed, all.backoff.promote], [3, 2], 'unscoped: every tenant');
-    console.log('✅ receipts: decided 1, applied 1, held 1, other refused 1; one move waits to retry, with when; tenant scoped');
+    console.log('✅ receipts: decided 1, applied 1, held 1, other refused 1; one failed move in cooldown, with when it ends; tenant scoped');
 
     // ── 3. The operator views: JSON and the /me/ops page ──
     const rep = await tiering.report({ appId: 'live' });
@@ -92,7 +92,9 @@ const crypto = require('crypto');
     const ops = await require('../server/me/ops').report({ appId: 'live' });
     const html = require('../server/me/pages').renderOps({ person: { subject: 'u1', display_name: 'Ops' }, report: ops, canRecompute: false });
     assert.ok(html.includes('Receipts, 24 h') && html.includes('1 decided (dry run) · 1 applied · 1 held · 1 refused · 2 failed'), 'the receipts line');
-    assert.ok(html.includes('Moves waiting to retry') && html.includes(retrying) && html.includes('1 promotions, 0 demotions'), 'the back-off table');
+    assert.ok(html.includes('Recent failed moves in cooldown') && html.includes('Cooldown ends') && html.includes(retrying)
+        && html.includes('1 promotions, 0 demotions failed within 6 h') && html.includes('the last sweep held back 1 it had selected'), 'the cooldown table and what the sweep held back');
+    assert.ok(!/waiting to retry|Retry after/i.test(html), 'no failure is shown as a coming retry');
     console.log('✅ operator views: receipts_24h in the report, held and skipped_backoff in the last sweep, both on /me/ops');
 
     // ── 4. A hold placed after another refusal that day is logged as held, not lost in the once-a-day repeat ──
@@ -119,8 +121,19 @@ const crypto = require('crypto');
     await row(moved, 'done', 1);
     await model.upsertLocation(moved, { provider: 'r2', key: `objects/live/${moved}`, state: 'present', size_bytes: 4096, verified: true });
     const b = (await tiering.receipts24h({ appId: 'live' })).backoff;
-    assert.deepStrictEqual([b.promote, b.objects.map((o) => o.object_id)], [1, [retrying]], 'only the open move waits');
-    console.log('✅ backoff: a deleted object and a move made since are not waiting to retry');
+    assert.deepStrictEqual([b.promote, b.objects.map((o) => o.object_id)], [1, [retrying]], 'only the open move is listed');
+    console.log('✅ cooldown: a deleted object and a move made since are not listed');
+
+    // ── 5b. A failed move whose demand has gone is a recent failure in cooldown, not a retry the sweep will make ──
+    // Section 4 removed every view but late's: the sweep no longer selects `retrying`, so it holds nothing back for it.
+    const s5b = await tiering.runSweep();
+    assert.strictEqual(s5b.skipped_backoff, 0, `the sweep did not select the failed object: ${JSON.stringify(s5b)}`);
+    const html5 = require('../server/me/pages').renderOps({ person: { subject: 'u1', display_name: 'Ops' },
+        report: await require('../server/me/ops').report({ appId: 'live' }), canRecompute: false });
+    assert.ok(html5.includes('Recent failed moves in cooldown') && html5.includes(retrying) && html5.includes('the last sweep held back 0 it had selected'),
+        'listed as a recent failure, beside what the sweep held back (none)');
+    assert.ok(!/waiting to retry|Retry after/i.test(html5), 'no retry time for a move the sweep will not select');
+    console.log('✅ a failed move without demand: listed as a recent failure in cooldown, the sweep held back 0');
 
     // ── 6. A hold placed while the bytes are copied is a held refusal; a delete then is not ──
     // The gate goes on here only, with R2 stubbed in process: nothing is sent to the provider.
@@ -159,6 +172,39 @@ const crypto = require('crypto');
     assert.deepStrictEqual([s8.refused, s8.held], [1, 0], `a delete during the copy is not a hold: ${JSON.stringify(s8)}`);
     assert.strictEqual((await db.get('SELECT error FROM media_object_tier_decisions WHERE object_id = ?', [deleting])).error, 'changed during the copy');
     console.log('✅ a hold placed during the copy: refused with error held, counted held once; a delete then stays "changed during the copy"');
+
+    // ── 7. A hold placed while a demotion checks the canonical copy keeps the R2 copy (live and dry run) ──
+    let duringCheck = async () => {};
+    storage.headObject = async (p, key) => {
+        if (p === 'b2') { await duringCheck(); return { size: 4096 }; }
+        return removed.includes(key) ? null : { size: 4096 };
+    };
+    const inR2 = async () => {
+        const bytes = crypto.randomBytes(4096);
+        const hash = crypto.createHash('sha256').update(bytes).digest('hex');
+        const id = await model.createObject({ app_id: 'live', namespace: 'live', kind: 'file', visibility: 'public', lifecycle_status: 'ready',
+            mime_type: 'application/octet-stream', size_bytes: 4096, content_hash: hash, canonical_provider: 'b2', metadata: { filename: 'y.bin' } });
+        await model.updateObject(id, { canonical_key: `objects/live/${id}` });
+        await model.upsertLocation(id, { provider: 'b2', key: `objects/live/${id}`, state: 'present', size_bytes: 4096, checksum: hash, verified: true });
+        await model.upsertLocation(id, { provider: 'r2', key: `r2/live/${id}`, storage_class: 'cache', state: 'present', size_bytes: 4096, checksum: hash, verified: true });
+        return id;
+    };
+    const r2Row = async (id) => await db.get("SELECT 1 AS x FROM media_locations WHERE object_id = ? AND provider = 'r2'", [id]);
+    const control = await inR2();
+    const c7 = await tiering.demote(control, { trigger: 'manual', reason: 'test' });
+    assert.ok(c7.outcome === 'done' && removed.includes(`r2/live/${control}`) && !await r2Row(control), `without a hold the demotion goes ahead: ${JSON.stringify(c7)}`);
+    for (const active of [true, false]) {
+        await policy.set({ active }, { actor: { type: 'service', id: 'live' }, reason: 'test: the demotion check' });
+        const id = await inR2();
+        duringCheck = async () => { await model.placeHold({ object_id: id, kind: 'admin', reason: 'test: during the canonical check' }); };
+        const r7 = await tiering.demote(id, { trigger: 'manual', reason: 'test' });
+        duringCheck = async () => {};
+        assert.deepStrictEqual([r7.outcome, r7.error, r7.held], ['refused', 'held', true], `gate ${active}: a hold during the check refuses: ${JSON.stringify(r7)}`);
+        assert.ok(!removed.includes(`r2/live/${id}`) && await r2Row(id), `gate ${active}: the R2 copy is neither deleted nor dropped from the record`);
+        const d7 = await db.all("SELECT outcome, error FROM media_object_tier_decisions WHERE object_id = ? AND action = 'demote'", [id]);
+        assert.deepStrictEqual(d7.map((x) => [x.outcome, x.error]), [['refused', 'held']], `gate ${active}: logged as held`);
+    }
+    console.log('✅ a hold placed during the demotion\'s canonical check: refused as held, the R2 copy kept (gate on and off)');
 
     fs.rmSync(tmp, { recursive: true, force: true });
     process.exit(0);

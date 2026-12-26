@@ -661,7 +661,10 @@ const ready = (async () => {
             () => require('./s3/usage').flush().catch((err) => console.warn('[S3] usage flush at stop:', err.message)),
             () => require('./placement/b2-reads').flush().catch((err) => console.warn('[B2] read counts flush at stop:', err.message)),
         ],
-        close: [async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); }, () => db.close()],
+        // The origin reads GET /o/:id buffered (objects/origin-reads.js) are written after the drain, so the reads the
+        // drain served count too, and before the database closes.
+        close: [async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); },
+            () => require('./objects/origin-reads').flush(), () => db.close()],
         deadlineMs: 70000,
         deadlineExitCode: 0,
     });

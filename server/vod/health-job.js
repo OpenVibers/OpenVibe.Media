@@ -610,14 +610,15 @@ async function _layoutSweep() {
  * is about to upload, and rebuilt when it is fragmented, nothing records (like every heavy job here) and there is room;
  * the move then uploads what is there. While something records a fragmented one 'wait's when the move can wait
  * (opts.waitForIdle: no disk pressure), else goes up as it is ('deferred'). No room, a rebuild that does not check out,
- * or an error leaves the file as it was. The caller holds the VOD (claimLayout). → the check's status, or 'skipped'.
+ * or an error leaves the file as it was. opts.remux false (the host's headroom says defer, vod-storage runSweep): no
+ * rebuild now either, as while something records. The caller holds the VOD (claimLayout). → the check's status, or 'skipped'.
  */
-async function layoutBeforeOffload(vod, { waitForIdle = false } = {}) {
+async function layoutBeforeOffload(vod, { waitForIdle = false, remux = true } = {}) {
     if (!vod || vod.layout_checked_at || _layoutSkip.has(vod.id) || _layoutWaiting.has(vod.id) || _layoutLeft(vod)) return 'skipped';
     const local = require('./vod-storage').localPathForVod(vod);   // only the file here: a move never fetches one
     if (!local || !String(local).endsWith('.mp4') || !fs.existsSync(local)) return 'skipped';
     try {
-        const r = await _checkLayout(vod, { claimed: true, remux: !_anyRecording() });
+        const r = await _checkLayout(vod, { claimed: true, remux: remux !== false && !_anyRecording() });
         return r.status === 'deferred' && waitForIdle ? 'wait' : r.status;
     } catch (e) { _layoutSkip.add(vod.id); console.warn(`[VOD-Health] layout: vod ${vod.id} not checked before its move: ${e.message}`); return 'error'; }
 }

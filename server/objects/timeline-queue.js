@@ -8,7 +8,9 @@
  * idempotency key `object.cmaf:<id>` (or `:transcode` when first queued with transcoding on) answers a later call with
  * the same job. A clip's key also names its file (`object.cmaf:<id>:<file version>`, derive.fileVersion): a trim or
  * re-cut gives the clip a new file and drops its rows, and its next request queues a job for the new file instead of
- * replaying the old one. → the job id, or null.
+ * replaying the old one. With { retryTag } (a pending recording clip's job id), a job under the key that failed or was
+ * cancelled is not replayed: a fresh cut is queued under `<key>:retry:<tag>`, which a repeat with the same tag replays.
+ * → the job id, or null.
  *
  * queuePack(appId, objectId, { rendition }) enqueues `object.pack` once a cut's rows are committed (server/jobs/cmaf.js,
  * server/jobs/rendition.js), so packing follows the cut by itself instead of an operator's hand. Nothing happens (null)
@@ -43,7 +45,7 @@ function sourceVersion(rows) {
     return h.digest('hex').slice(0, 16);
 }
 
-async function queueCmaf(appId, objectId, { segment_seconds = null, lazy = false, now = Date.now() } = {}) {
+async function queueCmaf(appId, objectId, { segment_seconds = null, lazy = false, now = Date.now(), retryTag = null } = {}) {
     if (!config.hls.enabled || !appId || !objectId) return null;
     const obj = await require('./model').getObject(objectId);
     if (!obj || obj.lifecycle_status !== 'ready' || !require('../jobs/derive').isMediaObject(obj)) return null;
@@ -68,8 +70,15 @@ async function queueCmaf(appId, objectId, { segment_seconds = null, lazy = false
         const last = await require('../db/database').get(`SELECT status, error_code, idempotency_key FROM media_jobs
             WHERE app_id = ? AND object_id = ? AND job_type = 'object.cmaf'${version ? ' AND idempotency_key IN (?, ?)' : ''}
             ORDER BY created_at DESC, id DESC LIMIT 1`, version ? [appId, obj.id, idempotencyKey, `${idempotencyKey}:transcode`] : [appId, obj.id]);
-        if (!last || last.idempotency_key === `${idempotencyKey}:transcode` ||
+        if (!last || String(last.idempotency_key || '').startsWith(`${idempotencyKey}:transcode`) ||
             (lazy && last.status === 'failed' && last.error_code === 'codec_unsupported')) idempotencyKey += ':transcode';
+    }
+    // A caller that waits on the cut (a pending recording clip's job) gets a fresh one when the job under the key failed or
+    // was cancelled, instead of its replay: keyed on the caller's tag, so a repeat replays that one cut and its failure is
+    // the caller's answer.
+    if (retryTag) {
+        const prior = await require('../db/database').get('SELECT status FROM media_jobs WHERE app_id = ? AND idempotency_key = ?', [appId, idempotencyKey]);
+        if (prior && ['failed', 'cancelled'].includes(prior.status)) idempotencyKey += `:retry:${String(retryTag).slice(0, 60)}`;
     }
     if (lazy) {
         if (Math.max(recent, lazyQueuedAt.length) + pendingLazy >= config.hls.backfillPerHour) return null;
