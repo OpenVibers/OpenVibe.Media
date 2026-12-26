@@ -223,10 +223,11 @@ async function runOnce({ batch = config.verify.batch, head = defaultHead, upload
 /** Last finished run and the current no-good-copy count (readiness detail, operators). */
 async function status() {
     const last = await db.get('SELECT * FROM media_verify_runs WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1');
+    const sample = await copyReport.noGoodCopyReader(db)();
     return {
         enabled: !!config.verify.enabled,
         running: !!_timer,
-        no_good_copy: await copyReport.countNoGoodCopy(db),
+        no_good_copy: sample.count, as_of: sample.as_of, stale: sample.stale,
         verified_objects: (await db.get('SELECT COUNT(*) AS n FROM media_verifications')).n,
         last_run: last ? { id: last.id, finished_at: last.finished_at, objects_checked: last.objects_checked, no_good_copy: last.no_good_copy,
             reuploaded: last.reuploaded, reupload_failed: last.reupload_failed, error: last.error || null } : null,

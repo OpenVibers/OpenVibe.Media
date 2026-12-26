@@ -56,6 +56,26 @@ const path = require('path');
     observability.domainMetrics(registry, { db: handle, recorder: { activeCount: () => 0 }, events: { status: () => ({ enabled: false }) } });
     assert.strictEqual(Number(await gauges.get('media_uploads_open')()), 0);
     assert.strictEqual(await gauges.get('media_objects_no_good_copy')(), 0);
+    assert.ok(Number.isFinite(await gauges.get('media_objects_no_good_copy_as_of_timestamp_seconds')()));
+
+    // A healthy store whose first expensive count is still in flight must
+    // distinguish unknown from zero (the check is optional, not a hard failure).
+    const copyReport = require('../server/objects/copy-report');
+    let finish;
+    const waiting = new Promise((resolve) => { finish = resolve; });
+    const cold = { store: handle.store, prepare: (sql) => sql === copyReport.NO_GOOD_COPY_GROUPED_SQL
+        ? { all: () => waiting } : handle.prepare(sql) };
+    copyReport.noGoodCopyReader(cold, { keepMs: 300_000, now: () => 1000, log: { warn() {} } });
+    const coldReady = readiness(cold);
+    const pending = await coldReady.run();
+    assert.strictEqual(pending.ready, true);
+    assert.ok(pending.degraded.includes('object_copies'));
+    assert.deepStrictEqual([pending.checks.object_copies.detail.no_good_copy, pending.checks.object_copies.detail.as_of], [null, null]);
+    finish([]);
+    await new Promise(setImmediate);
+    const known = await coldReady.run();
+    assert.strictEqual(known.checks.object_copies.status, 'ok');
+    assert.deepStrictEqual([known.checks.object_copies.detail.no_good_copy, known.checks.object_copies.detail.as_of], [0, new Date(1000).toISOString()]);
 
     // A store that cannot answer is still not ready, named, with the reason.
     const broken = { store: handle.store, prepare: () => ({ get: async () => { throw new Error('connection refused'); }, all: async () => { throw new Error('connection refused'); } }) };
