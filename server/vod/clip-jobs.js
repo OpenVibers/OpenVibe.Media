@@ -144,6 +144,9 @@ async function _recutClip(clipId, { reason = 'recut', viaJob = false, job = null
         await require('../objects/timeline-queue').queueCmaf(clip.app_id, clip.object_id)
             .catch(err => console.warn(`[Clips] Clip ${clipId}: queueing the new cut's timeline failed: ${err.message}`));
     }
+    // Its enrichment (the seek sprite) is queued now, not on the timed run (MEDIA_ENRICH_ON_READY; never fails the cut).
+    await require('../jobs/enrich-backfill').queueReady(clip.object_id)
+        .catch(err => console.warn(`[Clips] Clip ${clipId}: queueing its enrichment failed: ${err.message}`));
     // A clip that had a file already (a trim, a re-cut of a ready clip) leaves its previous cut behind: the row names the new one now.
     // Under a retention hold (its own or its source VOD's) the previous cut is kept: a hold keeps bytes, whatever the row says.
     const old = clip.file_path ? path.resolve(clip.file_path) : null;
