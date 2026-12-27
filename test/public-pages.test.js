@@ -40,6 +40,10 @@ const http = require('http');
     assert.strictEqual(pageFrame.watchPageUrl('clip', null, 9), 'https://openvibe.video/c/9');
     assert.strictEqual(pageFrame.watchPageUrl('vod', 'games', 3), 'https://openvibe.games/vod/3');
     assert.ok(html.includes('<meta name="robots" content="noindex, follow">'));
+    assert.ok(html.includes('<link rel="alternate" href="https://media.test/v/42/transcript.txt" type="text/plain" title="Transcript and summary">'));
+    assert.ok(html.includes('href="https://media.test/v/42/transcript.txt">Transcript (text)</a>'));
+    const withPreview = pages.renderWatchPage('vod', { ...vod, preview_url: '/p/vod-42-1234567890.mp4' });
+    assert.ok(withPreview.includes('<link rel="alternate" href="https://media.test/t/vod-42-1234567890.mp4" type="video/mp4" title="Short preview">'));
     assert.ok(/\/shared\/theme-loader\.js\?v=[0-9a-f]{12}/.test(html), 'this site\'s own pinned Frame files');
     // The shell loads the theme-loader eagerly (no defer) inside <head>, so it applies the user's
     // theme before the first paint; the page palette rides in the shell's extra head.
@@ -61,6 +65,7 @@ const http = require('http');
     assert.ok(!html.includes('data-ov-related'), 'a caller that did not read the audience (crawl renders) sends no query');
     const privateHtml = pages.renderWatchPage('vod', { ...vod, id: 43, visibility: 'private', is_public: 0 }, null, null, pub);
     assert.ok(!privateHtml.includes('data-ov-related'), 'no related place on a private item');
+    assert.ok(!privateHtml.includes('rel="alternate" href="https://media.test/v/43/transcript.txt"'), 'private words have no discovery metadata');
     const unlistedHtml = pages.renderWatchPage('clip', { ...vod, id: 44, visibility: 'unlisted', is_public: 0, title: 'Secret "cut" <x>' }, null, null, pub);
     assert.ok(!unlistedHtml.includes('data-ov-related'), 'no related place on an unlisted item');
     const untitledHtml = pages.renderWatchPage('vod', { ...vod, id: 45, title: '' }, null, null, pub);
