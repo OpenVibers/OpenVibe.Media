@@ -55,16 +55,31 @@ captions, never stored audio descriptions or another caller.
 
 ## Durable transcript indexing (media brain §4, item 169)
 
-A successful **anonymous** transcript read (`GET /v1/transcripts/:objectId`, `.vtt`, `.srt` or `?format=`)
-proves the transcript is public: Media sends one plain-text Search document through its existing
-`media.index_document.upserted` event (`owner: "media"`, `type: "transcript"`, `id: <objectId>`,
-`visibility: "public"`, `canonical_url: <publicUrl>/api/v1/transcripts/<objectId>`, title
-`Transcript (<lang>)`, summary ≤400 chars, body ≤40,000 chars, facets `{ app, duration_seconds }`,
-`language` when a valid BCP 47 tag, `publication_state: "published"`, `indexability.decision: "index"`) so
-OpenVibe.Search keeps the words after the source transcript goes away; private reads and signed-in reads
-never index, and the transcript response never fails because indexing did.
+Search holds exactly the transcripts anyone can read **without a link**. A successful **anonymous** transcript
+read (`GET /v1/transcripts/:objectId`, `.vtt`, `.srt` or `?format=`) whose every part is shared with Everyone
+sends one plain-text Search document through Media's `media.index_document.upserted` event (`owner: "media"`,
+`type: "transcript"`, `id: <objectId>`, `visibility: "public"`, `canonical_url:
+<publicUrl>/api/v1/transcripts/<objectId>`, title `Transcript (<lang>)`, summary ≤400 chars, body ≤40,000
+chars, facets `{ app, duration_seconds }`, `language` when a valid BCP 47 tag, `publication_state:
+"published"`, `indexability.decision: "index"`) so OpenVibe.Search keeps the words after the source transcript
+goes away. Signed-in and service reads never index, and the transcript response never fails because indexing did.
 
-`transcript_index_pushes` (migration `0049_transcript_index_pushes.sql`) keeps each object's content
-hash (excluding the read timestamp) and monotonic revision: an unchanged transcript sends nothing, a
-changed transcript bumps the revision once, and a refused outbox record leaves no push row. Off when
-Media's events outbox is off (`/events` disabled), so no document is sent outside the normal relay.
+Public means the narrowest audience of the read is `public`: the requested object's visibility, its VOD/clip
+share row (else its column), every source part's row and object, and a clip's recording source
+(`service.get`'s non-enumerable `audience`; the JSON answer is unchanged). A **link-only** (unlisted) transcript
+answers anonymous readers that have the link but is never sent; `people`, private, hidden, sandbox and deleted
+ones are refused before that. Right before each send, under the push row's lock, Media asks again
+(`service.indexAudience`, the current anonymous decision without reading words); a failed recheck sends nothing.
+
+A transcript Search holds that stops being public (made link-only, people or private, hidden, deleted, a
+source withdrawn) gets a `media.index_document.deleted` tombstone (`{ type: "transcript", id, revision }`):
+on its next anonymous read (a 404, or a link-only answer), after every object visibility change or deletion
+(`events.recordObjectChanges` schedules a sweep), and every 10 minutes (the sweep rechecks each held transcript;
+`MEDIA_TRANSCRIPT_INDEX=off` stops the sweep). A recheck that fails is never taken as gone.
+
+`transcript_index_pushes` (migration `0064_transcript_index_pushes.sql`) keeps each object's content hash
+(excluding the read timestamp), monotonic revision and whether the last send was a tombstone. The revision is
+computed inside the transaction that holds the row (a placeholder row is created first for a new object), so
+two reads at once send one document; an unchanged transcript sends nothing, a changed one or one public again
+after a tombstone bumps the revision once, and a refused outbox record leaves no push row. Off when Media's
+events outbox is off (`/events` disabled), so no document is sent outside the normal relay.

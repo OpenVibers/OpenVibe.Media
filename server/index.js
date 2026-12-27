@@ -616,6 +616,9 @@ const ready = (async () => {
         try { require('./events').init(); } catch (err) { console.warn('[Events] not started:', err.message); }
         // Media's own watch pages in OpenVibe.Search (WS-O task 10): media.index_document.* through the same outbox.
         require('./public/search-documents').start().catch((err) => console.warn('[Search] documents not started:', err.message));
+        // Transcripts Search holds (item 169): each is asked again every 10 minutes and on every object visibility
+        // change or deletion, and tombstoned once no longer shared with Everyone (transcripts/index-document.js).
+        require('./transcripts/index-document').start({ service: app.locals.transcriptService });
         // Watch ids (plan track U): fill the rows that predate them, a batch at a time, until none is left. It only
         // writes where watch_id IS NULL, so a restart resumes and a second run changes nothing; a read that needs an
         // id sooner fills its own row (watch-ids.ensure). A drill writes nothing and skips it.

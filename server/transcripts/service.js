@@ -282,6 +282,10 @@ const principalSubject = (principal) => {
 };
 const sameSubject = (a, b) => !!a && !!b && a.type === b.type && a.id === b.id;
 const openAudience = (audience) => audience === 'public' || audience === 'link';
+// Who may read a transcript, narrowest first wins: an item made of a public VOD and a link-only part is link-only.
+const AUDIENCE_RANK = { public: 0, link: 1, people: 2, private: 3 };
+const objectAudience = (obj) => (obj && obj.visibility === 'public' ? 'public' : obj && obj.visibility === 'unlisted' ? 'link' : 'private');
+const narrower = (a, b) => ((AUDIENCE_RANK[a] ?? 3) >= (AUDIENCE_RANK[b] ?? 3) ? a : b);
 const rowVisibility = (row) => row.visibility || (row.is_public ? 'public' : 'private');
 const isRecordingObject = (obj) => !!obj && obj.kind === 'asset' && parseJson(obj.metadata, {}).recording === true;
 const notExpired = (exp) => {
@@ -656,6 +660,48 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
         throw err;
     }
 
+    /**
+     * The narrowest current audience of an authorised transcript (public | link | people | private): the requested
+     * object's own visibility, its legacy row's sharing decision, and every source part's row and object, and a clip's
+     * recording source. Only 'public' may go to Search (index-document.js); a link-only (unlisted) transcript is read
+     * anonymously by whoever has the link but is never listed. A missing row is private.
+     */
+    async function audienceOf(obj, src) {
+        let out = objectAudience(obj);
+        const legacy = await legacyRow(obj);
+        if (legacy) out = narrower(out, (await currentAudience(legacy.kind, Number(legacy.row.id), legacy.row)).audience);
+        for (const part of src.parts) {
+            const v = await database.get('SELECT id, app_id, object_id, visibility, is_public FROM vods WHERE id = ? AND app_id = ?', [part.vodId, src.appId]);
+            if (!v) return 'private';
+            out = narrower(out, (await currentAudience('vod', Number(v.id), v)).audience);
+            const partObj = await database.get('SELECT id, visibility FROM media_objects WHERE id = ?', [part.objectId]);
+            if (!partObj) return 'private';
+            out = narrower(out, objectAudience(partObj));
+        }
+        if (src.sourceObject) {
+            const s = await database.get('SELECT id, visibility FROM media_objects WHERE id = ?', [src.sourceObject.id]);
+            out = narrower(out, s ? objectAudience(s) : 'private');
+        }
+        return out;
+    }
+
+    /**
+     * Search's view of one transcript now (index-document.js): 'none' when an anonymous reader is refused (missing,
+     * deleted, private, people, hidden, sandbox, a withdrawn source), else the narrowest audience of what anonymous
+     * reads. Reads no transcript words. An operational failure throws (503): it is never taken as public or as gone.
+     */
+    async function indexAudience(objectId) {
+        const anonymous = { type: 'anonymous' };
+        try {
+            const obj = await authorizeRequested(objectId, anonymous);
+            const src = await resolve(obj, anonymous);
+            return await audienceOf(obj, src);
+        } catch (err) {
+            if (err && err.status === 404) return 'none';
+            throw err;
+        }
+    }
+
     async function get(objectId, principal, options = {}) {
         if (typeof objectId !== 'string' || !OBJECT.test(objectId)) throw notFound();
         const obj = await authorizeRequested(objectId, principal);
@@ -671,7 +717,7 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
         // exact source/window/ordered-part plan must still be the one that was fetched (an edit during the read cannot
         // return the previous cut's captions).
         const objNow = await recheckSourcePlan(objectId, obj, src, principal, options);
-        return {
+        const out = {
             object_id: objNow.id,
             app_id: src.appId,
             kind: src.kind,
@@ -681,6 +727,12 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
             text: doc.segments.map((s) => s.text).join(' ').trim(),
             sound_events: doc.events,
         };
+        // The audience the read was decided under, for the Search indexer only: not enumerable, so the JSON answer is
+        // unchanged. A failed lookup leaves it null (never public): the read still answers, nothing is indexed.
+        let audience = null;
+        try { audience = await audienceOf(objNow, src); } catch { audience = null; }
+        Object.defineProperty(out, 'audience', { value: audience, enumerable: false });
+        return out;
     }
 
     /**
@@ -799,7 +851,7 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
         } catch { return null; }
     }
 
-    return { get, translation, checkAccess: checkObjectAccess, checkObjectAccess };
+    return { get, translation, indexAudience, checkAccess: checkObjectAccess, checkObjectAccess };
 }
 
 function sanitizeMs(n) {

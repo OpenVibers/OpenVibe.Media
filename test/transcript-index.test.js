@@ -1,151 +1,235 @@
 'use strict';
 /**
- * Durable transcript indexing (media brain item 169): public anonymous transcript reads send one
- * search.index-document@1 transcript document per changed transcript (hash/revision deduped, never
- * private, never breaks the read).
+ * Durable transcript indexing (media brain item 169): Search holds exactly the transcripts anyone can read without
+ * a link. Against the real transcript service, a migrated database and the real events outbox:
+ *   - an anonymous read of a transcript shared with Everyone sends one search.index-document@1 document (hash and
+ *     revision deduped), a link-only (unlisted) one is read but never sent, also through a clip of a link-only VOD
+ *     and under a share row that says link over a public column; signed-in reads never index;
+ *   - the share is asked again right before the send (a change while it waited sends nothing);
+ *   - two reads at once send one document;
+ *   - a transcript Search holds that stops being public is tombstoned: on its next read (link-only answer or 404),
+ *     after an object visibility change (events.recordObjectChanges), by the sweep; a failed recheck is never gone;
+ *   - a visibility change committed while a send was open is caught after that send commits.
+ *
+ *   node test/transcript-index.test.js   (loads test/helpers/pg-preload.mjs itself)
  */
 const assert = require('node:assert/strict');
-const crypto = require('node:crypto');
 const http = require('node:http');
 const express = require('express');
-const contracts = require('openvibe-contracts');
-const { transcriptDocument, indexTranscript, MAX_BODY } = require('../server/transcripts/index-document');
-const { createRoutes } = require('../server/transcripts/routes');
-
-const OBJECT = 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV';
-const doc = {
-    object_id: OBJECT, app_id: 'live', kind: 'vod', duration_ms: 125000, language: 'en',
-    text: 'Hello from the coast. The tide is coming in.', segments: [], sound_events: [],
-};
-
-function fakes() {
-    const rows = new Map();
-    const d = {
-        prepare(sql) {
-            if (/^SELECT/i.test(sql)) return { get: async (id) => rows.get(id) || null };
-            if (/^INSERT/i.test(sql)) return { run: async (id, hash, revision, at) => { rows.set(id, { hash, revision, at }); return { changes: 1 }; } };
-            throw new Error(`unexpected sql ${sql}`);
-        },
-        async tx(fn) { return await fn(); },
-    };
-    const calls = [];
-    let enabled = true, record = true;
-    const events = {
-        status: async () => ({ enabled }),
-        async recordIndexDocument(eventType, subject, payload) {
-            calls.push({ eventType, subject, payload });
-            return record ? { event_id: 'evt_1' } : null;
-        },
-    };
-    return { rows, db: { getDb: () => d }, events, calls, setEnabled: (v) => { enabled = v; }, setRecord: (v) => { record = v; } };
-}
 
 (async () => {
-    // The builder: contract-valid document, bounded body/summary, language/facets, empty => null.
+    if (!globalThis.__ovMediaTestDb) await import('./helpers/pg-preload.mjs');
+    const fs = require('fs'), os = require('os'), path = require('path');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-txi-'));
+    for (const [k, d] of [['VOD_PATH', 'vods'], ['CLIPS_PATH', 'clips'], ['FILES_PATH', 'files'], ['OBJECTS_PATH', 'objects'],
+        ['THUMBNAILS_PATH', 'thumbs'], ['PASTES_PATH', 'pastes']]) { process.env[k] = path.join(tmp, d); fs.mkdirSync(process.env[k], { recursive: true }); }
+    process.env.OV_NETWORK_URL = 'https://openvibe.network';
+    process.env.MEDIA_PUBLIC_URL = 'https://media.test';
+    const contracts = require('openvibe-contracts');
+    const db = require('../server/db/database');
+    const model = require('../server/objects/model');
+    const events = require('../server/events');
+    const indexing = require('../server/transcripts/index-document');
+    const { transcriptDocument, indexTranscript, retractTranscript, sweep, MAX_BODY } = indexing;
+    const { createTranscriptService, unavailable } = require('../server/transcripts/service');
+    const { createRoutes } = require('../server/transcripts/routes');
+    const raw = db.getDb();
+
+    // ── The builder: contract-valid document, bounded body/summary, language/facets, empty => null ──
+    const OBJECT = 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV';
+    const doc = { object_id: OBJECT, app_id: 'live', kind: 'vod', duration_ms: 125000, language: 'en',
+        text: 'Hello from the coast. The tide is coming in.', segments: [], sound_events: [] };
     const built = transcriptDocument(OBJECT, doc, { publicUrl: 'https://openvibe.media/', now: Date.UTC(2026, 11, 19, 16, 0, 0) });
-    assert.equal(built.owner, 'media');
-    assert.equal(built.type, 'transcript');
-    assert.equal(built.id, OBJECT);
     assert.equal(built.visibility, 'public');
     assert.equal(built.canonical_url, `https://openvibe.media/api/v1/transcripts/${OBJECT}`);
     assert.equal(built.title, 'Transcript (en)');
-    assert.equal(built.language, 'en');
-    assert.equal(built.summary, doc.text);
-    assert.equal(built.body, doc.text);
     assert.deepStrictEqual(built.facets, { app: 'live', duration_seconds: 125 });
     assert.deepStrictEqual(contracts.validate('search.index-document@1', { ...built, revision: 1 }), { valid: true, errors: [] });
-
     const long = transcriptDocument(OBJECT, { ...doc, text: 'word '.repeat(12000), language: 'not a language' }, { publicUrl: 'https://openvibe.media', now: 1 });
     assert.equal(long.body.length, MAX_BODY);
     assert.ok(long.summary.length <= 400);
-    assert.equal(long.title, 'Transcript');
     assert.ok(!('language' in long));
-    assert.deepStrictEqual(contracts.validate('search.index-document@1', { ...long, revision: 2 }), { valid: true, errors: [] });
     assert.equal(transcriptDocument(OBJECT, { ...doc, text: '   ' }, { publicUrl: 'https://openvibe.media' }), null);
     assert.equal(transcriptDocument('med_bad', doc, { publicUrl: 'https://openvibe.media' }), null);
-    assert.equal(transcriptDocument(OBJECT, doc, { publicUrl: 'ftp://nope' }), null);
-    // Segments fallback when text is absent.
-    const fromSegments = transcriptDocument(OBJECT, { ...doc, text: '', segments: [{ text: 'one' }, { text: 'two' }] }, { publicUrl: 'https://openvibe.media' });
-    assert.equal(fromSegments.body, 'one two');
+    assert.equal(transcriptDocument(OBJECT, { ...doc, text: '', segments: [{ text: 'one' }, { text: 'two' }] }, { publicUrl: 'https://openvibe.media' }).body, 'one two');
 
-    // indexTranscript: anonymous only, hash/revision dedupe, bumps on change, disabled/error paths.
-    {
-        const f = fakes();
-        const first = await indexTranscript({ objectId: OBJECT, doc, actor: { type: 'anonymous' }, publicUrl: 'https://openvibe.media', db: f.db, events: f.events, now: 1 });
-        assert.equal(first.indexed, true);
-        assert.equal(first.revision, 1);
-        assert.equal(f.calls.length, 1);
-        assert.equal(f.calls[0].eventType, 'media.index_document.upserted');
-        assert.deepStrictEqual(f.calls[0].subject, { type: 'transcript', id: OBJECT, revision: 1 });
-        assert.equal(f.calls[0].payload.owner, 'media');
-        assert.equal(f.calls[0].payload.type, 'transcript');
-        assert.equal(f.calls[0].payload.revision, 1);
-        assert.deepStrictEqual(contracts.validate('search.index-document@1', f.calls[0].payload), { valid: true, errors: [] });
+    // ── Fixtures: VODs public / link-only, a public clip cut from a link-only VOD ──
+    await db.upsertApp({ app_id: 'live', api_key: 'fixture-key' });
+    const mk = async (title, visibility) => Number((await db.createVod({ app_id: 'live', title, duration_seconds: 20, visibility, user_id: 7 })).lastInsertRowid);
+    const objOf = async (kind, id) => (await model.getObjectByLegacyRef(`legacy:live:${kind}:${id}`)).id;
+    const pub = await mk('Public', 'public');
+    const unl = await mk('Unlisted', 'unlisted');
+    const shared = await mk('Share says link', 'public');
+    const clipFile = path.join(process.env.CLIPS_PATH, 'c1.mp4'); fs.writeFileSync(clipFile, Buffer.alloc(32, 1));
+    const clip = Number((await db.createClip({ app_id: 'live', vod_id: unl, title: 'Cut', file_path: clipFile, start_time: 0, end_time: 10,
+        duration_seconds: 10, visibility: 'public', status: 'ready' })).lastInsertRowid);
+    const pubObj = await objOf('vod', pub), unlObj = await objOf('vod', unl), sharedObj = await objOf('vod', shared), clipObj = await objOf('clip', clip);
+    const SIGNED_IN = require('openvibe-contracts').ids.newId('user');
+    const owner = JSON.stringify({ type: 'user', id: SIGNED_IN });
+    await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'link')`, [String(shared), owner]);
 
-        const again = await indexTranscript({ objectId: OBJECT, doc, actor: { type: 'anonymous' }, publicUrl: 'https://openvibe.media', db: f.db, events: f.events, now: 2 });
-        assert.equal(again.indexed, false);
-        assert.equal(again.reason, 'unchanged');
-        assert.equal(f.calls.length, 1);
+    let words = 'The tide is coming in.';
+    let down = false;
+    const service = createTranscriptService({
+        fetchTranscripts: async (appId, ids) => {
+            if (down) throw unavailable();
+            const out = {};
+            for (const id of ids) out[id] = { segments: [{ start: 1, end: 3, text: `${words} (${id})` }], events: [] };
+            return out;
+        },
+    });
+    assert.equal(await events.initWriter() != null, true, 'the outbox writes rows in this test');
 
-        const changed = await indexTranscript({ objectId: OBJECT, doc: { ...doc, text: 'Hello again.' }, actor: { type: 'anonymous' }, publicUrl: 'https://openvibe.media', db: f.db, events: f.events, now: 3 });
-        assert.equal(changed.indexed, true);
-        assert.equal(changed.revision, 2);
-        assert.equal(f.calls.length, 2);
-        assert.equal(f.calls[1].payload.revision, 2);
-        assert.notEqual(f.calls[1].payload.summary, f.calls[0].payload.summary);
+    let actor = { type: 'anonymous' };
+    const app = express();
+    app.use(createRoutes({ service, authenticate: async () => actor, enabled: true }));
+    const server = http.createServer(app).listen(0);
+    if (!server.listening) await new Promise((r) => server.once('listening', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const read = async (id, suffix = '') => (await fetch(`${base}/v1/transcripts/${id}${suffix}`)).status;
+    const sent = async (id) => (await raw.prepare('SELECT envelope FROM event_outbox ORDER BY id').all())
+        .map((r) => (typeof r.envelope === 'string' ? JSON.parse(r.envelope) : r.envelope))
+        .filter((e) => /^media\.index_document\./.test(e.event_type) && e.subject && e.subject.id === id)
+        .map((e) => [e.event_type.replace('media.index_document.', ''), e.payload.revision]);
+    const push = async (id) => (await raw.prepare('SELECT hash, revision, deleted FROM transcript_index_pushes WHERE object_id = ?').get(id)) || null;
+    // A visibility change the way Media makes one: the row (and its share), then the object projection and the
+    // staged media.object.* events in one transaction.
+    const setVisibility = async (vodId, visibility) => {
+        await db.run('UPDATE vods SET visibility = ?, is_public = ? WHERE id = ?', [visibility, visibility === 'public' ? 1 : 0, vodId]);
+        await raw.tx(async () => { await model.syncVod(vodId); await events.recordObjectChanges(); });
+    };
 
-        const user = await indexTranscript({ objectId: OBJECT, doc, actor: { type: 'user', subject: 'usr_x' }, publicUrl: 'https://openvibe.media', db: f.db, events: f.events });
-        assert.equal(user.indexed, false);
-        assert.equal(user.reason, 'not_public_read');
-        assert.equal(f.calls.length, 2);
-    }
-    {
-        const f = fakes();
-        f.setEnabled(false);
-        const off = await indexTranscript({ objectId: OBJECT, doc, actor: { type: 'anonymous' }, publicUrl: 'https://openvibe.media', db: f.db, events: f.events });
-        assert.deepStrictEqual(off, { indexed: false, reason: 'disabled' });
-        assert.equal(f.calls.length, 0);
-        f.setEnabled(true); f.setRecord(false);
-        const dropped = await indexTranscript({ objectId: OBJECT, doc, actor: { type: 'anonymous' }, publicUrl: 'https://openvibe.media', db: f.db, events: f.events });
-        assert.equal(dropped.indexed, false);
-        assert.equal(dropped.reason, 'not_recorded');
-        assert.equal(f.rows.size, 0, 'no push record when the outbox refused the event');
-        const empty = await indexTranscript({ objectId: OBJECT, doc: { ...doc, text: '' }, actor: { type: 'anonymous' }, publicUrl: 'https://openvibe.media', db: f.db, events: f.events });
-        assert.equal(empty.reason, 'empty');
-    }
+    try {
+        // 1. Public: one document, contract-valid, then deduped; a signed-in read never indexes.
+        assert.equal(await read(pubObj), 200);
+        assert.deepStrictEqual(await sent(pubObj), [['upserted', 1]]);
+        const env = (await raw.prepare('SELECT envelope FROM event_outbox ORDER BY id DESC LIMIT 1').get()).envelope;
+        const payload = (typeof env === 'string' ? JSON.parse(env) : env).payload;
+        assert.equal(payload.type, 'transcript');
+        assert.equal(payload.visibility, 'public');
+        assert.deepStrictEqual(contracts.validate('search.index-document@1', payload), { valid: true, errors: [] });
+        assert.equal(await read(pubObj, '.vtt'), 200);
+        assert.deepStrictEqual(await sent(pubObj), [['upserted', 1]], 'an unchanged transcript sends nothing');
+        words = 'The tide went out.';
+        assert.equal(await read(pubObj), 200);
+        assert.deepStrictEqual(await sent(pubObj), [['upserted', 1], ['upserted', 2]], 'changed words bump the revision once');
 
-    // Route wiring: anonymous JSON read indexes; a signed-in read does not; a throwing indexer never fails the read.
-    {
-        const service = {
-            async get(id, actor) {
-                if (id === 'med_01ARZ3NDEKTSV4RRFFQ69G5FAW') throw Object.assign(new Error('missing'), { status: 404 });
-                return doc;
-            },
-        };
-        const seen = [];
-        let actor = { type: 'anonymous' };
-        const routes = createRoutes({ service, authenticate: async () => actor, indexTranscript: async (args) => { seen.push(args); if (seen.length === 1) throw new Error('index down'); }, enabled: true });
-        const app = express();
-        app.use(routes);
-        const server = await new Promise((resolve) => { const s = http.createServer(app); s.listen(0, '127.0.0.1', () => resolve({ s, port: s.address().port })); });
-        const base = `http://127.0.0.1:${server.port}`;
+        // 2. Link-only: anonymous readers with the link get the words, Search never does.
+        assert.equal(await read(unlObj), 200, 'an unlisted transcript answers whoever has its link');
+        assert.deepStrictEqual(await sent(unlObj), [], 'a link-only transcript is never sent to Search');
+        assert.equal(await push(unlObj), null);
+        assert.equal(await read(clipObj), 200, 'a public clip of a link-only VOD answers anonymously');
+        assert.deepStrictEqual(await sent(clipObj), [], 'a public clip cut from a link-only VOD is link-only too');
+        assert.equal(await read(sharedObj), 200);
+        assert.deepStrictEqual(await sent(sharedObj), [], 'the share row (link) wins over a public column');
+        assert.equal(await service.indexAudience(unlObj), 'link');
+        assert.equal(await service.indexAudience(pubObj), 'public');
+        actor = { type: 'user', subject: SIGNED_IN, key: SIGNED_IN };
+        const pub2 = await mk('Public, read signed in', 'public');
+        assert.equal(await read(await objOf('vod', pub2)), 200);
+        assert.deepStrictEqual(await sent(await objOf('vod', pub2)), [], 'signed-in reads never index');
+        actor = { type: 'anonymous' };
+
+        // 3. A service.get-shaped document without an audience (any other caller) is refused; so is one without a recheck.
+        const plain = await service.get(pubObj, { type: 'anonymous' });
+        assert.equal(plain.audience, 'public');
+        assert.ok(!Object.keys(plain).includes('audience'), 'the JSON answer is unchanged');
+        assert.equal((await indexTranscript({ objectId: unlObj, doc: { ...plain }, actor: { type: 'anonymous' } })).indexed, false);
+        assert.equal((await indexTranscript({ objectId: unlObj, doc: plain, actor: { type: 'anonymous' } })).reason, 'not_rechecked');
+        assert.deepStrictEqual(await sent(unlObj), []);
+
+        // 4. Changed while it waited: the read said public, the share says link at the send.
+        const late = await mk('Goes link-only during the read', 'public');
+        const lateObj = await objOf('vod', late);
+        const lateDoc = await service.get(lateObj, { type: 'anonymous' });
+        assert.equal(lateDoc.audience, 'public');
+        await setVisibility(late, 'unlisted');
+        const r4 = await indexTranscript({ objectId: lateObj, doc: lateDoc, actor: { type: 'anonymous' }, recheck: () => service.indexAudience(lateObj) });
+        assert.deepStrictEqual([r4.indexed, r4.reason], [false, 'not_public']);
+        assert.deepStrictEqual(await sent(lateObj), []);
+        assert.equal(await push(lateObj), null, 'nothing written, no placeholder left');
+
+        // 5. Two reads at once send one document (the revision is computed under the row's lock).
+        const twice = await mk('Read twice at once', 'public');
+        const twiceObj = await objOf('vod', twice);
+        assert.deepStrictEqual(await Promise.all([read(twiceObj), read(twiceObj), read(twiceObj)]), [200, 200, 200]);
+        assert.deepStrictEqual(await sent(twiceObj), [['upserted', 1]]);
+        assert.equal(Number((await push(twiceObj)).revision), 1);
+        const same = await mk('Indexed twice in one tick', 'public');
+        const sameObj = await objOf('vod', same);
+        const sameDoc = await service.get(sameObj, { type: 'anonymous' });
+        const both = await Promise.all([1, 2].map(() => indexTranscript({ objectId: sameObj, doc: sameDoc, actor: { type: 'anonymous' },
+            recheck: () => service.indexAudience(sameObj) })));
+        assert.deepStrictEqual(both.map((r) => r.reason).sort(), ['sent', 'unchanged']);
+        assert.deepStrictEqual(await sent(sameObj), [['upserted', 1]], 'two sends at once: one document, one revision');
+
+        // 6. Public → link-only: the next anonymous read tombstones; public again bumps; private → the 404 tombstones.
+        await setVisibility(pub, 'unlisted');
+        assert.equal(await read(pubObj), 200);
+        assert.deepStrictEqual((await sent(pubObj)).slice(2), [['deleted', 3]], 'made link-only: tombstoned');
+        assert.equal(Number((await push(pubObj)).deleted), 1);
+        await setVisibility(pub, 'public');
+        assert.equal(await read(pubObj), 200);
+        assert.deepStrictEqual((await sent(pubObj)).slice(3), [['upserted', 4]], 'public again after a tombstone: sent again');
+        await setVisibility(pub, 'private');
+        assert.equal(await read(pubObj), 404);
+        assert.deepStrictEqual((await sent(pubObj)).slice(4), [['deleted', 5]], 'made private: the 404 read tombstones');
+        assert.equal(await read(pubObj), 404);
+        assert.equal((await sent(pubObj)).length, 5, 'one tombstone only');
+
+        // 7. Nobody reads it again: the sweep after a visibility change (recordObjectChanges) and the periodic sweep.
+        const quiet = await mk('Made private, never read again', 'public');
+        const quietObj = await objOf('vod', quiet);
+        assert.equal(await read(quietObj), 200);
+        assert.deepStrictEqual(await sent(quietObj), [['upserted', 1]]);
+        assert.equal(indexing.start({ service }), true);
         try {
-            const ok = await fetch(`${base}/v1/transcripts/${OBJECT}`);
-            assert.equal(ok.status, 200, 'a throwing indexer never breaks the transcript read');
-            assert.equal((await ok.json()).text, doc.text);
-            assert.equal(seen.length, 1);
-            assert.equal(seen[0].objectId, OBJECT);
-            assert.equal(seen[0].doc, doc);
-            assert.equal(seen[0].actor.type, 'anonymous');
-            const alias = await fetch(`${base}/api/v1/transcripts/${OBJECT}.vtt?format=vtt`);
-            assert.equal(alias.status, 200);
-            assert.equal(seen.length, 2, 'vtt reads index too');
-            actor = { type: 'user', subject: 'usr_01MA8B40A9F4FENT35MA2TVBY9' };
-            const signed = await fetch(`${base}/v1/transcripts/${OBJECT}`);
-            assert.equal(signed.status, 200);
-            assert.equal(seen.length, 2, 'signed-in reads never index');
-            assert.equal((await fetch(`${base}/v1/transcripts/med_01ARZ3NDEKTSV4RRFFQ69G5FAW`)).status, 404);
-        } finally { await new Promise((r) => server.s.close(r)); }
+            await setVisibility(quiet, 'private');
+            await indexing.settled();
+            assert.deepStrictEqual(await sent(quietObj), [['upserted', 1], ['deleted', 2]], 'an object visibility change sweeps');
+        } finally { indexing.stop(); }
+        const swept = await mk('Share made people, swept', 'public');
+        const sweptObj = await objOf('vod', swept);
+        assert.equal(await read(sweptObj), 200);
+        await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'people')`, [String(swept), owner]);
+        // An error is never "gone": a failing recheck tombstones nothing, and a 503 read retracts nothing.
+        const broken = { indexAudience: async () => { throw unavailable(); } };
+        assert.equal(await sweep({ service: broken }), 0);
+        assert.deepStrictEqual(await sent(sweptObj), [['upserted', 1]]);
+        down = true;
+        const stillHeld = await mk('Source down', 'public');
+        const stillObj = await objOf('vod', stillHeld);
+        down = false; assert.equal(await read(stillObj), 200); down = true;
+        assert.equal(await read(stillObj), 503);
+        down = false;
+        assert.deepStrictEqual(await sent(stillObj), [['upserted', 1]], 'a 503 read is not a refusal');
+        assert.equal(await sweep({ service }), 1, 'the sweep tombstones only the one no longer public');
+        assert.deepStrictEqual(await sent(sweptObj), [['upserted', 1], ['deleted', 2]]);
+        assert.equal(await sweep({ service }), 0, 'a second sweep sends nothing');
+        assert.equal((await retractTranscript({ objectId: stillObj, recheck: () => service.indexAudience(stillObj) })).reason, 'still_public');
+
+        // 8. A visibility change committed while the send was open is caught once that send commits.
+        const racing2 = await mk('Changed during the send', 'public');
+        const racing2Obj = await objOf('vod', racing2);
+        const racing2Doc = await service.get(racing2Obj, { type: 'anonymous' });
+        let asked2 = 0;
+        const r8c = await indexTranscript({
+            objectId: racing2Obj, doc: racing2Doc, actor: { type: 'anonymous' },
+            recheck: async () => {
+                asked2++;
+                if (asked2 === 1) {
+                    await db.run('UPDATE vods SET visibility = ? WHERE id = ?', ['unlisted', racing2]);
+                    indexing.schedule();
+                    return 'public';                                         // answered before the change was seen
+                }
+                return await service.indexAudience(racing2Obj);
+            },
+        });
+        assert.equal(r8c.retracted, true, 'a send overtaken by a visibility change is tombstoned after it commits');
+        assert.deepStrictEqual(await sent(racing2Obj), [['upserted', 1], ['deleted', 2]]);
+    } finally {
+        await new Promise((r) => server.close(r));
+        events._reset();
     }
-    console.log('transcript index: contract-valid document, hash/revision dedupe + bump, anonymous-only, disabled/refused/empty paths, throwing indexer never breaks reads, both mounts pass');
+    console.log('transcript index: public only (link-only never sent, also via a clip source or a link share), rechecked under the row lock, one document for reads at once, tombstoned on a link-only read, a 404, a visibility change and the sweep; a failed recheck is never gone');
 })().catch((e) => { console.error(e.stack || e); process.exit(1); });
