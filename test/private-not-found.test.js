@@ -58,7 +58,10 @@ const http = require('http');
     await insVod.run(7, 5, 'Revoked fixture title', vodFile('vod-7.webm'), 1, 'public', 0, null);
     await insVod.run(8, 5, 'Restricted fixture title', vodFile('vod-8.webm'), 1, 'public', 0, null);
     await insVod.run(9, 5, 'Unreadable fixture title', vodFile('vod-9.webm'), 1, 'public', 0, null);
-    for (const [id, slot] of [[7, 70], [8, 80]]) await raw.prepare('UPDATE vods SET managed_stream_id = ? WHERE id = ?').run(slot, id);
+    // Public until a revoke lands while their answer is being prepared: 12 during the AI-training owner lookup, 13 while the share store answers.
+    await insVod.run(12, 5, 'Prepared fixture title', vodFile('vod-12.webm'), 1, 'public', 0, null);
+    await insVod.run(13, 5, 'Shared fixture title', vodFile('vod-13.webm'), 1, 'public', 0, null);
+    for (const [id, slot] of [[7, 70], [8, 80], [12, 120], [13, 130]]) await raw.prepare('UPDATE vods SET managed_stream_id = ? WHERE id = ?').run(slot, id);
     const insClip = raw.prepare(`INSERT INTO clips (id, app_id, vod_id, user_id, title, file_path, is_public, visibility, status) OVERRIDING SYSTEM VALUE
                                  VALUES (?, 'live', 1, ?, ?, ?, ?, ?, 'ready') RETURNING id`);
     await insClip.run(10, 5, 'Public clip', clipFile('clip-10.webm'), 1, 'public');
@@ -186,6 +189,79 @@ const http = require('http');
             assert.strictEqual((await get('/v/1/transcript.txt')).status, 200, 'a public recording still reads with the share store on');
         } finally { delete app.locals.sharing; }
         console.log('✅ transcripts: revoked, restricted and unreadable audiences refuse the kept answer');
+
+        // ── transcript-revoke-during-preparation: the audience is read after every other wait, last before sending ──
+        const aiTraining = require('../server/ai-training');
+        const fetchAll = async (p) => {
+            const x = await fetch(base + p, { redirect: 'manual' });
+            return { status: x.status, text: await x.text(), robots: x.headers.get('x-robots-tag'), cache: x.headers.get('cache-control') };
+        };
+        const setPublic = async (id, on) => await raw.prepare('UPDATE vods SET visibility = ?, is_public = ? WHERE id = ?').run(on ? 'public' : 'private', on ? 1 : 0, id);
+        const realAll = db.all;
+        let duringOwners = null;   // the recording made private while the AI-training owner lookup is on its way
+        db.all = async function (sql, ...rest) {
+            if (duringOwners != null && /^SELECT id, app_id, object_id, user_id FROM vods WHERE id IN/.test(sql)) {
+                const id = duringOwners;
+                duringOwners = null;
+                await setPublic(id, false);
+            }
+            return await realAll.call(this, sql, ...rest);
+        };
+        const savedSignals = process.env.MEDIA_AI_TRAINING_SIGNALS;
+        process.env.MEDIA_AI_TRAINING_SIGNALS = '1';   // the owner lookup runs (Live user 5, no subject yet: off, no Network call)
+        aiTraining._reset();
+        try {
+            for (const [p, missing] of [['/v/12/transcript.txt', '/v/999/transcript.txt'], ['/v/12/transcript.json', '/v/999/transcript.json'], ['/live/120/transcript.json?app=live', null]]) {
+                await setPublic(12, true);
+                r = await fetchAll(p);   // kept (30 s) while public
+                assert.strictEqual(r.status, 200, `prepared control: ${p}`);
+                assert.match(r.text, words, `prepared control has its words: ${p}`);
+                assert.strictEqual(r.robots, 'noai, noimageai', `an unresolved owner is off: ${p}`);
+                assert.strictEqual(r.cache, 'no-store', `revocable words are kept by no shared or browser cache: ${p}`);
+                duringOwners = 12;
+                r = await fetchAll(p);
+                assert.strictEqual(duringOwners, null, `the revoke landed during preparation: ${p}`);
+                assert.ok(!words.test(r.text), `no kept words after a revoke during preparation: ${p}`);
+                if (missing) {
+                    const m = await fetchAll(missing);
+                    assert.deepStrictEqual(r, m, `revoked during preparation looks missing, headers included: ${p}`);
+                    assert.strictEqual(r.status, 404);
+                } else {
+                    assert.strictEqual(r.status, 200);
+                    assert.deepStrictEqual([JSON.parse(r.text).sessions, JSON.parse(r.text).current, r.robots, r.cache], [[], null, null, 'no-store'],
+                        'the timeline drops a recording revoked during preparation, and its owner marks no answer');
+                }
+            }
+        } finally {
+            db.all = realAll;
+            duringOwners = null;
+            if (savedSignals === undefined) delete process.env.MEDIA_AI_TRAINING_SIGNALS; else process.env.MEDIA_AI_TRAINING_SIGNALS = savedSignals;
+            aiTraining._reset();
+        }
+        let duringShares = false;   // recording 13 made private while the share store answers (its share row still says public)
+        app.locals.sharing = {
+            shareOf: async () => ({ audience: 'public' }),
+            canView: async () => true,
+            audiencesOf: async (kind, ids) => {
+                if (duringShares) { duringShares = false; await setPublic(13, false); }
+                return new Map(ids.map((id) => [Number(id), 'public']));
+            },
+        };
+        try {
+            for (const [p, missing] of [['/v/13/transcript.txt', '/v/999/transcript.txt'], ['/v/13/transcript.json', '/v/999/transcript.json'], ['/live/130/transcript.json?app=live', null]]) {
+                await setPublic(13, true);
+                r = await fetchAll(p);
+                assert.strictEqual(r.status, 200, `shared control: ${p}`);
+                assert.match(r.text, words, `shared control has its words: ${p}`);
+                duringShares = true;
+                r = await fetchAll(p);
+                assert.strictEqual(duringShares, false, `the revoke landed while the share store answered: ${p}`);
+                assert.ok(!words.test(r.text), `no kept words after a revoke during the share read: ${p}`);
+                if (missing) assert.deepStrictEqual(r, await fetchAll(missing), `revoked during the share read looks missing: ${p}`);
+                else assert.deepStrictEqual([r.status, JSON.parse(r.text).sessions], [200, []], 'the timeline drops it too');
+            }
+        } finally { delete app.locals.sharing; }
+        console.log('✅ transcripts: a revoke during response preparation refuses the kept answer');
 
         // ── Retired predecessor routes (C-75): gone for every row, public ones included ──
         r = await get('/api/thumbnails/vod-1-0.jpg');

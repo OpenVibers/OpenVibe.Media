@@ -697,13 +697,14 @@ router.get('/browse', async (req, res) => await require('./browse').handle(req, 
 
 // ── Dev data APIs: transcripts / AI timelines / chat insight ─
 // JSON companions to the frame API — same selector grammar, 30s cache as the
-// rate limit, CORS-open. See README "Public serving".
-function _devDataRoute(handler) {
+// rate limit, CORS-open. See README "Public serving". `revocable`: the answer carries words a recording's owner can take
+// back at any time (the transcript routes), so no shared or browser cache may keep it (no-store, whatever the status).
+function _devDataRoute(handler, { revocable = false } = {}) {
     return async (req, res) => {
         try {
             res.set('Access-Control-Allow-Origin', '*');
             const { status, body } = await handler(req, res);
-            res.status(status).set('Cache-Control', status >= 500 ? 'no-store' : 'public, max-age=15').json(body);
+            res.status(status).set('Cache-Control', revocable || status >= 500 ? 'no-store' : 'public, max-age=15').json(body);
         } catch (err) {
             console.error('[Public] dev-data error:', err.message);
             if (!res.headersSent) res.status(500).json({ error: 'Failed to load data' });
@@ -711,40 +712,44 @@ function _devDataRoute(handler) {
     };
 }
 
-/**
- * A transcript answer names recordings (vod_id, current, sessions): their words say noai, noimageai when any of their
- * uploaders said no to AI training (server/ai-training.js; the kept answer only, as the bytes; an unreadable owner is
- * off). The body is unchanged. → the answer.
- */
-async function markTranscripts(res, out) {
-    if (!out || out.status !== 200 || !out.body || !aiTraining.enabled()) return out;
-    const b = out.body;
-    const ids = [...new Set([b.vod_id, b.current && b.current.vod_id, ...(Array.isArray(b.sessions) ? b.sessions.map((v) => v && v.vod_id) : [])]
+/** The recordings a transcript answer names (vod_id, current, sessions). → [id…] */
+function transcriptVodIds(b) {
+    if (!b) return [];
+    return [...new Set([b.vod_id, b.current && b.current.vod_id, ...(Array.isArray(b.sessions) ? b.sessions.map((v) => v && v.vod_id) : [])]
         .filter((v) => v != null).map(Number).filter((v) => Number.isSafeInteger(v) && v > 0))];
-    if (!ids.length) return out;
-    let train = false;
+}
+
+/**
+ * Which recordings a transcript answer names may be used for AI training (server/ai-training.js; the kept answer only,
+ * as the bytes; an unreadable owner is off). Sets no header: the answer is marked only once it is sure to go out, so a
+ * refusal looks exactly like a missing id. → (ids) => true when every one of them may train (always true when off).
+ */
+async function transcriptTraining(out) {
+    const ids = out && out.status === 200 ? transcriptVodIds(out.body) : [];
+    if (!aiTraining.enabled() || !ids.length) return () => true;
+    const may = new Map();
     try {
         const rows = await db.all(`SELECT id, app_id, object_id, user_id FROM vods WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
-        const owners = rows.length === ids.length ? await aiTraining.ownersOfRows(rows.map((row) => ({ kind: 'vod', row }))) : null;
-        train = owners ? await aiTraining.mayTrain(owners.flat(), { wait: false }) : false;
-    } catch { train = false; }
-    aiTraining.markText(res, train);
-    return out;
+        const owners = await aiTraining.ownersOfRows(rows.map((row) => ({ kind: 'vod', row })));
+        if (owners) await Promise.all(rows.map(async (row, i) => { may.set(Number(row.id), await aiTraining.mayTrain(owners[i], { wait: false })); }));
+    } catch { may.clear(); }
+    return (named) => named.every((id) => may.get(id) === true);
 }
 
 /**
  * The recordings among `ids` whose words may go out now. The dev-data answers are kept 30 s, so the audience is read
  * here, after the kept answer and right before it is sent: a recording made private, turned into a clips-only source
  * or shared with Specific people since then is not in the set. `allowed` names the share audiences that may read
- * (the share row wins over the column, as on the watch page; a column-private row stays closed). A lookup that fails
- * throws: the caller answers 503, never the kept words. → Set of ids.
+ * (the share row wins over the column, as on the watch page; a column-private row stays closed). The share rows are
+ * read first and the vods row last, so a revoke on the row that lands while the share store answers is still seen.
+ * A lookup that fails throws: the caller answers 503, never the kept words. → Set of ids.
  */
 async function transcriptReadableIds(req, ids, allowed) {
     const list = [...new Set(ids.map(Number).filter((v) => Number.isSafeInteger(v) && v > 0))];
     if (!list.length) return new Set();
-    const rows = await db.all(`SELECT id, visibility, is_public, clips_only FROM vods WHERE id IN (${list.map(() => '?').join(',')})`, list);
     const sharing = req.app && req.app.locals ? req.app.locals.sharing : null;
     const audiences = sharing ? await sharing.audiencesOf('vod', list) : null;
+    const rows = await db.all(`SELECT id, visibility, is_public, clips_only FROM vods WHERE id IN (${list.map(() => '?').join(',')})`, list);
     const open = new Set();
     for (const row of rows) {
         const column = recordVisibility(row);
@@ -758,14 +763,12 @@ async function transcriptReadableIds(req, ids, allowed) {
 const transcriptsUnavailable = () => ({ status: 503, body: { error: 'Transcripts are temporarily unavailable' } });
 
 /** One recording's kept transcript answer, given out only while the recording may still be read by its id. */
-async function currentVodTranscript(req, id) {
-    const devData = require('./dev-data');
-    const out = await devData.getVodTranscript(id);
+async function currentVodTranscript(req, id, out) {
     if (!out || out.status === 404) return out;
     let open;
     try { open = await transcriptReadableIds(req, [id], ['public', 'link']); }
     catch (err) { console.warn('[Public] transcript audience:', err.message); return transcriptsUnavailable(); }
-    return open.has(id) ? out : devData.vodNotFound();
+    return open.has(id) ? out : require('./dev-data').vodNotFound();
 }
 
 /** A kept timeline without the recordings that may no longer be listed (only public ones ever are). */
@@ -781,30 +784,48 @@ async function currentTimeline(req, out) {
     return { status: 200, body: { ...b, live: keep(b.current), current: keep(b.current) ? b.current : null, sessions: sessions.filter(keep) } };
 }
 
+/**
+ * A kept transcript answer as it may be sent now. Every other wait (the AI-training owner lookups) comes first and the
+ * audience is read last (`current(out)`); the caller sends what this returns without waiting on anything else, so a
+ * recording made private or restricted while the answer was being prepared is refused like a missing id. The
+ * AI-training mark is set only on an answer that goes out, and only for the recordings it still names.
+ */
+async function sendableTranscript(res, out, current) {
+    const trainable = await transcriptTraining(out);
+    const now = await current(out);
+    if (now && now.status === 200 && now.body) aiTraining.markText(res, trainable(transcriptVodIds(now.body)));
+    return now;
+}
+
 // Full transcript log + AI overview timeline for a slot (id/slug) or streamer (@username).
 router.get('/live/:sel/transcript.json', _devDataRoute(async (req, res) =>
-    await markTranscripts(res, await currentTimeline(req, await require('./dev-data').getTranscriptTimeline(String(req.query.app || 'live'), req.params.sel, req.query.limit)))));
+    await sendableTranscript(res, await require('./dev-data').getTranscriptTimeline(String(req.query.app || 'live'), req.params.sel, req.query.limit),
+        (out) => currentTimeline(req, out)), { revocable: true }));
 
 // A user's chat-related AI insight + timeline (@username or numeric user id).
 router.get('/live/:sel/chat-insight.json', _devDataRoute((req) =>
     require('./dev-data').getChatInsight(String(req.query.app || 'live'), req.params.sel)));
 
+/** One recording's transcript answer as it may be sent now (see sendableTranscript). */
+async function vodTranscriptNow(req, res, id) {
+    return await sendableTranscript(res, await require('./dev-data').getVodTranscript(id), (out) => currentVodTranscript(req, id, out));
+}
+
 // Transcript + AI overview for one existing VOD id.
 router.get('/v/:id/transcript.json', _devDataRoute(async (req, res) => {
     const id = parseInt(req.params.id, 10);
     if (!Number.isFinite(id)) return { status: 400, body: { error: 'Bad VOD id' } };
-    return await markTranscripts(res, await currentVodTranscript(req, id));
-}));
+    return await vodTranscriptNow(req, res, id);
+}, { revocable: true }));
 
 // Plain text keeps a recording's words and overview available without fetching its video bytes.
-// The same answer as transcript.json (currentVodTranscript: the audience read now, not the kept one) and AI marks.
+// The same answer as transcript.json (vodTranscriptNow: the audience read last, not the kept one), AI marks and no-store.
 router.get('/v/:id/transcript.txt', async (req, res) => {
     try {
+        res.set({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Access-Control-Allow-Origin': '*' });
         const id = Number(req.params.id);
         if (!Number.isSafeInteger(id) || id < 1) return res.status(404).type('text/plain').send('Recording not found.\n');
-        const out = await markTranscripts(res, await currentVodTranscript(req, id));
-        res.set({ 'Cache-Control': out.status >= 500 ? 'no-store' : 'public, max-age=15',
-            'X-Content-Type-Options': 'nosniff', 'Access-Control-Allow-Origin': '*' });
+        const out = await vodTranscriptNow(req, res, id);
         if (out.status !== 200) return res.status(out.status).type('text/plain').send(out.status === 404 ? 'Recording not found.\n' : 'Transcript is temporarily unavailable.\n');
         const item = out.body;
         const lines = [item.title || `Recording ${id}`];
