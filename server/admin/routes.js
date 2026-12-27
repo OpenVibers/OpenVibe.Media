@@ -710,8 +710,10 @@ router.get('/ops/object', async (req, res) => {
 // ── GET /b2-reads — the paid store's reads by purpose against its daily cap ──
 router.get('/b2-reads', async (req, res) => {
     try {
-        res.json({ ...(await require('../placement/b2-reads').report({ days: req.query.days })),
-            crawler_reservations: await require('../placement/crawler-share').snapshot() });
+        // One clock for both reads: across midnight they would otherwise describe two different UTC days.
+        const now = Date.now();
+        res.json({ ...(await require('../placement/b2-reads').report({ now, days: req.query.days })),
+            crawler_reservations: await require('../placement/crawler-share').snapshot(now) });
     } catch (err) {
         // Never an empty day: a report that could not be read is an error, not "nothing was read".
         console.error('[Admin] B2 reads report error:', err.message);
