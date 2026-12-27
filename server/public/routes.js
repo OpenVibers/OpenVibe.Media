@@ -362,6 +362,7 @@ async function serveMediaRecord(kind, record, req, res) {
             return res.redirect(302, attached || plan.url);
         }
         if (plan?.kind === 'file') filePath = plan.path;
+        if (plan?.kind === 'resting') return require('../placement/b2-reads').sendResting(res);
     }
 
     if (!filePath) return res.status(404).json({ error: 'Media file unavailable' });

@@ -1122,3 +1122,31 @@ The tiering thresholds (`DEFAULTS` in `server/vod/vod-storage.js`) are the names
 - **Sweep:** a running sweep restarts with the new policy.
 - **Native objects** have their own namespace, `media.object_tier` (`server/objects/tier-policy.js`): the
   same revisions and routes, nothing mirrored to `media_settings`. See [Tiering of native objects](#tiering-of-native-objects).
+
+
+### Daily paid-store read allowance
+
+The service-wide `storage_tier.b2BackgroundShare` is a fraction (default 0.4) of the
+`b2DailyReadCapGb` setting. The UTC day's measured bytes, including foreground reads and
+unflushed counts from this process, decide whether another background object may begin.
+Playback, clips, S3 reads and cache refresh are not refused by the share. Mid-object reads
+are counted as they arrive; this is an admission threshold, not a promise to cap the
+account's actual egress. The read report identifies paths that aren't counted yet.
+
+A confirmed provider 403 whose reason is "cap exceeded" is recorded for that UTC day,
+not interpreted as a missing or corrupt object. Background operations wait; the next
+UTC day starts a fresh window. Stored alternate copies remain eligible, after the normal
+object/reader checks. This service cannot see the error body of a GET it redirects to
+another host, so the refusal is known only once observed by a Media-owned read.
+
+A local-to-B2 upload or metadata-only HEAD check is not a download: storage moves and the
+disk drain continue even after a download refusal. Only actual B2 byte reads in background
+work are held. Derived jobs whose only source is resting keep their checkpoint and refund
+the claim's attempt until the next UTC window; available local/R2 sources still work.
+
+An otherwise authorized recording that has only a resting copy returns 503, no-store,
+`Retry-After`, and JSON `code: media.storage_resting`, `retry_at` (ISO UTC),
+`retry_after_seconds`. The Shared player companion should render "This older recording
+is resting until <local time>" using its existing locale and time formatter. Neither
+the visitor error nor its code contains the provider or quota details. Missing and
+unauthorized objects retain their previous responses.

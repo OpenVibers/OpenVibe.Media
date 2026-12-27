@@ -361,6 +361,7 @@ function b2ReadsSection(b) {
     <dl class="facts">
       <dt>Today</dt><dd><strong>${esc(gb(t.bytes))}</strong>${b.cap_bytes ? ` of ${esc(gb(b.cap_bytes))} · ${esc(pct(t.share))} of the cap` : ' · no cap set'} · ${num(t.reads)} reads</dd>
       <dt>Resets</dt><dd>${esc(fmtWhen(t.resets_at))}</dd>
+      <dt>Background reads</dt><dd>${b.cap_refused ? 'Provider refused the daily allowance; waiting until reset' : b.background_paused ? 'Daily viewer reserve reached; waiting until reset' : 'Room available'} · ${esc(pct(b.background_share))} share</dd>
       <dt>Not counted yet</dt><dd>${(b.not_counted_yet || []).map(esc).join(' · ')}</dd>
     </dl>
     <h3>Today by purpose</h3>

@@ -140,7 +140,7 @@ async function purge({ provider, key, size, presign, fetchImpl = globalThis.fetc
                     if (r.status >= 200 && r.status < 300) {
                         try { await require('./b2-reads').readResponse(provider, 'cache_refresh', r); } catch { /* cut: what came is counted */ }
                     } else {
-                        try { await r.arrayBuffer(); } catch { /* drained */ }
+                        try { if (!await require('./b2-reads').noteResponse(provider, r)) await r.arrayBuffer(); } catch { /* drained */ }
                     }
                     out.purged++;
                 } catch { out.failed++; }

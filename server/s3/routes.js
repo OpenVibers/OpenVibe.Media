@@ -260,7 +260,11 @@ async function openBytes(req, obj, from) {
             || await require('../vod/vod-storage').presignGet(loc.provider, loc.key, 300, {}).catch(() => null);
         if (!url) continue;
         const up = await fetch(url, { headers: { Range: `bytes=${from.start}-${from.end}` }, signal: AbortSignal.timeout(30_000) }).catch(() => null);
-        if (!up || !(up.status === 206 || up.status === 200) || !up.body) continue;
+        if (!up || !(up.status === 206 || up.status === 200) || !up.body) {
+            await require('../placement/b2-reads').noteResponse(loc.provider, up);
+            await up?.body?.cancel().catch(() => {});
+            continue;
+        }
         const { Readable } = require('stream');
         // Media fetched these bytes itself to pass them on (a GET or a copy): counted against B2's daily cap.
         return require('../placement/b2-reads').meter(loc.provider, 's3', Readable.fromWeb(up.body));

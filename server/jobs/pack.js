@@ -104,15 +104,19 @@ async function segmentFile(row, dir, ctx) {
     const router = require('../placement/router');
     const vodStorage = require('../vod/vod-storage');
     const decision = await router.route({ locations: timeline.locationsOf({ ...row, local_path: null }), purpose: 'derive', presign: false });
+    const reads = require('../placement/b2-reads');
+    let waiting = !!decision.resting;
     for (const c of decision.candidates || []) {
+        if (c.provider === 'b2' && !await reads.room('pack')) { waiting = true; continue; }
         const url = await vodStorage.presignGet(c.provider, c.key, 900).catch(() => null);
         if (!url) continue;
         const res = await fetch(url, { signal: ctx.signal }).catch((err) => { aborted(ctx); return { ok: false, err }; });
-        if (!res.ok) continue;
+        if (!res.ok) { if (await reads.noteResponse(c.provider, res)) waiting = true; continue; }
         const file = path.join(dir, `seg-${row.seq}`);
         fs.writeFileSync(file, await require('../placement/b2-reads').readResponse(c.provider, 'pack', res));
         if (await derive.sha256File(file) === row.sha256) return file;
     }
+    if (waiting) throw reads.waitError();
     throw new JobError('segment_unreadable', `${row.name}: no copy with the indexed sha256`, { retryAfterS: 1800 });
 }
 
@@ -169,6 +173,7 @@ async function run(job, ctx) {
             let committed = false;
             try {
                 if (!vodStorage.providerAvailable(provider)) throw new JobError('media.provider.unavailable', `${provider} is unavailable`, { retryAfterS: 600 });
+                await require('../placement/b2-reads').requireRoom(provider, 'verify');
                 await vodStorage.uploadFile(provider, key, tmp, 'video/iso.segment', { signal: ctx.signal });
                 uploaded = true;
                 aborted(ctx);
