@@ -269,6 +269,13 @@ const objects = () => require('../objects/model');
 const tools = () => require('./media-tools');
 async function _held(vod) { return await objects().isHeldRow(vod); }
 async function _moved(vodId, verified, write = null) { return await objects().afterTierMove(vodId, verified, write); }
+async function recordTierChecksum(vodId, provider, key, checksum) {
+    if (!checksum) throw new Error(`${provider} checksum is unavailable`);
+    const saved = await db.run(`UPDATE media_locations SET provider_checksum = ? WHERE object_id =
+        (SELECT object_id FROM vods WHERE id = ?) AND provider = ? AND key = ?`,
+    [checksum, vodId, provider, key]);
+    if (saved.changes !== 1) throw new Error(`${provider} checksum could not be recorded`);
+}
 // After a move removed the local copy (the row already names the remote one): the object's locations
 // follow the disk. File I/O after the commit, so a follow-up rather than part of the write.
 async function _localRemoved(vodId) { await objects().safeSync('vod', vodId); }
@@ -311,7 +318,8 @@ async function headObject(provider, key) {
         }
         observeProvider(provider, 'head', true, Date.now() - started);
         return { size: Number(res.ContentLength || 0), etag: res.ETag || null,
-            checksumSha256: res.ChecksumSHA256 || null, checksumType: res.ChecksumType || null };
+            checksumSha256: res.ChecksumSHA256 || null, checksumType: res.ChecksumType || null,
+            metadataSha256: res.Metadata?.sha256 || null };
     } catch (err) {
         if (await require('../placement/b2-reads').noteRefusal(provider, err)) throw require('../placement/b2-reads').waitError();
         if (err?.$metadata?.httpStatusCode === 404 || err?.name === 'NotFound' || err?.name === 'NoSuchKey') return null;
@@ -351,6 +359,13 @@ function checkedR2Upload(upload, head, sha256, size) {
     return { size, sha256, providerChecksum: expected };
 }
 
+function checkedB2Upload(head, sent) {
+    if (!head || head.size !== sent.size || head.metadataSha256 !== sent.sha256) {
+        throw new Error('B2 HEAD SHA-256 metadata or size did not match the validated upload');
+    }
+    return { size: sent.size, sha256: sent.sha256, providerChecksum: sent.sha256 };
+}
+
 /** One provider round-trip into the rolling signals (placement/signals.js) and the Prometheus
  *  histogram/counter (placement/metrics-binding.js). Lazy requires: neither is loaded in every context. */
 function observeProvider(provider, op, ok, ms) {
@@ -387,7 +402,7 @@ async function uploadFile(provider, key, filePath, contentType = 'video/webm', {
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
     const deadline = setTimeout(() => abort.abort(new Error(`upload deadline exceeded (${Math.round(uploadTimeoutMs(size) / 60000)} min for ${(size / 1048576).toFixed(0)} MB)`)), uploadTimeoutMs(size));
     const hashed = provider === 'r2' ? hashingBody(fs.createReadStream(filePath)) : null;
-    const upload = new LibStorage.Upload({
+    const upload = provider === 'b2' ? null : new LibStorage.Upload({
         client,
         params: {
             Bucket: PROVIDER_ENV[provider].bucket,
@@ -401,8 +416,14 @@ async function uploadFile(provider, key, filePath, contentType = 'video/webm', {
         leavePartsOnError: false,
         abortController: abort,
     });
+    let b2Sent = null;
     try {
-        await upload.done();
+        if (provider === 'b2') {
+            b2Sent = await require('./b2-native-upload').upload({
+                keyId: PROVIDER_ENV.b2.accessKeyId, appKey: PROVIDER_ENV.b2.secretAccessKey,
+                bucket: PROVIDER_ENV.b2.bucket, key, filePath, contentType, signal: abort.signal,
+            });
+        } else await upload.done();
     } catch (err) {
         if (abort.signal.aborted) throw (abort.signal.reason instanceof Error ? abort.signal.reason : new Error('upload aborted'));
         throw err;
@@ -422,6 +443,7 @@ async function uploadFile(provider, key, filePath, contentType = 'video/webm', {
         if (sent.size !== localSize) throw new Error('R2 upload source changed while it was read');
         checked = checkedR2Upload(upload, head, sent.sha256, sent.size);
     }
+    if (b2Sent) checked = checkedB2Upload(head, b2Sent);
     const deletedSize = recentlyDeleted.get(`${provider}:${key}`);
     if (before || deletedSize != null) {
         recentlyDeleted.delete(`${provider}:${key}`);
@@ -452,6 +474,23 @@ async function copyBetweenProviders(srcProvider, dstProvider, key) {
     const before = shield.enabled(dstProvider) ? await headObject(dstProvider, key).catch(() => null) : null;
     const obj = await readObject(srcProvider, key, 'move');
     const metered = require('../placement/b2-reads').meter(srcProvider, 'move', obj.Body);
+    if (dstProvider === 'b2') {
+        // Native B2 validates every uploaded part. A bounded local spool gives it a stable
+        // source for the pre-upload hash; never overwrite B2 if the recorder needs this disk.
+        const bytes = Number(obj.ContentLength);
+        const reserve = getSettings().recorderWarnGb * 1024 ** 3;
+        if (!Number.isSafeInteger(bytes) || bytes < 0 || diskUsage(config.vod.path).available < bytes + reserve) {
+            obj.Body.destroy?.();
+            throw new Error('Not enough recorder disk reserve to validate a B2 copy');
+        }
+        const dir = await fs.promises.mkdtemp(path.join(config.vod.path, '.b2-copy-'));
+        try {
+            const temp = path.join(dir, 'source');
+            await require('stream/promises').pipeline(metered, fs.createWriteStream(temp));
+            if (fs.statSync(temp).size !== bytes) throw new Error('Remote copy source changed while spooling');
+            return await uploadFile('b2', key, temp, obj.ContentType || 'video/webm');
+        } finally { await fs.promises.rm(dir, { recursive: true, force: true }); }
+    }
     const hashed = dstProvider === 'r2' ? hashingBody(metered) : null;
     const upload = new LibStorage.Upload({
         client: dst,
@@ -747,11 +786,13 @@ async function _moveToCold(vodId, { layout = true, waitForIdle = false, remux = 
 
         const existing = await headObject('b2', key);
         const localSize = fs.statSync(local).size;
-        if (!existing || existing.size !== localSize) {
+        const localHash = await require('./b2-native-upload').sha256File(local);
+        if (!existing || existing.size !== localSize || existing.metadataSha256 !== localHash) {
             await uploadFile('b2', key, local, /\.mp4$/i.test(local) ? 'video/mp4' : 'video/webm');
         }
 
         await _moved(vodId, ['b2'], async () => await db.run("UPDATE vods SET storage_provider = 'b2', storage_key = ? WHERE id = ?", [key, vodId]));
+        await recordTierChecksum(vodId, 'b2', key, localHash);
         try { await fs.promises.unlink(local); } catch (err) {
             console.error(`[VodStorage] Uploaded but failed to remove local file for VOD ${vodId}:`, err.message);
         }
@@ -929,20 +970,28 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
     try {
         // Ensure canonical B2 copy first (a rebuilt file replaces B2's older one)
         let b2Head = await headObject('b2', key);
-        if (!b2Head || (rebuilt && fs.existsSync(local) && b2Head.size !== fs.statSync(local).size)) {
+        const localHash = fs.existsSync(local) ? await require('./b2-native-upload').sha256File(local) : null;
+        if (!b2Head || (localHash && (b2Head.size !== fs.statSync(local).size || b2Head.metadataSha256 !== localHash))) {
             if (!fs.existsSync(local)) return { ok: false, error: 'No source available for promotion' };
             await uploadFile('b2', key, local);
             b2Head = await headObject('b2', key);
         }
+        if (!b2Head?.metadataSha256) return { ok: false, error: 'B2 checksum could not be checked' };
 
         // Put the R2 copy
-        const r2Head = await headObject('r2', key);
-        if (!r2Head || r2Head.size !== b2Head.size) {
+        let r2Head = await headObject('r2', key);
+        const matchesB2 = (head) => head?.size === b2Head.size && head.checksumSha256 &&
+            Buffer.from(head.checksumSha256, 'base64').toString('hex') === b2Head.metadataSha256;
+        if (!matchesB2(r2Head)) {
             if (fs.existsSync(local)) await uploadFile('r2', key, local);
             else await copyBetweenProviders('b2', 'r2', key);
+            r2Head = await headObject('r2', key);
         }
+        if (!matchesB2(r2Head)) throw new Error('R2 checksum does not match the B2 copy');
 
         await _moved(vodId, REMOTE_PROVIDERS, async () => await db.run("UPDATE vods SET storage_provider = 'r2', storage_key = ? WHERE id = ?", [key, vodId]));
+        await recordTierChecksum(vodId, 'b2', key, b2Head.metadataSha256);
+        await recordTierChecksum(vodId, 'r2', key, r2Head.checksumSha256);
 
         // Popular VODs live in R2+B2; free the local copy
         let freed = 0;
@@ -981,9 +1030,10 @@ async function _demoteFromR2(vodId) {
         if (await reads.capRefused().catch(() => false)) return { ok: false, deferred: true, retry_at: new Date(reads.resetsAt()).toISOString() };
         // Canonical must exist in B2 before we delete the R2 copy
         const b2Head = await headObject('b2', key);
-        if (!b2Head) {
-            const copied = await copyBetweenProviders('r2', 'b2', key).catch(() => null);
-            if (!copied) return { ok: false, error: 'No B2 canonical and copy-back failed' };
+        const r2Head = await headObject('r2', key);
+        const r2Hash = r2Head?.checksumSha256 && Buffer.from(r2Head.checksumSha256, 'base64').toString('hex');
+        if (!b2Head || !r2Head || b2Head.size !== r2Head.size || !b2Head.metadataSha256 || !r2Hash || b2Head.metadataSha256 !== r2Hash) {
+            return { ok: false, deferred: true, error: 'B2 and R2 checksums could not be matched before demotion' };
         }
         // A hold placed while the B2 copy was checked (or copied back) wins: the R2 copy and the row stay as they are.
         const again = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);

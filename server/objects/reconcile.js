@@ -148,6 +148,19 @@ async function reconcile({ verify = false, hash = false, head = defaultHead, has
             state = 'corrupt';
             issue('size_mismatch', { object_id: obj.id, provider: loc.provider, expected, actual: Number(h.size), legacy_ref: obj.legacy_ref });
         }
+        if (state === 'present' && loc.provider_checksum) {
+            const seen = loc.provider === 'b2' ? h.metadataSha256 : h.checksumSha256;
+            if (!seen) {
+                report.counts.remote_unverifiable++;
+                effective.set(loc.id, loc.state);
+                continue;
+            }
+            if (seen !== loc.provider_checksum) {
+                state = 'corrupt';
+                issue('hash_mismatch', { object_id: obj.id, provider: loc.provider, expected: loc.provider_checksum,
+                    actual: seen, legacy_ref: obj.legacy_ref });
+            }
+        }
         effective.set(loc.id, state);
         await write(loc, state, Number(h.size));
     }

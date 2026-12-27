@@ -5,8 +5,8 @@
  * were verified least recently (never-verified first), so every object is covered over time, and
  * for each one:
  *   - checks every copy: local = the file exists (size, and sha256 when the object carries a hash
- *     and the file is ≤ MEDIA_VERIFY_HASH_MAX_MB); B2 = a HEAD with the right size;
- *     R2 copies with a recorded provider checksum = a HEAD with the same SHA-256. The verdict
+ *     and the file is ≤ MEDIA_VERIFY_HASH_MAX_MB); B2/R2 copies with a recorded
+ *     provider checksum = a HEAD with the same SHA-256. The verdict
  *     (present / missing / corrupt) is written to media_locations, exactly as
  *     `reconcile-objects.js --verify` would. An unconfigured provider is unverifiable, never missing;
  *   - restores a MISSING B2/R2 copy by uploading a verified-good local copy to the same key
@@ -124,15 +124,16 @@ async function verifyObject(obj, opts) {
         r.size_bytes = Number(h.size);
         let state = expected && Number(h.size) !== expected ? 'corrupt' : 'present';
         if (state === 'corrupt') r.note = `size ${h.size} ≠ expected ${expected}`;
-        if (state === 'present' && loc.provider === 'r2' && loc.provider_checksum) {
-            if (!h.checksumSha256) {
-                r.note = 'unverifiable: R2 HEAD has no SHA-256';
+        if (state === 'present' && loc.provider_checksum) {
+            const seen = loc.provider === 'b2' ? h.metadataSha256 : h.checksumSha256;
+            if (!seen) {
+                r.note = `unverifiable: ${loc.provider.toUpperCase()} HEAD has no SHA-256`;
                 r.unverifiable = true;
                 continue;
             }
-            if (h.checksumSha256 !== loc.provider_checksum) {
+            if (seen !== loc.provider_checksum) {
                 state = 'corrupt';
-                r.note = 'R2 HEAD SHA-256 mismatch';
+                r.note = `${loc.provider.toUpperCase()} HEAD SHA-256 mismatch`;
             }
         }
         r.state = state;
@@ -153,8 +154,8 @@ async function verifyObject(obj, opts) {
             try {
                 const out = await upload(loc.provider, loc.key, goodLocal.key, obj.mime_type, loc);
                 if (out === undefined) { reuploads.push({ provider: loc.provider, key: loc.key, ok: false, error: 'provider not configured' }); continue; }
-                if (loc.provider === 'r2' && !out?.providerChecksum) {
-                    reuploads.push({ provider: loc.provider, key: loc.key, ok: false, error: 'R2 upload has no store-validated SHA-256' });
+                if (!out?.providerChecksum) {
+                    reuploads.push({ provider: loc.provider, key: loc.key, ok: false, error: `${loc.provider.toUpperCase()} upload has no store-validated SHA-256` });
                     continue;
                 }
                 const size = Number(out && out.size) || fs.statSync(goodLocal.key).size;
