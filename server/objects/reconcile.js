@@ -43,6 +43,18 @@ async function defaultHead(provider, key) {
     return await vs.headObject(provider, key);
 }
 
+/**
+ * A remote copy that records its upload SHA-256 receipt is judged by it here and in scheduled
+ * verification alike: null = no receipt recorded, 'unknown' = the
+ * HEAD carried no SHA-256 (no verdict either way), 'match', or 'mismatch' (other bytes at the key: corrupt).
+ */
+function providerChecksumVerdict(loc, h) {
+    if (!['b2', 'r2'].includes(loc.provider) || !loc.provider_checksum) return null;
+    const seen = loc.provider === 'b2' ? h?.metadataSha256 : h?.checksumSha256;
+    if (!seen) return 'unknown';
+    return seen === loc.provider_checksum ? 'match' : 'mismatch';
+}
+
 function sha256File(p) {
     return new Promise((resolve, reject) => {
         const h = crypto.createHash('sha256');
@@ -136,6 +148,10 @@ async function reconcile({ verify = false, hash = false, head = defaultHead, has
         let h;
         try { h = await head(loc.provider, loc.key, loc.bucket); } catch { h = undefined; report.counts.remote_unverifiable++; effective.set(loc.id, loc.state); continue; }
         if (h === undefined) { report.counts.remote_unverifiable++; effective.set(loc.id, loc.state); continue; }
+        if (h && !(sizeMatters && Number(h.size) !== expected) && providerChecksumVerdict(loc, h) === 'unknown') {
+            // Same size, but no SHA-256 to hold against the recorded receipt: no verdict, the last one stands.
+            report.counts.remote_unverifiable++; effective.set(loc.id, loc.state); continue;
+        }
         report.counts.remote_checked++;
         if (!h) {
             effective.set(loc.id, 'missing');
@@ -147,19 +163,10 @@ async function reconcile({ verify = false, hash = false, head = defaultHead, has
         if (sizeMatters && Number(h.size) !== expected) {
             state = 'corrupt';
             issue('size_mismatch', { object_id: obj.id, provider: loc.provider, expected, actual: Number(h.size), legacy_ref: obj.legacy_ref });
-        }
-        if (state === 'present' && loc.provider_checksum) {
-            const seen = loc.provider === 'b2' ? h.metadataSha256 : h.checksumSha256;
-            if (!seen) {
-                report.counts.remote_unverifiable++;
-                effective.set(loc.id, loc.state);
-                continue;
-            }
-            if (seen !== loc.provider_checksum) {
-                state = 'corrupt';
-                issue('hash_mismatch', { object_id: obj.id, provider: loc.provider, expected: loc.provider_checksum,
-                    actual: seen, legacy_ref: obj.legacy_ref });
-            }
+        } else if (providerChecksumVerdict(loc, h) === 'mismatch') {
+            state = 'corrupt';
+            issue('hash_mismatch', { object_id: obj.id, provider: loc.provider, expected: loc.provider_checksum,
+                actual: loc.provider === 'b2' ? h.metadataSha256 : h.checksumSha256, kind: `${loc.provider}_store_sha256` });
         }
         effective.set(loc.id, state);
         await write(loc, state, Number(h.size));
@@ -237,4 +244,4 @@ function summarize(report) {
     return lines.join('\n');
 }
 
-module.exports = { reconcile, summarize, ISSUES, defaultHead };
+module.exports = { reconcile, summarize, ISSUES, defaultHead, providerChecksumVerdict };

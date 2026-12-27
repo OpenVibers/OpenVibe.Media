@@ -14,7 +14,8 @@
  * GET    /                       list (?limit&offset&user_id&stream_id)
  * PUT    /:id                    update title/description/visibility
  * GET    /:id/deletion-preview   what a delete would remove, block or leave (reads only; ./deletion-preview.js)
- * DELETE /:id                    delete everywhere (local + B2 + R2)
+ * DELETE /:id                    delete everywhere (local + B2 + R2); also_delete [clips|clip:<id>|transcript|analysis|thumbnails]
+ *                                removes only the related items the owner chose (related-delete.js) → { related }
  */
 'use strict';
 
@@ -505,6 +506,25 @@ router.put('/:id', tenantAuth({ verb: 'write' }), async (req, res) => {
     }
 });
 
+/**
+ * Delete a VOD's media everywhere (local + B2 + R2). The remote part runs beside whatever the caller does next; it
+ * returns what to report (deletionOutcome below): the stored copies' promise and the local master's result.
+ */
+function _removeVodBytes(vod) {
+    let stored = null, master = null;
+    if (!vod.file_path) return { stored, master };
+    stored = require('./vod-storage').deleteVodObjects(vod).catch((err) => {
+        console.warn(`[VOD] Object cleanup failed for VOD ${vod.id}:`, err.message);
+        return { state: 'incomplete', copies: [] };
+    });
+    tools.cleanupSeekableFile(vod.file_path);
+    if (vod.master_file_path && fs.existsSync(vod.master_file_path)) {
+        try { fs.unlinkSync(vod.master_file_path); } catch { /* reported below */ }
+        master = { where: 'local', file: 'master', primary: false, result: fs.existsSync(vod.master_file_path) ? 'failed' : 'deleted' };
+    }
+    return { stored, master };
+}
+
 // ── Delete ───────────────────────────────────────────────────
 // Before the delete: what it would remove with the VOD, what blocks or stops it, and every clip cut from it with what
 // happens to that clip, so the creator chooses what else to delete. The delete's own rights; it changes nothing.
@@ -552,26 +572,37 @@ router.delete('/:id', tenantAuth({ verb: 'delete' }), async (req, res) => {
     try {
         const vod = await _getVodForWrite(req, res);
         if (!vod) return;
+        // The related items the owner chose to remove too (related-delete.js); none named, none removed.
+        const related = require('./related-delete');
+        const asked = related.parse(req);
+        if (asked && asked.status) return res.status(asked.status).json(asked.body);
         if (await objects.isHeldRow(vod)) return res.status(409).json({ error: 'VOD is under a retention hold', code: 'media.object.held' });
+        const plan = asked && await related.plan(req, vod, asked.choice);
+        if (plan && plan.refuse) return res.status(plan.refuse.status).json(plan.refuse.body);
 
-        if (recorder.isRecording(vod.id)) recorder.stopRecording(vod.id);
-        activeChunkUploads.delete(vod.id);
+        const stopIngest = () => {
+            if (recorder.isRecording(vod.id)) recorder.stopRecording(vod.id);
+            activeChunkUploads.delete(vod.id);
+        };
+
+        if (plan) {
+            // A refusal below changes nothing, so the recording and its chunk uploads stop, and the VOD's bytes go,
+            // only once the delete committed.
+            const done = await related.apply(vod, asked.choice, plan);
+            if (!done) return res.status(404).json({ error: 'VOD not found' });   // a delete that ran at the same time won
+            if (done.held) return res.status(409).json({ error: 'A chosen item is under a retention hold', code: 'media.object.held' });
+            if (done.changed) return res.status(409).json({ error: 'A clip was cut from this VOD just now: look again before deleting', code: 'media.delete.related_changed' });
+            stopIngest();
+            const bytes = _removeVodBytes(vod);
+            const deletion = await deletionOutcome(bytes.stored, bytes.master);
+            const left = done.notDone ? `; ${done.notDone} chosen item${done.notDone === 1 ? '' : 's'} kept (see related)` : '';
+            return res.json({ message: `${deletionMessage(deletion)}${left}`, deletion, related: done.related });
+        }
 
         // Delete media everywhere (local + B2 + R2). It runs beside the row delete, as before; the answer then says
         // what really happened to each stored copy (plan 16) instead of a bare "VOD deleted".
-        let stored = null, master = null;
-        if (vod.file_path) {
-            stored = require('./vod-storage').deleteVodObjects(vod).catch((err) => {
-                console.warn(`[VOD] Object cleanup failed for VOD ${vod.id}:`, err.message);
-                return { state: 'incomplete', copies: [] };
-            });
-            tools.cleanupSeekableFile(vod.file_path);
-            if (vod.master_file_path && fs.existsSync(vod.master_file_path)) {
-                try { fs.unlinkSync(vod.master_file_path); } catch { /* reported below */ }
-                master = { where: 'local', file: 'master', primary: false, result: fs.existsSync(vod.master_file_path) ? 'failed' : 'deleted' };
-            }
-        }
-
+        stopIngest();
+        const { stored, master } = _removeVodBytes(vod);
         await db.run('DELETE FROM vods WHERE id = ?', [vod.id]);   // its object is marked deleted by the row-delete trigger, same statement
         const deletion = await deletionOutcome(stored, master);
         res.json({ message: deletionMessage(deletion), deletion });

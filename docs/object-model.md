@@ -486,8 +486,8 @@ Each fact is read from what the database records, never assumed:
 - `bytes_verified`: at least one copy is `present` with a `verified_at`, which only a check of the bytes
   writes: the local file found at its path (sha256-checked against `content_hash` by the
   [scheduled verification](#scheduled-verification) when the object has one), a B2/R2 HEAD with the
-  right size and R2's recorded store checksum when available (a tier move or scheduled verification),
-  or a v2 upload hashed on
+  right size and R2's recorded store checksum when available (a tier move, the scheduled verification,
+  `reconcile-objects.js --verify`), or a v2 upload hashed on
   receipt. A copy whose recorded checksum contradicts `content_hash` does not count; neither do
   `pending` (never checked), `missing` or `corrupt` copies. `hash_verified` says whether a verified
   copy's sha256 equals `content_hash`; `verified_copies` names their providers.
@@ -573,7 +573,7 @@ node scripts/reconcile-objects.js [--verify] [--hash] [--app live] [--json] [--o
 **Modes.**
 
 - **Default: read-only.** Checks local files and database consistency, writes nothing and calls no provider.
-- `--verify`: also HEADs every B2/R2 location with the storage engine's S3 client, and records what it finds on `media_locations` (`state`, `size_bytes`, `verified_at`). An unconfigured provider counts as *unverifiable*, never as *missing*.
+- `--verify`: also HEADs every B2/R2 location with the storage engine's S3 client, and records what it finds on `media_locations` (`state`, `size_bytes`, `verified_at`). An R2 copy with a recorded `provider_checksum` is judged as the scheduled verification judges it: a HEAD with another SHA-256 is `corrupt` (`hash_mismatch`), and one with none leaves the last verdict (*unverifiable*). An unconfigured provider counts as *unverifiable*, never as *missing*.
 - `--hash`: computes the sha256 of local files ≤ 512 MB for objects that carry a `content_hash`.
 
 The exit code is 1 when issues were found.
@@ -644,7 +644,7 @@ the defaults, 7,200 objects a day.
 For each object it:
 
 1. **Checks every copy**, with the same rules as `reconcile-objects.js --verify`. A local copy is `present` when the file exists, and `corrupt` when the object carries a `content_hash` and the file (≤ `MEDIA_VERIFY_HASH_MAX_MB`) hashes differently. A B2/R2 copy is `missing` on a 404 and `corrupt` when its size differs. A copy with `provider_checksum` also needs matching HEAD checksum metadata; an absent checksum is *unverifiable* and keeps its state. An unconfigured or unreachable provider is likewise *unverifiable*. The verdict goes to `media_locations` (`state`, `size_bytes`, `verified_at`), but only if the location still has the key that was checked.
-2. **Restores a missing B2/R2 copy** by uploading a verified-good local copy (right size, hash not contradicted) to the same key through the storage engine's `uploadFile`. That call requires matching HEAD checksum and size before marking the copy present. At most `MEDIA_VERIFY_MAX_REUPLOADS` uploads run per run, and the rest wait for the next one. A `corrupt` remote copy is overwritten only when `MEDIA_VERIFY_REPAIR_CORRUPT=1`.
+2. **Restores a missing B2/R2 copy** by uploading a verified-good local copy (right size, hash not contradicted) to the same key through the storage engine's `uploadFile`. That call requires matching HEAD checksum and size before marking the copy present. The receipt must describe the verified local bytes (their size and SHA-256), else the copy is recorded `corrupt` with the SHA-256 it holds, never `present`. A copy this run could not verify keeps its last verdict and is never restored on it. At most `MEDIA_VERIFY_MAX_REUPLOADS` uploads run per run, and the rest wait for the next one. A `corrupt` remote copy is overwritten only when `MEDIA_VERIFY_REPAIR_CORRUPT=1`.
 3. **Records the outcome.** `media_verifications` gets one row per object (`verified_at`, `status` `good` / `no_good_copy` / `unverifiable`, `good_providers`, per-location `detail`). `media_verify_runs` gets one summary row per run.
 
 **It never deletes anything.** No file, remote object or row is removed, and no lifecycle is changed.

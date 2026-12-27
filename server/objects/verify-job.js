@@ -80,7 +80,7 @@ async function verifyObject(obj, opts) {
     const expected = Number(obj.size_bytes) || 0;
     const locs = await db.all('SELECT * FROM media_locations WHERE object_id = ? ORDER BY id', [obj.id]);
     const results = [];
-    let goodLocal = null, goodLocalSum = null;
+    let goodLocal = null, goodLocalSum = null, goodLocalSize = null;
     // Stale is what the row records, not what a HEAD answers: a stale copy whose provider failed or is not configured
     // here is still no good copy (and no reason to call the object unverifiable).
     const STALE = 'stale: recorded checksum is not the object\'s sha256';
@@ -112,7 +112,7 @@ async function verifyObject(obj, opts) {
             // Hashed to the object's sha256: the copy is proven and records it, so the no-good-copy count and readiness agree.
             if (hashOk === true) await model.recordCopyChecksum(loc, obj.content_hash);
             else if (state === 'present') { markStale(r, loc); if (r.stale) continue; }
-            if (state === 'present' && sizeOk && hashOk !== false) { goodLocal = loc; goodLocalSum = hashOk ? obj.content_hash : (loc.checksum || null); }
+            if (state === 'present' && sizeOk && hashOk !== false) { goodLocal = loc; goodLocalSum = hashOk ? obj.content_hash : (loc.checksum || null); goodLocalSize = st.size; }
             continue;
         }
         // b2 / r2
@@ -124,17 +124,18 @@ async function verifyObject(obj, opts) {
         r.size_bytes = Number(h.size);
         let state = expected && Number(h.size) !== expected ? 'corrupt' : 'present';
         if (state === 'corrupt') r.note = `size ${h.size} ≠ expected ${expected}`;
-        if (state === 'present' && loc.provider_checksum) {
-            const seen = loc.provider === 'b2' ? h.metadataSha256 : h.checksumSha256;
-            if (!seen) {
-                r.note = `unverifiable: ${loc.provider.toUpperCase()} HEAD has no SHA-256`;
-                r.unverifiable = true;
-                continue;
-            }
-            if (seen !== loc.provider_checksum) {
-                state = 'corrupt';
-                r.note = `${loc.provider.toUpperCase()} HEAD SHA-256 mismatch`;
-            }
+        // The same receipt rule as reconcile-objects.js --verify.
+        const receipt = state === 'present' ? require('./reconcile').providerChecksumVerdict(loc, h) : null;
+        if (receipt === 'unknown') {
+            // No verdict: the last one stands, and nothing is repaired on it (the copy may be fine).
+            r.note = `unverifiable: ${loc.provider.toUpperCase()} HEAD has no SHA-256`;
+            r.unverifiable = true;
+            markStale(r, loc);
+            continue;
+        }
+        if (receipt === 'mismatch') {
+            state = 'corrupt';
+            r.note = `${loc.provider.toUpperCase()} HEAD SHA-256 mismatch`;
         }
         r.state = state;
         await writeState(loc, state, Number(h.size));
@@ -147,6 +148,9 @@ async function verifyObject(obj, opts) {
         for (const loc of locs) {
             if (!REMOTE().includes(loc.provider)) continue;
             const r = results.find(x => x.provider === loc.provider);
+            // Only what this run saw: an unverifiable copy keeps its last verdict in r.state, which is no
+            // evidence that it is missing or corrupt now.
+            if (r.unverifiable) continue;
             const want = r.state === 'missing' || (repairCorrupt && r.state === 'corrupt');
             if (!want) continue;
             if (budget.left <= 0) { reuploads.push({ provider: loc.provider, key: loc.key, ok: false, error: 'deferred: re-upload budget for this run used up' }); continue; }
@@ -158,7 +162,27 @@ async function verifyObject(obj, opts) {
                     reuploads.push({ provider: loc.provider, key: loc.key, ok: false, error: `${loc.provider.toUpperCase()} upload has no store-validated SHA-256` });
                     continue;
                 }
-                const size = Number(out && out.size) || fs.statSync(goodLocal.key).size;
+                // The receipt must be the verified local bytes: the file can change between the check
+                // and the upload, and the storage engine hashes what it sent, not what was verified.
+                const size = Number(out?.size);
+                const wantSum = goodLocalSum || obj.content_hash || null;
+                if (!Number.isFinite(size)) {
+                    reuploads.push({ provider: loc.provider, key: loc.key, ok: false, error: 'the upload reported no size' });
+                    continue;
+                }
+                if (loc.provider === 'r2' && wantSum && !out.sha256) {
+                    reuploads.push({ provider: loc.provider, key: loc.key, ok: false, error: 'R2 upload has no SHA-256 of the bytes sent' });
+                    continue;
+                }
+                if (size !== goodLocalSize || (wantSum && out.sha256 && out.sha256 !== wantSum)) {
+                    // Other bytes are now at the key: record them as such so no later size-only HEAD counts them good.
+                    await writeState(loc, 'corrupt', size);
+                    if (out.sha256) await db.run('UPDATE media_locations SET checksum = ? WHERE id = ? AND key = ?', [out.sha256, loc.id, loc.key]);
+                    r.state = 'corrupt'; r.size_bytes = size; r.note = 'the re-upload sent other bytes than the verified local copy';
+                    reuploads.push({ provider: loc.provider, key: loc.key, ok: false,
+                        error: `the re-upload receipt (${size} bytes${out.sha256 ? `, sha256 ${out.sha256 === wantSum ? 'equal' : 'different'}` : ''}) is not the verified local copy (${goodLocalSize} bytes)` });
+                    continue;
+                }
                 await writeState(loc, 'present', size);
                 // The copy now holds the local bytes: record their checksum (or none when unknown), never the old one.
                 await db.run('UPDATE media_locations SET checksum = ?, provider_checksum = ? WHERE id = ? AND key = ?',
