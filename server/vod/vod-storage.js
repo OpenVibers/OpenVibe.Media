@@ -386,13 +386,16 @@ async function tierReceipts(vodId, key) {
 
 /**
  * May the R2 copy stand for the B2 copy (a promotion keeps it, a demotion removes it)? With a SHA-256 on both sides,
- * only when R2 holds B2's bytes (r2HoldsB2Bytes). A copy stored before upload receipts (a B2 copy without SHA-256
- * metadata, or an R2 copy whose HEAD names no SHA-256 and has no receipt recorded) has nothing to compare: then the
- * size check from before receipts, so the VODs stored until now keep moving between the tiers.
+ * only when R2 holds B2's bytes (r2HoldsB2Bytes). A copy stored before upload receipts has nothing to compare: no
+ * receipt recorded for it and none on its HEAD (a B2 copy without SHA-256 metadata, an R2 copy whose HEAD names no
+ * SHA-256). Then the size check from before receipts, so the VODs stored until now keep moving between the tiers.
+ * A copy with a receipt on record whose HEAD now names no SHA-256 is not such a copy: its current bytes are unknown
+ * (replaced, or a HEAD that lost the header), so nothing is proven and the answer is no.
  */
 function r2MatchesB2(r2Head, b2Head, recorded = {}) {
     if (!r2Head || !b2Head) return false;
-    if (!b2Head.metadataSha256 || (!r2Head.checksumSha256 && !recorded.r2)) return Number(r2Head.size) === Number(b2Head.size);
+    if ((recorded.b2 && !b2Head.metadataSha256) || (recorded.r2 && !r2Head.checksumSha256)) return false;
+    if (!b2Head.metadataSha256 || !r2Head.checksumSha256) return Number(r2Head.size) === Number(b2Head.size);
     return r2HoldsB2Bytes(r2Head, b2Head, recorded);
 }
 
@@ -1045,11 +1048,13 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
     try {
         // Ensure canonical B2 copy first (a rebuilt file replaces B2's older one)
         let b2Head = await headObject('b2', key);
+        let b2Written = false;
         const localHash = fs.existsSync(local) ? await require('./b2-native-upload').sha256File(local) : null;
         if (!b2Head || (localHash && (b2Head.size !== fs.statSync(local).size || b2Head.metadataSha256 !== localHash))) {
             if (!fs.existsSync(local)) return { ok: false, error: 'No source available for promotion' };
             await uploadFile('b2', key, local);
             b2Head = await headObject('b2', key);
+            b2Written = true;
         }
         if (!b2Head) throw new Error('B2 copy is missing after the upload');
         // B2's SHA-256 metadata; none on a copy stored before upload receipts (r2MatchesB2 then checks by size).
@@ -1058,6 +1063,12 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
         // Put the R2 copy
         const r2Head = await headObject('r2', key);
         const recorded = await tierReceipts(vodId, key);
+        // A B2 copy with a receipt on record whose HEAD names no SHA-256 now, and that this run did not write: its
+        // bytes are unknown, not stored before receipts. Copying them over R2 (which may hold the newer ones) or
+        // clearing the receipt (which would let a later demotion take B2 for a pre-receipt copy) could lose data.
+        if (!b2Sha && recorded.b2 && !b2Written) {
+            return { ok: false, error: 'B2 copy names no SHA-256 for its recorded receipt; nothing was copied' };
+        }
         // The R2 receipt to record, with the whole-file SHA-256 it covers; undefined = leave the recorded one as it is.
         let r2Receipt, r2Sha;
         if (r2MatchesB2(r2Head, b2Head, recorded)) {
