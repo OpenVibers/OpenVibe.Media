@@ -344,7 +344,7 @@ async function serveMediaRecord(kind, record, req, res) {
                 const alternate = await vodStorage.resolvePlayback(record, { exclude: ['b2'], purpose: 'playback' });
                 if (alternate?.kind === 'file') plan = alternate;
                 else if (alternate?.kind === 'redirect' && alternate.provider !== 'b2') plan = alternate;
-                else return crawlerShare.refuse(res, share, `/v/${record.id}/transcript.json`);
+                else return crawlerShare.refuse(res, share, await crawlerShare.lightUrl(kind, record, { audience, sharing, confirmed: shareRead }));
             }
         }
         const key = plan?.kind === 'redirect' ? (plan.key || vodStorage.keyForVod(record)) : null;
