@@ -374,8 +374,11 @@ const crypto = require('crypto');
             const r2Head = { size, checksumSha256: composite };
             const sent = { size, sha256: full, providerChecksum: composite };                // checkedR2Upload's receipt
             assert.strictEqual(storage.r2ReceiptForB2(sent, b2Head), composite, 'promotion: the validated two-part copy is recorded');
-            const recorded = { b2: full, r2: composite };
+            const recorded = { b2: full, r2: composite, r2Sha: full };     // the R2 receipt recorded with the B2 bytes it was checked against
             assert.strictEqual(storage.r2HoldsB2Bytes(r2Head, b2Head, recorded), true, 'demotion / a later promotion: the recorded pair matches by HEAD');
+            // Receipts recorded independently (B2's by a move, R2's by a repair of other bytes) each match their own HEAD, never each other.
+            assert.strictEqual(storage.r2HoldsB2Bytes(r2Head, b2Head, { ...recorded, r2Sha: sha256(Buffer.from('newer bytes')) }), false, 'independent receipts are no pair');
+            assert.strictEqual(storage.r2HoldsB2Bytes(r2Head, b2Head, { b2: full, r2: composite }), false, 'an R2 receipt bound to no whole-file SHA-256 is no pair');
             assert.strictEqual(storage.r2HoldsB2Bytes(r2Head, b2Head, {}), false, 'an unrecorded composite proves nothing');
             assert.strictEqual(storage.r2HoldsB2Bytes(r2Head, { size, metadataSha256: sha256(Buffer.from('other')) }, recorded), false, 'B2 holds other bytes now');
             assert.strictEqual(storage.r2HoldsB2Bytes({ size, checksumSha256: `${partSum('x')}-2` }, b2Head, recorded), false, 'R2 holds other bytes now');
