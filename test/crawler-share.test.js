@@ -61,7 +61,7 @@ const path = require('path');
     await db.upsertApp({ app_id: 'live', api_key: 'live-key' });
     const vod = (id, visibility, extra = '') => db.run(`INSERT INTO vods (id, app_id, user_id, title, file_path, is_public, visibility, is_recording, storage_provider, storage_key, file_size${extra ? ', clips_only' : ''})
         OVERRIDING SYSTEM VALUE VALUES (?, 'live', 5, 'V', ?, ?, ?, 0, 'b2', ?, 5000000000${extra ? ', 1' : ''})`, [id, `vod-live-${id}.mp4`, visibility === 'private' ? 0 : 1, visibility, `vods/vod-live-${id}.mp4`]);
-    for (const [id, visibility, clipsOnly] of [[92, 'public'], [17, 'public'], [93, 'public', true], [94, 'private'], [95, 'unlisted'], [96, 'public']]) await vod(id, visibility, clipsOnly);
+    for (const [id, visibility, clipsOnly] of [[92, 'public'], [17, 'public'], [93, 'public', true], [94, 'private'], [95, 'unlisted'], [96, 'public'], [97, 'public']]) await vod(id, visibility, clipsOnly);
     for (const [id, source] of [[17, 92], [23, 93], [24, 94], [25, 95], [26, 96], [27, null]]) {
         await db.run(`INSERT INTO clips (id, app_id, user_id, vod_id, title, status, visibility, is_public, file_path, storage_provider, storage_key)
             OVERRIDING SYSTEM VALUE VALUES (?, 'live', 5, ?, 'C', 'ready', 'public', 1, ?, 'b2', ?)`, [id, source, `/nowhere/clip-${id}.mp4`, `clips/clip-${id}.mp4`]);
@@ -74,7 +74,11 @@ const path = require('path');
     const http = require('http');
     const express = require('express');
     const app = express();
-    app.locals.sharing = { shareOf: async (kind, id) => (kind === 'vod' && id === 96 ? { audience: 'people' } : null), canView: async () => true };
+    // VOD 97 is public by its column, but its share row cannot be read: the audience is unconfirmed.
+    app.locals.sharing = { shareOf: async (kind, id) => {
+        if (kind === 'vod' && id === 97) throw new Error('share store down');
+        return kind === 'vod' && id === 96 ? { audience: 'people' } : null;
+    }, canView: async () => true };
     app.use('/', require('../server/public/routes'));
     const server = http.createServer(app);
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -96,7 +100,28 @@ const path = require('path');
             assert.ok(!res.body.includes('/transcript.json') && !res.body.includes('light version'), `clip ${id} names no light version: ${res.body}`);
             assert.strictEqual(res.body.trim().split('\n').length, 1);
         }
-        assert.strictEqual(await share.lightUrl('clip', { vod_id: 92 }, { sharing: { shareOf: async () => { throw new Error('down'); } } }), null, 'a failed share read names no link');
+        assert.strictEqual(await share.lightUrl('clip', { vod_id: 92 }, { confirmed: true, sharing: { shareOf: async () => { throw new Error('down'); } } }), null, 'a failed share read names no link');
+
+        // direct-refusal-with-unavailable-audience: a VOD refusal names its transcript only once its audience is
+        // confirmed public. A public column whose share row could not be read, an unlisted (link) audience, or a
+        // caller that says nothing about confirmation names no link; the refusal still says when to come back.
+        const vod97 = await get('/v/97');
+        assert.strictEqual(vod97.status, 429);
+        assert.ok(!vod97.body.includes('/transcript.json') && !vod97.body.includes('light version'), `unconfirmed audience names no link: ${vod97.body}`);
+        assert.match(vod97.body, /available again at /);
+        assert.strictEqual(vod97.body.trim().split('\n').length, 1);
+        const vod95 = await get('/v/95');
+        assert.strictEqual(vod95.status, 429);
+        assert.ok(!vod95.body.includes('/transcript.json'), `an unlisted VOD names no link: ${vod95.body}`);
+        const pub = { id: 92, visibility: 'public', is_public: 1, clips_only: 0 };
+        assert.strictEqual(await share.lightUrl('vod', pub, { audience: 'public', confirmed: true }), '/v/92/transcript.json', 'confirmed public links');
+        assert.strictEqual(await share.lightUrl('vod', pub, { audience: 'public', confirmed: false }), null, 'unavailable confirmation names none');
+        assert.strictEqual(await share.lightUrl('vod', pub, { audience: 'public' }), null, 'no confirmation given names none');
+        for (const audience of ['link', 'people', 'private', undefined]) {
+            assert.strictEqual(await share.lightUrl('vod', pub, { audience, confirmed: true }), null, `audience ${audience} names none`);
+        }
+        assert.strictEqual(await share.lightUrl('clip', { vod_id: 92 }, { confirmed: true }), '/v/92/transcript.json', 'a confirmed clip links its public source');
+        assert.strictEqual(await share.lightUrl('clip', { vod_id: 92 }), null, 'an unconfirmed clip names none');
         r2 = new Set([17]);
         assert.deepStrictEqual([(await get('/c/17')).status, (await get('/c/17')).location], [302, 'https://r2.test/17'], 'another copy serves the refused read');
     } finally {

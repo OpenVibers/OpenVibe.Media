@@ -85,14 +85,16 @@ async function take(req, { provider, size, count = true, now = Date.now() } = {}
  * The light version a refused crawler is pointed to, or null. It is the transcript of the recording itself, or of the
  * recording a clip was cut from (`record.vod_id`: a clip's own id is not a VOD id), and only when that transcript is
  * open to everyone: the VOD is not private, not a clips-only shell (the rule of dev-data.getVodTranscript), a clip's
- * source is public by its column and by its share row, and the recording itself is read by its public or link audience.
+ * source is public by its column and by its share row, and the recording itself is read by its public audience.
+ * `confirmed` says the caller's own audience read succeeded (serveMediaRecord's shareRead): a column audience the
+ * share row could not confirm is not evidence that the item is public, so it names no link. Absent, it is false.
  * A failed lookup names no link; the refusal still says when to come back.
  */
-async function lightUrl(kind, record, { audience, sharing } = {}) {
+async function lightUrl(kind, record, { audience, sharing, confirmed = false } = {}) {
     const vodId = Number(kind === 'vod' ? record && record.id : kind === 'clip' ? record && record.vod_id : null);
-    if (!Number.isSafeInteger(vodId) || vodId <= 0) return null;
+    if (!Number.isSafeInteger(vodId) || vodId <= 0 || confirmed !== true) return null;
     try {
-        if (kind === 'vod' && !['public', 'link'].includes(audience)) return null;
+        if (kind === 'vod' && audience !== 'public') return null;
         const v = kind === 'vod' ? record : await db.get('SELECT id, visibility, is_public, clips_only FROM vods WHERE id = ?', [vodId]);
         if (!v || Number(v.clips_only || 0)) return null;
         const visibility = v.visibility || (Number(v.is_public) ? 'public' : 'private');
