@@ -1,8 +1,11 @@
 'use strict';
-// Legacy copies get a store SHA-256 by HEAD or one bounded full read. Later checks use HEAD only.
+// Legacy copies get a store SHA-256 by HEAD or one bounded full read. Later checks use HEAD only. The read takes no
+// more bytes than were reserved for it, and a proof belongs to the bucket and key it was made in. A fake R2 speaks
+// to the real SDK, so the bounded read is measured in the bytes the store sent.
 const assert = require('assert');
 const crypto = require('crypto');
 const fs = require('fs');
+const http = require('http');
 const os = require('os');
 const path = require('path');
 
@@ -13,23 +16,59 @@ const path = require('path');
         process.env[name] = path.join(root, sub);
         fs.mkdirSync(process.env[name], { recursive: true });
     }
-    process.env.MEDIA_B2_ENDPOINT = '';
-    process.env.MEDIA_R2_ENDPOINT = '';
+    // Fake R2 (bucket r2-bucket): GET honours a Range like S3 does; every body byte it sends is counted.
+    const stored = new Map();
+    const gets = [];
+    const s3 = http.createServer((req, res) => {
+        const [, bucket, ...rest] = decodeURIComponent(new URL(req.url, 'http://x').pathname).split('/');
+        const obj = bucket === 'r2-bucket' ? stored.get(rest.join('/')) : null;
+        if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
+        if (req.method === 'HEAD') { res.writeHead(200, { 'Content-Length': obj.length, ETag: '"now"' }); return res.end(); }
+        const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range || '');
+        const body = range ? obj.subarray(Number(range[1]), Number(range[2]) + 1) : obj;
+        gets.push({ range: req.headers.range || null, sent: body.length });
+        res.writeHead(range ? 206 : 200, { 'Content-Length': body.length, ETag: '"now"',
+            ...(range ? { 'Content-Range': `bytes ${range[1]}-${Number(range[1]) + body.length - 1}/${obj.length}` } : {}) });
+        res.end(body);
+    });
+    await new Promise((r) => s3.listen(0, '127.0.0.1', r));
+    Object.assign(process.env, {
+        MEDIA_B2_ENDPOINT: '', MEDIA_R2_ENDPOINT: `http://127.0.0.1:${s3.address().port}`, MEDIA_R2_BUCKET: 'r2-bucket',
+        MEDIA_R2_ACCESS_KEY_ID: 'k', MEDIA_R2_SECRET_ACCESS_KEY: 's',
+        AWS_REQUEST_CHECKSUM_CALCULATION: 'WHEN_REQUIRED', AWS_RESPONSE_CHECKSUM_VALIDATION: 'WHEN_REQUIRED',
+    });
+    delete process.env.MEDIA_SHIELD;
     const db = require('../server/db/database');
     const model = require('../server/objects/model');
     const job = require('../server/objects/verify-job');
     const audit = require('../server/objects/legacy-audit');
+    const reconcile = require('../server/objects/reconcile');
     const bytes = Buffer.from('legacy bytes');
     const sum = crypto.createHash('sha256').update(bytes).digest('hex');
-    const create = async (provider, key) => {
+    const create = async (provider, key, bucket) => {
         const id = await model.createObject({ app_id: 'live', kind: 'file', lifecycle_status: 'ready',
             size_bytes: bytes.length, content_hash: sum, mime_type: 'application/octet-stream' });
-        await model.upsertLocation(id, { provider, key, state: 'pending', size_bytes: bytes.length, checksum: sum });
+        await model.upsertLocation(id, { provider, bucket, key, state: 'pending', size_bytes: bytes.length, checksum: sum });
         return await model.getObject(id);
     };
     const opts = { upload: async () => { throw new Error('unexpected upload'); }, hashMaxBytes: 0,
         repairCorrupt: false, budget: { left: 0 } };
+    const locOf = (id) => db.get('SELECT * FROM media_locations WHERE object_id = ?', [id]);
     let reads = 0;
+
+    // read-budget-is-bounded: HEAD saw 12 bytes, so 12 are reserved; the copy has grown to 13 since. The scheduled
+    // run's own reader (the real SDK against the store) takes at most the 12 reserved bytes and makes no verdict.
+    const grown = await create('r2', 'legacy/grown');
+    stored.set('legacy/grown', Buffer.concat([bytes, Buffer.from('!')]));
+    const run = await job.runOnce({ batch: 1, ...opts, maxReuploads: 0,
+        head: async (provider, key) => (key === 'legacy/grown' ? { size: bytes.length, etag: '"then"' } : null) });
+    assert.deepStrictEqual(run.objects.map(o => o.object_id), [grown.id]);
+    assert.strictEqual(run.objects[0].status, 'unverifiable');
+    assert.strictEqual(gets.length, 1);
+    assert.strictEqual(gets[0].range, `bytes=0-${bytes.length - 1}`, 'the reader asks the store for the reserved bytes only');
+    assert.ok(gets[0].sent <= bytes.length, `the store sent ${gets[0].sent} bytes against ${bytes.length} reserved`);
+    assert.strictEqual((await locOf(grown.id)).provider_checksum, null, 'no proof from a refused read');
+    assert.strictEqual(await audit.remaining(), audit.LIMIT - bytes.length);
     const b2 = await create('b2', 'legacy/b2');
     const b2Check = await job.verifyObject(b2, { ...opts,
         head: async () => ({ size: bytes.length, metadataSha256: sum, etag: 'old' }),
@@ -84,13 +123,66 @@ const path = require('path');
     assert.strictEqual(movedDuringRead.locations[0].unverifiable, true);
     assert.ok(!await db.get('SELECT provider_checksum FROM media_locations WHERE object_id = ? AND provider_checksum IS NOT NULL', [changing.id]));
 
+    // bucket-change-clears-proof: an audited copy re-projected into another bucket at the same key and hash is
+    // another copy: pending, with no state, receipt or revision of the old bucket's bytes.
+    const moving = await create('r2', 'legacy/moving', 'r2-bucket');
+    const audited = await job.verifyObject(moving, { ...opts, head, read });
+    assert.deepStrictEqual(audited.good_providers, ['r2']);
+    assert.strictEqual(reads, 3);
+    const movingAt = (await locOf(moving.id)).key;
+    await model.upsertLocation(moving.id, { provider: 'r2', bucket: 'other-bucket', key: movingAt, state: 'pending',
+        size_bytes: bytes.length, checksum: sum });
+    const movedLoc = await locOf(moving.id);
+    assert.deepStrictEqual([movedLoc.bucket, movedLoc.state, movedLoc.provider_checksum, movedLoc.provider_etag, movedLoc.verified_at],
+        ['other-bucket', 'pending', null, null, null]);
+    const afterMove = await job.verifyObject(moving, { ...opts, head, read: async () => { throw new Error('not read in this case'); } });
+    assert.deepStrictEqual(afterMove.good_providers, [], 'the old bucket\'s revision proves nothing in the new one');
+    const sameBucket = await create('r2', 'legacy/same-bucket', 'r2-bucket');
+    await job.verifyObject(sameBucket, { ...opts, head, read });
+    await model.upsertLocation(sameBucket.id, { provider: 'r2', bucket: 'r2-bucket', key: 'legacy/same-bucket', state: 'pending', checksum: sum });
+    const kept = await locOf(sameBucket.id);
+    assert.deepStrictEqual([kept.state, kept.provider_checksum, kept.provider_etag], ['present', sum, 'old-revision'],
+        'a re-derived pending row of the same bucket and key keeps what was proven');
+
+    // A bucket change during the read: the bytes read were the old bucket's, so the new row gets no proof.
+    const racing = await create('r2', 'legacy/racing', 'r2-bucket');
+    const raced = await job.verifyObject(racing, { ...opts, head, read: async () => {
+        await model.upsertLocation(racing.id, { provider: 'r2', bucket: 'other-bucket', key: 'legacy/racing', state: 'pending',
+            size_bytes: bytes.length, checksum: sum });
+        return { sha256: sum, size: bytes.length };
+    } });
+    assert.deepStrictEqual(raced.good_providers, []);
+    assert.deepStrictEqual([(await locOf(racing.id)).provider_checksum, (await locOf(racing.id)).state], [null, 'pending']);
+
+    // A HEAD of the old bucket that found nothing is no verdict on the copy that moved to another bucket meanwhile.
+    const gone = await create('r2', 'legacy/gone', 'r2-bucket');
+    const goneCheck = await job.verifyObject(gone, { ...opts, read, head: async () => {
+        await model.upsertLocation(gone.id, { provider: 'r2', bucket: 'other-bucket', key: 'legacy/gone', state: 'pending' });
+        return null;
+    } });
+    assert.strictEqual(goneCheck.locations[0].unverifiable, true);
+    assert.strictEqual((await locOf(gone.id)).state, 'pending');
+
+    // The real HEAD and read look only in the configured bucket: a row of another bucket is not judged by it.
+    assert.strictEqual(await reconcile.defaultHead('r2', 'legacy/grown', 'other-bucket'), undefined);
+    assert.strictEqual((await reconcile.defaultHead('r2', 'legacy/grown', 'r2-bucket')).size, bytes.length + 1);
+    const getsBefore = gets.length;
+    await assert.rejects(job.defaultRead('r2', 'legacy/grown', { maxBytes: bytes.length + 1, bucket: 'other-bucket' }), /bucket/);
+    await assert.rejects(job.defaultRead('r2', 'legacy/grown', {}), /reserved size/, 'no unbounded legacy read');
+    assert.strictEqual(gets.length, getsBefore, 'nothing is read from the configured bucket for a row of another one');
+    assert.strictEqual((await job.defaultRead('r2', 'legacy/grown', { maxBytes: bytes.length + 1, bucket: 'r2-bucket' })).size, bytes.length + 1);
+
     const remaining = await audit.remaining();
-    assert.strictEqual(remaining, audit.LIMIT - bytes.length * 3);
+    // Reserved before each read: the grown copy, the three earlier reads, and the moving copy twice (its audit, and
+    // the check after the move whose read failed), the same-bucket and the racing copies.
+    assert.strictEqual(remaining, audit.LIMIT - bytes.length * 8);
     assert.strictEqual(await audit.reserve(remaining + 1), false, 'the daily 10 GB reservation cannot be exceeded');
     assert.strictEqual(await audit.reserve(remaining), true);
     assert.strictEqual(await audit.remaining(), 0);
     const deferred = await job.verifyObject(unknown, { ...opts, head: async () => ({ size: bytes.length, etag: 'new' }), read });
     assert.strictEqual(deferred.locations[0].unverifiable, true);
-    assert.strictEqual(reads, 2);
-    console.log('legacy-location-audit: store HEAD, one full read, revision check, daily cap');
-})().catch((err) => { console.error(err); process.exitCode = 1; });
+    assert.strictEqual(reads, 4);
+    s3.close(); s3.closeAllConnections();
+    console.log('legacy-location-audit: store HEAD, one bounded full read, revision and bucket bound, daily cap');
+    process.exit(0);
+})().catch((err) => { console.error(err); process.exit(1); });

@@ -497,10 +497,10 @@ async function uploadFile(provider, key, filePath, contentType = 'video/webm', {
     return checked;
 }
 
-async function readObject(provider, key, purpose) {
+async function readObject(provider, key, purpose, extra = {}) {
     const reads = require('../placement/b2-reads');
     await reads.requireRoom(provider, purpose);
-    try { return await clientFor(provider).send(new S3.GetObjectCommand({ Bucket: PROVIDER_ENV[provider].bucket, Key: key })); }
+    try { return await clientFor(provider).send(new S3.GetObjectCommand({ ...extra, Bucket: PROVIDER_ENV[provider].bucket, Key: key })); }
     catch (err) {
         if (await reads.noteRefusal(provider, err)) throw reads.waitError();
         throw err;
@@ -567,17 +567,34 @@ async function copyBetweenProviders(srcProvider, dstProvider, key) {
 /**
  * Read one stored object through and hash it: { sha256, size }, or null when it is not there. Used to check a
  * copy byte for byte after it was written (R2 egress is free; the object tiering bounds the size it reads).
+ *
+ * `maxBytes` is a read that was paid for in advance (the legacy audit reserves a HEAD's size): the store is asked
+ * for those bytes only (a Range); an object that is larger (by the total the store announces, also when it ignored
+ * the Range) is refused before its body is read, and the stream is never read past `maxBytes`.
  */
-async function sha256Object(provider, key) {
+async function sha256Object(provider, key, { maxBytes = null } = {}) {
     const client = clientFor(provider);
     if (!client) throw new Error(`Provider ${provider} not configured`);
+    const limit = maxBytes == null ? null : Number(maxBytes);
+    if (limit !== null && !(Number.isSafeInteger(limit) && limit > 0)) throw new Error('the read limit must be a positive whole number of bytes');
     loadSdk();
     let obj;
     try {
-        obj = await readObject(provider, key, 'verify');
+        obj = await readObject(provider, key, 'verify', limit !== null ? { Range: `bytes=0-${limit - 1}` } : {});
     } catch (err) {
         if (err?.$metadata?.httpStatusCode === 404 || err?.name === 'NoSuchKey' || err?.name === 'NotFound') return null;
         throw err;
+    }
+    const tooLarge = () => {
+        obj.Body?.destroy?.();
+        return new Error(`${provider}:${key} is larger than the ${limit} bytes this read may take`);
+    };
+    if (limit !== null) {
+        // The whole object's size: after a Range the total of "bytes 0-11/13", else the length sent.
+        const range = /^bytes \d+-\d+\/(\d+)$/.exec(String(obj.ContentRange || ''));
+        const total = range ? Number(range[1]) : obj.ContentRange ? NaN : Number(obj.ContentLength);
+        if (!Number.isFinite(total)) { obj.Body?.destroy?.(); throw new Error(`${provider}:${key} answered no object size`); }
+        if (total > limit) throw tooLarge();
     }
     const hash = require('crypto').createHash('sha256');
     let size = 0;
@@ -585,7 +602,11 @@ async function sha256Object(provider, key) {
     // day and in the counts its bytes were read in, not only once it ends.
     const reads = require('../placement/b2-reads');
     reads.add(provider, 'verify', 0);
-    for await (const chunk of obj.Body) { hash.update(chunk); size += chunk.length; reads.add(provider, 'verify', chunk.length, { reads: 0 }); }
+    for await (const chunk of obj.Body) {
+        hash.update(chunk); size += chunk.length; reads.add(provider, 'verify', chunk.length, { reads: 0 });
+        if (limit !== null && size > limit) throw tooLarge();
+        if (limit !== null && size === limit) break; // nothing more is wanted: leaving the loop ends the stream
+    }
     return { sha256: hash.digest('hex'), size };
 }
 

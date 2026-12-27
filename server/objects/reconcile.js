@@ -36,10 +36,12 @@ const MB = 1024 * 1024;
 const ISSUES = ['no_canonical_location', 'canonical_missing_replica_present', 'no_present_copy', 'missing_local_file', 'remote_missing',
     'size_mismatch', 'hash_mismatch', 'stale_copy', 'orphan_location', 'deleted_publicly_reachable', 'missing_projection', 'incomplete_multipart'];
 
-/** Real provider: undefined when the provider is not configured here (cannot verify), null on 404. */
-async function defaultHead(provider, key) {
+/** Real provider: undefined when the provider is not configured here (cannot verify), null on 404. A copy recorded in
+ *  another bucket than the configured one is not looked at either: a HEAD of the configured bucket says nothing of it. */
+async function defaultHead(provider, key, bucket = null) {
     const vs = require('../vod/vod-storage');
     if (!vs.providerConfigured(provider)) return undefined;
+    if (bucket && bucket !== vs.bucketFor(provider)) return undefined;
     return await vs.headObject(provider, key);
 }
 

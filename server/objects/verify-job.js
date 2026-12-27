@@ -52,8 +52,19 @@ function sha256File(p) {
 }
 
 /** Real provider HEAD: undefined when the provider is not configured here, null on 404. */
-async function defaultHead(provider, key) {
-    return await require('./reconcile').defaultHead(provider, key);
+async function defaultHead(provider, key, bucket) {
+    return await require('./reconcile').defaultHead(provider, key, bucket);
+}
+
+/** Real full read for the legacy audit: at most `maxBytes` (what was reserved for it), and only from the row's
+ *  bucket, which must be the configured one: bytes of another bucket prove nothing about this copy. */
+async function defaultRead(provider, key, { maxBytes, bucket = null } = {}) {
+    const vs = require('../vod/vod-storage');
+    if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new Error('a legacy audit read needs its reserved size');
+    if (bucket && bucket !== vs.bucketFor(provider)) {
+        throw new Error(`location is in bucket ${bucket}, the configured ${provider} bucket is ${vs.bucketFor(provider)}`);
+    }
+    return await vs.sha256Object(provider, key, { maxBytes });
 }
 
 /** Real re-upload through the storage engine (it HEADs afterwards and throws on a size mismatch). */
@@ -69,7 +80,7 @@ async function defaultUpload(provider, key, filePath, contentType, loc) {
 /** Write a verdict only if the location still points where it did when we looked (a tier move may have re-projected it). */
 async function writeState(loc, state, size) {
     await db.run(`UPDATE media_locations SET state = ?, size_bytes = COALESCE(?, size_bytes), verified_at = ov_now(), updated_at = ov_now()
-            WHERE id = ? AND key = ?`, [state, size ?? null, loc.id, loc.key]);
+            WHERE id = ? AND key = ? AND bucket IS NOT DISTINCT FROM ?`, [state, size ?? null, loc.id, loc.key, loc.bucket ?? null]);
 }
 
 /**
@@ -190,7 +201,7 @@ async function verifyObject(obj, opts) {
                 if (size !== goodLocalSize || (wantSum && out.sha256 && out.sha256 !== wantSum)) {
                     // Other bytes are now at the key: record them as such so no later size-only HEAD counts them good.
                     await writeState(loc, 'corrupt', size);
-                    if (out.sha256) await db.run('UPDATE media_locations SET checksum = ? WHERE id = ? AND key = ?', [out.sha256, loc.id, loc.key]);
+                    if (out.sha256) await db.run('UPDATE media_locations SET checksum = ? WHERE id = ? AND key = ? AND bucket IS NOT DISTINCT FROM ?', [out.sha256, loc.id, loc.key, loc.bucket ?? null]);
                     r.state = 'corrupt'; r.size_bytes = size; r.note = 'the re-upload sent other bytes than the verified local copy';
                     reuploads.push({ provider: loc.provider, key: loc.key, ok: false,
                         error: `the re-upload receipt (${size} bytes${out.sha256 ? `, sha256 ${out.sha256 === wantSum ? 'equal' : 'different'}` : ''}) is not the verified local copy (${goodLocalSize} bytes)` });
@@ -198,8 +209,8 @@ async function verifyObject(obj, opts) {
                 }
                 await writeState(loc, 'present', size);
                 // The copy now holds the local bytes: record their checksum (or none when unknown), never the old one.
-                await db.run('UPDATE media_locations SET checksum = ?, provider_checksum = ?, provider_etag = NULL WHERE id = ? AND key = ?',
-                    [goodLocalSum, out?.providerChecksum || null, loc.id, loc.key]);
+                await db.run('UPDATE media_locations SET checksum = ?, provider_checksum = ?, provider_etag = NULL WHERE id = ? AND key = ? AND bucket IS NOT DISTINCT FROM ?',
+                    [goodLocalSum, out?.providerChecksum || null, loc.id, loc.key, loc.bucket ?? null]);
                 r.state = 'present'; r.size_bytes = size; r.note = `re-uploaded from ${goodLocal.key}`;
                 reuploads.push({ provider: loc.provider, key: loc.key, ok: true, size_bytes: size, from: goodLocal.key });
             } catch (err) {
@@ -216,7 +227,7 @@ async function verifyObject(obj, opts) {
 
 /** One bounded run. Deps are injectable for tests: head(provider, key), upload(provider, key, file, mime, loc). */
 async function runOnce({ batch = config.verify.batch, head = defaultHead, upload = defaultUpload,
-    read = (provider, key) => require('../vod/vod-storage').sha256Object(provider, key),
+    read = defaultRead,
     hashMaxBytes = config.verify.hashMaxMb * MB, maxReuploads = config.verify.maxReuploads, repairCorrupt = config.verify.repairCorrupt } = {}) {
     if (_busy) return { skipped: 'busy' };
     _busy = true;
@@ -317,4 +328,4 @@ function stop() {
     if (_timer) { clearInterval(_timer); _timer = null; }
 }
 
-module.exports = { runOnce, verifyObject, status, start, stop };
+module.exports = { runOnce, verifyObject, defaultRead, status, start, stop };
