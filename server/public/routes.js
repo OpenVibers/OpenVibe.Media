@@ -741,6 +741,27 @@ router.get('/v/:id/transcript.json', _devDataRoute(async (req, res) => {
     return await markTranscripts(res, await require('./dev-data').getVodTranscript(id));
 }));
 
+// Plain text keeps a recording's words and overview available without fetching its video bytes.
+// Apply the same visibility and AI-training decisions as transcript.json.
+router.get('/v/:id/transcript.txt', async (req, res) => {
+    try {
+        const id = Number(req.params.id);
+        if (!Number.isSafeInteger(id) || id < 1) return res.status(404).type('text/plain').send('Recording not found.\n');
+        const out = await markTranscripts(res, await require('./dev-data').getVodTranscript(id));
+        res.set({ 'Cache-Control': out.status >= 500 ? 'no-store' : 'public, max-age=15',
+            'X-Content-Type-Options': 'nosniff', 'Access-Control-Allow-Origin': '*' });
+        if (out.status !== 200) return res.status(out.status).type('text/plain').send(out.status === 404 ? 'Recording not found.\n' : 'Transcript is temporarily unavailable.\n');
+        const item = out.body;
+        const lines = [item.title || `Recording ${id}`];
+        if (item.ai_overview) lines.push('', 'Summary', String(item.ai_overview));
+        lines.push('', 'Transcript', item.transcript ? String(item.transcript) : 'Transcript is not available yet.');
+        return res.status(200).type('text/plain; charset=utf-8').send(lines.join('\n') + '\n');
+    } catch (err) {
+        console.error('[Public] transcript text error:', err.message);
+        if (!res.headersSent) res.status(500).type('text/plain').send('Transcript is temporarily unavailable.\n');
+    }
+});
+
 // ── Files ────────────────────────────────────────────────────
 router.get('/f/:key', async (req, res) => {
     if (drill.refuseBytes(res)) return;

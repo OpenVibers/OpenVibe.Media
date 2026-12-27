@@ -121,6 +121,7 @@ const http = require('http');
 
         // ── Transcript companion ──
         r = await same(['/v/2/transcript.json'], ['/v/999/transcript.json'], 'private VOD transcript looks missing');
+        r = await same(['/v/2/transcript.txt'], ['/v/999/transcript.txt'], 'private VOD plain text looks missing');
         assert.strictEqual(r.status, 404);
         assert.ok(!r.text.includes('Secret title'));
         await same(['/v/3/transcript.json'], ['/v/999/transcript.json'], 'legacy private transcript looks missing');
