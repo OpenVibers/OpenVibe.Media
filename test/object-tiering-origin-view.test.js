@@ -42,7 +42,11 @@ const path = require('path');
 
     const addObject = async (appId = 'live') => model.createObject({ app_id: appId, namespace: appId, kind: 'file', visibility: 'public', lifecycle_status: 'ready',
         mime_type: 'application/octet-stream', size_bytes: 4096, content_hash: 'a'.repeat(64), canonical_provider: 'b2', metadata: { filename: 'x.bin' } });
-    const page = async (appId = null) => pages.renderOps({ person, report: await ops.report({ appId }), canRecompute: false });
+    const page = async (appId = null) => {
+        const report = await ops.report({ appId });
+        const names = await require('../server/me/ops-names').namesFor(report, { subject: person.subject });
+        return pages.renderOps({ person, report, names, canRecompute: false });
+    };
     const native = async (appId = null) => (await ops.report({ appId })).tiering.native_objects.origin_7d;
 
     // ── 1. Nothing counted yet (rows born before the counting): said as such, not as a table of zeros ──
@@ -81,8 +85,10 @@ const path = require('path');
     assert.ok(html.includes('<dt>Reads without R2, 7 days</dt><dd>4 objects, 102 reads, 42.0 GB from the origin, $0.45</dd>'), 'the summary line');
     assert.ok(html.includes('Pick the two origin thresholds from these figures'), 'what the figures are for');
     const view = html.slice(html.indexOf('Objects read most without the R2 copy'));
-    const row = (id) => (view.split('<tr>').find((r) => r.includes(id)) || '').replace(/<[^>]+>/g, '|').replace(/\|+/g, '|');
-    assert.ok(row(busy).includes(`|${busy}|live|File|4.0 KB|40|37.3 GB|$0.40|`), row(busy));
+    const rawRow = (id) => view.split('<tr>').find((r) => r.includes(`data-copy-id="${id}"`)) || '';
+    const row = (id) => rawRow(id).replace(/<details>[\s\S]*?<\/details>/g, '').replace(/<[^>]+>/g, '|').replace(/\|+/g, '|');
+    assert.ok(rawRow(busy).includes(`data-copy-id="${busy}"`) && !row(busy).includes(busy), 'recovery id is in details only');
+    assert.ok(row(busy).includes('|x.bin|OpenVibe.Live|File|4.0 KB|40|37.3 GB|$0.40|'), row(busy));
     assert.ok(row(local).includes('|60|57.2 MB|$0|'), row(local));
     assert.ok(row(tiny).includes('|1|100 B|under $0.000001|'), 'a tiny cost is never shown as $0');
     assert.ok(view.indexOf(local) < view.indexOf(busy), 'the table keeps the order');

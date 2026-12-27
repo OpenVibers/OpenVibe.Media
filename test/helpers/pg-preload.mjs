@@ -18,6 +18,7 @@ const independent = new Set([
     'n-1.test.js',
     'range-cap.test.js',
     'watch-timeline-chrome.test.js',
+    'ops-names-chrome.test.js',
 ]);
 const testFile = path.relative(path.join(root, 'test'), path.resolve(process.argv[1] || '.'));
 if (!independent.has(testFile)) await prepareMediaDatabase();

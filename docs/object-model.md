@@ -439,6 +439,17 @@ recomputes. The same report is in the admin routes for an app's own server (app 
 The report (`server/me/ops.js`) reads the database only: no provider, file or directory, so it stays
 cheap and renders in a drill.
 
+The protected HTML page presents site names and marks from Shared's cached public registry, plain job
+names, and permitted recording/file titles. After the existing staff guard, it makes at most one project-list
+read using the current person's Network access token and one batched lookup of only the report's exact
+tenant/media pairs. It keeps only the labels it can show; a private project name is not cached across
+requests because a grant can end, and a recording's current visibility is checked after the project read.
+Unknown, private, deleted or unavailable names are generic words. No extra label data is added to the
+JSON or app-scoped admin report. IDs and original error messages are available in the native row details
+with a copy-ID button. Identical missing-copy observations share a row and retain their count; distinct
+diagnostic rows, scope, and figures remain unchanged. The name lookup can fail without preventing the
+page from showing its report.
+
 - `jobs`: counts by status; failed jobs of the last 7 days by type and error code; the most recent failures with their error text.
 - `missing`: ready objects with no good copy; copies recorded missing or corrupt; copies by provider and state; quarantined VODs; the last verification run.
 - `projection`: rows with no object yet; objects whose owner subject is unresolved; whether upload reservations were seeded.
