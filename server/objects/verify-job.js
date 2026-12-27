@@ -121,7 +121,13 @@ async function verifyObject(obj, opts) {
         try { h = await head(loc.provider, loc.key, loc.bucket); }
         catch (err) { r.state = loc.state; r.note = `unverifiable: ${err.message}`; r.unverifiable = true; markStale(r, loc); continue; }
         if (h === undefined) { r.state = loc.state; r.note = 'unverifiable: provider not configured'; r.unverifiable = true; markStale(r, loc); continue; }
-        if (!h) { r.state = 'missing'; await writeState(loc, 'missing', null); continue; }
+        // A HEAD judges the key and receipt read before it: a copy that replaced the row meanwhile was not looked at,
+        // keeps its own state and is neither counted nor repaired on this verdict.
+        const moved = () => { r.state = loc.state; r.size_bytes = null; r.note = 'unverifiable: the copy changed during the check'; r.unverifiable = true; };
+        if (!h) {
+            if (await model.setLocationVerdict(loc, { state: 'missing', size_bytes: null })) r.state = 'missing'; else moved();
+            continue;
+        }
         r.size_bytes = Number(h.size);
         let state = expected && Number(h.size) !== expected ? 'corrupt' : 'present';
         if (state === 'corrupt') r.note = `size ${h.size} ≠ expected ${expected}`;
@@ -130,7 +136,7 @@ async function verifyObject(obj, opts) {
         if (receipt === 'unknown' && !loc.provider_checksum) {
             try {
                 const migrated = await legacyAudit.check(loc, obj, h, { head, read });
-                if (migrated) { state = migrated.state; r.note = migrated.note; receipt = 'match'; }
+        if (migrated) { state = migrated.state; r.note = migrated.note; receipt = 'match'; if (migrated.receipt) loc.provider_checksum = migrated.receipt; }
             } catch (err) { r.note = `unverifiable: legacy audit failed: ${err.message}`; }
         }
         if (receipt === 'unknown') {
@@ -144,8 +150,8 @@ async function verifyObject(obj, opts) {
             state = 'corrupt';
             r.note = `${loc.provider.toUpperCase()} HEAD SHA-256 mismatch`;
         }
+        if (!await model.setLocationVerdict(loc, { state, size_bytes: Number(h.size) })) { moved(); continue; }
         r.state = state;
-        await writeState(loc, state, Number(h.size));
         markStale(r, loc);
     }
 

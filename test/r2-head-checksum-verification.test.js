@@ -145,6 +145,57 @@ const path = require('path');
         await reconcile({ verify: true, appId: 'r2check', head: reconHead({ size: 12, checksumSha256: 'recorded-receipt' }) });
         assert.strictEqual((await conflictRow()).state, 'present', 'the matching receipt is present');
     });
+
+    // late-head-cannot-overwrite-newer-location: the HEAD of copy A is held while copy B replaces the row (at the
+    // same key or another one, with B's receipt). The answer, B's bytes, mismatches A's receipt; that verdict is
+    // about A and must not land on B, in the scheduled verification and in reconcile alike.
+    await check('late-head-cannot-overwrite-newer-location', async () => {
+        const { reconcile } = require('../server/objects/reconcile');
+        for (const runner of ['verify', 'reconcile']) for (const sameKey of [true, false]) {
+            const label = `${runner}, B at ${sameKey ? 'the same' : 'another'} key`;
+            const app = `late-${runner}-${sameKey ? 'same' : 'moved'}`;
+            const id = await model.createObject({ app_id: app, kind: 'file', lifecycle_status: 'ready',
+                size_bytes: bytes.length, content_hash: sum, mime_type: 'application/octet-stream' });
+            await model.upsertLocation(id, { provider: 'local', key: localFile, state: 'present', size_bytes: bytes.length, checksum: sum, verified: true });
+            const keyA = `objects/${app}/a`;
+            const keyB = sameKey ? keyA : `objects/${app}/b`;
+            await model.upsertLocation(id, { provider: 'r2', key: keyA, state: 'present', size_bytes: bytes.length,
+                checksum: sum, providerChecksum: 'receipt-A', verified: true });
+            let heads = 0, uploads = 0;
+            // The HEAD was asked for A; B replaces the row before its answer (B's receipt) comes back.
+            const head = async (provider, key) => {
+                if (provider !== 'r2') return undefined;
+                heads++;
+                assert.strictEqual(key, keyA);
+                await model.upsertLocation(id, { provider: 'r2', key: keyB, state: 'present', size_bytes: bytes.length,
+                    checksum: sum, providerChecksum: 'receipt-B', verified: true });
+                return { size: bytes.length, checksumSha256: 'receipt-B' };
+            };
+            if (runner === 'verify') {
+                const res = await job.verifyObject(await model.getObject(id), { ...opts, hashMaxBytes: 1024, repairCorrupt: true, budget: { left: 1 },
+                    head, upload: async () => { uploads++; return { size: bytes.length, sha256: sum, providerChecksum: 'receipt-C' }; } });
+                const r2 = res.locations.find((l) => l.provider === 'r2');
+                assert.strictEqual(r2.unverifiable, true, `${label}: no verdict on a copy the HEAD did not look at`);
+                assert.deepStrictEqual(res.reuploads, [], `${label}: nothing is repaired over B`);
+            } else {
+                const rep = await reconcile({ verify: true, appId: app, head });
+                assert.strictEqual(rep.issues.hash_mismatch.count, 0, `${label}: no hash mismatch reported for B`);
+                assert.strictEqual(rep.counts.remote_unverifiable, 1, `${label}: counted unverifiable`);
+            }
+            assert.strictEqual(heads, 1);
+            assert.strictEqual(uploads, 0);
+            const row = await db.get("SELECT * FROM media_locations WHERE object_id = ? AND provider = 'r2'", [id]);
+            assert.deepStrictEqual([row.state, row.key, row.provider_checksum], ['present', keyB, 'receipt-B'],
+                `${label}: B remains present with B's receipt`);
+        }
+        // Control: an unchanged row still takes the verdict (a mismatching receipt is corrupt).
+        const id = await model.createObject({ app_id: 'late-control', kind: 'file', lifecycle_status: 'ready',
+            size_bytes: bytes.length, content_hash: sum, mime_type: 'application/octet-stream' });
+        await model.upsertLocation(id, { provider: 'r2', key: 'objects/late-control', state: 'present', size_bytes: bytes.length,
+            checksum: sum, providerChecksum: 'receipt-A', verified: true });
+        await reconcile({ verify: true, appId: 'late-control', head: async () => ({ size: bytes.length, checksumSha256: 'receipt-B' }) });
+        assert.strictEqual((await db.get("SELECT state FROM media_locations WHERE object_id = ? AND provider = 'r2'", [id])).state, 'corrupt');
+    });
     assert.deepStrictEqual(failed, [], `failed: ${failed.join(', ')}`);
 
     console.log('r2-head-checksum-verification: HEAD detects changed bytes, unknown is never repaired, re-uploads prove the bytes sent, reconcile agrees');

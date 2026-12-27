@@ -58,7 +58,7 @@ async function check(loc, obj, h, { head, read } = {}) {
         [loc.provider === 'b2' ? h.metadataSha256 : h.checksumSha256, expected || digest,
             loc.id, loc.key, loc.checksum, loc.size_bytes, loc.state, obj.content_hash]);
         if (saved.changes !== 1) return null;
-        return { state: 'present', note: 'store SHA-256 checked by HEAD' };
+        return { state: 'present', note: 'store SHA-256 checked by HEAD', receipt: loc.provider === 'b2' ? h.metadataSha256 : h.checksumSha256 };
     }
     if (!read || !head || !h.etag || !await reserve(Number(h.size))) return null;
     const actual = await read(loc.provider, loc.key);
@@ -75,7 +75,7 @@ async function check(loc, obj, h, { head, read } = {}) {
     [actual.sha256.toLowerCase(), h.etag, matches ? actual.sha256.toLowerCase() : expected, loc.id, loc.key,
         loc.checksum, loc.size_bytes, loc.state, obj.content_hash]);
     if (saved.changes !== 1) return null;
-    return { state: matches ? 'present' : 'corrupt', note: matches ? 'one-time SHA-256 read, revision retained' : 'one-time SHA-256 read differs from recorded content' };
+    return { state: matches ? 'present' : 'corrupt', note: matches ? 'one-time SHA-256 read, revision retained' : 'one-time SHA-256 read differs from recorded content', receipt: actual.sha256.toLowerCase() };
 }
 
 module.exports = { check, remaining, reserve, storeDigest, LIMIT };
