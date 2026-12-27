@@ -21,6 +21,7 @@ const sourceVod = require('./source-vod');
 const readiness = require('../objects/readiness');
 
 const MAX_URLS = 45000;          // under the 50,000-URL sitemap limit
+const SITEMAP_MAX_BYTES = 50 * 1024 * 1024 - 1024 * 1024;   // under the 50 MiB (uncompressed) sitemap limit, with room to spare
 const LLMS_FULL_MAX_BYTES = 512 * 1024;   // cap an /llms-full.txt over every watch page
 const MAX_FULL_PAGES = 2000;     // rows considered for the full-text file (rendering every page at once is unbounded)
 const LLMS_FULL_TTL_MS = 10 * 60 * 1000;   // a cold /llms-full.txt renders up to 2000 pages; serve one build for 10 minutes
@@ -58,21 +59,67 @@ async function sandboxApps() {
     return new Set((await db.all("SELECT app_id FROM apps WHERE env = 'sandbox'")).map(r => r.app_id));
 }
 
-/** The indexable watch pages, newest first: [{ loc, lastmod, images }]. */
+/**
+ * A video-sitemap entry (openvibe-shared seo.sitemapXml videos) for one listed watch page, or null without a thumbnail.
+ * Google's video sitemap needs the video itself, and neither content_loc nor player_loc may be the page's own <loc>:
+ * the entry names the public bytes, `<loc>?raw=1` (the watch page's VideoObject contentUrl, served to anyone who may
+ * see the page: pages.wantsHtmlPage), and no player_loc, since Media has no player URL apart from the page.
+ */
+function sitemapVideo(kind, row, loc) {
+    const thumb = row.thumbnail_url ? abs(row.thumbnail_url) : null;
+    if (!thumb || !/^https?:\/\//i.test(thumb)) return null;
+    const title = String(row.title || (kind === 'vod' ? `VOD #${row.id}` : `Clip #${row.id}`)).trim();
+    const description = String(row.description || row.ai_overview || `${kind === 'vod' ? 'A recorded live stream' : 'A clip from a live stream'} on the OpenVibe network.`).trim();
+    if (!title || !description) return null;
+    return {
+        thumbnail_loc: thumb, title, description,
+        content_loc: `${loc}?raw=1`,
+        ...(Number(row.duration_seconds) > 0 ? { duration: Math.round(Number(row.duration_seconds)) } : {}),
+        ...(iso(row.created_at) ? { publication_date: iso(row.created_at) } : {}),
+        ...(Number(row.view_count) > 0 ? { view_count: Math.round(Number(row.view_count)) } : {}),
+    };
+}
+
+/**
+ * The sitemap XML for `urls` (most important first), cut to the entries that fit in `maxBytes`: a sitemap may be at
+ * most 50 MiB uncompressed, and with video entries (descriptions up to 2048 characters) 45,000 URLs can pass that.
+ * Each entry is charged what it adds on its own (an overestimate when it declares the video namespace), so the
+ * result never passes the cap; the entries cut are the last ones (the oldest watch pages).
+ */
+function cappedSitemapXml(urls, maxBytes = SITEMAP_MAX_BYTES) {
+    const full = seo.sitemapXml(urls);
+    if (Buffer.byteLength(full) <= maxBytes) return full;
+    const empty = Buffer.byteLength(seo.sitemapXml([]));
+    let used = empty;
+    const kept = [];
+    for (const u of urls) {
+        const cost = Buffer.byteLength(seo.sitemapXml([u])) - empty;
+        if (used + cost > maxBytes) break;
+        used += cost;
+        kept.push(u);
+    }
+    return seo.sitemapXml(kept);
+}
+
+/** The indexable watch pages, newest first: [{ loc, lastmod, images, videos? }]. */
 async function sitemapEntries() {
     const sandbox = await sandboxApps();
     const out = [];
-    const vods = await db.all(`SELECT id, app_id, visibility, is_public, thumbnail_url, created_at FROM vods
+    const vods = await db.all(`SELECT id, app_id, visibility, is_public, title, description, ai_overview, thumbnail_url, duration_seconds, view_count, created_at FROM vods
         WHERE ${WATCH_WHERE.vod} ORDER BY created_at DESC LIMIT ?`, [MAX_URLS]);
     for (const v of vods) {
         if (sandbox.has(v.app_id) || !pages.watchIndexable('vod', v)) continue;
-        out.push({ loc: `${config.publicUrl}/v/${v.id}`, lastmod: iso(v.created_at), images: v.thumbnail_url ? [abs(v.thumbnail_url)] : [] });
+        const loc = `${config.publicUrl}/v/${v.id}`;
+        const video = sitemapVideo('vod', v, loc);
+        out.push({ loc, lastmod: iso(v.created_at), images: v.thumbnail_url ? [abs(v.thumbnail_url)] : [], ...(video ? { videos: [video] } : {}) });
     }
-    const clips = await db.all(`SELECT id, app_id, visibility, is_public, auto_generated, thumbnail_url, created_at FROM clips
+    const clips = await db.all(`SELECT id, app_id, visibility, is_public, auto_generated, title, description, ai_overview, thumbnail_url, duration_seconds, view_count, created_at FROM clips
         WHERE ${WATCH_WHERE.clip} ORDER BY created_at DESC LIMIT ?`, [MAX_URLS]);
     for (const c of clips) {
         if (sandbox.has(c.app_id) || !pages.watchIndexable('clip', c)) continue;
-        out.push({ loc: `${config.publicUrl}/c/${c.id}`, lastmod: iso(c.created_at), images: c.thumbnail_url ? [abs(c.thumbnail_url)] : [] });
+        const loc = `${config.publicUrl}/c/${c.id}`;
+        const video = sitemapVideo('clip', c, loc);
+        out.push({ loc, lastmod: iso(c.created_at), images: c.thumbnail_url ? [abs(c.thumbnail_url)] : [], ...(video ? { videos: [video] } : {}) });
     }
     out.sort((a, b) => String(b.lastmod || '').localeCompare(String(a.lastmod || '')));
     return out.slice(0, MAX_URLS - 1);
@@ -153,6 +200,11 @@ function llmsTxt() {
                 // Real pages, not templates (SEO-34: /v/{id} and /c/{id} as links answered 404); the shapes are in the notes.
                 { title: 'Browse public recordings and clips', url: `${base}/browse`, note: `each recording's page is ${base}/v/<id> (?raw=1 returns the video bytes), each clip's ${base}/c/<id>, and a public recording's transcript and AI overview ${base}/v/<id>/transcript.json` },
             ] },
+            { title: 'Watch and stream on the network', links: [
+                { title: 'Watch recordings and upload videos online on OpenVibe.Video', url: 'https://openvibe.video/', note: 'the canonical watch pages for recordings and clips, with chapters, captions and chat replay; anyone with an OpenVibe account can upload a video or record in the browser' },
+                { title: 'Go live from your browser on OpenVibe.Live', url: 'https://openvibe.live/', note: 'live streaming with or without OBS: browser and phone streaming, RTMP for OBS, every stream recorded here as a VOD' },
+                { title: 'Group chat and chat rooms on OpenVibe.Chat', url: 'https://openvibe.chat/', note: 'the global chat room, servers with voice channels, group chats and calls under the same OpenVibe account' },
+            ] },
         ],
         // llmstxt.org's "## Optional": what an agent may skip when it needs a shorter context.
         optional: [
@@ -177,7 +229,9 @@ function llmsTxt() {
 async function indexableWatchRows(limit = MAX_URLS) {
     const sandbox = await sandboxApps();
     const out = [];
-    const base = ['id', 'app_id', 'visibility', 'is_public', 'title', 'description', 'ai_overview', 'thumbnail_url', 'file_path', 'duration_seconds', 'view_count', 'created_at'];
+    // object_id, user_id (and a clip's vod_id): the uploader, and a clip's source's, decide whether /llms-full.txt may
+    // carry the page (server/ai-training.js).
+    const base = ['id', 'app_id', 'visibility', 'is_public', 'title', 'description', 'ai_overview', 'thumbnail_url', 'file_path', 'duration_seconds', 'view_count', 'created_at', 'object_id', 'user_id'];
     // Qualify the clip columns: its LEFT JOIN adds the source VOD's own id, app_id and visibility.
     const cols = (alias, extra = []) => [...base, ...extra].map((c) => `${alias}.${c}`).join(', ');
     for (const kind of ['vod', 'clip']) {
@@ -185,7 +239,7 @@ async function indexableWatchRows(limit = MAX_URLS) {
         // vods has no auto_generated column (only clips do); pages.watchIndexable reads it for clips.
         // The clip page's source VOD comes from the same read, so rendering a list stays one query.
         const select = kind === 'clip'
-            ? `${cols('clips', ['auto_generated'])}, ${sourceVod.COLUMNS}`
+            ? `${cols('clips', ['auto_generated', 'vod_id'])}, ${sourceVod.COLUMNS}`
             : cols('vods');
         const from = kind === 'clip' ? 'clips LEFT JOIN vods sv ON sv.id = clips.vod_id' : table;
         const rows = await db.all(`SELECT ${select} FROM ${from} WHERE ${WATCH_WHERE[kind]} ORDER BY ${table}.created_at DESC LIMIT ?`, [limit]);
@@ -211,11 +265,21 @@ async function indexableWatchRows(limit = MAX_URLS) {
  * than the estate changes.
  */
 let _llmsFull = { at: 0, body: null };
+// A person who turns off "Use my public posts for AI training" leaves this file at once (server/ai-training.js): their
+// pages are left out of each build, and a change drops the kept build and any build already under way.
+let _llmsFullGen = 0;
+require('../ai-training').onChange(() => { _llmsFullGen++; _llmsFull = { at: 0, body: null }; });
 
 async function llmsFullTxt() {
     if (_llmsFull.body != null && Date.now() - _llmsFull.at < LLMS_FULL_TTL_MS) return _llmsFull.body;
+    const gen = _llmsFullGen;
     const base = config.publicUrl;
-    const rows = await indexableWatchRows(MAX_FULL_PAGES);
+    const all = await indexableWatchRows(MAX_FULL_PAGES);
+    const aiTraining = require('../ai-training');
+    // Each row's uploader and, for a clip, its source's. A row whose owners could not be read (the lookup failed, the
+    // object went, a person not resolved yet) is off: left out.
+    const owners = aiTraining.enabled() ? await aiTraining.ownersOfRows(all) : null;
+    const rows = await aiTraining.keepTrainable(all, (_, i) => (owners ? owners[i] : undefined));
     const watchPages = [];
     let bytes = 0;
     for (const { kind, row } of rows) {
@@ -246,7 +310,7 @@ async function llmsFullTxt() {
     });
     const firstSection = body.indexOf('\n## ');
     const withCli = firstSection >= 0 ? body.slice(0, firstSection + 1) + block + body.slice(firstSection + 1) : block + body;
-    _llmsFull = { at: Date.now(), body: withCli };
+    if (gen === _llmsFullGen) _llmsFull = { at: Date.now(), body: withCli };
     return withCli;
 }
 
@@ -273,7 +337,7 @@ router.get('/llms-full.txt', async (req, res) => {
 router.get('/sitemap.xml', async (req, res) => {
     try {
         // 12-15 (the owner: "anything not offered to search engines is offered"): the update log is indexed and was in no sitemap.
-        send(res, 'application/xml', seo.sitemapXml([{ loc: `${config.publicUrl}/`, lastmod: releaseLastmod, changefreq: 'hourly' }, { loc: `${config.publicUrl}/updates`, lastmod: releaseLastmod, changefreq: 'daily' }, ...await sitemapEntries()]));
+        send(res, 'application/xml', cappedSitemapXml([{ loc: `${config.publicUrl}/`, lastmod: releaseLastmod, changefreq: 'hourly' }, { loc: `${config.publicUrl}/updates`, lastmod: releaseLastmod, changefreq: 'daily' }, ...await sitemapEntries()]));
     } catch (err) {
         console.error('[Public] sitemap error:', err.message);
         res.status(500).type('text/plain').send('sitemap unavailable');
@@ -282,6 +346,8 @@ router.get('/sitemap.xml', async (req, res) => {
 
 module.exports = router;
 module.exports.sitemapEntries = sitemapEntries;
+module.exports.cappedSitemapXml = cappedSitemapXml;
+module.exports.SITEMAP_MAX_BYTES = SITEMAP_MAX_BYTES;
 module.exports.WATCH_WHERE = WATCH_WHERE;
 module.exports.sandboxApps = sandboxApps;
 module.exports.robotsTxt = robotsTxt;

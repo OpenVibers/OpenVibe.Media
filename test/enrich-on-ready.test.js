@@ -1,0 +1,190 @@
+'use strict';
+// A video's enrichment is queued the moment it is ready (server/jobs/enrich-backfill.js queueReady), not on the timed
+// run: an upload that completes queues its seek sprite before it answers. Off by default (MEDIA_ENRICH_ON_READY). The
+// same eligibility, key and lanes as the backfill, read again at queue time; under review, held, deleted, audio, a
+// picture, a project tenant or an older object queue nothing; twice (or twice at once) is one job; a full room leaves
+// it to the timed run; a failed read is an error, not "nothing to do"; and the upload answers either way.
+//   node --import ./test/helpers/pg-preload.mjs test/enrich-on-ready.test.js
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+const crypto = require('crypto');
+
+(async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-enrich-ready-'));
+    const dir = (n) => { const d = path.join(tmp, n); fs.mkdirSync(d, { recursive: true }); return d; };
+    Object.assign(process.env, {
+        VOD_PATH: dir('vods'), CLIPS_PATH: dir('clips'), FILES_PATH: dir('files'),
+        THUMBNAILS_PATH: dir('thumbnails'), OBJECTS_PATH: dir('objects'),
+        MEDIA_PUBLIC_URL: 'https://media.test', MEDIA_SIGNING_SECRET: 'test-signing-secret',
+        MEDIA_INVARIANT_SCAN_HOURS: '0', MEDIA_JOBS_ENABLED: '0',
+    });
+    delete process.env.MEDIA_ENRICH_ON_READY;
+    delete process.env.VISION_URL;
+
+    // Run alone (`node test/enrich-on-ready.test.js`) it opens its migrated database the way test/run.js does.
+    if (!globalThis.__ovMediaTestDb) await import('./helpers/pg-preload.mjs');
+    const config = require('../server/config');
+    assert.strictEqual(config.jobs.enrichOnReady, false, 'off by default');
+
+    const db = require('../server/db/database');
+    const model = require('../server/objects/model');
+    const enrich = require('../server/jobs/enrich-backfill');
+    const objectRoutes = require('../server/objects/routes');
+    const express = require('express');
+    await db.upsertApp({ app_id: 'live', api_key: 'live-key' });
+
+    const app = express();
+    app.put('/api/v2/:app/objects/:id/content', ...objectRoutes.contentHandlers);
+    app.use(express.json());
+    app.use('/api/v2/:app/objects', objectRoutes);
+    const server = http.createServer(app);
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const O = '/api/v2/live/objects';
+    const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
+    const call = async (method, p, { body, raw, headers = {} } = {}) => {
+        const h = { authorization: 'Bearer live-key', ...headers };
+        let payload;
+        if (raw !== undefined) payload = raw;
+        else if (body !== undefined) { h['content-type'] = 'application/json'; payload = JSON.stringify(body); }
+        const res = await fetch(base + p, { method, headers: h, body: payload });
+        const text = await res.text();
+        let json = null; try { json = JSON.parse(text); } catch { /* not json */ }
+        return { status: res.status, body: json, text };
+    };
+    // An MP4 head (ftyp isom) is all the upload's type check reads.
+    const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from('ftypisom\0\0\x02\0isomiso2', 'latin1'), Buffer.alloc(512)]);
+    const png = await require('sharp')({ create: { width: 8, height: 8, channels: 3, background: '#335' } }).png().toBuffer();
+    async function upload({ mime = 'video/mp4', bytes = mp4 } = {}) {
+        let r = await call('POST', O, { body: { kind: 'file', visibility: 'private', mime_type: mime, size_bytes: bytes.length, content_hash: sha(bytes) } });
+        assert.strictEqual(r.status, 201, r.text);
+        const id = r.body.id;
+        r = await call('PUT', `${O}/${id}/content`, { raw: bytes, headers: { 'content-type': mime } });
+        assert.strictEqual(r.status, 200, r.text);
+        r = await call('POST', `${O}/${id}/complete`);
+        assert.strictEqual(r.status, 200, r.text);
+        return id;
+    }
+    const jobsOf = async (id) => await db.all("SELECT job_type, status, created_by, idempotency_key FROM media_jobs WHERE object_id = ? AND job_type = 'object.sprite' ORDER BY id", [id]);
+    const NOW = Date.now();
+    const at = (hoursAgo) => new Date(NOW - hoursAgo * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 19);
+    const mk = (name, { hoursAgo = 0.1, kind = 'vod', mime = 'video/mp4', appId = 'live', metadata = {} } = {}) =>
+        model.createObject({ app_id: appId, kind, mime_type: mime, lifecycle_status: 'ready', size_bytes: 1000,
+            metadata: { title: name, ...metadata }, created_at: at(hoursAgo) });
+
+    // ── Off: a completed upload queues nothing (the timed run, when it is on, takes it in its turn) ──
+    const offId = await upload();
+    assert.deepStrictEqual(await jobsOf(offId), [], 'off: nothing queued at upload');
+    assert.strictEqual(await enrich.queueReady(offId), null);
+    console.log('✅ off by default: an upload queues nothing');
+
+    config.jobs.enrichOnReady = true;
+
+    // ── On: the upload's own answer comes after its sprite is queued, in the new lane, under the backfill's key ──
+    const vid = await upload();
+    assert.deepStrictEqual(await jobsOf(vid), [{ job_type: 'object.sprite', status: 'queued', created_by: 'system:enrich-new', idempotency_key: `enrich.sprite:${vid}` }]);
+    const img = await upload({ mime: 'image/png', bytes: png });
+    assert.deepStrictEqual(await jobsOf(img), [], 'a picture has no sprite');
+    console.log('✅ a completed video upload is queued straight away (new lane, the backfill\'s key)');
+
+    // ── Twice, or twice at once: one job; the timed run does not pick it again ──
+    assert.strictEqual((await call('POST', `${O}/${vid}/complete`)).status, 200);
+    const both = await Promise.all([enrich.queueReady(vid), enrich.queueReady(vid)]);
+    assert.deepStrictEqual(both, [null, null]);
+    assert.strictEqual((await jobsOf(vid)).length, 1, 'one job per object');
+    assert.ok(!(await enrich.plan({ limit: 50, now: NOW })).some((p) => p.id === vid), 'the sweep leaves it alone');
+    const twin = await mk('two at once');
+    const pair = await Promise.all([enrich.queueReady(twin), enrich.queueReady(twin)]);
+    assert.strictEqual(pair.filter(Boolean).length, 1, 'two calls at once: one queues');
+    assert.strictEqual((await jobsOf(twin)).length, 1);
+    console.log('✅ twice, or twice at once, is one job; the timed run skips it');
+
+    // ── Lanes: a stream that just ended is live; an older object is the backfill's, not queued now ──
+    const stream = await mk('stream that just ended', { hoursAgo: 2, metadata: { managed_stream_id: 9, duration_seconds: 3600 } });
+    assert.strictEqual((await enrich.queueReady(stream)).lane, 'live');
+    assert.strictEqual((await jobsOf(stream))[0].created_by, 'system:enrich-live');
+    const old = await mk('last month', { hoursAgo: 24 * 30 });
+    assert.strictEqual(await enrich.queueReady(old), null);
+    assert.deepStrictEqual(await jobsOf(old), []);
+    console.log('✅ live first, new next; an older object waits for the backfill');
+
+    // ── Not eligible: under review, held, deleted, audio, a project tenant, already has a sprite ──
+    const none = [];
+    for (const status of ['pending', 'hidden', 'quarantined']) {
+        const id = await mk(`review ${status}`, { kind: 'file' });
+        await db.run('UPDATE media_objects SET review_status = ? WHERE id = ?', [status, id]);
+        none.push(id);
+    }
+    const held = await mk('held');
+    await model.placeHold({ object_id: held, kind: 'moderation', reason: 'test', created_by: 'test' });
+    const deleted = await mk('deleted');
+    await db.run("UPDATE media_objects SET lifecycle_status = 'deleted', deleted_at = ov_now() WHERE id = ?", [deleted]);
+    const audio = await mk('audio', { kind: 'file', mime: 'audio/mp4' });
+    const project = await mk('project', { appId: 'prj_01JABCDEFGHJKMNPQRSTVWXYZ0' });
+    const has = await mk('has a sprite');
+    await model.setVariant(has, 'sprite', await mk('its sprite', { kind: 'asset', mime: 'image/jpeg' }));
+    none.push(held, deleted, audio, project, has);
+    for (const id of none) {
+        assert.strictEqual(await enrich.queueReady(id), null, id);
+        assert.deepStrictEqual(await jobsOf(id), [], id);
+    }
+    const reviewed = await mk('cleared review', { kind: 'file' });
+    await db.run("UPDATE media_objects SET review_status = 'clear' WHERE id = ?", [reviewed]);
+    assert.ok(await enrich.queueReady(reviewed), 'a cleared review is eligible');
+    console.log('✅ under review, held, deleted, audio, a project tenant or one with a sprite: nothing queued');
+
+    // ── Changed while it waited: put under review after queueing, the run skips it ──
+    // The four jobs so far filled the default room of 4; they finish, so room opens.
+    await db.run("UPDATE media_jobs SET status = 'succeeded', finished_at = ov_now() WHERE created_by LIKE 'system:enrich-%'");
+    const later = await mk('reviewed after queueing', { kind: 'file' });
+    assert.ok(await enrich.queueReady(later));
+    const job = await db.get("SELECT * FROM media_jobs WHERE object_id = ? AND job_type = 'object.sprite'", [later]);
+    assert.strictEqual(await enrich.skipReason(job, await model.getObject(later)), null);
+    await db.run("UPDATE media_objects SET review_status = 'quarantined' WHERE id = ?", [later]);
+    assert.strictEqual(await enrich.skipReason(job, await model.getObject(later)), 'under_review');
+    console.log('✅ an object put under review after it was queued is skipped at run time');
+
+    // ── A full room: left to the timed run (still eligible there) ──
+    const active = Number((await db.get("SELECT COUNT(*) AS n FROM media_jobs WHERE created_by IN ('system:enrich-live', 'system:enrich-new') AND status IN ('queued', 'running')")).n);
+    const full = await mk('room is full');
+    assert.strictEqual(await enrich.queueReady(full, { batch: active }), null);
+    assert.ok((await enrich.plan({ limit: 50, now: NOW })).some((p) => p.id === full), 'the timed run still has it');
+    console.log('✅ past the batch an object is left to the timed run');
+
+    // ── An error is not "nothing to do": a failed read throws; the upload still answers ──
+    const realGet = db.get;
+    db.get = async () => { throw new Error('database unavailable'); };
+    await assert.rejects(enrich.queueReady(full), /database unavailable/);
+    db.get = realGet;
+    const realReady = enrich.queueReady;
+    enrich.queueReady = async () => { throw new Error('queue down'); };
+    const still = await upload();
+    enrich.queueReady = realReady;
+    assert.deepStrictEqual(await jobsOf(still), []);
+    assert.ok((await enrich.plan({ limit: 50, now: NOW })).some((p) => p.id === still), 'the timed run picks it up later');
+    console.log('✅ a failed read throws, and the upload answers 200 with the object left for the timed run');
+
+    // ── Many at once: the room is read and filled one at a time, so uploads completing together (in two tenants), or
+    //    one beside the timed run, never queue past the batch ──
+    await db.upsertApp({ app_id: 'community', api_key: 'community-key' });
+    const settle = () => db.run("UPDATE media_jobs SET status = 'succeeded', finished_at = ov_now() WHERE created_by LIKE 'system:enrich-%' AND status IN ('queued', 'running')");
+    const enrichActive = async () => Number((await db.get("SELECT COUNT(*) AS n FROM media_jobs WHERE created_by LIKE 'system:enrich-%' AND status IN ('queued', 'running')")).n);
+    await settle();
+    const burst = [];
+    for (let i = 0; i < 6; i++) burst.push(await mk(`burst ${i}`, { appId: i % 2 ? 'live' : 'community' }));
+    const got = await Promise.all(burst.map((id) => enrich.queueReady(id, { batch: 2 })));
+    assert.strictEqual(got.filter(Boolean).length, 2, 'six at once with a batch of 2: two queued');
+    assert.strictEqual(await enrichActive(), 2, 'two jobs, not six');
+    await settle();
+    const beside = [];
+    for (let i = 0; i < 4; i++) beside.push(await mk(`beside the sweep ${i}`));
+    await Promise.all([enrich.sweep({ batch: 2, now: NOW }), ...beside.map((id) => enrich.queueReady(id, { batch: 2 }))]);
+    assert.strictEqual(await enrichActive(), 2, 'the sweep and the ready path together: at most the batch');
+    console.log('✅ six at once, or beside the timed run: never past the batch');
+
+    server.close();
+    process.exit(0);
+})().catch((err) => { console.error(err); process.exit(1); });

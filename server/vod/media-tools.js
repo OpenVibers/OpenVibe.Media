@@ -142,7 +142,8 @@ const urlArgs = (src) => (isUrl(src) ? ['-protocol_whitelist', 'https,http,tls,t
 /**
  * ffprobe a local file or a presigned https URL (ranged reads). Resolves
  * { ok, seconds (float, 0 when the container states no duration), format, streams, error };
- * ok is false when ffprobe could not read the source at all.
+ * ok is false when ffprobe could not read the source at all; transient too when it timed out or did not start (nothing
+ * was learnt about the source).
  */
 function probeDuration(src, { timeoutMs = 10000 } = {}) {
     return new Promise((resolve) => {
@@ -151,10 +152,10 @@ function probeDuration(src, { timeoutMs = 10000 } = {}) {
         try {
             proc = spawn('ffprobe', ['-v', 'quiet', ...urlArgs(src), '-print_format', 'json', '-show_format', '-show_streams', String(src)],
                 { stdio: ['ignore', 'pipe', 'ignore'] });
-        } catch (err) { return resolve({ ok: false, seconds: 0, format: null, streams: [], error: err.message }); }
-        const killer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} finish({ ok: false, seconds: 0, format: null, streams: [], error: `ffprobe timed out after ${Math.round(timeoutMs / 1000)} s` }); }, timeoutMs);
+        } catch (err) { return resolve({ ok: false, seconds: 0, format: null, streams: [], error: err.message, transient: true }); }
+        const killer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} finish({ ok: false, seconds: 0, format: null, streams: [], error: `ffprobe timed out after ${Math.round(timeoutMs / 1000)} s`, transient: true }); }, timeoutMs);
         proc.stdout.on('data', d => { out += d; });
-        proc.on('error', (err) => finish({ ok: false, seconds: 0, format: null, streams: [], error: err.message }));
+        proc.on('error', (err) => finish({ ok: false, seconds: 0, format: null, streams: [], error: err.message, transient: true }));
         proc.on('close', (code) => {
             let info = null;
             try { info = JSON.parse(out); } catch { /* unreadable */ }
@@ -403,7 +404,11 @@ function getPendingSegmentFiles(filePath) {
 
 async function concatWebmFiles(basePath, appendPath) {
     if (!appendPath || !fs.existsSync(appendPath)) return true;
-    if (!basePath || !fs.existsSync(basePath)) {
+    // Nothing before the segment (no base file, or an empty one): the segment is the recording so far. ffmpeg's concat
+    // cannot open an empty first file, so concatenating onto it would fail on every attempt. Only a stat that worked
+    // says empty: a stat error is not a size of 0.
+    const emptyBase = () => { try { const st = fs.statSync(basePath); return st.isFile() && st.size === 0; } catch { return false; } };
+    if (!basePath || !fs.existsSync(basePath) || emptyBase()) {
         try { await fsp.rename(appendPath, basePath); return true; } catch { return false; }
     }
 

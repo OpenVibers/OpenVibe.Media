@@ -445,6 +445,10 @@ async function handle(kind, req, res) {
     // The current object authorizes before either cache read (Review 6): a moderation move
     // that leaves the legacy row and share untouched still closes the captions.
     if (await objectBlocksAnon(record, gate.ownerAccess, gate.audience)) return notFound(res);
+    // The uploader's words: a track sent below says noai, noimageai when they (or, for a clip, its source's owner) said
+    // no to AI training (server/ai-training.js; the kept answer only, as the bytes). Set on the 200 only.
+    const aiTraining = require('../ai-training');
+    if (aiTraining.enabled()) res.locals.aiTrain = await aiTraining.mayTrain(await aiTraining.ownersOfRecord(kind, record), { wait: false });
 
     const langAsk = req.query && req.query.lang != null && String(req.query.lang) !== '';
     let lang = cleanLang(req.query && req.query.lang);
@@ -537,6 +541,7 @@ async function handle(kind, req, res) {
 }
 
 function send(res, vtt, sourceRevision) {
+    if (res.locals && res.locals.aiTrain === false) require('../ai-training').markText(res, false);
     res.set({
         'Content-Type': 'text/vtt; charset=utf-8',
         'Cache-Control': 'private, no-store',

@@ -9,6 +9,7 @@
  *   recompute({ appId })       refresh the namespaces' usage snapshot from the rows (namespaces.reconcile),
  *                              the one write here
  *
+ * b2_reads is what left B2 today against its daily cap, by purpose, and the last 14 days (service-wide).
  * Read from the database only: no provider is called, no file is opened and no directory is walked, so
  * a page load stays cheap and a restore drill (MEDIA_DRILL) can render it. Nothing runs at load.
  * Callers: GET /api/v2/me/ops and /me/ops (a Network token with staff.site.view; the recompute needs
@@ -19,6 +20,7 @@
 const db = require('../db/database');
 const namespaces = require('../objects/namespaces');
 const copyReport = require('../objects/copy-report');
+const storeCosts = require('../placement/store-costs');
 
 const iso = require('./explorer').iso;
 const clip = (s, n) => (s == null ? null : String(s).slice(0, n));
@@ -57,8 +59,7 @@ async function jobs(appId, limit) {
 
 async function missing(appId, limit) {
     const s = scoped(appId, 'o.app_id');
-    const q = { get: async (sql, p) => await db.get(sql, p), all: async (sql, p) => await db.all(sql, p) };
-    const noGood = await copyReport.countNoGoodCopy(q, { appId });
+    const noGood = await copyReport.noGoodCopyReader(db)(appId);
     const hasVerifications = await tableExists('media_verifications');
     const noGoodList = (await db.all(`SELECT o.id, o.app_id, o.kind, o.legacy_ref, o.size_bytes${hasVerifications ? ', v.status AS verify_status, v.verified_at' : ''}
                                FROM media_objects o${hasVerifications ? ' LEFT JOIN media_verifications v ON v.object_id = o.id' : ''}
@@ -92,8 +93,21 @@ async function missing(appId, limit) {
             verification.statuses[r.status] = r.n;
         }
     }
+    // Recordings two rebuilds for seeking did not check out for (the health job's layout sweep): left as they are, for a
+    // person to look at. null: not known (a database from before migration 0051, a failed read), never "none".
+    let layoutLeft = null;
+    try {
+        const where = `layout_checked_at IS NULL AND COALESCE(layout_tries, 0) >= ? AND layout_tried_size = file_size${vs.sql}`;
+        const tries = require('../vod/health-job').LAYOUT_MAX_TRIES;
+        layoutLeft = {
+            total: Number((await db.get(`SELECT COUNT(*) AS n FROM vods WHERE ${where}`, [tries, ...vs.params])).n) || 0,
+            vods: (await db.all(`SELECT id, app_id, file_size, layout_tries, layout_error FROM vods WHERE ${where} ORDER BY id DESC LIMIT ?`, [tries, ...vs.params, limit]))
+                .map(v => ({ id: v.id, app_id: v.app_id, file_size: Number(v.file_size) || 0, tries: v.layout_tries, error: clip(v.layout_error, 300) })),
+        };
+    } catch { layoutLeft = null; }
     return {
-        no_good_copy: { total: noGood, objects: noGoodList },
+        no_good_copy: { total: noGood.count, as_of: noGood.as_of, stale: noGood.stale, objects: noGoodList },
+        layout_left: layoutLeft,
         locations: { by_provider_state: byState, missing_or_corrupt: bad },
         vods_quarantined: quarantined,
         verification,
@@ -121,6 +135,38 @@ async function projection(appId) {
 }
 
 // ── Tiering ──────────────────────────────────────────────────
+
+/**
+ * How the VOD sweep offloads, and the uploads its last pass left waiting (plan card 75). mode: 'off' (the policy is off
+ * or B2 is not configured: nothing offloads), 'paused' (the B2 check failed: every pass is skipped, so what waits is not
+ * known), else from the last pass: 'critical' or 'pressure' (the disk drain), 'usual'; null before the first pass of
+ * this process; 'failed' when the latest pass threw after the last one that finished (at is that failure's time; the last
+ * result's counts are out of date, so what waits is not known; the error text stays in the journal). host: what the host's headroom answer made of the
+ * pass ('sooner' | 'wait'), when the sweep records one. Each waiting count is null when the pass did not record it, never 0;
+ * waiting.host only counts while the host's headroom gate is on (the pass records `headroom`): with it off (the default)
+ * the sweep still writes deferredOffloads 0, which is no wait at all, so it is null and not shown. waiting.total is the
+ * sum only when every count that applies is known; when one is missing (a pass that did not record it) the total is
+ * null, waiting.partial is true and waiting.missing names the counts not recorded, so a known subset is never shown as
+ * the whole.
+ */
+function offloadView(last, { enabled, b2, b2Healthy, failure = null }) {
+    if (!enabled || !b2) return { mode: 'off', host: null, at: null, waiting: null };
+    if (!b2Healthy) return { mode: 'paused', host: null, at: (last && last.timestamp) || null, waiting: null };
+    if (failure) return { mode: 'failed', host: null, at: failure.at || null, waiting: null };
+    if (!last) return null;
+    const count = (v) => (v === null || v === undefined || !Number.isFinite(Number(v)) ? null : Number(v));
+    const waiting = { back_off: count(last.skippedBackoff), rebuild: count(last.skippedWaiting), host: last.headroom ? count(last.deferredOffloads) : null };
+    // The counts that apply to this pass: the host's only while its headroom gate was on.
+    const applies = ['back_off', 'rebuild', ...(last.headroom ? ['host'] : [])];
+    const missing = applies.filter((k) => waiting[k] === null);
+    const partial = missing.length > 0;
+    return {
+        mode: last.underPressure ? (last.critical ? 'critical' : 'pressure') : 'usual',
+        host: last.offloadMode === 'sooner' || last.offloadMode === 'wait' ? last.offloadMode : null,
+        at: last.timestamp || null,
+        waiting: { total: partial ? null : applies.reduce((a, k) => a + waiting[k], 0), partial, missing, ...waiting },
+    };
+}
 
 async function tiering(appId, limit) {
     const vodStorage = require('../vod/vod-storage');
@@ -169,6 +215,7 @@ async function tiering(appId, limit) {
         clips: await providers('clips', false),
         objects,
         pending_offload: pendingOffload,
+        offload: offloadView(sweep.lastResult, { enabled: !!settings.enabled, b2: vodStorage.providerConfigured('b2'), b2Healthy: sweep.b2Healthy, failure: sweep.lastFailure }),
         decisions_24h: decisions,
         recent_problems: problems,
         sweep: {
@@ -182,6 +229,8 @@ async function tiering(appId, limit) {
             } : null,
         },
         native_objects: nativeObjects,
+        // What each store's copies cost a month at today's list prices, and the bill if every item stood in one.
+        store_costs: storeCosts.monthly(await storeCosts.recorded(appId)),
         note: 'VODs tier by the media.storage_tier policy; native v2 objects keep their canonical copy and are cached in R2 by the media.object_tier policy, only while its activation gate is on (dry runs otherwise). The sweep, the gate and the provider switches are service-wide; counts follow the scope.',
     };
 }
@@ -209,6 +258,8 @@ async function report({ appId = null, limit = 50 } = {}) {
         projection: await projection(appId),
         tiering: await tiering(appId, n),
         namespaces: await namespaceSnapshot(appId),
+        // Service-wide whatever the scope: B2's daily download cap is the account's (server/placement/b2-reads.js).
+        b2_reads: await require('../placement/b2-reads').report(),
     };
 }
 

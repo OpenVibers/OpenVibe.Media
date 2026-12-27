@@ -35,6 +35,13 @@ async function prepareMediaDatabase() {
                             WHERE table_schema = current_schema() AND is_identity = 'YES'
                          ) ids WHERE seq IS NOT NULL`).all();
     globalThis.__ovMediaTestDb = t.db;
+    // Schema changes a test makes on purpose (a restore drill's copy from before a migration), as the schema's owner:
+    // under PostgreSQL the test's own role is DML-only like production's service role ("must be owner of table"), so
+    // they go over the owner's direct connection; PGlite has one role, the migrated handle.
+    globalThis.__ovMediaTestDbAsOwner = t.store === 'postgresql' ? async (sql) => {
+        const owner = require('openvibe-sdk/db').createDb({ url: t.directUrl, service: 'media-test-owner', max: 1, log: { info() {}, warn() {}, error() {}, debug() {} } });
+        try { return await owner.query(sql); } finally { await owner.close(); }
+    } : (sql) => t.db.query(sql);
     // The SDK leaves its PostgreSQL test lease and idle pool unref'd so tests do not linger.
     // Explicit teardown still waits for the lease socket's close event. Keep Node alive only for that
     // awaited cleanup, with a deadline so a stuck server fails the fixture instead of stalling the run.

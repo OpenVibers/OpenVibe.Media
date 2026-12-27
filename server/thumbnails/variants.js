@@ -7,8 +7,12 @@
  *
  *   parse(query)  → null (no variant asked: the original), { w, fmt }, or { error }
  *                   w snaps up to the ladder (64, 96, 160, 320, 480, 640; never wider than the source); fmt is webp (the
- *                   default once w is given), avif or jpeg. The format is named in the URL, never negotiated from
- *                   Accept: Cloudflare caches by URL and ignores Vary.
+ *                   default once w is given), avif, jpeg, or png up to 96 px. The format is named in the URL, never
+ *                   negotiated from Accept: Cloudflare caches by URL and ignores Vary.
+ *                   png is lossless, so its pixels are exactly what Media decoded and resized: a reader with only zlib
+ *                   (Network's brand readback compares a stored picture with the approved mark) can read them. It is
+ *                   kept to avatar sizes, where a PNG stays small (a 96 px square is at most its raw 37 KB); a source so
+ *                   tall that its copy would pass four such squares gets no png (the original answers).
  *   createVariants({ dir, maxBytes, concurrency, sharp }) → { get(srcPath, spec) → { file, size, type } | null }
  *                   null when the cache is busy (more than `queueMax` waiting): the caller serves the original.
  *
@@ -23,7 +27,13 @@ const { applyExifOrientation } = require('../images/orientation');
 
 // 64 and 96 are avatar sizes (a 32 or 48 px avatar on a 2x screen); 320–640 are card thumbnails.
 const LADDER = [64, 96, 160, 320, 480, 640];
-const FORMATS = Object.freeze({ webp: 'image/webp', avif: 'image/avif', jpeg: 'image/jpeg' });
+const FORMATS = Object.freeze({ webp: 'image/webp', avif: 'image/avif', jpeg: 'image/jpeg', png: 'image/png' });
+/** The widest png variant: past avatar sizes a lossless copy is many times the size of the others. */
+const PNG_MAX_W = 96;
+/** A png's most pixels: four 96 px squares (a tall picture's 96 px wide copy, at most 147 KB raw). The width alone does
+ *  not bound it: a 100 × 390 000 strip asked at w=96 was a 51 MB png after 15 s of a variant slot, where WebP and JPEG
+ *  refuse that height at once. Past this the png is not made and the original answers, as for any unmakeable variant. */
+const PNG_MAX_PIXELS = PNG_MAX_W * PNG_MAX_W * 4;
 
 /** The largest SVG drawn to pixels (a drawing is text; past this it is a bomb, not a picture). */
 const SVG_MAX_BYTES = 2 * 1024 * 1024;
@@ -33,13 +43,14 @@ function parse(query = {}) {
     const hasFmt = query.fmt !== undefined && query.fmt !== '';
     if (!hasW && !hasFmt) return null;
     const fmt = hasFmt ? String(query.fmt).toLowerCase() : 'webp';
-    if (!FORMATS[fmt]) return { error: 'fmt must be webp, avif or jpeg' };
+    if (!FORMATS[fmt]) return { error: 'fmt must be webp, avif, jpeg or png' };
     let w = LADDER[LADDER.length - 1];
     if (hasW) {
         const n = Number(query.w);
         if (!Number.isInteger(n) || n < 1 || n > 4096) return { error: 'w must be a whole number of pixels from 1 to 4096' };
         w = LADDER.find((x) => x >= n) || LADDER[LADDER.length - 1];
     }
+    if (fmt === 'png' && w > PNG_MAX_W) return { error: `fmt=png needs a w of ${PNG_MAX_W} or less` };
     return { w, fmt };
 }
 
@@ -94,11 +105,14 @@ function createVariants({ dir, maxBytes = 512 * 1024 * 1024, concurrency = 2, qu
             const bytes = readSvg ? await readSvg() : fs.readFileSync(srcPath);
             if (!bytes) return null;
             if (!Buffer.isBuffer(bytes) || bytes.length > SVG_MAX_BYTES) throw new Error('Invalid SVG input');
-            img = lib()(svgForDrawing(bytes), { density: 384, limitInputPixels: 40_000_000, failOn: 'error' }).resize({ width: spec.w, withoutEnlargement: true });
+            img = lib()(svgForDrawing(bytes), { density: 384, limitInputPixels: 40_000_000, failOn: 'error' });
         } else {
-            img = applyExifOrientation(lib()(srcPath, { limitInputPixels: 40_000_000, failOn: 'error' })).resize({ width: spec.w, withoutEnlargement: true });
+            img = applyExifOrientation(lib()(srcPath, { limitInputPixels: 40_000_000, failOn: 'error' }));
         }
-        img = spec.fmt === 'avif' ? img.avif({ quality: 50, effort: 2 }) : spec.fmt === 'jpeg' ? img.jpeg({ quality: 80, mozjpeg: true }) : img.webp({ quality: 75 });
+        if (spec.fmt === 'png') await refuseLargePng(img, spec.w);
+        img = img.resize({ width: spec.w, withoutEnlargement: true });
+        img = spec.fmt === 'avif' ? img.avif({ quality: 50, effort: 2 }) : spec.fmt === 'jpeg' ? img.jpeg({ quality: 80, mozjpeg: true })
+            : spec.fmt === 'png' ? img.png({ compressionLevel: 9, palette: false }) : img.webp({ quality: 75 });
         await img.toFile(tmp);
         fs.renameSync(tmp, file);
         const size = fs.statSync(file).size;
@@ -143,6 +157,17 @@ function createVariants({ dir, maxBytes = 512 * 1024 * 1024, concurrency = 2, qu
     };
 }
 
+/** Throw before any pixel is decoded when the png of `img` at width `w` would hold more than PNG_MAX_PIXELS (its
+ *  size from the header, turned for an EXIF orientation of 5 to 8, which swaps width and height). */
+async function refuseLargePng(img, w) {
+    const meta = await img.metadata();
+    const turned = (meta.orientation || 1) >= 5;
+    const sw = turned ? meta.height : meta.width, sh = turned ? meta.width : meta.height;
+    if (!sw || !sh) throw new Error('a png variant needs the source size');
+    const ow = Math.min(w, sw), oh = Math.max(1, Math.round((sh * ow) / sw));
+    if (ow * oh > PNG_MAX_PIXELS) throw new Error(`a ${ow} x ${oh} png is past ${PNG_MAX_PIXELS} pixels`);
+}
+
 /**
  * The drawing's bytes as librsvg will take them. It refuses an element that names an attribute twice ("Attribute xmlns
  * redefined"): 11-18, Inventory's 120 item pictures say xmlns twice on <svg>, and none of their variants could be made.
@@ -162,4 +187,4 @@ function svgForDrawing(buf) {
     return tag === m[0] ? buf : Buffer.from(text.slice(0, m.index) + tag + text.slice(m.index + m[0].length), 'utf8');
 }
 
-module.exports = { parse, createVariants, LADDER, FORMATS, SVG_MAX_BYTES, svgForDrawing };
+module.exports = { parse, createVariants, LADDER, FORMATS, PNG_MAX_W, PNG_MAX_PIXELS, SVG_MAX_BYTES, svgForDrawing };

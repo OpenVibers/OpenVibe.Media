@@ -258,6 +258,40 @@ const OBJECT_ID = 'med_01J0000000000000000000000A';
         assert.strictEqual(preObjectsRead, 0, `${label}: pre-read broadcast 404 never uses the object fallback`);
     }
 
+    // A pending answer from the frame service (202 frames.pending: the build goes on, a retry joins it) tells the
+    // caller to try again shortly instead of "Frame data is unavailable", after the owner is checked again.
+    const PENDING = 'The frame is still being built; try again shortly';
+    const pendingErr = () => Object.assign(new Error('The frame is still being built; retry shortly'), { status: 202, code: 'frames.pending', retryAfterS: 1 });
+    for (const [label, toolArgs, frameKey] of [
+        ['at', { object_id: OBJECT_ID, at_ms: 5 }, 'frameAt'],
+        ['strip', { object_id: OBJECT_ID, from_ms: 0, to_ms: 1000 }, 'frameStrip'],
+        ['search', { object_id: OBJECT_ID, from_ms: 0, to_ms: 1000, query: 'robot' }, 'frameSearch'],
+    ]) {
+        for (const make of [pendingErr, () => Object.assign(new Error('pending'), { status: 503, code: 'frames.pending' })]) {
+            let checks = 0;
+            const tool = createFrameTools({
+                frames: { [frameKey]: async () => { throw make(); } },
+                reads: { get: async () => { checks++; return { lifecycle: { state: 'ended' } }; } },
+            }).find((t) => t.name === `media.frame.${label}`);
+            await assert.rejects(() => tool.run(toolArgs, { actor: OWNER }), (e) => e.status === 503 && e.mcpMessage === PENDING);
+            assert.equal(checks, 2, `${label}: the owner is checked again before a pending answer`);
+        }
+        let revokedPending = false;
+        const revokedWhileBuilding = createFrameTools({
+            frames: { [frameKey]: async () => { revokedPending = true; throw pendingErr(); } },
+            reads: { get: async () => { if (revokedPending) throw Object.assign(new Error('revoked'), { status: 404 }); return { lifecycle: { state: 'ended' } }; } },
+        }).find((t) => t.name === `media.frame.${label}`);
+        await assert.rejects(() => revokedWhileBuilding.run(toolArgs, { actor: OWNER }),
+            (e) => e.status === 404 && e.mcpMessage === 'Broadcast not found', `${label}: access withdrawn during the build is not told "pending"`);
+        const failedTool = createFrameTools({
+            frames: { [frameKey]: async () => { throw Object.assign(new Error('Frame extraction failed'), { status: 503, code: 'frames.unavailable' }); } },
+            reads: allowReads,
+        }).find((t) => t.name === `media.frame.${label}`);
+        await assert.rejects(() => failedTool.run(toolArgs, { actor: OWNER }),
+            (e) => e.status === 503 && e.mcpMessage === 'Frame data is unavailable', `${label}: failed work is still unavailable`);
+    }
+    const pendingAt = createFrameTools({ frames: { frameAt: async () => { throw pendingErr(); } }, reads: allowReads })[0];
+
     // Mounted MCP discovery and call through the real broadcast router with extra tools.
     const app = express();
     app.use(express.json());
@@ -268,6 +302,26 @@ const OBJECT_ID = 'med_01J0000000000000000000000A';
         service: { list: async () => ({ broadcasts: [] }), get: async () => ({}), parts: async () => ({}), events: async () => ({}) },
         extraTools: [atTool, stripTool, searchTool],
     }));
+    const pendingApp = express();
+    pendingApp.use(express.json());
+    pendingApp.use(createRoutes({
+        verify: async (token) => token === 'owner-token' ? { sub: OWNER, subject_id: OWNER, aud: ['openvibe.media'] } : null,
+        delegatedVerify: null,
+        origin: 'https://media.example', enabled: true,
+        service: { list: async () => ({ broadcasts: [] }), get: async () => ({}), parts: async () => ({}), events: async () => ({}) },
+        extraTools: [pendingAt],
+    }));
+    const pendingServer = http.createServer(pendingApp);
+    await new Promise((resolve) => pendingServer.listen(0, '127.0.0.1', resolve));
+    try {
+        const pendingCall = await fetch('http://127.0.0.1:' + pendingServer.address().port + '/mcp/broadcasts', { method: 'POST',
+            headers: { 'content-type': 'application/json', Authorization: 'Bearer owner-token' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'media.frame.at', arguments: { object_id: OBJECT_ID, at_ms: 7 } } }) }).then((r) => r.json());
+        assert.equal(pendingCall.result.isError, true);
+        assert.equal(pendingCall.result.content[0].text, PENDING, 'an MCP caller reads "still being built", not "unavailable"');
+    } finally {
+        await new Promise((resolve) => pendingServer.close(resolve));
+    }
     const server = http.createServer(app);
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const base = 'http://127.0.0.1:' + server.address().port;

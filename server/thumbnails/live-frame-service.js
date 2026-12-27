@@ -131,16 +131,26 @@ function _extractFrame(file, seekSeconds, width) {
     });
 }
 
+// Only a public recording has a live frame. A private or unlisted one answers exactly like an idle slot (not_live,
+// the offline card), as the DVR route and the dev-data slot lookup do. A row without a visibility (older rows) goes by
+// is_public alone.
+const PUBLIC_SQL = "is_public = 1 AND COALESCE(NULLIF(visibility, ''), 'public') = 'public'";
+const NOT_LIVE = Object.freeze({ ok: false, reason: 'not_live' });
+
+/** True while the recording is still in progress and public. A failed query throws (never read as "public"). */
+async function _stillPublic(vodId) {
+    return !!(await db.get(`SELECT 1 AS ok FROM vods WHERE id = ? AND is_recording = 1 AND ${PUBLIC_SQL}`, [vodId]));
+}
+
 async function _grab(appId, managedStreamId, width) {
+    // The slot's newest recording decides: when it is private, an older public row left on the slot is not served.
     const vod = await db.get(
-        `SELECT file_path FROM vods
+        `SELECT id, file_path, (CASE WHEN ${PUBLIC_SQL} THEN 1 ELSE 0 END) AS shown FROM vods
          WHERE app_id = ? AND managed_stream_id = ? AND is_recording = 1
          ORDER BY id DESC LIMIT 1`,
         [appId, managedStreamId]
     );
-    if (!vod || !vod.file_path || !fs.existsSync(vod.file_path)) {
-        return { ok: false, reason: 'not_live' };
-    }
+    if (!vod || Number(vod.shown) !== 1 || !vod.file_path || !fs.existsSync(vod.file_path)) return NOT_LIVE;
     // Global ceiling on concurrent transcodes. Shed load immediately rather than
     // queueing — a queue under attack just turns into unbounded memory + CPU.
     // 'busy' is deliberately NOT cached, so a legitimate caller retries cheaply.
@@ -156,7 +166,10 @@ async function _grab(appId, managedStreamId, width) {
         // One fallback only (was three): if the tail is unreadable, take whatever
         // the head has. Each extra attempt is another ffmpeg process per request.
         if (!buf) buf = await _extractFrame(vod.file_path, 0, width);
-        return buf ? { ok: true, buf } : { ok: false, reason: 'unavailable' };
+        if (!buf) return { ok: false, reason: 'unavailable' };
+        // The extraction takes seconds: a recording made private meanwhile gets no frame.
+        if (!(await _stillPublic(vod.id))) return NOT_LIVE;
+        return { ok: true, buf, vodId: vod.id };
     } finally {
         _activeExtracts--;
     }
@@ -244,7 +257,13 @@ function offlineCardSvg(label, subtitle = 'is offline right now') {
 function getLiveFrame(appId, managedStreamId, width = null) {
     const key = `${appId}:${managedStreamId}:${width || 0}`;
     const hit = _cache.get(key);
-    if (hit && Date.now() - hit.at < CACHE_TTL_MS) return Promise.resolve(hit.out);
+    if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
+        if (!hit.out.ok) return Promise.resolve(hit.out);
+        // A cached frame is served only while its recording is still public (one indexed lookup, no ffmpeg).
+        return _stillPublic(hit.out.vodId).then(
+            (ok) => { if (ok) return hit.out; if (_cache.get(key) === hit) _cacheSet(key, NOT_LIVE); return NOT_LIVE; },
+            (err) => { console.warn('[LiveFrame] visibility check failed:', err.message); return { ok: false, reason: 'unavailable' }; });
+    }
     if (_inFlight.has(key)) return _inFlight.get(key);
 
     const p = _grab(appId, managedStreamId, width)

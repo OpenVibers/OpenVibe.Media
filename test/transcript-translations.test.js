@@ -491,6 +491,96 @@ const express = require('express');
         assert.strictEqual(cleanLanguage('de-CH-1901-biske-1994'), null, 'longer BCP47 tags AI cleanLang refuses are refused by Media too');
     }
 
+    // Both MCP translation tools on the real transcript service and object model: a refusal by the service is never
+    // reinterpreted through a raw owner lookup. A ready sandbox object bearing the caller's subject and a clip whose
+    // source is denied answer exactly like an absent id; only the service's authorized track miss (no stored track,
+    // or one bound to an older source revision) is "missing track", and the owner-only tool still refuses it when
+    // ownership moved during the read.
+    {
+        const { createTranscriptTranslateTool } = require('../server/broadcasts/transcript-tool');
+        const { createTranscriptTranslationTool } = require('../server/transcripts/mcp-tool');
+        const NO_TRACK = 'No translated captions are stored for this media in that language yet';
+        const NOT_FOUND = '404 Media object not found';
+        let toolMode = 'missing';
+        let duringRead = null;
+        const toolService = createTranscriptService({
+            fetchTranscripts: fetchTranscriptsStub,
+            fetchTranslation: async (objectId, lang) => {
+                if (duringRead) await duringRead();
+                if (toolMode === 'down') throw unavailable('The translation source is unavailable');
+                if (toolMode === 'missing') return { object_id: objectId, lang, kind: 'captions', found: false, segments: [] };
+                return { object_id: objectId, lang, kind: 'captions', found: true, source_lang: 'en', segments: [
+                    { from: 0.5, to: 1.5, text: 'Older wording', translation: 'Palabras viejas' },
+                ] };
+            },
+        });
+        const translate = createTranscriptTranslateTool({ transcript: toolService, objects: model });
+        const translation = createTranscriptTranslationTool({ transcript: toolService, objects: model });
+        const both = async (objectId, actor) => {
+            const out = [];
+            for (const [tool, args] of [[translate, { object_id: objectId, language: 'es' }], [translation, { object_id: objectId, lang: 'es' }]]) {
+                try { await tool.run(args, { actor }); out.push('served'); } catch (err) { out.push(`${err.status} ${err.mcpMessage}`); }
+            }
+            return out;
+        };
+
+        const mine = await mk({ title: 'Owned, no Spanish track', duration: 20, visibility: 'public' });
+        transcripts.set(mine, defaultSegments);
+        const mineObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${mine}`)).id;
+        await db.run("UPDATE media_objects SET owner_subject = ?, lifecycle_status = 'ready' WHERE id = ?", [OWNER, mineObj]);
+
+        const sandboxApp = (await db.ensureProjectTenant('prj_01TESTTRANSLATETOOLSBX0001', 'sandbox', 1e8)).app_id;
+        const sbx = Number((await db.createVod({ app_id: sandboxApp, title: 'Sandbox VOD', duration_seconds: 20, visibility: 'public', user_id: 7 })).lastInsertRowid);
+        transcripts.set(sbx, defaultSegments);
+        const sbxRow = await model.getObjectByLegacyRef(`legacy:${sandboxApp}:vod:${sbx}`);
+        await db.run("UPDATE media_objects SET owner_subject = ?, lifecycle_status = 'ready' WHERE id = ?", [OWNER, sbxRow.id]);
+        const sbxNow = await model.getObject(sbxRow.id);
+        assert.deepStrictEqual([sbxNow.owner_subject, sbxNow.lifecycle_status], [OWNER, 'ready'], 'a ready sandbox object bearing the caller subject');
+
+        const deniedSource = await mk({ title: 'Denied clip source', duration: 20, visibility: 'public' });
+        transcripts.set(deniedSource, defaultSegments);
+        const deniedSourceObj = (await model.getObjectByLegacyRef(`legacy:live:vod:${deniedSource}`)).id;
+        await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [STRANGER, deniedSourceObj]);
+        await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'private')`, [String(deniedSource), JSON.stringify({ type: 'user', id: STRANGER })]);
+        const deniedClip = Number((await db.createClip({ app_id: 'live', vod_id: deniedSource, title: 'Clip of a denied source', file_path: clipFile('clip-denied-tool.mp4'), start_time: 0, end_time: 3, duration_seconds: 3, visibility: 'public', status: 'ready' })).lastInsertRowid);
+        const deniedClipObj = (await model.getObjectByLegacyRef(`legacy:live:clip:${deniedClip}`)).id;
+        await db.run("UPDATE media_objects SET owner_subject = ?, lifecycle_status = 'ready' WHERE id = ?", [OWNER, deniedClipObj]);
+
+        const absent = 'med_01K9WC28KB3AXPVD0C9W3E7Y6G';
+        for (const mode of ['missing', 'stale']) {
+            toolMode = mode;
+            assert.deepStrictEqual(await both(absent, OWNER), [NOT_FOUND, NOT_FOUND], `${mode}: an absent id`);
+            assert.deepStrictEqual(await both(sbxRow.id, OWNER), [NOT_FOUND, NOT_FOUND],
+                `${mode}: the caller's own sandbox object answers exactly like an absent id`);
+            assert.deepStrictEqual(await both(deniedClipObj, OWNER), [NOT_FOUND, NOT_FOUND],
+                `${mode}: the caller's clip of a denied source answers exactly like an absent id`);
+            assert.deepStrictEqual(await both(mineObj, OWNER), [`404 ${NO_TRACK}`, `404 ${NO_TRACK}`],
+                `${mode}: the owner's readable media with no current track is told the track is missing`);
+        }
+        // An ordinary reader of the public object: the owner-only tool refuses them; the reader tool, whose service
+        // read authorized them, may say the track is missing (they can already read that object's transcript).
+        toolMode = 'missing';
+        assert.deepStrictEqual(await both(mineObj, STRANGER), [NOT_FOUND, `404 ${NO_TRACK}`]);
+        // Made private while AI answered: the reader is refused after the read, never told "missing track".
+        const setVisibility = async (v) => {
+            await db.run('UPDATE vods SET visibility = ?, is_public = ? WHERE id = ?', [v, v === 'public' ? 1 : 0, mine]);
+            await db.run('UPDATE media_objects SET visibility = ? WHERE id = ?', [v, mineObj]);
+        };
+        duringRead = () => setVisibility('private');
+        assert.deepStrictEqual(await both(mineObj, STRANGER), [NOT_FOUND, NOT_FOUND]);
+        duringRead = null;
+        await setVisibility('public');
+        // Ownership moved while AI answered "no track": the owner-only tool says not found, not "missing track".
+        duringRead = async () => { await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [FRIEND, mineObj]); };
+        assert.deepStrictEqual((await both(mineObj, OWNER))[0], NOT_FOUND);
+        duringRead = null;
+        await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ?', [OWNER, mineObj]);
+        // A failed translation read is unavailable, never a missing track.
+        toolMode = 'down';
+        assert.deepStrictEqual(await both(mineObj, OWNER), ['503 Translated captions are unavailable', '503 Verified broadcast data is unavailable']);
+        toolMode = 'missing';
+    }
+
     // A source read that fails during withdrawal rechecks visibility before answering: withdrawn source → 404,
     // transient failure with access and plan intact → 503.
     {

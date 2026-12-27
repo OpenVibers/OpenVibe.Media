@@ -20,6 +20,11 @@ const access = require('../timelines/access');
 const frames = require('../thumbnails/live-frame-service');
 const recordings = require('../vod/recordings');
 const { missing: notFound } = require('../clip/utc-service');
+// A 404 decided only after the caller was authorized to this exact object and its current source plan (rechecked
+// after the reads, ownership included for owner-only reads): the object is readable to them and simply has no
+// current stored track in that language. Every other 404 (missing, sandbox, private, hidden, a denied source) stays
+// a plain not found, so a caller can never tell a track miss from an object they may not see.
+const trackMissing = () => Object.assign(notFound(), { trackMissing: true });
 
 const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 const LEGACY = /^legacy:([^:]+):(vod|clip):(\d+)$/;
@@ -711,7 +716,7 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
         const objNow = await recheckSourcePlan(objectId, obj, src, principal, options);
         // Only AI's explicit found:false is a confirmed missing track; an absent or malformed upstream success is
         // an unavailable translation source (503), never a 404.
-        if (data && data.found === false) throw notFound();
+        if (data && data.found === false) throw trackMissing();
         if (!data || typeof data !== 'object' || Array.isArray(data) || data.found !== true || !Array.isArray(data.segments)) {
             throw unavailable('The translation source returned an invalid answer');
         }
@@ -739,7 +744,7 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
             end_ms = Math.min(end_ms, maxMs);
             if (end_ms <= start_ms) continue;
             const original = typeof s.text === 'string' ? s.text.trim() : '';
-            if (!original) throw notFound();   // a track with no captured source revision cannot be bound to the plan
+            if (!original) throw trackMissing();   // a track with no captured source revision cannot be bound to the plan
             // Speaker attribution is not verified against the owning app's current source revision; omit it rather
             // than carry a stale speaker from a previous part/window generation.
             const seg = { start_ms, end_ms, text: translated, speaker: null };
@@ -747,7 +752,7 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
             segments.push(seg);
             captured.push({ start_ms: Math.round(from * 1000), end_ms: Math.round(to * 1000), text: original });
         }
-        if (!sameSourceRevision(captured, transcript.segments)) throw notFound();
+        if (!sameSourceRevision(captured, transcript.segments)) throw trackMissing();
         segments.sort(byStart);
         const durationMs = Number.isFinite(src.durationMs) && src.durationMs > 0 ? src.durationMs
             : Math.max(0, ...segments.map((s) => s.end_ms));

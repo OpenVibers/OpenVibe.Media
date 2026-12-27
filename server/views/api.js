@@ -32,7 +32,8 @@
  *                                  for the window, or { total, hidden: true } below 5 people; real only
  *        &offset_days=N            moves the window N days back (the period before); scope=creator without id lists
  *                                  every creator (a service or an admin only)
- *        → { scope, id, days, from, to, real, rows, totals } for Report: the public views for anyone; the real numbers
+ *        → { scope, id, days, from, to, computed_at, real, rows, totals } for Report (computed_at: the ISO time the
+ *        window, hours and watching-now were taken from, so a cached copy says how old it is): the public views for anyone; the real numbers
  *        for a service, an admin, the creator's own scope=creator, or every site's totals (scope=site, the open stats;
  *        not a creator's site breakdown)
  *   GET  /api/v1/views/retention?service=&kind=&id= → { buckets: [people …20] } the watch-time curve (furthest 5 %

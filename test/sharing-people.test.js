@@ -171,10 +171,14 @@ const http = require('http');
         assert.strictEqual(anonBytes.status, 404, 'no bytes signed out');
         assert.strictEqual(anonBytes.text, '', 'and no body');
         assert.strictEqual((await get(`/v/${pubId}`, { as: STRANGER, headers: bytes })).status, 404, 'no bytes for a stranger');
-        const anonThumb = await get(`/t/vod-${pubId}-1.jpg`);
+        // Specific people is private on the column: the picture got a new name (thumbnails/private-pictures.js).
+        const current = path.basename((await raw.prepare('SELECT thumbnail_url FROM vods WHERE id = ?').get(pubId)).thumbnail_url);
+        assert.notStrictEqual(current, `vod-${pubId}-1.jpg`, 'the saved address is gone');
+        assert.ok(!fs.existsSync(path.join(process.env.THUMBNAILS_PATH, `vod-${pubId}-1.jpg`)));
+        const anonThumb = await get(`/t/${current}`);
         assert.strictEqual(anonThumb.status, 404, 'no thumbnail signed out');
         assert.strictEqual(anonThumb.text, '', 'and no body');
-        const memberThumb = await get(`/t/vod-${pubId}-1.jpg`, { as: FRIEND });
+        const memberThumb = await get(`/t/${current}`, { as: FRIEND });
         assert.strictEqual(memberThumb.status, 200, 'the member gets the picture');
         assert.match(memberThumb.headers.get('cache-control') || '', /private/);
         assert.match(memberThumb.headers.get('cache-control') || '', /no-store/);

@@ -13,6 +13,9 @@
  *     MEDIA_VERIFY_REPAIR_CORRUPT=1;
  *   - records the outcome in media_verifications (one row per object) and the run in media_verify_runs.
  *
+ * A present copy whose recorded checksum is not the object's sha256 (and that this run did not hash to it) is
+ * stale: older bytes. It is reported (stale: true), never counted good, never a re-upload source, never rewritten.
+ *
  * It NEVER deletes anything: no file unlink, no remote delete, no row delete. Objects with no good
  * copy anywhere are only counted (media_objects_no_good_copy on /metrics, the optional
  * `object_copies` readiness check) and listed by scripts/no-good-copy-report.js for an operator.
@@ -24,7 +27,8 @@ const crypto = require('crypto');
 const db = require('../db/database');
 const config = require('../config');
 const copyReport = require('./copy-report');
-const { virtualSql } = require('./readiness');
+const model = require('./model');
+const { virtualSql, checksumContradicts } = require('./readiness');
 
 const MB = 1024 * 1024;
 // Every remote tier the fabric knows — the canonical list lives in vod-storage (REMOTE_PROVIDERS);
@@ -75,7 +79,11 @@ async function verifyObject(obj, opts) {
     const expected = Number(obj.size_bytes) || 0;
     const locs = await db.all('SELECT * FROM media_locations WHERE object_id = ? ORDER BY id', [obj.id]);
     const results = [];
-    let goodLocal = null;
+    let goodLocal = null, goodLocalSum = null;
+    // Stale is what the row records, not what a HEAD answers: a stale copy whose provider failed or is not configured
+    // here is still no good copy (and no reason to call the object unverifiable).
+    const STALE = 'stale: recorded checksum is not the object\'s sha256';
+    const markStale = (r, loc) => { if (r.state === 'present' && checksumContradicts(obj, loc)) { r.stale = true; r.note = r.note ? `${STALE}; ${r.note}` : STALE; } };
 
     for (const loc of locs) {
         const r = { provider: loc.provider, key: loc.key, before: loc.state, state: loc.state, size_bytes: null, note: null };
@@ -100,20 +108,24 @@ async function verifyObject(obj, opts) {
             }
             r.state = state;
             await writeState(loc, state, st.size);
-            if (state === 'present' && sizeOk && hashOk !== false) goodLocal = loc;
+            // Hashed to the object's sha256: the copy is proven and records it, so the no-good-copy count and readiness agree.
+            if (hashOk === true) await model.recordCopyChecksum(loc, obj.content_hash);
+            else if (state === 'present') { markStale(r, loc); if (r.stale) continue; }
+            if (state === 'present' && sizeOk && hashOk !== false) { goodLocal = loc; goodLocalSum = hashOk ? obj.content_hash : (loc.checksum || null); }
             continue;
         }
         // b2 / r2
         let h;
         try { h = await head(loc.provider, loc.key, loc.bucket); }
-        catch (err) { r.state = loc.state; r.note = `unverifiable: ${err.message}`; r.unverifiable = true; continue; }
-        if (h === undefined) { r.state = loc.state; r.note = 'unverifiable: provider not configured'; r.unverifiable = true; continue; }
+        catch (err) { r.state = loc.state; r.note = `unverifiable: ${err.message}`; r.unverifiable = true; markStale(r, loc); continue; }
+        if (h === undefined) { r.state = loc.state; r.note = 'unverifiable: provider not configured'; r.unverifiable = true; markStale(r, loc); continue; }
         if (!h) { r.state = 'missing'; await writeState(loc, 'missing', null); continue; }
         r.size_bytes = Number(h.size);
         const state = expected && Number(h.size) !== expected ? 'corrupt' : 'present';
         if (state === 'corrupt') r.note = `size ${h.size} ≠ expected ${expected}`;
         r.state = state;
         await writeState(loc, state, Number(h.size));
+        markStale(r, loc);
     }
 
     // Restore missing (and, when allowed, corrupt) remote copies from a verified-good local copy.
@@ -131,6 +143,8 @@ async function verifyObject(obj, opts) {
                 if (out === undefined) { reuploads.push({ provider: loc.provider, key: loc.key, ok: false, error: 'provider not configured' }); continue; }
                 const size = Number(out && out.size) || fs.statSync(goodLocal.key).size;
                 await writeState(loc, 'present', size);
+                // The copy now holds the local bytes: record their checksum (or none when unknown), never the old one.
+                await db.run('UPDATE media_locations SET checksum = ? WHERE id = ? AND key = ?', [goodLocalSum, loc.id, loc.key]);
                 r.state = 'present'; r.size_bytes = size; r.note = `re-uploaded from ${goodLocal.key}`;
                 reuploads.push({ provider: loc.provider, key: loc.key, ok: true, size_bytes: size, from: goodLocal.key });
             } catch (err) {
@@ -139,8 +153,8 @@ async function verifyObject(obj, opts) {
         }
     }
 
-    const good = results.filter(x => x.state === 'present').map(x => x.provider);
-    const unknown = results.some(x => x.unverifiable || x.state === 'pending');
+    const good = results.filter(x => x.state === 'present' && !x.stale).map(x => x.provider);
+    const unknown = results.some(x => (x.unverifiable || x.state === 'pending') && !x.stale);
     const status = good.length ? 'good' : unknown ? 'unverifiable' : 'no_good_copy';
     return { status, good_providers: good, locations: results, reuploads };
 }
@@ -209,10 +223,11 @@ async function runOnce({ batch = config.verify.batch, head = defaultHead, upload
 /** Last finished run and the current no-good-copy count (readiness detail, operators). */
 async function status() {
     const last = await db.get('SELECT * FROM media_verify_runs WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1');
+    const sample = await copyReport.noGoodCopyReader(db)();
     return {
         enabled: !!config.verify.enabled,
         running: !!_timer,
-        no_good_copy: await copyReport.countNoGoodCopy(db),
+        no_good_copy: sample.count, as_of: sample.as_of, stale: sample.stale,
         verified_objects: (await db.get('SELECT COUNT(*) AS n FROM media_verifications')).n,
         last_run: last ? { id: last.id, finished_at: last.finished_at, objects_checked: last.objects_checked, no_good_copy: last.no_good_copy,
             reuploaded: last.reuploaded, reupload_failed: last.reupload_failed, error: last.error || null } : null,

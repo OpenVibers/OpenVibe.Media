@@ -14,6 +14,7 @@ function limitsOf(config) {
     const o = config.objects;
     const t = config.apps;
     const both = (v) => ({ production: v, sandbox: v });
+    const sounds = require('./sounds/recipe');
     return {
         service: 'media',
         scope: 'per project tenant and environment; namespaces app.<project_id> and app.<project_id>.sandbox (WS-G task 2)',
@@ -32,6 +33,12 @@ function limitsOf(config) {
                 ...both(o.publicMaxMb * MB), exceeded: '422 media.invariant.public_object_too_large' },
             { id: 'unfinished_upload_hours', label: 'Hours an unfinished upload holds its quota', capability: 'media.object.upload', unit: 'hours',
                 ...both(o.reservationHours), exceeded: 'failed, bytes freed' },
+            { id: 'sound_render_hours_per_day', label: 'Hours of sound rendered per person per day (12 when every source is your own)', capability: 'media.derivative.create', unit: 'hours',
+                ...both(4), exceeded: '429 media.sound.daily_limit' },
+            { id: 'sound_output_hours', label: 'Length of one sound (4 hours when every source is your own)', capability: 'media.derivative.create', unit: 'hours',
+                ...both(sounds.MAX_OUTPUT_MS / 3600000), exceeded: '422 media.sound.too_long' },
+            { id: 'sound_parts', label: 'Parts in one sound recipe (from at most 16 sources)', capability: 'media.derivative.create', unit: 'count',
+                ...both(sounds.MAX_PARTS), exceeded: '400 media.sound.invalid' },
             { id: 'deleted_retention_days', label: 'Days a deleted object can be restored', capability: 'media.object.delete', unit: 'days',
                 ...both(o.retentionDays), exceeded: 'purged' },
         ],

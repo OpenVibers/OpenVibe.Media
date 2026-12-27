@@ -75,8 +75,10 @@ const assert = require('assert');
 
     // purge(): one refresh request per 10 MB slice to the loopback listener, each slice's exact range, a few at a time.
     const calls = [];
-    let inFlight = 0, peak = 0;
+    let inFlight = 0, peak = 0, holds = () => 'HIT';
+    const probes = [];
     const fetchImpl = async (u, opts) => {
+        if (opts.method === 'HEAD') { probes.push([u, opts.headers.Range]); return { headers: new Headers({ 'x-shield-held': holds(opts.headers.Range) }) }; }
         inFlight++; peak = Math.max(peak, inFlight); calls.push([u, opts.headers.Range]);
         await new Promise((r) => setTimeout(r, 5)); inFlight--;
         return { arrayBuffer: async () => new ArrayBuffer(0) };
@@ -89,6 +91,18 @@ const assert = require('assert');
     const big = await shield.purge({ provider: 'b2', key: 'vods/a b.mp4', size: 40 * 10 * 1024 * 1024, presign: async () => url, fetchImpl });
     assert.deepStrictEqual([big.purged, big.slices], [40, 40]);
     assert.ok(peak <= 4 && peak > 1, `a large object refreshes a few slices at a time (peak ${peak})`);
+    // Only slices the cache holds are fetched again: five recordings nobody had watched came back whole, 30 GB (2026-12-23).
+    calls.length = 0; probes.length = 0; holds = (range) => (range === 'bytes=10485760-20971519' ? 'EXPIRED' : 'MISS');
+    const some = await shield.purge({ provider: 'b2', key: 'vods/a b.mp4', size: 25 * 1024 * 1024, presign: async () => url, fetchImpl, settleMs: 20 });
+    assert.deepStrictEqual([some.purged, some.absent, some.slices, calls.map((c) => c[1])], [1, 2, 3, ['bytes=10485760-20971519']]);
+    assert.ok(probes.every(([u]) => u === 'http://127.0.0.1:8479/_media_shield_held/b2/ov-vods/vods/a%20b.mp4'), 'the question carries no signature');
+    holds = (range) => (range === 'bytes=0-10485759' ? 'HIT' : 'MISS');   // it was on its way in while the object changed
+    assert.strictEqual(await some.settled, 1, 'a slice that arrives late is refreshed by the second look');
+    calls.length = 0; holds = () => 'MISS';
+    const none = await shield.purge({ provider: 'b2', key: 'vods/a b.mp4', size: 12e9, presign: async () => url, fetchImpl, settleMs: 0 });
+    assert.deepStrictEqual([none.purged, calls.length], [0, 0], 'nothing cached: nothing fetched');
+    const old = async (u, opts) => (opts.method === 'HEAD' ? { headers: new Headers() } : fetchImpl(u, opts));
+    assert.strictEqual((await shield.purge({ provider: 'b2', key: 'k.mp4', size: 1, presign: async () => url, fetchImpl: old })).purged, 1, 'an nginx without the question: refreshed as before');
     assert.deepStrictEqual(await shield.purge({ provider: 'r2', key: 'k', size: 1, presign: async () => url, fetchImpl }), { purged: 0, skipped: true }, 'nothing to purge off the shield');
 
     delete process.env.MEDIA_SHIELD; delete process.env.MEDIA_SHIELD_HOST;

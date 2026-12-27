@@ -10,11 +10,14 @@
  * signed out at once. network.account.export_requested / network.account.deleted (ADR-033):
  * Media's export part, or the erasure of what the account owns (server/account-data.js). The subscriptions (one per topic) are created at boot when
  * EVENTS_URL, the service secret and MEDIA_INBOUND_EVENTS_SECRET are set (grant media events.subscription.manage).
+ * network.ai_training.changed (server/ai-training.js) is applied to the kept answers, and subscribed to only while
+ * MEDIA_AI_TRAINING_SIGNALS is on.
  */
 const express = require('express');
 
 const TOPIC = 'network.user.token_valid_after';
 const TOPICS = [TOPIC, 'network.account.export_requested', 'network.account.deleted'];
+const topics = () => [...TOPICS, ...(require('./ai-training').enabled() ? [require('./ai-training').EVENT_TYPE] : [])];
 let store = null;
 function cutoffs() {
     if (!store) store = require('openvibe-sdk/auth').createPgRevocationStore(require('./db/database').getDb(), { table: 'token_revocations' });
@@ -42,6 +45,9 @@ function handler() {
         if (require('./account-data').TOPICS.includes(d.event.event_type)) {
             return require('./account-data').apply(d.event).then((outcome) => res.json({ event_id: d.event.event_id || null, outcome }),
                 (e) => { console.error(`[AccountData] ${d.event.event_type} failed:`, e.message); res.status(500).json({ error: 'not applied' }); });
+        }
+        if (d.event.event_type === require('./ai-training').EVENT_TYPE) {
+            return res.json({ event_id: d.event.event_id || null, outcome: require('./ai-training').applyEvent(d.event) });
         }
         let outcome;
         try {
@@ -73,7 +79,7 @@ async function ensureSubscription({ fetchImpl = globalThis.fetch, log = console 
     if (!list.ok) throw new Error(`Events answered ${list.status} listing subscriptions`);
     const subs = ((await list.json()).subscriptions || []);
     let created = 0;
-    for (const topic of TOPICS) {
+    for (const topic of topics()) {
         if (subs.some((s) => s.topic_pattern === topic && s.endpoint === endpoint)) continue;
         const r = await fetchImpl(`${eventsUrl}/api/v1/subscriptions`, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ topic_pattern: topic, endpoint, secret }) });
         if (r.status === 409) continue;

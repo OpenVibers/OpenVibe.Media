@@ -105,6 +105,18 @@ function heldSql(ref) {
 }
 
 /**
+ * SQL: would deleting the object named by `ref` meet a hold? Its own (heldSql), or one of a derivative that is not
+ * deleted yet, all the way down (media_variants: a render's MP4, that one's thumbnail): migration 0013's trigger deletes
+ * those with it, and 0001's guard raises for a held one. Migration 0058 asks the same before it deletes a render.
+ */
+function heldTreeSql(ref) {
+    return `EXISTS (WITH RECURSIVE tree(id) AS (SELECT CAST(${ref} AS text) COLLATE "C"
+            UNION SELECT v.derived_object_id FROM tree t JOIN media_variants v ON v.object_id = t.id
+                    JOIN media_objects x ON x.id = v.derived_object_id AND x.lifecycle_status != 'deleted')
+        SELECT 1 FROM tree WHERE ${heldSql('tree.id')})`;
+}
+
+/**
  * Object-first write (WS-G task 1, C-75 retired 2026-10-10): run write() — a change to a projected
  * vods/clips/files row — and re-project the row's media_object in the same transaction
  * (objects/model.js withObject). Throws, with nothing written, when either part fails.
@@ -289,11 +301,13 @@ async function getVodById(id, appId = null) {
 // Sort orders shared by the vod/clip lists (inherited query shapes). The
 // predecessor's 'peak_viewers' needed a streams join that lives in the owning
 // app now — view_count is the closest popularity proxy here.
+// Every order ends in the id (a file's key): rows made in the same second have no order of their own, so two pages of one
+// list could show a clip twice and leave another out.
 const LIST_ORDERS = {
-    newest: 'created_at DESC',
-    oldest: 'created_at ASC',
-    views: 'view_count DESC, created_at DESC',
-    peak_viewers: 'view_count DESC, created_at DESC',
+    newest: 'created_at DESC, id DESC',
+    oldest: 'created_at ASC, id ASC',
+    views: 'view_count DESC, created_at DESC, id DESC',
+    peak_viewers: 'view_count DESC, created_at DESC, id DESC',
 };
 function _listOrder(order) { return LIST_ORDERS[order] || LIST_ORDERS.newest; }
 
@@ -420,8 +434,12 @@ async function countVods(appId, filters = {}) {
     return (await get(`SELECT COUNT(*) AS count FROM vods WHERE ${conds.join(' AND ')}`, params))?.count || 0;
 }
 
+// A word outside the three (an audience word like 'people' or 'link', a typo like 'Private') is private: the share
+// sheet reads it the same way (sharing.js TO_SDK), so the row, its object and the sheet never disagree.
 const VALID_VISIBILITY = new Set(['public', 'unlisted', 'private']);
-function _normVisibility(v) { return VALID_VISIBILITY.has(v) ? v : 'public'; }
+function _normVisibility(v) { return VALID_VISIBILITY.has(v) ? v : 'private'; }
+/** Whether a write may name this visibility (the routes answer 400 for any other word). */
+function isVisibility(v) { return VALID_VISIBILITY.has(v); }
 
 // Set VOD/clip visibility; is_public mirrors (1 iff public) so listing filters hold. Row and object together.
 async function setVodVisibility(vodId, visibility) {
@@ -609,7 +627,7 @@ async function listAssets(appId, { kind = null, limit = 100, offset = 0 } = {}) 
     const conds = ['app_id = ?']; const params = [appId];
     if (kind) { conds.push('kind = ?'); params.push(kind); }
     params.push(limit, offset);
-    return await all(`SELECT * FROM assets WHERE ${conds.join(' AND ')} ORDER BY created_at DESC LIMIT ? OFFSET ?`, params);
+    return await all(`SELECT * FROM assets WHERE ${conds.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`, params);
 }
 async function countAssets(appId, { kind = null } = {}) {
     const conds = ['app_id = ?']; const params = [appId];
@@ -619,7 +637,7 @@ async function countAssets(appId, { kind = null } = {}) {
 async function deleteAsset(id) { return await run('DELETE FROM assets WHERE id = ?', [id]); }
 
 async function listFiles(appId, { limit = 100, offset = 0 } = {}) {
-    return await all('SELECT * FROM files WHERE app_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?', [appId, limit, offset]);
+    return await all('SELECT * FROM files WHERE app_id = ? ORDER BY created_at DESC, key DESC LIMIT ? OFFSET ?', [appId, limit, offset]);
 }
 
 // The object is marked deleted by trg_files_object_deleted in the same statement.
@@ -635,14 +653,14 @@ async function appFilesBytes(appId) {
 
 
 module.exports = {
-    openDb, initDb, openReadOnly, getDb, setDb, MIGRATIONS, run, get, all, close, withObject, heldSql,
+    openDb, initDb, openReadOnly, getDb, setDb, MIGRATIONS, run, get, all, close, withObject, heldSql, heldTreeSql,
     getSetting, setSetting,
     // apps
     hashApiKey, getApp, listApps, upsertApp, appAllowedOrigins, projectTenantId, ensureProjectTenant, isSandboxTenant,
     // namespaces
     rootNamespace, namespaceOwner, ensureRootNamespace,
     // vods
-    createVod, getVodById, getVodByFileBasename, listVods, countVods, setVodVisibility, vodStatus,
+    createVod, getVodById, getVodByFileBasename, listVods, countVods, setVodVisibility, isVisibility, vodStatus,
     latestVodThumbsByManagedStreams, getAppStats, getAppStatSeries,
     upsertAsset, getAssetById, listAssets, countAssets, deleteAsset,
     updateVodHealth, repairVodDuration, getVodsNeedingHealthScan, getQuarantinedVodsForCleanup,

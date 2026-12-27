@@ -110,7 +110,7 @@ async function segmentFile(row, dir, ctx) {
         const res = await fetch(url, { signal: ctx.signal }).catch((err) => { aborted(ctx); return { ok: false, err }; });
         if (!res.ok) continue;
         const file = path.join(dir, `seg-${row.seq}`);
-        fs.writeFileSync(file, Buffer.from(await res.arrayBuffer()));
+        fs.writeFileSync(file, await require('../placement/b2-reads').readResponse(c.provider, 'pack', res));
         if (await derive.sha256File(file) === row.sha256) return file;
     }
     throw new JobError('segment_unreadable', `${row.name}: no copy with the indexed sha256`, { retryAfterS: 1800 });
@@ -214,4 +214,5 @@ async function run(job, ctx) {
 module.exports = {
     spec: { lane: 'heavy', maxAttempts: 3, timeoutMs: 3 * 3600 * 1000, needsObject: true, validate, run },
     plan,
+    segmentFile,   // tested directly: what it fetches from B2 is counted (b2-reads)
 };

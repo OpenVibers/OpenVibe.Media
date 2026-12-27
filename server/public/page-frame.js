@@ -217,7 +217,7 @@ function oneGraph(nodes) {
     return { '@context': 'https://schema.org', '@graph': [].concat(nodes).map(({ '@context': _context, ...node }) => node) };
 }
 
-function page({ seo, css = '', body, history, footer, summary, agentLayer = false, kit = false, kitCss = false }) {
+function page({ seo, css = '', body, history, footer, summary, agentLayer = false, kit = false, kitCss = false, train }) {
     const sum = summary == null ? null : typeof summary === 'object' ? summary : { summary };
     const summaryData = sum ? seoLib.pageSummary({ title: seo.title, summary: sum.summary, facts: sum.facts, url: sum.url || seo.canonical, updated: sum.updated, ...(sum.name ? { title: sum.name } : {}) }) : null;
     const html = shell.page({
@@ -232,6 +232,8 @@ function page({ seo, css = '', body, history, footer, summary, agentLayer = fals
         image: seo.image || DEFAULT_OG_IMAGE,
         type: seo.ogType,
         robots: seo.robots || 'index, follow',
+        // false: the person on this page said no to AI training (robots gets noai, noimageai).
+        ...(train === false ? { train: false } : {}),
         jsonLd: oneGraph([...[].concat(seo.jsonLd || []), ...(summaryData ? [summaryData.jsonLd] : [])]),
         head: extraHead(seo, css, kit, kitCss) + (summaryData && summaryData.meta ? `<meta name="ai-summary" content="${summaryData.meta}">` : '') + footerBootScript(footer),
         body: `${summaryData ? summaryData.body : ''}<div id="navbar-mount"></div>\n<main id="main">\n${body}\n</main>`,

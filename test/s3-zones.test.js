@@ -168,6 +168,91 @@ const { Readable } = require('stream');
         out = await s3.send(new S3.GetObjectCommand({ Bucket: 'default', Key: `avatars/${legacyId}` }));
         assert.strictEqual(await out.Body.transformToString(), 'old');
         await assert.rejects(s3.send(new S3.PutObjectCommand({ Bucket: 'default', Key: `avatars/${legacyId}`, Body: 'x' })), /InvalidArgument|med_/, 'a derived key cannot be written over S3');
+        // A sound's render (docs/sounds.md) is never listed or served over S3: the sounds and objects APIs check its
+        // sources on every read, and an access key reads by namespace alone.
+        r = await native('POST', '', { kind: 'file', size_bytes: 3, mime_type: 'text/plain', namespace: 'avatars' });
+        const renderId = r.body.id;
+        await fetch(`http://localhost:${port}/api/v2/${PRJ}/objects/${renderId}/content`, { method: 'PUT', headers: { authorization: `Bearer ${appTok}`, 'content-type': 'text/plain' }, body: 'snd' });
+        await native('POST', `/${renderId}/complete`, {});
+        await db.run("UPDATE media_objects SET kind = 'asset', render_of_sound = 'snd_01JG0000000000000000000000' WHERE id = ?", [renderId]);
+        assert.strictEqual((await model.getObject(renderId)).lifecycle_status, 'ready', 'a ready render in the default zone');
+        out = await s3.send(new S3.ListObjectsV2Command({ Bucket: 'default' }));
+        assert.deepStrictEqual((out.Contents || []).map((c) => c.Key), [`avatars/${legacyId}`], 'a render is not listed');
+        await assert.rejects(s3.send(new S3.GetObjectCommand({ Bucket: 'default', Key: `avatars/${renderId}` })), /NoSuchKey/, 'nor read');
+        await assert.rejects(s3.send(new S3.HeadObjectCommand({ Bucket: 'default', Key: `avatars/${renderId}` })), /NotFound|NoSuchKey/, 'nor its headers');
+        await assert.rejects(s3.send(new S3.CopyObjectCommand({ Bucket: 'assets', Key: 'copied-render', CopySource: `default/avatars/${renderId}` })), /NoSuchKey/, 'nor copied');
+        // Nor a job's copy of it: its MP4 (object.remux, also one the previous release made and a hold keeps after the sound
+        // was taken back), written as adopt() writes it (jobs/derive.js): no render_of_sound of its own, a derived_from link
+        // and the remux variant. It is the render's audio, refused where its sources are not asked again. So is a copy of that copy.
+        const copyOf = async (of, mime) => {
+            r = await native('POST', '', { kind: 'file', size_bytes: 3, mime_type: 'text/plain', namespace: 'avatars' });
+            await fetch(`http://localhost:${port}/api/v2/${PRJ}/objects/${r.body.id}/content`, { method: 'PUT', headers: { authorization: `Bearer ${appTok}`, 'content-type': 'text/plain' }, body: 'mp4' });
+            await native('POST', `/${r.body.id}/complete`, {});
+            await db.run("UPDATE media_objects SET kind = 'asset', mime_type = ?, metadata = ? WHERE id = ?", [mime, JSON.stringify({ derived_from: of, filename: `${of}-remux.mp4` }), r.body.id]);
+            await model.setRelationship(r.body.id, 'derived_from', of, { job_id: null, method: 'remux' });
+            await model.setVariant(of, 'remux', r.body.id, 'object.remux@1');
+            return r.body.id;
+        };
+        const renderMp4 = await copyOf(renderId, 'video/mp4');
+        const mp4Part = await copyOf(renderMp4, 'video/mp4');
+        assert.strictEqual((await model.getObject(renderMp4)).render_of_sound, null, 'the MP4 has no mark of its own');
+        out = await s3.send(new S3.ListObjectsV2Command({ Bucket: 'default' }));
+        assert.deepStrictEqual((out.Contents || []).map((c) => c.Key), [`avatars/${legacyId}`], "a render's MP4, and a copy of that, are not listed");
+        for (const id of [renderMp4, mp4Part]) {
+            await assert.rejects(s3.send(new S3.GetObjectCommand({ Bucket: 'default', Key: `avatars/${id}` })), /NoSuchKey/, "nor is a render's copy read");
+            await assert.rejects(s3.send(new S3.HeadObjectCommand({ Bucket: 'default', Key: `avatars/${id}` })), /NotFound|NoSuchKey/, 'nor its headers');
+            await assert.rejects(s3.send(new S3.CopyObjectCommand({ Bucket: 'assets', Key: 'copied-mp4', CopySource: `default/avatars/${id}` })), /NoSuchKey/, 'nor copied');
+        }
+        // A drill over a copy from before 0058 (no render_of_sound column) knows the render by its marks, and its MP4 by the link.
+        {
+            const drillMod = require('../server/drill');
+            const soundSchema = require('../server/sounds/schema');
+            const asOwner = globalThis.__ovMediaTestDbAsOwner;
+            const src = `med_${ids.ulid()}`;   // the render job's link to a source (a mark of a render, sounds/schema.js marksSql)
+            await model.setRelationship(renderId, 'derived_from', src, { job_id: null, method: 'sound.render' });
+            await asOwner('ALTER TABLE media_objects RENAME COLUMN render_of_sound TO render_of_sound_later');
+            drillMod.enabled = true;
+            soundSchema.forget();
+            try {
+                await soundSchema.schema();
+                out = await s3.send(new S3.ListObjectsV2Command({ Bucket: 'default' }));
+                assert.deepStrictEqual((out.Contents || []).map((c) => c.Key), [`avatars/${legacyId}`], "a drill lists neither a render nor its MP4");
+                await assert.rejects(s3.send(new S3.HeadObjectCommand({ Bucket: 'default', Key: `avatars/${renderMp4}` })), /NotFound|NoSuchKey/, 'nor finds the MP4');
+            } finally {
+                await asOwner('ALTER TABLE media_objects RENAME COLUMN render_of_sound_later TO render_of_sound');
+                drillMod.enabled = false;
+                soundSchema.forget();
+                await db.run('DELETE FROM media_relationships WHERE from_object_id = ? AND to_object_id = ?', [renderId, src]);
+            }
+        }
+        await db.run("UPDATE media_objects SET lifecycle_status = 'deleted' WHERE id IN (?, ?)", [renderMp4, mp4Part]);
+        await db.run("UPDATE media_objects SET lifecycle_status = 'deleted' WHERE id = ?", [renderId]);
+        // A restore drill (MEDIA_DRILL) opens its copy without migrations: one from before sounds has no media_sounds table
+        // and no render_of_sound column (sounds/schema.js), and S3 still lists and finds there. There an ordinary asset whose
+        // metadata names a "render_key" is no render (the uploader writes metadata): it is listed and found as ever.
+        const drillMod = require('../server/drill');
+        const soundSchema = require('../server/sounds/schema');
+        // DDL as the schema's owner (test/helpers/pg-preload.mjs): under test:pg the test's own role may not alter a table.
+        const asOwner = globalThis.__ovMediaTestDbAsOwner;
+        const legacyRow = await db.get('SELECT kind, metadata FROM media_objects WHERE id = ?', [legacyId]);
+        await db.run('UPDATE media_objects SET kind = ?, metadata = ? WHERE id = ?', ['asset', JSON.stringify({ sound_id: 'snd_01JG0000000000000000000000', render_key: 'f'.repeat(64) }), legacyId]);
+        await asOwner('ALTER TABLE media_objects RENAME COLUMN render_of_sound TO render_of_sound_later');
+        await asOwner('ALTER TABLE media_sounds RENAME TO media_sounds_later');
+        drillMod.enabled = true;
+        soundSchema.forget();
+        try {
+            await soundSchema.schema();   // as server/index.js asks before a drill serves
+            out = await s3.send(new S3.ListObjectsV2Command({ Bucket: 'default' }));
+            assert.deepStrictEqual((out.Contents || []).map((c) => c.Key), [`avatars/${legacyId}`], 'a drill over a pre-sounds copy lists, also an asset naming a render_key');
+            out = await s3.send(new S3.HeadObjectCommand({ Bucket: 'default', Key: `avatars/${legacyId}` }));
+            assert.strictEqual(Number(out.ContentLength), 3, 'and finds it by its key');
+        } finally {
+            await asOwner('ALTER TABLE media_sounds_later RENAME TO media_sounds');
+            await asOwner('ALTER TABLE media_objects RENAME COLUMN render_of_sound_later TO render_of_sound');
+            await db.run('UPDATE media_objects SET kind = ?, metadata = ? WHERE id = ?', [legacyRow.kind, legacyRow.metadata, legacyId]);
+            drillMod.enabled = false;
+            soundSchema.forget();
+        }
         console.log('✅ two doors: one object for S3 and the native API; named zones private; the default zone lists native objects');
 
         // ── Listing ──
