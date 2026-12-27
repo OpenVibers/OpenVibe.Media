@@ -29,6 +29,7 @@ const LLMS_SUMMARY = 'The media service of the OpenVibe network: it stores and s
 const AGENT_GREETING = [
     '# Hello, crawlers and AI agents: every one of you is welcome on every OpenVibe site.',
     '# Start at /llms.txt. Every page has a Markdown version: add .md to its address, or send Accept: text/markdown.',
+    '# Public recording words and summaries: /v/<id>/transcript.txt (or transcript.json); short preview links appear on recording pages when available.',
     '# To act for a person (follow, post, clip, search): /.well-known/mcp.json and the network MCP server https://openvibe.services/mcp',
     '# The whole network, every site: https://openvibe.network/llms.txt',
 ].join('\n');
@@ -171,7 +172,7 @@ function commandLineBlock() {
 // The facts /llms-full.txt carries about the service itself (SEO-33).
 const LLMS_ABOUT = [
     'OpenVibe.Media is the media service of the OpenVibe network. It stores and serves the network\'s recorded live streams (VODs), clips, thumbnails, screenshots and uploaded files, and it cuts clips and records streams for the apps that ask it to, OpenVibe.Live and OpenRe.Stream among them.',
-    'Recordings and clips are watched on OpenVibe.Video: https://openvibe.video/v/<id> for a recording and https://openvibe.video/c/<id> for a clip are their canonical pages, with chapters, captions, chat replay and the streamer\'s channel. Media\'s own /v/<id> and /c/<id> pages are noindex and name OpenVibe.Video as canonical. Asked without Accept: text/html, https://openvibe.media/v/<id> answers the video bytes (?raw=1 does the same), and a public recording\'s transcript and AI overview are at https://openvibe.media/v/<id>/transcript.json.',
+    'Recordings and clips are watched on OpenVibe.Video: https://openvibe.video/v/<id> for a recording and https://openvibe.video/c/<id> for a clip are their canonical pages, with chapters, captions, chat replay and the streamer\'s channel. Media\'s own /v/<id> and /c/<id> pages are noindex and name OpenVibe.Video as canonical. Asked without Accept: text/html, https://openvibe.media/v/<id> answers the video bytes (?raw=1 does the same). A public recording\'s transcript and AI overview are at https://openvibe.media/v/<id>/transcript.txt and https://openvibe.media/v/<id>/transcript.json; the recording page links a short preview when one exists.',
     'Clips marked "AI clip" were picked and cut automatically from a stream, not made by a person, and are credited to no one. Private and unlisted media is never listed in the index, the sitemap or this file.',
     'Thumbnails are served from https://openvibe.media/t/<file>. The public reads above need no token; an app stores, records and cuts media through Media\'s API with its own token.',
 ].join('\n\n');
@@ -187,7 +188,7 @@ function llmsTxt() {
         summary: LLMS_SUMMARY,
         details: [
             // 11-03: recordings and clips are watched on OpenVibe.Video now (Live's /vod and /clip redirect there).
-            'Recordings and clips are watched on OpenVibe.Video: https://openvibe.video/v/<id> and https://openvibe.video/c/<id> are their canonical pages (chapters, captions, chat replay, the streamer\'s channel). Media\'s own /v/<id> and /c/<id> pages are noindex and name those as canonical; asked without Accept: text/html, /v/<id> answers the video bytes. Live\'s /vod/<id> and /clip/<id> redirect to OpenVibe.Video.',
+            'Recordings and clips are watched on OpenVibe.Video: https://openvibe.video/v/<id> and https://openvibe.video/c/<id> are their canonical pages (chapters, captions, chat replay, the streamer\'s channel). Media\'s own /v/<id> and /c/<id> pages are noindex and name those as canonical; asked without Accept: text/html, /v/<id> answers the video bytes. A public recording\'s /v/<id>/transcript.txt gives its words and summary without video bytes; /transcript.json includes timing. The page links a short preview when available. Live\'s /vod/<id> and /clip/<id> redirect to OpenVibe.Video.',
             'Clips marked "AI clip" were picked and cut automatically from a stream, not made by a person.',
             'Frames are rebuilt on demand for completed video objects: GET /v1/frames/<med_id>?at_ms=N returns media.frames-at-result@1 and /image returns WebP (or JPEG/AVIF) bytes under current object access; /assets/<leaf> serves the cached same-object frame.',
             'Private and unlisted media is never listed here or in the sitemap.',
@@ -198,7 +199,7 @@ function llmsTxt() {
             ] },
             { title: 'URLs', links: [
                 // Real pages, not templates (SEO-34: /v/{id} and /c/{id} as links answered 404); the shapes are in the notes.
-                { title: 'Browse public recordings and clips', url: `${base}/browse`, note: `each recording's page is ${base}/v/<id> (?raw=1 returns the video bytes), each clip's ${base}/c/<id>, and a public recording's transcript and AI overview ${base}/v/<id>/transcript.json` },
+                { title: 'Browse public recordings and clips', url: `${base}/browse`, note: `each recording's page is ${base}/v/<id> (?raw=1 returns the video bytes), each clip's ${base}/c/<id>, and a public recording's words and AI overview ${base}/v/<id>/transcript.txt (timed JSON at /transcript.json); pages link a short preview when available` },
             ] },
             { title: 'Watch and stream on the network', links: [
                 { title: 'Watch recordings and upload videos online on OpenVibe.Video', url: 'https://openvibe.video/', note: 'the canonical watch pages for recordings and clips, with chapters, captions and chat replay; anyone with an OpenVibe account can upload a video or record in the browser' },
