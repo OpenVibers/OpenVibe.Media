@@ -485,8 +485,6 @@ function claimLayout(id) {
 }
 
 async function _checkLayoutNow(vod, { remux = true } = {}) {
-    if (vod.storage_provider === 'b2' && !await require('../placement/b2-reads').room('rebuild')) return { id: vod.id, status: 'deferred' };
-
     const storage = require('./vod-storage');
     const layout = require('./mp4-layout');
     const now = () => new Date().toISOString();
@@ -495,6 +493,8 @@ async function _checkLayoutNow(vod, { remux = true } = {}) {
     let local = localOf(vod);
     let src = local ? { filePath: local } : null;
     if (!src && vod.storage_provider && vod.storage_provider !== 'local' && vod.storage_key) {
+        // Only the remote probe reads B2. A retained local copy is safe to check or remux now.
+        if (vod.storage_provider === 'b2' && !await require('../placement/b2-reads').room('rebuild')) return { id: vod.id, status: 'deferred' };
         const url = await Promise.resolve(storage.presignGet(vod.storage_provider, vod.storage_key, 300)).catch(() => null);
         if (url) src = { url };
     }

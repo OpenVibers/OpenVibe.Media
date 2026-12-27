@@ -52,6 +52,8 @@ const http = require('http');
         MEDIA_B2_ENDPOINT: endpoint, MEDIA_B2_BUCKET: 'b2-bucket', MEDIA_B2_KEY_ID: 'k', MEDIA_B2_APP_KEY: 's', MEDIA_B2_REGION: 'us-west-004',
         MEDIA_R2_ENDPOINT: endpoint, MEDIA_R2_BUCKET: 'r2-bucket', MEDIA_R2_ACCESS_KEY_ID: 'k', MEDIA_R2_SECRET_ACCESS_KEY: 's',
         AWS_REQUEST_CHECKSUM_CALCULATION: 'WHEN_REQUIRED', AWS_RESPONSE_CHECKSUM_VALIDATION: 'WHEN_REQUIRED',
+        // The fixture's few-KB restores must not depend on a CI worker having 15 GB free.
+        VOD_DISK_WARN_GB: '1',
     });
     delete process.env.MEDIA_SHIELD;
     // The service migrates at boot and the SDK refuses two migrations with one number: main took 0051.
@@ -328,8 +330,35 @@ const http = require('http');
         await addVod(44, 120000);
         const vodBefore = await db.get('SELECT storage_provider, health_status, is_public FROM vods WHERE id = 44');
         assert.strictEqual((await storage.moveToHot(44, { trigger: 'health' })).deferred, true);
-        assert.strictEqual((await storage.moveToCold(44, { layout: false })).deferred, true);
         assert.deepStrictEqual(await db.get('SELECT storage_provider, health_status, is_public FROM vods WHERE id = 44'), vodBefore, 'waiting never quarantines or moves a row');
+        // The download allowance does not pay for an upload or HEAD. A disk drain and an already-offloaded
+        // row must both complete after that real provider refusal, without a GET or a false missing verdict.
+        await addVod(45, 8192);
+        let localVod = await db.get('SELECT * FROM vods WHERE id = 45');
+        buckets['b2-bucket'].delete(localVod.storage_key);
+        fs.writeFileSync(localVod.file_path, bytes(8192, 5));
+        await db.run("UPDATE vods SET storage_provider = 'local' WHERE id = 45");
+        await model.sync('vod', 45);
+        const moved = await storage.moveToCold(45, { layout: false });
+        assert.deepStrictEqual([moved.ok, moved.bytes], [true, 8192], 'CLI/admin/drain upload plus HEAD still moves');
+        assert.deepStrictEqual(buckets['b2-bucket'].get(localVod.storage_key), bytes(8192, 5));
+        assert.ok(!fs.existsSync(localVod.file_path), 'verified upload frees the disk');
+        assert.strictEqual((await db.get('SELECT storage_provider FROM vods WHERE id = 45')).storage_provider, 'b2');
+        // A row out of sync with an existing remote object needs only a HEAD, never a byte read.
+        await addVod(46, 4096);
+        await db.run("UPDATE vods SET storage_provider = 'local' WHERE id = 46");
+        await model.sync('vod', 46);
+        const already = await storage.moveToCold(46, { layout: false });
+        assert.deepStrictEqual([already.ok, already.already], [true, true], 'HEAD-only reconciliation still moves');
+        assert.strictEqual((await db.get('SELECT storage_provider FROM vods WHERE id = 46')).storage_provider, 'b2');
+        // If R2 already has the complete copy, promotion likewise needs only HEAD.
+        const placed = await db.get('SELECT * FROM vods WHERE id = 46');
+        buckets['r2-bucket'].set(placed.storage_key, bytes(4096, 7));
+        const promoted = await storage.promoteToR2(46, { trigger: 'admin' });
+        assert.strictEqual(promoted.ok, true, 'HEAD-only promotion is not a download');
+        assert.strictEqual((await db.get('SELECT storage_provider FROM vods WHERE id = 46')).storage_provider, 'r2');
+        assert.strictEqual(b2Gets, oldGets + 1, 'moves have not downloaded any bytes');
+        console.log('✅ upload and HEAD-only drain continue during a download refusal');
         assert.strictEqual((await storage.resolvePlayback(await db.get('SELECT * FROM vods WHERE id = 44'))).kind, 'resting');
 
         assert.strictEqual(await reads.room('playback'), true, 'reserved-share gate never refuses a viewer');
@@ -377,6 +406,60 @@ const http = require('http');
         assert.ok(Date.parse(requeued.run_after) > Date.now());
         assert.strictEqual(b2Gets, oldGets + 1, 'no deferred pack or preview requested the provider');
         console.log('✅ pack and preview wait without an error, consumed attempt or lost checkpoint');
+
+        // Use the real object.waveform handler, derive resolver, leased queue and worker. The only stand-in
+        // besides S3 is the decoder: fetch the selected fixture, then write one synthetic output file.
+        const derive = require('../server/jobs/derive');
+        const sourceKey = 'synthetic-waveform-source.webm';
+        const sourceBytes = bytes(2048, 9);
+        buckets['b2-bucket'].set(sourceKey, sourceBytes);
+        const native = await model.createObject({ app_id: 'live', kind: 'file', lifecycle_status: 'ready',
+            mime_type: 'video/webm', size_bytes: sourceBytes.length, canonical_provider: 'b2', canonical_key: sourceKey });
+        await model.upsertLocation(native, { provider: 'b2', key: sourceKey, state: 'present', size_bytes: sourceBytes.length, verified: true });
+        const projected = await model.getObject((await db.get('SELECT object_id FROM vods WHERE id = 44')).object_id);
+        const decode = derive.ffmpeg, clock = Date.now;
+        let decodeCalls = 0;
+        derive.ffmpeg = async (args) => {
+            decodeCalls++;
+            const response = await fetch(args[args.indexOf('-i') + 1]);
+            assert.strictEqual(response.status, 200);
+            assert.deepStrictEqual(Buffer.from(await response.arrayBuffer()), sourceBytes);
+            fs.writeFileSync(args.at(-1), Buffer.from('synthetic waveform'));
+            return { ok: true };
+        };
+        try {
+            const nextDay = reads.resetsAt();
+            const wave = await queue.enqueue({ appId: 'live', type: 'object.waveform', objectId: native, params: { width: 200, height: 40 } });
+            const waveClaim = await queue.claim(['object.waveform']);
+            assert.strictEqual(waveClaim?.id, wave.job.id);
+            await worker.execute(waveClaim, 'heavy');
+            const parked = await queue.get(wave.job.id);
+            assert.deepStrictEqual([parked.status, Number(parked.attempts), parked.error, parked.error_code], ['queued', 0, null, null],
+                'a resting native source refunds the attempt, not media_unavailable forever');
+            assert.ok(Math.abs(Date.parse(queue.jobEvent(parked).run_after) - nextDay) < 5000, 'retry is at the next UTC day: ' + parked.run_after + ' vs ' + new Date(nextDay).toISOString());
+            assert.strictEqual(decodeCalls, 0);
+            assert.strictEqual(b2Gets, oldGets + 1);
+            await assert.rejects(derive.resolveSource(projected), e => reads.isDeferred(e), 'projected VOD source also waits');
+            assert.strictEqual(await queue.claim(['object.waveform']), null, 'cannot claim before the scheduled reset');
+            // No wall-clock sleeping: advance the JS provider clock and make the SQL fixture's scheduled row due.
+            Date.now = () => nextDay + 1000;
+            refused = false;
+            await db.run("UPDATE media_jobs SET run_after = datetime('now', '-1 second') WHERE id = ?", [wave.job.id]);
+            const retry = await queue.claim(['object.waveform']);
+            assert.strictEqual(retry?.id, wave.job.id);
+            await worker.execute(retry, 'heavy');
+            const done = await queue.get(wave.job.id);
+            assert.deepStrictEqual([done.status, Number(done.attempts), done.error, decodeCalls], ['succeeded', 1, null, 1]);
+            const result = queue.parseJson(done.result, {});
+            assert.strictEqual(result.source_id, native);
+            assert.strictEqual(result.method, 'waveform');
+            assert.ok(result.object_id && (await model.getObject(result.object_id)).lifecycle_status === 'ready');
+            assert.strictEqual(b2Gets, oldGets + 2, 'one read, on the next day');
+            const reopened = await derive.resolveSource(projected);
+            assert.ok(reopened?.remote, 'projected source becomes readable again too');
+            console.log('✅ resting native waveform job waits and succeeds once after the UTC reset; projected source also waits');
+        } finally { derive.ffmpeg = decode; Date.now = clock; }
+
 
 
     } finally {

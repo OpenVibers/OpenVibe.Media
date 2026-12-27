@@ -596,14 +596,17 @@ async function resolvePlayback(vod, { session = null, range = null, exclude = []
  * A source ffmpeg/ffprobe can consume: local path, or a presigned https URL. It carries the selected copy's
  * provider and key so callers fingerprint the copy that was actually chosen (not the row's primary key).
  */
-async function resolveMediaSource(vod) {
+async function resolveMediaSource(vod, { deferResting = false } = {}) {
     // The provider choice is the placement router's, whether the copy is on disk or in the cloud:
     // `resolvePlayback` asks it (clip cutting, thumbnails and derive all resolve a source this way).
     // A source for processing is a derive read, never viewer demand (purpose `derive`).
     const local = localPathForVod(vod);
     if (fs.existsSync(local)) return { kind: 'file', value: local };
-    if (isRemote(vod)) {
+    if (isRemote(vod) || (deferResting && vod.object_id)) {
         const plan = await resolvePlayback(vod, { purpose: 'derive' });
+        // Durable derive workers must distinguish temporarily resting storage from a gone source.
+        // Synchronous callers retain their existing nullable source contract.
+        if (deferResting && plan?.kind === 'resting') throw require('../placement/b2-reads').waitError();
         if (plan?.kind === 'redirect') return { kind: 'url', value: plan.url, provider: plan.provider || providerOf(vod), key: plan.key || keyForVod(vod) };
     }
     return null;
@@ -661,8 +664,8 @@ async function _moveToCold(vodId, { layout = true, waitForIdle = false, remux = 
     if (await _held(vod)) return { ok: false, held: true, error: 'VOD is under a retention hold' };
     if (!providerConfigured('b2')) return { ok: false, error: 'B2 not configured' };
     const reads = require('../placement/b2-reads');
-    // Do not replace the playable disk copy with a known resting store.
-    if (await reads.capRefused().catch(() => false)) return { ok: false, deferred: true, retry_at: new Date(reads.resetsAt()).toISOString() };
+    // This move uploads and verifies by HEAD, not by a paid download. It must drain the disk
+    // even after the download allowance is exhausted; actual byte reads still use requireRoom.
     if (layout) {
         const first = await _rebuildFirst(vod, { waitForIdle, remux });
         if (first.refused) return first.refused;
@@ -691,7 +694,6 @@ async function _moveToCold(vodId, { layout = true, waitForIdle = false, remux = 
             await uploadFile('b2', key, local, /\.mp4$/i.test(local) ? 'video/mp4' : 'video/webm');
         }
 
-        if (await reads.capRefused().catch(() => false)) return { ok: false, deferred: true, retry_at: new Date(reads.resetsAt()).toISOString() };
         await _moved(vodId, ['b2'], async () => await db.run("UPDATE vods SET storage_provider = 'b2', storage_key = ? WHERE id = ?", [key, vodId]));
         try { await fs.promises.unlink(local); } catch (err) {
             console.error(`[VodStorage] Uploaded but failed to remove local file for VOD ${vodId}:`, err.message);
@@ -702,7 +704,7 @@ async function _moveToCold(vodId, { layout = true, waitForIdle = false, remux = 
         console.log(`[VodStorage] VOD ${vodId} offloaded to B2: ${key} (${(localSize / 1048576).toFixed(1)} MB)`);
         return { ok: true, bytes: localSize };
     } catch (err) {
-        if (reads.isDeferred(err)) return { ok: false, deferred: true, retry_at: err.retryAt };
+        if (reads.isDeferred(err)) return { ok: false, deferred: true, retry_at: err.retryAt, error: err.message };
         console.error(`[VodStorage] Offload of VOD ${vodId} failed:`, err.message);
         return { ok: false, error: err.message };
     }
@@ -856,8 +858,7 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
     if (await _held(vod)) return { ok: false, held: true, error: 'VOD is under a retention hold' };
     if (!providerAvailable('r2')) return { ok: false, error: 'R2 not available' };
     if (!providerConfigured('b2')) return { ok: false, error: 'B2 not configured' };
-    const reads = require('../placement/b2-reads');
-    if (!fs.existsSync(localPathForVod(vod)) && !await reads.room('move')) return { ok: false, deferred: true, retry_at: new Date(reads.resetsAt()).toISOString() };
+    // Both copies may already exist and need only HEAD. copyBetweenProviders gates the B2 download itself.
     let rebuilt = false;
     if (layout) {
         const first = await _rebuildFirst(vod);
@@ -1325,7 +1326,6 @@ async function runSweep() {
             if (!fs.existsSync(localPathForVod(vod))) {
                 const key = keyForVod(vod), reads = require('../placement/b2-reads');
                 // A refusal or an unanswered check is never proof that a recording is gone.
-                if (await reads.capRefused().catch(() => false)) { skippedWaiting++; continue; }
                 let head;
                 try { head = await headObject('b2', key); }
                 catch (err) {
@@ -1903,7 +1903,7 @@ if (require.main === module) {
                 if (!eligible.length) { console.log('[VodStorage] Nothing left to drain'); break; }
                 for (const vod of eligible) {
                     const r = await moveToCold(vod.id, { layout: false });   // an emergency drain, in its own process
-                    if (!r.ok) console.warn(`  VOD ${vod.id}: ${r.error}`);
+                    if (!r.ok) console.warn(`  VOD ${vod.id}: ${r.error || (r.deferred ? 'deferred until ' + (r.retry_at || 'a later pass') : 'move failed')}`);
                 }
             }
             process.exit(0);

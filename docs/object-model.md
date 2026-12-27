@@ -1139,6 +1139,11 @@ UTC day starts a fresh window. Stored alternate copies remain eligible, after th
 object/reader checks. This service cannot see the error body of a GET it redirects to
 another host, so the refusal is known only once observed by a Media-owned read.
 
+A local-to-B2 upload or metadata-only HEAD check is not a download: storage moves and the
+disk drain continue even after a download refusal. Only actual B2 byte reads in background
+work are held. Derived jobs whose only source is resting keep their checkpoint and refund
+the claim's attempt until the next UTC window; available local/R2 sources still work.
+
 An otherwise authorized recording that has only a resting copy returns 503, no-store,
 `Retry-After`, and JSON `code: media.storage_resting`, `retry_at` (ISO UTC),
 `retry_after_seconds`. The Shared player companion should render "This older recording
