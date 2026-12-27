@@ -61,9 +61,16 @@ const crypto = require('crypto');
     };
 
     const bucket = { b2: { 'objs/turned': OLD.length, 'objs/before': NEW.length, 'objs/deleted': OLD.length }, r2: { 'objs/only': OLD.length } };
-    const head = async (provider, key) => { const s = bucket[provider][key]; return s === undefined ? null : { size: s }; };
+    // The copy made before checksums has an object revision (ETag) for its one-time audit read; the others answer size only.
+    const head = async (provider, key) => { const s = bucket[provider][key]; return s === undefined ? null : { size: s, ...(key === 'objs/before' ? { etag: '"before"' } : {}) }; };
+    const auditReads = [];
+    const read = async (provider, key, { maxBytes } = {}) => { auditReads.push([provider, key, maxBytes]); return key === 'objs/before' ? { sha256: sha(NEW), size: NEW.length } : null; };
     const uploads = [];
-    const upload = async (provider, key, file) => { uploads.push(`${provider}:${key}`); bucket[provider][key] = fs.statSync(file).size; return { size: bucket[provider][key] }; };
+    // Like the storage engine's uploadFile: the size and SHA-256 of the bytes sent, and the store's receipt for them.
+    const upload = async (provider, key, file) => {
+        uploads.push(`${provider}:${key}`); const body = fs.readFileSync(file); bucket[provider][key] = body.length;
+        return { size: body.length, sha256: sha(body), providerChecksum: provider === 'b2' ? sha(body) : crypto.createHash('sha256').update(body).digest('base64') };
+    };
     const items = (rep, k) => rep.issues[k].items.map(i => `${i.object_id}:${i.provider || i.canonical}`).sort();
     const snapshot = async () => JSON.stringify(await db.all('SELECT * FROM media_locations ORDER BY id'));
 
@@ -94,7 +101,7 @@ const crypto = require('crypto');
     console.log('✅ no-good-copy count: stale copies do not count; retire refuses an object that still has them');
 
     // ── The scheduled verify job, twice (a retry must say the same and upload nothing more) ──
-    const opts = () => ({ head, upload, hashMaxBytes: 1 << 20, repairCorrupt: false, budget: { left: 10 } });
+    const opts = () => ({ head, upload, read, hashMaxBytes: 1 << 20, repairCorrupt: false, budget: { left: 10 } });
     const load = async (id) => await model.getObject(id);
     for (const round of [1, 2]) {
         const only = await verify.verifyObject(await load(ids.onlyStale), opts());
@@ -109,6 +116,7 @@ const crypto = require('crypto');
         assert.deepStrictEqual([proven.status, proven.good_providers], ['good', ['local']], 'the hashed local copy is good');
     }
     assert.deepStrictEqual(uploads, []);
+    assert.deepStrictEqual(auditReads, [['b2', 'objs/before', NEW.length]], 'the copy with no checksum is read once, within its size; later rounds check its revision by HEAD');
     console.log('✅ verify job: stale copies are not good and not overwritten; a second run says the same');
 
     // ── Stale is what the row records: a provider that answers 5xx, times out or is not configured here changes nothing ──

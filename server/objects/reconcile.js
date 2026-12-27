@@ -51,7 +51,7 @@ async function defaultHead(provider, key, bucket = null) {
  * object revision, with a store checksum as an additional check when available.
  */
 function providerChecksumVerdict(loc, h) {
-    if (!['b2', 'r2'].includes(loc.provider)) return null;
+    if (!require('../vod/vod-storage').REMOTE_PROVIDERS.includes(loc.provider)) return null;
     if (!loc.provider_checksum) return 'unknown';
     // A legacy full read proves the bytes once; the same object revision is
     // subsequently checked by HEAD. Its S3 checksum may be absent or composite.
@@ -175,7 +175,9 @@ async function reconcile({ verify = false, hash = false, head = defaultHead, has
         try { h = await head(loc.provider, loc.key, loc.bucket); } catch { h = undefined; report.counts.remote_unverifiable++; effective.set(loc.id, loc.state); continue; }
         if (h === undefined) { report.counts.remote_unverifiable++; effective.set(loc.id, loc.state); continue; }
         if (h && !(sizeMatters && Number(h.size) !== expected) && providerChecksumVerdict(loc, h) === 'unknown') {
-            // Same size, but no SHA-256 to hold against the recorded receipt: no verdict, the last one stands.
+            // Same size, but no SHA-256 to hold against the recorded receipt: no verdict, the last one stands. The
+            // size the store holds is measured all the same (what it bills), so a copy no audit can read is not unsized.
+            if (await model.setLocationSize(loc, Number(h.size))) report.counts.locations_updated++;
             report.counts.remote_unverifiable++; effective.set(loc.id, loc.state); continue;
         }
         report.counts.remote_checked++;

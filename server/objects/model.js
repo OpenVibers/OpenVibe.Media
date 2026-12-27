@@ -243,6 +243,18 @@ async function setLocationVerdict(loc, { state, size_bytes }) {
     return r.changes > 0;
 }
 
+/** A HEAD measured the copy at `loc` but could not judge its bytes (no receipt to hold them against): record the size
+ *  the store holds, which is what it bills, and nothing else (state and verified_at stand). Written only while the row
+ *  still names the bucket, the key and the receipt that were looked at; false when nothing changed. */
+async function setLocationSize(loc, size) {
+    if (!Number.isSafeInteger(size) || size < 0) return false;
+    const r = await db.run(`UPDATE media_locations SET size_bytes = ?, updated_at = ov_now()
+                   WHERE id = ? AND key = ? AND bucket IS NOT DISTINCT FROM ? AND provider_checksum IS NOT DISTINCT FROM ?
+                     AND size_bytes IS DISTINCT FROM ?`,
+    [size, loc.id, loc.key, loc.bucket ?? null, loc.provider_checksum ?? null, size]);
+    return r.changes > 0;
+}
+
 /** This run hashed the bytes at `loc` to the object's sha256 `hash`, so the copy records it instead of the older
  *  checksum it carried (else it stays stale on record). Written only while the copy and the object still hold
  *  what was read: a picture turn or a move in between wins. */
@@ -954,7 +966,7 @@ module.exports = {
     mimeFor, parseJson, legacyRef, parseLegacyRef, thumbFileFromUrl,
     getObject, getObjectByLegacyRef, resolveObject, listLocations, listHolds, inheritedHolds, isHeld, isHeldBelow, isHeldRow, contentRevisionOf,
     avatarRef, avatarRefsForSubject, adoptAvatar, releaseAvatar,
-    createObject, updateObject, upsertLocation, setLocationState, setLocationVerdict, recordCopyChecksum, setRelationship, setVariant, getVariant,
+    createObject, updateObject, upsertLocation, setLocationState, setLocationVerdict, setLocationSize, recordCopyChecksum, setRelationship, setVariant, getVariant,
     vodProjection, clipProjection, fileProjection, thumbnailProjection,
     project, syncVod, syncClip, syncFile, sync, safeSync, withObject, withObjectOrRow, afterTierMove,
     placeHold, releaseHold, holdPublic,

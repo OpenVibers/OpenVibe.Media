@@ -14,6 +14,7 @@ const path = require('path');
 const value = require('../server/placement/value');
 const tiering = require('../server/objects/tiering');
 const costTiers = require('../server/placement/cost-tiers');
+const receipts = require('./helpers/fake-store-receipts');
 
 (async () => {
     const rate = costTiers.DEFAULTS.r2.standard.storagePerGbMonth;
@@ -70,13 +71,14 @@ const costTiers = require('../server/placement/cost-tiers');
             const obj = bucket.get(key);
             if (req.method === 'HEAD' || req.method === 'GET') {
                 if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
-                res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'application/octet-stream' });
+                res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'application/octet-stream',
+                    ...(req.method === 'HEAD' ? receipts.headers(obj) : {}) });
                 return res.end(req.method === 'GET' ? obj : undefined);
             }
             if (req.method === 'PUT') {
                 let body = Buffer.concat(chunks);
                 if (req.headers['x-amz-decoded-content-length'] || /aws-chunked/.test(req.headers['content-encoding'] || '')) body = decodeAwsChunked(body);
-                bucket.set(key, body);
+                bucket.set(key, receipts.notePut(req, body));
                 res.writeHead(200, { ETag: '"e"' });
                 return res.end();
             }

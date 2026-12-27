@@ -20,6 +20,7 @@ const http = require('http');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-ops-offload-'));
 const dir = (n) => { const d = path.join(tmp, n); fs.mkdirSync(d, { recursive: true }); return d; };
 
+const receipts = require('./helpers/fake-store-receipts');
 const bucket = new Map();
 const refuse = new Set();   // keys whose upload B2 answers 400
 let bucketDown = false;     // the bucket check (HeadBucket) answers 403
@@ -34,7 +35,7 @@ const s3 = http.createServer((req, res) => {
         const obj = bucket.get(key);
         if (req.method === 'HEAD' || req.method === 'GET') {
             if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
-            res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/webm' });
+            res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/webm', ...(req.method === 'HEAD' ? receipts.headers(obj) : {}) });
             return res.end(req.method === 'GET' ? obj : undefined);
         }
         if (req.method === 'PUT') {
@@ -50,13 +51,19 @@ const s3 = http.createServer((req, res) => {
                 }
                 body = Buffer.concat(out);
             }
-            bucket.set(key, body);
+            bucket.set(key, receipts.notePut(req, body));
             res.writeHead(200, { ETag: '"e"' });
             return res.end();
         }
         if (req.method === 'DELETE') { bucket.delete(key); res.writeHead(204); return res.end(); }
         res.writeHead(405); res.end();
     });
+});
+
+// B2 uploads go through B2's native API: here into the fake bucket, refused for the same keys as a PUT.
+receipts.fakeB2Native((key, body) => {
+    if (refuse.has(key)) throw new Error('B2 file upload returned HTTP 400');
+    bucket.set(key, body);
 });
 
 (async () => {

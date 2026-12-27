@@ -141,10 +141,12 @@ const crypto = require('crypto');
     let duringCopy = async () => {};
     const removed = [];
     let sum = null;
+    // The storage engine's receipt for a validated R2 upload: the size and SHA-256 of the bytes sent, and R2's checksum.
+    const receipt = () => ({ size: 4096, sha256: sum, providerChecksum: Buffer.from(sum, 'hex').toString('base64') });
     Object.assign(storage, {
         providerAvailable: () => true,
-        uploadFile: async () => { await duringCopy(); },
-        copyBetweenProviders: async () => { await duringCopy(); },
+        uploadFile: async () => { await duringCopy(); return receipt(); },
+        copyBetweenProviders: async () => { await duringCopy(); return receipt(); },
         headObject: async () => ({ size: 4096 }),
         sha256Object: async () => ({ sha256: sum }),
         deleteObject: async (p, key) => { removed.push(key); },
@@ -158,7 +160,8 @@ const crypto = require('crypto');
     assert.deepStrictEqual([s6.promoted, s6.refused, s6.held], [0, 1, 1], `the late hold counts as held: ${JSON.stringify(s6)}`);
     const d6 = await db.all("SELECT outcome, error FROM media_object_tier_decisions WHERE object_id = ? AND action = 'promote'", [copying]);
     assert.deepStrictEqual(d6.map((x) => [x.outcome, x.error]), [['refused', 'held']], 'the row records error held');
-    assert.ok(removed.length === 1 && !await db.get("SELECT 1 AS x FROM media_locations WHERE object_id = ? AND provider = 'r2'", [copying]), 'the copy is removed, never recorded');
+    // A promotion never deletes bytes on its way out (a failed copy is never deleted): the copy is left for inspection.
+    assert.ok(removed.length === 0 && !await db.get("SELECT 1 AS x FROM media_locations WHERE object_id = ? AND provider = 'r2'", [copying]), 'the copy is never recorded, and not deleted');
     const after6 = (await tiering.receipts24h({ appId: 'live' })).promote;
     assert.deepStrictEqual([after6.held - before6.held, after6.refused - before6.refused], [1, 0], 'the receipts count it as held');
     const s7 = await tiering.runSweep();

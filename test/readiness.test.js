@@ -99,9 +99,20 @@ const http = require('http');
     (async () => {
         // ── The scheduled verification is what makes an offloaded VOD playable ──
         const o2 = (await vod(2)).object_id;
+        // A copy offloaded before upload receipts has no store SHA-256: a HEAD with the right size alone proves
+        // nothing of its bytes, so it stays unverified …
         await verifyJob.runOnce({ batch: 50, head: async (provider) => (provider === 'b2' ? { size: 64 } : null), upload: async () => undefined });
+        assert.deepStrictEqual([(await r(await vod(2))).bytes_verified, (await r(await vod(2))).playable], [false, false],
+            'a size-only HEAD does not verify a legacy B2 copy');
+        // … until the one-time audit has read it whole (within its reservation) and kept its revision.
+        const legacyBytes = Buffer.alloc(64, 1);
+        const reads = [];
+        await verifyJob.runOnce({ batch: 50, upload: async () => undefined,
+            head: async (provider) => (provider === 'b2' ? { size: 64, etag: '"legacy-2"' } : null),
+            read: async (provider, key, opts) => { reads.push([provider, opts.maxBytes]); return { sha256: require('crypto').createHash('sha256').update(legacyBytes).digest('hex'), size: 64 }; } });
+        assert.deepStrictEqual(reads, [['b2', 64]], 'one bounded read of the legacy copy');
         assert.deepStrictEqual([(await r(await vod(2))).bytes_verified, (await r(await vod(2))).playable, (await r(await vod(2))).verified_copies], [true, true, ['b2']],
-            'a HEAD with the right size verifies the B2 copy');
+            'a HEAD with the right size and the one-time read verify the B2 copy');
         await raw.prepare("UPDATE media_locations SET state = 'pending', verified_at = NULL WHERE object_id = ?").run(o2);
         console.log('✅ readiness: an offloaded VOD becomes playable once its copy is verified');
 

@@ -14,6 +14,7 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const { execFileSync } = require('child_process');
+const receipts = require('./helpers/fake-store-receipts');
 
 const have = (bin) => { try { execFileSync(bin, ['-version'], { stdio: 'ignore' }); return true; } catch { return false; } };
 if (!have('ffmpeg') || !have('ffprobe')) { console.log('vod layout first: skipped (needs ffmpeg and ffprobe)'); process.exit(0); }
@@ -41,7 +42,7 @@ const s3 = http.createServer((req, res) => {
         const obj = store.get(key);
         if (req.method === 'HEAD' || req.method === 'GET') {
             if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
-            res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/mp4' });
+            res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/mp4', ...(req.method === 'HEAD' ? receipts.headers(obj) : {}) });
             return res.end(req.method === 'GET' ? obj : undefined);
         }
         if (req.method === 'PUT') {
@@ -56,7 +57,7 @@ const s3 = http.createServer((req, res) => {
                 }
                 body = Buffer.concat(out);
             }
-            store.set(key, body);
+            store.set(key, receipts.notePut(req, body));
             res.writeHead(200, { ETag: '"e"' });
             return res.end();
         }
@@ -64,6 +65,9 @@ const s3 = http.createServer((req, res) => {
         res.writeHead(405); res.end();
     });
 });
+
+// B2 uploads go through B2's native API: here into the fake B2 bucket.
+receipts.fakeB2Native((key, body) => { bucket.set(key, body); });
 
 (async () => {
     await new Promise((r) => s3.listen(0, '127.0.0.1', r));

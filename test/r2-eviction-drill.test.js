@@ -10,6 +10,7 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
+const receipts = require('./helpers/fake-store-receipts');
 (async () => {
     // In this process: the test database is here (PGlite), and the fake S3 answers while the script awaits it.
     const { runScript } = require('./helpers/run-script');
@@ -53,20 +54,26 @@ const crypto = require('crypto');
                     res.writeHead(206, { 'Content-Length': end - start + 1, 'Content-Range': `bytes ${start}-${end}/${obj.length}`, ETag: '"e"' });
                     return res.end(obj.subarray(start, end + 1));
                 }
-                res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/webm' });
+                res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/webm', ...(req.method === 'HEAD' ? receipts.headers(obj) : {}) });
                 return res.end(req.method === 'GET' ? obj : undefined);
             }
             if (req.method === 'PUT') {
                 if (refusePutTo === bucket) { res.writeHead(500, { 'Content-Type': 'application/xml' }); return res.end('<Error><Code>InternalError</Code></Error>'); }
                 let body = Buffer.concat(chunks);
                 if (req.headers['x-amz-decoded-content-length'] || /aws-chunked/.test(req.headers['content-encoding'] || '')) body = decodeAwsChunked(body);
-                store.set(key, body);
+                store.set(key, receipts.notePut(req, body));
                 res.writeHead(200, { ETag: '"e"' });
                 return res.end();
             }
             if (req.method === 'DELETE') { store.delete(key); res.writeHead(204); return res.end(); }
             res.writeHead(405); res.end();
         });
+    });
+
+    // B2 uploads go through B2's native API: here into the fake B2 bucket, refused like a PUT.
+    receipts.fakeB2Native((key, body) => {
+        if (refusePutTo === 'b2-bucket') throw new Error('B2 file upload returned HTTP 500');
+        buckets['b2-bucket'].set(key, body);
     });
 
     (async () => {
@@ -106,8 +113,9 @@ const crypto = require('crypto');
             const key = `vods/drill-${id}.webm`;
             await conn.prepare(`INSERT INTO vods (id, app_id, user_id, title, file_path, file_size, is_public, visibility, duration_seconds, storage_provider, storage_key) OVERRIDING SYSTEM VALUE
                           VALUES (?, 'live', 5, 'Drill', ?, ?, ?, ?, 60, ?, ?) RETURNING id`).run(id, `/gone/drill-${id}.webm`, size, visibility === 'private' ? 0 : 1, visibility, provider, key);
-            buckets['b2-bucket'].set(key, bytes);
-            if (provider === 'r2') buckets['r2-bucket'].set(key, bytes);
+            // Copies as the current code leaves them: each store holds its SHA-256 receipt for the bytes.
+            buckets['b2-bucket'].set(key, receipts.stored('b2', bytes));
+            if (provider === 'r2') buckets['r2-bucket'].set(key, receipts.stored('r2', bytes));
             await model.sync('vod', id);
             return key;
         };

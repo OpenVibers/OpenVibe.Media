@@ -13,6 +13,7 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
+const receipts = require('./helpers/fake-store-receipts');
 const { execFileSync } = require('child_process');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-offload-headroom-'));
@@ -46,13 +47,13 @@ const s3 = http.createServer((req, res) => {
         const obj = store.get(key);
         if (req.method === 'HEAD' || req.method === 'GET') {
             if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
-            res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/webm' });
+            res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/webm', ...(req.method === 'HEAD' ? receipts.headers(obj) : {}) });
             return res.end(req.method === 'GET' ? obj : undefined);
         }
         if (req.method === 'PUT') {
             let body = Buffer.concat(chunks);
             if (req.headers['x-amz-decoded-content-length'] || /aws-chunked/.test(req.headers['content-encoding'] || '')) body = decodeAwsChunked(body);
-            store.set(key, body);
+            store.set(key, receipts.notePut(req, body));
             if (onPut) onPut(bucket, key);
             res.writeHead(200, { ETag: '"e"' });
             return res.end();
@@ -64,6 +65,9 @@ const s3 = http.createServer((req, res) => {
 
 const host = (batch, storage, reasons = []) => async () => ({ code: batch === 'run' ? 0 : 1, stdout: JSON.stringify({ ok: true,
     decision: { batch: { action: batch, reasons }, interactive: { action: 'serve' }, storage: { action: storage } } }) });
+
+// B2 uploads go through B2's native API: here into the fake B2 bucket, seen by onPut like a PUT.
+receipts.fakeB2Native((key, body) => { buckets['b2-bucket'].set(key, body); if (onPut) onPut('b2-bucket', key); });
 
 (async () => {
     await new Promise((r) => s3.listen(0, '127.0.0.1', r));

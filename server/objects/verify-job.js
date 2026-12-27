@@ -151,7 +151,9 @@ async function verifyObject(obj, opts) {
             } catch (err) { r.note = `unverifiable: legacy audit failed: ${err.message}`; }
         }
         if (receipt === 'unknown') {
-            // No verdict: the last one stands, and nothing is repaired on it (the copy may be fine).
+            // No verdict: the last one stands, and nothing is repaired on it (the copy may be fine). The size the
+            // store holds is recorded all the same, as reconcile-objects.js --verify does.
+            await model.setLocationSize(loc, Number(h.size));
             r.note ||= `unverifiable: ${loc.provider.toUpperCase()} HEAD has no checked SHA-256`;
             r.unverifiable = true;
             markStale(r, loc);
