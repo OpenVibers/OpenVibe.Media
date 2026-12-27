@@ -9,7 +9,9 @@
  *   - two reads at once send one document;
  *   - a transcript Search holds that stops being public is tombstoned: on its next read (link-only answer or 404),
  *     after an object visibility change (events.recordObjectChanges), by the sweep; a failed recheck is never gone;
- *   - a visibility change committed while a send was open is caught after that send commits.
+ *   - a visibility change committed while a send was open is caught after that send commits;
+ *   - a read that began before a correction and finishes after it leaves the corrected revision in Search;
+ *   - made private while the read's indexing waited: the read answers 404 without the words (and tombstones).
  *
  *   node test/transcript-index.test.js   (loads test/helpers/pg-preload.mjs itself)
  */
@@ -70,19 +72,33 @@ const express = require('express');
 
     let words = 'The tide is coming in.';
     let down = false;
+    // One source read can be held after it took its words (a slow upstream): { enter, wait }.
+    let gate = null;
     const service = createTranscriptService({
         fetchTranscripts: async (appId, ids) => {
             if (down) throw unavailable();
+            const took = words;
+            if (gate) { const g = gate; gate = null; g.enter(); await g.wait; }
             const out = {};
-            for (const id of ids) out[id] = { segments: [{ start: 1, end: 3, text: `${words} (${id})` }], events: [] };
+            for (const id of ids) out[id] = { segments: [{ start: 1, end: 3, text: `${took} (${id})` }], events: [] };
             return out;
         },
     });
+    // The routes' service is the real one; afterGet runs once right after a read's service.get answered (the owner
+    // changing the share while that read's indexing waits).
+    let afterGet = null;
+    const routeService = { ...service, get: async (...args) => {
+        const out = await service.get(...args);
+        if (afterGet) { const f = afterGet; afterGet = null; await f(); }
+        return out;
+    } };
+    const anon = { type: 'anonymous' };
+    const currentOf = (id) => () => service.get(id, anon);
     assert.equal(await events.initWriter() != null, true, 'the outbox writes rows in this test');
 
     let actor = { type: 'anonymous' };
     const app = express();
-    app.use(createRoutes({ service, authenticate: async () => actor, enabled: true }));
+    app.use(createRoutes({ service: routeService, authenticate: async () => actor, enabled: true }));
     const server = http.createServer(app).listen(0);
     if (!server.listening) await new Promise((r) => server.once('listening', r));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -91,6 +107,9 @@ const express = require('express');
         .map((r) => (typeof r.envelope === 'string' ? JSON.parse(r.envelope) : r.envelope))
         .filter((e) => /^media\.index_document\./.test(e.event_type) && e.subject && e.subject.id === id)
         .map((e) => [e.event_type.replace('media.index_document.', ''), e.payload.revision]);
+    const lastPayload = async (id) => (await raw.prepare('SELECT envelope FROM event_outbox ORDER BY id').all())
+        .map((r) => (typeof r.envelope === 'string' ? JSON.parse(r.envelope) : r.envelope))
+        .filter((e) => e.event_type === 'media.index_document.upserted' && e.subject && e.subject.id === id).pop().payload;
     const push = async (id) => (await raw.prepare('SELECT hash, revision, deleted FROM transcript_index_pushes WHERE object_id = ?').get(id)) || null;
     // A visibility change the way Media makes one: the row (and its share), then the object projection and the
     // staged media.object.* events in one transaction.
@@ -144,7 +163,7 @@ const express = require('express');
         const lateDoc = await service.get(lateObj, { type: 'anonymous' });
         assert.equal(lateDoc.audience, 'public');
         await setVisibility(late, 'unlisted');
-        const r4 = await indexTranscript({ objectId: lateObj, doc: lateDoc, actor: { type: 'anonymous' }, recheck: () => service.indexAudience(lateObj) });
+        const r4 = await indexTranscript({ objectId: lateObj, doc: lateDoc, actor: { type: 'anonymous' }, recheck: () => service.indexAudience(lateObj), current: currentOf(lateObj) });
         assert.deepStrictEqual([r4.indexed, r4.reason], [false, 'not_public']);
         assert.deepStrictEqual(await sent(lateObj), []);
         assert.equal(await push(lateObj), null, 'nothing written, no placeholder left');
@@ -159,7 +178,7 @@ const express = require('express');
         const sameObj = await objOf('vod', same);
         const sameDoc = await service.get(sameObj, { type: 'anonymous' });
         const both = await Promise.all([1, 2].map(() => indexTranscript({ objectId: sameObj, doc: sameDoc, actor: { type: 'anonymous' },
-            recheck: () => service.indexAudience(sameObj) })));
+            recheck: () => service.indexAudience(sameObj), current: currentOf(sameObj) })));
         assert.deepStrictEqual(both.map((r) => r.reason).sort(), ['sent', 'unchanged']);
         assert.deepStrictEqual(await sent(sameObj), [['upserted', 1]], 'two sends at once: one document, one revision');
 
@@ -212,24 +231,95 @@ const express = require('express');
         const racing2 = await mk('Changed during the send', 'public');
         const racing2Obj = await objOf('vod', racing2);
         const racing2Doc = await service.get(racing2Obj, { type: 'anonymous' });
-        let asked2 = 0;
         const r8c = await indexTranscript({
             objectId: racing2Obj, doc: racing2Doc, actor: { type: 'anonymous' },
-            recheck: async () => {
-                asked2++;
-                if (asked2 === 1) {
-                    await db.run('UPDATE vods SET visibility = ? WHERE id = ?', ['unlisted', racing2]);
-                    indexing.schedule();
-                    return 'public';                                         // answered before the change was seen
-                }
-                return await service.indexAudience(racing2Obj);
+            recheck: () => service.indexAudience(racing2Obj),
+            current: async () => {
+                const fresh = await service.get(racing2Obj, anon);       // read before the change was seen
+                await db.run('UPDATE vods SET visibility = ? WHERE id = ?', ['unlisted', racing2]);
+                indexing.schedule();
+                return fresh;
             },
         });
         assert.equal(r8c.retracted, true, 'a send overtaken by a visibility change is tombstoned after it commits');
+        assert.notEqual(r8c.denied, true, 'link-only is not a refusal');
         assert.deepStrictEqual(await sent(racing2Obj), [['upserted', 1], ['deleted', 2]]);
+
+        // 9. Late and older: a read takes the old words, a correction is read and sent as revision 1, then the slow
+        // read finishes. Its words are not sent as revision 2: Search keeps the corrected text.
+        const corrected = await mk('Corrected during a slow read', 'public');
+        const correctedObj = await objOf('vod', corrected);
+        words = 'The tide is cmoing in.';
+        let entered, release;
+        const entering = new Promise((r) => { entered = r; });
+        gate = { enter: entered, wait: new Promise((r) => { release = r; }) };
+        const slow = fetch(`${base}/v1/transcripts/${correctedObj}`).then(async (r) => [r.status, await r.text()]);
+        await entering;
+        words = 'The tide is coming in, corrected.';
+        assert.equal(await read(correctedObj), 200);
+        assert.deepStrictEqual(await sent(correctedObj), [['upserted', 1]]);
+        release();
+        const [slowStatus, slowBody] = await slow;
+        assert.equal(slowStatus, 200, 'the slow reader still gets its answer');
+        assert.match(slowBody, /cmoing/);
+        assert.deepStrictEqual(await sent(correctedObj), [['upserted', 1]], 'a late older read leaves the corrected revision intact');
+        assert.match((await lastPayload(correctedObj)).body, /coming in, corrected/);
+        assert.doesNotMatch((await lastPayload(correctedObj)).body, /cmoing/);
+        assert.equal(Number((await push(correctedObj)).revision), 1);
+        // The words read under the lock are refused (404) while the share still says public: nothing sent, not denied.
+        const moved = await mk('Plan moved under the fresh read', 'public');
+        const movedObj = await objOf('vod', moved);
+        const movedDoc = await service.get(movedObj, anon);
+        const r9 = await indexTranscript({ objectId: movedObj, doc: movedDoc, actor: anon, recheck: () => service.indexAudience(movedObj),
+            current: async () => { throw Object.assign(new Error('gone'), { status: 404 }); } });
+        assert.deepStrictEqual([r9.indexed, r9.reason, r9.denied], [false, 'changed', undefined]);
+        assert.deepStrictEqual(await sent(movedObj), []);
+        // A source failure under the lock sends nothing and is never a refusal.
+        await assert.rejects(indexTranscript({ objectId: movedObj, doc: movedDoc, actor: anon, recheck: () => service.indexAudience(movedObj),
+            current: async () => { throw unavailable(); } }), (err) => err.status === 503 && !err.denied);
+        assert.deepStrictEqual(await sent(movedObj), []);
+
+        // 10. Made private while the read's indexing waited: the anonymous reader gets 404 without the words.
+        words = 'Words only the owner may read now.';
+        const hidden = await mk('Made private during indexing', 'public');
+        const hiddenObj = await objOf('vod', hidden);
+        assert.equal(await read(hiddenObj), 200);
+        assert.deepStrictEqual(await sent(hiddenObj), [['upserted', 1]]);
+        afterGet = () => setVisibility(hidden, 'private');
+        const late404 = await fetch(`${base}/v1/transcripts/${hiddenObj}.vtt`);
+        const late404Body = await late404.text();
+        assert.equal(late404.status, 404, 'a refusal confirmed while indexing waited is a 404');
+        assert.doesNotMatch(late404Body, /owner may read/, 'no transcript text');
+        assert.equal(late404.headers.get('access-control-allow-origin'), null, 'the same answer as a missing transcript');
+        assert.deepStrictEqual(await sent(hiddenObj), [['upserted', 1], ['deleted', 2]], 'and Search\'s copy is tombstoned');
+        // Never indexed before: still 404, nothing sent, no push row.
+        const first = await mk('Private before its first send', 'public');
+        const firstObj = await objOf('vod', first);
+        afterGet = () => setVisibility(first, 'private');
+        const first404 = await fetch(`${base}/v1/transcripts/${firstObj}`);
+        assert.equal(first404.status, 404);
+        assert.doesNotMatch(await first404.text(), /owner may read/);
+        assert.deepStrictEqual(await sent(firstObj), []);
+        assert.equal(await push(firstObj), null);
+        // Read as link-only, made private while the held document's retraction waited: 404 and tombstoned.
+        const linked = await mk('Link-only, then private', 'public');
+        const linkedObj = await objOf('vod', linked);
+        assert.equal(await read(linkedObj), 200);
+        await setVisibility(linked, 'unlisted');
+        afterGet = () => setVisibility(linked, 'private');
+        const linked404 = await fetch(`${base}/v1/transcripts/${linkedObj}?format=srt`);
+        assert.equal(linked404.status, 404);
+        assert.doesNotMatch(await linked404.text(), /owner may read/);
+        assert.deepStrictEqual(await sent(linkedObj), [['upserted', 1], ['deleted', 2]]);
+        // Still public after the read: the words are answered (a denial is only a confirmed refusal).
+        const kept = await mk('Stays public', 'public');
+        const keptObj = await objOf('vod', kept);
+        afterGet = async () => {};
+        assert.equal(await read(keptObj), 200);
+        assert.deepStrictEqual(await sent(keptObj), [['upserted', 1]]);
     } finally {
         await new Promise((r) => server.close(r));
         events._reset();
     }
-    console.log('transcript index: public only (link-only never sent, also via a clip source or a link share), rechecked under the row lock, one document for reads at once, tombstoned on a link-only read, a 404, a visibility change and the sweep; a failed recheck is never gone');
+    console.log('transcript index: public only (link-only never sent, also via a clip source or a link share), rechecked under the row lock, one document for reads at once, tombstoned on a link-only read, a 404, a visibility change and the sweep; a failed recheck is never gone; a late older read never overwrites a correction; a late refusal is a 404');
 })().catch((e) => { console.error(e.stack || e); process.exit(1); });

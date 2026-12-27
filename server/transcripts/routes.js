@@ -163,6 +163,9 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
     }
     // The current anonymous decision for one transcript (service.indexAudience), asked again right before each send.
     const recheckFor = (objectId) => (typeof service.indexAudience === 'function' ? () => service.indexAudience(objectId) : null);
+    // The words an anonymous reader gets now, read again under the push row's lock when they differ from what Search
+    // holds (a read that began before a correction must not send the older words as a newer revision).
+    const currentFor = (objectId) => () => service.get(objectId, { type: 'anonymous' }, { authorization: null, viewer: null });
     router.get('/:objectId', (req, res, next) => {
         let anonymousRead = null;
         Promise.resolve().then(async () => {
@@ -179,11 +182,21 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
                 res.set('Access-Control-Allow-Origin', '*');
                 // Durable transcript indexing (item 169): an anonymous read of a transcript shared with Everyone
                 // (doc.audience, every part) goes to Search through media.index_document; a link-only one never does
-                // and one Search held is tombstoned. Rechecked under the push row's lock. Never breaks the read.
+                // and one Search held is tombstoned. Rechecked under the push row's lock. Never breaks the read, but a
+                // refusal that recheck confirmed (made private, people, hidden or deleted while it waited) is answered
+                // like a missing transcript: the words captured before it are not sent.
+                let denied = false;
                 try {
                     const indexer = indexTranscript || require('./index-document').indexTranscript;
-                    if (typeof indexer === 'function') await indexer({ objectId, doc, actor, recheck: recheckFor(objectId), now: Date.now() });
-                } catch { /* the transcript read still answers */ }
+                    if (typeof indexer === 'function') {
+                        const out = await indexer({ objectId, doc, actor, recheck: recheckFor(objectId), current: currentFor(objectId), now: Date.now() });
+                        denied = !!(out && out.denied);
+                    }
+                } catch (err) { denied = !!(err && err.denied); /* otherwise the transcript read still answers */ }
+                if (denied) {
+                    res.removeHeader('Access-Control-Allow-Origin');   // the same answer as a missing transcript
+                    return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Transcript not found' });
+                }
             }
             if (asked === 'vtt') return res.type('text/vtt; charset=utf-8').set('X-Content-Type-Options', 'nosniff').send(formatVtt(doc));
             if (asked === 'srt') return res.type('application/x-subrip; charset=utf-8').set('X-Content-Type-Options', 'nosniff').send(formatSrt(doc));

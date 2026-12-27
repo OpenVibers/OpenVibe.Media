@@ -12,6 +12,10 @@
  * object. Each send locks that row, asks the transcript service again (service.indexAudience: the current
  * anonymous decision, no words read) and only then computes the next revision and queues the event in the same
  * transaction: two reads at once send one document, and a share change between the read and the write is seen.
+ * Words that differ from what Search holds are never taken from the read itself: they are read again under the
+ * lock (current(), an anonymous service.get), so a read that started before a correction and finishes after it
+ * cannot send the superseded words as a newer revision. A recheck that finds the transcript refused to anonymous
+ * readers ('none') marks the result denied: the HTTP read then answers 404 instead of the words it captured.
  * Failures are the caller's to swallow: indexing must never break a transcript read; a failed recheck sends nothing.
  */
 const crypto = require('node:crypto');
@@ -83,12 +87,13 @@ async function withPushRow(d, objectId, now, fn) {
             if (!step.write) throw ROLLBACK;
             const [type, subject, payload] = step.write.event;
             const env = await step.events.recordIndexDocument(type, subject, payload);
-            if (!env) { result = { indexed: false, reason: 'not_recorded' }; throw ROLLBACK; }
+            if (!env) { result = { indexed: false, reason: 'not_recorded', ...(result && result.denied ? { denied: true } : {}) }; throw ROLLBACK; }
             await d.prepare('UPDATE transcript_index_pushes SET hash = ?, revision = ?, deleted = ?, pushed_at = ? WHERE object_id = ?')
                 .run(step.write.hash, step.write.revision, step.write.deleted ? 1 : 0, new Date(now).toISOString(), objectId);
         });
     } catch (err) {
-        if (err !== ROLLBACK) throw err;
+        // A refusal confirmed before the write failed is still a refusal: the caller must not answer the words.
+        if (err !== ROLLBACK) { if (result && result.denied && err && typeof err === 'object') err.denied = true; throw err; }
     }
     return result;
 }
@@ -113,14 +118,27 @@ function tombstone(objectId, prev, outboxEvents, reason) {
 }
 
 /**
+ * The step for a transcript the recheck found not public (audience 'none' | 'link' | 'people' | 'private'): the
+ * tombstone when Search holds it, else nothing; 'none' (refused to anonymous readers now) marks it denied.
+ */
+function notPublic(objectId, prev, outboxEvents, audience, reason) {
+    const step = tombstone(objectId, prev, outboxEvents, reason) || { result: { indexed: false, reason } };
+    if (audience === 'none') step.result = { ...step.result, denied: true };
+    return step;
+}
+
+const hashOf = (built) => crypto.createHash('sha256').update(JSON.stringify({ ...built, updated_at: null })).digest('hex').slice(0, 32);
+
+/**
  * Send the public transcript document when anonymous access proved it shared with Everyone and its words changed;
  * a transcript read anonymously through its link only (or no longer public when rechecked) is not sent, and a
  * document Search already holds for it is tombstoned. recheck() → the service's current indexAudience(objectId);
- * without one nothing is sent.
- * → { indexed, reason?, revision?, hash?, retracted? }
+ * current() → the transcript as an anonymous reader gets it now (service.get), read under the lock whenever the
+ * read's words differ from what Search holds; without both nothing is sent.
+ * → { indexed, reason?, revision?, hash?, retracted?, denied? } (denied: anonymous readers are refused now)
  */
 async function indexTranscript({
-    objectId, doc, actor = null, recheck = null, now = Date.now(), publicUrl = null,
+    objectId, doc, actor = null, recheck = null, current = null, now = Date.now(), publicUrl = null,
     db = null, events = null,
 } = {}) {
     if (!OBJECT_ID.test(String(objectId || ''))) return { indexed: false, reason: 'invalid_object' };
@@ -128,19 +146,39 @@ async function indexTranscript({
     if (!doc || doc.audience !== 'public') {
         return await retractTranscript({ objectId, recheck, now, db, events, reason: 'not_public' });
     }
-    if (typeof recheck !== 'function') return { indexed: false, reason: 'not_rechecked' };
+    if (typeof recheck !== 'function' || typeof current !== 'function') return { indexed: false, reason: 'not_rechecked' };
     const { database, outboxEvents } = deps(db, events);
     const config = require('../config');
-    const built = transcriptDocument(objectId, doc, { publicUrl: publicUrl || config.publicUrl, now });
-    if (!built) return { indexed: false, reason: 'empty' };
+    const base = publicUrl || config.publicUrl;
+    const read = transcriptDocument(objectId, doc, { publicUrl: base, now });
+    if (!read) return { indexed: false, reason: 'empty' };
     if (!await outboxOn(outboxEvents)) return { indexed: false, reason: 'disabled' };
-    const hash = crypto.createHash('sha256').update(JSON.stringify({ ...built, updated_at: null })).digest('hex').slice(0, 32);
+    const readHash = hashOf(read);
     const d = database.getDb();
     const generation = state.generation;
     const out = await withPushRow(d, objectId, now, async (prev) => {
         // Changed while it waited: the share may have become link-only, people or private since the read.
         const audience = await recheck();
-        if (audience !== 'public') return tombstone(objectId, prev, outboxEvents, 'not_public') || { result: { indexed: false, reason: 'not_public' } };
+        if (audience !== 'public') return notPublic(objectId, prev, outboxEvents, audience, 'not_public');
+        if (prev && !prev.deleted && prev.hash === readHash) return { result: { indexed: false, reason: 'unchanged' } };
+        // The read's words are not what Search holds: they may be older than a correction another read already sent
+        // (this read started first and finished last). Send only the words an anonymous reader gets now, read while
+        // this row is held, so revisions follow the order the words were read in.
+        let fresh;
+        try {
+            fresh = await current();
+        } catch (err) {
+            if (!err || err.status !== 404) throw err;
+            // Refused while it waited, or the source plan moved under that read: only a confirmed refusal is gone.
+            const again = await recheck();
+            if (again === 'public') return { result: { indexed: false, reason: 'changed' } };
+            return notPublic(objectId, prev, outboxEvents, again, 'not_public');
+        }
+        if (!fresh || fresh.audience == null) return { result: { indexed: false, reason: 'not_rechecked' } };
+        if (fresh.audience !== 'public') return notPublic(objectId, prev, outboxEvents, fresh.audience, 'not_public');
+        const built = transcriptDocument(objectId, fresh, { publicUrl: base, now });
+        if (!built) return { result: { indexed: false, reason: 'empty' } };
+        const hash = hashOf(built);
         if (prev && !prev.deleted && prev.hash === hash) return { result: { indexed: false, reason: 'unchanged' } };
         const revision = (prev ? prev.revision : 0) + 1;
         const document = { ...built, revision };
@@ -157,7 +195,8 @@ async function indexTranscript({
     // this object is asked once more now that it is committed.
     if (out && out.indexed && state.generation !== generation) {
         const again = await retractTranscript({ objectId, recheck, now, db, events, reason: 'not_public' });
-        if (again && again.retracted) return { ...out, retracted: true, retractedRevision: again.revision };
+        if (again && again.retracted) return { ...out, retracted: true, retractedRevision: again.revision, ...(again.denied ? { denied: true } : {}) };
+        if (again && again.denied) return { ...out, denied: true };
     }
     return out;
 }
@@ -178,7 +217,7 @@ async function retractTranscript({ objectId, recheck = null, now = Date.now(), d
     return await withPushRow(d, objectId, now, async (prev) => {
         const audience = await recheck();
         if (audience === 'public') return { result: { indexed: false, reason: 'still_public' } };
-        return tombstone(objectId, prev, outboxEvents, reason) || { result: { indexed: false, reason } };
+        return notPublic(objectId, prev, outboxEvents, audience, reason);
     });
 }
 

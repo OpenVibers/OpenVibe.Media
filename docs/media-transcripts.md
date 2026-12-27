@@ -70,6 +70,12 @@ share row (else its column), every source part's row and object, and a clip's re
 answers anonymous readers that have the link but is never sent; `people`, private, hidden, sandbox and deleted
 ones are refused before that. Right before each send, under the push row's lock, Media asks again
 (`service.indexAudience`, the current anonymous decision without reading words); a failed recheck sends nothing.
+When the read's words differ from what Search holds, the words sent are read again under that lock as an
+anonymous reader gets them now (`service.get`): a read that began before a correction and finished after it
+cannot send the superseded words as a newer revision. If that recheck finds the transcript refused to anonymous
+readers (made private, people, hidden or deleted while the read's indexing waited), the read answers 404 without
+the words it captured, the same as a missing transcript, and a document Search held is tombstoned. A source or
+access check that fails under the lock sends nothing and is not a refusal: the read still answers.
 
 A transcript Search holds that stops being public (made link-only, people or private, hidden, deleted, a
 source withdrawn) gets a `media.index_document.deleted` tombstone (`{ type: "transcript", id, revision }`):
