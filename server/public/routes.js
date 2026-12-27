@@ -334,20 +334,26 @@ async function serveMediaRecord(kind, record, req, res) {
         const router = require('../placement/router');
         // The shield could not fetch this read (nginx handed it back): another copy, and no shield for this one.
         const shieldFailed = require('../placement/shield').failedOf(req);
-        const plan = await vodStorage.resolvePlayback(record, { session: router.sessionFor(req, `${kind}:${record.id}`), exclude: shieldFailed ? [shieldFailed] : [] });
+        let plan = await vodStorage.resolvePlayback(record, { session: router.sessionFor(req, `${kind}:${record.id}`), exclude: shieldFailed ? [shieldFailed] : [] });
+        const shield = require('../placement/shield');
+        if (plan?.kind === 'redirect' && plan.provider === 'b2') {
+            const crawlerShare = require('../placement/crawler-share');
+            const initialEdge = shield.enabled('b2') && shieldFailed !== 'b2' && visibility !== 'private' && !record.is_recording && shield.toEdge(req, 'b2');
+            const share = await crawlerShare.take(req, { provider: 'b2', size: record.file_size, count: !initialEdge });
+            if (!share.ok) {
+                const alternate = await vodStorage.resolvePlayback(record, { exclude: ['b2'], purpose: 'playback' });
+                if (alternate?.kind === 'file') plan = alternate;
+                else if (alternate?.kind === 'redirect' && alternate.provider !== 'b2') plan = alternate;
+                else return crawlerShare.refuse(res, share, `/v/${record.id}/transcript.json`);
+            }
+        }
         const key = plan?.kind === 'redirect' ? (plan.key || vodStorage.keyForVod(record)) : null;
         const asFile = key && downloadDisposition(req, kind, record, path.extname(key) || path.extname(record.file_path || ''));
         // The origin shield (placement/shield.js): a public copy on a shielded provider is served by nginx through
         // its slice cache with a long internal presign (only on the DNS-only edge host), a download too (nginx keeps
         // this answer's Content-Disposition); everything else keeps the short-lived 302.
-        const shield = require('../placement/shield');
         const shieldable = plan?.kind === 'redirect' && shield.enabled(plan.provider) && plan.provider !== shieldFailed && visibility !== 'private' && !record.is_recording;
         const edge = shieldable && shield.toEdge(req, plan.provider);
-        if (plan?.kind === 'redirect') {
-            const crawlerShare = require('../placement/crawler-share');
-            const share = crawlerShare.take(req, { provider: plan.provider, size: record.file_size, count: !edge });
-            if (!share.ok) return crawlerShare.refuse(res, share);
-        }
         if (plan?.kind === 'redirect') {
             const own = { 'Cache-Control': audience === 'people' ? 'private, no-store' : 'private, max-age=0', ...noindex };
             if (edge) { res.set(own); return res.redirect(302, edge); }

@@ -127,6 +127,9 @@ const DEFAULTS = {
     // against (server/placement/b2-reads.js). 0 = no cap known.
     b2DailyReadCapGb: 200,
     b2BackgroundShare: 0.4, // of total counted reads, not just background reads
+    b2CrawlerDailyGb: 3,
+    b2CrawlersDailyGb: 10,
+    b2CrawlerStopFraction: 0.6,
 };
 
 let sweepTimer = null;
