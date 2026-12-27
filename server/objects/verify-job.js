@@ -29,6 +29,7 @@ const db = require('../db/database');
 const config = require('../config');
 const copyReport = require('./copy-report');
 const model = require('./model');
+const legacyAudit = require('./legacy-audit');
 const { virtualSql, checksumContradicts } = require('./readiness');
 
 const MB = 1024 * 1024;
@@ -76,7 +77,7 @@ async function writeState(loc, state, size) {
  * Returns { status, good_providers, locations: [...], reuploads: [...] }.
  */
 async function verifyObject(obj, opts) {
-    const { head, upload, hashMaxBytes, repairCorrupt, budget } = opts;
+    const { head, upload, read, hashMaxBytes, repairCorrupt, budget } = opts;
     const expected = Number(obj.size_bytes) || 0;
     const locs = await db.all('SELECT * FROM media_locations WHERE object_id = ? ORDER BY id', [obj.id]);
     const results = [];
@@ -125,10 +126,16 @@ async function verifyObject(obj, opts) {
         let state = expected && Number(h.size) !== expected ? 'corrupt' : 'present';
         if (state === 'corrupt') r.note = `size ${h.size} ≠ expected ${expected}`;
         // The same receipt rule as reconcile-objects.js --verify.
-        const receipt = state === 'present' ? require('./reconcile').providerChecksumVerdict(loc, h) : null;
+        let receipt = state === 'present' ? require('./reconcile').providerChecksumVerdict(loc, h) : null;
+        if (receipt === 'unknown' && !loc.provider_checksum) {
+            try {
+                const migrated = await legacyAudit.check(loc, obj, h, { head, read });
+                if (migrated) { state = migrated.state; r.note = migrated.note; receipt = 'match'; }
+            } catch (err) { r.note = `unverifiable: legacy audit failed: ${err.message}`; }
+        }
         if (receipt === 'unknown') {
             // No verdict: the last one stands, and nothing is repaired on it (the copy may be fine).
-            r.note = `unverifiable: ${loc.provider.toUpperCase()} HEAD has no SHA-256`;
+            r.note ||= `unverifiable: ${loc.provider.toUpperCase()} HEAD has no checked SHA-256`;
             r.unverifiable = true;
             markStale(r, loc);
             continue;
@@ -185,7 +192,7 @@ async function verifyObject(obj, opts) {
                 }
                 await writeState(loc, 'present', size);
                 // The copy now holds the local bytes: record their checksum (or none when unknown), never the old one.
-                await db.run('UPDATE media_locations SET checksum = ?, provider_checksum = ? WHERE id = ? AND key = ?',
+                await db.run('UPDATE media_locations SET checksum = ?, provider_checksum = ?, provider_etag = NULL WHERE id = ? AND key = ?',
                     [goodLocalSum, out?.providerChecksum || null, loc.id, loc.key]);
                 r.state = 'present'; r.size_bytes = size; r.note = `re-uploaded from ${goodLocal.key}`;
                 reuploads.push({ provider: loc.provider, key: loc.key, ok: true, size_bytes: size, from: goodLocal.key });
@@ -203,6 +210,7 @@ async function verifyObject(obj, opts) {
 
 /** One bounded run. Deps are injectable for tests: head(provider, key), upload(provider, key, file, mime, loc). */
 async function runOnce({ batch = config.verify.batch, head = defaultHead, upload = defaultUpload,
+    read = (provider, key) => require('../vod/vod-storage').sha256Object(provider, key),
     hashMaxBytes = config.verify.hashMaxMb * MB, maxReuploads = config.verify.maxReuploads, repairCorrupt = config.verify.repairCorrupt } = {}) {
     if (_busy) return { skipped: 'busy' };
     _busy = true;
@@ -212,14 +220,21 @@ async function runOnce({ batch = config.verify.batch, head = defaultHead, upload
     try {
         runId = (await db.run('INSERT INTO media_verify_runs (started_at) VALUES (?) RETURNING id', [summary.started_at])).lastInsertRowid;
         const n = Math.max(1, Number(batch) || 1);
+        const auditRoom = await legacyAudit.remaining();
         const objects = await db.all(`SELECT o.* FROM media_objects o LEFT JOIN media_verifications v ON v.object_id = o.id
                                 WHERE o.lifecycle_status = 'ready'
                                   AND NOT ${virtualSql('o')}
-                                ORDER BY (v.verified_at IS NOT NULL), v.verified_at, o.id LIMIT ?`, [n]);
+                                ORDER BY CASE WHEN EXISTS (SELECT 1 FROM media_locations l
+                                    WHERE l.object_id = o.id AND l.provider IN ('b2', 'r2') AND l.provider_checksum IS NULL
+                                      AND COALESCE(l.size_bytes, o.size_bytes) > 0
+                                      AND COALESCE(l.size_bytes, o.size_bytes) <= ?) THEN 0 ELSE 1 END,
+                                    (SELECT MIN(l.created_at) FROM media_locations l WHERE l.object_id = o.id
+                                        AND l.provider IN ('b2', 'r2') AND l.provider_checksum IS NULL),
+                                    (v.verified_at IS NOT NULL), v.verified_at, o.id LIMIT ?`, [auditRoom, n]);
         const budget = { left: Math.max(0, Number(maxReuploads) || 0) };
         for (const obj of objects) {
             let res;
-            try { res = await verifyObject(obj, { head, upload, hashMaxBytes, repairCorrupt, budget }); }
+            try { res = await verifyObject(obj, { head, upload, read, hashMaxBytes, repairCorrupt, budget }); }
             catch (err) { res = { status: 'unverifiable', good_providers: [], locations: [], reuploads: [], error: err.message }; }
             summary.objects_checked++;
             summary.locations_checked += res.locations.length;

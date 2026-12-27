@@ -44,12 +44,25 @@ async function defaultHead(provider, key) {
 }
 
 /**
- * A remote copy that records its upload SHA-256 receipt is judged by it here and in scheduled
- * verification alike: null = no receipt recorded, 'unknown' = the
- * HEAD carried no SHA-256 (no verdict either way), 'match', or 'mismatch' (other bytes at the key: corrupt).
+ * A remote copy is judged here and in scheduled verification alike. A new upload
+ * uses its store SHA-256 receipt. A one-time audited legacy copy uses its saved
+ * object revision, with a store checksum as an additional check when available.
  */
 function providerChecksumVerdict(loc, h) {
-    if (!['b2', 'r2'].includes(loc.provider) || !loc.provider_checksum) return null;
+    if (!['b2', 'r2'].includes(loc.provider)) return null;
+    if (!loc.provider_checksum) return 'unknown';
+    // A legacy full read proves the bytes once; the same object revision is
+    // subsequently checked by HEAD. Its S3 checksum may be absent or composite.
+    if (loc.provider_etag) {
+        if (!h?.etag) return 'unknown';
+        if (h.etag !== loc.provider_etag) return 'mismatch';
+        const sha = String(loc.provider_checksum).toLowerCase();
+        if (loc.checksum && /^[a-f0-9]{64}$/i.test(loc.checksum) && loc.checksum.toLowerCase() !== sha) return 'mismatch';
+        if (loc.provider === 'b2' && h.metadataSha256 && h.metadataSha256.toLowerCase() !== sha) return 'mismatch';
+        if (loc.provider === 'r2' && /^[A-Za-z0-9+/]{43}=$/.test(h.checksumSha256 || '')
+            && Buffer.from(h.checksumSha256, 'base64').toString('hex') !== sha) return 'mismatch';
+        return 'match';
+    }
     const seen = loc.provider === 'b2' ? h?.metadataSha256 : h?.checksumSha256;
     if (!seen) return 'unknown';
     return seen === loc.provider_checksum ? 'match' : 'mismatch';
@@ -165,8 +178,9 @@ async function reconcile({ verify = false, hash = false, head = defaultHead, has
             issue('size_mismatch', { object_id: obj.id, provider: loc.provider, expected, actual: Number(h.size), legacy_ref: obj.legacy_ref });
         } else if (providerChecksumVerdict(loc, h) === 'mismatch') {
             state = 'corrupt';
-            issue('hash_mismatch', { object_id: obj.id, provider: loc.provider, expected: loc.provider_checksum,
-                actual: loc.provider === 'b2' ? h.metadataSha256 : h.checksumSha256, kind: `${loc.provider}_store_sha256` });
+            issue('hash_mismatch', { object_id: obj.id, provider: loc.provider, expected: loc.provider_etag || loc.provider_checksum,
+                actual: loc.provider_etag ? h.etag : loc.provider === 'b2' ? h.metadataSha256 : h.checksumSha256,
+                kind: loc.provider_etag ? `${loc.provider}_revision` : `${loc.provider}_store_sha256` });
         }
         effective.set(loc.id, state);
         await write(loc, state, Number(h.size));

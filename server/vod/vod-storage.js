@@ -271,7 +271,7 @@ async function _held(vod) { return await objects().isHeldRow(vod); }
 async function _moved(vodId, verified, write = null) { return await objects().afterTierMove(vodId, verified, write); }
 async function recordTierChecksum(vodId, provider, key, checksum) {
     if (!checksum) throw new Error(`${provider} checksum is unavailable`);
-    const saved = await db.run(`UPDATE media_locations SET provider_checksum = ? WHERE object_id =
+    const saved = await db.run(`UPDATE media_locations SET provider_checksum = ?, provider_etag = NULL WHERE object_id =
         (SELECT object_id FROM vods WHERE id = ?) AND provider = ? AND key = ?`,
     [checksum, vodId, provider, key]);
     if (saved.changes !== 1) throw new Error(`${provider} checksum could not be recorded`);
