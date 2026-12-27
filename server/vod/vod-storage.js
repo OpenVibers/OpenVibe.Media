@@ -269,11 +269,16 @@ const objects = () => require('../objects/model');
 const tools = () => require('./media-tools');
 async function _held(vod) { return await objects().isHeldRow(vod); }
 async function _moved(vodId, verified, write = null) { return await objects().afterTierMove(vodId, verified, write); }
-async function recordTierChecksum(vodId, provider, key, checksum) {
+/** Record a validated upload's receipt on the VOD's copy at `key`. An R2 receipt is written together with the
+ *  whole-file SHA-256 (`sha256`, the row's checksum) of the bytes it was checked against, so a multipart composite
+ *  stays bound to the B2 bytes it was matched with (r2HoldsB2Bytes) and never pairs with a B2 receipt recorded
+ *  by another move or repair. */
+async function recordTierChecksum(vodId, provider, key, checksum, sha256 = null) {
     if (!checksum) throw new Error(`${provider} checksum is unavailable`);
-    const saved = await db.run(`UPDATE media_locations SET provider_checksum = ? WHERE object_id =
+    if (provider === 'r2' && !sha256) throw new Error('r2 checksum has no whole-file SHA-256 to bind it to');
+    const saved = await db.run(`UPDATE media_locations SET provider_checksum = ?${provider === 'r2' ? ', checksum = ?' : ''} WHERE object_id =
         (SELECT object_id FROM vods WHERE id = ?) AND provider = ? AND key = ?`,
-    [checksum, vodId, provider, key]);
+    [checksum, ...(provider === 'r2' ? [sha256] : []), vodId, provider, key]);
     if (saved.changes !== 1) throw new Error(`${provider} checksum could not be recorded`);
 }
 // After a move removed the local copy (the row already names the remote one): the object's locations
@@ -359,12 +364,13 @@ function checkedR2Upload(upload, head, sha256, size) {
     return { size, sha256, providerChecksum: expected };
 }
 
-/** The receipts recorded for a VOD's B2 and R2 copies at `key` (by the last validated move), or nulls. */
+/** The receipts recorded for a VOD's B2 and R2 copies at `key`, or nulls: b2 (B2's SHA-256), r2 (R2's store
+ *  checksum) and r2Sha (the whole-file SHA-256 recorded with the R2 receipt: the bytes that receipt covers). */
 async function tierReceipts(vodId, key) {
-    const rows = await db.all(`SELECT provider, provider_checksum FROM media_locations WHERE object_id =
+    const rows = await db.all(`SELECT provider, provider_checksum, checksum FROM media_locations WHERE object_id =
         (SELECT object_id FROM vods WHERE id = ?) AND provider IN ('b2', 'r2') AND key = ?`, [vodId, key]);
-    const of = (p) => rows.find((r) => r.provider === p)?.provider_checksum || null;
-    return { b2: of('b2'), r2: of('r2') };
+    const row = (p) => rows.find((r) => r.provider === p) || {};
+    return { b2: row('b2').provider_checksum || null, r2: row('r2').provider_checksum || null, r2Sha: row('r2').checksum || null };
 }
 
 /**
@@ -372,12 +378,16 @@ async function tierReceipts(vodId, key) {
  * SHA-256 is the whole-file hash and compares directly. A multipart one is a composite of the part hashes
  * ("…-N", expectedR2Checksum) that no whole-file hash can be compared with: it proves the bytes only as the
  * receipt recorded by the validated upload that checked them against B2, while B2 still holds the bytes
- * recorded beside it. Pure: decides on HEADs and recorded receipts only.
+ * recorded beside it. The two receipts are recorded independently (a move, a promotion, a repair), so each
+ * matching its own HEAD proves nothing about the pair: the R2 receipt must also have been recorded for the
+ * very bytes the B2 receipt names (recorded.r2Sha, the whole-file SHA-256 written with it). Otherwise R2 may
+ * hold newer bytes than B2 and removing it would lose them. Pure: decides on HEADs and recorded receipts only.
  */
 function r2HoldsB2Bytes(r2Head, b2Head, recorded = {}) {
     if (!r2Head || !b2Head?.metadataSha256 || !r2Head.checksumSha256 || Number(r2Head.size) !== Number(b2Head.size)) return false;
     if (/-\d+$/.test(r2Head.checksumSha256)) {
-        return r2Head.checksumSha256 === recorded.r2 && b2Head.metadataSha256 === recorded.b2;
+        return !!recorded.r2 && r2Head.checksumSha256 === recorded.r2 && b2Head.metadataSha256 === recorded.b2
+            && recorded.r2Sha === recorded.b2;
     }
     return Buffer.from(r2Head.checksumSha256, 'base64').toString('hex') === b2Head.metadataSha256;
 }
@@ -1021,7 +1031,7 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
 
         await _moved(vodId, REMOTE_PROVIDERS, async () => await db.run("UPDATE vods SET storage_provider = 'r2', storage_key = ? WHERE id = ?", [key, vodId]));
         await recordTierChecksum(vodId, 'b2', key, b2Head.metadataSha256);
-        await recordTierChecksum(vodId, 'r2', key, r2Receipt);
+        await recordTierChecksum(vodId, 'r2', key, r2Receipt, b2Head.metadataSha256);
 
         // Popular VODs live in R2+B2; free the local copy
         let freed = 0;
