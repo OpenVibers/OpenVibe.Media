@@ -81,10 +81,37 @@ async function take(req, { provider, size, count = true, now = Date.now() } = {}
     });
 }
 
-function refuse(res, share, lightUrl) {
+/**
+ * The light version a refused crawler is pointed to, or null. It is the transcript of the recording itself, or of the
+ * recording a clip was cut from (`record.vod_id`: a clip's own id is not a VOD id), and only when that transcript is
+ * open to everyone: the VOD is not private, not a clips-only shell (the rule of dev-data.getVodTranscript), a clip's
+ * source is public by its column and by its share row, and the recording itself is read by its public or link audience.
+ * A failed lookup names no link; the refusal still says when to come back.
+ */
+async function lightUrl(kind, record, { audience, sharing } = {}) {
+    const vodId = Number(kind === 'vod' ? record && record.id : kind === 'clip' ? record && record.vod_id : null);
+    if (!Number.isSafeInteger(vodId) || vodId <= 0) return null;
+    try {
+        if (kind === 'vod' && !['public', 'link'].includes(audience)) return null;
+        const v = kind === 'vod' ? record : await db.get('SELECT id, visibility, is_public, clips_only FROM vods WHERE id = ?', [vodId]);
+        if (!v || Number(v.clips_only || 0)) return null;
+        const visibility = v.visibility || (Number(v.is_public) ? 'public' : 'private');
+        if (visibility === 'private' || (kind === 'clip' && visibility !== 'public')) return null;
+        if (kind === 'clip' && sharing) {
+            const share = await sharing.shareOf('vod', vodId);
+            if (share && share.audience !== 'public') return null;
+        }
+        return `/v/${vodId}/transcript.json`;
+    } catch (err) {
+        console.warn('[CrawlerShare] light version unavailable:', err.message);
+        return null;
+    }
+}
+
+function refuse(res, share, light) {
     res.set({ 'Retry-After': String(share.retryAfter), 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' });
     const at = new Date(Date.now() + share.retryAfter * 1000).toISOString();
-    return res.status(429).type('text/plain').send(`This B2 recording is available again at ${at}; its light version is at ${lightUrl}.\n`);
+    return res.status(429).type('text/plain').send(`This B2 recording is available again at ${at}${light ? `; its light version is at ${light}` : ''}.\n`);
 }
 
 /** Today's gigabytes per crawler, for the admin. */
@@ -95,4 +122,4 @@ async function snapshot(now = Date.now()) {
         crawlers: Object.fromEntries(rows.map((r) => [r.crawler, +(Number(r.bytes) / GB).toFixed(2)])) };
 }
 
-module.exports = { take, refuse, crawlerOf, askedBytes, snapshot, _reset() { queue = Promise.resolve(); } };
+module.exports = { take, refuse, lightUrl, crawlerOf, askedBytes, snapshot, _reset() { queue = Promise.resolve(); } };
