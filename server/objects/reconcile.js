@@ -43,6 +43,17 @@ async function defaultHead(provider, key) {
     return await vs.headObject(provider, key);
 }
 
+/**
+ * An R2 copy that records the store-validated SHA-256 of its upload is judged by it, here and in the
+ * scheduled verification alike: null = no rule applies (not R2, or no receipt recorded), 'unknown' = the
+ * HEAD carried no SHA-256 (no verdict either way), 'match', or 'mismatch' (other bytes at the key: corrupt).
+ */
+function r2ChecksumVerdict(loc, h) {
+    if (loc.provider !== 'r2' || !loc.provider_checksum) return null;
+    if (!h || !h.checksumSha256) return 'unknown';
+    return h.checksumSha256 === loc.provider_checksum ? 'match' : 'mismatch';
+}
+
 function sha256File(p) {
     return new Promise((resolve, reject) => {
         const h = crypto.createHash('sha256');
@@ -136,6 +147,10 @@ async function reconcile({ verify = false, hash = false, head = defaultHead, has
         let h;
         try { h = await head(loc.provider, loc.key, loc.bucket); } catch { h = undefined; report.counts.remote_unverifiable++; effective.set(loc.id, loc.state); continue; }
         if (h === undefined) { report.counts.remote_unverifiable++; effective.set(loc.id, loc.state); continue; }
+        if (h && !(sizeMatters && Number(h.size) !== expected) && r2ChecksumVerdict(loc, h) === 'unknown') {
+            // Same size, but no SHA-256 to hold against the recorded receipt: no verdict, the last one stands.
+            report.counts.remote_unverifiable++; effective.set(loc.id, loc.state); continue;
+        }
         report.counts.remote_checked++;
         if (!h) {
             effective.set(loc.id, 'missing');
@@ -147,6 +162,9 @@ async function reconcile({ verify = false, hash = false, head = defaultHead, has
         if (sizeMatters && Number(h.size) !== expected) {
             state = 'corrupt';
             issue('size_mismatch', { object_id: obj.id, provider: loc.provider, expected, actual: Number(h.size), legacy_ref: obj.legacy_ref });
+        } else if (r2ChecksumVerdict(loc, h) === 'mismatch') {
+            state = 'corrupt';
+            issue('hash_mismatch', { object_id: obj.id, provider: loc.provider, expected: loc.provider_checksum, actual: h.checksumSha256, kind: 'r2_store_sha256' });
         }
         effective.set(loc.id, state);
         await write(loc, state, Number(h.size));
@@ -224,4 +242,4 @@ function summarize(report) {
     return lines.join('\n');
 }
 
-module.exports = { reconcile, summarize, ISSUES, defaultHead };
+module.exports = { reconcile, summarize, ISSUES, defaultHead, r2ChecksumVerdict };
