@@ -48,9 +48,12 @@ async function defaultHead(provider, key) {
  * verification alike: null = no receipt recorded, 'unknown' = the
  * HEAD carried no SHA-256 (no verdict either way), 'match', or 'mismatch' (other bytes at the key: corrupt).
  */
+// Where each remote's HEAD (vod-storage headObject) names the SHA-256 its upload receipt is held to.
+const RECEIPT_FIELD = { b2: 'metadataSha256', r2: 'checksumSha256' };
 function providerChecksumVerdict(loc, h) {
-    if (!['b2', 'r2'].includes(loc.provider) || !loc.provider_checksum) return null;
-    const seen = loc.provider === 'b2' ? h?.metadataSha256 : h?.checksumSha256;
+    const field = RECEIPT_FIELD[loc.provider];
+    if (!field || !loc.provider_checksum) return null;
+    const seen = h?.[field];
     if (!seen) return 'unknown';
     return seen === loc.provider_checksum ? 'match' : 'mismatch';
 }
@@ -177,7 +180,7 @@ async function reconcile({ verify = false, hash = false, head = defaultHead, has
         } else if (providerChecksumVerdict(loc, h) === 'mismatch') {
             state = 'corrupt';
             found = ['hash_mismatch', { object_id: obj.id, provider: loc.provider, expected: loc.provider_checksum,
-                actual: loc.provider === 'b2' ? h.metadataSha256 : h.checksumSha256, kind: `${loc.provider}_store_sha256` }];
+                actual: h[RECEIPT_FIELD[loc.provider]], kind: `${loc.provider}_store_sha256` }];
         }
         if (!await writeRemote(loc, state, Number(h.size))) continue;
         if (found) issue(...found);

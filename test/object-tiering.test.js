@@ -340,7 +340,7 @@ const crypto = require('crypto');
         fault.corruptPut = null;
         assert.deepStrictEqual([m.ok, m.outcome], [false, 'failed']);
         assert.ok(/SHA-256|checksum/i.test(m.error), m.error);
-        assert.ok(buckets['r2-bucket'].has(`objects/live/${bad.id}`) && !await r2Row(bad.id), 'an R2 copy that does not verify is kept but never recorded');
+        assert.ok(!buckets['r2-bucket'].has(`objects/live/${bad.id}`) && !await r2Row(bad.id), 'an R2 copy that does not verify is removed and never recorded');
         assert.ok((await last(bad.id)).error);
         fault.refusePut = 'r2-bucket';
         const refusedPut = await addObject();
