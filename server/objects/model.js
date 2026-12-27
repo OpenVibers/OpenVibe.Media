@@ -229,6 +229,16 @@ async function setLocationState(locationId, { state, size_bytes, verified = true
                    updated_at = ov_now() WHERE id = ?`, [state, size_bytes ?? null, locationId]);
 }
 
+/** A verdict from a look at `loc` (a HEAD, a stat): written only while the row still names the key and the upload
+ *  receipt that were looked at. A copy that replaced it during the look (another key, or a new receipt at the same
+ *  key) keeps its own state; false when nothing was written. */
+async function setLocationVerdict(loc, { state, size_bytes }) {
+    const r = await db.run(`UPDATE media_locations SET state = ?, size_bytes = COALESCE(?, size_bytes), verified_at = ov_now(), updated_at = ov_now()
+                   WHERE id = ? AND key = ? AND provider_checksum IS NOT DISTINCT FROM ?`,
+    [state, size_bytes ?? null, loc.id, loc.key, loc.provider_checksum ?? null]);
+    return r.changes > 0;
+}
+
 /** This run hashed the bytes at `loc` to the object's sha256 `hash`, so the copy records it instead of the older
  *  checksum it carried (else it stays stale on record). Written only while the copy and the object still hold
  *  what was read: a picture turn or a move in between wins. */
@@ -940,7 +950,7 @@ module.exports = {
     mimeFor, parseJson, legacyRef, parseLegacyRef, thumbFileFromUrl,
     getObject, getObjectByLegacyRef, resolveObject, listLocations, listHolds, inheritedHolds, isHeld, isHeldBelow, isHeldRow, contentRevisionOf,
     avatarRef, avatarRefsForSubject, adoptAvatar, releaseAvatar,
-    createObject, updateObject, upsertLocation, setLocationState, recordCopyChecksum, setRelationship, setVariant, getVariant,
+    createObject, updateObject, upsertLocation, setLocationState, setLocationVerdict, recordCopyChecksum, setRelationship, setVariant, getVariant,
     vodProjection, clipProjection, fileProjection, thumbnailProjection,
     project, syncVod, syncClip, syncFile, sync, safeSync, withObject, withObjectOrRow, afterTierMove,
     placeHold, releaseHold, holdPublic,

@@ -360,6 +360,37 @@ const crypto = require('crypto');
         assert.strictEqual((await tiering.promote(fromB2.id, { reason: 'again' })).outcome, 'already');
         console.log('✅ promotion checks R2 upload SHA-256 with HEAD, without a second download; failed checks keep the copy unrecorded and back off');
 
+        // multipart-receipt-moves: a VOD of 64 MiB + 1 goes to R2 in two parts, so R2's HEAD SHA-256 is the composite of the
+        // part hashes ("…-2"), never the whole-file SHA-256 B2 records. The validated upload's receipt (the whole-file
+        // SHA-256 of the bytes sent, and the composite) lets the promotion record it; the recorded pair lets a later
+        // promotion and the demotion match B2 and R2 by HEAD alone. Inert decision fixtures: no provider, row or delete.
+        {
+            const size = 64 * 1024 * 1024 + 1;
+            const full = sha256(Buffer.from('the whole 64 MiB + 1 file'));
+            const partSum = (s) => crypto.createHash('sha256').update(s).digest('base64');
+            const composite = storage.expectedR2Checksum({ uploadedParts: [{ ChecksumSHA256: partSum('part 1') }, { ChecksumSHA256: partSum('part 2') }] }, full);
+            assert.match(composite, /-2$/, 'a two-part upload has a composite receipt');
+            const b2Head = { size, metadataSha256: full };
+            const r2Head = { size, checksumSha256: composite };
+            const sent = { size, sha256: full, providerChecksum: composite };                // checkedR2Upload's receipt
+            assert.strictEqual(storage.r2ReceiptForB2(sent, b2Head), composite, 'promotion: the validated two-part copy is recorded');
+            const recorded = { b2: full, r2: composite };
+            assert.strictEqual(storage.r2HoldsB2Bytes(r2Head, b2Head, recorded), true, 'demotion / a later promotion: the recorded pair matches by HEAD');
+            assert.strictEqual(storage.r2HoldsB2Bytes(r2Head, b2Head, {}), false, 'an unrecorded composite proves nothing');
+            assert.strictEqual(storage.r2HoldsB2Bytes(r2Head, { size, metadataSha256: sha256(Buffer.from('other')) }, recorded), false, 'B2 holds other bytes now');
+            assert.strictEqual(storage.r2HoldsB2Bytes({ size, checksumSha256: `${partSum('x')}-2` }, b2Head, recorded), false, 'R2 holds other bytes now');
+            assert.strictEqual(storage.r2HoldsB2Bytes({ size: size - 1, checksumSha256: composite }, b2Head, recorded), false, 'size differs');
+            assert.strictEqual(storage.r2ReceiptForB2({ ...sent, sha256: sha256(Buffer.from('other')) }, b2Head), null, 'the copy sent other bytes');
+            assert.strictEqual(storage.r2ReceiptForB2({ size, sha256: full }, b2Head), null, 'no R2 receipt');
+            // Single-part controls: the R2 SHA-256 is the whole-file hash and compares directly, recorded or not.
+            const single = storage.expectedR2Checksum({ uploadedParts: [] }, full);
+            assert.strictEqual(storage.r2HoldsB2Bytes({ size, checksumSha256: single }, b2Head), true);
+            assert.strictEqual(storage.r2ReceiptForB2({ size, sha256: full, providerChecksum: single }, b2Head), single);
+            assert.strictEqual(storage.r2HoldsB2Bytes({ size, checksumSha256: Buffer.from('f'.repeat(64), 'hex').toString('base64') }, b2Head), false);
+            assert.strictEqual(storage.r2HoldsB2Bytes({ size }, b2Head), false, 'an R2 HEAD without SHA-256 is no match');
+            console.log('✅ multipart-receipt-moves: a two-part R2 receipt is recorded on promotion and matched by HEAD on demotion; single-part controls hold');
+        }
+
         // ── 8. Demotion: idle or not ready; never the last good copy; holds; purge waits for it ──
         await db.run('DELETE FROM media_object_views_daily');
         await setViews(hot.id, [[-20, 900]]); await ageR2(hot.id, 20);                                // idle 20 days, in R2 20 days

@@ -359,6 +359,37 @@ function checkedR2Upload(upload, head, sha256, size) {
     return { size, sha256, providerChecksum: expected };
 }
 
+/** The receipts recorded for a VOD's B2 and R2 copies at `key` (by the last validated move), or nulls. */
+async function tierReceipts(vodId, key) {
+    const rows = await db.all(`SELECT provider, provider_checksum FROM media_locations WHERE object_id =
+        (SELECT object_id FROM vods WHERE id = ?) AND provider IN ('b2', 'r2') AND key = ?`, [vodId, key]);
+    const of = (p) => rows.find((r) => r.provider === p)?.provider_checksum || null;
+    return { b2: of('b2'), r2: of('r2') };
+}
+
+/**
+ * Does this R2 HEAD show the bytes the B2 HEAD names (its whole-file SHA-256 metadata)? A single-part R2
+ * SHA-256 is the whole-file hash and compares directly. A multipart one is a composite of the part hashes
+ * ("…-N", expectedR2Checksum) that no whole-file hash can be compared with: it proves the bytes only as the
+ * receipt recorded by the validated upload that checked them against B2, while B2 still holds the bytes
+ * recorded beside it. Pure: decides on HEADs and recorded receipts only.
+ */
+function r2HoldsB2Bytes(r2Head, b2Head, recorded = {}) {
+    if (!r2Head || !b2Head?.metadataSha256 || !r2Head.checksumSha256 || Number(r2Head.size) !== Number(b2Head.size)) return false;
+    if (/-\d+$/.test(r2Head.checksumSha256)) {
+        return r2Head.checksumSha256 === recorded.r2 && b2Head.metadataSha256 === recorded.b2;
+    }
+    return Buffer.from(r2Head.checksumSha256, 'base64').toString('hex') === b2Head.metadataSha256;
+}
+
+/** An R2 upload's receipt (uploadFile / copyBetweenProviders) for the bytes the B2 HEAD names: the R2 checksum to
+ *  record, or null. The receipt carries the SHA-256 of the bytes sent, so a composite R2 checksum is fine here. */
+function r2ReceiptForB2(sent, b2Head) {
+    if (!sent?.providerChecksum || !sent.sha256 || !b2Head?.metadataSha256) return null;
+    if (Number(sent.size) !== Number(b2Head.size) || sent.sha256 !== b2Head.metadataSha256) return null;
+    return sent.providerChecksum;
+}
+
 function checkedB2Upload(head, sent) {
     if (!head || head.size !== sent.size || head.metadataSha256 !== sent.sha256) {
         throw new Error('B2 HEAD SHA-256 metadata or size did not match the validated upload');
@@ -979,19 +1010,18 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
         if (!b2Head?.metadataSha256) return { ok: false, error: 'B2 checksum could not be checked' };
 
         // Put the R2 copy
-        let r2Head = await headObject('r2', key);
-        const matchesB2 = (head) => head?.size === b2Head.size && head.checksumSha256 &&
-            Buffer.from(head.checksumSha256, 'base64').toString('hex') === b2Head.metadataSha256;
-        if (!matchesB2(r2Head)) {
-            if (fs.existsSync(local)) await uploadFile('r2', key, local);
-            else await copyBetweenProviders('b2', 'r2', key);
-            r2Head = await headObject('r2', key);
+        const r2Head = await headObject('r2', key);
+        let r2Receipt = r2HoldsB2Bytes(r2Head, b2Head, await tierReceipts(vodId, key)) ? r2Head.checksumSha256 : null;
+        if (!r2Receipt) {
+            // uploadFile / copyBetweenProviders HEAD the copy against the receipt of the bytes they sent.
+            const sent = fs.existsSync(local) ? await uploadFile('r2', key, local) : await copyBetweenProviders('b2', 'r2', key);
+            r2Receipt = r2ReceiptForB2(sent, b2Head);
         }
-        if (!matchesB2(r2Head)) throw new Error('R2 checksum does not match the B2 copy');
+        if (!r2Receipt) throw new Error('R2 checksum does not match the B2 copy');
 
         await _moved(vodId, REMOTE_PROVIDERS, async () => await db.run("UPDATE vods SET storage_provider = 'r2', storage_key = ? WHERE id = ?", [key, vodId]));
         await recordTierChecksum(vodId, 'b2', key, b2Head.metadataSha256);
-        await recordTierChecksum(vodId, 'r2', key, r2Head.checksumSha256);
+        await recordTierChecksum(vodId, 'r2', key, r2Receipt);
 
         // Popular VODs live in R2+B2; free the local copy
         let freed = 0;
@@ -1031,8 +1061,7 @@ async function _demoteFromR2(vodId) {
         // Canonical must exist in B2 before we delete the R2 copy
         const b2Head = await headObject('b2', key);
         const r2Head = await headObject('r2', key);
-        const r2Hash = r2Head?.checksumSha256 && Buffer.from(r2Head.checksumSha256, 'base64').toString('hex');
-        if (!b2Head || !r2Head || b2Head.size !== r2Head.size || !b2Head.metadataSha256 || !r2Hash || b2Head.metadataSha256 !== r2Hash) {
+        if (!r2HoldsB2Bytes(r2Head, b2Head, await tierReceipts(vodId, key))) {
             return { ok: false, deferred: true, error: 'B2 and R2 checksums could not be matched before demotion' };
         }
         // A hold placed while the B2 copy was checked (or copied back) wins: the R2 copy and the row stay as they are.
@@ -1980,6 +2009,9 @@ module.exports = {
     tierConfig,
     diskUsage,
     dirStats,
+    expectedR2Checksum,
+    r2HoldsB2Bytes,
+    r2ReceiptForB2,
 };
 
 // ── CLI: node server/vod/vod-storage.js <check|drain [pct]> ──

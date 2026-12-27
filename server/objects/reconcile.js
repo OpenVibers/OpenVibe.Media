@@ -98,6 +98,17 @@ async function reconcile({ verify = false, hash = false, head = defaultHead, has
         await model.setLocationState(loc.id, { state, size_bytes: size });
         report.counts.locations_updated++;
     };
+    // A remote verdict judges the key and receipt read before the HEAD: written only if the row still holds them.
+    // A copy that replaced it meanwhile was not looked at, so this run has no verdict on it (unverifiable).
+    const writeRemote = async (loc, state, size) => {
+        if (!await model.setLocationVerdict(loc, { state, size_bytes: size })) {
+            report.counts.remote_checked--; report.counts.remote_unverifiable++; effective.set(loc.id, loc.state);
+            return false;
+        }
+        report.counts.locations_updated++;
+        effective.set(loc.id, state);
+        return true;
+    };
 
     for (const loc of locations) {
         const obj = byId.get(loc.object_id);
@@ -154,22 +165,22 @@ async function reconcile({ verify = false, hash = false, head = defaultHead, has
         }
         report.counts.remote_checked++;
         if (!h) {
-            effective.set(loc.id, 'missing');
+            if (!await writeRemote(loc, 'missing', null)) continue;
             if (live) issue('remote_missing', { object_id: obj.id, provider: loc.provider, key: loc.key, legacy_ref: obj.legacy_ref });
-            await write(loc, 'missing', null);
             continue;
         }
         let state = 'present';
+        let found = null;
         if (sizeMatters && Number(h.size) !== expected) {
             state = 'corrupt';
-            issue('size_mismatch', { object_id: obj.id, provider: loc.provider, expected, actual: Number(h.size), legacy_ref: obj.legacy_ref });
+            found = ['size_mismatch', { object_id: obj.id, provider: loc.provider, expected, actual: Number(h.size), legacy_ref: obj.legacy_ref }];
         } else if (providerChecksumVerdict(loc, h) === 'mismatch') {
             state = 'corrupt';
-            issue('hash_mismatch', { object_id: obj.id, provider: loc.provider, expected: loc.provider_checksum,
-                actual: loc.provider === 'b2' ? h.metadataSha256 : h.checksumSha256, kind: `${loc.provider}_store_sha256` });
+            found = ['hash_mismatch', { object_id: obj.id, provider: loc.provider, expected: loc.provider_checksum,
+                actual: loc.provider === 'b2' ? h.metadataSha256 : h.checksumSha256, kind: `${loc.provider}_store_sha256` }];
         }
-        effective.set(loc.id, state);
-        await write(loc, state, Number(h.size));
+        if (!await writeRemote(loc, state, Number(h.size))) continue;
+        if (found) issue(...found);
     }
 
     // A present copy of a ready object that records other bytes than the object's is stale (unless this run hashed it).
