@@ -16,6 +16,7 @@ const http = require('http');
     const dir = (n) => { const d = path.join(tmp, n); fs.mkdirSync(d, { recursive: true }); return d; };
     let letSlowGo; const slowGate = new Promise((r) => { letSlowGo = r; });
     const buckets = { 'b2-bucket': new Map(), 'r2-bucket': new Map() };
+    let refused = false, b2Gets = 0;
     const s3 = http.createServer((req, res) => {
         const chunks = [];
         req.on('data', (c) => chunks.push(c));
@@ -27,6 +28,10 @@ const http = require('http');
             if (!key && req.method === 'HEAD') { res.writeHead(200); return res.end(); }
             const obj = store.get(key);
             if (req.method === 'HEAD' || req.method === 'GET') {
+                if (bucket === 'b2-bucket' && req.method === 'GET') {
+                    b2Gets++;
+                    if (refused) { res.writeHead(403, { 'Content-Type': 'application/xml' }); return res.end('<Error><Code>AccessDenied</Code><Message>cap exceeded</Message></Error>'); }
+                }
                 if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
                 res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/webm' });
                 if (req.method === 'HEAD') return res.end();
@@ -77,6 +82,27 @@ const http = require('http');
     };
 
     try {
+        // The counted day, not a process-local timer, determines who may start.
+        const close = Date.parse('2025-01-01T23:59:59.999Z');
+        reads.add('b2', 'playback', 80e9 - 1, { now: close });
+        assert.strictEqual(await reads.room('move', { now: close }), true);
+        reads.add('b2', 'playback', 1, { now: close });
+        assert.strictEqual(await reads.room('move', { now: close }), false);
+        for (const purpose of ['verify', 'pack', 'preview', 'rebuild', 'drill']) assert.strictEqual(await reads.room(purpose, { now: close }), false);
+        for (const purpose of ['playback', 'clip', 's3', 'cache_refresh']) assert.strictEqual(await reads.room(purpose, { now: close }), true);
+        await reads.flush();
+        reads._reset();
+        assert.strictEqual(await reads.room('move', { now: close }), false, 'persisted counts survive a process restart');
+        assert.strictEqual(await reads.room('move', { now: close + 1 }), true, 'next UTC day opens room');
+        assert.strictEqual(await reads.noteRefusal('b2', { status: 403, message: 'access denied' }, { now: close + 1 }), false);
+        assert.strictEqual(await reads.noteRefusal('r2', { status: 403, message: 'cap exceeded' }, { now: close + 1 }), false);
+        assert.strictEqual(await reads.noteRefusal('b2', { status: 403, message: 'cap exceeded' }, { now: close + 1 }), true);
+        reads._reset();
+        assert.strictEqual(await reads.room('verify', { now: close + 1 }), false, 'refusal survives restart');
+        assert.strictEqual(await reads.room('playback', { now: close + 1 }), true);
+        assert.strictEqual(await reads.room('move', { now: close + 86400001 }), true);
+        console.log('✅ background allowance persists, resets at midnight UTC, and a cap refusal stops new background reads');
+
         // ── 1. Own reads, by the bytes their stream carried; R2 is never counted ──
         buckets['b2-bucket'].set('vods/a.webm', bytes(300000, 1));
         buckets['r2-bucket'].set('vods/b.webm', bytes(5000, 2));
@@ -287,6 +313,72 @@ const http = require('http');
         const { b2_reads: _gone, ...older } = report;
         assert.ok(!pages.renderOps({ person: { subject: 'usr_01J8Z3Q4X5Y6Z7A8B9C0D1E2F3' }, report: older, canRecompute: false }).includes('Paid store reads'), 'a report without it still renders');
         console.log('✅ GET /admin/storage/b2-reads and /me/ops show it; a failed read answers 500');
+
+        // An actual fake-provider 403 (not an invented outage): keep both copies and stop reads.
+        const key = 'vods/a.webm', beforeB2 = buckets['b2-bucket'].get(key), beforeR2 = buckets['r2-bucket'].get(key);
+        refused = true;
+        const oldGets = b2Gets;
+        await assert.rejects(storage.sha256Object('b2', key), e => reads.isDeferred(e));
+        assert.strictEqual(b2Gets, oldGets + 1);
+        await assert.rejects(storage.copyBetweenProviders('b2', 'r2', key), e => reads.isDeferred(e));
+        await assert.rejects(storage.sha256Object('b2', key), e => reads.isDeferred(e));
+        assert.strictEqual(b2Gets, oldGets + 1, 'no background fetch starts after the actual refusal');
+        assert.deepStrictEqual(buckets['b2-bucket'].get(key), beforeB2);
+        assert.deepStrictEqual(buckets['r2-bucket'].get(key), beforeR2);
+        await addVod(44, 120000);
+        const vodBefore = await db.get('SELECT storage_provider, health_status, is_public FROM vods WHERE id = 44');
+        assert.strictEqual((await storage.moveToHot(44, { trigger: 'health' })).deferred, true);
+        assert.strictEqual((await storage.moveToCold(44, { layout: false })).deferred, true);
+        assert.deepStrictEqual(await db.get('SELECT storage_provider, health_status, is_public FROM vods WHERE id = 44'), vodBefore, 'waiting never quarantines or moves a row');
+        assert.strictEqual((await storage.resolvePlayback(await db.get('SELECT * FROM vods WHERE id = 44'))).kind, 'resting');
+
+        assert.strictEqual(await reads.room('playback'), true, 'reserved-share gate never refuses a viewer');
+        const placement = require('../server/placement/router');
+        const locations = [{ provider: 'b2', key, state: 'present' }, { provider: 'r2', key, state: 'present', verified_at: new Date().toISOString() }];
+        let chosen = await placement.route({ locations, purpose: 'playback', presign: false });
+        assert.strictEqual(chosen.provider, 'r2');
+        const local = path.join(tmp, 'local-copy'), localBytes = Buffer.from('existing local copy');
+        fs.writeFileSync(local, localBytes);
+        chosen = await placement.route({ locations: [locations[0], { provider: 'local', key: local, state: 'present' }], purpose: 'playback', presign: false });
+        assert.strictEqual(chosen.provider, 'local');
+        chosen = await placement.route({ locations: [locations[0]], purpose: 'playback', presign: false });
+        assert.strictEqual(chosen.resting, true);
+        assert.strictEqual(chosen.provider, null);
+        assert.strictEqual(chosen.stored, 1, 'known resting is not missing');
+        const answer = { headers: {}, set(h) { Object.assign(this.headers, h); return this; }, status(code) { this.code = code; return this; }, json(body) { this.body = body; return this; } };
+        await reads.sendResting(answer, { now: Date.parse('2025-01-01T23:59:59.001Z') });
+        assert.strictEqual(answer.code, 503);
+        assert.strictEqual(answer.headers['Retry-After'], '1');
+        assert.strictEqual(answer.body.code, 'media.storage_resting');
+        assert.strictEqual(answer.body.retry_at, '2025-01-02T00:00:00.000Z');
+        assert.ok(!/cap|B2|Backblaze/i.test(answer.body.error));
+        const resting = await reads.report();
+        assert.strictEqual(resting.cap_refused, true);
+        assert.strictEqual(resting.background_paused, true);
+        console.log('✅ provider refusal remains a wait; actual copy bytes retained, alternate copies selected, and viewer reason is neutral');
+        const row = { seq: 1, name: '000001.m4s', key, durable_provider: 'b2', durability: 'durable',
+            byte_length: beforeB2.length, sha256: require('crypto').createHash('sha256').update(beforeB2).digest('hex') };
+        const ctx = { signal: new AbortController().signal };
+        await assert.rejects(require('../server/jobs/pack').segmentFile(row, tmp, ctx), e => reads.isDeferred(e));
+        await assert.rejects(require('../server/jobs/previews').rowBuffer(row, ctx), e => reads.isDeferred(e));
+        const queue = require('../server/jobs/queue'), worker = require('../server/jobs/worker');
+        queue.register('test.daily-read-wait', { lane: 'light', maxAttempts: 1, run: async (_job, c) => {
+            await c.saveCheckpoint({ kept: true });
+            throw reads.waitError();
+        }});
+        const waiting = await queue.enqueue({ appId: 'live', type: 'test.daily-read-wait', params: {} });
+        const claimed = await queue.claim(['test.daily-read-wait'], { id: waiting.job.id });
+        await worker.execute(claimed, 'light');
+        const requeued = await queue.get(waiting.job.id);
+        assert.strictEqual(requeued.status, 'queued');
+        assert.strictEqual(Number(requeued.attempts), 0, 'waiting for the day consumes no attempt');
+        assert.strictEqual(requeued.error, null);
+        assert.deepStrictEqual(queue.parseJson(requeued.checkpoint, {}), { kept: true });
+        assert.ok(Date.parse(requeued.run_after) > Date.now());
+        assert.strictEqual(b2Gets, oldGets + 1, 'no deferred pack or preview requested the provider');
+        console.log('✅ pack and preview wait without an error, consumed attempt or lost checkpoint');
+
+
     } finally {
         s3.close();
         fs.rmSync(tmp, { recursive: true, force: true });

@@ -124,6 +124,8 @@ async function execute(row, laneName) {
         const fresh = await queue.get(row.id);
         if (cancelRequested || (fresh && fresh.cancel_requested)) {
             await queue.markCancelled(row.id, { result: ctx.checkpoint ? { checkpoint: ctx.checkpoint } : null, token });
+        } else if (require('../placement/b2-reads').isDeferred(err)) {
+            await queue.defer(row.id, { retryInS: err.retryAfterS, token });
         } else {
             const permanent = !!(err && err.permanent);
             const attempts = fresh ? fresh.attempts : row.attempts;

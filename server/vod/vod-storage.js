@@ -124,8 +124,9 @@ const DEFAULTS = {
     r2MaxIdleDays: 14,
     r2MaxPerSweep: 5,
     // B2's daily download cap, in GB (decimal, as B2 counts): what the admin storage page holds the day's reads
-    // against (server/placement/b2-reads.js). Only a measure for now; 0 = no cap known.
+    // against (server/placement/b2-reads.js). 0 = no cap known.
     b2DailyReadCapGb: 200,
+    b2BackgroundShare: 0.4, // of total counted reads, not just background reads
 };
 
 let sweepTimer = null;
@@ -191,6 +192,7 @@ async function _tierInputs(vod) {
 }
 
 function _outcomeOf(result, action, from) {
+    if (result?.deferred) return 'refused';
     if (!result) return 'failed';
     // Promoting a VOD R2 already serves (the copy is re-checked) changes nothing: 'already'.
     if (result.ok) return result.already || (action === 'promote' && from === 'r2') ? 'already' : 'done';
@@ -208,7 +210,7 @@ async function recordTierDecision({ vod, vodId, action, from, to, result, trigge
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
         [Number(vodId), vod ? vod.app_id : null, vod ? vod.object_id || null : null, action, from || null, to || null, _outcomeOf(result, action, from),
             String(trigger).slice(0, 40), String(reason).slice(0, 500), JSON.stringify(await _tierInputs(vod)), JSON.stringify(_thresholdSnapshot()),
-            result && !result.ok ? String(result.error || 'failed').slice(0, 500) : null]);
+            result && !result.ok && !result.deferred ? String(result.error || 'failed').slice(0, 500) : null]);
     } catch (err) {
         console.warn(`[VodStorage] tier decision for VOD ${vodId} not logged: ${err.message}`);
     }
@@ -298,6 +300,7 @@ async function headObject(provider, key) {
         observeProvider(provider, 'head', true, Date.now() - started);
         return { size: Number(res.ContentLength || 0), etag: res.ETag || null };
     } catch (err) {
+        if (await require('../placement/b2-reads').noteRefusal(provider, err)) throw require('../placement/b2-reads').waitError();
         if (err?.$metadata?.httpStatusCode === 404 || err?.name === 'NotFound' || err?.name === 'NoSuchKey') return null;
         observeProvider(provider, 'head', false, Date.now() - started);
         throw err;
@@ -376,6 +379,16 @@ async function uploadFile(provider, key, filePath, contentType = 'video/webm', {
     return { size: localSize };
 }
 
+async function readObject(provider, key, purpose) {
+    const reads = require('../placement/b2-reads');
+    await reads.requireRoom(provider, purpose);
+    try { return await clientFor(provider).send(new S3.GetObjectCommand({ Bucket: PROVIDER_ENV[provider].bucket, Key: key })); }
+    catch (err) {
+        if (await reads.noteRefusal(provider, err)) throw reads.waitError();
+        throw err;
+    }
+}
+
 async function copyBetweenProviders(srcProvider, dstProvider, key) {
     const src = clientFor(srcProvider);
     const dst = clientFor(dstProvider);
@@ -385,7 +398,7 @@ async function copyBetweenProviders(srcProvider, dstProvider, key) {
     // the shield's slices, as uploadFile does, or the edge serves the old bytes for up to a day.
     const shield = require('../placement/shield');
     const before = shield.enabled(dstProvider) ? await headObject(dstProvider, key).catch(() => null) : null;
-    const obj = await src.send(new S3.GetObjectCommand({ Bucket: PROVIDER_ENV[srcProvider].bucket, Key: key }));
+    const obj = await readObject(srcProvider, key, 'move');
     const upload = new LibStorage.Upload({
         client: dst,
         params: {
@@ -421,7 +434,7 @@ async function sha256Object(provider, key) {
     loadSdk();
     let obj;
     try {
-        obj = await client.send(new S3.GetObjectCommand({ Bucket: PROVIDER_ENV[provider].bucket, Key: key }));
+        obj = await readObject(provider, key, 'verify');
     } catch (err) {
         if (err?.$metadata?.httpStatusCode === 404 || err?.name === 'NoSuchKey' || err?.name === 'NotFound') return null;
         throw err;
@@ -575,6 +588,7 @@ async function resolvePlayback(vod, { session = null, range = null, exclude = []
 
     const local = localPathForVod(vod);
     if (fs.existsSync(local)) return { kind: 'file', path: local, fallbacks: decision.fallbacks || [] };
+    if (decision.resting) return { kind: 'resting' };
     return null;
 }
 
@@ -646,6 +660,9 @@ async function _moveToCold(vodId, { layout = true, waitForIdle = false, remux = 
     if (vod.is_recording) return { ok: false, error: 'VOD is currently recording' };
     if (await _held(vod)) return { ok: false, held: true, error: 'VOD is under a retention hold' };
     if (!providerConfigured('b2')) return { ok: false, error: 'B2 not configured' };
+    const reads = require('../placement/b2-reads');
+    // Do not replace the playable disk copy with a known resting store.
+    if (await reads.capRefused().catch(() => false)) return { ok: false, deferred: true, retry_at: new Date(reads.resetsAt()).toISOString() };
     if (layout) {
         const first = await _rebuildFirst(vod, { waitForIdle, remux });
         if (first.refused) return first.refused;
@@ -674,6 +691,7 @@ async function _moveToCold(vodId, { layout = true, waitForIdle = false, remux = 
             await uploadFile('b2', key, local, /\.mp4$/i.test(local) ? 'video/mp4' : 'video/webm');
         }
 
+        if (await reads.capRefused().catch(() => false)) return { ok: false, deferred: true, retry_at: new Date(reads.resetsAt()).toISOString() };
         await _moved(vodId, ['b2'], async () => await db.run("UPDATE vods SET storage_provider = 'b2', storage_key = ? WHERE id = ?", [key, vodId]));
         try { await fs.promises.unlink(local); } catch (err) {
             console.error(`[VodStorage] Uploaded but failed to remove local file for VOD ${vodId}:`, err.message);
@@ -684,6 +702,7 @@ async function _moveToCold(vodId, { layout = true, waitForIdle = false, remux = 
         console.log(`[VodStorage] VOD ${vodId} offloaded to B2: ${key} (${(localSize / 1048576).toFixed(1)} MB)`);
         return { ok: true, bytes: localSize };
     } catch (err) {
+        if (reads.isDeferred(err)) return { ok: false, deferred: true, retry_at: err.retryAt };
         console.error(`[VodStorage] Offload of VOD ${vodId} failed:`, err.message);
         return { ok: false, error: err.message };
     }
@@ -745,12 +764,17 @@ async function _moveToHot(vodId, { copies = null, trigger = null } = {}) {
         // Walk the router's ranked copies, then any other configured remote (the row's
         // `storage_provider` is not proof that this is the copy that still exists): the first one
         // that actually answers with the object wins.
-        let provider = null, head = null;
+        const reads = require('../placement/b2-reads');
+        const purpose = { health: 'rebuild', clip: 'clip' }[trigger] || 'move';
+        let provider = null, head = null, waiting = false;
         for (const p of [...new Set([decision.provider, ...(decision.fallbacks || []), ...REMOTE_PROVIDERS])]) {
             if (!p || !providerConfigured(p)) continue;
-            head = await headObject(p, key);
+            if (p === 'b2' && (decision.resting || !await reads.room(purpose))) { waiting = true; continue; }
+            try { head = await headObject(p, key); }
+            catch (err) { if (reads.isDeferred(err)) { waiting = true; continue; } throw err; }
             if (head) { provider = p; break; }
         }
+        if (!head && waiting) throw reads.waitError();
         if (!head) return { ok: false, error: 'Object missing from remote storage' };
         // 2026-12-23: the health job brought 22 GB back here in a quarter of an hour, one recording after another, and only
         // then found no room to work on any of them: 40 GB free became 12.
@@ -760,10 +784,9 @@ async function _moveToHot(vodId, { copies = null, trigger = null } = {}) {
             : await tools().hasRoomFor(dir, size * (1 + copies));
         if (!room) return { ok: false, noRoom: true, error: `no room on this disk for its ${(size / GB).toFixed(1)} GB` };
 
-        const client = clientFor(provider);
-        const obj = await client.send(new S3.GetObjectCommand({ Bucket: PROVIDER_ENV[provider].bucket, Key: key }));
+        const obj = await readObject(provider, key, purpose);
         // What the paid store is read for (admin storage page): the health job fetches a recording to rebuild it.
-        const body = require('../placement/b2-reads').meter(provider, { health: 'rebuild', clip: 'clip' }[trigger] || 'move', obj.Body);
+        const body = require('../placement/b2-reads').meter(provider, purpose, obj.Body);
         tmp = local + '.download';
         // A cloud stream can simply stop mid-file without ever erroring (seen at 7.1 of 8.9 GB),
         // which used to hang this promise — and everything queued behind it — forever. Watch the
@@ -806,6 +829,7 @@ async function _moveToHot(vodId, { copies = null, trigger = null } = {}) {
         return { ok: true, bytes: head.size };
     } catch (err) {
         if (tmp) await tools().removeFile(tmp);
+        if (require('../placement/b2-reads').isDeferred(err)) return { ok: false, deferred: true, retry_at: err.retryAt };
         console.error(`[VodStorage] Restore of VOD ${vodId} failed:`, err.message);
         return { ok: false, error: err.message };
     }
@@ -832,6 +856,8 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
     if (await _held(vod)) return { ok: false, held: true, error: 'VOD is under a retention hold' };
     if (!providerAvailable('r2')) return { ok: false, error: 'R2 not available' };
     if (!providerConfigured('b2')) return { ok: false, error: 'B2 not configured' };
+    const reads = require('../placement/b2-reads');
+    if (!fs.existsSync(localPathForVod(vod)) && !await reads.room('move')) return { ok: false, deferred: true, retry_at: new Date(reads.resetsAt()).toISOString() };
     let rebuilt = false;
     if (layout) {
         const first = await _rebuildFirst(vod);
@@ -871,6 +897,7 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
         console.log(`[VodStorage] VOD ${vodId} promoted to R2: ${key}`);
         return { ok: true, bytes: freed };
     } catch (err) {
+        if (require('../placement/b2-reads').isDeferred(err)) return { ok: false, deferred: true, retry_at: err.retryAt };
         console.error(`[VodStorage] R2 promotion of VOD ${vodId} failed:`, err.message);
         return { ok: false, error: err.message };
     }
@@ -892,6 +919,8 @@ async function _demoteFromR2(vodId) {
 
     const key = keyForVod(vod);
     try {
+        const reads = require('../placement/b2-reads');
+        if (await reads.capRefused().catch(() => false)) return { ok: false, deferred: true, retry_at: new Date(reads.resetsAt()).toISOString() };
         // Canonical must exist in B2 before we delete the R2 copy
         const b2Head = await headObject('b2', key);
         if (!b2Head) {
@@ -1294,8 +1323,17 @@ async function runSweep() {
             // Verify the file before spending an upload slot on it; a row whose file is
             // gone (legacy path, manual deletion) is quarantined, not retried forever.
             if (!fs.existsSync(localPathForVod(vod))) {
-                const key = keyForVod(vod);
-                if (await headObject('b2', key).catch(() => null)) {
+                const key = keyForVod(vod), reads = require('../placement/b2-reads');
+                // A refusal or an unanswered check is never proof that a recording is gone.
+                if (await reads.capRefused().catch(() => false)) { skippedWaiting++; continue; }
+                let head;
+                try { head = await headObject('b2', key); }
+                catch (err) {
+                    if (reads.isDeferred(err)) skippedWaiting++;
+                    else errors.push({ id: vod.id, error: err.message });
+                    continue;
+                }
+                if (head) {
                     await _moved(vod.id, ['b2'], async () => await db.run("UPDATE vods SET storage_provider = 'b2', storage_key = ? WHERE id = ?", [key, vod.id]));
                 } else {
                     await quarantineMissing(vod.id, `file not found at ${localPathForVod(vod)}`);
@@ -1407,7 +1445,7 @@ async function runSweep() {
                     reason: `${(vod.view_count || 0) >= settings.r2MinViews ? `view_count ${vod.view_count || 0} >= r2MinViews ${settings.r2MinViews}` : 'public and read from B2, which charges per download,'} and last accessed ${vod.last_accessed_at} (within r2RecentAccessDays ${settings.r2RecentAccessDays})` });
                 if (result.ok && !result.already) { promoted++; bytesFreed += result.bytes || 0; }
                 else if (result.held) skippedHeld++;
-                else if (!result.ok) errors.push({ id: vod.id, error: result.error });
+                else if (!result.ok && !result.deferred) errors.push({ id: vod.id, error: result.error });
             }
 
             // 3) R2 demotion for stale VODs, and at once for private ones: R2's price buys free downloads for everybody
