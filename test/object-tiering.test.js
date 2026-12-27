@@ -340,7 +340,7 @@ const crypto = require('crypto');
         fault.corruptPut = null;
         assert.deepStrictEqual([m.ok, m.outcome], [false, 'failed']);
         assert.ok(/SHA-256|checksum/i.test(m.error), m.error);
-        assert.ok(buckets['r2-bucket'].has(`objects/live/${bad.id}`) && !await r2Row(bad.id), 'an R2 copy that does not verify is kept but never recorded');
+        assert.ok(!buckets['r2-bucket'].has(`objects/live/${bad.id}`) && !await r2Row(bad.id), 'an R2 copy that does not verify is removed and never recorded');
         assert.ok((await last(bad.id)).error);
         fault.refusePut = 'r2-bucket';
         const refusedPut = await addObject();
@@ -358,7 +358,7 @@ const crypto = require('crypto');
         assert.ok(buckets['r2-bucket'].get(`objects/live/${fromB2.id}`).equals(fromB2.bytes), 'a B2 canonical copy is copied to R2 under its key');
         assert.strictEqual((await last(fromB2.id)).from_provider, 'b2');
         assert.strictEqual((await tiering.promote(fromB2.id, { reason: 'again' })).outcome, 'already');
-        console.log('✅ promotion checks R2 upload SHA-256 with HEAD, without a second download; failed checks keep the copy unrecorded and back off');
+        console.log('✅ promotion checks R2 upload SHA-256 with HEAD, without a second download; a copy that fails its check is removed, never recorded, and backs off');
 
         // multipart-receipt-moves: a VOD of 64 MiB + 1 goes to R2 in two parts, so R2's HEAD SHA-256 is the composite of the
         // part hashes ("…-2"), never the whole-file SHA-256 B2 records. The validated upload's receipt (the whole-file

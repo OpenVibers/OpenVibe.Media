@@ -387,15 +387,17 @@ async function promote(objectId, ctx = {}) {
         if (copied.sha256 !== obj.content_hash) throw new Error('the R2 copy does not match the sha256 on record');
     } catch (err) {
         if (require('../placement/b2-reads').isDeferred(err)) return { ok: false, outcome: 'refused', deferred: true, retry_at: err.retryAt };
+        await vs.deleteObject('r2', key).catch(() => {});      // never leave an unrecorded or unverified copy behind
         return await log('failed', `${why}; the copy to R2 did not verify`, { error: err.message });
     }
 
-    // A hold placed (or a delete made) while the bytes were copied wins: leave the
-    // unrecorded copy in place for inspection instead of deleting bytes on an uncertain check.
+    // A hold placed (or a delete made) while the bytes were copied wins: the new copy was never recorded, so
+    // removing it moves nothing anyone could see.
     const now = await model().getObject(obj.id);
     if (!now || await model().isHeld(obj.id) || now.lifecycle_status !== 'ready') {
+        await vs.deleteObject('r2', key).catch(() => {});
         const heldNow = !!now && now.lifecycle_status === 'ready';
-        return await log('refused', `${why}; refused: the object was ${!now ? 'removed' : now.lifecycle_status !== 'ready' ? now.lifecycle_status : 'put under a hold'} during the copy`,
+        return await log('refused', `${why}; refused: the object was ${!now ? 'removed' : now.lifecycle_status !== 'ready' ? now.lifecycle_status : 'put under a hold'} during the copy (the copy was removed)`,
             heldNow ? { error: 'held', held: true } : { error: 'changed during the copy' });
     }
     await db.getDb().tx(async () => {

@@ -387,12 +387,31 @@ async function tierReceipts(vodId, key) {
  * hold newer bytes than B2 and removing it would lose them. Pure: decides on HEADs and recorded receipts only.
  */
 function r2HoldsB2Bytes(r2Head, b2Head, recorded = {}) {
-    if (!r2Head || !b2Head?.metadataSha256 || !r2Head.checksumSha256 || Number(r2Head.size) !== Number(b2Head.size)) return false;
+    if (!r2Head || !b2Head || Number(r2Head.size) !== Number(b2Head.size)) return false;
+    if (b2Unreceipted(b2Head, recorded)) {
+        // A B2 copy stored before upload receipts names no bytes to compare with: it is judged by its size, as
+        // before. An R2 receipt recorded since (legacyR2Receipt) must still be what the R2 HEAD shows.
+        return !recorded.r2 || r2Head.checksumSha256 === recorded.r2;
+    }
+    if (!b2Head.metadataSha256 || !r2Head.checksumSha256) return false;
     if (/-\d+$/.test(r2Head.checksumSha256)) {
         return !!recorded.r2 && r2Head.checksumSha256 === recorded.r2 && b2Head.metadataSha256 === recorded.b2
             && recorded.r2Sha === recorded.b2;
     }
     return Buffer.from(r2Head.checksumSha256, 'base64').toString('hex') === b2Head.metadataSha256;
+}
+
+/** A B2 copy stored before upload receipts: its HEAD carries no SHA-256 metadata and no B2 receipt is on record
+ *  (every B2 upload since writes both). Nothing but its size can be checked without reading it back. */
+function b2Unreceipted(b2Head, recorded = {}) {
+    return !!b2Head && !b2Head.metadataSha256 && !recorded.b2;
+}
+
+/** The R2 receipt of a copy read from a B2 copy stored before upload receipts (b2Unreceipted): the bytes sent
+ *  were hashed as they were read from B2, so the receipt is bound to that SHA-256. → { receipt, sha256 } or null */
+function legacyR2Receipt(sent, b2Head) {
+    if (!sent?.providerChecksum || !sent.sha256 || Number(sent.size) !== Number(b2Head?.size)) return null;
+    return { receipt: sent.providerChecksum, sha256: sent.sha256 };
 }
 
 /** An R2 upload's receipt (uploadFile / copyBetweenProviders) for the bytes the B2 HEAD names: the R2 checksum to
@@ -1020,21 +1039,38 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
             await uploadFile('b2', key, local);
             b2Head = await headObject('b2', key);
         }
-        if (!b2Head?.metadataSha256) return { ok: false, error: 'B2 checksum could not be checked' };
+        const receipts = await tierReceipts(vodId, key);
+        // A B2 copy stored before upload receipts (no local file to upload it again from) is judged by its size,
+        // as before; the R2 copy made from it records its receipt from then on. Any other B2 copy must name its bytes.
+        const legacy = b2Unreceipted(b2Head, receipts);
+        if (!legacy && !b2Head?.metadataSha256) return { ok: false, error: 'B2 checksum could not be checked' };
 
         // Put the R2 copy
         const r2Head = await headObject('r2', key);
-        let r2Receipt = r2HoldsB2Bytes(r2Head, b2Head, await tierReceipts(vodId, key)) ? r2Head.checksumSha256 : null;
-        if (!r2Receipt) {
+        let r2Receipt = null, r2Sha = null, r2Held = r2HoldsB2Bytes(r2Head, b2Head, receipts);
+        if (r2Held && !legacy) { r2Receipt = r2Head.checksumSha256; r2Sha = b2Head.metadataSha256; }
+        if (!r2Held) {
             // uploadFile / copyBetweenProviders HEAD the copy against the receipt of the bytes they sent.
-            const sent = fs.existsSync(local) ? await uploadFile('r2', key, local) : await copyBetweenProviders('b2', 'r2', key);
-            r2Receipt = r2ReceiptForB2(sent, b2Head);
+            const fromLocal = fs.existsSync(local);
+            const sent = fromLocal ? await uploadFile('r2', key, local) : await copyBetweenProviders('b2', 'r2', key);
+            if (legacy) {
+                // Only a copy read from B2 itself is bound to B2's bytes (a local file is not checked against them).
+                const bound = fromLocal ? null : legacyR2Receipt(sent, b2Head);
+                if (!bound) throw new Error('R2 copy does not match the size of the B2 copy');
+                ({ receipt: r2Receipt, sha256: r2Sha } = bound);
+            } else {
+                r2Receipt = r2ReceiptForB2(sent, b2Head);
+                r2Sha = b2Head.metadataSha256;
+            }
+            r2Held = !!r2Receipt;
         }
-        if (!r2Receipt) throw new Error('R2 checksum does not match the B2 copy');
+        if (!r2Held) throw new Error('R2 checksum does not match the B2 copy');
 
         await _moved(vodId, REMOTE_PROVIDERS, async () => await db.run("UPDATE vods SET storage_provider = 'r2', storage_key = ? WHERE id = ?", [key, vodId]));
-        await recordTierChecksum(vodId, 'b2', key, b2Head.metadataSha256);
-        await recordTierChecksum(vodId, 'r2', key, r2Receipt, b2Head.metadataSha256);
+        // No B2 receipt for a legacy copy: its HEAD can never show one, and a recorded one would leave every later
+        // verification of it without a verdict (reconcile.js providerChecksumVerdict 'unknown').
+        if (!legacy) await recordTierChecksum(vodId, 'b2', key, b2Head.metadataSha256);
+        if (r2Receipt) await recordTierChecksum(vodId, 'r2', key, r2Receipt, r2Sha);
 
         // Popular VODs live in R2+B2; free the local copy
         let freed = 0;
@@ -1597,11 +1633,14 @@ async function runSweep() {
                 else if (!result.ok && !result.deferred) errors.push({ id: vod.id, error: result.error });
             }
 
-            // 3) R2 demotion for stale VODs, and at once for private ones: R2's price buys free downloads for everybody
+            // 3) R2 demotion for stale VODs, and at once for private ones: R2's price buys free downloads for everybody.
+            // Least recently tried first: a VOD whose demotion was refused or deferred goes to the back, so a few that
+            // cannot be demoted never keep the rest in R2.
             const stale = await db.all(`
                 SELECT id, last_accessed_at, visibility FROM vods
                 WHERE storage_provider = 'r2'
                   AND (last_accessed_at IS NULL OR last_accessed_at <= datetime('now', ?) OR visibility = 'private')
+                ORDER BY COALESCE((SELECT MAX(d.id) FROM media_tier_decisions d WHERE d.vod_id = vods.id AND d.action = 'demote'), 0) ASC, id ASC
                 LIMIT ${R2_DEMOTE_PER_SWEEP}
             `, [`-${settings.r2MaxIdleDays} days`]);
             for (const vod of stale) {

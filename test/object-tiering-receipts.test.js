@@ -143,8 +143,9 @@ const crypto = require('crypto');
     let sum = null;
     Object.assign(storage, {
         providerAvailable: () => true,
-        uploadFile: async () => { await duringCopy(); },
-        copyBetweenProviders: async () => { await duringCopy(); },
+        // The validated upload's receipt (vod-storage.js checkedR2Upload): the bytes sent are the object's.
+        uploadFile: async () => { await duringCopy(); return { size: 4096, sha256: sum, providerChecksum: Buffer.from(sum, 'hex').toString('base64') }; },
+        copyBetweenProviders: async () => { await duringCopy(); return { size: 4096, sha256: sum, providerChecksum: Buffer.from(sum, 'hex').toString('base64') }; },
         headObject: async () => ({ size: 4096 }),
         sha256Object: async () => ({ sha256: sum }),
         deleteObject: async (p, key) => { removed.push(key); },
