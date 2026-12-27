@@ -135,7 +135,8 @@ function createAccessRoutes({ service = createTranscriptService(), accessPrincip
 }
 
 function createRoutes({ service = createTranscriptService(), authenticate = access.authenticate,
-    accessPrincipal = defaultAccessPrincipal, enabled = !require('../drill').enabled } = {}) {
+    accessPrincipal = defaultAccessPrincipal, enabled = !require('../drill').enabled,
+    indexTranscript = null, retractTranscript = null } = {}) {
     const root = express.Router();
     if (!enabled) return root;
     const router = express.Router();
@@ -160,7 +161,13 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
         }
         return { actor, viewer };
     }
+    // The current anonymous decision for one transcript (service.indexAudience), asked again right before each send.
+    const recheckFor = (objectId) => (typeof service.indexAudience === 'function' ? () => service.indexAudience(objectId) : null);
+    // The words an anonymous reader gets now, read again under the push row's lock when they differ from what Search
+    // holds (a read that began before a correction must not send the older words as a newer revision).
+    const currentFor = (objectId) => () => service.get(objectId, { type: 'anonymous' }, { authorization: null, viewer: null });
     router.get('/:objectId', (req, res, next) => {
+        let anonymousRead = null;
         Promise.resolve().then(async () => {
             const match = OBJECT_EXT.exec(String(req.params.objectId || ''));
             if (!match) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Transcript not found' });
@@ -169,14 +176,63 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
             const reading = await readerFor(req, res);
             if (!reading) return;
             const { actor, viewer } = reading;
+            anonymousRead = actor.type === 'anonymous' ? objectId : null;
             const doc = await service.get(objectId, actor, { authorization: req.get('Authorization') || null, viewer: viewer ? viewer.subject : null });
-            if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
+            if (actor.type === 'anonymous') {
+                res.set('Access-Control-Allow-Origin', '*');
+                // Durable transcript indexing (item 169): an anonymous read of a transcript shared with Everyone
+                // (doc.audience, every part) goes to Search through media.index_document; a link-only one never does
+                // and one Search held is tombstoned. Rechecked under the push row's lock. Never breaks the read, but a
+                // refusal that recheck confirmed (made private, people, hidden or deleted while it waited) is answered
+                // like a missing transcript: the words captured before it are not sent.
+                let denied = false;
+                try {
+                    const indexer = indexTranscript || require('./index-document').indexTranscript;
+                    if (typeof indexer === 'function') {
+                        const out = await indexer({ objectId, doc, actor, recheck: recheckFor(objectId), current: currentFor(objectId), now: Date.now() });
+                        denied = !!(out && out.denied);
+                    }
+                } catch (err) { denied = !!(err && err.denied); /* otherwise the transcript read still answers */ }
+                // Independently of what indexing did (sent, unchanged, off, nothing held to retract, failed): the
+                // current anonymous decision is asked once more right before the words go out. A confirmed refusal
+                // ('none', 'people') is a 404; the conservative 'private' classification of an intentional link share
+                // is not; a failed lookup is neither a refusal nor a permission (503, no words).
+                if (!denied && typeof service.indexAudience === 'function') {
+                    let now;
+                    try { now = await service.indexAudience(objectId); } catch {
+                        res.removeHeader('Access-Control-Allow-Origin');
+                        return http.sendProblem(res, 503, 'transcript.unavailable', { detail: 'The transcript source is unavailable' });
+                    }
+                    denied = require('./index-document').refusesAnonymous(now);
+                    if (denied) {
+                        // A document Search still holds for it is tombstoned (rechecked under the row's lock).
+                        try {
+                            const retract = retractTranscript || require('./index-document').retractTranscript;
+                            if (typeof retract === 'function') await retract({ objectId, recheck: recheckFor(objectId), now: Date.now() });
+                        } catch { /* the answer is still 404 */ }
+                    }
+                }
+                if (denied) {
+                    res.removeHeader('Access-Control-Allow-Origin');   // the same answer as a missing transcript
+                    return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Transcript not found' });
+                }
+            }
             if (asked === 'vtt') return res.type('text/vtt; charset=utf-8').set('X-Content-Type-Options', 'nosniff').send(formatVtt(doc));
             if (asked === 'srt') return res.type('application/x-subrip; charset=utf-8').set('X-Content-Type-Options', 'nosniff').send(formatSrt(doc));
             return res.json(doc);
-        }).catch((err) => {
+        }).catch(async (err) => {
             if (res.headersSent) return next(err);
-            if (err && [403, 404].includes(err.status)) return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Transcript not found' });
+            if (err && [403, 404].includes(err.status)) {
+                // Refused to an anonymous reader (made private, people, hidden, deleted): a document Search still holds
+                // for it is tombstoned once the service confirms it. A 503 is not "gone" and retracts nothing.
+                if (anonymousRead) {
+                    try {
+                        const retract = retractTranscript || require('./index-document').retractTranscript;
+                        if (typeof retract === 'function') await retract({ objectId: anonymousRead, recheck: recheckFor(anonymousRead), now: Date.now() });
+                    } catch { /* the answer is still 404 */ }
+                }
+                return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Transcript not found' });
+            }
             if (err && err.status === 401) return http.sendProblem(res, 401, 'token.invalid', { detail: 'A verified caller is required' });
             return http.sendProblem(res, 503, 'transcript.unavailable', { detail: 'The transcript source is unavailable' });
         });

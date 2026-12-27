@@ -537,6 +537,9 @@ async function recordObjectChanges({ limit = 1000 } = {}) {
         }
         await raw.prepare('DELETE FROM media_object_changes WHERE id = ?').run(c.id);
     }
+    // Every path that changes an object's visibility or deletes it stages a row here: once this commits, the
+    // transcripts Search holds are asked again and the ones no longer public are tombstoned (transcripts/index-document.js).
+    if (rows.length && typeof raw.afterCommit === 'function') raw.afterCommit(() => require('./transcripts/index-document').schedule());
     return n;
 }
 
