@@ -190,6 +190,9 @@ function getTranscriptTimeline(appId, sel, limit) {
     });
 }
 
+/** The answer a missing recording gets; a recording that may not be read gets exactly the same. */
+function vodNotFound() { return { status: 404, body: { error: 'VOD not found' } }; }
+
 /** Transcript + AI overview for one existing VOD id. */
 function getVodTranscript(vodId) {
     return cached(`vt:${vodId}`, async () => {
@@ -197,7 +200,7 @@ function getVodTranscript(vodId) {
         // Private (including legacy rows with no visibility and is_public = 0) and clips-only
         // source recordings answer exactly like a missing id — the same rule /v/:id applies.
         const hidden = v && ((v.visibility || (v.is_public ? 'public' : 'private')) === 'private' || v.clips_only);
-        if (!v || hidden) return { status: 404, body: { error: 'VOD not found' } };
+        if (!v || hidden) return vodNotFound();
         let txs;
         try { txs = await _appTranscripts(v.app_id, [v.id]); }
         catch (err) { if (err instanceof UpstreamUnavailable) return _retryable(); throw err; }
@@ -231,4 +234,4 @@ function getChatInsight(appId, sel) {
     });
 }
 
-module.exports = { getTranscriptTimeline, getVodTranscript, getChatInsight, CACHE_TTL_MS };
+module.exports = { getTranscriptTimeline, getVodTranscript, getChatInsight, vodNotFound, CACHE_TTL_MS };

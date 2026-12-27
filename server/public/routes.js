@@ -726,9 +726,58 @@ async function markTranscripts(res, out) {
     return out;
 }
 
+/**
+ * The recordings among `ids` whose words may go out now. The dev-data answers are kept 30 s, so the audience is read
+ * here, after the kept answer and right before it is sent: a recording made private, turned into a clips-only source
+ * or shared with Specific people since then is not in the set. `allowed` names the share audiences that may read
+ * (the share row wins over the column, as on the watch page; a column-private row stays closed). A lookup that fails
+ * throws: the caller answers 503, never the kept words. → Set of ids.
+ */
+async function transcriptReadableIds(req, ids, allowed) {
+    const list = [...new Set(ids.map(Number).filter((v) => Number.isSafeInteger(v) && v > 0))];
+    if (!list.length) return new Set();
+    const rows = await db.all(`SELECT id, visibility, is_public, clips_only FROM vods WHERE id IN (${list.map(() => '?').join(',')})`, list);
+    const sharing = req.app && req.app.locals ? req.app.locals.sharing : null;
+    const audiences = sharing ? await sharing.audiencesOf('vod', list) : null;
+    const open = new Set();
+    for (const row of rows) {
+        const column = recordVisibility(row);
+        if (row.clips_only || column === 'private') continue;
+        const audience = audiences ? audiences.get(Number(row.id)) : (column === 'unlisted' ? 'link' : 'public');
+        if (allowed.includes(audience)) open.add(Number(row.id));
+    }
+    return open;
+}
+
+const transcriptsUnavailable = () => ({ status: 503, body: { error: 'Transcripts are temporarily unavailable' } });
+
+/** One recording's kept transcript answer, given out only while the recording may still be read by its id. */
+async function currentVodTranscript(req, id) {
+    const devData = require('./dev-data');
+    const out = await devData.getVodTranscript(id);
+    if (!out || out.status === 404) return out;
+    let open;
+    try { open = await transcriptReadableIds(req, [id], ['public', 'link']); }
+    catch (err) { console.warn('[Public] transcript audience:', err.message); return transcriptsUnavailable(); }
+    return open.has(id) ? out : devData.vodNotFound();
+}
+
+/** A kept timeline without the recordings that may no longer be listed (only public ones ever are). */
+async function currentTimeline(req, out) {
+    if (!out || out.status !== 200 || !out.body) return out;
+    const b = out.body;
+    const sessions = Array.isArray(b.sessions) ? b.sessions : [];
+    let open;
+    try { open = await transcriptReadableIds(req, [b.current && b.current.vod_id, ...sessions.map((v) => v && v.vod_id)], ['public']); }
+    catch (err) { console.warn('[Public] timeline audience:', err.message); return transcriptsUnavailable(); }
+    const keep = (v) => !!v && open.has(Number(v.vod_id));
+    // A copy: the kept answer is shared by every request in its 30 s.
+    return { status: 200, body: { ...b, live: keep(b.current), current: keep(b.current) ? b.current : null, sessions: sessions.filter(keep) } };
+}
+
 // Full transcript log + AI overview timeline for a slot (id/slug) or streamer (@username).
 router.get('/live/:sel/transcript.json', _devDataRoute(async (req, res) =>
-    await markTranscripts(res, await require('./dev-data').getTranscriptTimeline(String(req.query.app || 'live'), req.params.sel, req.query.limit))));
+    await markTranscripts(res, await currentTimeline(req, await require('./dev-data').getTranscriptTimeline(String(req.query.app || 'live'), req.params.sel, req.query.limit)))));
 
 // A user's chat-related AI insight + timeline (@username or numeric user id).
 router.get('/live/:sel/chat-insight.json', _devDataRoute((req) =>
@@ -738,16 +787,16 @@ router.get('/live/:sel/chat-insight.json', _devDataRoute((req) =>
 router.get('/v/:id/transcript.json', _devDataRoute(async (req, res) => {
     const id = parseInt(req.params.id, 10);
     if (!Number.isFinite(id)) return { status: 400, body: { error: 'Bad VOD id' } };
-    return await markTranscripts(res, await require('./dev-data').getVodTranscript(id));
+    return await markTranscripts(res, await currentVodTranscript(req, id));
 }));
 
 // Plain text keeps a recording's words and overview available without fetching its video bytes.
-// Apply the same visibility and AI-training decisions as transcript.json.
+// The same answer as transcript.json (currentVodTranscript: the audience read now, not the kept one) and AI marks.
 router.get('/v/:id/transcript.txt', async (req, res) => {
     try {
         const id = Number(req.params.id);
         if (!Number.isSafeInteger(id) || id < 1) return res.status(404).type('text/plain').send('Recording not found.\n');
-        const out = await markTranscripts(res, await require('./dev-data').getVodTranscript(id));
+        const out = await markTranscripts(res, await currentVodTranscript(req, id));
         res.set({ 'Cache-Control': out.status >= 500 ? 'no-store' : 'public, max-age=15',
             'X-Content-Type-Options': 'nosniff', 'Access-Control-Allow-Origin': '*' });
         if (out.status !== 200) return res.status(out.status).type('text/plain').send(out.status === 404 ? 'Recording not found.\n' : 'Transcript is temporarily unavailable.\n');

@@ -12,6 +12,18 @@ const path = require('path');
 const http = require('http');
 
 (async () => {
+    // Live's transcript answer, a local stub: every asked id has fixture words.
+    const upstream = http.createServer((req, res) => {
+        const m = /^\/api\/chat-ai\/vod-transcripts\?ids=([\d,]+)$/.exec(req.url);
+        if (!m) { res.statusCode = 404; return res.end(); }
+        const transcripts = {};
+        for (const id of m[1].split(',')) transcripts[id] = { transcript: `fixture words spoken in ${id}` };
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ transcripts }));
+    });
+    await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+    process.env.LIVE_APP_INTERNAL_URL = `http://127.0.0.1:${upstream.address().port}`;
+    delete process.env.APP_INTERNAL_URLS;
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-private404-'));
     const dir = (n) => { const d = path.join(tmp, n); fs.mkdirSync(d, { recursive: true }); return d; };
     process.env.VOD_PATH = dir('vods');
@@ -42,6 +54,11 @@ const http = require('http');
     await insVod.run(3, 5, 'Legacy hidden', vodFile('vod-3.webm'), 0, null, 0, null);
     await insVod.run(4, 5, 'Clips only', vodFile('vod-4.webm'), 0, 'unlisted', 1, null);
     await insVod.run(6, 5, 'Unlisted', vodFile('vod-6.webm'), 0, 'unlisted', 0, null);
+    // Public while their transcript answer is kept: 7 is made private, 8 shared with Specific people, 9's share store fails.
+    await insVod.run(7, 5, 'Revoked fixture title', vodFile('vod-7.webm'), 1, 'public', 0, null);
+    await insVod.run(8, 5, 'Restricted fixture title', vodFile('vod-8.webm'), 1, 'public', 0, null);
+    await insVod.run(9, 5, 'Unreadable fixture title', vodFile('vod-9.webm'), 1, 'public', 0, null);
+    for (const [id, slot] of [[7, 70], [8, 80]]) await raw.prepare('UPDATE vods SET managed_stream_id = ? WHERE id = ?').run(slot, id);
     const insClip = raw.prepare(`INSERT INTO clips (id, app_id, vod_id, user_id, title, file_path, is_public, visibility, status) OVERRIDING SYSTEM VALUE
                                  VALUES (?, 'live', 1, ?, ?, ?, ?, ?, 'ready') RETURNING id`);
     await insClip.run(10, 5, 'Public clip', clipFile('clip-10.webm'), 1, 'public');
@@ -127,6 +144,48 @@ const http = require('http');
         await same(['/v/3/transcript.json'], ['/v/999/transcript.json'], 'legacy private transcript looks missing');
         await same(['/v/4/transcript.json'], ['/v/999/transcript.json'], 'clips-only transcript looks missing');
         console.log('✅ /v/:id/transcript.json: private looks missing');
+
+        // ── transcript-current-access: the kept (30 s) answer goes out only while the recording may still be read ──
+        const words = /fixture/i;
+        for (const id of [7, 8, 9]) {
+            for (const f of ['transcript.txt', 'transcript.json']) {
+                r = await get(`/v/${id}/${f}`);
+                assert.strictEqual(r.status, 200, `public control: ${id} ${f}`);
+                assert.match(r.text, new RegExp(`fixture words spoken in ${id}`), `public control has its words: ${id} ${f}`);
+            }
+        }
+        for (const slot of [70, 80]) assert.match((await get(`/live/${slot}/transcript.json?app=live`)).text, words, `slot ${slot} lists its public recording`);
+        await raw.prepare("UPDATE vods SET visibility = 'private', is_public = 0 WHERE id = ?").run(7);
+        for (const f of ['transcript.txt', 'transcript.json']) {
+            r = await same([`/v/7/${f}`], [`/v/999/${f}`], `revoked while kept: ${f} looks missing`);
+            assert.strictEqual(r.status, 404);
+            assert.ok(!words.test(r.text), `no kept words after revoke: ${f}`);
+        }
+        r = await get('/live/70/transcript.json?app=live');
+        assert.strictEqual(r.status, 200);
+        assert.deepStrictEqual([JSON.parse(r.text).sessions, JSON.parse(r.text).current, words.test(r.text)], [[], null, false], 'the kept slot timeline drops the revoked recording');
+        app.locals.sharing = {
+            shareOf: async (kind, id) => (kind === 'vod' && Number(id) === 8 ? { audience: 'people' } : null),
+            canView: async () => false,
+            audiencesOf: async (kind, ids) => {
+                if (ids.map(Number).includes(9)) throw new Error('share store down');
+                return new Map(ids.map((id) => [Number(id), Number(id) === 8 ? 'people' : 'public']));
+            },
+        };
+        try {
+            assert.strictEqual((await get('/v/8', video)).status, 404, 'restricted: the ordinary view refuses a non-member');
+            for (const f of ['transcript.txt', 'transcript.json']) {
+                r = await same([`/v/8/${f}`], [`/v/999/${f}`], `restricted audience: ${f} refuses like the view`);
+                assert.ok(!words.test(r.text), `no kept words for a non-member: ${f}`);
+                r = await get(`/v/9/${f}`);
+                assert.strictEqual(r.status, 503, `an unreadable audience is not "public": ${f}`);
+                assert.ok(!words.test(r.text), `no words when the audience is unknown: ${f}`);
+            }
+            r = await get('/live/80/transcript.json?app=live');
+            assert.deepStrictEqual([JSON.parse(r.text).sessions, words.test(r.text)], [[], false], 'the kept slot timeline drops the restricted recording');
+            assert.strictEqual((await get('/v/1/transcript.txt')).status, 200, 'a public recording still reads with the share store on');
+        } finally { delete app.locals.sharing; }
+        console.log('✅ transcripts: revoked, restricted and unreadable audiences refuse the kept answer');
 
         // ── Retired predecessor routes (C-75): gone for every row, public ones included ──
         r = await get('/api/thumbnails/vod-1-0.jpg');
