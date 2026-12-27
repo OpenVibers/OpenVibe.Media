@@ -21,7 +21,7 @@ Code: `server/objects/` (`model.js`, `routes.js`, `reconcile.js`, `invariant.js`
 | table | what it holds |
 |---|---|
 | `media_objects` | `id` (med_…), `app_id` (tenant), `namespace` (a [`media_namespaces`](#namespaces-grants-and-quotas) row: the tenant's root or a child of it), `kind` (`vod` `clip` `file` `thumbnail` `screenshot` `avatar` `asset`), `owner_subject` (usr_… when known), `owner_app` + `owner_user_id` (legacy owner in the app's own user-id space), `visibility` (`public` `unlisted` `private`), `lifecycle_status` (`uploading` `ready` `failed` `archived` `deleted`), `mime_type`, `size_bytes`, `content_hash` (sha256), `canonical_provider` + `canonical_key`, `legacy_ref`, `metadata` (JSON), `created_at` / `updated_at` / `deleted_at` |
-| `media_locations` | one row per provider copy (`UNIQUE(object_id, provider)`): `provider` (`local` `b2` `r2`), `bucket`, `key` (absolute path for local, object key for B2/R2), `storage_class` (`hot` local, `cold` B2, `cache` R2), `state`, `checksum`, `size_bytes`, `verified_at` |
+| `media_locations` | one row per provider copy (`UNIQUE(object_id, provider)`): `provider` (`local` `b2` `r2`), `bucket`, `key` (absolute path for local, object key for B2/R2), `storage_class` (`hot` local, `cold` B2, `cache` R2), `state`, `checksum`, `provider_checksum` (R2's validated SHA-256 or B2's SHA-256 metadata backed by validated part SHA-1 checks; a multipart R2 SHA-256 is the composite of its part hashes, `…-N`, which no whole-file hash can be compared with, so a VOD's R2 copy matches its B2 copy by HEAD only as the receipt pair a validated promotion recorded: the R2 receipt is written with the whole-file SHA-256 it was checked against in `checksum`, and a demotion removes the R2 copy only while that equals the B2 receipt; receipts recorded independently by a move or a repair are no pair. A copy stored before receipts, or by a store that names no SHA-256 (B2 through a non-Backblaze S3 endpoint), has none: it is promoted, demoted and verified by its size as before, and a receipt the store gives is recorded from then on. That allowance is for a copy with no receipt at all: a copy whose receipt is on record but whose HEAD names no SHA-256 now has unknown bytes, so a demotion keeps the R2 copy and a promotion copies nothing and leaves the receipt on record), `size_bytes`, `verified_at` |
 | `media_relationships` | `from_object_id`, `relation`, `to_object_id`, `metadata`. In use: `clip_of` (clip to vod, with start/end), `thumbnail_of` (thumbnail to vod/clip). Reserved: `derived_from`, `screenshot_of` |
 | `media_variants` | `object_id`, `variant_name`, `derived_object_id`, `recipe`. In use: `thumbnail` |
 | `media_jobs` | derivative/maintenance jobs: `id` (mjob_…), `app_id`, `object_id`, `job_type`, `status`, `idempotency_key`, `params`, `result`, `attempts`/`max_attempts`, `run_after`, `lease_until`, `lease_token`, `checkpoint`, `error`/`error_code`, `cancel_requested`, `created_by`, `decided_by`. See [Jobs](#jobs) |
@@ -34,7 +34,7 @@ Code: `server/objects/` (`model.js`, `routes.js`, `reconcile.js`, `invariant.js`
 
 Location `state`:
 
-- `present`: verified. The local file exists, or a HEAD answered with the right size.
+- `present`: verified. The local file exists; a remote HEAD answered with the right size and, for R2 copies with a recorded provider checksum, the same SHA-256.
 - `missing`: verified absent.
 - `pending`: believed there but not verified yet. Every remote copy starts here until reconciliation runs with `--verify` or the [scheduled verification](#scheduled-verification) reaches it.
 - `corrupt`: the size or hash does not match.
@@ -486,7 +486,8 @@ Each fact is read from what the database records, never assumed:
 - `bytes_verified`: at least one copy is `present` with a `verified_at`, which only a check of the bytes
   writes: the local file found at its path (sha256-checked against `content_hash` by the
   [scheduled verification](#scheduled-verification) when the object has one), a B2/R2 HEAD with the
-  right size (a tier move, the verification, `reconcile-objects.js --verify`), or a v2 upload hashed on
+  right size and R2's recorded store checksum when available (a tier move, the scheduled verification,
+  `reconcile-objects.js --verify`), or a v2 upload hashed on
   receipt. A copy whose recorded checksum contradicts `content_hash` does not count; neither do
   `pending` (never checked), `missing` or `corrupt` copies. `hash_verified` says whether a verified
   copy's sha256 equals `content_hash`; `verified_copies` names their providers.
@@ -572,7 +573,7 @@ node scripts/reconcile-objects.js [--verify] [--hash] [--app live] [--json] [--o
 **Modes.**
 
 - **Default: read-only.** Checks local files and database consistency, writes nothing and calls no provider.
-- `--verify`: also HEADs every B2/R2 location with the storage engine's S3 client, and records what it finds on `media_locations` (`state`, `size_bytes`, `verified_at`). An unconfigured provider counts as *unverifiable*, never as *missing*.
+- `--verify`: also HEADs every B2/R2 location with the storage engine's S3 client, and records what it finds on `media_locations` (`state`, `size_bytes`, `verified_at`). An R2 copy with a recorded `provider_checksum` is judged as the scheduled verification judges it: a HEAD with another SHA-256 is `corrupt` (`hash_mismatch`), and one with none leaves the last verdict (*unverifiable*). A verdict is written only while the location still has the key and `provider_checksum` the HEAD was asked for; a copy that replaced it meanwhile counts as *unverifiable*. An unconfigured provider counts as *unverifiable*, never as *missing*.
 - `--hash`: computes the sha256 of local files ≤ 512 MB for objects that carry a `content_hash`.
 
 The exit code is 1 when issues were found.
@@ -642,8 +643,8 @@ the defaults, 7,200 objects a day.
 
 For each object it:
 
-1. **Checks every copy**, with the same rules as `reconcile-objects.js --verify`. A local copy is `present` when the file exists, and `corrupt` when the object carries a `content_hash` and the file (≤ `MEDIA_VERIFY_HASH_MAX_MB`) hashes differently. A B2/R2 copy is `missing` on a 404 and `corrupt` when its size differs. An unconfigured or unreachable provider is *unverifiable* and keeps its state. The verdict goes to `media_locations` (`state`, `size_bytes`, `verified_at`), but only if the location still has the key that was checked.
-2. **Restores a missing B2/R2 copy** by uploading a verified-good local copy (right size, hash not contradicted) to the same key through the storage engine's `uploadFile`. That call HEADs the upload afterwards and fails on a size mismatch. At most `MEDIA_VERIFY_MAX_REUPLOADS` uploads run per run, and the rest wait for the next one. A `corrupt` remote copy is overwritten only when `MEDIA_VERIFY_REPAIR_CORRUPT=1`.
+1. **Checks every copy**, with the same rules as `reconcile-objects.js --verify`. A local copy is `present` when the file exists, and `corrupt` when the object carries a `content_hash` and the file (≤ `MEDIA_VERIFY_HASH_MAX_MB`) hashes differently. A B2/R2 copy is `missing` on a 404 and `corrupt` when its size differs. A copy with `provider_checksum` also needs matching HEAD checksum metadata; an absent checksum is *unverifiable* and keeps its state. An unconfigured or unreachable provider is likewise *unverifiable*. The verdict goes to `media_locations` (`state`, `size_bytes`, `verified_at`), but only if the location still has the key and `provider_checksum` that were checked; a copy that replaced it during the HEAD keeps its own state, and this run calls it *unverifiable* and does not restore it.
+2. **Restores a missing B2/R2 copy** by uploading a verified-good local copy (right size, hash not contradicted) to the same key through the storage engine's `uploadFile`. That call requires matching HEAD checksum and size before marking the copy present; a store that names no SHA-256 is checked by size, as before receipts, and the copy records no `provider_checksum`. The receipt must describe the verified local bytes (their size and SHA-256), else the copy is recorded `corrupt` with the SHA-256 it holds, never `present`. A copy this run could not verify keeps its last verdict and is never restored on it. At most `MEDIA_VERIFY_MAX_REUPLOADS` uploads run per run, and the rest wait for the next one. A `corrupt` remote copy is overwritten only when `MEDIA_VERIFY_REPAIR_CORRUPT=1`.
 3. **Records the outcome.** `media_verifications` gets one row per object (`verified_at`, `status` `good` / `no_good_copy` / `unverifiable`, `good_providers`, per-location `detail`). `media_verify_runs` gets one summary row per run.
 
 **It never deletes anything.** No file, remote object or row is removed, and no lifecycle is changed.

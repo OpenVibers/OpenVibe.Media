@@ -43,6 +43,21 @@ async function defaultHead(provider, key) {
     return await vs.headObject(provider, key);
 }
 
+/**
+ * A remote copy that records its upload SHA-256 receipt is judged by it here and in scheduled
+ * verification alike: null = no receipt recorded, 'unknown' = the
+ * HEAD carried no SHA-256 (no verdict either way), 'match', or 'mismatch' (other bytes at the key: corrupt).
+ */
+// Where each remote's HEAD (vod-storage headObject) names the SHA-256 its upload receipt is held to.
+const RECEIPT_FIELD = { b2: 'metadataSha256', r2: 'checksumSha256' };
+function providerChecksumVerdict(loc, h) {
+    const field = RECEIPT_FIELD[loc.provider];
+    if (!field || !loc.provider_checksum) return null;
+    const seen = h?.[field];
+    if (!seen) return 'unknown';
+    return seen === loc.provider_checksum ? 'match' : 'mismatch';
+}
+
 function sha256File(p) {
     return new Promise((resolve, reject) => {
         const h = crypto.createHash('sha256');
@@ -85,6 +100,17 @@ async function reconcile({ verify = false, hash = false, head = defaultHead, has
         if (!verify) return;
         await model.setLocationState(loc.id, { state, size_bytes: size });
         report.counts.locations_updated++;
+    };
+    // A remote verdict judges the key and receipt read before the HEAD: written only if the row still holds them.
+    // A copy that replaced it meanwhile was not looked at, so this run has no verdict on it (unverifiable).
+    const writeRemote = async (loc, state, size) => {
+        if (!await model.setLocationVerdict(loc, { state, size_bytes: size })) {
+            report.counts.remote_checked--; report.counts.remote_unverifiable++; effective.set(loc.id, loc.state);
+            return false;
+        }
+        report.counts.locations_updated++;
+        effective.set(loc.id, state);
+        return true;
     };
 
     for (const loc of locations) {
@@ -136,20 +162,28 @@ async function reconcile({ verify = false, hash = false, head = defaultHead, has
         let h;
         try { h = await head(loc.provider, loc.key, loc.bucket); } catch { h = undefined; report.counts.remote_unverifiable++; effective.set(loc.id, loc.state); continue; }
         if (h === undefined) { report.counts.remote_unverifiable++; effective.set(loc.id, loc.state); continue; }
+        if (h && !(sizeMatters && Number(h.size) !== expected) && providerChecksumVerdict(loc, h) === 'unknown') {
+            // Same size, but no SHA-256 to hold against the recorded receipt: no verdict, the last one stands.
+            report.counts.remote_unverifiable++; effective.set(loc.id, loc.state); continue;
+        }
         report.counts.remote_checked++;
         if (!h) {
-            effective.set(loc.id, 'missing');
+            if (!await writeRemote(loc, 'missing', null)) continue;
             if (live) issue('remote_missing', { object_id: obj.id, provider: loc.provider, key: loc.key, legacy_ref: obj.legacy_ref });
-            await write(loc, 'missing', null);
             continue;
         }
         let state = 'present';
+        let found = null;
         if (sizeMatters && Number(h.size) !== expected) {
             state = 'corrupt';
-            issue('size_mismatch', { object_id: obj.id, provider: loc.provider, expected, actual: Number(h.size), legacy_ref: obj.legacy_ref });
+            found = ['size_mismatch', { object_id: obj.id, provider: loc.provider, expected, actual: Number(h.size), legacy_ref: obj.legacy_ref }];
+        } else if (providerChecksumVerdict(loc, h) === 'mismatch') {
+            state = 'corrupt';
+            found = ['hash_mismatch', { object_id: obj.id, provider: loc.provider, expected: loc.provider_checksum,
+                actual: h[RECEIPT_FIELD[loc.provider]], kind: `${loc.provider}_store_sha256` }];
         }
-        effective.set(loc.id, state);
-        await write(loc, state, Number(h.size));
+        if (!await writeRemote(loc, state, Number(h.size))) continue;
+        if (found) issue(...found);
     }
 
     // A present copy of a ready object that records other bytes than the object's is stale (unless this run hashed it).
@@ -224,4 +258,4 @@ function summarize(report) {
     return lines.join('\n');
 }
 
-module.exports = { reconcile, summarize, ISSUES, defaultHead };
+module.exports = { reconcile, summarize, ISSUES, defaultHead, providerChecksumVerdict };

@@ -8,7 +8,7 @@
  * functions back every write on the old APIs, which writes the row and its object
  * in one transaction (withObject, WS-G task 1).
  *
- * Location states: present (verified: the local file exists / a HEAD answered),
+ * Location states: present (verified: the local file exists / a remote HEAD answered),
  * missing (verified absent), pending (believed there, not yet verified — every
  * remote copy until reconciliation --verify), corrupt (size/hash mismatch).
  */
@@ -203,29 +203,40 @@ async function upsertLocation(objectId, loc) {
     const existing = await db.get('SELECT * FROM media_locations WHERE object_id = ? AND provider = ?', [objectId, loc.provider]);
     const verifiedAt = loc.verified && !loc.clearChecksum ? new Date().toISOString().replace('T', ' ').slice(0, 19) : null;
     if (!existing) {
-        await db.run(`INSERT INTO media_locations (object_id, provider, bucket, key, storage_class, state, checksum, size_bytes, verified_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+        await db.run(`INSERT INTO media_locations (object_id, provider, bucket, key, storage_class, state, checksum, size_bytes, verified_at, provider_checksum)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
         [objectId, loc.provider, loc.bucket || null, loc.key, loc.storage_class || STORAGE_CLASS[loc.provider] || null,
-            loc.state || 'pending', loc.checksum || null, loc.size_bytes ?? null, verifiedAt]);
+            loc.state || 'pending', loc.checksum || null, loc.size_bytes ?? null, verifiedAt, loc.providerChecksum || null]);
         return;
     }
     const keep = existing.key === loc.key && (loc.state || 'pending') === 'pending' && existing.state !== 'pending';
     // A changed checksum at the same key is different bytes: the prior verified_at proved
     // the old ones and must not carry over without re-verification.
     const sameChecksum = loc.checksum == null || existing.checksum === loc.checksum;
-    await db.run(`UPDATE media_locations SET bucket = ?, key = ?, storage_class = ?, state = ?, checksum = ?, size_bytes = ?, verified_at = ?,
+    await db.run(`UPDATE media_locations SET bucket = ?, key = ?, storage_class = ?, state = ?, checksum = ?, size_bytes = ?, verified_at = ?, provider_checksum = ?,
                    updated_at = ov_now() WHERE id = ?`,
     [loc.bucket ?? existing.bucket, loc.key, loc.storage_class || existing.storage_class,
         keep ? existing.state : (loc.state || 'pending'),
         loc.clearChecksum ? null : (loc.checksum ?? (existing.key === loc.key ? existing.checksum : null)),
         keep ? existing.size_bytes : (loc.size_bytes ?? null),
         loc.clearChecksum ? null : keep ? (sameChecksum ? existing.verified_at : verifiedAt) : (verifiedAt || (existing.key === loc.key && loc.state === existing.state && sameChecksum ? existing.verified_at : null)),
+        loc.providerChecksum ?? (existing.key === loc.key && sameChecksum && !loc.clearChecksum ? existing.provider_checksum : null),
         existing.id]);
 }
 
 async function setLocationState(locationId, { state, size_bytes, verified = true }) {
     await db.run(`UPDATE media_locations SET state = ?, size_bytes = COALESCE(?, size_bytes), verified_at = ${verified ? 'ov_now()' : 'verified_at'},
                    updated_at = ov_now() WHERE id = ?`, [state, size_bytes ?? null, locationId]);
+}
+
+/** A verdict from a look at `loc` (a HEAD, a stat): written only while the row still names the key and the upload
+ *  receipt that were looked at. A copy that replaced it during the look (another key, or a new receipt at the same
+ *  key) keeps its own state; false when nothing was written. */
+async function setLocationVerdict(loc, { state, size_bytes }) {
+    const r = await db.run(`UPDATE media_locations SET state = ?, size_bytes = COALESCE(?, size_bytes), verified_at = ov_now(), updated_at = ov_now()
+                   WHERE id = ? AND key = ? AND provider_checksum IS NOT DISTINCT FROM ?`,
+    [state, size_bytes ?? null, loc.id, loc.key, loc.provider_checksum ?? null]);
+    return r.changes > 0;
 }
 
 /** This run hashed the bytes at `loc` to the object's sha256 `hash`, so the copy records it instead of the older
@@ -939,7 +950,7 @@ module.exports = {
     mimeFor, parseJson, legacyRef, parseLegacyRef, thumbFileFromUrl,
     getObject, getObjectByLegacyRef, resolveObject, listLocations, listHolds, inheritedHolds, isHeld, isHeldBelow, isHeldRow, contentRevisionOf,
     avatarRef, avatarRefsForSubject, adoptAvatar, releaseAvatar,
-    createObject, updateObject, upsertLocation, setLocationState, recordCopyChecksum, setRelationship, setVariant, getVariant,
+    createObject, updateObject, upsertLocation, setLocationState, setLocationVerdict, recordCopyChecksum, setRelationship, setVariant, getVariant,
     vodProjection, clipProjection, fileProjection, thumbnailProjection,
     project, syncVod, syncClip, syncFile, sync, safeSync, withObject, withObjectOrRow, afterTierMove,
     placeHold, releaseHold, holdPublic,
