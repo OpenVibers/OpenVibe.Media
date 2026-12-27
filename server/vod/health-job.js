@@ -63,6 +63,8 @@ function _anyRecording() {
 // (fast, non-destructive); the expensive full decode + re-encode only runs to
 // REPAIR a file that already looks broken, and only while idle (`deep`).
 async function _scanOne(vod, { deep }) {
+    if (vod.storage_provider === 'b2' && !await require('../placement/b2-reads').room('rebuild')) return { id: vod.id, status: 'deferred' };
+
     // A recording the finalize decode check marked needs_repair (or an earlier repair failed): re-encode it, verify it,
     // lift its quarantine and re-cut its timeline. Only while idle, like the other heavy recovery work.
     if (vod.health_status === 'needs_repair') {
@@ -80,6 +82,7 @@ async function _scanOne(vod, { deep }) {
                 if (back && back.ok) {
                     r = await repair.repairVod((await db.get('SELECT * FROM vods WHERE id = ?', [vod.id])) || vod, opts);
                     if (!r.ok) await storage.moveToCold(vod.id, { layout: false }).catch(() => null);   // as it was; the next try brings it here again
+                } else if (back?.deferred) { return { id: vod.id, status: 'deferred' };
                 } else if (back && back.noRoom) {
                     r = { ok: false, error: back.error };
                 } else if (back && /missing from remote storage/i.test(String(back.error || ''))) {
@@ -490,6 +493,8 @@ async function _checkLayoutNow(vod, { remux = true } = {}) {
     let local = localOf(vod);
     let src = local ? { filePath: local } : null;
     if (!src && vod.storage_provider && vod.storage_provider !== 'local' && vod.storage_key) {
+        // Only the remote probe reads B2. A retained local copy is safe to check or remux now.
+        if (vod.storage_provider === 'b2' && !await require('../placement/b2-reads').room('rebuild')) return { id: vod.id, status: 'deferred' };
         const url = await Promise.resolve(storage.presignGet(vod.storage_provider, vod.storage_key, 300)).catch(() => null);
         if (url) src = { url };
     }
@@ -505,6 +510,7 @@ async function _checkLayoutNow(vod, { remux = true } = {}) {
     const fetched = !local;
     if (!local) {
         const back = await storage.moveToHot(vod.id, { trigger: 'health', reason: 'fragmented MP4: remux for playback', copies: 1 });
+        if (back?.deferred) return { id: vod.id, status: 'deferred' };
         if (back && back.noRoom) return _layoutNoRoom(vod.id, back.error);
         if (!back || !back.ok) {
             _layoutSkip.add(vod.id);

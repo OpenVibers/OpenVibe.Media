@@ -225,6 +225,9 @@ function domainMetrics(registry, { db: supplied, recorder, events }) {
         },
     });
 
+    registry.gauge({ name: 'media_b2_read_cap_refused', help: 'Whether the paid store refused the UTC daily read allowance', collect: async () => (await require('./placement/b2-reads').capRefused()) ? 1 : 0 });
+    registry.gauge({ name: 'media_b2_background_reads_paused', help: 'Whether counted reads or a refusal have paused background reads', collect: async () => (await require('./placement/b2-reads').room('move')) ? 0 : 1 });
+
     // ── Placement (F1 part A) ───────────────────────────────────────────
     // The router / signals / presign-cache / providers modules expose bindMetric hooks; collect()'s
     // by-name lookup lets each module emit its own increments while keeping the registry as the single

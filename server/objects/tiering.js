@@ -364,6 +364,8 @@ async function promote(objectId, ctx = {}) {
     const vs = vodStorage();
     if (!settings.active) return await log('dry_run', `gate off (active = false): would promote: ${why}${vs.providerAvailable('r2') ? '' : ' (R2 is not available now)'}`);
     if (!vs.providerAvailable('r2')) return await log('refused', `${why}; refused: R2 is not available`, { error: 'R2 not available' });
+    const reads = require('../placement/b2-reads');
+    if (canon?.provider === 'b2' && !await reads.room('move')) return { ok: false, outcome: 'refused', deferred: true, retry_at: new Date(reads.resetsAt()).toISOString() };
 
     await db.getDb().tx(async () => {
         await events().recordPlacement('media.replica.requested', obj.app_id, subjectOf(obj), {
@@ -384,6 +386,7 @@ async function promote(objectId, ctx = {}) {
         const read = await vs.sha256Object('r2', key);
         if (!read || read.sha256 !== obj.content_hash) throw new Error('the R2 copy read back does not match the sha256 on record');
     } catch (err) {
+        if (require('../placement/b2-reads').isDeferred(err)) return { ok: false, outcome: 'refused', deferred: true, retry_at: err.retryAt };
         await vs.deleteObject('r2', key).catch(() => {});      // never leave an unrecorded or unverified copy behind
         return await log('failed', `${why}; the copy to R2 did not verify`, { error: err.message });
     }
@@ -433,6 +436,8 @@ async function demote(objectId, ctx = {}) {
     if (!vs.providerConfigured('r2')) return await log('refused', `${why}; refused: R2 is not configured`, { error: 'R2 not configured' });
     if (!canon || canon.provider === 'r2') return await log('refused', `${why}; refused: no canonical copy besides R2 (the R2 copy is kept)`, { error: 'no canonical copy' });
 
+    const reads = require('../placement/b2-reads');
+    if (canon.provider === 'b2' && await reads.capRefused().catch(() => false)) return { ok: false, outcome: 'refused', deferred: true, retry_at: new Date(reads.resetsAt()).toISOString() };
     // The last good copy is never the one removed: the canonical copy must check out now. A dry run checks it too,
     // so it proposes (and projects the freed R2 cost of) only the demotions a live sweep could make.
     const check = await confirmCanonical(obj, canon);

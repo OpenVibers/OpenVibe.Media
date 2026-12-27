@@ -439,6 +439,17 @@ recomputes. The same report is in the admin routes for an app's own server (app 
 The report (`server/me/ops.js`) reads the database only: no provider, file or directory, so it stays
 cheap and renders in a drill.
 
+The protected HTML page presents site names and marks from Shared's cached public registry, plain job
+names, and permitted recording/file titles. After the existing staff guard, it makes at most one project-list
+read using the current person's Network access token and one batched lookup of only the report's exact
+tenant/media pairs. It keeps only the labels it can show; a private project name is not cached across
+requests because a grant can end, and a recording's current visibility is checked after the project read.
+Unknown, private, deleted or unavailable names are generic words. No extra label data is added to the
+JSON or app-scoped admin report. IDs and original error messages are available in the native row details
+with a copy-ID button. Identical missing-copy observations share a row and retain their count; distinct
+diagnostic rows, scope, and figures remain unchanged. The name lookup can fail without preventing the
+page from showing its report.
+
 - `jobs`: counts by status; failed jobs of the last 7 days by type and error code; the most recent failures with their error text.
 - `missing`: ready objects with no good copy; copies recorded missing or corrupt; copies by provider and state; quarantined VODs; the last verification run.
 - `projection`: rows with no object yet; objects whose owner subject is unresolved; whether upload reservations were seeded.
@@ -1122,3 +1133,31 @@ The tiering thresholds (`DEFAULTS` in `server/vod/vod-storage.js`) are the names
 - **Sweep:** a running sweep restarts with the new policy.
 - **Native objects** have their own namespace, `media.object_tier` (`server/objects/tier-policy.js`): the
   same revisions and routes, nothing mirrored to `media_settings`. See [Tiering of native objects](#tiering-of-native-objects).
+
+
+### Daily paid-store read allowance
+
+The service-wide `storage_tier.b2BackgroundShare` is a fraction (default 0.4) of the
+`b2DailyReadCapGb` setting. The UTC day's measured bytes, including foreground reads and
+unflushed counts from this process, decide whether another background object may begin.
+Playback, clips, S3 reads and cache refresh are not refused by the share. Mid-object reads
+are counted as they arrive; this is an admission threshold, not a promise to cap the
+account's actual egress. The read report identifies paths that aren't counted yet.
+
+A confirmed provider 403 whose reason is "cap exceeded" is recorded for that UTC day,
+not interpreted as a missing or corrupt object. Background operations wait; the next
+UTC day starts a fresh window. Stored alternate copies remain eligible, after the normal
+object/reader checks. This service cannot see the error body of a GET it redirects to
+another host, so the refusal is known only once observed by a Media-owned read.
+
+A local-to-B2 upload or metadata-only HEAD check is not a download: storage moves and the
+disk drain continue even after a download refusal. Only actual B2 byte reads in background
+work are held. Derived jobs whose only source is resting keep their checkpoint and refund
+the claim's attempt until the next UTC window; available local/R2 sources still work.
+
+An otherwise authorized recording that has only a resting copy returns 503, no-store,
+`Retry-After`, and JSON `code: media.storage_resting`, `retry_at` (ISO UTC),
+`retry_after_seconds`. The Shared player companion should render "This older recording
+is resting until <local time>" using its existing locale and time formatter. Neither
+the visitor error nor its code contains the provider or quota details. Missing and
+unauthorized objects retain their previous responses.
