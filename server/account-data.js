@@ -172,12 +172,16 @@ async function erase(db, subjects, { resolve } = {}) {
     const retained = {};
     const bump = (o, k) => { o[k] = (o[k] || 0) + 1; };
     // Composer attachments: the row and the stored bytes, like DELETE /api/v1/attachments/:id does.
+    // Their addresses leave Cloudflare's cache too: written down before anything goes (server/attachments/purges.js).
     const attachments = await db.prepare(`SELECT id FROM media_attachments WHERE subject IN ${inList(subjects)}`).all(...subjects);
+    const attachmentPurges = require('./attachments/purges');
+    await attachmentPurges.remember(attachments.map((a) => a.id));
     for (const a of attachments) {
         await db.prepare('DELETE FROM media_attachments WHERE id = ?').run(a.id);
         try { fs.rmSync(path.join(path.resolve(config.attachments.path), a.id), { recursive: true, force: true }); } catch { /* gone */ }
         bump(erased, 'attachments');
     }
+    if (attachments.length) attachmentPurges.send(attachments.map((a) => a.id)).catch(() => {});
     // The sounds the person made: their renders go as a deleted sound's do (a held render stays, and is counted with
     // the objects below), then the sound with its versions and moments. Sounds by others that quote the person's
     // objects are theirs: deleting those objects below marks them deleted (trigger 0055).

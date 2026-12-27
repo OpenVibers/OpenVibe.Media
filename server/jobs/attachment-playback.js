@@ -50,12 +50,63 @@ async function failed(id, reason) {
     ['failed', String(reason || 'the web copy could not be made').slice(0, 300), id]);
 }
 
-/** Queue the web copy of one attachment. */
+/**
+ * Queue the web copy of one attachment: once (a copy already queued or running is the one), and only while the
+ * attachment still waits for it (one made, failed or deleted in the meantime queues nothing).
+ */
 async function enqueue(attachmentId) {
-    const out = await queue.enqueue({ appId: queue.SYSTEM_APP, type: TYPE, params: { attachment_id: attachmentId }, createdBy: 'system:attachments' });
+    const out = await queue.enqueue({ appId: queue.SYSTEM_APP, type: TYPE, params: { attachment_id: attachmentId }, createdBy: 'system:attachments',
+        dedupeActive: true,
+        unless: async () => {
+            const row = await db.get('SELECT playback_status FROM media_attachments WHERE id = ?', [attachmentId]);
+            return row && row.playback_status === 'processing' ? null : { id: null };
+        } });
     // The worker looks for work now instead of at its next poll.
-    try { require('./worker').kick(); } catch { /* the poll picks it up */ }
+    if (out && out.created) { try { require('./worker').kick(); } catch { /* the poll picks it up */ } }
     return out && out.job ? out.job.id : null;
+}
+
+const WAITING = 'waiting for room to make the web copy';
+/**
+ * The attachments still waiting for a web copy that no copy job is making (the hourly sweep, server/attachments/
+ * routes.js): one whose copy could not be queued when it was uploaded (the lane was full, the insert failed) is
+ * queued now. One whose copy job already ended without a copy (it ran out of time, the worker stopped for good) is
+ * not run again: it says the copy could not be made. Returns { queued, failed, waiting }.
+ */
+async function requeueStuck({ limit = 100 } = {}) {
+    const out = { queued: 0, failed: 0, waiting: 0 };
+    const rows = await db.all(`SELECT id FROM media_attachments WHERE playback_status = 'processing' AND expires_at > ov_now_iso()
+                               ORDER BY created_at LIMIT ?`, [limit]);
+    if (!rows.length) return out;
+    const hashOf = (id) => queue.requestHash(TYPE, null, { attachment_id: id });
+    const jobs = new Map();
+    for (const j of await db.all('SELECT request_hash, status FROM media_jobs WHERE job_type = ? AND app_id = ? AND request_hash = ANY(?)',
+        [TYPE, queue.SYSTEM_APP, rows.map((r) => hashOf(r.id))])) {
+        jobs.set(j.request_hash, [...(jobs.get(j.request_hash) || []), j.status]);
+    }
+    for (let i = 0; i < rows.length; i++) {
+        const { id } = rows[i];
+        const seen = jobs.get(hashOf(id)) || [];
+        if (seen.some((st) => queue.ACTIVE.includes(st))) continue;
+        if (seen.length) {
+            await db.run("UPDATE media_attachments SET playback_status = 'failed', playback_reason = ? WHERE id = ? AND playback_status = 'processing'",
+                ['the web copy could not be made', id]);
+            out.failed++;
+            continue;
+        }
+        try {
+            if (await enqueue(id)) {
+                await db.run("UPDATE media_attachments SET playback_reason = NULL WHERE id = ? AND playback_status = 'processing' AND playback_reason = ?", [id, WAITING]);
+                out.queued++;
+            }
+        } catch (err) {
+            // The lane is still full (or the queue failed): this one and the rest wait for the next sweep.
+            out.waiting = rows.length - i;
+            console.warn(`[Attachments] ${out.waiting} web copies still waiting (${err.message})`);
+            break;
+        }
+    }
+    return out;
 }
 
 async function run(job, ctx = {}) {
@@ -112,5 +163,5 @@ async function run(job, ctx = {}) {
 module.exports = {
     TYPE, COPY_NAME,
     spec: { lane: 'playback', maxAttempts: 2, timeoutMs: () => 13 * 3600 * 1000, needsObject: false, validate, run },
-    run, enqueue, ready, failed, validate,
+    run, enqueue, requeueStuck, ready, failed, validate, WAITING,
 };

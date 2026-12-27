@@ -48,10 +48,24 @@ function providersReady() {
 async function queueOnce(obj) {
     if (!config.hls.enabled || !config.hls.startupSeconds) return null;
     if (!providersReady()) return null;
+    const now = Date.now();
+    const fresh = (id) => recent.has(id) && now - recent.get(id) < 600000;
+    const asked = obj && obj.id;
+    if (asked && fresh(asked)) return null;
     obj = await subject(obj);
     if (!obj || obj.lifecycle_status !== 'ready') return null;
-    const now = Date.now();
-    if (recent.has(obj.id) && now - recent.get(obj.id) < 600000) return null;
+    if (fresh(obj.id)) return null;
+    // Every answer from here on is remembered for 10 minutes, under the recording and the part that was asked for:
+    // nothing to move and over the hourly cap too, so the next master playlist fetch repeats no lookup and counts
+    // the hour's jobs no second time.
+    try { return await decide(obj, now); } finally {
+        for (const id of new Set([obj.id, asked].filter(Boolean))) {
+            if (recent.size >= 1000 && !recent.has(id)) recent.delete(recent.keys().next().value);
+            recent.set(id, now);
+        }
+    }
+}
+async function decide(obj, now) {
     const rows = await rowsOf(obj);
     if (!rows.some(r => Number(r.seq) > 0)) return null;
     const groups = plan(rows);
@@ -67,8 +81,6 @@ async function queueOnce(obj) {
         dedupeActive:true,idempotencyKey:`startup-tier:${obj.id}:${hash.digest('hex').slice(0,20)}`,createdBy:'system:startup-tier'});
         if (result.created) queuedAt.push(now);
     } finally { pending--; }
-    if (recent.size >= 1000) recent.delete(recent.keys().next().value);
-    recent.set(obj.id,now);
     return result;
 }
 function validate({obj,params}) {
