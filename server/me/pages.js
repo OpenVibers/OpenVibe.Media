@@ -452,7 +452,7 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
   ${recomputed ? `<p class="note" role="status">Usage recomputed for ${num(recomputed)} namespace${recomputed === '1' ? '' : 's'}.</p>` : ''}
   <div class="cols">
     ${card(num(r.jobs.failed.total), 'failed jobs')}
-    ${card(num(m.no_good_copy.total), 'ready objects with no good copy')}
+    ${card(m.no_good_copy.total == null ? 'Unknown' : num(m.no_good_copy.total), 'ready objects with no good copy' + (m.no_good_copy.as_of ? ` · counted ${fmtWhen(m.no_good_copy.as_of)}${m.no_good_copy.stale ? ' (last known)' : ''}` : ' · not counted yet'))}
     ${card(num(m.locations.missing_or_corrupt.length), 'missing or corrupt copies listed')}
     ${card(num(Object.values(projection.unprojected).reduce((a, b) => a + b, 0)), 'rows without an object')}
     ${card(num(t.pending_offload), 'VODs eligible to offload')}

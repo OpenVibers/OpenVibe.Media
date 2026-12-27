@@ -59,8 +59,7 @@ async function jobs(appId, limit) {
 
 async function missing(appId, limit) {
     const s = scoped(appId, 'o.app_id');
-    const q = { get: async (sql, p) => await db.get(sql, p), all: async (sql, p) => await db.all(sql, p) };
-    const noGood = await copyReport.countNoGoodCopy(q, { appId });
+    const noGood = await copyReport.noGoodCopyReader(db)(appId);
     const hasVerifications = await tableExists('media_verifications');
     const noGoodList = (await db.all(`SELECT o.id, o.app_id, o.kind, o.legacy_ref, o.size_bytes${hasVerifications ? ', v.status AS verify_status, v.verified_at' : ''}
                                FROM media_objects o${hasVerifications ? ' LEFT JOIN media_verifications v ON v.object_id = o.id' : ''}
@@ -107,7 +106,7 @@ async function missing(appId, limit) {
         };
     } catch { layoutLeft = null; }
     return {
-        no_good_copy: { total: noGood, objects: noGoodList },
+        no_good_copy: { total: noGood.count, as_of: noGood.as_of, stale: noGood.stale, objects: noGoodList },
         layout_left: layoutLeft,
         locations: { by_provider_state: byState, missing_or_corrupt: bad },
         vods_quarantined: quarantined,

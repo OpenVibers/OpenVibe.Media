@@ -22,9 +22,79 @@ const NO_GOOD_COPY_WHERE = `o.lifecycle_status = 'ready'
     AND NOT EXISTS (SELECT 1 FROM media_locations l WHERE l.object_id = o.id AND l.state IN ('present', 'pending') AND ${checksumAgreesSql('l', 'o')})
     AND NOT ${virtualSql('o')}`;
 
+function countOf(n) {
+    if (!['number', 'bigint', 'string'].includes(typeof n) || (typeof n === 'string' && !/^\d+$/.test(n)) || !Number.isSafeInteger(Number(n)) || Number(n) < 0) {
+        throw new Error('missing-copy count unreadable');
+    }
+    return Number(n);
+}
+
 async function countNoGoodCopy(q, { appId = null } = {}) {
     const r = await q.get(`SELECT COUNT(*) AS n FROM media_objects o WHERE ${NO_GOOD_COPY_WHERE}${appId ? ' AND o.app_id = ?' : ''}`, appId ? [appId] : []);
-    return Number(r && r.n) || 0;
+    return countOf(r && r.n);
+}
+
+// One scan answers both the service-wide and each tenant's count. A scoped
+// caller receives only its own count, never the other tenants' numbers.
+const NO_GOOD_COPY_GROUPED_SQL = `SELECT o.app_id, COUNT(*) AS n FROM media_objects o WHERE ${NO_GOOD_COPY_WHERE} GROUP BY o.app_id ORDER BY o.app_id`;
+const FIVE_MINUTES = 5 * 60_000;
+const HOUR = 60 * 60_000;
+const configuredMs = Number(process.env.MEDIA_NO_GOOD_COPY_CACHE_MS || 0);
+const NO_GOOD_COPY_MS = process.env.NODE_ENV === 'production'
+    ? Math.max(FIVE_MINUTES, Number.isFinite(configuredMs) ? configuredMs : 0)
+    : Math.max(0, Number.isFinite(configuredMs) ? configuredMs : 0);
+
+/**
+ * Presentation snapshot (health, metrics, operator status), per store. A
+ * positive interval always serves the last committed count immediately,
+ * including null before the first answer. One refresh is in flight, with
+ * the same retry interval after failure. A zero interval is for tests and
+ * development reading their own writes, and still coalesces concurrent reads.
+ */
+function createNoGoodCopyReader(read, { keepMs = NO_GOOD_COPY_MS, now = Date.now, log = console } = {}) {
+    let last = null, pending = null, nextAt = -Infinity, lastFailureLog = -Infinity, failed = false;
+    function refresh(at) {
+        nextAt = at + keepMs;
+        pending = Promise.resolve().then(read).then((rows) => {
+            if (!Array.isArray(rows)) throw new Error('missing-copy count unreadable');
+            const byApp = new Map();
+            let total = 0;
+            for (const row of rows) {
+                if (!row || typeof row.app_id !== 'string' || byApp.has(row.app_id)) throw new Error('missing-copy count unreadable');
+                const n = countOf(row.n);
+                byApp.set(row.app_id, n);
+                total = countOf(total + n);
+            }
+            last = { total, byApp, atMs: at, as_of: new Date(at).toISOString() };
+            failed = false;
+        }).catch((err) => {
+            failed = true;
+            const t = now();
+            if (t - lastFailureLog >= HOUR) {
+                lastFailureLog = t;
+                const reason = String(err && err.message || err).replace(/\s+/g, ' ').slice(0, 160);
+                try { log.warn('[Media] missing-copy count failed: ' + reason + (last ? '; keeping the last count' : '; count unknown')); } catch {}
+            }
+        }).finally(() => { pending = null; });
+        return pending;
+    }
+    return async (appId = null) => {
+        const at = now();
+        if (!pending && at >= nextAt) refresh(at);
+        if (keepMs === 0 && pending) await pending;
+        return last
+            ? { count: appId ? (last.byApp.get(appId) || 0) : last.total, as_of: last.as_of, stale: failed || (keepMs > 0 && now() - last.atMs >= keepMs) }
+            : { count: null, as_of: null, stale: false };
+    };
+}
+
+const readers = new WeakMap();
+function noGoodCopyReader(db, opts = {}) {
+    const handle = typeof db.getDb === 'function' ? db.getDb() : typeof db.handle === 'function' ? db.handle() : db;
+    if (!readers.has(handle)) {
+        readers.set(handle, createNoGoodCopyReader(() => handle.prepare(NO_GOOD_COPY_GROUPED_SQL).all(), opts));
+    }
+    return readers.get(handle);
 }
 
 async function listNoGoodCopy(q, { appId = null } = {}) {
@@ -106,4 +176,4 @@ function formatReport(report) {
     return out.join('\n');
 }
 
-module.exports = { NO_GOOD_COPY_WHERE, countNoGoodCopy, listNoGoodCopy, references, buildReport, formatReport };
+module.exports = { NO_GOOD_COPY_WHERE, NO_GOOD_COPY_GROUPED_SQL, NO_GOOD_COPY_MS, countNoGoodCopy, createNoGoodCopyReader, noGoodCopyReader, listNoGoodCopy, references, buildReport, formatReport };
