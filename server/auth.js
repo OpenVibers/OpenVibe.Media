@@ -50,7 +50,8 @@ async function fetchNetworkPublicKey() { return await keys.refresh(); }
 
 /**
  * A Network session token for this service, or null: RS256, issuer, expiry, never a service principal or a typed
- * token (openvibe-sdk/auth verifyUserToken), and `aud` must include openvibe.media when it is present.
+ * token (openvibe-sdk/auth verifyUserToken), `aud` must include openvibe.media when it is present, and it must be
+ * newer than the person's sign-out-everywhere cutoff (server/revocations.js).
  */
 async function verifyUserJwt(token) {
     if (!token) return null;
@@ -60,6 +61,8 @@ async function verifyUserJwt(token) {
         const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
         if (!aud.includes('openvibe.media')) return null;
     }
+    // Issued before the person's sign-out-everywhere cutoff (network.user.token_valid_after): no longer valid here.
+    if (require('./revocations').isRevoked(payload)) return null;
     return payload;
 }
 
