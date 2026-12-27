@@ -82,7 +82,9 @@ retract, failed), the route asks the current anonymous decision (`service.indexA
 the words go out. `none` (refused) or `people` (a people-only share never admits an anonymous reader) is a 404;
 `link`, `public` and the conservative index-only `private` of a private column under an intentional link share
 answer the words (that one is still never sent to Search); a lookup that fails is a 503 without the words,
-neither a refusal nor a permission.
+neither a refusal nor a permission. `private` is only ever that classification of a readable item: a source
+confirmed gone since the plan was authorised (the legacy row, a part's VOD row or object, a clip's recording
+source missing, remapped, deleted, hidden or quarantined) is `none`, a refusal, never a readable `private`.
 
 A transcript Search holds that stops being public (made link-only, people or private, hidden, deleted, a
 source withdrawn) gets a `media.index_document.deleted` tombstone (`{ type: "transcript", id, revision }`):

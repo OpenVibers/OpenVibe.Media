@@ -661,26 +661,32 @@ function createTranscriptService({ fetchTranscripts = defaultFetchTranscripts, f
     }
 
     /**
-     * The narrowest current audience of an authorised transcript (public | link | people | private): the requested
-     * object's own visibility, its legacy row's sharing decision, and every source part's row and object, and a clip's
-     * recording source. Only 'public' may go to Search (index-document.js); a link-only (unlisted) transcript is read
-     * anonymously by whoever has the link but is never listed. A missing row is private.
+     * The narrowest current audience of an authorised transcript (public | link | people | private | none): the
+     * requested object's own visibility, its legacy row's sharing decision, and every source part's row and object,
+     * and a clip's recording source. Only 'public' may go to Search (index-document.js); a link-only (unlisted)
+     * transcript is read anonymously by whoever has the link but is never listed. 'private' is only the conservative
+     * classification of a readable item (a link share over a private column). A source confirmed gone since the plan
+     * was authorised (its legacy row, a part's row or object, the recording source missing, remapped, deleted or no
+     * longer servable) is 'none': a refusal, never a readable 'private'. A failed lookup throws (unknown, never none).
      */
     async function audienceOf(obj, src) {
+        const gone = (o) => !o || !objectAccess.safe(o);
         let out = objectAudience(obj);
         const legacy = await legacyRow(obj);
+        if (!legacy && (src.kind === 'vod' || src.kind === 'clip')) return 'none';
         if (legacy) out = narrower(out, (await currentAudience(legacy.kind, Number(legacy.row.id), legacy.row)).audience);
         for (const part of src.parts) {
             const v = await database.get('SELECT id, app_id, object_id, visibility, is_public FROM vods WHERE id = ? AND app_id = ?', [part.vodId, src.appId]);
-            if (!v) return 'private';
+            if (!v || String(v.object_id || '') !== String(part.objectId)) return 'none';
             out = narrower(out, (await currentAudience('vod', Number(v.id), v)).audience);
-            const partObj = await database.get('SELECT id, visibility FROM media_objects WHERE id = ?', [part.objectId]);
-            if (!partObj) return 'private';
+            const partObj = await database.get('SELECT id, visibility, lifecycle_status, review_status, review_category FROM media_objects WHERE id = ?', [part.objectId]);
+            if (gone(partObj)) return 'none';
             out = narrower(out, objectAudience(partObj));
         }
         if (src.sourceObject) {
-            const s = await database.get('SELECT id, visibility FROM media_objects WHERE id = ?', [src.sourceObject.id]);
-            out = narrower(out, s ? objectAudience(s) : 'private');
+            const s = await database.get('SELECT id, visibility, lifecycle_status, review_status, review_category FROM media_objects WHERE id = ?', [src.sourceObject.id]);
+            if (gone(s)) return 'none';
+            out = narrower(out, objectAudience(s));
         }
         return out;
     }

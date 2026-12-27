@@ -120,9 +120,10 @@ function tombstone(objectId, prev, outboxEvents, reason) {
 
 /**
  * Whether a current audience (service.indexAudience, or a read's doc.audience) refuses anonymous readers now:
- * 'none' (the service refused them) or 'people' (a people-only share never admits an anonymous reader). 'private' is
- * not a refusal by itself: it is the conservative index-only classification of a private column under an intentional
- * link share, which anonymous readers with the link may still read; 'link' and 'public' are readable.
+ * 'none' (the service refused them, or a source is confirmed gone) or 'people' (a people-only share never admits an
+ * anonymous reader). 'private' is not a refusal by itself: it is the conservative index-only classification of a
+ * private column under an intentional link share, which anonymous readers with the link may still read; 'link' and
+ * 'public' are readable.
  */
 const refusesAnonymous = (audience) => audience === 'none' || audience === 'people';
 

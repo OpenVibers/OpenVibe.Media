@@ -12,6 +12,7 @@
  *   - a visibility change committed while a send was open is caught after that send commits;
  *   - a read that began before a correction and finishes after it leaves the corrected revision in Search;
  *   - made private while the read's indexing waited: the read answers 404 without the words (and tombstones).
+ *   - a source confirmed gone right before the words go out is a refusal (404), never a readable link 'private'.
  *
  *   node test/transcript-index.test.js   (loads test/helpers/pg-preload.mjs itself)
  */
@@ -407,6 +408,99 @@ const express = require('express');
             const v2Obj = await objOf('vod', v2);
             const r2 = await retractTranscript({ objectId: v2Obj, recheck: async () => audience });
             assert.notEqual(r2.retracted, true);
+        }
+
+        // 12. confirmed-source-absence-independent-of-index: a source confirmed gone between the final confirmation's
+        // plan check and its audience lookup (the VOD row deleted, the part object deleted or hidden, the row remapped)
+        // is a refusal (404, no words, no CORS), never the readable 'private' of a link share; the link share itself
+        // still answers 200 and a failing lookup there is a 503. The race runs against the real database: `race` fires
+        // once, right before the audience lookup's first source query, after the plan was authorised.
+        let race = null;
+        const AUDIENCE_LOOKUP = /^SELECT id, (app_id, object_id, visibility, is_public FROM vods|visibility(, [a-z_, ]+)? FROM media_objects) WHERE id = \?/;
+        const racedDb = new Proxy(db, { get: (t, k) => {
+            if (k !== 'get') return typeof t[k] === 'function' ? t[k].bind(t) : t[k];
+            return async (sql, params) => {
+                if (race && AUDIENCE_LOOKUP.test(String(sql))) { const f = race; race = null; await f(sql); }
+                return t.get(sql, params);
+            };
+        } });
+        const racedService = createTranscriptService({ database: racedDb, fetchTranscripts: async (appId, ids) => {
+            const out = {};
+            for (const id of ids) out[id] = { segments: [{ start: 1, end: 3, text: `${words} (${id})` }], events: [] };
+            return out;
+        } });
+        // The read answers first; then the race is armed, so it fires inside the route's own final confirmation.
+        let armAfterGet = null;
+        const racedRoutes = { ...racedService, get: async (...args) => {
+            const out = await racedService.get(...args);
+            if (armAfterGet) { race = armAfterGet; armAfterGet = null; }
+            return out;
+        } };
+        const racedApps = [];
+        for (const extra of [{ indexTranscript: inert, retractTranscript: async () => ({ indexed: false }) }, {}]) {
+            const a = express();
+            a.use(createRoutes({ service: racedRoutes, authenticate: async () => actor, enabled: true, ...extra }));
+            const srv = http.createServer(a).listen(0);
+            if (!srv.listening) await new Promise((r) => srv.once('listening', r));
+            racedApps.push(srv);
+        }
+        const [inertRaced, indexedRaced] = racedApps.map((srv) => `http://127.0.0.1:${srv.address().port}`);
+        try {
+            words = 'Words only the owner may read now.';
+            const gone = [
+                ['the VOD row deleted', (vodId) => db.run('DELETE FROM vods WHERE id = ?', [vodId])],
+                ['the VOD row remapped', (vodId) => db.run('UPDATE vods SET object_id = NULL WHERE id = ?', [vodId])],
+                ['the part object deleted', async (vodId, objId) => db.run("UPDATE media_objects SET lifecycle_status = 'deleted' WHERE id = ?", [objId])],
+                ['the part object hidden', async (vodId, objId) => db.run("UPDATE media_objects SET review_status = 'hidden' WHERE id = ?", [objId])],
+            ];
+            for (const [label, drop] of gone) {
+                for (const b of [inertRaced, indexedRaced]) {
+                    const v = await mk(`Source gone: ${label}`, 'public');
+                    const vObj = await objOf('vod', v);
+                    armAfterGet = () => drop(v, vObj);
+                    const res = await fetch(`${b}/v1/transcripts/${vObj}${b === inertRaced ? '' : '.vtt'}`);
+                    assert.equal(race, null, `${label}: the race ran inside the confirmation`);
+                    await body404(res);
+                    assert.deepStrictEqual(await sent(vObj), [], `${label}: nothing sent to Search`);
+                }
+            }
+            // The decision itself, asked directly: a confirmed missing source is 'none' (refused), not 'private'.
+            const direct = await mk('Source gone, asked directly', 'public');
+            const directObj = await objOf('vod', direct);
+            race = () => db.run('DELETE FROM vods WHERE id = ?', [direct]);
+            assert.equal(await racedService.indexAudience(directObj), 'none');
+            assert.equal(indexing.refusesAnonymous(await (async () => {
+                const again = await mk('Part object gone, asked directly', 'public');
+                const againObj = await objOf('vod', again);
+                race = () => db.run("UPDATE media_objects SET lifecycle_status = 'deleted' WHERE id = ?", [againObj]);
+                return racedService.indexAudience(againObj);
+            })()), true);
+            // Positive permission: the intentional link share over a private column keeps its words through the same
+            // service (its classification is still 'private', never 'none').
+            const keepLink = await mk('Private column, link share, raced service', 'private');
+            const keepLinkObj = await objOf('vod', keepLink);
+            await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'link')`, [String(keepLink), owner]);
+            assert.equal(await racedService.indexAudience(keepLinkObj), 'private');
+            for (const b of [inertRaced, indexedRaced]) {
+                const res = await fetch(`${b}/v1/transcripts/${keepLinkObj}`);
+                assert.equal(res.status, 200, 'an intentional link-only transcript stays readable');
+                assert.match((await res.json()).text, /owner may read/);
+            }
+            assert.deepStrictEqual(await sent(keepLinkObj), []);
+            // Unknown sibling: the audience lookup itself fails inside the confirmation → 503, no words, no CORS, nothing sent.
+            const fails = await mk('Audience lookup fails', 'public');
+            const failsObj = await objOf('vod', fails);
+            armAfterGet = async () => { throw new Error('database down'); };
+            const res503 = await fetch(`${inertRaced}/v1/transcripts/${failsObj}`);
+            const text503 = await res503.text();
+            assert.equal(res503.status, 503, 'a failed lookup is unavailable, neither a refusal nor a permission');
+            assert.doesNotMatch(text503, /owner may read/);
+            assert.equal(res503.headers.get('access-control-allow-origin'), null);
+            assert.deepStrictEqual(await sent(failsObj), []);
+            assert.equal((await fetch(`${inertRaced}/v1/transcripts/${failsObj}`)).status, 200, 'answered once the lookup works');
+        } finally {
+            race = null; armAfterGet = null;
+            for (const srv of racedApps) await new Promise((r) => srv.close(r));
         }
     } finally {
         await new Promise((r) => server.close(r));
