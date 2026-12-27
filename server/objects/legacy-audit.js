@@ -35,10 +35,10 @@ function storeDigest(loc, h) {
 
 async function sameProjection(loc, obj) {
     const current = await db.get(`SELECT l.id FROM media_locations l JOIN media_objects o ON o.id = l.object_id
-        WHERE l.id = ? AND l.key = ? AND l.provider_checksum IS NULL
+        WHERE l.id = ? AND l.key = ? AND l.bucket IS NOT DISTINCT FROM ? AND l.provider_checksum IS NULL
           AND l.checksum IS NOT DISTINCT FROM ? AND l.size_bytes IS NOT DISTINCT FROM ?
           AND l.state = ? AND o.content_hash IS NOT DISTINCT FROM ?`,
-    [loc.id, loc.key, loc.checksum, loc.size_bytes, loc.state, obj.content_hash]);
+    [loc.id, loc.key, loc.bucket ?? null, loc.checksum, loc.size_bytes, loc.state, obj.content_hash]);
     return !!current;
 }
 
@@ -51,31 +51,34 @@ async function check(loc, obj, h, { head, read } = {}) {
         if (!await sameProjection(loc, obj)) return null;
         if (expected && digest !== expected) return { state: 'corrupt', note: 'store SHA-256 differs from recorded content' };
         const saved = await db.run(`UPDATE media_locations SET provider_checksum = ?, checksum = ?, provider_etag = NULL, updated_at = ov_now()
-            WHERE id = ? AND key = ? AND provider_checksum IS NULL AND checksum IS NOT DISTINCT FROM ?
+            WHERE id = ? AND key = ? AND bucket IS NOT DISTINCT FROM ? AND provider_checksum IS NULL AND checksum IS NOT DISTINCT FROM ?
               AND size_bytes IS NOT DISTINCT FROM ? AND state = ?
               AND EXISTS (SELECT 1 FROM media_objects o WHERE o.id = media_locations.object_id
                 AND o.content_hash IS NOT DISTINCT FROM ?)`,
         [loc.provider === 'b2' ? h.metadataSha256 : h.checksumSha256, expected || digest,
-            loc.id, loc.key, loc.checksum, loc.size_bytes, loc.state, obj.content_hash]);
+            loc.id, loc.key, loc.bucket ?? null, loc.checksum, loc.size_bytes, loc.state, obj.content_hash]);
         if (saved.changes !== 1) return null;
-        return { state: 'present', note: 'store SHA-256 checked by HEAD', receipt: loc.provider === 'b2' ? h.metadataSha256 : h.checksumSha256 };
+        return { state: 'present', note: 'store SHA-256 checked by HEAD', receipt: loc.provider === 'b2' ? h.metadataSha256 : h.checksumSha256, etag: null };
     }
-    if (!read || !head || !h.etag || !await reserve(Number(h.size))) return null;
-    const actual = await read(loc.provider, loc.key);
+    // The read is bounded by what was reserved and pinned to the revision the HEAD saw: a copy that grew or was
+    // replaced in between is refused by the reader before more than the reservation leaves the store.
+    const size = Number(h.size);
+    if (!read || !head || !h.etag || !await reserve(size)) return null;
+    const actual = await read(loc.provider, loc.key, { maxBytes: size, etag: h.etag, bucket: loc.bucket ?? null });
     if (!actual || !SHA256.test(actual.sha256 || '') || Number(actual.size) !== Number(h.size)) return null;
     const after = await head(loc.provider, loc.key, loc.bucket);
     if (!after || after.etag !== h.etag || Number(after.size) !== Number(h.size)) return null;
     if (!await sameProjection(loc, obj)) return null;
     const matches = !expected || actual.sha256.toLowerCase() === expected;
     const saved = await db.run(`UPDATE media_locations SET provider_checksum = ?, provider_etag = ?, checksum = ?, updated_at = ov_now()
-        WHERE id = ? AND key = ? AND provider_checksum IS NULL AND checksum IS NOT DISTINCT FROM ?
+        WHERE id = ? AND key = ? AND bucket IS NOT DISTINCT FROM ? AND provider_checksum IS NULL AND checksum IS NOT DISTINCT FROM ?
           AND size_bytes IS NOT DISTINCT FROM ? AND state = ?
           AND EXISTS (SELECT 1 FROM media_objects o WHERE o.id = media_locations.object_id
             AND o.content_hash IS NOT DISTINCT FROM ?)`,
-    [actual.sha256.toLowerCase(), h.etag, matches ? actual.sha256.toLowerCase() : expected, loc.id, loc.key,
+    [actual.sha256.toLowerCase(), h.etag, matches ? actual.sha256.toLowerCase() : expected, loc.id, loc.key, loc.bucket ?? null,
         loc.checksum, loc.size_bytes, loc.state, obj.content_hash]);
     if (saved.changes !== 1) return null;
-    return { state: matches ? 'present' : 'corrupt', note: matches ? 'one-time SHA-256 read, revision retained' : 'one-time SHA-256 read differs from recorded content', receipt: actual.sha256.toLowerCase() };
+    return { state: matches ? 'present' : 'corrupt', note: matches ? 'one-time SHA-256 read, revision retained' : 'one-time SHA-256 read differs from recorded content', receipt: actual.sha256.toLowerCase(), etag: h.etag };
 }
 
 module.exports = { check, remaining, reserve, storeDigest, LIMIT };

@@ -497,10 +497,10 @@ async function uploadFile(provider, key, filePath, contentType = 'video/webm', {
     return checked;
 }
 
-async function readObject(provider, key, purpose) {
+async function readObject(provider, key, purpose, extra = {}) {
     const reads = require('../placement/b2-reads');
     await reads.requireRoom(provider, purpose);
-    try { return await clientFor(provider).send(new S3.GetObjectCommand({ Bucket: PROVIDER_ENV[provider].bucket, Key: key })); }
+    try { return await clientFor(provider).send(new S3.GetObjectCommand({ ...extra, Bucket: PROVIDER_ENV[provider].bucket, Key: key })); }
     catch (err) {
         if (await reads.noteRefusal(provider, err)) throw reads.waitError();
         throw err;
@@ -567,25 +567,45 @@ async function copyBetweenProviders(srcProvider, dstProvider, key) {
 /**
  * Read one stored object through and hash it: { sha256, size }, or null when it is not there. Used to check a
  * copy byte for byte after it was written (R2 egress is free; the object tiering bounds the size it reads).
+ *
+ * `maxBytes` bounds what may leave the store: the GET asks for that range only and the stream is cut at it, so an
+ * object that grew after its HEAD costs at most what was reserved. `ifMatch` pins the revision the HEAD saw. Either
+ * way the answer is null (no verdict) when the object is not exactly `maxBytes` long or is another revision.
  */
-async function sha256Object(provider, key) {
+async function sha256Object(provider, key, { maxBytes = null, ifMatch = null } = {}) {
     const client = clientFor(provider);
     if (!client) throw new Error(`Provider ${provider} not configured`);
     loadSdk();
+    const bounded = maxBytes !== null && maxBytes !== undefined;
+    if (bounded && (!Number.isSafeInteger(maxBytes) || maxBytes <= 0)) throw new Error('a bounded read needs a positive byte limit');
+    const extra = { ...(bounded ? { Range: `bytes=0-${maxBytes - 1}` } : {}), ...(ifMatch ? { IfMatch: ifMatch } : {}) };
     let obj;
     try {
-        obj = await readObject(provider, key, 'verify');
+        obj = await readObject(provider, key, 'verify', extra);
     } catch (err) {
         if (err?.$metadata?.httpStatusCode === 404 || err?.name === 'NoSuchKey' || err?.name === 'NotFound') return null;
+        // Another revision than the one the HEAD saw (If-Match), or no byte in range: no verdict, nothing read.
+        if (bounded && [412, 416].includes(err?.$metadata?.httpStatusCode)) return null;
         throw err;
+    }
+    const reads = require('../placement/b2-reads');
+    reads.add(provider, 'verify', 0);
+    if (bounded) {
+        // The whole object's length: Content-Range when the store honoured the range, else Content-Length.
+        const range = /\/(\d+)$/.exec(String(obj.ContentRange || ''));
+        const total = range ? Number(range[1]) : Number(obj.ContentLength);
+        if (total !== maxBytes || (ifMatch && obj.ETag && obj.ETag !== ifMatch)) { obj.Body?.destroy?.(); return null; }
     }
     const hash = require('crypto').createHash('sha256');
     let size = 0;
     // Counted as each chunk comes, like meter(): a long check that runs past midnight, a flush or a stop is on the
     // day and in the counts its bytes were read in, not only once it ends.
-    const reads = require('../placement/b2-reads');
-    reads.add(provider, 'verify', 0);
-    for await (const chunk of obj.Body) { hash.update(chunk); size += chunk.length; reads.add(provider, 'verify', chunk.length, { reads: 0 }); }
+    for await (const chunk of obj.Body) {
+        reads.add(provider, 'verify', chunk.length, { reads: 0 });
+        if (bounded && size + chunk.length > maxBytes) { obj.Body.destroy?.(); return null; }
+        hash.update(chunk); size += chunk.length;
+    }
+    if (bounded && size !== maxBytes) return null;
     return { sha256: hash.digest('hex'), size };
 }
 

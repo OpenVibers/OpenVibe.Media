@@ -209,19 +209,23 @@ async function upsertLocation(objectId, loc) {
             loc.state || 'pending', loc.checksum || null, loc.size_bytes ?? null, verifiedAt, loc.providerChecksum || null]);
         return;
     }
-    const keep = existing.key === loc.key && (loc.state || 'pending') === 'pending' && existing.state !== 'pending';
+    // A copy is its bucket and key: the same key in another bucket is other bytes, so it starts pending and nothing
+    // proven about the old copy (state, verified_at, checksum, store receipt, audited revision) carries over.
+    const bucket = loc.bucket ?? existing.bucket;
+    const sameCopy = existing.key === loc.key && (bucket || null) === (existing.bucket || null);
+    const keep = sameCopy && (loc.state || 'pending') === 'pending' && existing.state !== 'pending';
     // A changed checksum at the same key is different bytes: the prior verified_at proved
     // the old ones and must not carry over without re-verification.
     const sameChecksum = loc.checksum == null || existing.checksum === loc.checksum;
     await db.run(`UPDATE media_locations SET bucket = ?, key = ?, storage_class = ?, state = ?, checksum = ?, size_bytes = ?, verified_at = ?, provider_checksum = ?, provider_etag = ?,
                    updated_at = ov_now() WHERE id = ?`,
-    [loc.bucket ?? existing.bucket, loc.key, loc.storage_class || existing.storage_class,
+    [bucket, loc.key, loc.storage_class || existing.storage_class,
         keep ? existing.state : (loc.state || 'pending'),
-        loc.clearChecksum ? null : (loc.checksum ?? (existing.key === loc.key ? existing.checksum : null)),
+        loc.clearChecksum ? null : (loc.checksum ?? (sameCopy ? existing.checksum : null)),
         keep ? existing.size_bytes : (loc.size_bytes ?? null),
-        loc.clearChecksum ? null : keep ? (sameChecksum ? existing.verified_at : verifiedAt) : (verifiedAt || (existing.key === loc.key && loc.state === existing.state && sameChecksum ? existing.verified_at : null)),
-        loc.providerChecksum ?? (existing.key === loc.key && sameChecksum && !loc.clearChecksum ? existing.provider_checksum : null),
-        loc.providerChecksum || loc.clearChecksum || existing.key !== loc.key || !sameChecksum ? null : existing.provider_etag,
+        loc.clearChecksum ? null : keep ? (sameChecksum ? existing.verified_at : verifiedAt) : (verifiedAt || (sameCopy && loc.state === existing.state && sameChecksum ? existing.verified_at : null)),
+        loc.providerChecksum ?? (sameCopy && sameChecksum && !loc.clearChecksum ? existing.provider_checksum : null),
+        loc.providerChecksum || loc.clearChecksum || !sameCopy || !sameChecksum ? null : existing.provider_etag,
         existing.id]);
 }
 
@@ -230,13 +234,14 @@ async function setLocationState(locationId, { state, size_bytes, verified = true
                    updated_at = ov_now() WHERE id = ?`, [state, size_bytes ?? null, locationId]);
 }
 
-/** A verdict from a look at `loc` (a HEAD, a stat): written only while the row still names the key and the upload
- *  receipt that were looked at. A copy that replaced it during the look (another key, or a new receipt at the same
+/** A verdict from a look at `loc` (a HEAD, a stat): written only while the row still names the bucket, key, upload
+ *  receipt and audited revision that were looked at. A copy that replaced it during the look (another key, or a new receipt at the same
  *  key) keeps its own state; false when nothing was written. */
 async function setLocationVerdict(loc, { state, size_bytes }) {
     const r = await db.run(`UPDATE media_locations SET state = ?, size_bytes = COALESCE(?, size_bytes), verified_at = ov_now(), updated_at = ov_now()
-                   WHERE id = ? AND key = ? AND provider_checksum IS NOT DISTINCT FROM ?`,
-    [state, size_bytes ?? null, loc.id, loc.key, loc.provider_checksum ?? null]);
+                   WHERE id = ? AND key = ? AND bucket IS NOT DISTINCT FROM ? AND provider_checksum IS NOT DISTINCT FROM ?
+                     AND provider_etag IS NOT DISTINCT FROM ?`,
+    [state, size_bytes ?? null, loc.id, loc.key, loc.bucket ?? null, loc.provider_checksum ?? null, loc.provider_etag ?? null]);
     return r.changes > 0;
 }
 

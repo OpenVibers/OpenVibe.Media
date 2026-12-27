@@ -37,9 +37,11 @@ const ISSUES = ['no_canonical_location', 'canonical_missing_replica_present', 'n
     'size_mismatch', 'hash_mismatch', 'stale_copy', 'orphan_location', 'deleted_publicly_reachable', 'missing_projection', 'incomplete_multipart'];
 
 /** Real provider: undefined when the provider is not configured here (cannot verify), null on 404. */
-async function defaultHead(provider, key) {
+async function defaultHead(provider, key, bucket = null) {
     const vs = require('../vod/vod-storage');
     if (!vs.providerConfigured(provider)) return undefined;
+    // A copy recorded in another bucket is not looked at here: a HEAD of the configured bucket would judge other bytes.
+    if (bucket && vs.bucketFor(provider) && bucket !== vs.bucketFor(provider)) return undefined;
     return await vs.headObject(provider, key);
 }
 
