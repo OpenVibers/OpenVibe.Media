@@ -28,7 +28,8 @@
  *                           Step 4 of the storage sweep (server/vod/vod-storage.js runSweep), which a restore
  *                           drill never starts (and this refuses under MEDIA_DRILL anyway)
  *   promote(id, ctx)        add a verified R2 copy: the canonical copy is hashed again (sha256 = content_hash),
- *                           uploaded (or copied from B2), and the R2 copy HEADed and read back (size and sha256)
+ *                           uploaded (or copied from B2), and the R2 copy HEADed for its store-validated
+ *                           SHA-256 and size without downloading it again
  *                           before it is recorded present, which makes it the playback source
  *   demote(id, ctx)         remove the R2 copy, after the canonical copy is confirmed good (hashed again)
  *   candidates({ appId })   what the policy would promote now, and what would refuse it (database only)
@@ -378,33 +379,30 @@ async function promote(objectId, ctx = {}) {
     if (!check.ok) return await log('refused', `${why}; refused: ${check.why}`, { error: check.why });
     const key = r2KeyFor(obj, canon);
     const size = Number(obj.size_bytes);
+    let copied;
     try {
-        if (check.source.file) await vs.uploadFile('r2', key, check.source.file, obj.mime_type || 'application/octet-stream');
-        else await vs.copyBetweenProviders('b2', 'r2', key);
-        const head = await vs.headObject('r2', key);
-        if (!head || head.size !== size) throw new Error(`the R2 copy is ${head ? `${head.size} bytes` : 'missing'}, not ${size} bytes`);
-        const read = await vs.sha256Object('r2', key);
-        if (!read || read.sha256 !== obj.content_hash) throw new Error('the R2 copy read back does not match the sha256 on record');
+        copied = check.source.file ? await vs.uploadFile('r2', key, check.source.file, obj.mime_type || 'application/octet-stream')
+            : await vs.copyBetweenProviders('b2', 'r2', key);
+        if (copied.size !== size) throw new Error(`the R2 copy is ${copied.size} bytes, not ${size} bytes`);
+        if (copied.sha256 !== obj.content_hash) throw new Error('the R2 copy does not match the sha256 on record');
     } catch (err) {
         if (require('../placement/b2-reads').isDeferred(err)) return { ok: false, outcome: 'refused', deferred: true, retry_at: err.retryAt };
-        await vs.deleteObject('r2', key).catch(() => {});      // never leave an unrecorded or unverified copy behind
         return await log('failed', `${why}; the copy to R2 did not verify`, { error: err.message });
     }
 
-    // A hold placed (or a delete made) while the bytes were copied wins: the new copy was never recorded, so
-    // removing it moves nothing anyone could see.
+    // A hold placed (or a delete made) while the bytes were copied wins: leave the
+    // unrecorded copy in place for inspection instead of deleting bytes on an uncertain check.
     const now = await model().getObject(obj.id);
     if (!now || await model().isHeld(obj.id) || now.lifecycle_status !== 'ready') {
-        await vs.deleteObject('r2', key).catch(() => {});
         const heldNow = !!now && now.lifecycle_status === 'ready';
-        return await log('refused', `${why}; refused: the object was ${!now ? 'removed' : now.lifecycle_status !== 'ready' ? now.lifecycle_status : 'put under a hold'} during the copy (the copy was removed)`,
+        return await log('refused', `${why}; refused: the object was ${!now ? 'removed' : now.lifecycle_status !== 'ready' ? now.lifecycle_status : 'put under a hold'} during the copy`,
             heldNow ? { error: 'held', held: true } : { error: 'changed during the copy' });
     }
     await db.getDb().tx(async () => {
         // A fresh row: its created_at is when the object entered R2 (the demotion's "in R2 at least that long").
         await db.run("DELETE FROM media_locations WHERE object_id = ? AND provider = 'r2'", [obj.id]);
         await model().upsertLocation(obj.id, { provider: 'r2', bucket: vs.bucketFor('r2'), key, storage_class: 'cache', state: 'present',
-            checksum: obj.content_hash, size_bytes: size, verified: true });
+            checksum: obj.content_hash, providerChecksum: copied.providerChecksum, size_bytes: size, verified: true });
         await model().setLocationState(canon.id, { state: 'present', size_bytes: size });
         await events().recordPlacement('media.replica.ready', obj.app_id, subjectOf(obj), {
             object_id: obj.id, app_id: obj.app_id || null, class: storagePolicy.classOf(obj), action: 'promote',

@@ -32,6 +32,8 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const { Transform } = require('stream');
 const config = require('../config');
 const db = require('../db/database');
 
@@ -296,15 +298,57 @@ async function headObject(provider, key) {
     if (!client) return null;
     const started = Date.now();
     try {
-        const res = await client.send(new S3.HeadObjectCommand({ Bucket: PROVIDER_ENV[provider].bucket, Key: key }));
+        const args = { Bucket: PROVIDER_ENV[provider].bucket, Key: key };
+        let res;
+        try {
+            res = await client.send(new S3.HeadObjectCommand({ ...args,
+                ...(provider === 'r2' ? { ChecksumMode: 'ENABLED' } : {}) }));
+        } catch (err) {
+            // Keep ordinary R2 HEADs usable if this account does not accept checksum-mode.
+            // The upload verifier still fails closed when the fallback has no checksum.
+            if (provider !== 'r2' || ![400, 501].includes(err?.$metadata?.httpStatusCode)) throw err;
+            res = await client.send(new S3.HeadObjectCommand(args));
+        }
         observeProvider(provider, 'head', true, Date.now() - started);
-        return { size: Number(res.ContentLength || 0), etag: res.ETag || null };
+        return { size: Number(res.ContentLength || 0), etag: res.ETag || null,
+            checksumSha256: res.ChecksumSHA256 || null, checksumType: res.ChecksumType || null };
     } catch (err) {
         if (await require('../placement/b2-reads').noteRefusal(provider, err)) throw require('../placement/b2-reads').waitError();
         if (err?.$metadata?.httpStatusCode === 404 || err?.name === 'NotFound' || err?.name === 'NoSuchKey') return null;
         observeProvider(provider, 'head', false, Date.now() - started);
         throw err;
     }
+}
+
+/** Hash exactly the bytes sent to R2, including a stream copied from B2. */
+function hashingBody(source) {
+    const hash = crypto.createHash('sha256');
+    let size = 0;
+    const body = new Transform({ transform(chunk, _encoding, done) {
+        hash.update(chunk);
+        size += chunk.length;
+        done(null, chunk);
+    } });
+    source.on('error', (err) => body.destroy(err));
+    source.pipe(body);
+    return { body, finish: () => ({ sha256: hash.digest('hex'), size }) };
+}
+
+/** Multipart SHA-256 is a composite of the validated part hashes, not the whole-file hash. */
+function expectedR2Checksum(upload, sha256) {
+    const parts = upload.uploadedParts || [];
+    if (!parts.length) return Buffer.from(sha256, 'hex').toString('base64');
+    if (parts.some((part) => !part.ChecksumSHA256)) throw new Error('R2 did not return every part SHA-256');
+    const digest = crypto.createHash('sha256');
+    for (const part of parts) digest.update(Buffer.from(part.ChecksumSHA256, 'base64'));
+    return `${digest.digest('base64')}-${parts.length}`;
+}
+
+function checkedR2Upload(upload, head, sha256, size) {
+    if (!head || head.size !== size) throw new Error('R2 copy size did not match the uploaded bytes');
+    const expected = expectedR2Checksum(upload, sha256);
+    if (!head.checksumSha256 || head.checksumSha256 !== expected) throw new Error('R2 HEAD SHA-256 did not match the uploaded bytes');
+    return { size, sha256, providerChecksum: expected };
 }
 
 /** One provider round-trip into the rolling signals (placement/signals.js) and the Prometheus
@@ -342,13 +386,15 @@ async function uploadFile(provider, key, filePath, contentType = 'video/webm', {
     const onAbort = () => abort.abort(signal.reason instanceof Error ? signal.reason : new Error('upload aborted'));
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
     const deadline = setTimeout(() => abort.abort(new Error(`upload deadline exceeded (${Math.round(uploadTimeoutMs(size) / 60000)} min for ${(size / 1048576).toFixed(0)} MB)`)), uploadTimeoutMs(size));
+    const hashed = provider === 'r2' ? hashingBody(fs.createReadStream(filePath)) : null;
     const upload = new LibStorage.Upload({
         client,
         params: {
             Bucket: PROVIDER_ENV[provider].bucket,
             Key: key,
-            Body: fs.createReadStream(filePath),
+            Body: hashed ? hashed.body : fs.createReadStream(filePath),
             ContentType: contentType,
+            ...(hashed ? { ChecksumAlgorithm: 'SHA256' } : {}),
         },
         partSize: 64 * 1024 * 1024,
         queueSize: 3,
@@ -364,19 +410,25 @@ async function uploadFile(provider, key, filePath, contentType = 'video/webm', {
         clearTimeout(deadline);
         if (signal) signal.removeEventListener('abort', onAbort);
     }
-    const deletedSize = recentlyDeleted.get(`${provider}:${key}`);
-    if (before || deletedSize != null) {
-        recentlyDeleted.delete(`${provider}:${key}`);
-        const r = await shield.purge({ provider, key, size: Math.max(size, (before && before.size) || 0, deletedSize || 0), presign: presignGet });
-        if (r.failed) console.warn(`[VodStorage] shield refresh ${provider}:${key}: ${r.failed} of ${r.slices} slices not refreshed`);
-    }
     // Verify size before anything destructive happens
     const localSize = fs.statSync(filePath).size;
     const head = await headObject(provider, key);
     if (!head || head.size !== localSize) {
         throw new Error(`Upload verification failed for ${provider}:${key} (local ${localSize}, remote ${head ? head.size : 'missing'})`);
     }
-    return { size: localSize };
+    let checked = { size: localSize };
+    if (hashed) {
+        const sent = hashed.finish();
+        if (sent.size !== localSize) throw new Error('R2 upload source changed while it was read');
+        checked = checkedR2Upload(upload, head, sent.sha256, sent.size);
+    }
+    const deletedSize = recentlyDeleted.get(`${provider}:${key}`);
+    if (before || deletedSize != null) {
+        recentlyDeleted.delete(`${provider}:${key}`);
+        const r = await shield.purge({ provider, key, size: Math.max(size, (before && before.size) || 0, deletedSize || 0), presign: presignGet });
+        if (r.failed) console.warn(`[VodStorage] shield refresh ${provider}:${key}: ${r.failed} of ${r.slices} slices not refreshed`);
+    }
+    return checked;
 }
 
 async function readObject(provider, key, purpose) {
@@ -399,13 +451,16 @@ async function copyBetweenProviders(srcProvider, dstProvider, key) {
     const shield = require('../placement/shield');
     const before = shield.enabled(dstProvider) ? await headObject(dstProvider, key).catch(() => null) : null;
     const obj = await readObject(srcProvider, key, 'move');
+    const metered = require('../placement/b2-reads').meter(srcProvider, 'move', obj.Body);
+    const hashed = dstProvider === 'r2' ? hashingBody(metered) : null;
     const upload = new LibStorage.Upload({
         client: dst,
         params: {
             Bucket: PROVIDER_ENV[dstProvider].bucket,
             Key: key,
-            Body: require('../placement/b2-reads').meter(srcProvider, 'move', obj.Body),
+            Body: hashed ? hashed.body : metered,
             ContentType: obj.ContentType || 'video/webm',
+            ...(hashed ? { ChecksumAlgorithm: 'SHA256' } : {}),
         },
         partSize: 64 * 1024 * 1024,
         queueSize: 3,
@@ -417,11 +472,13 @@ async function copyBetweenProviders(srcProvider, dstProvider, key) {
     if (!head || (expected && head.size !== expected)) {
         throw new Error(`Copy verification failed for ${key} at ${dstProvider}`);
     }
+    const sent = hashed ? hashed.finish() : null;
+    const checked = sent ? checkedR2Upload(upload, head, sent.sha256, sent.size) : { size: head.size };
     if (before) {
         const r = await shield.purge({ provider: dstProvider, key, size: Math.max(head.size, before.size || 0), presign: presignGet });
         if (r.failed) console.warn(`[VodStorage] shield refresh ${dstProvider}:${key}: ${r.failed} of ${r.slices} slices not refreshed`);
     }
-    return { size: head.size };
+    return checked;
 }
 
 /**

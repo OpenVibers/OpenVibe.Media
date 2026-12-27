@@ -3,7 +3,7 @@
 // IP address or subject id (server/objects/popularity.js), rolled into a 7-day figure; the revisioned policy
 // media.object_tier with its activation gate off by default (server/objects/tier-policy.js); and the sweep
 // and moves (server/objects/tiering.js): dry runs while the gate is off, thresholds, holds, the verified
-// canonical copy, promotion (copy, then size and sha256 of the R2 copy) and demotion (never the last good
+// canonical copy, promotion (validated upload and HEAD checksum) and demotion (never the last good
 // copy), every decision logged and counted, the admin API, the operator views and /o/:id playing from R2.
 // A fake S3 (B2 and R2 buckets) is spoken to by the real AWS SDK through the storage engine.
 const assert = require('assert');
@@ -20,6 +20,7 @@ const crypto = require('crypto');
 
     const buckets = { 'b2-bucket': new Map(), 'r2-bucket': new Map() };
     const fault = { refusePut: null, corruptPut: null, keepOnDelete: null };
+    let r2Gets = 0;
     function decodeAwsChunked(buf) {
         const out = [];
         let i = 0;
@@ -45,7 +46,9 @@ const crypto = require('crypto');
             const obj = store.get(key);
             if (req.method === 'HEAD' || req.method === 'GET') {
                 if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
-                res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'application/octet-stream' });
+                if (bucket === 'r2-bucket' && req.method === 'GET') r2Gets++;
+                res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'application/octet-stream',
+                    ...(bucket === 'r2-bucket' ? { 'x-amz-checksum-sha256': crypto.createHash('sha256').update(obj).digest('base64') } : {}) });
                 return res.end(req.method === 'GET' ? obj : undefined);
             }
             if (req.method === 'PUT') {
@@ -54,7 +57,8 @@ const crypto = require('crypto');
                 if (req.headers['x-amz-decoded-content-length'] || /aws-chunked/.test(req.headers['content-encoding'] || '')) body = decodeAwsChunked(body);
                 if (fault.corruptPut === bucket) { body = Buffer.from(body); body[0] ^= 0xff; }     // same size, other bytes
                 store.set(key, body);
-                res.writeHead(200, { ETag: '"e"' });
+                res.writeHead(200, { ETag: '"e"',
+                    ...(bucket === 'r2-bucket' ? { 'x-amz-checksum-sha256': crypto.createHash('sha256').update(body).digest('base64') } : {}) });
                 return res.end();
             }
             if (req.method === 'DELETE') { if (fault.keepOnDelete !== bucket) store.delete(key); res.writeHead(204); return res.end(); }
@@ -319,6 +323,8 @@ const crypto = require('crypto');
         await get(`${base}/o/${web.id}`, { 'X-Forwarded-For': '192.0.2.45', 'Sec-GPC': '1' });
         assert.strictEqual((await popularity.stats({ ids: [web.id] })).get(web.id).unique_viewers, 1, '/o/:id counts its viewers (not the opted-out one)');
         assert.strictEqual((await tiering.promote(web.id, { trigger: 'manual', reason: 'test' })).outcome, 'done');
+        assert.strictEqual(r2Gets, 0, 'promotion verifies R2 by HEAD without a full R2 read');
+        assert.strictEqual((await r2Row(web.id)).provider_checksum, crypto.createHash('sha256').update(web.bytes).digest('base64'));
         g = await get(`${base}/o/${web.id}`, { 'X-Forwarded-For': '192.0.2.46' });
         assert.strictEqual(g.status, 302);
         const loc = new URL(g.headers.location);
@@ -333,8 +339,8 @@ const crypto = require('crypto');
         let m = await tiering.promote(bad.id, { reason: 'test' });
         fault.corruptPut = null;
         assert.deepStrictEqual([m.ok, m.outcome], [false, 'failed']);
-        assert.ok(/does not match the sha256/.test(m.error), m.error);
-        assert.ok(!buckets['r2-bucket'].has(`objects/live/${bad.id}`) && !await r2Row(bad.id), 'an R2 copy that does not verify is removed and never recorded');
+        assert.ok(/SHA-256|checksum/i.test(m.error), m.error);
+        assert.ok(buckets['r2-bucket'].has(`objects/live/${bad.id}`) && !await r2Row(bad.id), 'an R2 copy that does not verify is kept but never recorded');
         assert.ok((await last(bad.id)).error);
         fault.refusePut = 'r2-bucket';
         const refusedPut = await addObject();
@@ -352,7 +358,7 @@ const crypto = require('crypto');
         assert.ok(buckets['r2-bucket'].get(`objects/live/${fromB2.id}`).equals(fromB2.bytes), 'a B2 canonical copy is copied to R2 under its key');
         assert.strictEqual((await last(fromB2.id)).from_provider, 'b2');
         assert.strictEqual((await tiering.promote(fromB2.id, { reason: 'again' })).outcome, 'already');
-        console.log('✅ promotion copies the canonical copy, checks the R2 copy\'s size and sha256 before recording it; /o/:id then redirects to R2 with its own headers; failures leave nothing and back off');
+        console.log('✅ promotion checks R2 upload SHA-256 with HEAD, without a second download; failed checks keep the copy unrecorded and back off');
 
         // ── 8. Demotion: idle or not ready; never the last good copy; holds; purge waits for it ──
         await db.run('DELETE FROM media_object_views_daily');

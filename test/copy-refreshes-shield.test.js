@@ -4,7 +4,9 @@
 // serving for up to a day). A copy to a new key, or to a provider the shield does not front, refreshes nothing.
 //   node test/copy-refreshes-shield.test.js
 const assert = require('assert');
+const crypto = require('crypto');
 const path = require('path');
+const { Readable } = require('stream');
 
 process.env.MEDIA_B2_ENDPOINT = 'https://b2.test'; process.env.MEDIA_B2_BUCKET = 'ov-vods';
 process.env.MEDIA_B2_KEY_ID = 'test-id'; process.env.MEDIA_B2_APP_KEY = 'test-key';
@@ -21,13 +23,21 @@ class S3Client {
     async send(cmd) {
         const o = this.objects.get(cmd.input.Key);
         if (!o) { const e = new Error('NotFound'); e.name = 'NotFound'; throw e; }
-        if (cmd instanceof HeadObjectCommand) return { ContentLength: o.size };
-        return { Body: { bytes: o.size }, ContentLength: o.size, ContentType: 'video/mp4' };
+        if (cmd instanceof HeadObjectCommand) return { ContentLength: o.size, ChecksumSHA256: o.checksum || null };
+        const body = Readable.from([Buffer.alloc(Math.min(o.size, 6000))]);
+        body.expectedSize = o.size;
+        return { Body: body, ContentLength: o.size, ContentType: 'video/mp4' };
     }
 }
 class Upload {
     constructor({ client, params }) { this.client = client; this.params = params; }
-    async done() { this.client.objects.set(this.params.Key, { size: this.params.Body.bytes }); }
+    async done() {
+        const hash = crypto.createHash('sha256');
+        let size = 0;
+        for await (const chunk of this.params.Body) { hash.update(chunk); size += chunk.length; }
+        this.client.objects.set(this.params.Key, { size: this.params.Body.expectedSize || size,
+            checksum: this.params.ChecksumAlgorithm === 'SHA256' ? hash.digest('base64') : null });
+    }
 }
 const fake = (name, exports) => {
     const file = require.resolve(name, { paths: [path.join(__dirname, '..')] });

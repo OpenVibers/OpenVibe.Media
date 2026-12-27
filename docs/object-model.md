@@ -21,7 +21,7 @@ Code: `server/objects/` (`model.js`, `routes.js`, `reconcile.js`, `invariant.js`
 | table | what it holds |
 |---|---|
 | `media_objects` | `id` (med_…), `app_id` (tenant), `namespace` (a [`media_namespaces`](#namespaces-grants-and-quotas) row: the tenant's root or a child of it), `kind` (`vod` `clip` `file` `thumbnail` `screenshot` `avatar` `asset`), `owner_subject` (usr_… when known), `owner_app` + `owner_user_id` (legacy owner in the app's own user-id space), `visibility` (`public` `unlisted` `private`), `lifecycle_status` (`uploading` `ready` `failed` `archived` `deleted`), `mime_type`, `size_bytes`, `content_hash` (sha256), `canonical_provider` + `canonical_key`, `legacy_ref`, `metadata` (JSON), `created_at` / `updated_at` / `deleted_at` |
-| `media_locations` | one row per provider copy (`UNIQUE(object_id, provider)`): `provider` (`local` `b2` `r2`), `bucket`, `key` (absolute path for local, object key for B2/R2), `storage_class` (`hot` local, `cold` B2, `cache` R2), `state`, `checksum`, `size_bytes`, `verified_at` |
+| `media_locations` | one row per provider copy (`UNIQUE(object_id, provider)`): `provider` (`local` `b2` `r2`), `bucket`, `key` (absolute path for local, object key for B2/R2), `storage_class` (`hot` local, `cold` B2, `cache` R2), `state`, `checksum`, `provider_checksum` (store-validated R2 SHA-256, composite for multipart), `size_bytes`, `verified_at` |
 | `media_relationships` | `from_object_id`, `relation`, `to_object_id`, `metadata`. In use: `clip_of` (clip to vod, with start/end), `thumbnail_of` (thumbnail to vod/clip). Reserved: `derived_from`, `screenshot_of` |
 | `media_variants` | `object_id`, `variant_name`, `derived_object_id`, `recipe`. In use: `thumbnail` |
 | `media_jobs` | derivative/maintenance jobs: `id` (mjob_…), `app_id`, `object_id`, `job_type`, `status`, `idempotency_key`, `params`, `result`, `attempts`/`max_attempts`, `run_after`, `lease_until`, `lease_token`, `checkpoint`, `error`/`error_code`, `cancel_requested`, `created_by`, `decided_by`. See [Jobs](#jobs) |
@@ -34,7 +34,7 @@ Code: `server/objects/` (`model.js`, `routes.js`, `reconcile.js`, `invariant.js`
 
 Location `state`:
 
-- `present`: verified. The local file exists, or a HEAD answered with the right size.
+- `present`: verified. The local file exists; a remote HEAD answered with the right size and, for R2 copies with a recorded provider checksum, the same SHA-256.
 - `missing`: verified absent.
 - `pending`: believed there but not verified yet. Every remote copy starts here until reconciliation runs with `--verify` or the [scheduled verification](#scheduled-verification) reaches it.
 - `corrupt`: the size or hash does not match.
@@ -486,7 +486,8 @@ Each fact is read from what the database records, never assumed:
 - `bytes_verified`: at least one copy is `present` with a `verified_at`, which only a check of the bytes
   writes: the local file found at its path (sha256-checked against `content_hash` by the
   [scheduled verification](#scheduled-verification) when the object has one), a B2/R2 HEAD with the
-  right size (a tier move, the verification, `reconcile-objects.js --verify`), or a v2 upload hashed on
+  right size and R2's recorded store checksum when available (a tier move or scheduled verification),
+  or a v2 upload hashed on
   receipt. A copy whose recorded checksum contradicts `content_hash` does not count; neither do
   `pending` (never checked), `missing` or `corrupt` copies. `hash_verified` says whether a verified
   copy's sha256 equals `content_hash`; `verified_copies` names their providers.
