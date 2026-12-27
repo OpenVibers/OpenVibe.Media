@@ -259,7 +259,8 @@ async function report({ appId = null, limit = 50 } = {}) {
         tiering: await tiering(appId, n),
         namespaces: await namespaceSnapshot(appId),
         // Service-wide whatever the scope: B2's daily download cap is the account's (server/placement/b2-reads.js).
-        b2_reads: await require('../placement/b2-reads').report(),
+        b2_reads: { ...(await require('../placement/b2-reads').report()),
+            crawler_reservations: await require('../placement/crawler-share').snapshot() },
     };
 }
 

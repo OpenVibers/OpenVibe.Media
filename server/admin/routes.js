@@ -710,7 +710,8 @@ router.get('/ops/object', async (req, res) => {
 // ── GET /b2-reads — the paid store's reads by purpose against its daily cap ──
 router.get('/b2-reads', async (req, res) => {
     try {
-        res.json(await require('../placement/b2-reads').report({ days: req.query.days }));
+        res.json({ ...(await require('../placement/b2-reads').report({ days: req.query.days })),
+            crawler_reservations: await require('../placement/crawler-share').snapshot() });
     } catch (err) {
         // Never an empty day: a report that could not be read is an error, not "nothing was read".
         console.error('[Admin] B2 reads report error:', err.message);
