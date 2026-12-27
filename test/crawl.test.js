@@ -109,6 +109,7 @@ const express = require('express');
         for (const d of ['/api/', '/auth/', '/o/', '/internal/']) assert.ok(r.body.includes(`Disallow: ${d}`), `robots keeps ${d} out`);
         assert.ok(/User-agent: GPTBot/.test(r.body) && /User-agent: ClaudeBot/.test(r.body), 'the AI-crawler policy is named');
         assert.ok(r.body.startsWith('# Hello, crawlers and AI agents'), 'robots greets agents');
+        assert.ok(r.body.includes('/v/<id>/transcript.txt'), 'robots points to recording text');
         assert.ok(r.body.includes('/.well-known/mcp.json') && r.body.includes('https://openvibe.services/mcp'), 'robots names the MCP card and server');
         console.log('✅ /robots.txt: sitemap, APIs disallowed, AI crawlers named, agents greeted');
 
@@ -242,6 +243,7 @@ const express = require('express');
         assert.ok(!/\bfree\b/i.test(r.body), 'no cost claims');
         // 11-03: recordings and clips are watched on OpenVibe.Video, and the map says so (it named Live's pages).
         assert.ok(r.body.includes('https://openvibe.video/v/<id>') && !/OpenVibe\.Live, whose \/vod/.test(r.body), 'the canonical pages are on OpenVibe.Video');
+        assert.ok(r.body.includes('/v/<id>/transcript.txt'), 'llms maps the light recording version');
         assert.ok(r.body.includes('GET /v1/frames/<med_id>?at_ms=N') && r.body.includes('/image returns WebP'),
             'the frames API line names the on-demand frame routes');
         // Agent command line: one block before Optional, real endpoints and agent links.
