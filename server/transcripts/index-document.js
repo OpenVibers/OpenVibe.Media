@@ -15,7 +15,8 @@
  * Words that differ from what Search holds are never taken from the read itself: they are read again under the
  * lock (current(), an anonymous service.get), so a read that started before a correction and finishes after it
  * cannot send the superseded words as a newer revision. A recheck that finds the transcript refused to anonymous
- * readers ('none') marks the result denied: the HTTP read then answers 404 instead of the words it captured.
+ * readers ('none' or 'people') marks the result denied. The HTTP read does not rely on that flag: it asks the
+ * current anonymous decision itself before answering (routes.js), whatever indexing did.
  * Failures are the caller's to swallow: indexing must never break a transcript read; a failed recheck sends nothing.
  */
 const crypto = require('node:crypto');
@@ -118,12 +119,20 @@ function tombstone(objectId, prev, outboxEvents, reason) {
 }
 
 /**
+ * Whether a current audience (service.indexAudience, or a read's doc.audience) refuses anonymous readers now:
+ * 'none' (the service refused them) or 'people' (a people-only share never admits an anonymous reader). 'private' is
+ * not a refusal by itself: it is the conservative index-only classification of a private column under an intentional
+ * link share, which anonymous readers with the link may still read; 'link' and 'public' are readable.
+ */
+const refusesAnonymous = (audience) => audience === 'none' || audience === 'people';
+
+/**
  * The step for a transcript the recheck found not public (audience 'none' | 'link' | 'people' | 'private'): the
- * tombstone when Search holds it, else nothing; 'none' (refused to anonymous readers now) marks it denied.
+ * tombstone when Search holds it, else nothing; a confirmed refusal (refusesAnonymous) marks it denied.
  */
 function notPublic(objectId, prev, outboxEvents, audience, reason) {
     const step = tombstone(objectId, prev, outboxEvents, reason) || { result: { indexed: false, reason } };
-    if (audience === 'none') step.result = { ...step.result, denied: true };
+    if (refusesAnonymous(audience)) step.result = { ...step.result, denied: true };
     return step;
 }
 
@@ -274,4 +283,4 @@ function stop() { if (state.timer) clearInterval(state.timer); state.timer = nul
 function settled() { return state.running || Promise.resolve(); }
 function status() { return { ...state.stats }; }
 
-module.exports = { transcriptDocument, indexTranscript, retractTranscript, sweep, schedule, settled, start, stop, status, MAX_BODY, MAX_SUMMARY };
+module.exports = { transcriptDocument, indexTranscript, refusesAnonymous, retractTranscript, sweep, schedule, settled, start, stop, status, MAX_BODY, MAX_SUMMARY };

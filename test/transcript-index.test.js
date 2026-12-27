@@ -317,6 +317,97 @@ const express = require('express');
         afterGet = async () => {};
         assert.equal(await read(keptObj), 200);
         assert.deepStrictEqual(await sent(keptObj), [['upserted', 1]]);
+
+        // 11. confirmed-refusal-independent-of-index: a refusal confirmed after the read is a 404 whatever indexing
+        // did; the conservative index-only 'private' classification of an intentional link share is not a refusal,
+        // and a failed confirmation is neither a refusal nor a permission.
+        const PEOPLE = async (vodId) => db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'people')
+            ON CONFLICT (service, kind, resource_id) DO UPDATE SET audience = 'people'`, [String(vodId), owner]);
+        const body404 = async (res) => {
+            const text = await res.text();
+            assert.equal(res.status, 404, `a confirmed refusal is a 404 (${res.status} ${text.slice(0, 80)})`);
+            assert.doesNotMatch(text, /owner may read/, 'no transcript text');
+            assert.equal(res.headers.get('access-control-allow-origin'), null, 'the same answer as a missing transcript');
+        };
+        // a) Read link-only, never held by Search, made people-only while the indexer looked (nothing to retract).
+        const linkPeople = await mk('Link-only, then people', 'unlisted');
+        const linkPeopleObj = await objOf('vod', linkPeople);
+        afterGet = () => PEOPLE(linkPeople);
+        await body404(await fetch(`${base}/v1/transcripts/${linkPeopleObj}`));
+        assert.deepStrictEqual(await sent(linkPeopleObj), []);
+        assert.equal(await push(linkPeopleObj), null, 'nothing held, nothing written');
+        // b) An inert indexer (outbox off, empty, unchanged, any early return) carries no denied flag: the route asks itself.
+        let inertCalls = 0;
+        const inert = async () => { inertCalls++; return { indexed: false, reason: 'disabled' }; };
+        const inertApp = express();
+        inertApp.use(createRoutes({ service: routeService, authenticate: async () => actor, enabled: true, indexTranscript: inert, retractTranscript: async () => ({ indexed: false }) }));
+        const inertServer = http.createServer(inertApp).listen(0);
+        if (!inertServer.listening) await new Promise((r) => inertServer.once('listening', r));
+        const inertBase = `http://127.0.0.1:${inertServer.address().port}`;
+        // A share that throws on the confirmation only (the read itself succeeded first).
+        let confirmFails = false;
+        const flakyService = { ...routeService, indexAudience: async (id) => { if (confirmFails) throw unavailable(); return service.indexAudience(id); } };
+        const flakyApp = express();
+        flakyApp.use(createRoutes({ service: flakyService, authenticate: async () => actor, enabled: true, indexTranscript: inert }));
+        const flakyServer = http.createServer(flakyApp).listen(0);
+        if (!flakyServer.listening) await new Promise((r) => flakyServer.once('listening', r));
+        const flakyBase = `http://127.0.0.1:${flakyServer.address().port}`;
+        try {
+            const pubPeople = await mk('Public, then people, inert index', 'public');
+            const pubPeopleObj = await objOf('vod', pubPeople);
+            afterGet = () => PEOPLE(pubPeople);
+            await body404(await fetch(`${inertBase}/v1/transcripts/${pubPeopleObj}.vtt`));
+            assert.equal(inertCalls, 1, 'the indexer ran and returned no denied flag');
+            const pubPrivate = await mk('Public, then private, inert index', 'public');
+            const pubPrivateObj = await objOf('vod', pubPrivate);
+            afterGet = () => setVisibility(pubPrivate, 'private');
+            await body404(await fetch(`${inertBase}/v1/transcripts/${pubPrivateObj}`));
+            // Opposite control: an intentional link share over a private column. Its index-only classification is
+            // 'private' (conservative: never sent to Search) but anonymous readers with the link still get the words.
+            const linkShare = await mk('Private column, link share', 'private');
+            const linkShareObj = await objOf('vod', linkShare);
+            await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('media','vod',?,?::jsonb,'link')`, [String(linkShare), owner]);
+            assert.equal(await service.indexAudience(linkShareObj), 'private', 'conservatively private for Search');
+            assert.equal((await service.get(linkShareObj, anon)).audience, 'private');
+            for (const b of [base, inertBase]) {
+                const res = await fetch(`${b}/v1/transcripts/${linkShareObj}`);
+                assert.equal(res.status, 200, 'an intentional link-only transcript stays readable');
+                assert.match((await res.json()).text, /owner may read/);
+            }
+            assert.deepStrictEqual(await sent(linkShareObj), [], 'and is never sent to Search');
+            const unlRes = await fetch(`${inertBase}/v1/transcripts/${unlObj}`);
+            assert.equal(unlRes.status, 200, 'an unlisted transcript stays readable');
+            // Unknown control: the confirmation itself fails. Not a refusal (no 404), not a permission (no words).
+            const flaky = await mk('Confirmation fails', 'public');
+            const flakyObj = await objOf('vod', flaky);
+            afterGet = async () => { confirmFails = true; };
+            const res503 = await fetch(`${flakyBase}/v1/transcripts/${flakyObj}`);
+            const text503 = await res503.text();
+            confirmFails = false;
+            assert.equal(res503.status, 503, 'an unknown current decision is unavailable');
+            assert.doesNotMatch(text503, /owner may read/);
+            assert.deepStrictEqual(await sent(flakyObj), []);
+            assert.equal((await fetch(`${flakyBase}/v1/transcripts/${flakyObj}`)).status, 200, 'answered again once the decision is known');
+        } finally {
+            afterGet = null;
+            await new Promise((r) => inertServer.close(r));
+            await new Promise((r) => flakyServer.close(r));
+        }
+        // c) The indexer's own recheck: a current classification of people-only is a refusal (denied) as well as a
+        // tombstone; the conservative 'private' one tombstones without a denial; link-only neither denies.
+        for (const [audience, denied] of [['people', true], ['private', undefined], ['link', undefined], ['none', true]]) {
+            const v = await mk(`Held, rechecked ${audience}`, 'public');
+            const vObj = await objOf('vod', v);
+            assert.equal(await read(vObj), 200);
+            const vDoc = await service.get(vObj, anon);
+            const out = await indexTranscript({ objectId: vObj, doc: vDoc, actor: anon, recheck: async () => audience, current: currentOf(vObj) });
+            assert.deepStrictEqual([out.retracted, out.denied], [true, denied], `rechecked ${audience}`);
+            assert.deepStrictEqual(await sent(vObj), [['upserted', 1], ['deleted', 2]]);
+            const v2 = await mk(`Never held, rechecked ${audience}`, 'unlisted');
+            const v2Obj = await objOf('vod', v2);
+            const r2 = await retractTranscript({ objectId: v2Obj, recheck: async () => audience });
+            assert.notEqual(r2.retracted, true);
+        }
     } finally {
         await new Promise((r) => server.close(r));
         events._reset();

@@ -193,6 +193,25 @@ function createRoutes({ service = createTranscriptService(), authenticate = acce
                         denied = !!(out && out.denied);
                     }
                 } catch (err) { denied = !!(err && err.denied); /* otherwise the transcript read still answers */ }
+                // Independently of what indexing did (sent, unchanged, off, nothing held to retract, failed): the
+                // current anonymous decision is asked once more right before the words go out. A confirmed refusal
+                // ('none', 'people') is a 404; the conservative 'private' classification of an intentional link share
+                // is not; a failed lookup is neither a refusal nor a permission (503, no words).
+                if (!denied && typeof service.indexAudience === 'function') {
+                    let now;
+                    try { now = await service.indexAudience(objectId); } catch {
+                        res.removeHeader('Access-Control-Allow-Origin');
+                        return http.sendProblem(res, 503, 'transcript.unavailable', { detail: 'The transcript source is unavailable' });
+                    }
+                    denied = require('./index-document').refusesAnonymous(now);
+                    if (denied) {
+                        // A document Search still holds for it is tombstoned (rechecked under the row's lock).
+                        try {
+                            const retract = retractTranscript || require('./index-document').retractTranscript;
+                            if (typeof retract === 'function') await retract({ objectId, recheck: recheckFor(objectId), now: Date.now() });
+                        } catch { /* the answer is still 404 */ }
+                    }
+                }
                 if (denied) {
                     res.removeHeader('Access-Control-Allow-Origin');   // the same answer as a missing transcript
                     return http.sendProblem(res, 404, 'resource.not_found', { detail: 'Transcript not found' });

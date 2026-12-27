@@ -75,7 +75,14 @@ anonymous reader gets them now (`service.get`): a read that began before a corre
 cannot send the superseded words as a newer revision. If that recheck finds the transcript refused to anonymous
 readers (made private, people, hidden or deleted while the read's indexing waited), the read answers 404 without
 the words it captured, the same as a missing transcript, and a document Search held is tombstoned. A source or
-access check that fails under the lock sends nothing and is not a refusal: the read still answers.
+access check that fails under the lock sends nothing and is not a refusal.
+
+The refusal does not depend on indexing: whatever the indexer did (sent, unchanged, off, nothing held to
+retract, failed), the route asks the current anonymous decision (`service.indexAudience`) once more right before
+the words go out. `none` (refused) or `people` (a people-only share never admits an anonymous reader) is a 404;
+`link`, `public` and the conservative index-only `private` of a private column under an intentional link share
+answer the words (that one is still never sent to Search); a lookup that fails is a 503 without the words,
+neither a refusal nor a permission.
 
 A transcript Search holds that stops being public (made link-only, people or private, hidden, deleted, a
 source withdrawn) gets a `media.index_document.deleted` tombstone (`{ type: "transcript", id, revision }`):
