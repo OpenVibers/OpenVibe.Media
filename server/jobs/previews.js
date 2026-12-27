@@ -289,12 +289,15 @@ async function rowBuffer(row, ctx) {
     }
     if (row.durable_provider && row.durability === 'durable' && row.key) {
         const vodStorage = require('../vod/vod-storage');
+        const reads = require('../placement/b2-reads');
+        await reads.requireRoom(row.durable_provider, 'preview');
         const url = await vodStorage.presignGet(row.durable_provider, row.key, 900).catch(() => null);
         if (!url) return null;
         const packed = !!row.packed_object_id;
         const headers = packed ? { range: `bytes=${Number(row.byte_offset)}-${Number(row.byte_offset) + length - 1}` } : {};
         const res = await fetch(url, { headers, signal: ctx.signal }).catch(() => null);
         if (!res) return null;
+        if (await reads.noteResponse(row.durable_provider, res)) throw reads.waitError();
         // A packed row is a byte range of the chunk: a server that ignores Range answers 200 with the whole
         // (many MB) chunk. Refuse that without reading a byte, and never read past the length we asked for.
         const refuse = () => {

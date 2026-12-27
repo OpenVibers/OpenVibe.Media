@@ -1085,8 +1085,10 @@ const STORAGE_RETRY_S = 30;     // Retry-After of a read whose stored copies cou
  * proxy and a browser try again instead of drawing a missing picture. Reached only after the signature, review and
  * lifecycle checks, so it says nothing a 404 hides. A read with no stored copy at all is still the 404.
  */
-function storageBusy(res, decision, missing) {
+async function storageBusy(res, decision, missing) {
     if (!(decision && decision.stored > 0)) return res.status(404).json({ error: missing });
+    const reads = require('../placement/b2-reads');
+    if (decision.resting || decision.candidates?.some(c => c.provider === 'b2') && await reads.capRefused().catch(() => false)) return reads.sendResting(res);
     res.set({ 'Retry-After': String(STORAGE_RETRY_S), 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' });
     return res.status(503).json({ error: 'Media storage is unavailable right now: try again shortly', code: 'media.storage_unavailable', retry_after_seconds: STORAGE_RETRY_S });
 }
@@ -1185,6 +1187,7 @@ async function sendSlice(req, res, { file, url, provider = null, offset, length,
             // cut halfway (the viewer seeked away, a timeout) still counts what came.
             body = await require('../placement/b2-reads').readResponse(provider, 'playback', up);
         } else {
+            await require('../placement/b2-reads').noteResponse(provider, up);
             // Release a failed copy before trying the next one.
             await up.body?.cancel();
         }
@@ -1219,6 +1222,7 @@ async function streamThrough(req, res, { url, provider, headers }) {
         clearTimeout(slow);
     }
     if (!up || ![200, 206, 416].includes(up.status) || (up.status !== 416 && !up.body)) {
+        await require('../placement/b2-reads').noteResponse(provider, up);
         await up?.body?.cancel().catch(() => {});
         res.off('close', gone);
         return res.destroyed ? undefined : false;

@@ -541,6 +541,11 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null, { 
     const ownedByLive = (record.app_id || 'live') === 'live';
     const canonical = ownedByLive ? sourcePage(kind, record) : self;
     const playable = !readiness || !!readiness.playable;
+    const publicVod = isVod && !record.clips_only
+        && (record.visibility || (record.is_public ? 'public' : 'private')) === 'public'
+        && (!audience || audience === 'public');
+    const preview = publicVod && playable && record.preview_url
+        ? abs(require('../thumbnails/preview-service').normalizePreviewUrl(record.preview_url)) : null;
     // The owning app has the canonical page; unlisted items, AI clips and pages without a player never index.
     const robots = playable && watchIndexable(kind, record) ? 'index, follow' : 'noindex, follow';
     const sourceVod = ai && record.vod_id ? sourceVodHref(record) : null;
@@ -628,7 +633,9 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null, { 
   ${player}${playable ? timelineScripts() : ''}${playable ? prefsScripts(captionLangs) : ''}
   <div class="actions">
     ${playable ? `<a class="btn ghost" href="${esc(rawUrl)}" download>Download ${isVod ? 'VOD' : 'clip'}</a>` : ''}
+    ${publicVod ? `<a class="btn ghost" href="${esc(`${self}/transcript.txt`)}">Transcript (text)</a>` : ''}
     ${isVod ? `<a class="btn ghost" href="${esc(`${self}/transcript.json`)}">Transcript (JSON)</a>` : ''}
+    ${preview ? `<a class="btn ghost" href="${esc(preview)}">Short preview</a>` : ''}
     <button type="button" class="btn ghost" data-ov-share-sheet data-kind="${isVod ? 'vod' : 'clip'}" data-id="${id}"
       data-title="${esc(title)}" data-url="${self}" data-text="${esc(description)}"${thumb ? ` data-image="${esc(thumb)}"` : ''}>Share</button>
   </div>
@@ -659,6 +666,11 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null, { 
             image: thumb || undefined, ogType: playable ? 'video.other' : 'website',
             // No playable bytes: no video URL for previews and no VideoObject that names them.
             video: playable ? { url: rawUrl, type: mime } : undefined,
+            alternates: publicVod ? [
+                { href: `${self}/transcript.txt`, type: 'text/plain', title: 'Transcript and summary' },
+                { href: `${self}/transcript.json`, type: 'application/json', title: 'Transcript with timing and summary' },
+                ...(preview ? [{ href: preview, type: 'video/mp4', title: 'Short preview' }] : []),
+            ] : [],
             jsonLd: described ? [videoObject] : [],
         },
         css, body,

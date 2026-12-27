@@ -466,6 +466,16 @@ async function fail(id, { message, code = null, retryInS = null, result = null, 
     return row;
 }
 
+/** Budget waiting is not a failed attempt. Keep the checkpoint, refund only this claim's attempt and lease-fence it. */
+async function defer(id, { retryInS, ...opts }) {
+    const fence = holder(opts, 'fail', id);
+    const row = await commit(id, 'retrying', async () => await update(id, 'running',
+        `status = 'queued', error = NULL, error_code = NULL, attempts = GREATEST(0, attempts - 1), lease_until = NULL, lease_token = NULL, run_after = datetime('now', '+${Math.max(1, Math.round(retryInS))} seconds')`,
+        [], fence));
+    if (!row && !fence.takeover) await refuseStale('fail', id);
+    return row;
+}
+
 /** A running job that stopped because its owner cancelled it. { token } as for fail(). */
 async function markCancelled(id, { result = null, ...opts } = {}) {
     const fence = holder(opts, 'cancel', id);
@@ -560,5 +570,5 @@ module.exports = {
     register, typeSpec, typeNames, typesInLane, requestHash, parseJson, canonical,
     get, getForApp, jobPublic, jobEvent, list, counts,
     enqueue, approve, cancel, withdraw,
-    claim, dueIds, renew, saveCheckpoint, succeed, fail, markCancelled, recoverInterrupted, waitFor, prune, staleStats,
+    claim, dueIds, renew, saveCheckpoint, succeed, fail, defer, markCancelled, recoverInterrupted, waitFor, prune, staleStats,
 };

@@ -9,6 +9,19 @@
 (function () {
     'use strict';
 
+    // Operator-page recovery identifiers stay in native row details. Never put the id
+    // into a status message; it is selectable if the clipboard is not available.
+    document.addEventListener('click', function (e) {
+        var b = e.target.closest('button[data-copy-id]');
+        if (!b) return;
+        var status = b.nextElementSibling;
+        var fail = function () { status.textContent = 'Could not copy; select the id above.'; };
+        if (!navigator.clipboard || !navigator.clipboard.writeText) return fail();
+        navigator.clipboard.writeText(b.getAttribute('data-copy-id')).then(function () {
+            status.textContent = 'Copied.';
+        }, fail);
+    });
+
     var KIND = { vod: 'VOD', clip: 'Clip', file: 'File', thumbnail: 'Thumbnail', screenshot: 'Screenshot', avatar: 'Avatar', asset: 'Asset' };
     var STATUS = { uploading: 'Uploading', ready: 'Ready', failed: 'Failed', archived: 'Archived', deleted: 'Deleted' };
     var REASON = { no_object: 'no object', deleted: 'deleted', metadata_unreadable: 'metadata unreadable', failed: 'failed', archived: 'archived',

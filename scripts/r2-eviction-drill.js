@@ -70,7 +70,10 @@ function providerOfUrl(url, storage) {
 }
 
 async function firstMibSha(url, fetchImpl, provider = null) {
+    const reads = require('../server/placement/b2-reads');
+    await reads.requireRoom(provider, 'drill');
     const res = await fetchImpl(url, { headers: { Range: `bytes=0-${MIB - 1}` } });
+    if (await reads.noteResponse(provider, res)) throw reads.waitError();
     if (res.status !== 206 && res.status !== 200) throw new Error(`GET ${new URL(url).host}: HTTP ${res.status}`);
     // The drill's own read of a copy: one from B2 is counted against its daily cap (server/placement/b2-reads.js).
     const body = await require('../server/placement/b2-reads').readResponse(provider, 'drill', res);
@@ -124,6 +127,8 @@ async function runDrill(opts, deps) {
     if (opts.http && vis === 'private') return refuse(`vod ${vod.id} is private: /v/<id> would not serve it anonymously (use --no-http)`);
     if (opts.http && !opts.baseUrl) return refuse('--base-url (or MEDIA_PUBLIC_URL) is needed for the HTTP checks');
     art.locations.before = await locations();
+
+    if (!await require('../server/placement/b2-reads').room('drill')) return refuse('the daily viewer reserve is reached; retry after the UTC reset');
 
     // ── Both copies agree (size, and the first MiB) ──
     const [b2, r2] = await Promise.all([storage.headObject('b2', art.key), storage.headObject('r2', art.key)]);

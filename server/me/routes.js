@@ -125,7 +125,7 @@ function opsScope(req) {
  * { api, pages }: `api` is mounted at /api/v2/me (ahead of /api/v2/:app/…, so "me" is never a tenant
  * there), `pages` at /me. `auth` is user-auth.createAuthClient's (verify(token) → claims | null).
  */
-function createMeRoutes({ auth }) {
+function createMeRoutes({ auth, opsProjects } = {}) {
     const api = express.Router();
     api.use(privateHeaders, identify(auth));
 
@@ -251,8 +251,10 @@ function createMeRoutes({ auth }) {
         if (!req.person) return signedOut(req, res, 'Media operations', '/me/ops');
         if (!can(req.person, 'staff.site.view')) return html(res, 403, pages.renderForbidden({ person: req.person, need: 'staff.site.view' }));
         const s = opsScope(req);
+        const report = await require('./ops').report({ appId: s.error ? null : s.appId });
+        const names = await require('./ops-names').namesFor(report, { subject: req.person.subject, token: extractToken(req), projects: opsProjects });
         html(res, s.error ? 400 : 200, pages.renderOps({
-            person: req.person, report: await require('./ops').report({ appId: s.error ? null : s.appId }), canRecompute: can(req.person, 'staff.site.configure'),
+            person: req.person, report, names, canRecompute: can(req.person, 'staff.site.configure'),
             recomputed: /^\d+$/.test(String(req.query.recomputed || '')) ? String(req.query.recomputed) : null,
         }));
     });
