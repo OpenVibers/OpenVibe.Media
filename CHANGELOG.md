@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **A browser recording whose segments merge late keeps its order (2026-12-27).** When a MediaRecorder segment does
+  not merge, the later segments now wait behind it, at the next segment switch, at finalize and on the `vod.finalize`
+  retry. Once the merge works, they all go in, in the order they were recorded. Before this, a later segment could be
+  merged ahead of the one that had failed. A segment folder that cannot be read now counts as "still waiting", not
+  as "nothing to merge", so the retry keeps the recording hidden and does not publish only the part that merged. Two
+  merge passes of one recording now run one after the other. A recording waiting for that retry stays on this disk,
+  next to its segments: an admin's move to B2 and the R2 promotion now refuse it, as the storage sweep already did.
+
 - **Sign-out everywhere ends every older session token here (2026-12-27, audit).** After Network moves a person's
   cutoff (`network.user.token_valid_after`), a session token issued before it is refused on every path that reads a
   Network user JWT: frames, transcripts, audio events, timelines and clips (`timelines/access.authenticate`), the
