@@ -33,23 +33,28 @@ function layoutOf(variantObject) {
     if (Number.isInteger(layout.sheet_rows) && layout.sheet_rows > 0 && layout.sheet_rows < out.rows) out.sheet_rows = layout.sheet_rows;
     // An app's own stills (vod/stills-sprite.js): each sheet its own grid and each tile the moment it was taken.
     if (layout.source === 'stills') {
-        const sheets = stillsSheetsOf(layout.sheets);
+        const sheets = stillsSheetsOf(layout.sheets, out.count);
         if (!sheets) return null;
         out.sheets = sheets;
     }
     return out;
 }
 
-/** A stills layout's sheets as stored ([{ first, count, cols, rows, tiles: [{ index, at_ms }] }]), or null. */
-function stillsSheetsOf(sheets) {
+/**
+ * A stills layout's sheets as stored ([{ first, count, cols, rows, tiles: [{ index, at_ms }] }]), or null: each sheet's
+ * declared count must be its tile count and the layout's count the tiles of all sheets together.
+ */
+function stillsSheetsOf(sheets, total) {
     if (!Array.isArray(sheets) || !sheets.length) return null;
     const ok = (n) => Number.isInteger(n) && n >= 0;
     let first = 0;
     for (const s of sheets) {
         if (!s || s.first !== first || !(s.cols > 0) || !(s.rows > 0) || !Array.isArray(s.tiles) || !s.tiles.length) return null;
+        if (s.count !== s.tiles.length) return null;
         if (!s.tiles.every((t) => t && ok(t.index) && ok(t.at_ms))) return null;
         first += s.tiles.length;
     }
+    if (first !== total) return null;
     return sheets.map((s) => ({ first: s.first, count: s.tiles.length, cols: s.cols, rows: s.rows, tiles: s.tiles.map((t) => ({ index: t.index, at_ms: t.at_ms })) }));
 }
 

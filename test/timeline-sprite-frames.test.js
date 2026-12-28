@@ -356,6 +356,25 @@ const crypto = require('node:crypto');
         assert.equal((await get(`/v1/timelines/${bad.objectId}`)).json.frames.status, 'pending');
     });
 
+    await check('stills-counts-add-up: a stored layout whose counts disagree with its tiles is never shown', async () => {
+        const two = [{ index: 0, at_ms: 1000 }, { index: 1, at_ms: 2000 }];
+        const status = async (sheets, edit) => {
+            const v = await item('vod', { duration: 300 });
+            const layout = await giveStills(v.objectId, sheets, 300);
+            const sheetObj = (await model.getVariant(v.objectId, 'sprite')).derived_object_id;
+            const meta = model.parseJson((await model.getObject(sheetObj)).metadata, {});
+            await db.run('UPDATE media_objects SET metadata = ? WHERE id = ?', [JSON.stringify({ ...meta, sprite: edit(layout) }), sheetObj]);
+            return (await get(`/v1/timelines/${v.objectId}`)).json.frames.status;
+        };
+        const one = [{ cols: 4, rows: 1, tiles: two }];
+        assert.equal(await status(one, (l) => l), 'ready', 'the same layout, counts agreeing');
+        assert.equal(await status(one, (l) => ({ ...l, count: 3 })), 'pending', 'declared total 3, two tiles');
+        assert.equal(await status(one, (l) => ({ ...l, sheets: [{ ...l.sheets[0], count: 1 }] })), 'pending', 'declared sheet count 1, two tiles');
+        assert.equal(await status(one, (l) => ({ ...l, sheets: [{ ...l.sheets[0], count: undefined }] })), 'pending', 'no sheet count');
+        const split = [{ cols: 4, rows: 1, tiles: [two[0]] }, { cols: 4, rows: 1, tiles: [{ index: 0, at_ms: 2000 }] }];
+        assert.equal(await status(split, (l) => ({ ...l, count: 1 })), 'pending', 'total below the tiles of two sheets');
+    });
+
     await check('a clip has them too', async () => {
         const c = await item('clip');
         await giveSprite(c.objectId);
