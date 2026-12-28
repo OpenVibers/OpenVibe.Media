@@ -1116,11 +1116,22 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
         let b2Written = false;
         const localHash = fs.existsSync(local) ? await require('./b2-native-upload').sha256File(local) : null;
         // While R2 has a copy, a local file is a source only when it is the recording: its hash is the VOD's, or, when no hash of the
-        // VOD is recorded, the one an audit read from R2. Whether R2's copy is still the revision that was read does not matter here:
-        // a file known to be something else (an old one left behind) is never uploaded over either copy.
+        // VOD is recorded, what R2's copy is known to hold now (a read while its revision stands, its native SHA-256, or the
+        // receipt recorded for what it still shows). An audit read from an older revision proves nothing about the bytes there
+        // now: a file matching only that read is never uploaded over either copy, and a file matching what R2 shows now
+        // restores the missing B2 copy.
         if (localHash) {
-            const known = await tierReceipts(vodId, key), wanted = known.vodSha || (known.r2Read && known.r2Read.sha) || null;
-            if (wanted && wanted !== localHash && await headObject('r2', key)) return { ok: false, error: 'the local file is not the recording, and R2 has a copy; nothing was copied' };
+            const known = await tierReceipts(vodId, key);
+            if (known.vodSha) {
+                if (known.vodSha !== localHash && await headObject('r2', key)) return { ok: false, error: 'the local file is not the recording, and R2 has a copy; nothing was copied' };
+            } else {
+                const r2Head = await headObject('r2', key);
+                if (r2Head) {
+                    const current = knownR2Sha(r2Head, known);
+                    const obsolete = !current && known.r2Read && r2Head.etag !== known.r2Read.etag ? known.r2Read.sha : null;
+                    if ((current && current !== localHash) || (obsolete && obsolete === localHash)) return { ok: false, error: 'the local file is not the recording, and R2 has a copy; nothing was copied' };
+                }
+            }
         }
         if (!b2Head || (localHash && (b2Head.size !== fs.statSync(local).size || b2Head.metadataSha256 !== localHash))) {
             if (!fs.existsSync(local)) return { ok: false, error: 'No source available for promotion' };

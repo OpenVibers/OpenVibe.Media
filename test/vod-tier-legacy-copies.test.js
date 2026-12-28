@@ -303,6 +303,42 @@ const path = require('path');
         assert.strictEqual(ok.ok, true, JSON.stringify(ok)); assert.ok(buckets['b2-bucket'].get(key).body.equals(good));
     });
 
+    // changed-r2-etag-no-recorded-hash: no hash of the VOD is recorded, B2 is missing, and R2's ETag has moved on
+    // since the audit read. The decision follows R2's current proof. An old file matching only the obsolete read is
+    // not a source: the newer R2 recording (no native checksum) is neither written over nor is B2 rebuilt from it.
+    // A file matching R2's current native SHA-256 is the recording and restores the missing B2 copy.
+    await check('changed-r2-etag-no-recorded-hash', async () => {
+        const diskFile = async (id, body) => {
+            const file = (await db.get('SELECT file_path FROM vods WHERE id = ?', [id])).file_path;
+            const local = storage.localPathForVod ? storage.localPathForVod({ file_path: file }) : file;
+            fs.mkdirSync(path.dirname(local), { recursive: true }); fs.writeFileSync(local, body);
+        };
+        const obsoleteAudit = async (id, readBody) => {
+            await readOnce(id, 'r2', readBody);
+            await db.run("UPDATE media_locations SET provider_etag = '\"older\"' WHERE provider = 'r2' AND object_id = (SELECT object_id FROM vods WHERE id = ?)", [id]);
+            await db.run('UPDATE media_objects SET content_hash = NULL WHERE id = (SELECT object_id FROM vods WHERE id = ?)', [id]);
+            await db.run("UPDATE vods SET storage_provider = 'b2' WHERE id = ?", [id]);
+        };
+        const older = crypto.randomBytes(1900), newer = crypto.randomBytes(1900);
+        const staleKey = await addVod(32, 'r2', 1900);
+        buckets['r2-bucket'].set(staleKey, { body: newer, checksum: false });
+        await obsoleteAudit(32, older);
+        await diskFile(32, older);
+        const stale = await storage.promoteToR2(32, { trigger: 'admin', reason: 'test: an old file, R2 moved on' });
+        assert.strictEqual(stale.ok, false, JSON.stringify(stale));
+        assert.ok(buckets['r2-bucket'].get(staleKey).body.equals(newer), 'the newer R2 recording is not written over');
+        assert.ok(!buckets['b2-bucket'].has(staleKey), 'the old file goes nowhere');
+        const good = crypto.randomBytes(1900), older2 = crypto.randomBytes(1900);
+        const liveKey = await addVod(33, 'r2', 1900);
+        buckets['r2-bucket'].set(liveKey, { body: good, checksum: true });
+        await obsoleteAudit(33, older2);
+        await diskFile(33, good);
+        const live = await storage.promoteToR2(33, { trigger: 'admin', reason: 'test: the recording on disk, R2 moved on' });
+        assert.strictEqual(live.ok, true, JSON.stringify(live));
+        assert.ok(buckets['b2-bucket'].get(liveKey)?.body.equals(good), 'the missing B2 copy is restored from the recording');
+        assert.ok(buckets['r2-bucket'].get(liveKey).body.equals(good), 'the R2 recording stays');
+    });
+
     s3.close();
     globalThis.fetch = realFetch;
     assert.deepStrictEqual(failed, [], `failed: ${failed.join(', ')}`);
