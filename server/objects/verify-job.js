@@ -29,6 +29,7 @@ const db = require('../db/database');
 const config = require('../config');
 const copyReport = require('./copy-report');
 const model = require('./model');
+const legacyAudit = require('./legacy-audit');
 const { virtualSql, checksumContradicts } = require('./readiness');
 
 const MB = 1024 * 1024;
@@ -51,8 +52,19 @@ function sha256File(p) {
 }
 
 /** Real provider HEAD: undefined when the provider is not configured here, null on 404. */
-async function defaultHead(provider, key) {
-    return await require('./reconcile').defaultHead(provider, key);
+async function defaultHead(provider, key, bucket) {
+    return await require('./reconcile').defaultHead(provider, key, bucket);
+}
+
+/** Real full read for the legacy audit: at most `maxBytes` (what was reserved for it), and only from the row's
+ *  bucket, which must be the configured one: bytes of another bucket prove nothing about this copy. */
+async function defaultRead(provider, key, { maxBytes, bucket = null } = {}) {
+    const vs = require('../vod/vod-storage');
+    if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new Error('a legacy audit read needs its reserved size');
+    if (bucket && bucket !== vs.bucketFor(provider)) {
+        throw new Error(`location is in bucket ${bucket}, the configured ${provider} bucket is ${vs.bucketFor(provider)}`);
+    }
+    return await vs.sha256Object(provider, key, { maxBytes });
 }
 
 /** Real re-upload through the storage engine (it HEADs afterwards and throws on a size mismatch). */
@@ -68,7 +80,7 @@ async function defaultUpload(provider, key, filePath, contentType, loc) {
 /** Write a verdict only if the location still points where it did when we looked (a tier move may have re-projected it). */
 async function writeState(loc, state, size) {
     await db.run(`UPDATE media_locations SET state = ?, size_bytes = COALESCE(?, size_bytes), verified_at = ov_now(), updated_at = ov_now()
-            WHERE id = ? AND key = ?`, [state, size ?? null, loc.id, loc.key]);
+            WHERE id = ? AND key = ? AND bucket IS NOT DISTINCT FROM ?`, [state, size ?? null, loc.id, loc.key, loc.bucket ?? null]);
 }
 
 /**
@@ -76,7 +88,7 @@ async function writeState(loc, state, size) {
  * Returns { status, good_providers, locations: [...], reuploads: [...] }.
  */
 async function verifyObject(obj, opts) {
-    const { head, upload, hashMaxBytes, repairCorrupt, budget } = opts;
+    const { head, upload, read, hashMaxBytes, repairCorrupt, budget } = opts;
     const expected = Number(obj.size_bytes) || 0;
     const locs = await db.all('SELECT * FROM media_locations WHERE object_id = ? ORDER BY id', [obj.id]);
     const results = [];
@@ -131,10 +143,18 @@ async function verifyObject(obj, opts) {
         let state = expected && Number(h.size) !== expected ? 'corrupt' : 'present';
         if (state === 'corrupt') r.note = `size ${h.size} ≠ expected ${expected}`;
         // The same receipt rule as reconcile-objects.js --verify.
-        const receipt = state === 'present' ? require('./reconcile').providerChecksumVerdict(loc, h) : null;
+        let receipt = state === 'present' ? require('./reconcile').providerChecksumVerdict(loc, h) : null;
+        if (receipt === 'unknown' && !loc.provider_checksum) {
+            try {
+                const migrated = await legacyAudit.check(loc, obj, h, { head, read });
+        if (migrated) { state = migrated.state; r.note = migrated.note; receipt = 'match'; if (migrated.receipt) { loc.provider_checksum = migrated.receipt; loc.bucket = legacyAudit.provenIn(loc); } if (migrated.checksum) loc.checksum = migrated.checksum; }
+            } catch (err) { r.note = `unverifiable: legacy audit failed: ${err.message}`; }
+        }
         if (receipt === 'unknown') {
-            // No verdict: the last one stands, and nothing is repaired on it (the copy may be fine).
-            r.note = `unverifiable: ${loc.provider.toUpperCase()} HEAD has no SHA-256`;
+            // No verdict: the last one stands, and nothing is repaired on it (the copy may be fine). The size the
+            // store holds is recorded all the same, as reconcile-objects.js --verify does.
+            await model.setLocationSize(loc, Number(h.size));
+            r.note ||= `unverifiable: ${loc.provider.toUpperCase()} HEAD has no checked SHA-256`;
             r.unverifiable = true;
             markStale(r, loc);
             continue;
@@ -182,7 +202,7 @@ async function verifyObject(obj, opts) {
                 if (size !== goodLocalSize || (wantSum && out?.sha256 && out.sha256 !== wantSum)) {
                     // Other bytes are now at the key: record them as such so no later size-only HEAD counts them good.
                     await writeState(loc, 'corrupt', size);
-                    if (out?.sha256) await db.run('UPDATE media_locations SET checksum = ? WHERE id = ? AND key = ?', [out.sha256, loc.id, loc.key]);
+                    if (out?.sha256) await db.run('UPDATE media_locations SET checksum = ? WHERE id = ? AND key = ? AND bucket IS NOT DISTINCT FROM ?', [out.sha256, loc.id, loc.key, loc.bucket ?? null]);
                     r.state = 'corrupt'; r.size_bytes = size; r.note = 'the re-upload sent other bytes than the verified local copy';
                     reuploads.push({ provider: loc.provider, key: loc.key, ok: false,
                         error: `the re-upload receipt (${size} bytes${out?.sha256 ? `, sha256 ${out.sha256 === wantSum ? 'equal' : 'different'}` : ''}) is not the verified local copy (${goodLocalSize} bytes)` });
@@ -190,8 +210,8 @@ async function verifyObject(obj, opts) {
                 }
                 await writeState(loc, 'present', size);
                 // The copy now holds the local bytes: record their checksum (or none when unknown), never the old one.
-                await db.run('UPDATE media_locations SET checksum = ?, provider_checksum = ? WHERE id = ? AND key = ?',
-                    [goodLocalSum, receipt, loc.id, loc.key]);
+                await db.run('UPDATE media_locations SET checksum = ?, provider_checksum = ?, provider_etag = NULL WHERE id = ? AND key = ? AND bucket IS NOT DISTINCT FROM ?',
+                    [goodLocalSum, receipt, loc.id, loc.key, loc.bucket ?? null]);
                 r.state = 'present'; r.size_bytes = size; r.note = `re-uploaded from ${goodLocal.key}`;
                 reuploads.push({ provider: loc.provider, key: loc.key, ok: true, size_bytes: size, from: goodLocal.key });
             } catch (err) {
@@ -208,6 +228,7 @@ async function verifyObject(obj, opts) {
 
 /** One bounded run. Deps are injectable for tests: head(provider, key), upload(provider, key, file, mime, loc). */
 async function runOnce({ batch = config.verify.batch, head = defaultHead, upload = defaultUpload,
+    read = defaultRead,
     hashMaxBytes = config.verify.hashMaxMb * MB, maxReuploads = config.verify.maxReuploads, repairCorrupt = config.verify.repairCorrupt } = {}) {
     if (_busy) return { skipped: 'busy' };
     _busy = true;
@@ -217,14 +238,26 @@ async function runOnce({ batch = config.verify.batch, head = defaultHead, upload
     try {
         runId = (await db.run('INSERT INTO media_verify_runs (started_at) VALUES (?) RETURNING id', [summary.started_at])).lastInsertRowid;
         const n = Math.max(1, Number(batch) || 1);
-        const objects = await db.all(`SELECT o.* FROM media_objects o LEFT JOIN media_verifications v ON v.object_id = o.id
-                                WHERE o.lifecycle_status = 'ready'
-                                  AND NOT ${virtualSql('o')}
-                                ORDER BY (v.verified_at IS NOT NULL), v.verified_at, o.id LIMIT ?`, [n]);
+        const auditRoom = await legacyAudit.remaining();
+        // Up to half a run goes to copies whose one-time read still fits in today's room, each at most once a day; the rest is
+        // the ordinary turn (never looked at first, then the longest ago). A look moves an object to the end of both, so one
+        // that cannot be settled never keeps the others waiting.
+        const PICK = `SELECT o.* FROM media_objects o LEFT JOIN media_verifications v ON v.object_id = o.id
+                                WHERE o.lifecycle_status = 'ready' AND NOT ${virtualSql('o')}`;
+        const dayAgo = new Date(Date.now() - 86400000).toISOString();
+        const audits = auditRoom > 0 && n > 1 ? await db.all(`${PICK} AND (v.verified_at IS NULL OR v.verified_at < ?)
+                                  AND EXISTS (SELECT 1 FROM media_locations l
+                                    WHERE l.object_id = o.id AND l.provider IN ('b2', 'r2') AND l.provider_checksum IS NULL
+                                      AND COALESCE(l.size_bytes, o.size_bytes) > 0
+                                      AND COALESCE(l.size_bytes, o.size_bytes) <= ?)
+                                ORDER BY (v.verified_at IS NOT NULL), v.verified_at, o.id LIMIT ?`, [dayAgo, auditRoom, Math.floor(n / 2)]) : [];
+        const picked = new Set(audits.map((o) => o.id));
+        const turn = await db.all(`${PICK} ORDER BY (v.verified_at IS NOT NULL), v.verified_at, o.id LIMIT ?`, [n]);
+        const objects = [...audits, ...turn.filter((o) => !picked.has(o.id))].slice(0, n);
         const budget = { left: Math.max(0, Number(maxReuploads) || 0) };
         for (const obj of objects) {
             let res;
-            try { res = await verifyObject(obj, { head, upload, hashMaxBytes, repairCorrupt, budget }); }
+            try { res = await verifyObject(obj, { head, upload, read, hashMaxBytes, repairCorrupt, budget }); }
             catch (err) { res = { status: 'unverifiable', good_providers: [], locations: [], reuploads: [], error: err.message }; }
             summary.objects_checked++;
             summary.locations_checked += res.locations.length;
@@ -301,4 +334,4 @@ function stop() {
     if (_timer) { clearInterval(_timer); _timer = null; }
 }
 
-module.exports = { runOnce, verifyObject, status, start, stop };
+module.exports = { runOnce, verifyObject, defaultRead, status, start, stop };

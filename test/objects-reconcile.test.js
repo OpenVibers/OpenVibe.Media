@@ -62,11 +62,12 @@ const crypto = require('crypto');
     await d.prepare("INSERT INTO clips (id, app_id, file_path, status) OVERRIDING SYSTEM VALUE VALUES (9, 'live', '/x.webm', 'ready') RETURNING id").run();     // row with no object
     const ready = await model.createObject({ app_id: 'live', kind: 'file', lifecycle_status: 'ready' });                  // ready object, no location
     await model.createObject({ app_id: 'live', kind: 'clip', lifecycle_status: 'ready', metadata: { virtual: true } });    // a virtual clip: needs none
+    await db.run("UPDATE media_locations SET provider_checksum = 'test-receipt' WHERE provider IN ('b2', 'r2')");
 
     // Fake provider: key → size (absent = 404). B2 lost c.webm (R2 still has it) and holds a wrong-size d.webm.
     const bucket = { b2: { 'vods/b.webm': 200, 'vods/d.webm': 12345 }, r2: { 'vods/c.webm': 300 } };
     const heads = [];
-    const fakeHead = async (provider, key) => { heads.push(`${provider}:${key}`); const s = bucket[provider][key]; return s === undefined ? null : { size: s, etag: 'x' }; };
+    const fakeHead = async (provider, key) => { heads.push(`${provider}:${key}`); const s = bucket[provider][key]; return s === undefined ? null : { size: s, etag: 'x', metadataSha256: 'test-receipt', checksumSha256: 'test-receipt' }; };
 
     (async () => {
         const snapshot = async () => JSON.stringify(await d.prepare('SELECT * FROM media_locations ORDER BY id').all());

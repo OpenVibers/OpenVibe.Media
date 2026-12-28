@@ -249,8 +249,9 @@ async function namespaceSnapshot(appId) {
 /** The whole operator report (see the header). `limit` bounds each list (1-200, default 50). */
 async function report({ appId = null, limit = 50 } = {}) {
     const n = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 200);
+    const now = Date.now();   // the B2 purposes and crawler reservations describe the same UTC day
     return {
-        generated_at: new Date().toISOString(),
+        generated_at: new Date(now).toISOString(),
         scope: appId || 'all',
         tenants: (await db.all('SELECT app_id FROM apps ORDER BY app_id')).map(r => r.app_id),
         jobs: await jobs(appId, n),
@@ -259,7 +260,8 @@ async function report({ appId = null, limit = 50 } = {}) {
         tiering: await tiering(appId, n),
         namespaces: await namespaceSnapshot(appId),
         // Service-wide whatever the scope: B2's daily download cap is the account's (server/placement/b2-reads.js).
-        b2_reads: await require('../placement/b2-reads').report(),
+        b2_reads: { ...(await require('../placement/b2-reads').report({ now })),
+            crawler_reservations: await require('../placement/crawler-share').snapshot(now) },
     };
 }
 

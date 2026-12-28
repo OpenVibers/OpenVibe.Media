@@ -34,15 +34,15 @@ const crypto = require('crypto');
     async function obj(name, { size, hash = null, status = 'ready', locs = [], owner = 7 }) {
         const id = await model.createObject({ app_id: 'live', kind: 'file', lifecycle_status: status, size_bytes: size, content_hash: hash,
             owner_user_id: owner, owner_subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', mime_type: 'application/octet-stream', metadata: { filename: name } });
-        for (const l of locs) await model.upsertLocation(id, l);
+        for (const l of locs) await model.upsertLocation(id, l.provider === 'local' ? l : { ...l, providerChecksum: 'test-receipt' });
         return id;
     }
 
     // Fake provider: bucket[provider][key] = size (absent → 404). r2 is "not configured" (HEAD undefined).
     const bucket = { b2: {} };
     const heads = [], uploads = [];
-    const head = async (provider, key) => { heads.push(`${provider}:${key}`); if (!bucket[provider]) return undefined; const s = bucket[provider][key]; return s === undefined ? null : { size: s }; };
-    const upload = async (provider, key, file) => { uploads.push(`${provider}:${key}`); if (!bucket[provider]) return undefined; const size = fs.statSync(file).size; bucket[provider][key] = size; return { size }; };
+    const head = async (provider, key) => { heads.push(`${provider}:${key}`); if (!bucket[provider]) return undefined; const s = bucket[provider][key]; return s === undefined ? null : { size: s, metadataSha256: 'test-receipt' }; };
+    const upload = async (provider, key, file) => { uploads.push(`${provider}:${key}`); if (!bucket[provider]) return undefined; const content = fs.readFileSync(file); bucket[provider][key] = content.length; return { size: content.length, sha256: sha(content), providerChecksum: 'test-receipt' }; };
 
     const A = Buffer.from('aaaaaaaaaa'), B = Buffer.from('bbbbbbbbbbbb'), E = Buffer.from('eeee'), G = Buffer.from('gggggg');
     const ids = {
