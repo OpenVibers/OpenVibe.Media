@@ -184,6 +184,12 @@ async function _getClipForWrite(req, res) {
     return null;
 }
 
+/**
+ * Whose earlier clip a new one may reuse: a person's own (the signed-in person, whatever the body names), or, for the
+ * app's key, the person it acts for, or the app's own clips (null) when it names none.
+ */
+const dedupeMaker = (req, userId) => (req.authType === 'user' ? (req.userId ?? null) : (userId ?? null));
+
 const VALID_VIS = new Set(['public', 'unlisted', 'private']);
 /** A boolean query/body field: 1, 0, or null when absent or unreadable. */
 const flag = (v) => (['1', 'true'].includes(String(v)) ? 1 : ['0', 'false'].includes(String(v)) ? 0 : null);
@@ -248,9 +254,10 @@ router.post('/', tenantAuth({ verb: 'write', allowUser: true }), clipUpload.sing
             // false: not part of a recording, so the times are this VOD's own, as without the flag.
         }
 
-        // Duplicate detection — reuse a just-made clip for the same window.
+        // Duplicate detection — reuse a just-made clip for the same window by the same maker.
+        const userId = body.user_id != null ? body.user_id : (req.userId ?? null);
         const duplicate = await db.findDuplicateClip({
-            appId: req.appId, vodId, streamId: vod.stream_id || null,
+            appId: req.appId, userId: dedupeMaker(req, userId), vodId, streamId: vod.stream_id || null,
             startTime, endTime,
         });
         if (duplicate && !duplicate.utc_clip && duplicate.status !== 'failed') {
@@ -288,7 +295,6 @@ router.post('/', tenantAuth({ verb: 'write', allowUser: true }), clipUpload.sing
             if (duration < 1) return res.status(400).json({ error: 'Clip window is outside the video' });
         }
 
-        const userId = body.user_id != null ? body.user_id : (req.userId ?? null);
         // A new clip is never more visible than its recording (item 151, C17): a private recording's clip is private
         // and an unlisted one's at most unlisted, whatever was asked (the default, public, included). Its owner can still
         // open it later with PUT, on purpose.
@@ -326,12 +332,16 @@ router.post('/', tenantAuth({ verb: 'write', allowUser: true }), clipUpload.sing
         // The cut is a media job (clip.cut, WS-G task 3): media.job.* events, retries with backoff, and a
         // job id the caller's UI follows (GET /api/v2/:app/jobs/:id) and reattaches to after a reload.
         // clip.ready / clip.failed events come from the cut itself.
-        const { job } = await clipJobs.enqueueCut(appId, clipId, {
-            reason: 'cut', createdBy: req.authType === 'user' ? `app:${appId}:user:${req.userId}` : `app:${appId}`, ownerUserId: userId ?? null,
-        });
+        let job;
+        try {
+            ({ job } = await clipJobs.enqueueCut(appId, clipId, {
+                reason: 'cut', createdBy: req.authType === 'user' ? `app:${appId}:user:${req.userId}` : `app:${appId}`, ownerUserId: userId ?? null,
+            }));
+        } catch (err) { await _dropJobless(clipId); throw err; }
 
         res.status(202).json({ id: clipId, status: 'processing', job_id: job.id });
     } catch (err) {
+        if (_queueRefused(res, err)) return;
         console.error('[Clips] Create error:', err.message);
         if (req.file) tools.cleanupTempFile(req.file.path);
         res.status(500).json({ error: 'Failed to create clip' });
@@ -374,7 +384,7 @@ async function _createRecordingClip(req, res, vod, startTime, endTime, body) {
         recover = config.hls.enabled ? await _recoverableParts(recObj, startMs, endMs) : null;
         if (!recover) return res.status(409).json({ error: 'This recording is still being prepared; a clip across its parts works in a few minutes.', code: 'media.recording.not_ready' });
     }
-    const duplicate = await db.findDuplicateClip({ appId: req.appId, vodId: first.id, streamId: first.stream_id || null, startTime, endTime });
+    const duplicate = await db.findDuplicateClip({ appId: req.appId, userId: dedupeMaker(req, userId), vodId: first.id, streamId: first.stream_id || null, startTime, endTime });
     if (duplicate && duplicate.status !== 'failed') {
         const job = duplicate.status === 'processing' ? await require('./clip-jobs').activeCut(req.appId, duplicate.id) : null;
         return res.status(200).json({ id: duplicate.id, status: duplicate.status, deduplicated: true, ...(job && { job_id: job.id }) });
@@ -393,7 +403,8 @@ async function _createRecordingClip(req, res, vod, startTime, endTime, body) {
     const clipId = result.lastInsertRowid;
     await registerClip(req, clipId, visibility);
     if (recover) {
-        const job = await _queueRecovery(req, clipId, recover, userId ?? null);
+        let job;
+        try { job = await _queueRecovery(req, clipId, recover, userId ?? null); } catch (err) { await _dropJobless(clipId); throw err; }
         return res.status(202).json({ id: clipId, status: 'processing', pending: true, code: 'media.recording.pending', job_id: job.id,
             recovering: recover.map((p) => p.vod_id) });
     }
@@ -418,10 +429,28 @@ async function _queueRecovery(req, clipId, recover, ownerUserId) {
 }
 
 /**
+ * A new clip whose cut job the queue refused is not made: nothing would follow it, so it would stay processing with no
+ * job (a repeat answered with it) until a restart failed it and the sweep cut it after all. Its object goes with the row,
+ * as DELETE's does.
+ */
+async function _dropJobless(clipId) {
+    await db.run("DELETE FROM clips WHERE id = ? AND status = 'processing'", [clipId]);
+}
+
+/** A queue refusal (too many cuts queued) answered as the queue says: 429 with Retry-After. → true when answered. */
+function _queueRefused(res, err) {
+    if (!err || err.code !== 'media.job.too_many') return false;
+    if (err.retryAfterS) res.set('Retry-After', String(err.retryAfterS));
+    res.status(429).json({ error: err.message, code: err.code });
+    return true;
+}
+
+/**
  * The re-cut of a clip over a recording without a file of its own (failed, or virtual): its window is recording time,
  * so it is never cut from, nor made virtual over, its first part alone. It turns virtual over the recording when the
  * parts its window touches play (200, the clip), is pending again while they are recovered (202, as at its creation),
- * and is 409 media.recording.not_ready when a touched part has no verified copy to recover from.
+ * and is 409 media.recording.not_ready when a touched part has no verified copy to recover from. A refused job is 429
+ * and leaves the clip as it was.
  */
 async function _recutRecordingClip(req, res, clip) {
     const clipJobs = require('./clip-jobs');
@@ -441,7 +470,15 @@ async function _recutRecordingClip(req, res, clip) {
     const virtual = clipJobs.isVirtual(clip);
     if (virtual) await db.run('UPDATE clips SET cut_attempts = 0 WHERE id = ?', [clip.id]);
     else await objects.withObject('clip', clip.id, async () => await db.run("UPDATE clips SET status = 'processing', cut_attempts = 0, cut_error = NULL, cut_next_at = NULL WHERE id = ?", [clip.id]));
-    const job = await _queueRecovery(req, clip.id, recover, clip.user_id ?? null);
+    let job;
+    try { job = await _queueRecovery(req, clip.id, recover, clip.user_id ?? null); } catch (err) {
+        // Never pending with no job to follow: a failed clip is failed again, as it was, for the sweep or another re-cut.
+        if (!virtual) {
+            await objects.withObject('clip', clip.id, async () => await db.run(`UPDATE clips SET status = 'failed', cut_error = ?, cut_attempts = ?, cut_next_at = ?
+                WHERE id = ? AND status = 'processing'`, [clip.cut_error ?? null, Number(clip.cut_attempts) || 0, clip.cut_next_at ?? null, clip.id]));
+        }
+        throw err;
+    }
     return res.status(202).json({ id: clip.id, status: virtual ? 'ready' : 'processing', pending: true, code: 'media.recording.pending', job_id: job.id,
         recovering: recover.map((p) => p.vod_id) });
 }
@@ -662,9 +699,14 @@ router.post('/:id/recut', tenantAuth({ verb: 'write' }), async (req, res) => {
         }
         // A manual retry resets the attempt counter so it gets the full ladder again (not projected: no object change).
         await db.run("UPDATE clips SET cut_attempts = 0 WHERE id = ?", [clipId]);
-        const { job } = await clipJobs.enqueueCut(req.appId, clipId, { reason: materialize ? 'materialize' : 're-cut', createdBy: `app:${req.appId}` });
+        let job;
+        try { ({ job } = await clipJobs.enqueueCut(req.appId, clipId, { reason: materialize ? 'materialize' : 're-cut', createdBy: `app:${req.appId}` })); } catch (err) {
+            await db.run('UPDATE clips SET cut_attempts = ? WHERE id = ?', [Number(clip.cut_attempts) || 0, clipId]);   // refused: as it was
+            throw err;
+        }
         res.status(202).json({ id: clipId, status: clipJobs.isVirtual(clip) ? 'ready' : 'processing', job_id: job.id });
     } catch (err) {
+        if (_queueRefused(res, err)) return;
         console.error('[Clips] Re-cut error:', err.message);
         res.status(500).json({ error: 'Failed to re-cut clip' });
     }
@@ -755,10 +797,7 @@ router.post('/:id/trim', tenantAuth({ verb: 'write' }), async (req, res) => {
         res.status(202).json({ id: clip.id, status: 'processing', job_id: job.id });
     } catch (err) {
         // A queue refusal (too many cuts queued: 429 with Retry-After) is answered as the queue says; the window is back.
-        if (err && err.code === 'media.job.too_many') {
-            if (err.retryAfterS) res.set('Retry-After', String(err.retryAfterS));
-            return res.status(429).json({ error: err.message, code: err.code });
-        }
+        if (_queueRefused(res, err)) return;
         console.error('[Clips] Trim error:', err.message);
         res.status(500).json({ error: 'Failed to trim clip' });
     }

@@ -380,23 +380,28 @@ function makeSegmentPath(filePath, segmentId) {
     return `${base}.seg-${segmentId}-${Date.now()}.webm`;
 }
 
-function getPendingSegmentFiles(filePath) {
+/** The recording's waiting segment files, in recording order (segment number, then time). Throws when the directory cannot be read. */
+function listPendingSegmentFiles(filePath) {
     const dir = path.dirname(filePath);
     const base = path.basename(filePath).replace(/\.webm$/, '');
+    return fs.readdirSync(dir)
+        .filter((name) => name.startsWith(`${base}.seg-`) && name.endsWith('.webm'))
+        .map((name) => path.join(dir, name))
+        .sort((a, b) => {
+            const am = /\.seg-(\d+)-(\d+)\.webm$/.exec(a);
+            const bm = /\.seg-(\d+)-(\d+)\.webm$/.exec(b);
+            const aSeg = parseInt(am?.[1] || '0', 10);
+            const bSeg = parseInt(bm?.[1] || '0', 10);
+            if (aSeg !== bSeg) return aSeg - bSeg;
+            const aTs = parseInt(am?.[2] || '0', 10);
+            const bTs = parseInt(bm?.[2] || '0', 10);
+            return aTs - bTs;
+        });
+}
+
+function getPendingSegmentFiles(filePath) {
     try {
-        return fs.readdirSync(dir)
-            .filter((name) => name.startsWith(`${base}.seg-`) && name.endsWith('.webm'))
-            .map((name) => path.join(dir, name))
-            .sort((a, b) => {
-                const am = /\.seg-(\d+)-(\d+)\.webm$/.exec(a);
-                const bm = /\.seg-(\d+)-(\d+)\.webm$/.exec(b);
-                const aSeg = parseInt(am?.[1] || '0', 10);
-                const bSeg = parseInt(bm?.[1] || '0', 10);
-                if (aSeg !== bSeg) return aSeg - bSeg;
-                const aTs = parseInt(am?.[2] || '0', 10);
-                const bTs = parseInt(bm?.[2] || '0', 10);
-                return aTs - bTs;
-            });
+        return listPendingSegmentFiles(filePath);
     } catch {
         return [];
     }
@@ -437,17 +442,40 @@ async function concatWebmFiles(basePath, appendPath) {
     return false;
 }
 
-/** Merge pending browser-chunk segments; resolves the number that could not be merged. */
-async function mergePendingSegments(filePath) {
-    let failed = 0;
-    for (const segmentPath of getPendingSegmentFiles(filePath)) {
-        const ok = await concatWebmFiles(filePath, segmentPath);
-        if (!ok) {
-            failed++;
-            console.warn(`[VOD] Failed to merge segment into ${path.basename(filePath)}: ${path.basename(segmentPath)}`);
+/**
+ * Merge the waiting browser-chunk segments into the recording, in recording order. It stops at the first segment that
+ * does not merge: a later one appended past it would put the recording out of order, so the rest wait behind it and the
+ * next pass starts from it. Resolves how many are still waiting; a directory that cannot be read counts as one (not
+ * knowing is not "none"). One pass at a time per recording: a chunk's segment switch and a finalize (or two chunks at
+ * once) would otherwise merge the same segment twice, through the same temporary file; the second pass waits for the
+ * first and starts from what it left.
+ */
+const _merging = new Map();
+function mergePendingSegments(filePath) {
+    const run = (_merging.get(filePath) || Promise.resolve()).then(() => _mergePendingSegments(filePath));
+    const tail = run.catch(() => {});
+    _merging.set(filePath, tail);
+    tail.then(() => { if (_merging.get(filePath) === tail) _merging.delete(filePath); });
+    return run;
+}
+
+async function _mergePendingSegments(filePath) {
+    let pending;
+    try {
+        pending = listPendingSegmentFiles(filePath);
+    } catch (err) {
+        if (err && err.code === 'ENOENT') return 0;
+        console.warn(`[VOD] Could not list the segments of ${path.basename(filePath)}: ${err && err.code ? err.code : err}`);
+        return 1;
+    }
+    for (let i = 0; i < pending.length; i++) {
+        // Through the export, so a stubbed merge in the tests is the one used here too.
+        if (!(await module.exports.concatWebmFiles(filePath, pending[i]))) {
+            console.warn(`[VOD] Failed to merge segment into ${path.basename(filePath)}: ${path.basename(pending[i])}${pending.length - i > 1 ? ` (${pending.length - i - 1} later one(s) wait behind it)` : ''}`);
+            return pending.length - i;
         }
     }
-    return failed;
+    return 0;
 }
 
 module.exports = {

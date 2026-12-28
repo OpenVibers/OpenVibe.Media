@@ -115,7 +115,8 @@ const http = require('http');
     assert.ok(unknownMaker.includes('by <span>Maker Name</span>'), 'a display name with no username still shows');
     assert.ok(!/by <span[^>]*data-ov-(user|subject)[^>]*>Maker Name/.test(unknownMaker), 'no username or subject: no mark');
     assert.strictEqual(ld.isLiveBroadcast, undefined);
-    assert.ok(!pages.renderWatchPage('vod', { ...vod, username: null }).includes('application/ld+json'), 'unknown maker has no invented attribution');
+    // The head may still name the site and OpenVibe (12-27); what it must not do is name a maker for this item.
+    assert.ok(!/"@type":"VideoObject"/.test(pages.renderWatchPage('vod', { ...vod, username: null })), 'unknown maker has no invented attribution');
     assert.ok(!html.includes('</script>"'), 'no script-closing sequence smuggled through JSON');
 
     const other = pages.renderWatchPage('clip', { ...vod, id: 7, app_id: 'games', title: 'Frag' });
@@ -182,7 +183,10 @@ const http = require('http');
     assert.ok(!cards(pending).includes('https://openvibe.live/?ov_from=media'), 'no "go live" card without a player');
 
     // Paste pages are Community's: there is no viewer here (public/routes.js only redirects).
-    assert.ok(!/\bfree\b(?!\s+tools)/i.test(html + pageFrame.baseCss()), 'no cost claims in served HTML (the shared footer\'s "Free tools" group is a place, not a price)');
+    // What the page shows, not what its structured data says: the Organization node every page now carries describes
+    // OpenVibe's "one free account" in words, and those are not a price on this page.
+    const shown = (html + pageFrame.baseCss()).replace(/<script[\s\S]*?<\/script>/gi, '');
+    assert.ok(!/\bfree\b(?!\s+tools)/i.test(shown), 'no cost claims in served HTML (the shared footer\'s "Free tools" group is a place, not a price)');
 
     // ── End to end through the router: navigation → page, ?raw=1 → bytes path ──
     const express = require('express');

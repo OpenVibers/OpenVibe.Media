@@ -240,7 +240,9 @@ const express = require('express');
         assert.ok(r.body.includes('](https://media.test/index.md)'), 'the home link is not its twin');
         assert.ok(r.body.includes('](https://media.test/browse.md)'), 'a page link is not its twin');
         assert.ok(r.body.includes('\n## Optional\n'), 'no ## Optional section');
-        assert.ok(!/\bfree\b/i.test(r.body), 'no cost claims');
+        // Media's own words make no cost claim; the directory of the other sites at the end (OpenVibe.Shared 4.557.0)
+        // carries each site's own line, and one of them mentions free chips.
+        assert.ok(!/\bfree\b/i.test(r.body.split('## The rest of OpenVibe')[0]), 'no cost claims');
         // 11-03: recordings and clips are watched on OpenVibe.Video, and the map says so (it named Live's pages).
         assert.ok(r.body.includes('https://openvibe.video/v/<id>') && !/OpenVibe\.Live, whose \/vod/.test(r.body), 'the canonical pages are on OpenVibe.Video');
         assert.ok(r.body.includes('/v/<id>/transcript.txt'), 'llms maps the light recording version');

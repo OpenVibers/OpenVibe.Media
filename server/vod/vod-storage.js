@@ -177,7 +177,7 @@ function r2Policy(settings = getSettings()) {
     return {
         thresholds: t,
         promote: `a local or B2 VOD that is not recording and not private, with view_count >= r2MinViews (${settings.r2MinViews}) or public and read from B2, and last accessed within r2RecentAccessDays (${settings.r2RecentAccessDays} days); at most r2MaxPerSweep (${settings.r2MaxPerSweep}) per sweep`,
-        demote: `an R2 VOD not accessed for r2MaxIdleDays (${settings.r2MaxIdleDays} days), or never, or private; at most ${R2_DEMOTE_PER_SWEEP} per sweep; the B2 canonical copy is checked (or copied back) first, and a held VOD is never moved`,
+        demote: `an R2 VOD not accessed for r2MaxIdleDays (${settings.r2MaxIdleDays} days), or never, or private; at most ${R2_DEMOTE_PER_SWEEP} per sweep, least recently tried first; the B2 canonical copy is checked (or copied back) first, and a held VOD is never moved`,
         demote_per_sweep: R2_DEMOTE_PER_SWEEP,
     };
 }
@@ -395,6 +395,9 @@ async function tierReceipts(vodId, key) {
 function r2MatchesB2(r2Head, b2Head, recorded = {}) {
     if (!r2Head || !b2Head) return false;
     if ((recorded.b2 && !b2Head.metadataSha256) || (recorded.r2 && !r2Head.checksumSha256)) return false;
+    // An R2 receipt recorded since (a promotion from a B2 copy stored before receipts) must still be what R2 shows:
+    // other bytes of the same size there are newer than B2's, and the size check alone would let a demotion drop them.
+    if (!b2Head.metadataSha256 && recorded.r2 && r2Head.checksumSha256 !== recorded.r2) return false;
     if (!b2Head.metadataSha256 || !r2Head.checksumSha256) return Number(r2Head.size) === Number(b2Head.size);
     return r2HoldsB2Bytes(r2Head, b2Head, recorded);
 }
@@ -824,6 +827,7 @@ async function _rebuildFirst(vod, { waitForIdle = false, remux = true } = {}) {
     const again = await db.get('SELECT * FROM vods WHERE id = ?', [vod.id]);
     if (!again || !again.file_path) return { refused: { ok: false, error: 'VOD not found' } };
     if (again.is_recording) return { refused: { ok: false, error: 'VOD is currently recording' } };
+    if (awaitingMerge(again)) return { refused: { ok: false, error: AWAITING_MERGE } };
     if (await _held(again)) return { refused: { ok: false, held: true, error: 'VOD is under a retention hold' } };
     return { vod: again, rebuilt: true };
 }
@@ -832,6 +836,7 @@ async function _moveToCold(vodId, { layout = true, waitForIdle = false, remux = 
     let vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
     if (!vod || !vod.file_path) return { ok: false, error: 'VOD not found' };
     if (vod.is_recording) return { ok: false, error: 'VOD is currently recording' };
+    if (awaitingMerge(vod)) return { ok: false, error: AWAITING_MERGE };
     if (await _held(vod)) return { ok: false, held: true, error: 'VOD is under a retention hold' };
     if (!providerConfigured('b2')) return { ok: false, error: 'B2 not configured' };
     const reads = require('../placement/b2-reads');
@@ -1031,6 +1036,7 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
     let vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
     if (!vod || !vod.file_path) return { ok: false, error: 'VOD not found' };
     if (vod.is_recording) return { ok: false, error: 'VOD is currently recording' };
+    if (awaitingMerge(vod)) return { ok: false, error: AWAITING_MERGE };
     if (await _held(vod)) return { ok: false, held: true, error: 'VOD is under a retention hold' };
     if (!providerAvailable('r2')) return { ok: false, error: 'R2 not available' };
     if (!providerConfigured('b2')) return { ok: false, error: 'B2 not configured' };
@@ -1276,6 +1282,17 @@ const OFFLOADABLE_WHERE = `
     AND file_path IS NOT NULL
     AND COALESCE(health_status, 'ok') NOT IN ('missing_file', 'zero_byte')
     AND NOT (COALESCE(health_status, '') = 'needs_review' AND COALESCE(health_issues_json, '') LIKE '%"merge_failed"%')`;
+
+/**
+ * The same rule for a move asked for by id (an admin's move to B2, the R2 promotion, the health job's put-backs): a
+ * recording whose chunk segment did not merge keeps its file on this disk, beside its segments, until the vod.finalize
+ * retry merges them (or a person settles it). Both moves delete the local file once the copy is up.
+ */
+const AWAITING_MERGE = 'VOD waits for a segment merge retry';
+function awaitingMerge(vod) {
+    if (!vod || vod.health_status !== 'needs_review') return false;
+    try { const v = JSON.parse(vod.health_issues_json || '[]'); return Array.isArray(v) && v.includes('merge_failed'); } catch { return false; }
+}
 
 async function quarantineMissing(vodId, reason) {
     try {
@@ -1657,11 +1674,14 @@ async function runSweep() {
                 else if (!result.ok && !result.deferred) errors.push({ id: vod.id, error: result.error });
             }
 
-            // 3) R2 demotion for stale VODs, and at once for private ones: R2's price buys free downloads for everybody
+            // 3) R2 demotion for stale VODs, and at once for private ones: R2's price buys free downloads for everybody.
+            // Least recently tried first (every try is a media_tier_decisions row): a VOD whose demotion was refused or
+            // deferred goes to the back, so a few that cannot be demoted never keep the rest in R2.
             const stale = await db.all(`
                 SELECT id, last_accessed_at, visibility FROM vods
                 WHERE storage_provider = 'r2'
                   AND (last_accessed_at IS NULL OR last_accessed_at <= datetime('now', ?) OR visibility = 'private')
+                ORDER BY COALESCE((SELECT MAX(d.id) FROM media_tier_decisions d WHERE d.vod_id = vods.id AND d.action = 'demote'), 0) ASC, id ASC
                 LIMIT ${R2_DEMOTE_PER_SWEEP}
             `, [`-${settings.r2MaxIdleDays} days`]);
             for (const vod of stale) {
@@ -1971,11 +1991,11 @@ async function getStatus() {
     const counts = await db.get(`
         SELECT
             SUM(CASE WHEN COALESCE(storage_provider, 'local') = 'local' THEN 1 ELSE 0 END) as "localCount",
-            SUM(CASE WHEN storage_provider = 'b2' THEN 1 ELSE 0 END) as b2Count,
-            SUM(CASE WHEN storage_provider = 'r2' THEN 1 ELSE 0 END) as r2Count,
+            SUM(CASE WHEN storage_provider = 'b2' THEN 1 ELSE 0 END) as "b2Count",
+            SUM(CASE WHEN storage_provider = 'r2' THEN 1 ELSE 0 END) as "r2Count",
             SUM(CASE WHEN COALESCE(storage_provider, 'local') = 'local' THEN file_size ELSE 0 END)::bigint as "localBytes",
-            SUM(CASE WHEN storage_provider = 'b2' THEN file_size ELSE 0 END)::bigint as b2Bytes,
-            SUM(CASE WHEN storage_provider = 'r2' THEN file_size ELSE 0 END)::bigint as r2Bytes
+            SUM(CASE WHEN storage_provider = 'b2' THEN file_size ELSE 0 END)::bigint as "b2Bytes",
+            SUM(CASE WHEN storage_provider = 'r2' THEN file_size ELSE 0 END)::bigint as "r2Bytes"
     FROM vods
     `) || {};
 
@@ -1984,8 +2004,8 @@ async function getStatus() {
         clipCounts = await db.get(`
             SELECT
                 SUM(CASE WHEN COALESCE(storage_provider, 'local') = 'local' THEN 1 ELSE 0 END) as "localCount",
-                SUM(CASE WHEN storage_provider = 'b2' THEN 1 ELSE 0 END) as b2Count,
-                SUM(CASE WHEN storage_provider = 'r2' THEN 1 ELSE 0 END) as r2Count
+                SUM(CASE WHEN storage_provider = 'b2' THEN 1 ELSE 0 END) as "b2Count",
+                SUM(CASE WHEN storage_provider = 'r2' THEN 1 ELSE 0 END) as "r2Count"
             FROM clips
         `) || {};
     } catch { clipCounts = {}; }

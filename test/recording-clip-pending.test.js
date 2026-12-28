@@ -8,7 +8,8 @@
 // - a touched part with no verified copy is still 409 (nothing to recover from); a touched part whose earlier cut failed
 //   is cut afresh (never the failed job replayed), and only that fresh cut failing fails the clip; a re-cut cuts it
 //   afresh again;
-// - the retry sweep makes a recording clip a restart failed pending again, also when its job was cancelled.
+// - the retry sweep makes a recording clip a restart failed pending again, also when its job was cancelled;
+// - a queue that refuses the cut job (429) makes no clip, and a refused re-cut leaves the clip as it was.
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -55,7 +56,7 @@ const express = require('express');
         const headers = { authorization: 'Bearer live-key-rec-pending' };
         if (body && !(body instanceof FormData)) headers['content-type'] = 'application/json';
         const r = await fetch(api + p, { method, headers, body: body && !(body instanceof FormData) ? JSON.stringify(body) : body, redirect: 'manual' });
-        return { status: r.status, body: await r.json().catch(() => null) };
+        return { status: r.status, retryAfter: r.headers.get('retry-after'), body: await r.json().catch(() => null) };
     };
     const get = async (p) => {
         const r = await fetch(api + p, { redirect: 'manual' });
@@ -136,6 +137,18 @@ const express = require('express');
     assert.deepStrictEqual((await get(`/o/${clipObj}/source/p1-init.mp4`)).text, p1.bytes['init.mp4']);
     console.log('✅ the job waits for the part, then the clip plays across the join without the part outside it');
 
+    // ── another person's clip of the same moment in recording time is their own; their repeat reuses it ──
+    r = await call('POST', '/api/v1/live/clips', { vod_id: p2.id, start_s: 8, end_s: 13, recording_time: true, user_id: 21 });
+    assert.strictEqual(r.status, 201, `another person gets a clip of their own: ${JSON.stringify(r.body)}`);
+    assert.notStrictEqual(r.body.id, clipId, 'not the app\'s clip');
+    const theirClip = r.body.id;
+    assert.deepStrictEqual([String((await db.getClipById(theirClip)).user_id), (await db.getClipById(theirClip)).recording_object_id], ['21', rec.id]);
+    r = await call('POST', '/api/v1/live/clips', { vod_id: p2.id, start_s: 8, end_s: 13, recording_time: true, user_id: 21 });
+    assert.deepStrictEqual([r.status, r.body.id, r.body.deduplicated], [200, theirClip, true], 'their repeat is their own clip');
+    r = await call('POST', '/api/v1/live/clips', { vod_id: p2.id, start_s: 8, end_s: 13, recording_time: true });
+    assert.deepStrictEqual([r.status, r.body.id, r.body.deduplicated], [200, clipId, true], 'the app\'s repeat is still the app\'s clip');
+    console.log('✅ a clip of the same moment in recording time is reused only by the one who made it');
+
     // ── a touched part with no verified copy: 409, nothing queued ──
     await db.run('UPDATE media_locations SET verified_at = NULL WHERE object_id = ?', [p3.objectId]);
     const n = (await cmafJobs()).length;
@@ -193,17 +206,42 @@ const express = require('express');
     r = await call('POST', '/api/v1/live/clips', { vod_id: p2.id, start_s: 28, end_s: 50, recording_time: true });
     assert.strictEqual(r.status, 202, JSON.stringify(r.body));
     const orphanId = r.body.id;
-    await require('../server/jobs/queue').cancel(r.body.job_id, { by: 'test' });
-    // A queue at its cap (429 from the clips lane) when a pending clip's job is queued: the row is made, its job is not.
-    for (let i = 0; i < 50; i++) {
+    const queue = require('../server/jobs/queue');
+    await queue.cancel(r.body.job_id, { by: 'test' });
+    // A queue at its cap (429 from the clips lane): a new clip is not made and a re-cut leaves the clip as it was, so no
+    // clip is left processing with no job to follow it (a repeat would be answered with it until a restart).
+    for (let i = 0; i < queue.MAX_ACTIVE_PER_TENANT; i++) {
         await db.run(`INSERT INTO media_jobs (id, app_id, job_type, status, request_hash, params, max_attempts) VALUES (?, 'live', 'clip.cut', 'queued', ?, ?, 4)`,
             [`mjob_filler${i}`, `filler${i}`, JSON.stringify({ clip_id: 0, reason: 'cut' })]);
     }
+    const refused = (x) => [x.status, x.body && x.body.code, x.retryAfter];
+    const clipsNow = async () => Number((await db.get("SELECT COUNT(*) AS n FROM clips WHERE app_id = 'live'")).n);
+    const before = await clipsNow();
     r = await call('POST', '/api/v1/live/clips', { vod_id: p2.id, start_s: 5, end_s: 45, recording_time: true });
-    assert.strictEqual(r.status, 500, JSON.stringify(r.body));
+    assert.deepStrictEqual(refused(r), [429, 'media.job.too_many', '60'], JSON.stringify(r.body));
+    r = await call('POST', '/api/v1/live/clips', { vod_id: p2.id, start_s: 18, end_s: 26, materialize: 1 });   // a VOD clip, cut from its file (no near repeat of a clip above)
+    assert.deepStrictEqual(refused(r), [429, 'media.job.too_many', '60'], JSON.stringify(r.body));
+    assert.strictEqual(await clipsNow(), before, 'a refused clip is not made');
+    assert.strictEqual(await db.get("SELECT id FROM media_objects WHERE kind = 'clip' AND lifecycle_status NOT IN ('deleted', 'purged') AND legacy_ref NOT IN (SELECT 'legacy:' || app_id || ':clip:' || id FROM clips)"), undefined,
+        'nor its object');
+    const failedClip = async (fields) => (await db.createClip({ app_id: 'live', vod_id: p2.id, stream_id: 4810, user_id: 7, title: 'Refused', file_path: '',
+        visibility: 'unlisted', status: 'failed', ...fields })).lastInsertRowid;
+    const failedRec = await failedClip({ vod_id: p1.id, recording_object_id: rec.id, start_time: 36, end_time: 45, duration_seconds: 9 });
+    const failedVod = await failedClip({ vod_id: p3.id, start_time: 2, end_time: 6, duration_seconds: 4 });   // part 3 has no timeline: a cut
+    await db.run("UPDATE clips SET cut_error = 'old', cut_attempts = 2, cut_next_at = '2026-01-01 00:00:00' WHERE id IN (?, ?)", [failedRec, failedVod]);
+    for (const id of [failedRec, failedVod]) {
+        r = await call('POST', `/api/v1/live/clips/${id}/recut`, {});
+        assert.deepStrictEqual(refused(r), [429, 'media.job.too_many', '60'], JSON.stringify(r.body));
+        const c = await db.getClipById(id);
+        assert.deepStrictEqual([c.status, c.cut_error, Number(c.cut_attempts), String(c.cut_next_at).slice(0, 10)], ['failed', 'old', 2, '2026-01-01'], 'a refused re-cut leaves it as it was');
+        assert.strictEqual((await model.getObject((await db.get('SELECT id FROM media_objects WHERE legacy_ref = ?', [`legacy:live:clip:${id}`])).id)).lifecycle_status, 'failed');
+    }
+    await db.run('DELETE FROM clips WHERE id IN (?, ?)', [failedRec, failedVod]);
     await db.run("DELETE FROM media_jobs WHERE id LIKE 'mjob_filler%'");
-    const jobless = await db.get('SELECT id FROM clips WHERE recording_object_id = ? AND start_time = 5 AND end_time = 45', [rec.id]);
-    assert.ok(jobless, 'the row was made before its job was refused');
+    console.log('✅ a refused cut job is 429: no clip is made, and a re-cut leaves the clip as it was');
+    // A pending clip the release before this one left with no job (its job refused): a restart fails it, the sweep retries it.
+    const jobless = { id: (await db.createClip({ app_id: 'live', vod_id: p1.id, recording_object_id: rec.id, stream_id: 4810, user_id: 7, title: 'Jobless',
+        file_path: '', start_time: 5, end_time: 45, duration_seconds: 40, visibility: 'unlisted', status: 'processing' })).lastInsertRowid };
     await require('../server/vod/clip-jobs').start();
     assert.strictEqual((await db.getClipById(failedId)).status, 'processing', 'its job still waits for the parts');
     assert.strictEqual((await db.getClipById(orphanId)).status, 'failed', 'nothing waits for it any more: it is not pending forever');

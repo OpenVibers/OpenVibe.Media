@@ -311,8 +311,9 @@ async function _doFinalize(vodId, opts) {
 
     if (!filePath || !fs.existsSync(filePath)) {
         if (held) return await keepHeld('missing_file');
-        // Not on this disk because the storage sweep moved it to B2/R2 (a recording waiting for a retry is a finished
-        // row it may offload): that is media, not a recording that never got any. Nothing to do here; the row stays.
+        // Not on this disk because the storage sweep moved it to B2/R2 (a recording waiting for its merge retry is not
+        // moved, but one moved before that rule may be): that is media, not a recording that never got any. Nothing
+        // to do here; the row stays.
         if (filePath && require('./vod-storage').isRemote(vod)) {
             console.warn(`[VOD] vod ${vodId}: the recording is on ${vod.storage_provider}, not this disk — left as it is`);
             return vod;
@@ -326,11 +327,16 @@ async function _doFinalize(vodId, opts) {
     }
 
     const issues = [];
-    // Merge any pending browser-chunk segments before remuxing. A segment that would not merge stays on the disk and
-    // mergePendingSegments tries it once more; one still there afterwards is not in the recording yet.
+    // Merge the waiting browser-chunk segments before remuxing, in recording order: the trailing segment the upload was
+    // writing (opts.segmentPath) is one of them, and it goes after any earlier one that did not merge at its segment
+    // switch, never before it. A segment that would not merge stays on the disk, and the ones after it wait behind it;
+    // the pass is tried once more. A segment still there afterwards (or a directory that could not be read) means the
+    // file is not the whole recording yet.
     const segment = opts.segmentPath && opts.segmentPath !== filePath ? opts.segmentPath : null;
-    if (segment) await tools.concatWebmFiles(filePath, segment);
-    if ((await tools.mergePendingSegments(filePath)) > 0 || (segment && fs.existsSync(segment))) issues.push('merge_failed');
+    let waiting = await tools.mergePendingSegments(filePath);
+    if (waiting > 0) waiting = await tools.mergePendingSegments(filePath);
+    if (!waiting && segment && fs.existsSync(segment) && !(await tools.concatWebmFiles(filePath, segment))) waiting = 1;
+    if (waiting > 0 || (segment && fs.existsSync(segment))) issues.push('merge_failed');
 
     // A recording that never received media (e.g. an RTP ingest that was
     // started and stopped without packets) leaves a zero-byte file. There is

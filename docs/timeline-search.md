@@ -18,6 +18,8 @@ object made private, deleted or taken back while its transcript was read answers
 transcript 404 is never turned into markers under a `transcript_missing` reason), and a recheck that fails answers
 503 instead of serving what was read before it. Markers are matched against that current snapshot, so the answer's
 `revision` and `snapshot_at` describe the markers it returns, and `searched_at` is when access was last confirmed.
+Without `to`, the search ends at the end of that same current snapshot (its ranges, live edge and markers), so a
+marker written while the transcript was read is inside the range it answers with.
 `tracks` also names `scene` and `vision` as `available:false, reason:"not_indexed"`: this search has no scene or
 visual index yet (frame search covers markers only), so an empty answer is never proof that nothing was shown.
 Markers left out by `kinds` report `reason:"not_requested"` like the transcript tracks.
