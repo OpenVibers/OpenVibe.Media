@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **A browser recording whose segments merge late keeps its order (2026-12-27).** When a MediaRecorder segment does
+  not merge, the later segments now wait behind it, at the next segment switch, at finalize and on the `vod.finalize`
+  retry. Once the merge works, they all go in, in the order they were recorded. Before this, a later segment could be
+  merged ahead of the one that had failed. A segment folder that cannot be read now counts as "still waiting", not
+  as "nothing to merge", so the retry keeps the recording hidden and does not publish only the part that merged. Two
+  merge passes of one recording now run one after the other. A recording waiting for that retry stays on this disk,
+  next to its segments: an admin's move to B2 and the R2 promotion now refuse it, as the storage sweep already did.
+
 - **Each person clipping the same moment gets their own clip (2026-12-27, audit).** `POST /api/v1/:app/clips`, also
   with `recording_time=1`, reuses a clip of the same window made in the last 10 minutes only when it has the same
   maker: the person acting (a signed-in person, or the person the app names with `user_id`), or the app itself when it
