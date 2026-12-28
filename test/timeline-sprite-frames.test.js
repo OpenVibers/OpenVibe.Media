@@ -297,6 +297,84 @@ const crypto = require('node:crypto');
         for (let ms = 0; ms < 10800000; ms += 7001) assert.equal(pickAll(w, ms, 10800000, 45000), Math.min(239, Math.floor(ms / 45000)), `${ms} ms`);
     });
 
+    // An app's own stills (vod/stills-sprite.js): each tile at the moment it was taken, not evenly spread.
+    async function giveStills(objectId, sheets, duration) {
+        let first = 0;
+        const placed = sheets.map((s) => { const p = { first, count: s.tiles.length, ...s }; first += s.tiles.length; return p; });
+        const layout = { source: 'stills', count: first, interval_seconds: duration / first, columns: 4, rows: sheets[0].rows, tile_width: 160, tile_height: 90, sheets: placed };
+        const sheet = async (k, metadata) => {
+            const file = path.join(tmp, `stills-${objectId}-${k}.jpg`);
+            fs.writeFileSync(file, Buffer.from(`stills sheet ${k}`));
+            const id = await model.createObject({ app_id: 'live', kind: 'asset', visibility: 'private', lifecycle_status: 'ready', mime_type: 'image/jpeg', size_bytes: 15, metadata });
+            await model.upsertLocation(id, { provider: 'local', key: file, state: 'present', size_bytes: 15 });
+            return id;
+        };
+        const more = [];
+        for (let k = 1; k < placed.length; k++) more.push({ object_id: await sheet(k, { sprite_sheet: { of: objectId, first: placed[k].first, count: placed[k].count } }), first: placed[k].first, count: placed[k].count });
+        await model.setVariant(objectId, 'sprite', await sheet(0, { sprite: layout, source_duration_seconds: duration, sprite_sheets: more }));
+        return layout;
+    }
+    // The moment of the tile the bar shows, or null for no picture.
+    const pickAt = (frames, ms, durationMs) => {
+        const f = frameFor(frames, ms, [{ from: 0, to: durationMs }]);
+        if (!f) return null;
+        const sh = frames.sheets.find((x) => x.url === f.url);
+        return sh.tiles.find((t) => t.index === (f.y / f.h) * f.cols + f.x / f.w).at_ms;
+    };
+    const nearest = (ats, ms, reach) => {
+        let best = null;
+        for (const at of ats) if (Math.abs(at - ms) <= reach && (best == null || Math.abs(at - ms) < Math.abs(best - ms))) best = at;
+        return best;
+    };
+
+    await check('irregular times (an app\'s own stills): the times as sent, every moment its nearest still, across sheets and gaps', async () => {
+        const AT = [5000, 41000, 83000, 120000, 161000, 199000, 236000, 255000, 280000];
+        const v = await item('vod', { duration: 300 });
+        await giveStills(v.objectId, [
+            { cols: 4, rows: 2, tiles: AT.slice(0, 8).map((at_ms, index) => ({ index, at_ms })) },
+            { cols: 4, rows: 1, tiles: [{ index: 0, at_ms: AT[8] }] },
+        ], 300);
+        const { frames } = (await get(`/v1/timelines/${v.objectId}`)).json;
+        assert.equal(frames.status, 'ready');
+        assert.deepEqual(frames.sheets.map((s) => [s.from_ms, s.to_ms, s.cols, s.rows, s.tiles.length]), [[0, 280000, 4, 2, 8], [280000, 300000, 4, 1, 1]]);
+        assert.deepEqual(frames.sheets.flatMap((s) => s.tiles.map((t) => t.at_ms)), AT, 'never worked out from an interval');
+        assert.equal(frames.max_distance_ms, 21000, 'half the widest gap (41 to 83 s)');
+        for (let ms = 0; ms <= 300000; ms += 250) assert.equal(pickAt(frames, ms, 300000), nearest(AT, ms, 21000), `${ms} ms`);
+        // The gap's start, middle (a tie goes to the earlier still) and end; the recording's own start and end.
+        assert.deepEqual([41000, 61999, 62000, 62001, 83000, 0, 300000].map((ms) => pickAt(frames, ms, 300000)), [41000, 41000, 41000, 83000, 83000, 5000, 280000]);
+        // A wide hole: the reach stops at the contract's 30 s and its middle shows nothing.
+        const w = await item('vod', { duration: 110 });
+        await giveStills(w.objectId, [{ cols: 2, rows: 1, tiles: [{ index: 0, at_ms: 10000 }, { index: 1, at_ms: 100000 }] }], 110);
+        const wide = (await get(`/v1/timelines/${w.objectId}`)).json.frames;
+        assert.equal(wide.max_distance_ms, 30000);
+        assert.deepEqual([0, 40000, 40001, 55000, 69999, 70000, 110000].map((ms) => pickAt(wide, ms, 110000)), [10000, 10000, null, null, null, 100000, 100000]);
+        // A stored layout whose sheets do not add up is never shown.
+        const bad = await item('vod', { duration: 300 });
+        const layout = await giveStills(bad.objectId, [{ cols: 4, rows: 1, tiles: [{ index: 0, at_ms: 1000 }] }], 300);
+        const sheetObj = (await model.getVariant(bad.objectId, 'sprite')).derived_object_id;
+        await db.run('UPDATE media_objects SET metadata = ? WHERE id = ?', [JSON.stringify({ sprite: { ...layout, sheets: [{ ...layout.sheets[0], first: 3 }] } }), sheetObj]);
+        assert.equal((await get(`/v1/timelines/${bad.objectId}`)).json.frames.status, 'pending');
+    });
+
+    await check('stills-counts-add-up: a stored layout whose counts disagree with its tiles is never shown', async () => {
+        const two = [{ index: 0, at_ms: 1000 }, { index: 1, at_ms: 2000 }];
+        const status = async (sheets, edit) => {
+            const v = await item('vod', { duration: 300 });
+            const layout = await giveStills(v.objectId, sheets, 300);
+            const sheetObj = (await model.getVariant(v.objectId, 'sprite')).derived_object_id;
+            const meta = model.parseJson((await model.getObject(sheetObj)).metadata, {});
+            await db.run('UPDATE media_objects SET metadata = ? WHERE id = ?', [JSON.stringify({ ...meta, sprite: edit(layout) }), sheetObj]);
+            return (await get(`/v1/timelines/${v.objectId}`)).json.frames.status;
+        };
+        const one = [{ cols: 4, rows: 1, tiles: two }];
+        assert.equal(await status(one, (l) => l), 'ready', 'the same layout, counts agreeing');
+        assert.equal(await status(one, (l) => ({ ...l, count: 3 })), 'pending', 'declared total 3, two tiles');
+        assert.equal(await status(one, (l) => ({ ...l, sheets: [{ ...l.sheets[0], count: 1 }] })), 'pending', 'declared sheet count 1, two tiles');
+        assert.equal(await status(one, (l) => ({ ...l, sheets: [{ ...l.sheets[0], count: undefined }] })), 'pending', 'no sheet count');
+        const split = [{ cols: 4, rows: 1, tiles: [two[0]] }, { cols: 4, rows: 1, tiles: [{ index: 0, at_ms: 2000 }] }];
+        assert.equal(await status(split, (l) => ({ ...l, count: 1 })), 'pending', 'total below the tiles of two sheets');
+    });
+
     await check('a clip has them too', async () => {
         const c = await item('clip');
         await giveSprite(c.objectId);
