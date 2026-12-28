@@ -20,27 +20,29 @@ const http = require('http');
     process.env.MEDIA_HLS_STARTUP_SECONDS = '0';
     for (const p of ['B2', 'R2']) for (const k of ['ENDPOINT', 'BUCKET', 'KEY_ID', 'APP_KEY', 'ACCESS_KEY_ID', 'SECRET_ACCESS_KEY']) process.env[`MEDIA_${p}_${k}`] = '';
 
-    // The approvals table is migration 0067. Migrate refuses a migration numbered below one a database already applied,
-    // so it must come after every migration main had shipped when this was merged (up to 0066, crawler B2 read days),
-    // share its number with none, and apply on a database that ran only the migrations numbered below it.
+    // The approvals table is migration 0069. Migrate refuses a migration numbered below one a database already applied,
+    // and two files with one number are one migration id, so it must come after every migration main had shipped when
+    // this was merged (up to 0068, B2 cap alert days; 0067 is the location provider checksum), share its number with
+    // none, and apply on a database that ran only the migrations numbered below it.
     const migDir = path.join(__dirname, '../migrations');
-    const MINE = '0067_rendition_grants.sql';
-    assert.ok(fs.existsSync(path.join(migDir, MINE)), 'the approvals are migration 0067');
-    assert.deepStrictEqual(fs.readdirSync(migDir).filter((f) => f.startsWith('0067_')), [MINE], 'one migration numbered 0067');
-    for (const shipped of ['0060_thumbnail_gave_up.sql', '0062_no_good_copy_indexes.sql', '0063_b2_read_refusals.sql', '0064_transcript_index_pushes.sql', '0066_crawler_b2_read_days.sql']) {
+    const MINE = '0069_rendition_grants.sql';
+    assert.ok(fs.existsSync(path.join(migDir, MINE)), 'the approvals are migration 0069');
+    assert.deepStrictEqual(fs.readdirSync(migDir).filter((f) => f.startsWith('0069_')), [MINE], 'one migration numbered 0069');
+    assert.deepStrictEqual(fs.readdirSync(migDir).filter((f) => f.endsWith('_rendition_grants.sql')), [MINE], 'the approvals under one number only');
+    for (const shipped of ['0060_thumbnail_gave_up.sql', '0062_no_good_copy_indexes.sql', '0063_b2_read_refusals.sql', '0064_transcript_index_pushes.sql', '0066_crawler_b2_read_days.sql', '0067_location_provider_checksum.sql', '0068_b2_cap_alert_days.sql']) {
         assert.ok(fs.existsSync(path.join(migDir, shipped)), `${shipped} is on main`);
         assert.ok(shipped < MINE, `${shipped} is numbered below the approvals`);
     }
     {
         const { createDb } = require('openvibe-sdk/db');
         const quiet = { log() {}, warn() {}, error() {} };
-        const before = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-0067-'));
+        const before = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-0069-'));
         for (const f of fs.readdirSync(migDir)) if (f.endsWith('.sql') && f < MINE) fs.copyFileSync(path.join(migDir, f), path.join(before, f));
         const mdb = createDb({ pglite: true, service: 'rendition-grants-migration-test' });
         await mdb.migrate({ dir: before, log: quiet });
         fs.copyFileSync(path.join(migDir, MINE), path.join(before, MINE));
         const step = await mdb.migrate({ dir: before, log: quiet });
-        assert.deepStrictEqual(step.applied.map((a) => a.id), ['0067'], 'the approvals apply after the migrations below them');
+        assert.deepStrictEqual(step.applied.map((a) => a.id), ['0069'], 'the approvals apply after the migrations below them');
         assert.ok(await mdb.value("SELECT to_regclass('media_rendition_grants')::text"), 'the approvals table exists');
         await mdb.close();
         fs.rmSync(before, { recursive: true, force: true });

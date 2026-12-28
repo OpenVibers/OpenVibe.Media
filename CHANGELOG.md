@@ -157,7 +157,9 @@
   the master playlist lists only the source, and the rung's own playlist, init and segment URLs are 404. 720p rows
   made before this change stay stored but unlisted and unserved until someone approves them. A failed rung leaves the
   source playing. `DELETE` withdraws an approval: the rung leaves the playlist and its segments stop being served at
-  once, a queued job is refused when it runs, and the source and stored rows stay. Migration `0067_rendition_grants`.
+  once, a queued job is refused when it runs, and the source and stored rows stay. The startup tier copies a rung's
+  opening minutes to R2 only while it is approved, so playing a video spends nothing on an unapproved rung either.
+  Migration `0069_rendition_grants`.
 
 - **An enrichment backfill that puts live and new videos first (2026-12-23, off).** `MEDIA_ENRICH_BACKFILL_MIN`
   (default `0`, never) runs `server/jobs/enrich-backfill.js`: it queues seek sprites (`object.sprite`) for ready videos
