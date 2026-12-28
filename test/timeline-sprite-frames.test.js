@@ -213,6 +213,90 @@ const crypto = require('node:crypto');
         assert.equal((await get(`/v1/timelines/${sparse.objectId}`)).json.frames.max_distance_ms, 30000, 'media/frames-preview.v1.json caps it at 30000');
     });
 
+    // 16 tiles 5 s apart, 4 a row, 2 rows a sheet: sheets of tiles 0-7 and 8-15; tile 9 is a gap.
+    const MULTI = { count: 16, interval_seconds: 5, columns: 4, rows: 4, tile_width: 160, tile_height: 90, sheet_rows: 2, black_tiles: [9] };
+    // A sprite of several sheets (object.sprite since 12-28), split as the job splits it: sheet 1 the variant, every
+    // other one its own private asset named in its metadata. Returns the sheet objects' ids, in order.
+    async function giveSheets(objectId, layout, duration = 80) {
+        const sheet = async (bytes, mime, metadata) => {
+            const file = path.join(tmp, `sheet-${objectId}-${bytes.length}`);
+            fs.writeFileSync(file, bytes);
+            const id = await model.createObject({ app_id: 'live', kind: 'asset', visibility: 'private', lifecycle_status: 'ready', mime_type: mime,
+                size_bytes: bytes.length, owner_subject: 'user:fixture', owner_user_id: 5, metadata });
+            await model.upsertLocation(id, { provider: 'local', key: file, state: 'present', size_bytes: bytes.length });
+            return id;
+        };
+        const parts = require('../server/jobs/previews').sheetsOf(layout);
+        const more = [];
+        for (let k = 1; k < parts.length; k++) {
+            const { first, count, rows } = parts[k];
+            const id = await sheet(Buffer.from(`sheet ${k + 1}, webp`.padEnd(20 + k, '.')), 'image/webp', { sprite_sheet: { of: objectId, first, count, rows } });
+            more.push({ object_id: id, first, count });
+        }
+        const first = await sheet(Buffer.from('first sheet'), 'image/jpeg', { sprite: layout, source_duration_seconds: duration, sprite_sheets: more });
+        await model.setVariant(objectId, 'sprite', first);
+        return [first, ...more.map((x) => x.object_id)];
+    }
+    // Which of the sprite's tiles the bar shows at a moment, across every sheet, or null for no picture.
+    const pickAll = (frames, ms, durationMs, intervalMs) => {
+        const f = frameFor(frames, ms, [{ from: 0, to: durationMs }]);
+        if (!f) return null;
+        const sh = frames.sheets.find((x) => x.url === f.url);
+        return Math.round(sh.from_ms / intervalMs) + (f.y / f.h) * f.cols + f.x / f.w;
+    };
+
+    await check('several sheets (object.sprite since 12-28): every sheet listed with its own tile indexes, each served under its own name', async () => {
+        const v = await item('vod', { duration: 80 });
+        const [, second] = await giveSheets(v.objectId, MULTI);
+        const r = await get(`/v1/timelines/${v.objectId}`);
+        assert.equal(r.json.frames.status, 'ready');
+        const [a, b] = r.json.frames.sheets;
+        assert.equal(r.json.frames.sheets.length, 2);
+        assert.deepEqual([a.from_ms, a.to_ms, a.cols, a.rows, a.tiles.length], [0, 40000, 4, 2, 8]);
+        assert.deepEqual([b.from_ms, b.to_ms, b.cols, b.rows, b.tiles.length], [40000, 80000, 4, 2, 7], 'the gap tile is left out');
+        assert.deepEqual(b.tiles[0], { index: 0, at_ms: 42500 }, 'a sheet counts its tiles from its own first');
+        assert.ok(!b.tiles.some((t) => t.index === 1), 'tile 9 is the second sheet\'s tile 1');
+        assert.match(b.url, /\.webp$/);
+        const sa = await get(new URL(a.url, 'https://x.test').pathname);
+        const sb = await get(new URL(b.url, 'https://x.test').pathname);
+        assert.equal(sa.buf.toString(), 'first sheet');
+        assert.deepEqual([sb.status, sb.type, sb.buf.toString().replace(/\.+$/, '')], [200, 'image/webp', 'sheet 2, webp']);
+        // A half set is never shown: with the second sheet gone the recording is pending again.
+        await db.run("UPDATE media_objects SET lifecycle_status = 'deleted' WHERE id = ?", [second]);
+        assert.equal((await get(`/v1/timelines/${v.objectId}`)).json.frames.status, 'pending');
+        sameAsMissing(await get(new URL(b.url, 'https://x.test').pathname), 'a sheet of a broken set');
+    });
+
+    await check('several sheets: every moment shows its own tile across their edges, a gap the nearest one', async () => {
+        const v = await item('vod', { duration: 80 });
+        await giveSheets(v.objectId, MULTI);
+        const { frames } = (await get(`/v1/timelines/${v.objectId}`)).json;
+        assert.equal(frames.max_distance_ms, 5000);
+        for (let ms = 1; ms < 80000; ms += 250) {
+            const tile = Math.min(15, Math.floor(ms / 5000));
+            assert.equal(pickAll(frames, ms, 80000, 5000), tile === 9 ? (ms <= 47500 ? 8 : 10) : tile, `${ms} ms`);
+        }
+        // A sheet of the set under review: the whole set is pending, and none of its sheets is served.
+        const held = await item('vod', { duration: 80 });
+        const [, second] = await giveSheets(held.objectId, MULTI);
+        const urls = (await get(`/v1/timelines/${held.objectId}`)).json.frames.sheets.map((x) => new URL(x.url, 'https://x.test').pathname);
+        await db.run("UPDATE media_objects SET review_status = 'quarantined' WHERE id = ?", [second]);
+        assert.equal((await get(`/v1/timelines/${held.objectId}`)).json.frames.status, 'pending');
+        for (const u of urls) sameAsMissing(await get(u), 'a sheet of a set under review');
+    });
+
+    await check('three hours, the job\'s own layout: four sheets, reach within the contract', async () => {
+        const { spriteLayout } = require('../server/jobs/previews');
+        const layout = spriteLayout(10800, { frames: 240, columns: 10, tile_width: 160, min_gap_s: 5, sheet_rows: 6 });
+        assert.deepEqual([layout.count, layout.interval_seconds, layout.sheet_rows], [240, 45, 6]);
+        const whole = await item('vod', { duration: 10800 });
+        await giveSheets(whole.objectId, layout, 10800);
+        const w = (await get(`/v1/timelines/${whole.objectId}`)).json.frames;
+        assert.equal(w.sheets.length, 4);
+        assert.equal(w.max_distance_ms, 30000);
+        for (let ms = 0; ms < 10800000; ms += 7001) assert.equal(pickAll(w, ms, 10800000, 45000), Math.min(239, Math.floor(ms / 45000)), `${ms} ms`);
+    });
+
     await check('a clip has them too', async () => {
         const c = await item('clip');
         await giveSprite(c.objectId);

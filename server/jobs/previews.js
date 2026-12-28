@@ -10,16 +10,21 @@
  *                    by default. It decodes the whole audio track, so a remote source over
  *                    MEDIA_PREVIEW_REMOTE_MAX_MB (2048) is refused: the egress would cost more than the preview.
  *                    result { source_id, object_id, size_bytes, width, height, method: 'waveform' }
- *   object.sprite    params { frames?, columns?, tile_width? }   a JPEG sheet of evenly spaced frames for
- *                    seek previews: 100 frames by default (at most one per 2 s), 10 columns, 160 px wide
- *                    tiles. With MEDIA_HLS_ENABLED and a source timeline the sheet is cut from the timeline's
+ *   object.sprite    params { frames?, columns?, tile_width?, min_gap_s?, sheet_rows? }   sheets of evenly spaced
+ *                    frames for seek previews: up to 240 frames by default, never closer than 5 s (an
+ *                    explicit `frames` keeps the old floor of 2 s), 10 columns, 160 px wide tiles, at most
+ *                    6 rows (60 tiles) a sheet. Each sheet is the smaller of a JPEG and a WebP, re-encoded
+ *                    smaller once when it passes 400 KB. Sheet 1 is the `sprite` variant and is adopted last,
+ *                    so the variant only appears once every sheet is in; the others are its own assets,
+ *                    named in its metadata (sprite_sheets: [{ object_id, first, count }]). With MEDIA_HLS_ENABLED and a source timeline the sheet is cut from the timeline's
  *                    own segments: each sample time picks its row and one frame is decoded from that row's
  *                    bytes (this node's file, or the packed chunk's byte range), so a packed long VOD is never
  *                    decoded end to end. A source without a timeline falls back to one fast seek per frame.
  *                    The layout is in the object's metadata (sprite: { interval_seconds, count, columns,
- *                    rows, tile_width, tile_height }): frame i covers [i × interval, (i + 1) × interval) and
- *                    sits at column i % columns, row ⌊i / columns⌋.
- *                    result { source_id, object_id, size_bytes, sprite, method: 'sprite' }
+ *                    rows, tile_width, tile_height, sheet_rows? }): frame i covers [i × interval, (i + 1) ×
+ *                    interval) and sits at column i % columns, row ⌊i / columns⌋ (with sheet_rows: on sheet
+ *                    ⌊i / (columns × sheet_rows)⌋, at that sheet's own row).
+ *                    result { source_id, object_id, size_bytes, sprite, sheets: [object ids], method: 'sprite' }
  *   object.frames    params { times: [seconds…] (1-12), width? }   the frames at those seconds, full size (1280 px wide
  *                    by default, 160-1920), as one JPEG sheet, 4 columns, the `frames` variant (never the seek
  *                    sprite). Same two paths as the sprite (the timeline's own segments, else one seek per frame);
@@ -106,15 +111,32 @@ function validateSprite({ obj, params }) {
     if (!obj) throw new JobError('media.job.invalid', 'object.sprite needs object_id', { permanent: true });
     if (!d.isMediaObject(obj)) throw new JobError('media.job.invalid', 'Only vod/clip objects (or video objects) have a preview sprite', { permanent: true });
     const p = params || {};
-    return { frames: int(p.frames, 100, 4, 400, 'frames'), columns: int(p.columns, 10, 1, 40, 'columns'), tile_width: int(p.tile_width, 160, 64, 480, 'tile_width') };
+    return {
+        frames: int(p.frames, 240, 4, 400, 'frames'), columns: int(p.columns, 10, 1, 40, 'columns'), tile_width: int(p.tile_width, 160, 64, 480, 'tile_width'),
+        // The hover pictures (no frames asked): never closer than 5 s. A caller that names its frames keeps the 2 s floor.
+        min_gap_s: int(p.min_gap_s, p.frames == null ? 5 : 2, 1, 60, 'min_gap_s'), sheet_rows: int(p.sheet_rows, 6, 1, 40, 'sheet_rows'),
+    };
 }
 
-/** The layout for a duration: frames at most one per 2 s. */
-function spriteLayout(duration, { frames, columns, tile_width }) {
-    const count = Math.max(1, Math.min(frames, Math.floor(duration / 2) || 1));
+/** The layout for a duration: evenly spaced frames, at most one per min_gap_s; past sheet_rows rows, several sheets. */
+function spriteLayout(duration, { frames, columns, tile_width, min_gap_s = 2, sheet_rows = 0 }) {
+    const count = Math.max(1, Math.min(frames, Math.floor(duration / min_gap_s) || 1));
     const interval = duration > 0 ? duration / count : 0;
     const cols = Math.min(columns, count);
-    return { count, interval_seconds: Math.round(interval * 1000) / 1000, columns: cols, rows: Math.ceil(count / cols), tile_width, tile_height: Math.round(tile_width * 9 / 16 / 2) * 2 };
+    const out = { count, interval_seconds: Math.round(interval * 1000) / 1000, columns: cols, rows: Math.ceil(count / cols), tile_width, tile_height: Math.round(tile_width * 9 / 16 / 2) * 2 };
+    if (sheet_rows > 0 && out.rows > sheet_rows) out.sheet_rows = sheet_rows;
+    return out;
+}
+
+/** The sheets of a layout: [{ first, count, rows }], one unless it has sheet_rows. */
+function sheetsOf(layout) {
+    const per = layout.sheet_rows ? layout.columns * layout.sheet_rows : layout.count;
+    const out = [];
+    for (let first = 0; first < layout.count; first += per) {
+        const count = Math.min(per, layout.count - first);
+        out.push({ first, count, rows: Math.ceil(count / layout.columns) });
+    }
+    return out;
 }
 
 function validateFrames({ obj, params }) {
@@ -200,29 +222,72 @@ async function blackTile(file, layout, ctx) {
     await d.ffmpeg(['-y', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', `color=c=black:s=${layout.tile_width}x${layout.tile_height}`, '-frames:v', '1', file], { signal: ctx.signal, timeoutMs: 60000 });
 }
 
-/** Assemble the grid from the per-frame tiles, adopt it as the source's sprite variant, return the job result. */
-async function finishSprite({ src, job, ctx, dir, layout, duration, black = null }) {
-    const out = path.join(dir, 'sprite.jpg');
-    const r = await d.ffmpeg(['-y', '-nostdin', '-v', 'error', '-framerate', '1', '-i', path.join(dir, 'f%04d.jpg'),
-        '-vf', `tile=${layout.columns}x${layout.rows}`, '-frames:v', '1', '-q:v', '4', out], { signal: ctx.signal, timeoutMs: 10 * 60 * 1000 });
-    if (!r.ok || !d.existing(out) || fs.statSync(out).size === 0) {
-        d.cleanupWork(job.id);
-        throw new JobError('ffmpeg_failed', `ffmpeg exited ${r.code}: ${String(r.stderr).trim().split('\n').slice(-2).join(' ').slice(0, 300)}`);
+const SHEET_MAX_BYTES = 400 * 1024;
+
+/**
+ * One sheet from tiles [first, first + count): the smaller of a JPEG and a WebP; past SHEET_MAX_BYTES both are made
+ * again at a lower quality and the smallest of all is kept. A frames sheet (object.frames) stays one JPEG. → { file, ext }
+ */
+async function encodeSheet({ job, ctx, dir, layout, sheet, k }) {
+    const input = ['-y', '-nostdin', '-v', 'error', '-framerate', '1', '-start_number', String(sheet.first), '-i', path.join(dir, 'f%04d.jpg'),
+        '-vf', `tile=${layout.columns}x${sheet.rows}`, '-frames:v', '1'];
+    const tries = layout.times ? [[['.jpg', ['-q:v', '4']]]]
+        : [[['.jpg', ['-q:v', '4']], ['.webp', ['-c:v', 'libwebp', '-quality', '70']]], [['.jpg', ['-q:v', '9']], ['.webp', ['-c:v', 'libwebp', '-quality', '40']]]];
+    let best = null, last = null;
+    for (const round of tries) {
+        for (const [ext, args] of round) {
+            const out = path.join(dir, `sheet-${k}-${args[args.length - 1]}${ext}`);
+            const r = await d.ffmpeg([...input, ...args, out], { signal: ctx.signal, timeoutMs: 10 * 60 * 1000 });
+            if (ctx.signal.aborted) throw ctx.signal.reason || new Error('aborted');
+            const size = r.ok && d.existing(out) ? fs.statSync(out).size : 0;
+            if (!size) { last = r; continue; }   // no WebP encoder in this ffmpeg: the JPEG stands
+            if (!best || size < best.size) best = { file: out, ext, size };
+        }
+        if (best && best.size <= SHEET_MAX_BYTES) break;
     }
+    if (!best) {
+        d.cleanupWork(job.id);
+        throw new JobError('ffmpeg_failed', `ffmpeg exited ${last && last.code}: ${String(last && last.stderr).trim().split('\n').slice(-2).join(' ').slice(0, 300)}`);
+    }
+    return best;
+}
+
+/**
+ * Assemble the sheets from the per-frame tiles, adopt them (sheet 1, the source's variant, last), return the job
+ * result. A retry keeps the sheets an earlier attempt adopted (its checkpoint's sprite_sheets).
+ */
+async function finishSprite({ src, job, ctx, dir, layout, duration, black = null }) {
     // A frames sheet is its own variant: the seek sprite the player reads is never replaced by a handful of moments.
     const name = layout.times ? 'frames' : 'sprite';
     // Tiles filled black for missing footage are recorded in the layout (08:48) so
     // storyboard consumers leave those cue intervals empty instead of showing fakes.
     const finalLayout = black && black.size ? { ...layout, black_tiles: [...black].sort((a, b) => a - b) } : layout;
+    const sheets = sheetsOf(layout);
+    const done = (ctx.checkpoint && Array.isArray(ctx.checkpoint.sprite_sheets) ? ctx.checkpoint.sprite_sheets : []);
+    const extra = [];
+    for (let k = 1; k < sheets.length; k++) {
+        const had = done.find((x) => x.first === sheets[k].first && x.count === sheets[k].count);
+        if (had) { extra.push(had); continue; }
+        const enc = await encodeSheet({ job, ctx, dir, layout, sheet: sheets[k], k });
+        await d.adopt({
+            src, file: enc.file, ext: enc.ext, job, variant: null, kind: 'asset', suffix: `${name}-${k + 1}`,
+            relation: { method: name, sheet: k + 1, first: sheets[k].first, count: sheets[k].count },
+            metadata: { sprite_sheet: { of: src.id, first: sheets[k].first, count: sheets[k].count, rows: sheets[k].rows } },
+            saveCheckpoint: ctx.saveCheckpoint,
+            checkpointFor: (id) => { extra.push({ object_id: id, first: sheets[k].first, count: sheets[k].count }); return { sprite_sheets: [...extra] }; },
+        });
+    }
+    const enc = await encodeSheet({ job, ctx, dir, layout, sheet: sheets[0], k: 0 });
+    const ids = (id) => [id, ...extra.map((x) => x.object_id)];
     const made = await d.adopt({
-        src, file: out, ext: '.jpg', job, variant: name, kind: 'asset', suffix: name,
+        src, file: enc.file, ext: enc.ext, job, variant: name, kind: 'asset', suffix: name,
         relation: { method: name, ...finalLayout },
-        metadata: { [name]: finalLayout, source_duration_seconds: duration },
+        metadata: { [name]: finalLayout, source_duration_seconds: duration, ...(extra.length ? { sprite_sheets: extra } : {}) },
         saveCheckpoint: ctx.saveCheckpoint,
-        checkpointFor: (id, size) => ({ object_id: id, size_bytes: size, [name]: finalLayout }),
+        checkpointFor: (id, size) => ({ object_id: id, size_bytes: size, [name]: finalLayout, sheets: ids(id) }),
     });
     d.cleanupWork(job.id);
-    return { source_id: src.id, method: name, object_id: made.id, size_bytes: made.size, [name]: finalLayout };
+    return { source_id: src.id, method: name, object_id: made.id, size_bytes: made.size, [name]: finalLayout, sheets: ids(made.id) };
 }
 
 /** The old path: one fast seek per frame over the source itself. A source with no timeline uses it. */
@@ -460,6 +525,7 @@ module.exports = {
     // At most 12 frames: the light work of a sprite, on the same lane and paths.
     frames: { lane: 'heavy', maxAttempts: 3, timeoutMs: 30 * 60 * 1000, needsObject: true, validate: validateFrames, run: runSprite },
     spriteLayout,
+    sheetsOf,    // where tile i sits: the seek-bar index (timelines/sprite-frames.js) lists the same sheets
     sampleAt,    // where tile i was taken: the seek-bar index (timelines/sprite-frames.js) names the same times
     framesLayout,
     initRowFor,  // tested directly: each segment decodes with its own init (materialized clips, F3.6)

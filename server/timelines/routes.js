@@ -153,7 +153,8 @@ function createRoutes({ service, clip = null, enabled = true, sprites = null }) 
     router.get('/:objectId/sprite.jpg', read(async (req, res, actor) => {
         const bytes = await service.sprite(req.params.objectId, actor);
         cors(res, actor);
-        return sendBytes(req, res, bytes, 'image/jpeg');
+        // A sheet is the smaller of a JPEG and a WebP (object.sprite since 12-28): name the type its bytes are.
+        return sendBytes(req, res, bytes, bytes.subarray(8, 12).toString('latin1') === 'WEBP' ? 'image/webp' : 'image/jpeg');
     }));
     const markerFailure = (res, next, err) => {
         if (res.headersSent) return next(err);

@@ -21,7 +21,8 @@
  * picked. At most MEDIA_ENRICH_BACKFILL_BATCH of these jobs are queued or running at a time; a run fills the room.
  *
  * Off by default: MEDIA_ENRICH_BACKFILL_MIN = 0 (the worker never runs it). sweep() → { queued: [{ id, app_id,
- * lane, job_id }], active, room }.
+ * lane, job_id }], active, room }. The ready path (queueReady, on by default) and its catch-up (sweepReady, run by the
+ * worker every READY_SWEEP_MS while it is on) queue live and new objects only.
  */
 'use strict';
 
@@ -32,6 +33,8 @@ const STEP = 'sprite';
 const TYPE = 'object.sprite';
 const LANES = ['live', 'new', 'backfill'];
 const keyFor = (objectId) => `enrich.${STEP}:${objectId}`;
+// A video shorter than this gets no hover pictures when it is ready (at 5 s apart, fewer than 4 of them).
+const READY_MIN_SECONDS = 20;
 
 /** created_at text (YYYY-MM-DD HH:MM:SS UTC, or ISO) → ms, NaN when unreadable. */
 function timeMs(value) {
@@ -132,13 +135,30 @@ async function sweep({ now = Date.now(), batch = config.jobs.enrichBackfillBatch
     return { queued, active, room };
 }
 
+/** The lane an eligible row is queued in when it is ready: live or new, or null (an older object is the backfill's; a
+ *  video known to be shorter than READY_MIN_SECONDS gets no hover pictures). Pure. queueReady and sweepReady both. */
+function readyLane(row, now) {
+    const seconds = Number(require('../objects/model').parseJson(row.metadata, {}).duration_seconds) || 0;
+    if (seconds > 0 && seconds < READY_MIN_SECONDS) return null;
+    const lane = laneOf(row, { now });
+    return lane === 'backfill' ? null : lane;
+}
+
+async function enqueueReady(row, lane) {
+    return await require('./queue').enqueue({
+        appId: row.app_id, type: TYPE, objectId: row.id, params: require('./previews').sprite.validate({ obj: row, params: {} }),
+        idempotencyKey: keyFor(row.id), createdBy: `system:enrich-${lane}`,
+    });
+}
+
 /**
  * Queue the step for one object the moment it is ready (a recording finalized, a clip cut, an upload completed), so a
- * new video does not wait for the timed run. Off unless MEDIA_ENRICH_ON_READY. The same eligibility, key and lanes as
+ * new video does not wait for the timed run. On unless MEDIA_ENRICH_ON_READY=0; a video known to be shorter than
+ * READY_MIN_SECONDS is not queued (one of unknown length is, the job reads it). The same eligibility, key and lanes as
  * the sweep, read again here (the object may have been deleted, held or put under review since it became ready); only
  * a live or new object is queued (an older one is the backfill's, in its turn). At most MEDIA_ENRICH_BACKFILL_BATCH of
- * these live and new jobs are queued or running at a time: past it the object is left to the timed run. A failed read
- * throws (the caller logs it; the object stays eligible for the timed run). → { job_id, lane } or null.
+ * these live and new jobs are queued or running at a time: past it the object is left to sweepReady (the worker's
+ * catch-up). A failed read throws (the caller logs it; sweepReady takes the object later). → { job_id, lane } or null.
  */
 async function queueReady(objectId, { now = Date.now(), batch = config.jobs.enrichBackfillBatch } = {}) {
     if (!config.jobs.enrichOnReady || !objectId) return null;
@@ -146,16 +166,53 @@ async function queueReady(objectId, { now = Date.now(), batch = config.jobs.enri
         if (await activeCount(['live', 'new']) >= batch) return null;
         const [row] = await candidates(1, objectId);
         if (!row) return null;
-        const lane = laneOf(row, { now });
-        if (lane === 'backfill') return null;
-        const r = await require('./queue').enqueue({
-            appId: row.app_id, type: TYPE, objectId: row.id, params: require('./previews').sprite.validate({ obj: row, params: {} }),
-            idempotencyKey: keyFor(row.id), createdBy: `system:enrich-${lane}`,
-        });
+        const lane = readyLane(row, now);
+        if (!lane) return null;
+        const r = await enqueueReady(row, lane);
         return r.created ? { job_id: r.job.id, lane } : null;
     });
     if (out) { try { require('./worker').kick(); } catch { /* the next tick */ } }
     return out;
 }
 
-module.exports = { sweep, plan, queueReady, laneOf, keyFor, skipReason, LANES, BACKFILL_CREATOR: 'system:enrich-backfill' };
+/** How often the worker runs sweepReady while MEDIA_ENRICH_ON_READY is on (worker.js enrichSweeps). */
+const READY_SWEEP_MS = 5 * 60 * 1000;
+
+/**
+ * The ready path's catch-up: every live or new object queueReady would queue and has not (its room was full, its read
+ * failed, the process stopped between the object becoming ready and the queueing), newest first, live before new,
+ * into the room the live and new jobs leave under MEDIA_ENRICH_BACKFILL_BATCH. The same eligibility, key, lanes and
+ * 20 s floor as queueReady, so it never queues what the ready path would not, and an object already queued (by
+ * either) is not queued again. Only while MEDIA_ENRICH_ON_READY is on; the timed backfill (MEDIA_ENRICH_BACKFILL_MIN)
+ * stays off by default and is the only one that takes older objects. A failed read throws (the worker logs it and
+ * runs it again next time). → { queued: [{ id, app_id, lane, job_id }], room }.
+ */
+async function sweepReady({ now = Date.now(), batch = config.jobs.enrichBackfillBatch } = {}) {
+    const queued = [];
+    let room = 0;
+    if (!config.jobs.enrichOnReady) return { queued, room };
+    await inRoom(async () => {
+        room = Math.max(0, batch - await activeCount(['live', 'new']));
+        if (!room) return;
+        const ranked = (await candidates(Math.max(100, room * 10)))
+            .map((row, i) => ({ row, i, lane: readyLane(row, now) }))
+            .filter((r) => r.lane)
+            .sort((a, b) => LANES.indexOf(a.lane) - LANES.indexOf(b.lane) || a.i - b.i);
+        for (const { row, lane } of ranked) {
+            if (queued.length >= room) break;
+            try {
+                const r = await enqueueReady(row, lane);
+                if (r.created) queued.push({ id: row.id, app_id: row.app_id, lane, job_id: r.job.id });
+            } catch (err) {
+                console.warn(`[Enrich] ready catch-up could not queue ${row.id}: ${err.message}`);
+            }
+        }
+    });
+    if (queued.length) {
+        console.log(`[Enrich] ready catch-up: queued ${queued.length} sprite job(s) the ready path had left`);
+        try { require('./worker').kick(); } catch { /* the next tick */ }
+    }
+    return { queued, room };
+}
+
+module.exports = { sweep, plan, queueReady, sweepReady, READY_SWEEP_MS, laneOf, keyFor, skipReason, LANES, READY_MIN_SECONDS, BACKFILL_CREATOR: 'system:enrich-backfill' };

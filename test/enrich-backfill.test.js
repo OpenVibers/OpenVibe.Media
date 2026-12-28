@@ -80,7 +80,7 @@ const path = require('path');
         [fresh, 'object.sprite', 'system:enrich-new', `enrich.sprite:${fresh}`],
         [oldB, 'object.sprite', 'system:enrich-backfill', `enrich.sprite:${oldB}`],
     ]);
-    assert.deepStrictEqual(JSON.parse(jobs[0].params), { frames: 100, columns: 10, tile_width: 160 }, 'validated params');
+    assert.deepStrictEqual(JSON.parse(jobs[0].params), { frames: 240, columns: 10, tile_width: 160, min_gap_s: 5, sheet_rows: 6 }, 'validated params: the hover pictures, 5 s apart, 60 a sheet');
     console.log('✅ a run queues sprite jobs up to the batch, each naming its lane');
 
     // ── Twice does nothing: the batch is full, then every object has its key ──
@@ -123,6 +123,14 @@ const path = require('path');
     assert.deepStrictEqual(held1, [waitedUser, waitedBackfill], 'waited work first, then the waited backfill; the fresh job waits');
     assert.strictEqual((await queue.get(freshUser)).status, 'queued');
     console.log('✅ while recording, the hour wait still holds and the backfill still goes last');
+
+    // ── The hover pictures of a stream that just ended wait for a recording's own work of their lane, even work queued after them ──
+    const liveSprite = (await queue.enqueue({ appId: 'live', type: 'object.sprite', objectId: live, params: { ...sp, frames: 50 }, createdBy: 'system:enrich-live' })).job.id;
+    const ownWork = (await queue.enqueue({ appId: 'live', type: 'object.waveform', objectId: oldB, params: { width: 400, height: 60 }, createdBy: 'system:finalize' })).job.id;
+    const lane = [];
+    for (let job; (job = await queue.claim(['object.sprite', 'object.waveform'], { leaseS: 30 }));) lane.push(job.id);
+    assert.deepStrictEqual(lane, [freshUser, ownWork, liveSprite], 'a request and a recording\'s own work first, the hover pictures after');
+    console.log('✅ the hover pictures never go while their lane has other work waiting');
 
     // ── Review of 12-23: five inputs the first version got wrong ──
     await db.run("UPDATE media_jobs SET status = 'succeeded', finished_at = ov_now() WHERE status IN ('queued', 'running')");
