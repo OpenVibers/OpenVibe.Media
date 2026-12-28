@@ -110,6 +110,18 @@ const path = require('path');
     const wrongAgain = await job.verifyObject(mismatched, { ...opts, head, read: wrongRead });
     assert.strictEqual(wrongAgain.locations[0].state, 'corrupt', 'audited wrong bytes cannot become good on the next HEAD');
 
+    // The store itself names other bytes in its HEAD: corrupt on every look, no receipt kept that a later look could trust.
+    const wrongHeads = { b2: { size: bytes.length, etag: 'e', metadataSha256: wrongSum }, r2: { size: bytes.length, etag: 'e', checksumSha256: Buffer.from(wrongSum, 'hex').toString('base64') } };
+    const noRead = async () => { throw new Error('unexpected read'); };
+    const twice = async (provider) => {
+        const o = await create(provider, `legacy/named-wrong-${provider}`), seen = [];
+        const look = async () => { const v = await job.verifyObject(o, { ...opts, head: async () => wrongHeads[provider], read: noRead }); seen.push(v.locations[0].state, v.good_providers.length); };
+        await look(); await look();
+        return [seen, await db.get('SELECT state, provider_checksum, provider_etag FROM media_locations WHERE object_id = ?', [o.id])];
+    };
+    assert.deepStrictEqual(await twice('b2'), [['corrupt', 0, 'corrupt', 0], { state: 'corrupt', provider_checksum: null, provider_etag: null }]);
+    assert.deepStrictEqual(await twice('r2'), [['corrupt', 0, 'corrupt', 0], { state: 'corrupt', provider_checksum: null, provider_etag: null }]);
+
     const unknown = await create('r2', 'legacy/unknown');
     const withoutProof = await job.verifyObject(unknown, { ...opts, head: async () => ({ size: bytes.length }), read });
     assert.strictEqual(withoutProof.locations[0].unverifiable, true);
