@@ -445,8 +445,9 @@ be a `svc:` service) and answers a `common.resource-control-result@1`. The one a
 delete (`restorable_until` in the result; restore through `POST /api/v1/objects/:id/restore`). A held object and a
 legacy-managed one (a VOD, clip or file) are refused. The object's owner may act, and so may an admin or owner of its
 project (asked of Network with `network.project.member.read`, `server/registry/projects.js`); anyone else gets
-`resources.unknown_resource`. Dry runs; the first answer per (caller, project, key) is kept in `media_control_log` and
-returned for a repeat. `test/resource-control.test.js`.
+`resources.unknown_resource`. Dry runs; the first final answer (`done` or `refused`) per (caller, project, key) is kept
+in `media_control_log` and returned for a repeat. A `failed` answer (Network could not say, nothing changed) is not
+kept, so a retry with the same key decides again. `test/resource-control.test.js`.
 
 ## Restore drills (`MEDIA_DRILL=1`)
 

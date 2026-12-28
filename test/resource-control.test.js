@@ -27,9 +27,15 @@ process.env.MEDIA_PUBLIC_URL = 'https://media.test';
 
     const admins = new Set();
     let networkDown = false;
-    const projects = { isAdmin: async (p, s) => { if (networkDown) throw new Error('down'); return admins.has(`${p}|${s}`); } };
+    let held = null;   // { waiting, gate }: isAdmin waits for the gate (two requests deciding at once)
+    const projects = { isAdmin: async (p, s) => {
+        if (held) { held.waiting++; await held.gate; }
+        if (networkDown) throw new Error('down');
+        return admins.has(`${p}|${s}`);
+    } };
     const app = express();
-    app.use('/api/v1/resources', control.router({ guard: guard('media.resource.control'), projects, db }));
+    let tick = 0;   // every answer has its own time, so two answers to one key are told apart
+    app.use('/api/v1/resources', control.router({ guard: guard('media.resource.control'), projects, db, now: () => Date.now() + (tick++) }));
     const server = http.createServer(app);
 
     const prjA = ids.newId('project'); const prjB = ids.newId('project');
@@ -97,6 +103,46 @@ process.env.MEDIA_PUBLIC_URL = 'https://media.test';
             assert.deepStrictEqual([down.body.state, down.body.problem.code], ['failed', 'identity.unavailable']);
             networkDown = false;
             assert.strictEqual((await post(ask(id, lee))).body.result.changed, true);
+            admins.clear();
+        });
+
+        await check('a delete Network could not decide is decided again on a retry with the same key', async () => {
+            admins.add(`${prjA}|${lee}`);
+            const id = await obj(prjA, null);
+            const body = ask(id, lee);
+            networkDown = true;
+            const down = await post(body);
+            assert.deepStrictEqual([down.body.state, down.body.problem.code], ['failed', 'identity.unavailable']);
+            assert.strictEqual(await statusOf(id), 'ready', 'nothing changed');
+            networkDown = false;
+            const retry = await post(body);
+            valid(retry.body);
+            assert.deepStrictEqual([retry.body.state, retry.body.result.changed], ['done', true], JSON.stringify(retry.body));
+            assert.strictEqual(await statusOf(id), 'deleted');
+            assert.deepStrictEqual((await post(body)).body, retry.body, 'the final answer is the one kept');
+
+            // A 'failed' answer kept by the release before this one is decided again as well, and replaced.
+            const older = await obj(prjA, null);
+            const oldBody = ask(older, lee);
+            await db.run('INSERT INTO media_control_log (caller, project_id, idempotency_key, digest, response, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+                ['svc:services', prjA, oldBody.idempotency_key, control.digestOf(oldBody), JSON.stringify(down.body), Date.now()]);
+            const decided = await post(oldBody);
+            assert.deepStrictEqual([decided.body.state, decided.body.result.changed], ['done', true], JSON.stringify(decided.body));
+            assert.deepStrictEqual((await post(oldBody)).body, decided.body);
+            assert.strictEqual((await post({ ...oldBody, dry_run: true })).body.code, 'control.idempotency_conflict');
+
+            // Two repeats sent at once give the same answer.
+            const twin = await obj(prjA, null);
+            const twinBody = ask(twin, lee);
+            let release;
+            held = { waiting: 0, gate: new Promise((r) => { release = r; }) };
+            const both = Promise.all([post(twinBody), post(twinBody)]);
+            while (held.waiting < 2) await new Promise((r) => setTimeout(r, 5));
+            release();
+            held = null;
+            const [x, y] = await both;
+            assert.deepStrictEqual(x.body, y.body, 'both answer the one answer kept');
+            assert.strictEqual(await statusOf(twin), 'deleted');
             admins.clear();
         });
 

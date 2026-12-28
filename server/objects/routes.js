@@ -341,7 +341,10 @@ async function putContent(req, res) {
 
 // ── API router ───────────────────────────────────────────────
 
-const router = express.Router({ mergeParams: true });
+// Every handler may be async: a step that fails (a database read, a check, a quota transaction) reaches `failed` below
+// as a 500 problem, instead of leaving the request without an answer (Express 4 does not catch a rejected promise).
+const { asyncRouter, wrapHandler } = require('openvibe-sdk/site');
+const router = asyncRouter(express.Router({ mergeParams: true }));
 router.use(tenantCors);
 
 // Image clients that remove EXIF must first bake its orientation into pixels. Keep this operation in Media so
@@ -1496,12 +1499,27 @@ async function putPart(req, res) {
     res.json(got);
 }
 
+/**
+ * An object request whose work failed unexpectedly: logged, and answered 500 media.object.request_failed (the
+ * error's own text stays in the log). A refused body (too large, malformed: a 4xx from a body parser) keeps the
+ * app's answer; an answer already under way is cut off, so the client sees it is incomplete.
+ */
+// eslint-disable-next-line no-unused-vars
+function failed(err, req, res, next) {
+    const status = Number(err && err.status);
+    if (status >= 400 && status < 500) return next(err);
+    console.error(`[Objects] ${req.method} ${req.baseUrl}${req.route ? req.route.path : ''} error:`, err && err.message);
+    if (res.headersSent) { if (!res.writableEnded) res.destroy(); return; }
+    return problem(res, 500, 'media.object.request_failed', 'The request could not be completed; try again');
+}
+router.use(failed);
+
 module.exports = router;
 // The bytes of one object: sent once, retried after a failure.
-module.exports.contentHandlers = [contentAuth, tenantCors, limits('media.object.content', { minute: 60, hour: 1200 }), putContent];
+module.exports.contentHandlers = [...[contentAuth, tenantCors, limits('media.object.content', { minute: 60, hour: 1200 }), putContent].map(wrapHandler), failed];
 // A multipart upload sends its parts in a row (at least MEDIA_MULTIPART_MIN_PART_MB each, 5 MB: 600 a
 // minute is 50 MB/s) and its session already bounds them; this stops only a runaway loop.
-module.exports.partHandlers = [mpWrite, tenantCors, limits('media.object.part', { minute: 600, hour: 20000 }), putPart];
+module.exports.partHandlers = [...[mpWrite, tenantCors, limits('media.object.part', { minute: 600, hour: 20000 }), putPart].map(wrapHandler), failed];
 module.exports.publicRouter = publicRouter;
 module.exports.sendSegmentRow = sendSegmentRow; // socket-free verification of durable ranged fallback
 module.exports.INLINE = INLINE;

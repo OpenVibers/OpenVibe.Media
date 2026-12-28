@@ -170,6 +170,15 @@ function renderDrill(heading = 'Your media') {
     return doc({ title: heading, description: 'Restore-drill instance.', body: `<h1>${esc(heading)}</h1><p class="note">This is a restore-drill instance (MEDIA_DRILL): nobody signs in here.</p>` });
 }
 
+/** A page that could not be built just now (a database read failed): say so, and offer the page again. */
+function renderFailed({ person, heading = 'Your media', again = '/me' }) {
+    const body = `
+  <h1>${esc(heading)}</h1>
+  <p class="note">Signed in as <strong${nameAttr({ subject: person.subject, username: person.username })}>${esc(personLabel(person))}</strong>. This page could not be loaded just now. Try again in a moment.</p>
+  <div class="actions"><a class="btn" href="${esc(again)}">Try again</a> <a class="btn ghost" href="/me">Your media</a></div>`;
+    return doc({ title: heading, description: 'This page could not be loaded just now.', body });
+}
+
 // ── Explorer (/me) ───────────────────────────────────────────
 
 function statusCell(it) {
@@ -646,6 +655,6 @@ function renderOps({ person, report, names = null, canRecompute, recomputed = nu
 }
 
 module.exports = {
-    renderSignIn, renderForbidden, renderDrill, renderExplorer, renderDetail, renderOps,
+    renderSignIn, renderForbidden, renderDrill, renderFailed, renderExplorer, renderDetail, renderOps,
     fmtBytes, fmtWhen, displayName, CLIENT_SOURCE, CLIENT_VERSION,
 };
