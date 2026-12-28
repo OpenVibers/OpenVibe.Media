@@ -139,7 +139,10 @@ const path = require('path');
     assert.strictEqual((await objOf('files', 'def456-b.png')).content_hash, 'b'.repeat(64), 'file upload creates its object');
     await db.setVodVisibility(1, 'private');
     assert.strictEqual((await model.getObject(v1.id)).visibility, 'private', 'visibility follows');
-    assert.strictEqual((await model.getObject(th.id)).visibility, 'unlisted', 'a private vod thumbnail is still reachable by name: unlisted');
+    assert.strictEqual((await model.getObject(th.id)).visibility, 'private', 'a private vod thumbnail object is private too (/o/<id> needs a signature)');
+    await db.setVodVisibility(1, 'unlisted');
+    assert.strictEqual((await model.getObject(th.id)).visibility, 'unlisted', 'an unlisted vod thumbnail is unlisted');
+    await db.setVodVisibility(1, 'private');
     // Thumbnail regenerated: same object, new file.
     write(path.join(process.env.THUMBNAILS_PATH, 'vod-1-222.jpg'), 60);
     await db.run("UPDATE vods SET thumbnail_url = '/t/vod-1-222.jpg' WHERE id = 1");

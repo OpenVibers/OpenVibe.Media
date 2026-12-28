@@ -19,27 +19,35 @@ const db = require('../db/database');
 const KEY = 'clips.recording_caps_swept';
 const SHOWN = "COALESCE(NULLIF(visibility, ''), CASE WHEN is_public = 1 THEN 'public' ELSE 'private' END)";
 
-/** One clip, checked again under the recording's lock and its own. Returns { id, from, to } when it was lowered. */
-async function capOne(id, { sharing = null } = {}) {
+/**
+ * Lower one clip in recording time to what its recording allows, inside the caller's transaction: the recording locked
+ * first (as recordings.syncPart does), then the clip. Never raises a clip. Returns { id, from, to } when it was lowered.
+ * The boot sweep (capOne) and every later change to who may see a recording (recordings.syncPart) ask this.
+ */
+async function capInTx(id, { syncAudience = null } = {}) {
     const { capVisibility, sourceVisibility } = require('./clips-routes');
+    const named = await db.get('SELECT recording_object_id FROM clips WHERE id = ?', [id]);
+    if (!named || !named.recording_object_id) return null;
+    await db.get('SELECT object_id FROM media_recordings WHERE object_id = ? FOR UPDATE', [named.recording_object_id]);
+    const clip = await db.get('SELECT id, app_id, vod_id, recording_object_id, visibility, is_public FROM clips WHERE id = ? FOR UPDATE', [id]);
+    if (!clip || !clip.recording_object_id) return null;
+    const first = await db.get('SELECT visibility, is_public FROM vods WHERE id = ? AND app_id = ?', [clip.vod_id, clip.app_id]);
+    const from = sourceVisibility(clip);
+    // The recording's object and every part: one made private before #886 left the first part public.
+    const to = capVisibility(capVisibility(from, sourceVisibility(first)), await require('./recordings').visibilityOf(clip.recording_object_id));
+    if (to === from) return null;
+    await db.setClipVisibility(clip.id, to);   // the row and its object
+    if (syncAudience) await syncAudience('clip', clip.id, to);
+    return { id: clip.id, from, to };
+}
+
+/** One clip, checked again under the recording's lock and its own, in its own transaction. */
+async function capOne(id, { sharing = null } = {}) {
     const events = require('../events');
-    const raw = db.getDb();
-    const out = await raw.tx(async () => {
-        const named = await db.get('SELECT recording_object_id FROM clips WHERE id = ?', [id]);
-        if (!named || !named.recording_object_id) return null;
-        // The recording first, as a change of its parts' visibility locks it (recordings.syncPart).
-        await db.get('SELECT object_id FROM media_recordings WHERE object_id = ? FOR UPDATE', [named.recording_object_id]);
-        const clip = await db.get('SELECT id, app_id, vod_id, recording_object_id, visibility, is_public FROM clips WHERE id = ? FOR UPDATE', [id]);
-        if (!clip || !clip.recording_object_id) return null;
-        const first = await db.get('SELECT visibility, is_public FROM vods WHERE id = ? AND app_id = ?', [clip.vod_id, clip.app_id]);
-        const from = sourceVisibility(clip);
-        // The recording's object and every part: one made private before #886 left the first part public.
-        const to = capVisibility(capVisibility(from, sourceVisibility(first)), await require('./recordings').visibilityOf(clip.recording_object_id));
-        if (to === from) return null;
-        await db.setClipVisibility(clip.id, to);   // the row and its object
-        if (sharing) await sharing.syncAudience('clip', clip.id, to);
-        await events.recordObjectChanges();
-        return { id: clip.id, from, to };
+    const out = await db.getDb().tx(async () => {
+        const done = await capInTx(id, { syncAudience: sharing ? sharing.syncAudience : null });
+        if (done) await events.recordObjectChanges();
+        return done;
     });
     if (out) events.kick();
     return out;
@@ -66,4 +74,4 @@ async function sweep({ sharing = null, log = console } = {}) {
     return { skipped: false, checked: rows.length, capped, failed };
 }
 
-module.exports = { KEY, sweep, capOne };
+module.exports = { KEY, SHOWN, sweep, capOne, capInTx };

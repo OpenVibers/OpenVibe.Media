@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Pictures and clips follow who may see the recording they come from (2026-12-28).** The thumbnail object of a
+  private VOD or clip is private too, so `/o/<id>` asks it for a signature as it asks the VOD (`/download` still signs
+  it for the owner); public and unlisted ones are unchanged. A recording made unlisted or private later, on any part,
+  through `PUT /vods/:id` or the share sheet, now lowers its clips cut in recording time in the same transaction: the
+  row, its object and its share row, and a clip made private gets new picture names. Making the recording public
+  again leaves its clips as they are. Before, only the one-time boot sweep lowered such clips.
+
 - **A browser recording whose segments merge late keeps its order (2026-12-27).** When a MediaRecorder segment does
   not merge, the later segments now wait behind it, at the next segment switch, at finalize and on the `vod.finalize`
   retry. Once the merge works, they all go in, in the order they were recorded. Before this, a later segment could be

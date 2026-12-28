@@ -158,7 +158,7 @@ A clip is a window over a recording: `{ recording, start_ms, end_ms }`. Every wa
   `recording`) waits for them and then makes the clip virtual over those parts, so a part outside the window is never
   needed. A touched part with no verified copy is still 409 `media.recording.not_ready`. A part whose earlier cut failed or
   was cancelled is cut afresh (a new job keyed on the clip's job, never the failed one replayed), and only that cut
-  failing fails the clip (`clip.failed`); a re-cut tries again with a fresh cut. The clip is never more visible than the recording. A re-cut (`POST …/clips/:id/recut`) of a
+  failing fails the clip (`clip.failed`); a re-cut tries again with a fresh cut. The clip is never more visible than the recording: capped at its cut, and lowered with it when the recording is made unlisted or private later (`recordings.syncPart`). A re-cut (`POST …/clips/:id/recut`) of a
   clip over a recording stays in recording time: virtual over the parts its window touches, or pending again on them,
   never cut from its first part alone; so is a trim (the narrower window of the recording's parts) and the retry sweep's
   retry of a failed one (pending again on its parts). A restart keeps a pending clip whose job still waits; one whose job is
