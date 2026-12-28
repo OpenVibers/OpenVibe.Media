@@ -129,6 +129,9 @@ async function check(browser, base, preset, pagePath, width, mode) {
         } else {
             await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
             await p.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+            // A held click spans a frame. CDP's press and release land about 2 ms apart, before the shared bar's next
+            // animation frame (which is where it reads the place pressed), so without this the bar commits no seek.
+            await ev('new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))');
             await p.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
         }
     };
