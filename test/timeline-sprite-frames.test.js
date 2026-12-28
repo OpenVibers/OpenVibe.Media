@@ -110,6 +110,13 @@ const crypto = require('node:crypto');
     const offService = createTimelineService({ store: createStore(), publisher: { bytes: async () => null, tiers: async () => [] },
         config: { enabled: false, publicUrl: 'https://media.fixture.test', vodRoot: process.env.VOD_PATH } });
     const off = await listen(createRoutes({ service: offService, enabled: false, sprites }));
+    // The watch pages themselves, to compare with: the real public routes over the same shares.
+    const watch = await listen(express.Router().use('/', require('../server/public/routes')));
+    const pageOf = async (kind, id, headers = {}) => {
+        const r = await fetch(`${watch.base}/${kind === 'vod' ? 'v' : 'c'}/${id}`, { redirect: 'manual', headers: { accept: 'text/html,*/*', 'sec-fetch-mode': 'navigate', ...headers } });
+        await r.arrayBuffer();
+        return r.status;
+    };
     const get = async (p, headers = {}, base = off.base) => {
         const r = await fetch(base + p, { headers: { origin: 'https://openvibe.video', ...headers } });
         const buf = Buffer.from(await r.arrayBuffer());
@@ -141,7 +148,7 @@ const crypto = require('node:crypto');
         const f = r.json.frames;
         assert.equal(f.status, 'ready');
         assert.deepEqual(f.recent, []);
-        assert.equal(f.max_distance_ms, 3000, 'no farther than the edge of the missing tile 2');
+        assert.equal(f.max_distance_ms, 6000, 'one interval');
         assert.equal(r.json.ranges, undefined, 'no ranges: the page paints the whole video');
         const sh = f.sheets[0];
         assert.match(sh.url, new RegExp(`^/v1/timelines/${v.objectId}/sheets/[a-f0-9]{16}\\.jpg$`));
@@ -149,13 +156,13 @@ const crypto = require('node:crypto');
         assert.equal(sh.tiles.length, 11, 'the black (gap) tile is left out');
         assert.ok(!sh.tiles.some((t) => t.index === 2));
         assert.deepEqual(sh.tiles[0], { index: 0, at_ms: 3000 }, 'tile 0 was taken mid-interval');
-        assert.deepEqual(sh.tiles[1], { index: 1, at_ms: 8999 }, 'the tile before the gap is listed 1 ms early, so 12.000 s is out of its reach');
+        assert.deepEqual(sh.tiles[1], { index: 1, at_ms: 9000 }, 'every tile at the moment it was taken');
         assert.deepEqual(sh.tiles[2], { index: 3, at_ms: 21000 });
         const s = await get(sheetOf(r));
         assert.equal(s.status, 200);
         assert.deepEqual(s.buf, bytes);
         assert.equal(s.type, 'image/jpeg');
-        assert.equal(s.cache, 'public, max-age=3600, immutable');
+        assert.equal(s.cache, 'public, max-age=300', 'five minutes: closed afterwards, it is gone that soon even where nothing purges');
         sameAsMissing(await get(`/v1/timelines/${v.objectId}/sheets/0123456789abcdef.jpg`), 'a stale sheet name');
         // A new sheet gets a new name; the old one is gone.
         await giveSprite(v.objectId, Buffer.from('a newer, longer sheet'));
@@ -174,57 +181,25 @@ const crypto = require('node:crypto');
         return f ? (f.y / f.h) * f.cols + f.x / f.w : null;
     };
 
-    await check('missing-interval-no-nearest-preview: the player shows no neighbour inside a missing tile\'s interval', async () => {
+    await check('the player shows every moment its own tile, and in a gap the nearest one within an interval', async () => {
         const v = await item('vod');
         await giveSprite(v.objectId);
         const { frames } = (await get(`/v1/timelines/${v.objectId}`)).json;
-        // Tile 2, [12, 18) s, was filled black: nothing there. An older index showed 9 s at 15 s and 21 s from 15.001 s,
-        // the last one still the 9 s tile at exactly 12.000 s (the player keeps a tile at the reach itself).
-        for (const ms of [12000, 12001, 13000, 15000, 15001, 16500, 17999]) assert.equal(pick(frames, ms), null, `${ms} ms is in the gap`);
-        assert.equal(pick(frames, 9000), 1, 'the tile before the gap still chooses itself');
-        assert.equal(pick(frames, 21000), 3, 'the tile after the gap still chooses itself');
-        assert.equal(pick(frames, 11999), 1, 'the last ms before the gap keeps its picture');
-        assert.equal(pick(frames, 18000), 3, 'the gap ends at 18 s: its end is the next tile\'s');
-        assert.equal(pick(frames, 18001), 3);
-        // Every moment outside the gap still shows its own tile.
         for (let ms = 1; ms < 72000; ms += 250) {
-            if (ms >= 12000 && ms < 18000) continue;
             const tile = Math.min(11, Math.floor(ms / 6000));
-            assert.equal(pick(frames, ms), tile, `${ms} ms shows tile ${tile}`);
+            // Tile 2, [12, 18) s, was filled black: 9 s stands for its first half, 21 s for its second.
+            assert.equal(pick(frames, ms), tile === 2 ? (ms <= 15000 ? 1 : 3) : tile, `${ms} ms`);
         }
-    });
-
-    await check('missing-interval-no-nearest-preview: gaps at the ends and side by side stay empty, short tiles too', async () => {
-        const layout = { count: 36, interval_seconds: 2, columns: 6, rows: 6, tile_width: 160, tile_height: 90, black_tiles: [0, 7, 8, 35] };
-        const v = await item('vod');
-        await giveSprite(v.objectId, Buffer.from('a two-second sheet'), layout);
-        const { frames } = (await get(`/v1/timelines/${v.objectId}`)).json;
-        assert.equal(frames.max_distance_ms, 1000);
-        for (const ms of [0, 1000, 1999, 14000, 14001, 15000, 16000, 17999, 70000, 70001, 71500, 71999]) assert.equal(pick(frames, ms), null, `${ms} ms is in a gap`);
-        // Each gap's edges, exactly: the ms before its start and its end keep their own tile.
-        assert.equal(pick(frames, 2000), 1);
-        assert.equal(pick(frames, 2500), 1);
-        assert.equal(pick(frames, 13500), 6);
-        assert.equal(pick(frames, 13999), 6);
-        assert.equal(pick(frames, 18000), 9);
-        assert.equal(pick(frames, 18500), 9);
-        assert.equal(pick(frames, 69500), 34);
-        assert.equal(pick(frames, 69999), 34);
-    });
-
-    await check('missing-interval-no-nearest-preview: a tile alone between two gaps leaves both gaps empty to the ms', async () => {
-        const v = await item('vod');
-        // Tiles 2 and 4 missing: tile 3, [18, 24) s, sits between [12, 18) and [24, 30).
-        await giveSprite(v.objectId, Buffer.from('a sheet with a lone tile'), { ...LAYOUT, black_tiles: [2, 4] });
-        const { frames } = (await get(`/v1/timelines/${v.objectId}`)).json;
-        // Six seconds hold 6000 whole ms: no one reach is out at 17.999 and 24.000 s and in at 18.000 and 23.999 s. The
-        // gaps win: the reach is 1 ms short, so a tile edge (18.000 s here) shows nothing for its first ms.
-        assert.equal(frames.max_distance_ms, 2999);
-        for (const ms of [12000, 15000, 17999, 18000, 24000, 27000, 29999]) assert.equal(pick(frames, ms), null, `${ms} ms has no picture`);
-        assert.equal(pick(frames, 11999), 1);
-        assert.equal(pick(frames, 18001), 3);
-        assert.equal(pick(frames, 23999), 3);
-        assert.equal(pick(frames, 30001), 5);
+        // Whatever is missing, a picture that is there is never lost (0, 6 and 54 s went with an earlier rule).
+        const lone = await item('vod');
+        await giveSprite(lone.objectId, Buffer.from('a sheet with a lone tile'), { ...LAYOUT, black_tiles: [2, 4] });
+        const two = (await get(`/v1/timelines/${lone.objectId}`)).json.frames;
+        for (const ms of [0, 6000, 18000, 23999, 30000, 54000, 71999]) assert.notEqual(pick(two, ms), null, `${ms} ms keeps its picture`);
+        // The middle of a wide gap has none: tiles 2 to 6 missing, [12, 42) s.
+        const wide = await item('vod');
+        await giveSprite(wide.objectId, Buffer.from('a sheet with a wide gap'), { ...LAYOUT, black_tiles: [2, 3, 4, 5, 6] });
+        const gap = (await get(`/v1/timelines/${wide.objectId}`)).json.frames;
+        for (const ms of [16000, 27000, 38000]) assert.equal(pick(gap, ms), null, `${ms} ms is in the middle of the gap`);
     });
 
     await check('a sheet with no missing tile keeps a full interval of reach, never above the contract\'s 30 s', async () => {
@@ -279,8 +254,7 @@ const crypto = require('node:crypto');
         assert.equal(r.json.frames.sheets.length, 2);
         assert.deepEqual([a.from_ms, a.to_ms, a.cols, a.rows, a.tiles.length], [0, 40000, 4, 2, 8]);
         assert.deepEqual([b.from_ms, b.to_ms, b.cols, b.rows, b.tiles.length], [40000, 80000, 4, 2, 7], 'the gap tile is left out');
-        // Tile 8 is listed 1 ms early: it is the tile before the gap (see multi-sheet-missing-interval below).
-        assert.deepEqual(b.tiles[0], { index: 0, at_ms: 42499 }, 'a sheet counts its tiles from its own first');
+        assert.deepEqual(b.tiles[0], { index: 0, at_ms: 42500 }, 'a sheet counts its tiles from its own first');
         assert.ok(!b.tiles.some((t) => t.index === 1), 'tile 9 is the second sheet\'s tile 1');
         assert.match(b.url, /\.webp$/);
         const sa = await get(new URL(a.url, 'https://x.test').pathname);
@@ -293,40 +267,26 @@ const crypto = require('node:crypto');
         sameAsMissing(await get(new URL(b.url, 'https://x.test').pathname), 'a sheet of a broken set');
     });
 
-    await check('multi-sheet-missing-interval: on several sheets a missing tile\'s interval shows no neighbour, at a sheet\'s edge too', async () => {
-        // Tile 9, [45, 50) s, on the second sheet: the old index (reach 5000, tile 8 at 42.5 s) showed 42.5 s at 47.5 s
-        // and 52.5 s from 47.501 s. The opposite moments, 42.5 and 52.5 s, keep their own tiles.
-        const at = (frames) => (ms) => pickAll(frames, ms, 80000, 5000);
+    await check('several sheets: every moment shows its own tile across their edges, a gap the nearest one', async () => {
         const v = await item('vod', { duration: 80 });
         await giveSheets(v.objectId, MULTI);
         const { frames } = (await get(`/v1/timelines/${v.objectId}`)).json;
-        const pick9 = at(frames);
-        assert.equal(frames.sheets.length, 2);
-        assert.equal(frames.max_distance_ms, 2500);
-        for (const ms of [45000, 45001, 47000, 47500, 47501, 49999]) assert.equal(pick9(ms), null, `${ms} ms is in the gap`);
-        assert.equal(pick9(42500), 8);
-        assert.equal(pick9(44999), 8, 'the last ms before the gap keeps its picture');
-        assert.equal(pick9(50000), 10, 'the gap ends at 50 s');
-        assert.equal(pick9(52500), 10);
+        assert.equal(frames.max_distance_ms, 5000);
         for (let ms = 1; ms < 80000; ms += 250) {
-            if (ms >= 45000 && ms < 50000) continue;
             const tile = Math.min(15, Math.floor(ms / 5000));
-            assert.equal(pick9(ms), tile, `${ms} ms shows tile ${tile}`);
+            assert.equal(pickAll(frames, ms, 80000, 5000), tile === 9 ? (ms <= 47500 ? 8 : 10) : tile, `${ms} ms`);
         }
-        // The gap is the first sheet's last tile, [35, 40) s: the tile after it is on the other sheet, and still fenced.
-        const edge = await item('vod', { duration: 80 });
-        await giveSheets(edge.objectId, { ...MULTI, black_tiles: [7] });
-        const e = (await get(`/v1/timelines/${edge.objectId}`)).json.frames;
-        assert.equal(e.max_distance_ms, 2500);
-        for (const ms of [35000, 37500, 37501, 39999]) assert.equal(at(e)(ms), null, `${ms} ms is in the gap`);
-        assert.equal(at(e)(34999), 6);
-        assert.equal(at(e)(40000), 8, 'the second sheet\'s first tile from the gap\'s end');
+        // A sheet of the set under review: the whole set is pending, and none of its sheets is served.
+        const held = await item('vod', { duration: 80 });
+        const [, second] = await giveSheets(held.objectId, MULTI);
+        const urls = (await get(`/v1/timelines/${held.objectId}`)).json.frames.sheets.map((x) => new URL(x.url, 'https://x.test').pathname);
+        await db.run("UPDATE media_objects SET review_status = 'quarantined' WHERE id = ?", [second]);
+        assert.equal((await get(`/v1/timelines/${held.objectId}`)).json.frames.status, 'pending');
+        for (const u of urls) sameAsMissing(await get(u), 'a sheet of a set under review');
     });
 
-    await check('multi-sheet-missing-interval: three hours, the job\'s own layout, four sheets, reach within the contract', async () => {
+    await check('three hours, the job\'s own layout: four sheets, reach within the contract', async () => {
         const { spriteLayout } = require('../server/jobs/previews');
-        // The default sheet of a 3 h recording: 240 tiles 45 s apart, 60 a sheet. Nothing missing: the reach is the
-        // contract's 30 s, not a 45 s interval (media/frames-preview.v1.json), and every moment still has its tile.
         const layout = spriteLayout(10800, { frames: 240, columns: 10, tile_width: 160, min_gap_s: 5, sheet_rows: 6 });
         assert.deepEqual([layout.count, layout.interval_seconds, layout.sheet_rows], [240, 45, 6]);
         const whole = await item('vod', { duration: 10800 });
@@ -335,14 +295,6 @@ const crypto = require('node:crypto');
         assert.equal(w.sheets.length, 4);
         assert.equal(w.max_distance_ms, 30000);
         for (let ms = 0; ms < 10800000; ms += 7001) assert.equal(pickAll(w, ms, 10800000, 45000), Math.min(239, Math.floor(ms / 45000)), `${ms} ms`);
-        // Tile 60, [2700, 2745) s, opens the second sheet: the first sheet's last tile does not reach into it.
-        const gap = await item('vod', { duration: 10800 });
-        await giveSheets(gap.objectId, { ...layout, black_tiles: [60] }, 10800);
-        const g = (await get(`/v1/timelines/${gap.objectId}`)).json.frames;
-        assert.equal(g.max_distance_ms, 22500);
-        for (const ms of [2700000, 2722500, 2722501, 2744999]) assert.equal(pickAll(g, ms, 10800000, 45000), null, `${ms} ms is in the gap`);
-        assert.equal(pickAll(g, 2699999, 10800000, 45000), 59);
-        assert.equal(pickAll(g, 2745000, 10800000, 45000), 61);
     });
 
     await check('a clip has them too', async () => {
@@ -433,7 +385,7 @@ const crypto = require('node:crypto');
         }
     });
 
-    // A public clip of another recording: its source decides with it (service.js sourcePolicy).
+    // A public clip of another recording.
     async function clipOf(source, { visibility = 'public' } = {}) {
         const c = await item('clip', { visibility });
         await db.run('UPDATE clips SET vod_id = ? WHERE id = ?', [source.id, c.id]);
@@ -452,24 +404,54 @@ const crypto = require('node:crypto');
         sameAsMissing(await get(sheetOf(before)), 'source quarantined: sheet');
     });
 
-    await check('a public clip of a private recording: only whoever may read the source, never cached', async () => {
-        const v = await item('vod', { visibility: 'private' });
-        const c = await clipOf(v);
-        sameAsMissing(await get(`/v1/timelines/${c.objectId}`), 'private source: index, anonymous');
-        sameAsMissing(await get(`/v1/timelines/${c.objectId}`, signIn(STRANGER)), 'private source: index, signed in');
-        const own = await get(`/v1/timelines/${c.objectId}`, LIVE);
-        assert.equal(own.status, 200);
-        assert.equal(own.cache, 'private, no-store');
-        sameAsMissing(await get(sheetOf(own)), 'private source: sheet, anonymous');
+    await check('the sheet itself under review: the bar has no pictures (pending), and the sheet is gone', async () => {
+        for (const status of ['pending', 'hidden', 'quarantined']) {
+            const v = await item('vod');
+            await giveSprite(v.objectId);
+            const before = await get(`/v1/timelines/${v.objectId}`);
+            assert.equal((await get(sheetOf(before))).status, 200, 'the control');
+            const variant = await model.getVariant(v.objectId, 'sprite');
+            await db.run('UPDATE media_objects SET review_status = ? WHERE id = ?', [status, variant.derived_object_id]);
+            const after = await get(`/v1/timelines/${v.objectId}`);
+            assert.deepEqual([after.status, after.json.frames.status, after.json.frames.sheets], [200, 'pending', []], status);
+            assert.equal(after.cache, 'private, no-store');
+            sameAsMissing(await get(sheetOf(before)), `${status}: the sheet by its old address`);
+        }
     });
 
-    await check('a public clip of an unlisted recording: open, but never in a shared cache', async () => {
-        const v = await item('vod', { visibility: 'unlisted' });
+    await check('a public clip of a closed recording: its pictures open exactly as its page does; the recording\'s own stay closed', async () => {
+        for (const visibility of ['private', 'unlisted']) {
+            const v = await item('vod', { visibility });
+            await giveSprite(v.objectId);
+            const c = await clipOf(v);
+            assert.equal(await pageOf('clip', c.id), 200, `${visibility} source: anybody may open the published clip`);
+            const r = await get(`/v1/timelines/${c.objectId}`);
+            assert.equal(r.status, 200, `${visibility} source: and see its hover pictures`);
+            assert.equal((await get(sheetOf(r))).status, 200);
+            if (visibility === 'private') sameAsMissing(await get(`/v1/timelines/${v.objectId}`), 'the private recording itself');
+        }
+        // Specific people on the recording, public on the clip: the same.
+        const v = await item('vod');
+        await giveSprite(v.objectId);
+        await setShare('vod', v.id, 'people');
         const c = await clipOf(v);
-        const r = await get(`/v1/timelines/${c.objectId}`);
-        assert.equal(r.status, 200);
-        assert.equal(r.cache, 'private, no-store');
-        assert.equal((await get(sheetOf(r))).cache, 'private, no-store');
+        assert.equal((await get(`/v1/timelines/${c.objectId}`)).status, 200);
+        sameAsMissing(await get(`/v1/timelines/${v.objectId}`), 'the Specific-people recording itself, anonymous');
+    });
+
+    await check('the watch page and the hover pictures answer alike: anonymous, a signed-in stranger, somebody on the list', async () => {
+        for (const kind of ['vod', 'clip']) for (const visibility of ['public', 'unlisted', 'private']) for (const audience of [null, 'public', 'link', 'people', 'private']) {
+            const x = await item(kind, { visibility });
+            await giveSprite(x.objectId);
+            if (audience) await setShare(kind, x.id, audience);
+            if (audience === 'people') await addMember(kind, x.id, FRIEND);
+            const page = [], pictures = [];
+            for (const who of [{}, signIn(STRANGER), signIn(FRIEND)]) {
+                page.push(await pageOf(kind, x.id, who) === 200);
+                pictures.push((await get(`/v1/timelines/${x.objectId}`, who)).status === 200);
+            }
+            assert.deepEqual(pictures, page, `${kind}, column ${visibility}, share ${audience}: anonymous, a stranger, somebody on the list`);
+        }
     });
 
     await check('made private: its seek-bar index and every sheet under it leave Cloudflare with its pictures', async () => {

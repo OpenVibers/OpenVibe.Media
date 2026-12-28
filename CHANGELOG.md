@@ -12,9 +12,7 @@
   `frames` keeps the old 2 s floor), 160 px wide, 10 across and at most 6 rows a sheet (`sheet_rows`). Each sheet is the
   smaller of a JPEG and a WebP, made again smaller once if it passes 400 KB. Sheet 1 is the `sprite` variant and is
   adopted last; the others are its own private assets, named in its metadata (`sprite_sheets`). `GET
-  /v1/timelines/<id>` lists every sheet with its own tile indexes, and serves each one under its own name; one reach
-  (`max_distance_ms`) and the 1 ms-early tile before a gap are worked out over the whole sprite's tile numbers, so a
-  missing tile's interval stays empty on several sheets too, at a sheet's edge as inside one. An older
+  /v1/timelines/<id>` lists every sheet with its own tile indexes, and serves each one under its own name. An older
   single-sheet sprite still answers, and a set with a sheet missing answers `pending`. The service's one-sheet
   storyboard VTT is made only for a one-sheet sprite, and `sprite.jpg` names the type its bytes are.
 
@@ -25,26 +23,20 @@
   tile_w, tile_h, tiles [{ index, at_ms }] }], recent }`, `gaps`) from its `sprite` variant, and the sheet at
   `/v1/timelines/<id>/sheets/<name>`, a name that changes with the sheet. Without a sheet yet it answers status
   `pending` (200), so the bar shows the time and no error. A tile the sprite job filled black for missing footage is
-  left out, and `max_distance_ms` stops at the edges of its half-open interval, so the player's nearest-tile pick
-  (ov-timeline `frameFor`, which keeps a tile at exactly that distance) never shows a neighbour inside the gap, from
-  its first ms to its last, while the ms before it and its end keep their own tiles. The tile before a gap is listed
-  up to 1 ms early for that (whole-ms integers, one reach for the bar); a tile alone between two gaps of an even
-  number of ms costs the reach 1 ms instead. With no tile missing the reach is a full interval, at least 5 s, at most
-  the contract's 30 s. Access is the watch page's, asked on every read of the index
+  left out; there the bar shows the nearest picture, at most one interval away (5 to 30 s), as on a live stream.
+  Access is the watch page's, asked on every read of the index
   and of each sheet: private, Specific people and sandbox items only for their owning app, owner, staff and share list;
   a refusal is the missing id's 404. A sandbox item stays closed whatever its share row says: a public or link share
   row no longer opens a closed item's pictures to every signed-in viewer (the SDK's `canView` grants those audiences
-  to everybody, so `mayReadClosed` no longer asks it for them; also `/t/`). A clip's sources decide with it, by the
-  timeline service's rule: a source under review or gone makes it missing, a private source opens it only to whoever
-  may read that source, a source that is not public keeps it out of shared caches. Only public items with public
-  sources may be cached (a ready index 60 s, sheet an hour under its content name; a pending index never); the rest
+  to everybody, so `mayReadClosed` no longer asks it for them; also `/t/`). The pictures are cut from
+  the item's own video, so whoever may watch its page may see them: a public clip of a closed recording has them, as
+  it has its page. A source under review or gone still makes a clip's missing. Only public items may be cached (a ready
+  index 60 s, a sheet 5 minutes under its content name; a pending index never); the rest
   is `private, no-store`. A public or unlisted sheet may be painted by another site (openvibe.video), a closed one
   only on this site. Made private, the item's index and sheets are purged at Cloudflare with its pictures. With the
   service on, its snapshot gains these frames when it has none, and where it has no timeline the sprite answers
   under the same rules. Every other timeline path stays 404 while the service is off
-  (`server/timelines/sprite-frames.js`, `server/thumbnails/private-pictures.js`). The sheet path has the timeline
-  routes' CORS preflight on both mounts, so a signed-in viewer's bearer read from another site (openvibe.video) is not
-  sent to the tenant preflight.
+  (`server/timelines/sprite-frames.js`, `server/thumbnails/private-pictures.js`).
 
 - **The preview and thumbnail backfills read each item's last job from an index, once per window (2026-12-28).**
   Finding the newest `preview.make` / `thumbnail.regenerate` job of a vod or clip was the database's busiest statement
