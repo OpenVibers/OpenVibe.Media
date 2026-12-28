@@ -161,22 +161,28 @@ async function purge(names, fetchImpl) {
 async function gate(req, kind, id, name) {
     const row = await db.get(`SELECT id, app_id, user_id, visibility, is_public FROM ${tableOf(kind)} WHERE id = ?`, [Number(id)]);
     if (!row || !isPrivate(row)) return { private: false, allowed: true };
-    const yes = { private: true, allowed: true };
+    return { private: true, allowed: await mayReadClosed(req, kind, row, name) };
+}
+
+/** May this request read a closed (private or Specific-people) item's pictures: its owning app (key), the owner or a
+ *  staff member signed in to Media, a member of its share list, or (with `name`) a signed picture URL. A lookup that
+ *  failed throws. Also the seek-bar sheets' check (server/timelines/sprite-frames.js). */
+async function mayReadClosed(req, kind, row, name = null) {
     if ((req.authType === 'app' || req.authType === 'user') && req.appId === row.app_id) {
-        if (req.authType === 'app' || (req.userId != null && String(row.user_id) === String(req.userId))) return yes;
+        if (req.authType === 'app' || (req.userId != null && String(row.user_id) === String(req.userId))) return true;
     }
-    if (req.query && req.query.sig && signing.verifyPicture(name, req.query.exp, String(req.query.sig))) return yes;
+    if (name && req.query && req.query.sig && signing.verifyPicture(name, req.query.exp, String(req.query.sig))) return true;
     const claims = req.shareClaims;
     if (claims) {
         const sharingLib = require('../sharing');
         const viewer = sharingLib.shareViewer(claims);
-        if (viewer && viewer.staff) return yes;
+        if (viewer && viewer.staff) return true;
         const obj = await db.get('SELECT owner_subject FROM media_objects WHERE legacy_ref = ?', [`legacy:${row.app_id}:${kind}:${row.id}`]);
-        if (viewer && obj && obj.owner_subject && obj.owner_subject === viewer.subject.id) return yes;
+        if (viewer && obj && obj.owner_subject && obj.owner_subject === viewer.subject.id) return true;
         const sharing = req.app && req.app.locals ? req.app.locals.sharing : null;
-        if (sharing && await sharing.canView(kind, row.id, claims)) return yes;
+        if (sharing && await sharing.canView(kind, row.id, claims)) return true;
     }
-    return { private: true, allowed: false };
+    return false;
 }
 
 function pictureUrl(kind, row, url, { hls } = {}) {
@@ -185,4 +191,4 @@ function pictureUrl(kind, row, url, { hls } = {}) {
     return name ? `${url}${String(url).includes('?') ? '&' : '?'}${signing.signedPictureQuery(name)}` : url;
 }
 
-module.exports = { rename, gate, pictureUrl, ownName, purge, sweepPurges, COLUMNS };
+module.exports = { rename, gate, mayReadClosed, pictureUrl, ownName, purge, sweepPurges, COLUMNS };
