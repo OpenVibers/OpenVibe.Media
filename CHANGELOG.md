@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **The older recordings get their hover pictures gently, within the B2 budget (2026-12-28).** The enrichment backfill
+  (`MEDIA_ENRICH_BACKFILL_MIN`, still off) now takes older objects with a copy on this disk first (no store read), then
+  by views per day since made (the newer and the more watched first), one at a time and at most
+  `MEDIA_ENRICH_BACKFILL_PER_HOUR` (30) queued in any hour, counted from the jobs table so a restart keeps the pace; `0`
+  pauses them. None is queued while somebody records or the host's headroom says defer. Once today's B2 reads reach the
+  background share of the daily cap (`b2BackgroundShare`) only objects on this disk go and the rest wait for the next
+  UTC day; a seek-path job over a remote copy waits too. Their ffmpeg runs at nice 15 on one thread. Every
+  `object.sprite` and `object.frames` result now says `read { store_bytes, seconds }` (`uncounted: true` when ffmpeg
+  also read a presigned link, whose bytes are not counted yet). A tenant's own request and new recordings keep full
+  speed.
+
 - **Hover pictures are made for every new recording and clip of 20 s or more, up to 240, on several small sheets
   (2026-12-28).** `MEDIA_ENRICH_ON_READY` is now on by default (`0` turns it off): a finished recording, a cut clip or a
   completed video upload queues its `object.sprite` job, unless it is known to be shorter than 20 s. In the heavy lane

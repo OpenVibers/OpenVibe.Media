@@ -199,6 +199,9 @@ const config = {
         enrichBackfillMin: Math.max(0, intEnv('MEDIA_ENRICH_BACKFILL_MIN', 0)),
         enrichBackfillBatch: Math.max(1, Math.min(20, intEnv('MEDIA_ENRICH_BACKFILL_BATCH', 4))),
         enrichNewHours: Math.max(1, intEnv('MEDIA_ENRICH_NEW_HOURS', 24)),
+        // The older objects' pace (enrich-backfill.js backfillGate): at most this many of their jobs queued in any hour, one
+        // at a time; 0 pauses them (live and new work goes on). Only with the backfill on (MEDIA_ENRICH_BACKFILL_MIN).
+        enrichBackfillPerHour: Math.max(0, Math.min(600, intEnv('MEDIA_ENRICH_BACKFILL_PER_HOUR', 30))),
         // The same step queued the moment a video of at least 20 s is ready (a recording finalized, a clip cut, an upload
         // completed) instead of on the timed run (enrich-backfill.js queueReady): the hover pictures of every new
         // recording and clip. On by default since 12-28 (a new file is on this disk: no store read); 0 turns it off.
