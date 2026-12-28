@@ -39,7 +39,8 @@ async function spriteOf(objectId) {
     const variant = await model.getVariant(objectId, 'sprite').catch(() => null);
     if (!variant || !variant.derived_object_id) return null;
     const obj = await model.getObject(variant.derived_object_id).catch(() => null);
-    if (!obj || obj.lifecycle_status === 'deleted') return null;
+    // The picture itself can be put under review (server/objects/review.js) while its recording stays clear.
+    if (!obj || obj.lifecycle_status === 'deleted' || !require('./access').safe(obj)) return null;
     const layout = layoutOf(obj);
     return layout ? { layout, object: obj } : null;
 }
@@ -61,7 +62,7 @@ async function sheetsOf(objectId) {
         if (k > 0) {
             const ref = more.find((x) => x && Number(x.first) === parts[k].first);
             object = ref && await model.getObject(String(ref.object_id)).catch(() => null);
-            if (!object || object.lifecycle_status === 'deleted') return null;
+            if (!object || object.lifecycle_status === 'deleted' || !require('./access').safe(object)) return null;
         }
         out.push({ object, ...parts[k] });
     }

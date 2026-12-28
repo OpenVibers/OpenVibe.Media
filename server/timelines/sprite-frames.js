@@ -13,9 +13,10 @@
  * and each sheet at /v1/timelines/<id>/sheets/<name>, where the name changes with the sheet's content (a sprite of
  * several sheets lists them all; an older single-sheet sprite is one). A
  * recording with no sheet yet answers status "pending" (200): the bar shows the time alone, never an error. Tiles the
- * sprite job filled black for missing footage are left out, and their intervals show no picture at all, neither a fake
- * one nor a neighbour's, while every other moment keeps its own tile (placeTiles). No `ranges`: the page then paints
- * the whole duration of the video it plays.
+ * sprite job filled black for missing footage are left out; there the bar shows the nearest picture, at most one
+ * interval away, as it does on a live stream, and nothing in the middle of a wide gap. (The index has one reach for
+ * the whole bar, so an exact edge at every gap cannot be said in it.) No `ranges`: the page then paints the whole
+ * duration of the video it plays.
  *
  * Access is one sentence: whoever may watch the item's page may see its hover pictures, and nobody else. They are cut
  * from the item's own video, so they show nothing that video does not. The rule is the watch page's
@@ -141,52 +142,6 @@ function sheetName(variant) {
     return `${token}.${variant.mime_type === 'image/webp' ? 'webp' : 'jpg'}`;
 }
 
-// The contract's most (media/frames-preview.v1.json): max_distance_ms, tiles in one sheet entry, sheet entries.
-const MAX_REACH_MS = 30000;
-const MAX_TILES = 256;
-const MAX_SHEETS = 64;
-
-/**
- * Where each tile is listed (at_ms, one or more) and how far a listing reaches (max_distance_ms). The player shows the
- * nearest listing no farther than the reach, the reach itself included (ov-timeline frameFor `best.d <= maxD`); the
- * index has one reach for the whole bar and no ranges to fence a gap with.
- *
- * With no tile missing: every tile once, at the moment it was taken, and a reach of one interval, 5 to 30 s.
- *
- * With a tile missing (filled black): its interval [j·interval, (j+1)·interval), in whole ms, shows nothing, from its
- * first ms to its last, and every ms outside it shows its own tile. A single listing reaches 2·reach + 1 ms, so the
- * reach is at most (shortest interval − 1) / 2 (and 30 s), and each tile is listed at its interval's first ms + reach
- * and last ms − reach (more in between when an interval is longer than two listings reach): together they cover its
- * own interval exactly, never a neighbour's, so the nearest listing of any ms is its own tile's and a gap is out of
- * every listing's reach. The two listings sit within 1 ms of the interval's middle, where the tile was taken, unless
- * the interval is longer than a minute. → { reach, anchors: Map(tile → [at_ms]) }.
- */
-function placeTiles(layout, black, at, endMs) {
-    const count = layout.count;
-    const intervalMs = layout.interval_seconds * 1000;
-    const anchors = new Map();
-    const valid = [];
-    for (let i = 0; i < count; i++) if (!black.has(i)) valid.push(i);
-    if (valid.length === count) {
-        for (const i of valid) anchors.set(i, [at(i)]);
-        return { reach: Math.min(MAX_REACH_MS, Math.max(5000, Math.ceil(intervalMs))), anchors };
-    }
-    const startOf = (j) => Math.round(j * intervalMs);
-    const endOf = (j) => (j === count - 1 ? Math.max(startOf(count), endMs) : startOf(j + 1));
-    let shortest = Infinity;
-    for (const i of valid) shortest = Math.min(shortest, endOf(i) - startOf(i));
-    const reach = Math.max(1, Math.min(MAX_REACH_MS, Math.floor((shortest - 1) / 2)));
-    for (const i of valid) {
-        const first = startOf(i) + reach;
-        const lastAt = endOf(i) - 1 - reach;
-        const list = [];
-        for (let ms = first; ms < lastAt; ms += 2 * reach + 1) list.push(ms);
-        list.push(Math.max(first, lastAt));
-        anchors.set(i, list);
-    }
-    return { reach, anchors };
-}
-
 /** The frames block for an object: "ready" with its sheets, or "pending" while it has none the route can serve. */
 async function framesOf(objectId, record) {
     const pending = { status: 'pending', max_distance_ms: PENDING_DISTANCE_MS, sheets: [], recent: [] };
@@ -197,34 +152,32 @@ async function framesOf(objectId, record) {
     const durationS = Number(meta.source_duration_seconds) > 0 ? Number(meta.source_duration_seconds) : Number(record.duration_seconds) || 0;
     const { sampleAt } = require('../jobs/previews');
     const black = new Set(layout.black_tiles);
+    const atMs = new Map();
+    for (let i = 0; i < layout.count; i++) {
+        if (black.has(i)) continue;
+        const at = durationS > 0 ? sampleAt(layout, durationS, i) : i * layout.interval_seconds + layout.interval_seconds / 2;
+        atMs.set(i, Math.max(0, Math.round(at * 1000)));
+    }
+    if (!atMs.size) return pending;
     const endMs = Math.round((durationS > 0 ? durationS : layout.count * layout.interval_seconds) * 1000);
-    const at = (i) => Math.max(0, Math.round((durationS > 0 ? sampleAt(layout, durationS, i) : i * layout.interval_seconds + layout.interval_seconds / 2) * 1000));
-    const { reach, anchors } = placeTiles(layout, black, at, endMs);
-    if (!anchors.size) return pending;
     const sheets = [];
-    for (const s of set.sheets) {
-        // A sheet's own tile index: its column and row on that sheet.
+    for (const one of set.sheets) {
         const tiles = [];
-        for (let i = s.first; i < s.first + s.count; i++) {
-            for (const ms of anchors.get(i) || []) tiles.push({ index: i - s.first, at_ms: ms });
+        for (let i = one.first; i < one.first + one.count; i++) {
+            // A sheet's own tile index: its column and row on that sheet.
+            if (atMs.has(i)) tiles.push({ index: i - one.first, at_ms: atMs.get(i) });
         }
         if (!tiles.length) continue;
-        const last = s.first + s.count >= layout.count;
-        const fromMs = Math.round(s.first * layout.interval_seconds * 1000);
-        const toMs = last ? endMs : Math.round((s.first + s.count) * layout.interval_seconds * 1000);
-        // The contract holds at most 256 tiles a sheet: a longer list goes in several entries naming the same sheet.
-        for (let k = 0; k < tiles.length && sheets.length < MAX_SHEETS; k += MAX_TILES) {
-            const part = tiles.slice(k, k + MAX_TILES);
-            sheets.push({
-                url: `/v1/timelines/${objectId}/sheets/${sheetName(s.object)}`,
-                from_ms: k ? Math.max(fromMs, Math.min(...part.map((t) => t.at_ms)) - reach) : fromMs,
-                to_ms: k + MAX_TILES < tiles.length ? Math.min(toMs, Math.max(...part.map((t) => t.at_ms)) + reach) : toMs,
-                cols: layout.columns, rows: s.rows, tile_w: layout.tile_width, tile_h: layout.tile_height, tiles: part,
-            });
-        }
+        const last = one.first + one.count >= layout.count;
+        sheets.push({
+            url: `/v1/timelines/${objectId}/sheets/${sheetName(one.object)}`,
+            from_ms: Math.round(one.first * layout.interval_seconds * 1000),
+            to_ms: last ? endMs : Math.round((one.first + one.count) * layout.interval_seconds * 1000),
+            cols: layout.columns, rows: one.rows, tile_w: layout.tile_width, tile_h: layout.tile_height, tiles,
+        });
     }
-    if (!sheets.length) return pending;
-    return { status: 'ready', max_distance_ms: reach, sheets, recent: [] };
+    // One interval, 5 to 30 s (the contract's most, media/frames-preview.v1.json).
+    return { status: 'ready', max_distance_ms: Math.min(30000, Math.max(5000, Math.ceil(layout.interval_seconds * 1000))), sheets, recent: [] };
 }
 
 function notFound(res) {
@@ -272,7 +225,7 @@ async function sheet(req, res) {
         const d = await decide(req, target);
         if (!d.allowed) return notFound(res);
         const set = await storyboard.sheetsOf(objectId);
-        const one = set && set.sheets.find((s) => sheetName(s.object) === req.params.name);
+        const one = set && set.sheets.find((x) => sheetName(x.object) === req.params.name);
         if (!one) return notFound(res);
         const bytes = await storyboard.sheetBytes(one.object);
         if (!bytes) return notFound(res);
