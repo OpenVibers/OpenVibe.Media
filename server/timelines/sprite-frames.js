@@ -12,20 +12,25 @@
  *
  * and the sheet itself at /v1/timelines/<id>/sheets/<name>, where the name changes with the sheet's content. A
  * recording with no sheet yet answers status "pending" (200): the bar shows the time alone, never an error. Tiles the
- * sprite job filled black for missing footage are left out, and max_distance_ms stops at the edges of their half-open
- * intervals (reachOf, the tile before a gap listed up to 1 ms early), so a gap shows no fake picture and no
- * neighbour's either, from its first ms to its last. No `ranges`: the page then paints the whole duration of the
- * video it plays.
+ * sprite job filled black for missing footage are left out; there the bar shows the nearest picture, at most one
+ * interval away, as it does on a live stream, and nothing in the middle of a wide gap. (The index has one reach for
+ * the whole bar, so an exact edge at every gap cannot be said in it.) No `ranges`: the page then paints the whole
+ * duration of the video it plays.
  *
- * Access is the object's own, asked on every read of the index and of each sheet, by the watch page's rules
- * (server/public/routes.js serveMediaRecord): the share row's audience when it has one, else the visibility column;
- * public and unlisted open to anyone with the link; private and Specific people only to the owning app, the owner,
- * staff and the share list (thumbnails/private-pictures.js mayReadClosed); a developer project's sandbox is closed
- * like private, whatever its share row says. The object must be ready and clear of review, and so must every source
- * of a clip (sourcesOf, the timeline service's rule). Anyone refused gets exactly the "not found" a missing id gets.
- * Only a public item with public sources is cacheable (a ready index a minute, never a pending one; sheets an hour
- * under their content name); everything else is `private, no-store`. A share lookup that fails answers 503, never
- * the pictures.
+ * Access is one sentence: whoever may watch the item's page may see its hover pictures, and nobody else. They are cut
+ * from the item's own video, so they show nothing that video does not. The rule is the watch page's
+ * (server/public/routes.js serveMediaRecord), asked on every read of the index and of each sheet: the share row's
+ * audience when it has one, else the visibility column; public and unlisted open to anyone with the link; private and
+ * Specific people only to the owning app, the owner, staff and the share list (thumbnails/private-pictures.js
+ * mayReadClosed). A public clip of a closed recording therefore has its pictures, as it has its page: its owner
+ * published that clip. test/timeline-sprite-frames.test.js asks both addresses and compares.
+ * Two things are stricter than the page: a developer project's sandbox is closed like private whatever its share row
+ * says, and an item under review, or cut from something under review, has none.
+ *
+ * Anyone refused gets exactly the "not found" a missing id gets. Only a public item is cacheable: a ready index for a
+ * minute, never a pending one; a sheet for five minutes under its content name, so one that is closed or put under
+ * review afterwards is gone from every cache in that time even where nothing purges it. Everything else is `private,
+ * no-store`. A share lookup that fails answers 503, never the pictures.
  */
 const crypto = require('node:crypto');
 const db = require('../db/database');
@@ -38,9 +43,7 @@ const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SHEET = /^([a-f0-9]{16})\.(jpg|webp)$/;
 const PENDING_DISTANCE_MS = 10000;
 const INDEX_PUBLIC = 'public, max-age=60';
-// An hour, not a year: an item made private is purged at the edge with its pictures (private-pictures.js rename), and
-// where no purge is configured keeps its old public copy at most this long.
-const SHEET_PUBLIC = 'public, max-age=3600, immutable';
+const SHEET_PUBLIC = 'public, max-age=300';
 
 const visibilityOf = (record) => record.visibility || (Number(record.is_public) ? 'public' : 'private');
 
@@ -53,49 +56,36 @@ async function recordOf(objectId) {
 }
 
 /**
- * What a clip's (or a joined recording's) sources add to its access, by the timeline service's rule
- * (service.js sourcePolicy): each source (its clip_of edge, the clip row's vod_id, a recording's parts, and theirs in
- * turn) must exist and be clear of review, or the item is missing; a private source opens it only to whoever may read
- * that source; a source that is not public makes it uncacheable. null when a source refuses.
+ * Is everything an item was cut or joined from there and clear of review? Its clip_of edge, a clip row's vod_id, a
+ * recording's parts, and theirs in turn, four deep. Who may see a source does not matter here (see above): review does.
  */
-async function sourcesOf(obj, record, out = { closed: false, gates: [] }, seen = new Set()) {
-    if (seen.size >= 4 || seen.has(obj.id)) return null;
+async function sourcesClear(obj, record, seen = new Set()) {
+    if (seen.size >= 4 || seen.has(obj.id)) return false;
     seen = new Set(seen).add(obj.id);
-    const sources = [];
+    const ids = [];
     if (require('../vod/recordings').isRecording(obj)) {
-        const parts = await db.all('SELECT v.object_id, v.visibility FROM media_recording_parts p LEFT JOIN vods v ON v.id = p.vod_id AND v.app_id = ? WHERE p.recording_object_id = ? ORDER BY p.seq',
+        const parts = await db.all('SELECT v.object_id FROM media_recording_parts p LEFT JOIN vods v ON v.id = p.vod_id AND v.app_id = ? WHERE p.recording_object_id = ? ORDER BY p.seq',
             [obj.app_id, obj.id]);
-        if (!parts.length || parts.length > 200) return null;
-        sources.push(...parts);
+        if (!parts.length || parts.length > 200) return false;
+        ids.push(...parts.map((x) => x.object_id));
     }
     if (obj.kind === 'clip') {
         const ancestry = await db.all("SELECT to_object_id AS object_id FROM media_relationships WHERE from_object_id = ? AND relation = 'clip_of' LIMIT 2", [obj.id]);
-        if (ancestry.length > 1 || (model.parseJson(obj.metadata, {}).utc_clip === true && !ancestry.length)) return null;
-        sources.push(...ancestry);
+        if (ancestry.length > 1 || (model.parseJson(obj.metadata, {}).utc_clip === true && !ancestry.length)) return false;
+        ids.push(...ancestry.map((x) => x.object_id));
     }
     if (record && record.vod_id != null) {
-        const vod = await db.get('SELECT * FROM vods WHERE id = ?', [Number(record.vod_id)]);
-        if (vod && !sources.some((p) => p.object_id && p.object_id === vod.object_id)) {
-            if (!vod.object_id) {
-                // A source with no object has no review state to ask: its own visibility still closes the clip.
-                if (visibilityOf(vod) === 'private') out.gates.push({ kind: 'vod', record: vod });
-                if (visibilityOf(vod) !== 'public') out.closed = true;
-            } else sources.push({ object_id: vod.object_id });
-        }
+        // A source row that is gone, or has no object, has no review state to ask.
+        const vod = await db.get('SELECT object_id FROM vods WHERE id = ?', [Number(record.vod_id)]);
+        if (vod && vod.object_id) ids.push(vod.object_id);
     }
-    for (const p of sources) {
-        const src = p.object_id ? await model.getObject(p.object_id) : null;
-        if (!src || !safe(src)) return null;
+    for (const id of new Set(ids)) {
+        const src = id ? await model.getObject(id) : null;
+        if (!src || !safe(src)) return false;
         const row = await recordOf(src.id);
-        const isPrivate = src.visibility === 'private' || p.visibility === 'private' || (row && visibilityOf(row.record) === 'private');
-        if (isPrivate) {
-            if (!row) return null;   // nobody can be shown to read a private source that has no row
-            out.gates.push(row);
-        }
-        if (src.visibility !== 'public' || (p.visibility && p.visibility !== 'public') || (row && visibilityOf(row.record) !== 'public')) out.closed = true;
-        if (!(await sourcesOf(src, row && row.record, out, seen))) return null;
+        if (!(await sourcesClear(src, row && row.record, seen))) return false;
     }
-    return out;
+    return true;
 }
 
 /** The finished recording or clip behind an object id, or null (still recording, not ready, under review, gone, or a
@@ -109,8 +99,7 @@ async function targetOf(objectId) {
     const { kind, record } = found;
     if (kind === 'vod' && (record.clips_only || Number(record.is_recording))) return null;
     if (kind === 'clip' && (record.status || 'ready') !== 'ready') return null;
-    const sources = await sourcesOf(obj, record);
-    return sources ? { kind, record, object: obj, sources } : null;
+    return await sourcesClear(obj, record) ? { kind, record, object: obj } : null;
 }
 
 /** The request's identity, as the watch page reads it (an app key, a Network sign-in), once per request. */
@@ -126,7 +115,7 @@ async function identify(req) {
 
 /** { allowed, cacheable, open } for this request and item (open: anyone with the link may read it, so another site's
  *  player may paint its sheet). A failed lookup throws (the route answers 503). */
-async function decide(req, { kind, record, sources = { closed: false, gates: [] } }) {
+async function decide(req, { kind, record }) {
     const visibility = visibilityOf(record);
     let audience = visibility === 'private' ? 'private' : visibility === 'unlisted' ? 'link' : 'public';
     const sharing = req.app && req.app.locals ? req.app.locals.sharing : null;
@@ -137,13 +126,11 @@ async function decide(req, { kind, record, sources = { closed: false, gates: [] 
     const { mayReadClosed } = require('../thumbnails/private-pictures');
     const sandbox = await db.isSandboxTenant(record.app_id);
     const closed = sandbox || audience === 'people' || audience === 'private';
-    if (closed || sources.gates.length) await identify(req);
-    if (closed && !(await mayReadClosed(req, kind, record))) return { allowed: false, cacheable: false, open: false };
-    for (const gate of sources.gates) {
-        if (!(await mayReadClosed(req, gate.kind, gate.record))) return { allowed: false, cacheable: false, open: false };
+    if (closed) {
+        await identify(req);
+        if (!(await mayReadClosed(req, kind, record))) return { allowed: false, cacheable: false, open: false };
     }
-    const open = !closed && !sources.gates.length;
-    return { allowed: true, open, cacheable: open && !sources.closed && audience === 'public' && visibility === 'public' };
+    return { allowed: true, open: !closed, cacheable: !closed && audience === 'public' && visibility === 'public' };
 }
 
 /** The sheet's content name: it changes whenever a new sheet replaces the old one. */
@@ -152,42 +139,6 @@ function sheetName(variant) {
         .update([variant.id, variant.content_hash || '', variant.size_bytes || 0, variant.updated_at || variant.created_at || ''].join(':'))
         .digest('hex').slice(0, 16);
     return `${token}.${variant.mime_type === 'image/webp' ? 'webp' : 'jpg'}`;
-}
-
-/**
- * How far from its own moment a tile may illustrate the bar (max_distance_ms), and the moment it is listed at (at_ms).
- * The player shows the nearest tile no farther than this distance, the distance itself included (ov-timeline frameFor
- * `best.d <= maxD`), and the index has no ranges to fence a missing tile off, so the distance alone keeps a gap
- * empty. A missing tile's interval is half-open, [j·interval, (j+1)·interval) in whole ms: its first ms must be out of
- * reach of the tile before it, and the first ms after it within reach of the tile after it. A tile listed exactly at
- * the reach from the gap's first ms (mid-interval tiles always are) would still show there. So that tile is listed
- * 1 ms earlier, never more: the last ms before the gap still shows it, the gap's first ms no longer does. The
- * contract's integers leave no other way: one reach for the whole bar, the edge after the gap needs it equal to the
- * next tile's distance and the edge before needs one less. A tile alone between two missing intervals has to be more
- * than the reach from both, so its interval must be at least twice the reach plus 1 ms. When it is not (an even
- * number of ms), the reach drops to fit: the gaps stay empty, and each tile edge loses 1 ms. Without a missing
- * tile it stays a full interval (at least 5 s); never above the contract's 30 s (media/frames-preview.v1.json),
- * never below its 1 ms. Returns { reach, anchors } (anchors: tile index → at_ms).
- */
-function reachOf(layout, black, atMs) {
-    const intervalMs = layout.interval_seconds * 1000;
-    const startOf = (j) => Math.round(j * intervalMs);
-    const missing = (j) => j >= 0 && j < layout.count && black.has(j);
-    let reach = Math.min(30000, Math.max(5000, Math.ceil(intervalMs)));
-    for (const j of black) {
-        if (j >= layout.count) continue;
-        if (atMs.has(j - 1)) reach = Math.min(reach, startOf(j) - atMs.get(j - 1));
-        if (atMs.has(j + 1)) reach = Math.min(reach, atMs.get(j + 1) - startOf(j + 1));
-    }
-    for (const i of atMs.keys()) {
-        if (missing(i - 1) && missing(i + 1)) reach = Math.min(reach, Math.floor((startOf(i + 1) - startOf(i) - 1) / 2));
-    }
-    reach = Math.max(1, reach);
-    const anchors = new Map(atMs);
-    for (const [i, at] of atMs) {
-        if (missing(i + 1)) anchors.set(i, Math.max(0, Math.min(at, startOf(i + 1) - reach - 1)));
-    }
-    return { reach, anchors };
 }
 
 /** The frames block for an object: "ready" with its sheet, or "pending" while it has none the route can serve. */
@@ -207,12 +158,12 @@ async function framesOf(objectId, record) {
         atMs.set(i, Math.max(0, Math.round(at * 1000)));
     }
     if (!atMs.size) return pending;
-    const { reach, anchors } = reachOf(layout, black, atMs);
-    const tiles = [...anchors].map(([index, at_ms]) => ({ index, at_ms }));
+    const tiles = [...atMs].map(([index, at_ms]) => ({ index, at_ms }));
     const toMs = Math.round((durationS > 0 ? durationS : layout.count * layout.interval_seconds) * 1000);
     return {
         status: 'ready',
-        max_distance_ms: reach,
+        // One interval, 5 to 30 s (the contract's most, media/frames-preview.v1.json).
+        max_distance_ms: Math.min(30000, Math.max(5000, Math.ceil(layout.interval_seconds * 1000))),
         sheets: [{
             url: `/v1/timelines/${objectId}/sheets/${sheetName(sp.object)}`, from_ms: 0, to_ms: toMs,
             cols: layout.columns, rows: layout.rows, tile_w: layout.tile_width, tile_h: layout.tile_height, tiles,
