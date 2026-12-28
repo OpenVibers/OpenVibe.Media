@@ -34,7 +34,11 @@
   tile_w, tile_h, tiles [{ index, at_ms }] }], recent }`, `gaps`) from its `sprite` variant, and the sheet at
   `/v1/timelines/<id>/sheets/<name>`, a name that changes with the sheet. Without a sheet yet it answers status
   `pending` (200), so the bar shows the time and no error. A tile the sprite job filled black for missing footage is
-  left out; there the bar shows the nearest picture, at most one interval away (5 to 30 s), as on a live stream.
+  left out, and its interval shows no picture, neither a fake one nor a neighbour's, from its first ms to its last,
+  while every other moment, the ms beside the gap included, keeps its own tile; on a sprite of several sheets too.
+  `max_distance_ms` is one interval, 5 to 30 s (the contract's most), with no tile missing; with one missing it is
+  under half the shortest interval and each tile is listed at both ends of that reach inside its own interval, so its
+  listings cover that interval exactly.
   Access is the watch page's, asked on every read of the index
   and of each sheet: private, Specific people and sandbox items only for their owning app, owner, staff and share list;
   a refusal is the missing id's 404. A sandbox item stays closed whatever its share row says: a public or link share

@@ -148,16 +148,16 @@ const crypto = require('node:crypto');
         const f = r.json.frames;
         assert.equal(f.status, 'ready');
         assert.deepEqual(f.recent, []);
-        assert.equal(f.max_distance_ms, 6000, 'one interval');
+        assert.equal(f.max_distance_ms, 2999, 'with tile 2 missing: under half an interval, so its [12, 18) s is out of reach');
         assert.equal(r.json.ranges, undefined, 'no ranges: the page paints the whole video');
         const sh = f.sheets[0];
         assert.match(sh.url, new RegExp(`^/v1/timelines/${v.objectId}/sheets/[a-f0-9]{16}\\.jpg$`));
         assert.deepEqual([sh.from_ms, sh.to_ms, sh.cols, sh.rows, sh.tile_w, sh.tile_h], [0, 72000, 4, 3, 160, 90]);
-        assert.equal(sh.tiles.length, 11, 'the black (gap) tile is left out');
+        assert.equal(sh.tiles.length, 22, 'the black (gap) tile is left out; the others listed at both ends of the reach');
         assert.ok(!sh.tiles.some((t) => t.index === 2));
-        assert.deepEqual(sh.tiles[0], { index: 0, at_ms: 3000 }, 'tile 0 was taken mid-interval');
-        assert.deepEqual(sh.tiles[1], { index: 1, at_ms: 9000 }, 'every tile at the moment it was taken');
-        assert.deepEqual(sh.tiles[2], { index: 3, at_ms: 21000 });
+        assert.deepEqual(sh.tiles.slice(0, 4), [{ index: 0, at_ms: 2999 }, { index: 0, at_ms: 3000 }, { index: 1, at_ms: 8999 }, { index: 1, at_ms: 9000 }],
+            'each tile beside its interval\'s middle, where it was taken');
+        assert.deepEqual(sh.tiles[4], { index: 3, at_ms: 20999 });
         const s = await get(sheetOf(r));
         assert.equal(s.status, 200);
         assert.deepEqual(s.buf, bytes);
@@ -191,9 +191,9 @@ const crypto = require('node:crypto');
         assert.equal(r.json.frames.status, 'ready');
         const [a, b] = r.json.frames.sheets;
         assert.equal(r.json.frames.sheets.length, 2);
-        assert.deepEqual([a.from_ms, a.to_ms, a.cols, a.rows, a.tiles.length], [0, 40000, 4, 2, 8]);
-        assert.deepEqual([b.from_ms, b.to_ms, b.cols, b.rows, b.tiles.length], [40000, 80000, 4, 2, 7], 'the gap tile is left out');
-        assert.deepEqual(b.tiles[0], { index: 0, at_ms: 42500 }, 'a sheet counts its tiles from its own first');
+        assert.deepEqual([a.from_ms, a.to_ms, a.cols, a.rows, a.tiles.length], [0, 40000, 4, 2, 16]);
+        assert.deepEqual([b.from_ms, b.to_ms, b.cols, b.rows, b.tiles.length], [40000, 80000, 4, 2, 14], 'the gap tile is left out');
+        assert.deepEqual(b.tiles[0], { index: 0, at_ms: 42499 }, 'a sheet counts its tiles from its own first');
         assert.ok(!b.tiles.some((t) => t.index === 1), 'tile 9 is the second sheet\'s tile 1');
         assert.match(b.url, /\.webp$/);
         const sa = await get(new URL(a.url, 'https://x.test').pathname);
@@ -215,25 +215,82 @@ const crypto = require('node:crypto');
         return f ? (f.y / f.h) * f.cols + f.x / f.w : null;
     };
 
-    await check('the player shows every moment its own tile, and in a gap the nearest one within an interval', async () => {
+    // Every ms of a bar: the tile the player shows there, checked against the tile whose interval holds it (null in a
+    // missing one). `intervalMs` whole, so a tile's interval is [i·interval, (i+1)·interval).
+    const everyMs = (frames, { count, intervalMs, black, sheetFirsts = [0], label }) => {
+        const blackSet = new Set(black);
+        const urls = [...new Set(frames.sheets.map((x) => x.url))];
+        let wrong = 0, firstWrong = null;
+        for (let ms = 0; ms < count * intervalMs; ms++) {
+            const tile = Math.floor(ms / intervalMs);
+            const want = blackSet.has(tile) ? null : tile;
+            const f = frameFor(frames, ms, [{ from: 0, to: count * intervalMs }]);
+            // Which tile: its sheet's first tile plus its index on that sheet.
+            const got = f ? sheetFirsts[urls.indexOf(f.url)] + (f.y / f.h) * f.cols + f.x / f.w : null;
+            if (got !== want) { wrong++; if (firstWrong == null) firstWrong = `${ms} ms: ${got}, not ${want}`; }
+        }
+        assert.equal(wrong, 0, `${label}: ${wrong} ms show the wrong picture, first ${firstWrong}`);
+    };
+
+    await check('missing tiles: no picture from a gap\'s first ms to its last, every other ms its own tile, the reach within 30 s', async () => {
         const v = await item('vod');
         await giveSprite(v.objectId);
         const { frames } = (await get(`/v1/timelines/${v.objectId}`)).json;
-        for (let ms = 1; ms < 72000; ms += 250) {
-            const tile = Math.min(11, Math.floor(ms / 6000));
-            // Tile 2, [12, 18) s, was filled black: 9 s stands for its first half, 21 s for its second.
-            assert.equal(pick(frames, ms), tile === 2 ? (ms <= 15000 ? 1 : 3) : tile, `${ms} ms`);
+        // Tile 2, [12, 18) s, was filled black. 98b2ed51 showed the 9 s picture up to 15 s and the 21 s one after.
+        for (const ms of [12000, 12001, 15000, 15001, 17999]) assert.equal(pick(frames, ms), null, `${ms} ms is in the gap`);
+        assert.equal(pick(frames, 11999), 1, 'the last ms before the gap keeps its picture');
+        assert.equal(pick(frames, 18000), 3, 'the gap ends at 18 s: its end is the next tile\'s');
+        everyMs(frames, { count: 12, intervalMs: 6000, black: [2], label: 'one gap' });
+        // A tile alone between two gaps, gaps at both ends and side by side: still exact, no picture that is there lost.
+        for (const black of [[2, 4], [0, 11], [0, 5, 6, 11], [1, 3, 5, 7, 9]]) {
+            const x = await item('vod');
+            await giveSprite(x.objectId, Buffer.from(`a sheet missing ${black}`), { ...LAYOUT, black_tiles: black });
+            const fx = (await get(`/v1/timelines/${x.objectId}`)).json.frames;
+            for (const ms of [0, 6000, 23999, 30000, 54000, 71999]) {
+                if (!black.includes(Math.floor(ms / 6000))) assert.notEqual(pick(fx, ms), null, `missing ${black}: ${ms} ms keeps its picture`);
+            }
+            everyMs(fx, { count: 12, intervalMs: 6000, black, label: `missing ${black}` });
         }
-        // Whatever is missing, a picture that is there is never lost (0, 6 and 54 s went with an earlier rule).
-        const lone = await item('vod');
-        await giveSprite(lone.objectId, Buffer.from('a sheet with a lone tile'), { ...LAYOUT, black_tiles: [2, 4] });
-        const two = (await get(`/v1/timelines/${lone.objectId}`)).json.frames;
-        for (const ms of [0, 6000, 18000, 23999, 30000, 54000, 71999]) assert.notEqual(pick(two, ms), null, `${ms} ms keeps its picture`);
-        // The middle of a wide gap has none: tiles 2 to 6 missing, [12, 42) s.
-        const wide = await item('vod');
-        await giveSprite(wide.objectId, Buffer.from('a sheet with a wide gap'), { ...LAYOUT, black_tiles: [2, 3, 4, 5, 6] });
-        const gap = (await get(`/v1/timelines/${wide.objectId}`)).json.frames;
-        for (const ms of [16000, 27000, 38000]) assert.equal(pick(gap, ms), null, `${ms} ms is in the middle of the gap`);
+    });
+
+    await check('multi-sheet-gap-and-cap: a gap on a later sheet is empty to the ms, and no reach passes the contract\'s 30 s', async () => {
+        // 80 s, 16 tiles 5 s apart, 8 a sheet; tile 9 ([45, 50) s, the second sheet's tile 1) is missing.
+        const v = await item('vod', { duration: 80 });
+        const layout = { count: 16, interval_seconds: 5, columns: 4, rows: 4, tile_width: 160, tile_height: 90, sheet_rows: 2, black_tiles: [9] };
+        const extra = await model.createObject({ app_id: 'live', kind: 'asset', visibility: 'private', lifecycle_status: 'ready', mime_type: 'image/jpeg',
+            size_bytes: 6, owner_subject: 'user:fixture', owner_user_id: 5, metadata: { sprite_sheet: { of: v.objectId, first: 8, count: 8, rows: 2 } } });
+        const extraFile = path.join(tmp, `sheet2-${v.objectId}.jpg`);
+        fs.writeFileSync(extraFile, 'sheet2');
+        await model.upsertLocation(extra, { provider: 'local', key: extraFile, state: 'present', size_bytes: 6 });
+        const firstFile = path.join(tmp, `sheet1-${v.objectId}.jpg`);
+        fs.writeFileSync(firstFile, 'sheet1');
+        const first = await model.createObject({ app_id: 'live', kind: 'asset', visibility: 'private', lifecycle_status: 'ready', mime_type: 'image/jpeg',
+            size_bytes: 6, owner_subject: 'user:fixture', owner_user_id: 5, metadata: { sprite: layout, source_duration_seconds: 80, sprite_sheets: [{ object_id: extra, first: 8, count: 8 }] } });
+        await model.upsertLocation(first, { provider: 'local', key: firstFile, state: 'present', size_bytes: 6 });
+        await model.setVariant(v.objectId, 'sprite', first);
+        const { frames } = (await get(`/v1/timelines/${v.objectId}`)).json;
+        assert.equal(frames.sheets.length, 2);
+        assert.ok(frames.max_distance_ms <= 30000 && frames.max_distance_ms >= 1);
+        for (const ms of [45000, 47500, 49999]) assert.equal(frameFor(frames, ms, [{ from: 0, to: 80000 }]), null, `${ms} ms is in the gap`);
+        const at = (ms) => frameFor(frames, ms, [{ from: 0, to: 80000 }]);
+        assert.deepEqual([at(44999).url, (at(44999).x / 160)], [frames.sheets[1].url, 0], '44.999 s: the second sheet\'s tile 0');
+        assert.deepEqual([at(50000).url, (at(50000).x / 160)], [frames.sheets[1].url, 2], '50 s: the second sheet\'s tile 2');
+        assert.deepEqual([at(39999).url, at(40000).url], [frames.sheets[0].url, frames.sheets[1].url], 'the sheets meet at 40 s');
+        everyMs(frames, { count: 16, intervalMs: 5000, black: [9], sheetFirsts: [0, 8], label: 'two sheets' });
+
+        // 3 h, 240 tiles 45 s apart (the default sheet): never above the contract's 30 000 ms, gap or none.
+        for (const black of [undefined, [100]]) {
+            const long = await item('vod', { duration: 10800 });
+            await giveSprite(long.objectId, Buffer.from(`a three-hour sheet ${black}`), { count: 240, interval_seconds: 45, columns: 10, rows: 24, tile_width: 160, tile_height: 90, black_tiles: black });
+            const fl = (await get(`/v1/timelines/${long.objectId}`)).json.frames;
+            assert.ok(fl.max_distance_ms <= 30000, `3 h, missing ${black}: ${fl.max_distance_ms} ms`);
+            assert.ok(fl.sheets.every((sh) => sh.tiles.length <= 256), 'at most 256 tiles a sheet entry');
+            const p = (ms) => frameFor(fl, ms, [{ from: 0, to: 10800000 }]);
+            if (black) {
+                for (const ms of [4500000, 4522500, 4544999]) assert.equal(p(ms), null, `${ms} ms is in the 3 h gap`);
+                for (const ms of [0, 4499999, 4545000, 10799999]) assert.notEqual(p(ms), null, `${ms} ms keeps its picture`);
+            } else assert.equal(fl.max_distance_ms, 30000);
+        }
     });
 
     await check('a sheet with no missing tile keeps a full interval of reach, never above the contract\'s 30 s', async () => {
