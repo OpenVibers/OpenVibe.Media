@@ -29,8 +29,10 @@
  *                           drill never starts (and this refuses under MEDIA_DRILL anyway)
  *   promote(id, ctx)        add a verified R2 copy: the canonical copy is hashed again (sha256 = content_hash),
  *                           uploaded (or copied from B2), and the R2 copy HEADed for its store-validated
- *                           SHA-256 and size without downloading it again
- *                           before it is recorded present, which makes it the playback source
+ *                           SHA-256 and size without downloading it again (a store that names no SHA-256: its
+ *                           size, and the copy read back to the sha256, as before receipts) before it is
+ *                           recorded present, which makes it the playback source; a copy that does not verify,
+ *                           or that a hold or delete overtook, is removed again (it was never recorded)
  *   demote(id, ctx)         remove the R2 copy, after the canonical copy is confirmed good (hashed again)
  *   candidates({ appId })   what the policy would promote now, and what would refuse it (database only)
  *   report({ appId })       the operator views' part (database only), with the objects over promoteMaxSizeMb
@@ -383,19 +385,29 @@ async function promote(objectId, ctx = {}) {
     try {
         copied = check.source.file ? await vs.uploadFile('r2', key, check.source.file, obj.mime_type || 'application/octet-stream')
             : await vs.copyBetweenProviders('b2', 'r2', key);
+        if (!copied?.providerChecksum) {
+            // The store named no SHA-256 for the copy: its size and the bytes read back, as before receipts.
+            const head = await vs.headObject('r2', key);
+            if (!head || head.size !== size) throw new Error(`the R2 copy is ${head ? `${head.size} bytes` : 'missing'}, not ${size} bytes`);
+            const read = await vs.sha256Object('r2', key);
+            if (!read || read.sha256 !== obj.content_hash) throw new Error('the R2 copy read back does not match the sha256 on record');
+            copied = { size, sha256: read.sha256, providerChecksum: null };
+        }
         if (copied.size !== size) throw new Error(`the R2 copy is ${copied.size} bytes, not ${size} bytes`);
         if (copied.sha256 !== obj.content_hash) throw new Error('the R2 copy does not match the sha256 on record');
     } catch (err) {
         if (require('../placement/b2-reads').isDeferred(err)) return { ok: false, outcome: 'refused', deferred: true, retry_at: err.retryAt };
+        await vs.deleteObject('r2', key).catch(() => {});      // never leave an unrecorded or unverified copy behind
         return await log('failed', `${why}; the copy to R2 did not verify`, { error: err.message });
     }
 
-    // A hold placed (or a delete made) while the bytes were copied wins: leave the
-    // unrecorded copy in place for inspection instead of deleting bytes on an uncertain check.
+    // A hold placed (or a delete made) while the bytes were copied wins: the new copy was never recorded, so
+    // removing it moves nothing anyone could see.
     const now = await model().getObject(obj.id);
     if (!now || await model().isHeld(obj.id) || now.lifecycle_status !== 'ready') {
+        await vs.deleteObject('r2', key).catch(() => {});
         const heldNow = !!now && now.lifecycle_status === 'ready';
-        return await log('refused', `${why}; refused: the object was ${!now ? 'removed' : now.lifecycle_status !== 'ready' ? now.lifecycle_status : 'put under a hold'} during the copy`,
+        return await log('refused', `${why}; refused: the object was ${!now ? 'removed' : now.lifecycle_status !== 'ready' ? now.lifecycle_status : 'put under a hold'} during the copy (the copy was removed)`,
             heldNow ? { error: 'held', held: true } : { error: 'changed during the copy' });
     }
     await db.getDb().tx(async () => {

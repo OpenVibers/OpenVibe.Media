@@ -184,35 +184,34 @@ async function verifyObject(obj, opts) {
             try {
                 const out = await upload(loc.provider, loc.key, goodLocal.key, obj.mime_type, loc);
                 if (out === undefined) { reuploads.push({ provider: loc.provider, key: loc.key, ok: false, error: 'provider not configured' }); continue; }
-                if (!out?.providerChecksum) {
-                    reuploads.push({ provider: loc.provider, key: loc.key, ok: false, error: `${loc.provider.toUpperCase()} upload has no store-validated SHA-256` });
-                    continue;
-                }
+                // A store that confirms no SHA-256 (B2 through a plain S3 endpoint, an R2 HEAD naming none) gives no
+                // receipt: the copy is checked by its size, as before receipts, and records none.
+                const receipt = out?.providerChecksum || null;
                 // The receipt must be the verified local bytes: the file can change between the check
                 // and the upload, and the storage engine hashes what it sent, not what was verified.
-                const size = Number(out?.size);
+                const size = out?.size != null ? Number(out.size) : receipt ? NaN : fs.statSync(goodLocal.key).size;
                 const wantSum = goodLocalSum || obj.content_hash || null;
                 if (!Number.isFinite(size)) {
                     reuploads.push({ provider: loc.provider, key: loc.key, ok: false, error: 'the upload reported no size' });
                     continue;
                 }
-                if (loc.provider === 'r2' && wantSum && !out.sha256) {
+                if (receipt && loc.provider === 'r2' && wantSum && !out.sha256) {
                     reuploads.push({ provider: loc.provider, key: loc.key, ok: false, error: 'R2 upload has no SHA-256 of the bytes sent' });
                     continue;
                 }
-                if (size !== goodLocalSize || (wantSum && out.sha256 && out.sha256 !== wantSum)) {
+                if (size !== goodLocalSize || (wantSum && out?.sha256 && out.sha256 !== wantSum)) {
                     // Other bytes are now at the key: record them as such so no later size-only HEAD counts them good.
                     await writeState(loc, 'corrupt', size);
-                    if (out.sha256) await db.run('UPDATE media_locations SET checksum = ? WHERE id = ? AND key = ? AND bucket IS NOT DISTINCT FROM ?', [out.sha256, loc.id, loc.key, loc.bucket ?? null]);
+                    if (out?.sha256) await db.run('UPDATE media_locations SET checksum = ? WHERE id = ? AND key = ? AND bucket IS NOT DISTINCT FROM ?', [out.sha256, loc.id, loc.key, loc.bucket ?? null]);
                     r.state = 'corrupt'; r.size_bytes = size; r.note = 'the re-upload sent other bytes than the verified local copy';
                     reuploads.push({ provider: loc.provider, key: loc.key, ok: false,
-                        error: `the re-upload receipt (${size} bytes${out.sha256 ? `, sha256 ${out.sha256 === wantSum ? 'equal' : 'different'}` : ''}) is not the verified local copy (${goodLocalSize} bytes)` });
+                        error: `the re-upload receipt (${size} bytes${out?.sha256 ? `, sha256 ${out.sha256 === wantSum ? 'equal' : 'different'}` : ''}) is not the verified local copy (${goodLocalSize} bytes)` });
                     continue;
                 }
                 await writeState(loc, 'present', size);
                 // The copy now holds the local bytes: record their checksum (or none when unknown), never the old one.
                 await db.run('UPDATE media_locations SET checksum = ?, provider_checksum = ?, provider_etag = NULL WHERE id = ? AND key = ? AND bucket IS NOT DISTINCT FROM ?',
-                    [goodLocalSum, out?.providerChecksum || null, loc.id, loc.key, loc.bucket ?? null]);
+                    [goodLocalSum, receipt, loc.id, loc.key, loc.bucket ?? null]);
                 r.state = 'present'; r.size_bytes = size; r.note = `re-uploaded from ${goodLocal.key}`;
                 reuploads.push({ provider: loc.provider, key: loc.key, ok: true, size_bytes: size, from: goodLocal.key });
             } catch (err) {

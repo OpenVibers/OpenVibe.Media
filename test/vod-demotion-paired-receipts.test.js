@@ -156,6 +156,74 @@ const path = require('path');
             [['b2', older, null], ['r2', single, older]], 'the R2 receipt carries the B2 bytes it was checked against');
     });
 
+    // missing-current-evidence-gate: the pure admission gate on HEADs and recorded receipts. A receipt on record whose
+    // HEAD names no SHA-256 now is missing evidence, not a copy stored before receipts: no. Only a copy with no
+    // receipt recorded and none on its HEAD keeps the size check from before receipts.
+    await check('missing-current-evidence-gate', async () => {
+        const A = hex('A'), B = hex('B');
+        const C = composite('C');
+        const legacy = (n) => ({ size: n, metadataSha256: null, checksumSha256: null });
+        const cases = [
+            // [name, r2Head, b2Head, recorded, expected]
+            ['recorded B2 receipt A, B2 metadata unknown, R2 composite C bound to B',
+                { size: 12, checksumSha256: C }, { size: 12, metadataSha256: null }, { b2: A, r2: C, r2Sha: B }, false],
+            ['recorded B2 receipt, B2 metadata unknown, R2 bound to it',
+                { size: 12, checksumSha256: C }, { size: 12, metadataSha256: null }, { b2: A, r2: C, r2Sha: A }, false],
+            ['recorded B2 receipt, B2 metadata unknown, legacy R2',
+                legacy(12), { size: 12, metadataSha256: null }, { b2: A }, false],
+            ['recorded R2 receipt, R2 HEAD names no SHA-256',
+                { size: 12, checksumSha256: null }, { size: 12, metadataSha256: null }, { r2: C, r2Sha: A }, false],
+            ['matching pair', { size: 12, checksumSha256: C }, { size: 12, metadataSha256: A }, { b2: A, r2: C, r2Sha: A }, true],
+            ['independent receipts', { size: 12, checksumSha256: C }, { size: 12, metadataSha256: A }, { b2: A, r2: C, r2Sha: B }, false],
+            ['unbound R2 receipt', { size: 12, checksumSha256: C }, { size: 12, metadataSha256: A }, { b2: A, r2: C, r2Sha: null }, false],
+            ['receiptless legacy, equal size', legacy(12), legacy(12), {}, true],
+            ['receiptless legacy, different size', legacy(12), legacy(13), {}, false],
+        ];
+        const wrong = cases.filter(([, r2, b2, rec, want]) => storage.r2MatchesB2(r2, b2, rec) !== want).map(([n]) => n);
+        assert.deepStrictEqual(wrong, [], 'every case answers as expected');
+    });
+
+    // missing-b2-metadata-refuses-demotion: the review's input. B2's receipt A is recorded, but B2's HEAD names no
+    // SHA-256 now; R2 holds a composite C recorded for bytes B. Nothing proves B2 holds R2's bytes: the R2 copy stays.
+    await check('missing-b2-metadata-refuses-demotion', async () => {
+        const key = await addVod(5, 'r2');
+        const r2Receipt = composite('newer');
+        buckets['b2-bucket'].set(key, { size });
+        buckets['r2-bucket'].set(key, { size, checksum: r2Receipt });
+        await record(5, 'b2', { provider_checksum: older });
+        await record(5, 'r2', { provider_checksum: r2Receipt, checksum: newer });
+        deletes.length = 0;
+        const res = await storage.demoteFromR2(5, { trigger: 'admin', reason: 'test: missing B2 metadata' });
+        assert.strictEqual(res.ok, false, JSON.stringify(res));
+        assert.deepStrictEqual(deletes, [], 'no DELETE was sent');
+        assert.ok(buckets['r2-bucket'].has(key), 'the R2 copy stays');
+        assert.strictEqual(await providerOf(5), 'r2', 'the row still plays from R2');
+    });
+
+    // missing-b2-metadata-refuses-promotion (the twin path): the same copies, no local file. A promotion neither copies
+    // B2's unknown bytes over R2 (the store answers only HEAD and DELETE: a GET or PUT is recorded as unexpected) nor
+    // clears B2's receipt, which would make a later demotion take B2 for a copy stored before receipts.
+    await check('missing-b2-metadata-refuses-promotion', async () => {
+        const key = await addVod(6, 'r2');
+        const r2Receipt = composite('newer');
+        buckets['b2-bucket'].set(key, { size });
+        buckets['r2-bucket'].set(key, { size, checksum: r2Receipt });
+        await record(6, 'b2', { provider_checksum: older });
+        await record(6, 'r2', { provider_checksum: r2Receipt, checksum: newer });
+        deletes.length = 0;
+        const seen = unexpected.length;
+        const res = await storage.promoteToR2(6, { trigger: 'admin', reason: 'test: missing B2 metadata' });
+        assert.strictEqual(res.ok, false, JSON.stringify(res));
+        assert.deepStrictEqual(unexpected.slice(seen), [], 'nothing was read from B2 or written to R2');
+        assert.deepStrictEqual(deletes, []);
+        const b2 = await db.get(`SELECT provider_checksum FROM media_locations WHERE provider = 'b2'
+                AND object_id = (SELECT object_id FROM vods WHERE id = 6)`);
+        assert.strictEqual(b2.provider_checksum, older, 'the B2 receipt stays on record');
+        const demoted = await storage.demoteFromR2(6, { trigger: 'admin', reason: 'test: after the refused promotion' });
+        assert.strictEqual(demoted.ok, false, JSON.stringify(demoted));
+        assert.ok(buckets['r2-bucket'].has(key), 'the R2 copy stays');
+    });
+
     s3.close();
     assert.deepStrictEqual(unexpected, [], 'only HEAD and DELETE reached the store');
     assert.deepStrictEqual(failed, [], `failed: ${failed.join(', ')}`);

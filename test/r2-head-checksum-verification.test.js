@@ -55,12 +55,17 @@ const path = require('path');
     const nextCheck = await job.verifyObject(repairObject, { ...opts, hashMaxBytes: 1024,
         head: async () => ({ size: bytes.length, checksumSha256: 'repaired-checksum' }) });
     assert.deepStrictEqual(nextCheck.good_providers, ['local', 'r2']);
-    await db.run("UPDATE media_locations SET state = 'missing', provider_checksum = NULL WHERE object_id = ? AND provider = 'r2'", [repairId]);
+    // A store that confirms no SHA-256 (no receipt): the restored copy is checked by its size, as before receipts, and
+    // records no receipt (the earlier one named other bytes), so later checks of it are by size too.
+    await db.run("UPDATE media_locations SET state = 'missing' WHERE object_id = ? AND provider = 'r2'", [repairId]);
     const unproved = await job.verifyObject(repairObject, { ...opts, head: async () => null,
         budget: { left: 1 }, hashMaxBytes: 1024, upload: async () => ({ size: bytes.length }) });
-    assert.strictEqual(unproved.reuploads[0].ok, false);
-    assert.match(unproved.reuploads[0].error, /no store-validated SHA-256/);
-    assert.strictEqual((await db.get("SELECT state FROM media_locations WHERE object_id = ? AND provider = 'r2'", [repairId])).state, 'missing');
+    assert.strictEqual(unproved.reuploads[0].ok, true, 'a missing copy is restored by size where the store names no SHA-256');
+    const unprovedRow = await db.get("SELECT state, provider_checksum FROM media_locations WHERE object_id = ? AND provider = 'r2'", [repairId]);
+    assert.deepStrictEqual([unprovedRow.state, unprovedRow.provider_checksum], ['present', null], 'present, and the older receipt is cleared');
+    const shortCopy = await job.verifyObject(repairObject, { ...opts, head: async () => null,
+        budget: { left: 1 }, hashMaxBytes: 1024, upload: async () => ({ size: bytes.length - 1 }) });
+    assert.strictEqual(shortCopy.reuploads[0].ok, false, 'without a receipt the size still has to be the verified local copy\'s');
 
     // Each named case runs on its own so one failing does not hide the next.
     const failed = [];
