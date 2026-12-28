@@ -24,6 +24,7 @@ const path = require('path');
 const db = require('../db/database');
 const config = require('../config');
 const { JobError } = require('./queue');
+const { latestAttempts } = require('./attempts');
 const previews = require('../thumbnails/preview-service');
 const events = require('../events');
 
@@ -261,12 +262,6 @@ function dbTimeMs(value) {
     return Number.isFinite(ms) ? ms : NaN;
 }
 
-async function lastAttempt(appId, kind, id) {
-    return await db.get(`SELECT status, error_code, created_at FROM media_jobs
-        WHERE app_id = ? AND job_type = ? AND params::jsonb ->> 'kind' = ? AND params::jsonb ->> 'id' = ?
-        ORDER BY created_at DESC, id DESC LIMIT 1`, [appId, TYPE, kind, String(id)]);
-}
-
 function dueAt(last) {
     if (!last) return 0;
     if (last.status === 'queued' || last.status === 'running') return Infinity;
@@ -292,18 +287,26 @@ async function sweepKind(appId, kind, { now, batch, minAgeMs }) {
           AND COALESCE(duration_seconds, 0) >= 2
           AND id < ?
         ORDER BY id DESC LIMIT ?`, [appId, cursor || '9223372036854775807', CANDIDATE_WINDOW]);
+    const wanted = (row) => {
+        if (row.preview_url) return false;
+        // A clip with neither a file nor a VOD has nothing to preview (a failed cut).
+        if (kind === 'clip' && !row.file_path && row.vod_id == null) return false;
+        const created = dbTimeMs(row.created_at);
+        return !(Number.isFinite(created) && now - created < minAgeMs);   // finalize/cut may still queue it
+    };
+    // Every candidate's last attempt in one read (it was one read per item, every sweep: server/jobs/attempts.js).
+    const lasts = await latestAttempts(appId, TYPE, kind, rows.filter(wanted).map((row) => row.id));
     let missing = 0, queued = 0, examined = 0, lastId = 0;
     for (const row of rows) {
         examined++;
         lastId = Number(row.id);
-        if (row.preview_url) continue;
-        // A clip with neither a file nor a VOD has nothing to preview (a failed cut).
-        if (kind === 'clip' && !row.file_path && row.vod_id == null) continue;
-        const created = dbTimeMs(row.created_at);
-        if (Number.isFinite(created) && now - created < minAgeMs) continue;   // finalize/cut may still queue it
+        if (!wanted(row)) continue;
         missing++;
-        if (now < dueAt(await lastAttempt(appId, kind, row.id))) continue;
+        if (now < dueAt(lasts.get(String(row.id)) || null)) continue;
         try {
+            // Asked again right before the write: the list above was read at the start of the window, and a job of this
+            // item may have ended since (one item, one index entry; only for items the list calls due).
+            if (now < dueAt((await latestAttempts(appId, TYPE, kind, [row.id])).get(String(row.id)) || null)) continue;
             const out = await require('./queue').enqueue({ appId, type: TYPE, params: { kind, id: row.id }, dedupeActive: true, createdBy: 'system:preview-backfill' });
             if (out && out.created && queued < batch) queued++;
             if (queued >= batch) break;

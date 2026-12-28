@@ -1,8 +1,8 @@
 'use strict';
 /**
  * The completed-media storyboard source for timeline snapshots (08:26, contract-fixed 08:48):
- * a recording's `sprite` variant (the object.sprite job: one JPEG sheet, its layout in
- * metadata) becomes the WebVTT storyboard the snapshot advertises as `thumbnails` and the
+ * a recording's `sprite` variant (the object.sprite job: one sheet, its layout in
+ * metadata; a sprite of several sheets has no VTT and rides the frames index) becomes the WebVTT storyboard the snapshot advertises as `thumbnails` and the
  * watch bar paints -- inside the pinned contract (Contracts media/timeline.v1.json):
  * an https `vtt_url` and a nominal interval of 5-10 s, with cues at actual frame times.
  *
@@ -29,6 +29,8 @@ function layoutOf(variantObject) {
     if (!Object.values(out).every((v) => v != null)) return null;
     out.black_tiles = Array.isArray(layout.black_tiles)
         ? layout.black_tiles.filter((n) => Number.isInteger(n) && n >= 0) : [];
+    // Several sheets (object.sprite since 12-28): sheet_rows rows a sheet. An older layout is one sheet.
+    if (Number.isInteger(layout.sheet_rows) && layout.sheet_rows > 0 && layout.sheet_rows < out.rows) out.sheet_rows = layout.sheet_rows;
     return out;
 }
 
@@ -37,9 +39,34 @@ async function spriteOf(objectId) {
     const variant = await model.getVariant(objectId, 'sprite').catch(() => null);
     if (!variant || !variant.derived_object_id) return null;
     const obj = await model.getObject(variant.derived_object_id).catch(() => null);
-    if (!obj || obj.lifecycle_status === 'deleted') return null;
+    // The picture itself can be put under review (server/objects/review.js) while its recording stays clear.
+    if (!obj || obj.lifecycle_status === 'deleted' || !require('./access').safe(obj)) return null;
     const layout = layoutOf(obj);
     return layout ? { layout, object: obj } : null;
+}
+
+/**
+ * Every sheet of the object's sprite, in order: [{ object, first, count, rows }], or null when it has none or one of its
+ * sheets is gone (a half set is never shown). An older single-sheet sprite is one entry.
+ */
+async function sheetsOf(objectId) {
+    const sp = await spriteOf(objectId);
+    if (!sp) return null;
+    const { sheetsOf: split } = require('../jobs/previews');
+    const parts = split(sp.layout);
+    const named = model.parseJson(sp.object.metadata, {}).sprite_sheets;
+    const more = Array.isArray(named) ? named : [];
+    const out = [];
+    for (let k = 0; k < parts.length; k++) {
+        let object = sp.object;
+        if (k > 0) {
+            const ref = more.find((x) => x && Number(x.first) === parts[k].first);
+            object = ref && await model.getObject(String(ref.object_id)).catch(() => null);
+            if (!object || object.lifecycle_status === 'deleted' || !require('./access').safe(object)) return null;
+        }
+        out.push({ object, ...parts[k] });
+    }
+    return { layout: sp.layout, object: sp.object, sheets: out };
 }
 
 /** The tiles the sprite job filled black (gaps), as a set. */
@@ -73,6 +100,8 @@ function planOf(layout) {
     const base = Number(layout && layout.interval_seconds);
     const count = Number(layout && layout.count);
     if (!(base > 0) || !Number.isInteger(count) || count < 1) return null;
+    // The VTT names one sheet (sprite.jpg): a sprite of several sheets rides the frames index instead (sprite-frames.js).
+    if (layout.sheet_rows) return null;
     for (let k = 1; k <= count; k++) {
         const eff = Math.round(base * k * 1000) / 1000;
         if (eff > 10) break;
@@ -121,8 +150,13 @@ function vttFor(objectId, layout, plan) {
  */
 async function openSheet(objectId) {
     const sp = await spriteOf(objectId).catch(() => null);
-    if (!sp) return null;
-    const loc = (await model.listLocations(sp.object.id).catch(() => []))
+    return sp ? openSheetObject(sp.object) : null;
+}
+
+/** The same check for one sheet's own object (a sprite of several sheets). */
+async function openSheetObject(sheet) {
+    if (!sheet) return null;
+    const loc = (await model.listLocations(sheet.id).catch(() => []))
         .find((l) => l.provider === 'local' && l.state === 'present');
     if (!loc || !loc.key) return null;
     let handle = null;
@@ -169,7 +203,25 @@ async function spritePreview(object, publicUrl) {
 
 /** The sheet's bytes from its local copy, or null when no usable local copy stands. */
 async function spriteBytes(objectId) {
-    const opened = await openSheet(objectId);
+    return readOpened(await openSheet(objectId));
+}
+
+/** Can every sheet be read? (A sprite whose second sheet is unreadable is not advertised.) */
+async function sheetsReadable(sheets) {
+    for (const s of sheets) {
+        const opened = await openSheetObject(s.object);
+        if (!opened) return false;
+        await opened.handle.close().catch(() => {});
+    }
+    return true;
+}
+
+/** One sheet object's bytes, or null. */
+async function sheetBytes(sheet) {
+    return readOpened(await openSheetObject(sheet));
+}
+
+async function readOpened(opened) {
     if (!opened) return null;
     try {
         // Bounded by the size from the same check: a file that shrinks mid-read answers
@@ -188,4 +240,4 @@ async function spriteBytes(objectId) {
     finally { await opened.handle.close().catch(() => {}); }
 }
 
-module.exports = { spritePreview, spriteOf, vttFor, spriteBytes, layoutOf, planOf, spriteReadable, populatedPhase };
+module.exports = { spritePreview, spriteOf, sheetsOf, vttFor, spriteBytes, sheetBytes, sheetsReadable, layoutOf, planOf, spriteReadable, populatedPhase };

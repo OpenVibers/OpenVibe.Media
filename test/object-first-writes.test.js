@@ -65,6 +65,7 @@ const sharp = require('sharp');
     app.use('/api/v1/:app/clips', require('../server/vod/clips-routes'));
     app.use('/api/v1/:app/files', require('../server/files/routes'));
     app.use('/api/v1/:app/thumbnails', require('../server/thumbnails/routes'));
+    app.use('/o', require('../server/objects/routes').publicRouter);
     const server = http.createServer(app);
 
     (async () => {
@@ -128,7 +129,14 @@ const sharp = require('sharp');
         const thumbObj = await model.getObjectByLegacyRef(`legacy:live:thumbnail:${thumbName}`);
         assert.ok(thumbObj, 'the thumbnail object is written with the row');
         assert.strictEqual((await model.getVariant(obj.id, 'thumbnail')).derived_object_id, thumbObj.id);
-        assert.deepStrictEqual([thumbObj.visibility, thumbObj.size_bytes], ['unlisted', png.length], 'a private VOD\'s thumbnail is unlisted');
+        assert.deepStrictEqual([thumbObj.visibility, thumbObj.size_bytes], ['private', png.length], 'a private VOD\'s thumbnail is private');
+        // /o/<id> asks the picture what it asks the VOD: nothing without a signature, the bytes with the owner's signed URL.
+        const origin = `http://127.0.0.1:${server.address().port}`;
+        assert.strictEqual((await fetch(`${origin}/o/${thumbObj.id}`)).status, 404, 'a private VOD\'s thumbnail object is not served unsigned');
+        const signedThumb = require('../server/objects/signing').signedDownloadUrl(thumbObj.id).url.replace('https://media.test', origin);
+        const got = await fetch(signedThumb);
+        assert.strictEqual(got.status, 200, 'the signed URL /download hands the owner still serves it');
+        assert.strictEqual(Buffer.from(await got.arrayBuffer()).length, png.length);
 
         await db.updateVodHealth(vodId, { status: 'corrupt', issues: ['test'], quarantine: true });
         assert.strictEqual((await linked('vods', 'id', vodId, 'health')).obj.lifecycle_status, 'failed');

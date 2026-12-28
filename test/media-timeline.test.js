@@ -178,7 +178,7 @@ const { spawn, spawnSync } = require('child_process');
         // lays it out, exactly as the seek path would, and the samples past the rows become black tiles ──
         const shorty = await model.createObject({ app_id: 'live', owner_user_id: 5, visibility: 'private', lifecycle_status: 'ready', kind: 'file', mime_type: 'video/mp4', size_bytes: 1, metadata: { duration_seconds: 7 } });
         await timeline.replace(shorty, 'source', rows.slice(0, 2));   // init + one 3 s segment: the timeline ends at 3 s
-        const st = await runJob(shorty, {}, 'object.sprite');
+        const st = await runJob(shorty, { frames: 100 }, 'object.sprite');
         assert.strictEqual(st.status, 'succeeded', JSON.stringify(st.error));
         // The tiles past the 3 s timeline have no footage, so the sheet fills them black and records which ones
         // are black (the storyboard leaves those cues empty rather than showing a fake preview of the gap).
@@ -349,12 +349,13 @@ const { spawn, spawnSync } = require('child_process');
             const r = spawnSync('ffmpeg', ['-v', 'error', '-i', file, '-frames:v', '1', '-vf', 'scale=1:1,format=gray', '-f', 'rawvideo', '-'], { encoding: null, maxBuffer: 1 << 20 });
             return r.stdout && r.stdout.length ? r.stdout[r.stdout.length - 1] : -1;
         };
-        const sr = await runJob(pub, {}, 'object.sprite');
+        const sr = await runJob(pub, { frames: 100 }, 'object.sprite');
         assert.strictEqual(sr.status, 'succeeded', JSON.stringify(sr.error));
         assert.deepStrictEqual(sr.result.sprite, spriteLayout(7, { frames: 100, columns: 10, tile_width: 160 }), 'the timeline sheet keeps the seek layout');
         assert.deepStrictEqual([sr.result.sprite.count, sr.result.sprite.interval_seconds, sr.result.sprite.columns], [3, 2.333, 3]);
         const so = await model.getObject(sr.result.object_id);
-        assert.deepStrictEqual([so.kind, so.mime_type, so.visibility], ['asset', 'image/jpeg', 'private']);
+        assert.deepStrictEqual([so.kind, so.visibility], ['asset', 'private']);
+        assert.ok(['image/jpeg', 'image/webp'].includes(so.mime_type), `the smaller of a JPEG and a WebP: ${so.mime_type}`);
         assert.strictEqual(size((await model.listLocations(so.id))[0].key), '480,90', 'the image is the layout: 3 × 160 by 1 × 90');
         assert.deepStrictEqual(model.parseJson(so.metadata, {}).sprite, sr.result.sprite, 'the layout is in the metadata');
         assert.strictEqual((await model.getVariant(pub, 'sprite')).derived_object_id, so.id);

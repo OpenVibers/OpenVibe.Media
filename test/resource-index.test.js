@@ -33,6 +33,10 @@ process.env.MEDIA_PUBLIC_URL = 'https://media.test';
     const app = express();
     app.use(express.json());
     app.use('/api/v1/resources', resourceIndex.router({ guard: guard('media.resource.read'), db }));
+    // The same index over a db that counts the rows each list query hands back.
+    const rowsRead = [];
+    const countingDb = { ...db, all: async (sql, params) => { const rows = await db.all(sql, params); rowsRead.push(rows.length); return rows; } };
+    app.use('/api/v1/counted-resources', resourceIndex.router({ guard: guard('media.resource.read'), db: countingDb }));
     const server = http.createServer(app);
 
     // ── Fixtures: two developer projects (A production + sandbox, B) and the first-party tenant `live` ──
@@ -159,6 +163,20 @@ process.env.MEDIA_PUBLIC_URL = 'https://media.test';
                 if (++pages > 50) assert.fail('the cursor chain never ended');
             }
             assert.deepStrictEqual(seen, idOrder, 'no duplicates, none skipped, order preserved');
+
+            // ── A page reads its own rows and one more, never the whole table ──
+            const counted = [];
+            let countedCursor = null;
+            rowsRead.length = 0;
+            for (let i = 0; i < 10; i++) {
+                const y = await get(`/api/v1/counted-resources?limit=2${countedCursor ? `&cursor=${encodeURIComponent(countedCursor)}` : ''}`, authHeaders);
+                assert.strictEqual(y.status, 200);
+                counted.push(...y.body.resources.map((r) => r.id));
+                if (y.body.next_cursor === null) break;
+                countedCursor = y.body.next_cursor;
+            }
+            assert.deepStrictEqual(counted, idOrder, 'the counted index pages the same objects in the same order');
+            assert.deepStrictEqual(rowsRead, [3, 3, 2], 'each page of two reads at most three rows, from its cursor on');
 
             // ── GET /:ovrn: found, and every miss 404s ──
             const one = await get(`/api/v1/resources/${encodeURIComponent(ovrnOf(prjA, objA1))}`, authHeaders);
