@@ -7,9 +7,14 @@
  *
  *   remember(ids)   before anything is deleted: the ids are written down in media_attachment_purges (a failure throws,
  *                   so the caller deletes nothing and tries again).
- *   send(ids)       after: the prefix <host>/a/<id>/ of each is purged at Cloudflare; a confirmed one is crossed off,
- *                   a failed one is sent again by sweepPurges() with backoff (1 min, doubling, at most 6 h) until
- *                   Cloudflare confirms or the year's max-age has run out at the edge.
+ *   send(ids)       after: the prefix <host>/a/<id>/ of each is purged at Cloudflare; a failed one is sent again by
+ *                   sweepPurges() with backoff (1 min, doubling, at most 6 h) until Cloudflare confirms or the year's
+ *                   max-age has run out at the edge.
+ *
+ * A response that was already being read when the folder went still finishes (the open file outlives its removal)
+ * and Cloudflare may store it after the first purge. So an id is crossed off only once Cloudflare has confirmed a
+ * purge sent at least SETTLE_MS after it was written down: a confirmed purge before that is sent once more, by the
+ * sweep, when the hour is up.
  *
  * Off (nothing written, nothing sent) while MEDIA_CLOUDFLARE_PURGE_TOKEN and MEDIA_CLOUDFLARE_ZONE_ID are unset, the same
  * switch server/thumbnails/private-pictures.js uses.
@@ -24,6 +29,8 @@ const configured = () => !!(config.cloudflare && config.cloudflare.purgeToken &&
 const EDGE_MAX_AGE_MS = 366 * 24 * 3600 * 1000;
 const BATCH = 30;
 const RETRY_MAX_MS = 6 * 3600 * 1000;
+// Longer than any response of a file of at most 300 MB that was already running when the attachment went.
+const SETTLE_MS = 3600 * 1000;
 
 async function remember(ids, nowMs = Date.now()) {
     if (!ids.length || !configured()) return;
@@ -49,16 +56,20 @@ async function purge(ids, fetchImpl) {
 /** Send the purge of these ids now. Never throws: a failure stays written down for the sweep. */
 async function send(ids, { fetchImpl = globalThis.fetch, now = Date.now } = {}) {
     if (!ids.length || !configured()) return { ok: null };
+    const sentMs = now();
     try {
         await purge(ids, fetchImpl);
-        await db.run('DELETE FROM media_attachment_purges WHERE attachment_id = ANY(?)', [ids])
+        // Crossed off when this purge went out after the settle time; one sent sooner is sent again when it is up.
+        await db.run('DELETE FROM media_attachment_purges WHERE attachment_id = ANY(?) AND created_ms <= ?', [ids, sentMs - SETTLE_MS])
             .catch((err) => console.warn(`[Attachments] purge done, not crossed off (${err.message})`));
+        await db.run('UPDATE media_attachment_purges SET next_ms = created_ms + ? WHERE attachment_id = ANY(?) AND created_ms > ?', [SETTLE_MS, ids, sentMs - SETTLE_MS])
+            .catch((err) => console.warn(`[Attachments] purge done, second purge not scheduled (${err.message})`));
         return { ok: true };
     } catch (err) {
         console.warn(`[Attachments] Cloudflare purge failed (${err.message}); ${ids.length} attachment address(es) are sent again`);
         await db.run(`UPDATE media_attachment_purges SET attempts = attempts + 1, last_error = ?,
                 next_ms = (? + LEAST(?, 60000 * POWER(2, LEAST(attempts, 20))))::bigint WHERE attachment_id = ANY(?)`,
-        [String(err.message).slice(0, 300), now(), RETRY_MAX_MS, ids]).catch((e) => console.warn(`[Attachments] purge retry not scheduled (${e.message})`));
+        [String(err.message).slice(0, 300), sentMs, RETRY_MAX_MS, ids]).catch((e) => console.warn(`[Attachments] purge retry not scheduled (${e.message})`));
         return { ok: false };
     }
 }
@@ -80,4 +91,4 @@ async function sweepPurges({ fetchImpl = globalThis.fetch, now = Date.now } = {}
     return out;
 }
 
-module.exports = { remember, send, sweepPurges };
+module.exports = { remember, send, sweepPurges, SETTLE_MS };

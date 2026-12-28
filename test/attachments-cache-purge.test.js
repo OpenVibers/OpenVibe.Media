@@ -1,7 +1,9 @@
 'use strict';
 // A composer attachment that is deleted, expires or goes with an erased account leaves Cloudflare's cache too: its
 // /a/<id>/ prefix is purged (server/attachments/purges.js), written down before anything goes so a purge that fails
-// is sent again by the sweep with backoff, until Cloudflare confirms or the year's max-age has run out.
+// is sent again by the sweep with backoff, until Cloudflare confirms or the year's max-age has run out. A response
+// already being read when the folder went still finishes and Cloudflare can store it after the first purge, so the
+// id is crossed off only after a confirmed purge sent an hour after it went.
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -64,6 +66,12 @@ const { ids } = require('openvibe-contracts');
     const del = (id) => fetch(`${base}/api/v1/attachments/${id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
     const prefix = (id) => `media.test/a/${id}/`;
     const waiting = async () => (await db.all('SELECT attachment_id, attempts FROM media_attachment_purges ORDER BY attachment_id'));
+    // The sweep an hour and a minute on: the second purge of what went, after which nothing waits.
+    const settle = async (ids) => {
+        assert.deepStrictEqual(await purges.sweepPurges({ now: () => Date.now() + 61 * 60 * 1000 }), { sent: ids.length, failed: 0, expired: 0 });
+        assert.deepStrictEqual(sent.pop().prefixes.slice().sort(), ids.map(prefix).sort(), 'purged once more when the hour is up');
+        assert.deepStrictEqual(await waiting(), [], 'crossed off after the purge an hour on');
+    };
 
     try {
         // Deleted by its owner: purged at once.
@@ -71,7 +79,12 @@ const { ids } = require('openvibe-contracts');
         assert.strictEqual((await del(a)).status, 204);
         await lastSend;
         assert.deepStrictEqual(sent.pop(), { prefixes: [prefix(a)] }, 'the deleted attachment\'s addresses are purged');
-        assert.deepStrictEqual(await waiting(), [], 'a confirmed purge is crossed off');
+        assert.deepStrictEqual(await waiting(), [{ attachment_id: a, attempts: 0 }],
+            'a purge confirmed right away is not crossed off: a response still running can be stored again after it');
+        assert.deepStrictEqual(await purges.sweepPurges({ now: () => Date.now() + 30 * 60 * 1000 }), { sent: 0, failed: 0, expired: 0 },
+            'not sent again before the hour is up');
+        assert.strictEqual(sent.length, 0);
+        await settle([a]);
 
         // Cloudflare fails: written down, sent again by the sweep once it is due.
         const b = await upload();
@@ -84,7 +97,8 @@ const { ids } = require('openvibe-contracts');
         assert.deepStrictEqual(await purges.sweepPurges(), { sent: 0, failed: 0, expired: 0 }, 'not before its backoff');
         assert.deepStrictEqual(await purges.sweepPurges({ now: () => Date.now() + 5 * 60 * 1000 }), { sent: 1, failed: 0, expired: 0 });
         assert.deepStrictEqual(sent.pop(), { prefixes: [prefix(b)] });
-        assert.deepStrictEqual(await waiting(), []);
+        assert.deepStrictEqual(await waiting(), [{ attachment_id: b, attempts: 1 }], 'confirmed five minutes on: still sent once more');
+        await settle([b]);
 
         // Not written down: nothing is deleted, the person can try again.
         const c = await upload();
@@ -96,12 +110,14 @@ const { ids } = require('openvibe-contracts');
         assert.strictEqual((await del(c)).status, 204);
         await lastSend;
         assert.deepStrictEqual(sent.pop(), { prefixes: [prefix(c)] });
+        await settle([c]);
 
         // Expired: the hourly sweep purges what it removes.
         const d = await upload();
         await db.run('UPDATE media_attachments SET expires_at = ? WHERE id = ?', [new Date(Date.now() - 1000).toISOString(), d]);
         assert.strictEqual(await routes.cleanupExpired(), 1);
         assert.deepStrictEqual(sent.pop(), { prefixes: [prefix(d)] }, 'an expired attachment\'s addresses are purged');
+        await settle([d]);
 
         // The account is erased: every attachment of the person is purged.
         const e = await upload();
@@ -110,12 +126,12 @@ const { ids } = require('openvibe-contracts');
         await lastSend;
         const erased = sent.pop();
         assert.deepStrictEqual(erased.prefixes.slice().sort(), [prefix(e), prefix(f)].sort(), 'an erased account\'s attachments are purged');
-        assert.deepStrictEqual(await waiting(), []);
+        await settle([e, f]);
 
         // A purge Cloudflare never confirmed within the year's max-age is dropped: the edge has let it go by itself.
         await db.run('INSERT INTO media_attachment_purges (attachment_id, created_ms, next_ms) VALUES (?, ?, ?)', ['att_old', 1, 1]);
         assert.deepStrictEqual(await purges.sweepPurges(), { sent: 0, failed: 0, expired: 1 });
-        console.log('attachments cache purge: deleted, expired and erased attachments are purged at Cloudflare, and a failed purge is sent again');
+        console.log('attachments cache purge: deleted, expired and erased attachments are purged at Cloudflare, again an hour on, and a failed purge is sent again');
     } finally {
         globalThis.fetch = realFetch;
         await new Promise((r) => server.close(r));

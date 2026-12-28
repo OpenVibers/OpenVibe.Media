@@ -45,25 +45,30 @@ function providersReady() {
         && providers.placementGate('r2','online-hot').eligible
         && providers.placementGate('b2','online-canonical').eligible;
 }
-async function queueOnce(obj) {
+/**
+ * `changed`: the caller has just changed the timeline (a cut, server/jobs/segments.js), so an answer remembered
+ * from before it (nothing to move yet) is not the answer now: it decides again, and that answer is remembered.
+ */
+async function queueOnce(obj, { changed = false } = {}) {
     if (!config.hls.enabled || !config.hls.startupSeconds) return null;
     if (!providersReady()) return null;
     const now = Date.now();
-    const fresh = (id) => recent.has(id) && now - recent.get(id) < 600000;
+    const fresh = (id) => !changed && recent.has(id) && now - recent.get(id) < 600000;
     const asked = obj && obj.id;
     if (asked && fresh(asked)) return null;
     obj = await subject(obj);
     if (!obj || obj.lifecycle_status !== 'ready') return null;
     if (fresh(obj.id)) return null;
-    // Every answer from here on is remembered for 10 minutes, under the recording and the part that was asked for:
-    // nothing to move and over the hourly cap too, so the next master playlist fetch repeats no lookup and counts
-    // the hour's jobs no second time.
-    try { return await decide(obj, now); } finally {
-        for (const id of new Set([obj.id, asked].filter(Boolean))) {
-            if (recent.size >= 1000 && !recent.has(id)) recent.delete(recent.keys().next().value);
-            recent.set(id, now);
-        }
+    // An answer is remembered for 10 minutes, under the recording and the part that was asked for: nothing to move
+    // and over the hourly cap too, so the next master playlist fetch repeats no lookup and counts the hour's jobs no
+    // second time. A decision that threw (a lookup or the queue failed) is no answer and is not remembered: the next
+    // fetch asks again.
+    const result = await decide(obj, now);
+    for (const id of new Set([obj.id, asked].filter(Boolean))) {
+        if (recent.size >= 1000 && !recent.has(id)) recent.delete(recent.keys().next().value);
+        recent.set(id, now);
     }
+    return result;
 }
 async function decide(obj, now) {
     const rows = await rowsOf(obj);

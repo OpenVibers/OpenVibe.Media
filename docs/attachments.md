@@ -41,7 +41,9 @@ does not load.
 The bytes are served `public, max-age=31536000, immutable` from behind Cloudflare. When an attachment goes (its
 owner's `DELETE`, the expiry sweep, account erasure), its id is written down in `media_attachment_purges` first and
 the prefix `openvibe.media/a/<id>/` is then purged at Cloudflare. If a purge fails, it is sent again every 5 minutes,
-backing off to 6 hours, until Cloudflare confirms it or the year's max-age has run out. This runs while
+backing off to 6 hours, until Cloudflare confirms it or the year's max-age has run out. A response that was
+already being read when the folder went still finishes and can be stored again, so a purge confirmed within the
+first hour is sent once more when the hour is up; only then is the id crossed off. This runs while
 `MEDIA_CLOUDFLARE_PURGE_TOKEN` and `MEDIA_CLOUDFLARE_ZONE_ID` are set (`server/attachments/purges.js`).
 
 ## The answer
