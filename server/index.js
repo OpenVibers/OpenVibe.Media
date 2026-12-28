@@ -438,7 +438,7 @@ const ready = (async () => {
     app.use('/o', require('./objects/routes').publicRouter);        // object bytes (public, or signed)
     app.use(require('./sounds/routes').publicRouter);                // /s/:snd/audio: the playback render, access rechecked
     // The agent layer (openvibe-shared/agent-layer): /.well-known/agent.json, and the Markdown twins of the public
-    // pages (the media index and a watch page). Entered only for the manifest and a twin request — a `.md` path,
+    // pages (the media index, the update log and a watch page). Entered only for the manifest and a twin request — a `.md` path,
     // ?format=markdown or an explicit text/markdown preference — because the layer renders every page signed out, and a
     // watch page is not one page (the owner's Manage panel, a signed-in person's playlist form); /v/x.md would also be
     // read as an item id ending in .md. The app's own page names its twin in the head (server/public/page-frame.js).

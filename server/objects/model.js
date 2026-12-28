@@ -504,8 +504,9 @@ function thumbnailProjection(parentRow, parentKind) {
     return {
         legacy_ref: legacyRef(parentRow.app_id, 'thumbnail', name),
         app_id: parentRow.app_id, kind: 'thumbnail', owner_user_id: parentRow.user_id,
-        // /t/<name> is served to anyone holding the name.
-        visibility: parentVis === 'public' ? 'public' : 'unlisted', lifecycle_status: 'ready',
+        // The picture is part of its parent: /o/<id> asks the same question of both (a private parent's picture needs a
+        // signature there, as /t/<name> asks thumbnails/private-pictures.js).
+        visibility: parentVis, lifecycle_status: 'ready',
         mime_type: mimeFor(name, 'image/jpeg'), size_bytes: local.state === 'present' ? local.size_bytes : 0,
         metadata: { of: parentKind },
         created_at: parentRow.created_at, locations: [local], canonical: 'local',

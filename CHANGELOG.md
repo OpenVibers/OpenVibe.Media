@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- **Pictures and clips follow who may see the recording they come from (2026-12-28).** The thumbnail object of a
+  private VOD or clip is private too, so `/o/<id>` asks it for a signature as it asks the VOD (`/download` still signs
+  it for the owner); public and unlisted ones are unchanged. A recording made unlisted or private later, on any part,
+  through `PUT /vods/:id` or the share sheet, now lowers its clips cut in recording time in the same transaction: the
+  row, its object and its share row, and a clip made private gets new picture names. Making the recording public
+  again leaves its clips as they are. Before, only the one-time boot sweep lowered such clips.
+
+- **A browser recording whose segments merge late keeps its order (2026-12-27).** When a MediaRecorder segment does
+  not merge, the later segments now wait behind it, at the next segment switch, at finalize and on the `vod.finalize`
+  retry. Once the merge works, they all go in, in the order they were recorded. Before this, a later segment could be
+  merged ahead of the one that had failed. A segment folder that cannot be read now counts as "still waiting", not
+  as "nothing to merge", so the retry keeps the recording hidden and does not publish only the part that merged. Two
+  merge passes of one recording now run one after the other. A recording waiting for that retry stays on this disk,
+  next to its segments: an admin's move to B2 and the R2 promotion now refuse it, as the storage sweep already did.
+
+- **Each person clipping the same moment gets their own clip (2026-12-27, audit).** `POST /api/v1/:app/clips`, also
+  with `recording_time=1`, reuses a clip of the same window made in the last 10 minutes only when it has the same
+  maker: the person acting (a signed-in person, or the person the app names with `user_id`), or the app itself when it
+  names none. A second person now gets a clip of their own that they can open and edit.
+- **Distinct visitors stay distinct after 30 days (2026-12-27, audit).** `unique_views` counts a visitor once, ever:
+  a new `content_visitors_seen` table (migration 0070) keeps a keyed hash of each visitor and item, with no user id,
+  address or time, and is never pruned. The 12-hourly prune of `content_visits` marks each visitor seen before it
+  deletes their row, so visitors counted by earlier releases are covered too. Two first visits at the same moment
+  count once. A returning visit after the cooldown moves its visit time, marks the visitor seen and adds the view in
+  one transaction: a refused write leaves nothing half-done and the retry counts, and two returning visits at the same
+  moment count once.
+- **The resource index reads only the page it returns (2026-12-27, audit).** `GET /api/v1/resources` puts the cursor
+  (`o.id > ?`, byte order) and `limit + 1` in the query and selects only the columns a summary uses, so a page reads
+  its own rows and one more instead of the whole `media_objects` table. Pages and their order are unchanged.
 - **Sign-out everywhere ends every older session token here (2026-12-27, audit).** After Network moves a person's
   cutoff (`network.user.token_valid_after`), a session token issued before it is refused on every path that reads a
   Network user JWT: frames, transcripts, audio events, timelines and clips (`timelines/access.authenticate`), the

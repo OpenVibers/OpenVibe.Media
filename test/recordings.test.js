@@ -178,17 +178,45 @@ const express = require('express');
     assert.strictEqual((await get(`/o/${clipObj}/source/p2-000002.m4s`)).status, 404, 'and nothing outside its window');
     console.log('✅ lists show the whole video once; visibility and title follow; a clip across the join');
 
-    // Clips saved before #890: a public clip in recording time over a recording that is private now is capped once at
-    // boot (vod/recording-clip-caps.js): row, object and share row; its watch URL, playlist and segments need a signature.
+    // A recording made less visible later takes its clips in recording time with it (recordings.syncPart): row, object
+    // and share row, at once; made public again, the clips stay as they are. Their owner's signed links still play.
     const caps = require('../server/vod/recording-clip-caps');
     const sharing = require('../server/sharing').createSharing({ db: db.getDb(), config: require('../server/config') });
     const joinClip = r.body.id;
     await sharing.register('clip', joinClip, 'public');
-    assert.strictEqual((await call('PUT', `/api/v1/live/vods/${p1.id}`, { visibility: 'private' })).status, 200);
+    app.locals.sharing = sharing;   // as server/index.js mounts it: PUT /vods passes its share rows on
+    const audience = async () => (await db.get("SELECT audience FROM shares WHERE service = 'media' AND kind = 'clip' AND resource_id = ?", [String(joinClip)])).audience;
+    assert.strictEqual((await get(`/o/${clipObj}/master.m3u8`)).status, 200, 'a public clip of a public recording plays');
+    assert.strictEqual((await call('PUT', `/api/v1/live/vods/${p1.id}`, { visibility: 'unlisted' })).status, 200);
+    assert.deepStrictEqual([(await db.getClipById(joinClip)).visibility, (await model.getObject(clipObj)).visibility, await audience()],
+        ['unlisted', 'unlisted', 'link'], 'an unlisted recording: its clip is unlisted (a link share)');
+    assert.strictEqual((await call('PUT', `/api/v1/live/vods/${p2.id}`, { visibility: 'private' })).status, 200, 'set on the later part');
+    const followed = await db.getClipById(joinClip);
+    assert.deepStrictEqual([followed.visibility, followed.is_public], ['private', 0], 'a private recording: the clip row');
+    assert.strictEqual((await model.getObject(clipObj)).visibility, 'private', 'its object');
+    assert.strictEqual(await audience(), 'private', 'its share row');
+    assert.strictEqual((await get(`/c/${joinClip}`)).status, 404, 'its watch URL needs a signature');
+    assert.strictEqual((await get(`/o/${clipObj}/master.m3u8`)).status, 404, 'and its playlist');
+    assert.strictEqual((await get(`/o/${clipObj}/source/p2-000001.m4s`)).status, 404, 'and its segments');
+    assert.strictEqual((await get(require('../server/objects/signing').signedPlaylistUrl(clipObj).url)).status, 200, 'the signed playlist still plays');
+    assert.strictEqual((await call('GET', `/api/v1/live/clips/${joinClip}`)).status, 200, 'the app still reads it');
+    assert.strictEqual((await call('PUT', `/api/v1/live/vods/${p1.id}`, { visibility: 'public' })).status, 200);
+    assert.strictEqual((await db.getClipById(joinClip)).visibility, 'private', 'made public again, the recording never opens its clips');
+    console.log('✅ a recording made private later takes its clips in recording time with it');
+
+    // Clips saved before #890: a public clip in recording time over a recording that is private now is capped once at
+    // boot (vod/recording-clip-caps.js): row, object and share row; its watch URL, playlist and segments need a signature.
+    assert.strictEqual((await call('PUT', `/api/v1/live/clips/${joinClip}`, { visibility: 'public' })).status, 200);
+    assert.strictEqual(await audience(), 'public', 'the owner opened it again');
+    // As a recording made private before this release left it: every part and the object private, the clip public.
+    for (const id of [p1.id, p2.id]) await db.setVodVisibility(id, 'private');
+    await db.getDb().tx(async () => {
+        await model.updateObject(rec.id, { visibility: 'private' });
+        await require('../server/events').recordObjectChanges();
+    });
     assert.strictEqual((await model.getObject(rec.id)).visibility, 'private');
     assert.strictEqual((await db.getClipById(joinClip)).visibility, 'public', 'saved public over a private recording, as before #890');
     assert.strictEqual((await get(`/o/${clipObj}/master.m3u8`)).status, 200, 'and it plays');
-    const audience = async () => (await db.get("SELECT audience FROM shares WHERE service = 'media' AND kind = 'clip' AND resource_id = ?", [String(joinClip)])).audience;
     // A share row that cannot be written: nothing changes and the sweep is not marked done.
     const broken = { syncAudience: async () => { throw new Error('share row locked'); } };
     let swept = await caps.sweep({ sharing: broken, log: { warn: () => {} } });

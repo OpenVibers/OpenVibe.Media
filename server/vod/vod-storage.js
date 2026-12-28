@@ -827,6 +827,7 @@ async function _rebuildFirst(vod, { waitForIdle = false, remux = true } = {}) {
     const again = await db.get('SELECT * FROM vods WHERE id = ?', [vod.id]);
     if (!again || !again.file_path) return { refused: { ok: false, error: 'VOD not found' } };
     if (again.is_recording) return { refused: { ok: false, error: 'VOD is currently recording' } };
+    if (awaitingMerge(again)) return { refused: { ok: false, error: AWAITING_MERGE } };
     if (await _held(again)) return { refused: { ok: false, held: true, error: 'VOD is under a retention hold' } };
     return { vod: again, rebuilt: true };
 }
@@ -835,6 +836,7 @@ async function _moveToCold(vodId, { layout = true, waitForIdle = false, remux = 
     let vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
     if (!vod || !vod.file_path) return { ok: false, error: 'VOD not found' };
     if (vod.is_recording) return { ok: false, error: 'VOD is currently recording' };
+    if (awaitingMerge(vod)) return { ok: false, error: AWAITING_MERGE };
     if (await _held(vod)) return { ok: false, held: true, error: 'VOD is under a retention hold' };
     if (!providerConfigured('b2')) return { ok: false, error: 'B2 not configured' };
     const reads = require('../placement/b2-reads');
@@ -1034,6 +1036,7 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
     let vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
     if (!vod || !vod.file_path) return { ok: false, error: 'VOD not found' };
     if (vod.is_recording) return { ok: false, error: 'VOD is currently recording' };
+    if (awaitingMerge(vod)) return { ok: false, error: AWAITING_MERGE };
     if (await _held(vod)) return { ok: false, held: true, error: 'VOD is under a retention hold' };
     if (!providerAvailable('r2')) return { ok: false, error: 'R2 not available' };
     if (!providerConfigured('b2')) return { ok: false, error: 'B2 not configured' };
@@ -1279,6 +1282,17 @@ const OFFLOADABLE_WHERE = `
     AND file_path IS NOT NULL
     AND COALESCE(health_status, 'ok') NOT IN ('missing_file', 'zero_byte')
     AND NOT (COALESCE(health_status, '') = 'needs_review' AND COALESCE(health_issues_json, '') LIKE '%"merge_failed"%')`;
+
+/**
+ * The same rule for a move asked for by id (an admin's move to B2, the R2 promotion, the health job's put-backs): a
+ * recording whose chunk segment did not merge keeps its file on this disk, beside its segments, until the vod.finalize
+ * retry merges them (or a person settles it). Both moves delete the local file once the copy is up.
+ */
+const AWAITING_MERGE = 'VOD waits for a segment merge retry';
+function awaitingMerge(vod) {
+    if (!vod || vod.health_status !== 'needs_review') return false;
+    try { const v = JSON.parse(vod.health_issues_json || '[]'); return Array.isArray(v) && v.includes('merge_failed'); } catch { return false; }
+}
 
 async function quarantineMissing(vodId, reason) {
     try {
