@@ -136,6 +136,18 @@ const express = require('express');
     assert.deepStrictEqual((await get(`/o/${clipObj}/source/p1-init.mp4`)).text, p1.bytes['init.mp4']);
     console.log('✅ the job waits for the part, then the clip plays across the join without the part outside it');
 
+    // ── another person's clip of the same moment in recording time is their own; their repeat reuses it ──
+    r = await call('POST', '/api/v1/live/clips', { vod_id: p2.id, start_s: 8, end_s: 13, recording_time: true, user_id: 21 });
+    assert.strictEqual(r.status, 201, `another person gets a clip of their own: ${JSON.stringify(r.body)}`);
+    assert.notStrictEqual(r.body.id, clipId, 'not the app\'s clip');
+    const theirClip = r.body.id;
+    assert.deepStrictEqual([String((await db.getClipById(theirClip)).user_id), (await db.getClipById(theirClip)).recording_object_id], ['21', rec.id]);
+    r = await call('POST', '/api/v1/live/clips', { vod_id: p2.id, start_s: 8, end_s: 13, recording_time: true, user_id: 21 });
+    assert.deepStrictEqual([r.status, r.body.id, r.body.deduplicated], [200, theirClip, true], 'their repeat is their own clip');
+    r = await call('POST', '/api/v1/live/clips', { vod_id: p2.id, start_s: 8, end_s: 13, recording_time: true });
+    assert.deepStrictEqual([r.status, r.body.id, r.body.deduplicated], [200, clipId, true], 'the app\'s repeat is still the app\'s clip');
+    console.log('✅ a clip of the same moment in recording time is reused only by the one who made it');
+
     // ── a touched part with no verified copy: 409, nothing queued ──
     await db.run('UPDATE media_locations SET verified_at = NULL WHERE object_id = ?', [p3.objectId]);
     const n = (await cmafJobs()).length;

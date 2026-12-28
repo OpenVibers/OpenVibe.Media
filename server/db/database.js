@@ -574,15 +574,21 @@ async function setClipVisibility(clipId, visibility) {
     return await withObject('clip', clipId, async () => await run('UPDATE clips SET visibility = ?, is_public = ? WHERE id = ?', [vis, vis === 'public' ? 1 : 0, clipId]));
 }
 
-async function findDuplicateClip({ appId, streamId = null, vodId = null, startTime = 0, endTime = 0, startWindow = 8, endWindow = 10, createdSinceMinutes = 10 }) {
+/**
+ * A clip of the same window made in the last few minutes by the same maker: `userId` is the person the new clip would
+ * belong to, null for one the app makes itself. Another person's clip of the same moment is never reused.
+ */
+async function findDuplicateClip({ appId, userId = null, streamId = null, vodId = null, startTime = 0, endTime = 0, startWindow = 8, endWindow = 10, createdSinceMinutes = 10 }) {
     const filters = [];
     const params = [appId];
     if (streamId) { filters.push('stream_id = ?'); params.push(streamId); }
     if (vodId) { filters.push('vod_id = ?'); params.push(vodId); }
     if (!filters.length) return null;
+    const maker = userId == null ? 'user_id IS NULL' : 'user_id = ?';
+    if (userId != null) params.push(userId);
     return await get(`
         SELECT * FROM clips
-        WHERE app_id = ? AND (${filters.join(' OR ')})
+        WHERE app_id = ? AND (${filters.join(' OR ')}) AND ${maker}
           AND ABS(COALESCE(start_time, 0) - ?) <= ?
           AND ABS(COALESCE(end_time, 0) - ?) <= ?
           AND created_at >= datetime('now', ?)

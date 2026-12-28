@@ -6,7 +6,8 @@
  *                 the client IP — raw IPs are never stored) counts again only after the
  *                 cooldown window (media_settings.view_cooldown_sec, default 6h). Refresh
  *                 spam, seeking (range requests) and reloads inside the window count once.
- *   unique_views  distinct visitors, ever.
+ *   unique_views  distinct visitors, ever: content_visitors_seen remembers each one (a keyed hash of the
+ *                 visitor and the item, no time) after their content_visits row is pruned.
  *
  * Also: the owner's own views never count; obvious bots/crawlers are ignored; a single IP
  * firing view events at an absurd rate (any content) is dropped after a per-minute budget.
@@ -62,6 +63,13 @@ async function rateLimitPerMin() { const v = parseInt(await db.getSetting('view_
 // req.ip under 'trust proxy' = loopback (server/client-ip.js): the forwarding headers count only
 // when the local proxy sent them, so a direct caller cannot pose as many visitors.
 const { clientIp } = require('../client-ip');
+/** The never-pruned first-seen key of a visitor for one item: keyed by the item too, so no two items' keys join. */
+async function seenKey(type, id, visitor) { return crypto.createHmac('sha256', await secret()).update(`seen:${type}:${id}:${visitor}`).digest('hex').slice(0, 32); }
+/** Remember the visitor as seen → true only the first time ever. */
+async function markSeen(type, id, visitor) {
+    const r = await db.run('INSERT INTO content_visitors_seen (content_type, content_id, visitor_key) VALUES (?, ?, ?) ON CONFLICT DO NOTHING', [type, id, await seenKey(type, id, visitor)]);
+    return Number(r && r.changes) > 0;
+}
 async function visitorForIp(ip) { return 'ip:' + crypto.createHmac('sha256', await secret()).update(String(ip || 'unknown')).digest('hex').slice(0, 24); }
 
 // Per-IP event budget (sliding minute), in memory — protects the DB from a spammer, not a metric.
@@ -98,14 +106,24 @@ async function recordView(type, id, o = {}) {
     try {
         const row = await db.get('SELECT last_at, visits FROM content_visits WHERE content_type = ? AND content_id = ? AND visitor = ?', [type, id, visitor]);
         if (!row) {
-            await db.run('INSERT INTO content_visits (content_type, content_id, visitor) VALUES (?, ?, ?) ON CONFLICT DO NOTHING', [type, id, visitor]);
-            await db.run(`UPDATE ${t.table} SET ${t.raw} = COALESCE(${t.raw},0) + 1, unique_views = COALESCE(unique_views,0) + 1 WHERE id = ?`, [id]);
+            // The visit row, the first-seen mark and the counters in one step: none without the others.
+            const unique = await db.getDb().tx(async () => {
+                const made = await db.run('INSERT INTO content_visits (content_type, content_id, visitor) VALUES (?, ?, ?) ON CONFLICT DO NOTHING', [type, id, visitor]);
+                // A visit of the same visitor at the same moment made the row first: that one counted.
+                if (!(Number(made && made.changes) > 0)) return null;
+                // New here within the 30 days, but maybe seen before them: unique only the first time ever.
+                const first = await markSeen(type, id, visitor);
+                await db.run(`UPDATE ${t.table} SET ${t.raw} = COALESCE(${t.raw},0) + 1${first ? ', unique_views = COALESCE(unique_views,0) + 1' : ''} WHERE id = ?`, [id]);
+                return first;
+            });
+            if (unique === null) return { counted: false, unique: false, reason: 'cooldown', ...await counts(type, id) };
             await require('./unified').addLegacyView(type, id);
-            return { counted: true, unique: true, ...await counts(type, id) };
+            return { counted: true, unique, ...await counts(type, id) };
         }
         const lastMs = new Date(String(row.last_at).replace(' ', 'T') + 'Z').getTime();
         if (cd > 0 && Date.now() - lastMs < cd * 1000) return { counted: false, unique: false, reason: 'cooldown', ...await counts(type, id) };
         await db.run('UPDATE content_visits SET last_at = ov_now(), visits = visits + 1 WHERE content_type = ? AND content_id = ? AND visitor = ?', [type, id, visitor]);
+        await markSeen(type, id, visitor);   // a visit row from before content_visitors_seen existed
         await db.run(`UPDATE ${t.table} SET ${t.raw} = COALESCE(${t.raw},0) + 1 WHERE id = ?`, [id]);
         await require('./unified').addLegacyView(type, id);
         return { counted: true, unique: false, ...await counts(type, id) };
@@ -134,9 +152,18 @@ function isInitialPlaybackRequest(req) {
     return !range || /^bytes=0-/.test(String(range));
 }
 
-/** Old visit rows are only needed for the cooldown; keep the table small (uniques stay in the counters). */
-async function prune(days = 30) {
-    try { return (await db.run("DELETE FROM content_visits WHERE last_at < datetime('now', ?)", [`-${days} days`])).changes; } catch { return 0; }
+/**
+ * Old visit rows are only needed for the cooldown; keep the table small. Each visitor is kept as seen first (a visit
+ * row from before content_visitors_seen has none), so a pruned visitor is never counted as new again. One cut-off
+ * for both steps: a row deleted was one marked.
+ */
+async function prune(days = 30, { now = Date.now() } = {}) {
+    try {
+        const cut = new Date(now - days * 86_400_000).toISOString().replace('T', ' ').slice(0, 19);
+        const old = await db.all('SELECT content_type, content_id, visitor FROM content_visits WHERE last_at < ?', [cut]);
+        for (const r of old) await markSeen(r.content_type, r.content_id, r.visitor);
+        return (await db.run('DELETE FROM content_visits WHERE last_at < ?', [cut])).changes;
+    } catch { return 0; }
 }
 
 module.exports = { recordView, counts, countsMany, isInitialPlaybackRequest, clientIp, prune, TABLES, hashSecret: secret };

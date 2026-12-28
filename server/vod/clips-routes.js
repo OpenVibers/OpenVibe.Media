@@ -184,6 +184,12 @@ async function _getClipForWrite(req, res) {
     return null;
 }
 
+/**
+ * Whose earlier clip a new one may reuse: a person's own (the signed-in person, whatever the body names), or, for the
+ * app's key, the person it acts for, or the app's own clips (null) when it names none.
+ */
+const dedupeMaker = (req, userId) => (req.authType === 'user' ? (req.userId ?? null) : (userId ?? null));
+
 const VALID_VIS = new Set(['public', 'unlisted', 'private']);
 /** A boolean query/body field: 1, 0, or null when absent or unreadable. */
 const flag = (v) => (['1', 'true'].includes(String(v)) ? 1 : ['0', 'false'].includes(String(v)) ? 0 : null);
@@ -248,9 +254,10 @@ router.post('/', tenantAuth({ verb: 'write', allowUser: true }), clipUpload.sing
             // false: not part of a recording, so the times are this VOD's own, as without the flag.
         }
 
-        // Duplicate detection — reuse a just-made clip for the same window.
+        // Duplicate detection — reuse a just-made clip for the same window by the same maker.
+        const userId = body.user_id != null ? body.user_id : (req.userId ?? null);
         const duplicate = await db.findDuplicateClip({
-            appId: req.appId, vodId, streamId: vod.stream_id || null,
+            appId: req.appId, userId: dedupeMaker(req, userId), vodId, streamId: vod.stream_id || null,
             startTime, endTime,
         });
         if (duplicate && !duplicate.utc_clip && duplicate.status !== 'failed') {
@@ -288,7 +295,6 @@ router.post('/', tenantAuth({ verb: 'write', allowUser: true }), clipUpload.sing
             if (duration < 1) return res.status(400).json({ error: 'Clip window is outside the video' });
         }
 
-        const userId = body.user_id != null ? body.user_id : (req.userId ?? null);
         // A new clip is never more visible than its recording (item 151, C17): a private recording's clip is private
         // and an unlisted one's at most unlisted, whatever was asked (the default, public, included). Its owner can still
         // open it later with PUT, on purpose.
@@ -374,7 +380,7 @@ async function _createRecordingClip(req, res, vod, startTime, endTime, body) {
         recover = config.hls.enabled ? await _recoverableParts(recObj, startMs, endMs) : null;
         if (!recover) return res.status(409).json({ error: 'This recording is still being prepared; a clip across its parts works in a few minutes.', code: 'media.recording.not_ready' });
     }
-    const duplicate = await db.findDuplicateClip({ appId: req.appId, vodId: first.id, streamId: first.stream_id || null, startTime, endTime });
+    const duplicate = await db.findDuplicateClip({ appId: req.appId, userId: dedupeMaker(req, userId), vodId: first.id, streamId: first.stream_id || null, startTime, endTime });
     if (duplicate && duplicate.status !== 'failed') {
         const job = duplicate.status === 'processing' ? await require('./clip-jobs').activeCut(req.appId, duplicate.id) : null;
         return res.status(200).json({ id: duplicate.id, status: duplicate.status, deduplicated: true, ...(job && { job_id: job.id }) });
