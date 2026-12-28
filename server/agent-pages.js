@@ -1,11 +1,11 @@
 'use strict';
 // The Markdown twins of OpenVibe.Media's public pages (openvibe-shared/agent-layer): the media index (the home and
-// /browse) and the watch page of a recording (/v/:id) or a clip (/c/:id).
+// /browse), the update log (/updates) and the watch page of a recording (/v/:id) or a clip (/c/:id).
 //
 // A twin is the page's own render: the public router answers the request in-process, signed out, so a twin cannot
 // drift from the page a browser gets and never carries a signed-in person's view. A private item, a missing item and
 // a virtual clip (which answers with its playlist, not a page) have no twin.
-const TWIN_PATH_RE = /^\/(?:v\/[^/]+|c\/[^/]+|browse)?$/;
+const TWIN_PATH_RE = /^\/(?:v\/[^/]+|c\/[^/]+|browse|updates)?$/;
 
 /** A request as an anonymous browser makes it: no session, no cookies. */
 function anonymousRequest(path, query, host, app) {
