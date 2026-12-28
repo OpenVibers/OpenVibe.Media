@@ -22,21 +22,21 @@ const http = require('http');
 
     // The approvals table is migration 0072. Migrate refuses a migration numbered below one a database already applied,
     // and two files with one number are one migration id, so it must come after every migration main had shipped when
-    // this was merged (up to 0068, B2 cap alert days; 0067 is the location provider checksum), share its number with
+    // this was merged (up to 0071, job item attempts; 0070 is the content visitors seen), share its number with
     // none, and apply on a database that ran only the migrations numbered below it.
     const migDir = path.join(__dirname, '../migrations');
     const MINE = '0072_rendition_grants.sql';
     assert.ok(fs.existsSync(path.join(migDir, MINE)), 'the approvals are migration 0072');
-    assert.deepStrictEqual(fs.readdirSync(migDir).filter((f) => f.startsWith('0069_')), [MINE], 'one migration numbered 0072');
+    assert.deepStrictEqual(fs.readdirSync(migDir).filter((f) => f.startsWith('0072_')), [MINE], 'one migration numbered 0072');
     assert.deepStrictEqual(fs.readdirSync(migDir).filter((f) => f.endsWith('_rendition_grants.sql')), [MINE], 'the approvals under one number only');
-    for (const shipped of ['0060_thumbnail_gave_up.sql', '0062_no_good_copy_indexes.sql', '0063_b2_read_refusals.sql', '0064_transcript_index_pushes.sql', '0066_crawler_b2_read_days.sql', '0067_location_provider_checksum.sql', '0068_b2_cap_alert_days.sql']) {
+    for (const shipped of ['0060_thumbnail_gave_up.sql', '0062_no_good_copy_indexes.sql', '0063_b2_read_refusals.sql', '0064_transcript_index_pushes.sql', '0066_crawler_b2_read_days.sql', '0067_location_provider_checksum.sql', '0068_b2_cap_alert_days.sql', '0070_content_visitors_seen.sql', '0071_media_jobs_item_attempts.sql']) {
         assert.ok(fs.existsSync(path.join(migDir, shipped)), `${shipped} is on main`);
         assert.ok(shipped < MINE, `${shipped} is numbered below the approvals`);
     }
     {
         const { createDb } = require('openvibe-sdk/db');
         const quiet = { log() {}, warn() {}, error() {} };
-        const before = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-0069-'));
+        const before = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-0072-'));
         for (const f of fs.readdirSync(migDir)) if (f.endsWith('.sql') && f < MINE) fs.copyFileSync(path.join(migDir, f), path.join(before, f));
         const mdb = createDb({ pglite: true, service: 'rendition-grants-migration-test' });
         await mdb.migrate({ dir: before, log: quiet });
@@ -108,6 +108,20 @@ const http = require('http');
     assert.deepStrictEqual([posted.status, posted.body && posted.body.code], [409, 'media.rendition.not_approved'], JSON.stringify(posted.body));
     assert.strictEqual((await rendJobs(old)).length, 0, 'a posted job is refused too');
     console.log('✅ no approval: no job (lazy or posted), no playlist entry, and the stored 720p init/segments are not served');
+
+    // ── Nor packed: object.pack of an unapproved rung is refused when posted and when it runs; the source still packs ──
+    const packJobs = async (id) => db.all("SELECT * FROM media_jobs WHERE job_type = 'object.pack' AND object_id = ? ORDER BY created_at, id", [id]);
+    const packPosted = await call('POST', '/api/v2/live/jobs', { body: { type: 'object.pack', object_id: old, params: { rendition: '720p' } } });
+    assert.deepStrictEqual([packPosted.status, packPosted.body && packPosted.body.code], [409, 'media.rendition.not_approved'], JSON.stringify(packPosted.body));
+    assert.strictEqual((await packJobs(old)).length, 0, 'a posted pack of an unapproved rung is refused');
+    const sourcePack = await call('POST', '/api/v2/live/jobs', { body: { type: 'object.pack', object_id: old, params: { rendition: 'source' } } });
+    assert.ok(sourcePack.status === 200 || sourcePack.status === 201 || sourcePack.status === 202, `the source still packs (${sourcePack.status} ${JSON.stringify(sourcePack.body)})`);
+    // A pack queued without the route (an older queue row, or one queued before a withdrawal) is refused when it runs.
+    const stale = await queue.enqueue({ appId: 'live', type: 'object.pack', objectId: old, params: { rendition: '720p' }, createdBy: 'system:timeline' });
+    const staleRun = await worker.runNow(stale.job.id);
+    assert.deepStrictEqual([staleRun.status, staleRun.error_code], ['failed', 'media.rendition.not_approved'], 'an unapproved rung is not packed when the job runs');
+    assert.strictEqual((await db.all("SELECT * FROM media_timeline WHERE object_id = ? AND rendition = '720p' AND packed_object_id IS NOT NULL", [old])).length, 0, 'no 720p row was packed');
+    console.log('✅ no approval: object.pack of the stored 720p rung is refused when posted and when run; the source still packs');
 
     // ── The estimate comes first, and approval must name it ──
     const v = await video();
@@ -190,6 +204,9 @@ const http = require('http');
     assert.strictEqual(jobs.length, 2, 'the new approval queued a new job');
     assert.notStrictEqual(jobs[1].idempotency_key, jobs[0].idempotency_key);
     assert.strictEqual(jobs[1].status, 'queued');
+    const wPack = await call('POST', '/api/v2/live/jobs', { body: { type: 'object.pack', object_id: v, params: { rendition: '720p' } } });
+    assert.deepStrictEqual([wPack.status, wPack.body && wPack.body.code], [409, 'media.rendition.not_approved'], 'withdrawn: its kept rows are not packed either');
+
     console.log('✅ withdrawing unlists and stops serving its segments at once, keeps rows and source, stops the queued job; a new approval gets a new job');
 
     // ── The approval lookup fails while the job runs: the job is retried, not failed for good as "not approved" ──

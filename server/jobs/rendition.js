@@ -196,5 +196,5 @@ async function run(job, ctx) {
 
 module.exports = {
     spec: { lane: 'heavy', maxAttempts: 3, timeoutMs: 3 * 3600 * 1000, needsObject: true, validate, run },
-    RENDITIONS, DEFAULT_RENDITION, renditionNames: () => Object.keys(RENDITIONS),
+    RENDITIONS, DEFAULT_RENDITION, checkApproved, renditionNames: () => Object.keys(RENDITIONS),
 };

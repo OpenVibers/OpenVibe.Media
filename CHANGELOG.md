@@ -244,7 +244,8 @@
   source playing. `DELETE` withdraws an approval: the rung leaves the playlist and its segments stop being served at
   once, a queued job is refused when it runs, and the source and stored rows stay. The startup tier copies a rung's
   opening minutes to R2 only while it is approved, so playing a video spends nothing on an unapproved rung either.
-  Migration `0072_rendition_grants`.
+  `object.pack` of a rung is refused the same way (409 `media.rendition.not_approved` when posted, a failed job when
+  it runs), so stored or withdrawn 720p rows cost no chunk upload. Migration `0072_rendition_grants`.
 
 - **An enrichment backfill that puts live and new videos first (2026-12-23, off).** `MEDIA_ENRICH_BACKFILL_MIN`
   (default `0`, never) runs `server/jobs/enrich-backfill.js`: it queues seek sprites (`object.sprite`) for ready videos

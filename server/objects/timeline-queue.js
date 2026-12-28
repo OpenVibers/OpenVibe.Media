@@ -100,7 +100,7 @@ async function queuePack(appId, objectId, { rendition = null } = {}) {
     const obj = await require('./model').getObject(objectId);
     if (!obj || !require('../jobs/derive').isMediaObject(obj)) return null;
     const queue = require('../jobs/queue');
-    const params = require('../jobs/pack').spec.validate({ appId, obj, params: rendition ? { rendition } : {} });
+    const params = await require('../jobs/pack').spec.validate({ appId, obj, params: rendition ? { rendition } : {} });
     const r = await queue.enqueue({
         appId, type: 'object.pack', objectId: obj.id, params,
         dedupeActive: true, createdBy: 'system:timeline',
