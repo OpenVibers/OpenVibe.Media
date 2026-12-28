@@ -62,7 +62,9 @@ const jwt = require('jsonwebtoken');
     // two keeps past it together (the window a quota check outside the admitting transaction leaves open).
     const derive = require('../server/jobs/derive');
     let gate = null;
-    const deriveJobs = { ...derive, checkRoom: async (...args) => { if (gate) await gate(); return derive.checkRoom(...args); } };
+    const extractions = [];
+    const deriveJobs = { ...derive, checkRoom: async (...args) => { if (gate) await gate(); return derive.checkRoom(...args); },
+        ffmpeg: (args, opts) => { extractions.push(args); return derive.ffmpeg(args, opts); } };
     const app = require('express')();
     app.use(createRoutes({ service: createFrameService({ deriveJobs }) }));
     const server = http.createServer(app);
@@ -120,6 +122,12 @@ const jwt = require('jsonwebtoken');
         assert.strictEqual(again.status, 200);
         assert.ok(again.body.frames.every((f) => f.cached === true), 'a second read is a cache hit');
         assert.deepStrictEqual(again.body.frames.map((f) => f.url), r.body.frames.map((f) => f.url));
+        // Every frame is decoded and scaled on one thread: ffmpeg's own default (a thread per CPU it can see) fought over
+        // the CPU quota of our test machines and the 60 frames above did not fit the 15 s budget there.
+        const threadsOf = (args, flag) => args.filter((a, i) => args[i - 1] === flag);
+        assert.ok(extractions.length >= 60, `${extractions.length} frame extractions`);
+        assert.ok(extractions.every((args) => threadsOf(args, '-threads').join() === '1' && threadsOf(args, '-filter_threads').join() === '1'
+            && args.indexOf('-threads') < args.indexOf('-i')), 'one decoder and one filter thread per frame');
         const over = await call(`/v1/frames/${pub}/batch`, { method: 'POST', body: { times_ms: [...times, 9000] } });
         assert.strictEqual(over.status, 400);
         assert.strictEqual(over.body.code, 'frames.invalid_request');

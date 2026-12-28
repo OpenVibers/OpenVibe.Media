@@ -13,6 +13,12 @@
   stored copy's HEAD takes time) is seen, as the one-item read saw it, and is not queued a second time. Due times and
   what gets queued do not change.
 
+- **A frame is decoded on one thread (2026-12-28).** Every frame Media builds on demand (`/v1/frames`, strips,
+  batches, search, keep) runs ffmpeg with `-threads 1 -filter_threads 1`. Before this, ffmpeg started a thread for each
+  CPU the machine shows. Under a CPU quota smaller than that (a systemd scope or a container), those threads fought for
+  the quota, and one frame took about twice as long. A 60-frame batch then missed its 15 s budget. At most two such
+  ffmpeg processes run at once, as before.
+
 - **Pictures and clips follow who may see the recording they come from (2026-12-28).** The thumbnail object of a
   private VOD or clip is private too, so `/o/<id>` asks it for a signature as it asks the VOD (`/download` still signs
   it for the owner); public and unlisted ones are unchanged. A recording made unlisted or private later, on any part,
