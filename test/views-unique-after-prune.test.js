@@ -56,6 +56,41 @@ const path = require('path');
     assert.strictEqual(both.filter((x) => x.counted).length, 1, `one of two simultaneous first visits counts: ${JSON.stringify(both)}`);
     assert.deepStrictEqual(await counts(), [7, 4]);
 
+    // ── returning-marker-failure-keeps-count-retry: a returning visitor after the cooldown whose first-seen write is
+    // refused once counts nothing and keeps their old visit time, so the retry counts the view (and still not as new) ──
+    await age(1);
+    const lastAt = async (visitor) => String((await db.get('SELECT last_at FROM content_visits WHERE content_type = ? AND content_id = ? AND visitor = ?', ['vod', vodId, visitor])).last_at);
+    const before = await lastAt('u:9');
+    const realRun = db.run;
+    let refused = 0;
+    db.run = async (sql, params) => {
+        if (/INSERT INTO content_visitors_seen/.test(sql) && refused === 0) { refused++; throw new Error('first-seen write refused'); }
+        return realRun(sql, params);
+    };
+    try {
+        r = await visit({ userId: 9, ip: '198.51.100.1' });
+    } finally { db.run = realRun; }
+    assert.strictEqual(refused, 1, 'the first-seen write was attempted and refused');
+    assert.deepStrictEqual([r.counted, r.reason], [false, 'error'], 'a refused write counts nothing');
+    assert.deepStrictEqual(await counts(), [7, 4], 'nothing half-counted');
+    assert.strictEqual(await lastAt('u:9'), before, 'the visit time did not move, so the retry is not in a cooldown');
+    r = await visit({ userId: 9, ip: '198.51.100.1' });
+    assert.deepStrictEqual([r.counted, r.unique, r.reason], [true, false, undefined], 'the recovery retry counts the view, not a new visitor');
+    assert.deepStrictEqual(await counts(), [8, 4]);
+    assert.notStrictEqual(await lastAt('u:9'), before, 'the counted retry moves the visit time');
+    // Control: a returning visit with nothing refused counts at once.
+    r = await visit({ ip: '198.51.100.7' });
+    assert.deepStrictEqual([r.counted, r.unique], [true, false], 'a returning address visitor after the cooldown counts');
+    assert.deepStrictEqual(await counts(), [9, 4]);
+    r = await visit({ userId: 9, ip: '198.51.100.1' });
+    assert.strictEqual(r.reason, 'cooldown', 'and the cooldown starts again after the counted retry');
+
+    // ── Two returning visits of one visitor at the same moment, after the cooldown: one view ──
+    await age(1);
+    const twice = await Promise.all([visit({ userId: 55, ip: '198.51.100.55' }), visit({ userId: 55, ip: '198.51.100.55' })]);
+    assert.strictEqual(twice.filter((x) => x.counted).length, 1, `one of two simultaneous returning visits counts: ${JSON.stringify(twice)}`);
+    assert.deepStrictEqual(await counts(), [10, 4]);
+
     // ── The first-seen table names nobody: no user id, no address, no time ──
     const seen = await db.all('SELECT * FROM content_visitors_seen');
     assert.strictEqual(seen.length, 4);

@@ -10,7 +10,9 @@
   a new `content_visitors_seen` table (migration 0070) keeps a keyed hash of each visitor and item, with no user id,
   address or time, and is never pruned. The 12-hourly prune of `content_visits` marks each visitor seen before it
   deletes their row, so visitors counted by earlier releases are covered too. Two first visits at the same moment
-  count once.
+  count once. A returning visit after the cooldown moves its visit time, marks the visitor seen and adds the view in
+  one transaction: a refused write leaves nothing half-done and the retry counts, and two returning visits at the same
+  moment count once.
 - **The resource index reads only the page it returns (2026-12-27, audit).** `GET /api/v1/resources` puts the cursor
   (`o.id > ?`, byte order) and `limit + 1` in the query and selects only the columns a summary uses, so a page reads
   its own rows and one more instead of the whole `media_objects` table. Pages and their order are unchanged.

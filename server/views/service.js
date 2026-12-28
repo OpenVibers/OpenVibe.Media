@@ -122,9 +122,17 @@ async function recordView(type, id, o = {}) {
         }
         const lastMs = new Date(String(row.last_at).replace(' ', 'T') + 'Z').getTime();
         if (cd > 0 && Date.now() - lastMs < cd * 1000) return { counted: false, unique: false, reason: 'cooldown', ...await counts(type, id) };
-        await db.run('UPDATE content_visits SET last_at = ov_now(), visits = visits + 1 WHERE content_type = ? AND content_id = ? AND visitor = ?', [type, id, visitor]);
-        await markSeen(type, id, visitor);   // a visit row from before content_visitors_seen existed
-        await db.run(`UPDATE ${t.table} SET ${t.raw} = COALESCE(${t.raw},0) + 1 WHERE id = ?`, [id]);
+        // The new visit time, the first-seen mark and the counter in one step: a refused write leaves the old visit
+        // time, so the retry counts. Only the visit that moves the time it read counts (two at once: one view).
+        const counted = await db.getDb().tx(async () => {
+            const moved = await db.run(`UPDATE content_visits SET last_at = ov_now(), visits = visits + 1 WHERE content_type = ? AND content_id = ? AND visitor = ?${cd > 0 ? ' AND last_at = ?' : ''}`,
+                cd > 0 ? [type, id, visitor, row.last_at] : [type, id, visitor]);
+            if (!(Number(moved && moved.changes) > 0)) return false;
+            await markSeen(type, id, visitor);   // a visit row from before content_visitors_seen existed
+            await db.run(`UPDATE ${t.table} SET ${t.raw} = COALESCE(${t.raw},0) + 1 WHERE id = ?`, [id]);
+            return true;
+        });
+        if (!counted) return { counted: false, unique: false, reason: 'cooldown', ...await counts(type, id) };
         await require('./unified').addLegacyView(type, id);
         return { counted: true, unique: false, ...await counts(type, id) };
     } catch (e) {
