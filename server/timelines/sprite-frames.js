@@ -10,7 +10,8 @@
  *   { frames: { status, max_distance_ms, sheets: [{ url, from_ms, to_ms, cols, rows, tile_w, tile_h,
  *               tiles: [{ index, at_ms }] }], recent: [] }, gaps: [] }
  *
- * and the sheet itself at /v1/timelines/<id>/sheets/<name>, where the name changes with the sheet's content. A
+ * and each sheet at /v1/timelines/<id>/sheets/<name>, where the name changes with the sheet's content (a sprite of
+ * several sheets lists them all; an older single-sheet sprite is one). A
  * recording with no sheet yet answers status "pending" (200): the bar shows the time alone, never an error. Tiles the
  * sprite job filled black for missing footage are left out, so a gap shows no fake picture. No `ranges`: the page then
  * paints the whole duration of the video it plays.
@@ -86,33 +87,37 @@ function sheetName(variant) {
     return `${token}.${variant.mime_type === 'image/webp' ? 'webp' : 'jpg'}`;
 }
 
-/** The frames block for an object: "ready" with its sheet, or "pending" while it has none the route can serve. */
+/** The frames block for an object: "ready" with its sheets, or "pending" while it has none the route can serve. */
 async function framesOf(objectId, record) {
     const pending = { status: 'pending', max_distance_ms: PENDING_DISTANCE_MS, sheets: [], recent: [] };
-    const sp = await storyboard.spriteOf(objectId);
-    if (!sp || !(await storyboard.spriteReadable(objectId))) return pending;
-    const { layout } = sp;
-    const meta = model.parseJson(sp.object.metadata, {});
+    const set = await storyboard.sheetsOf(objectId);
+    if (!set || !(await storyboard.sheetsReadable(set.sheets))) return pending;
+    const { layout } = set;
+    const meta = model.parseJson(set.object.metadata, {});
     const durationS = Number(meta.source_duration_seconds) > 0 ? Number(meta.source_duration_seconds) : Number(record.duration_seconds) || 0;
     const { sampleAt } = require('../jobs/previews');
     const black = new Set(layout.black_tiles);
-    const tiles = [];
-    for (let i = 0; i < layout.count; i++) {
-        if (black.has(i)) continue;
-        const at = durationS > 0 ? sampleAt(layout, durationS, i) : i * layout.interval_seconds + layout.interval_seconds / 2;
-        tiles.push({ index: i, at_ms: Math.max(0, Math.round(at * 1000)) });
+    const endMs = Math.round((durationS > 0 ? durationS : layout.count * layout.interval_seconds) * 1000);
+    const sheets = [];
+    for (const s of set.sheets) {
+        const tiles = [];
+        for (let i = s.first; i < s.first + s.count; i++) {
+            if (black.has(i)) continue;
+            const at = durationS > 0 ? sampleAt(layout, durationS, i) : i * layout.interval_seconds + layout.interval_seconds / 2;
+            // A sheet's own tile index: its column and row on that sheet.
+            tiles.push({ index: i - s.first, at_ms: Math.max(0, Math.round(at * 1000)) });
+        }
+        if (!tiles.length) continue;
+        const last = s.first + s.count >= layout.count;
+        sheets.push({
+            url: `/v1/timelines/${objectId}/sheets/${sheetName(s.object)}`,
+            from_ms: Math.round(s.first * layout.interval_seconds * 1000),
+            to_ms: last ? endMs : Math.round((s.first + s.count) * layout.interval_seconds * 1000),
+            cols: layout.columns, rows: s.rows, tile_w: layout.tile_width, tile_h: layout.tile_height, tiles,
+        });
     }
-    if (!tiles.length) return pending;
-    const toMs = Math.round((durationS > 0 ? durationS : layout.count * layout.interval_seconds) * 1000);
-    return {
-        status: 'ready',
-        max_distance_ms: Math.max(5000, Math.ceil(layout.interval_seconds * 1000)),
-        sheets: [{
-            url: `/v1/timelines/${objectId}/sheets/${sheetName(sp.object)}`, from_ms: 0, to_ms: toMs,
-            cols: layout.columns, rows: layout.rows, tile_w: layout.tile_width, tile_h: layout.tile_height, tiles,
-        }],
-        recent: [],
-    };
+    if (!sheets.length) return pending;
+    return { status: 'ready', max_distance_ms: Math.max(5000, Math.ceil(layout.interval_seconds * 1000)), sheets, recent: [] };
 }
 
 function notFound(res) {
@@ -158,9 +163,10 @@ async function sheet(req, res) {
         if (!target) return notFound(res);
         const d = await decide(req, target);
         if (!d.allowed) return notFound(res);
-        const sp = await storyboard.spriteOf(objectId);
-        if (!sp || sheetName(sp.object) !== req.params.name) return notFound(res);
-        const bytes = await storyboard.spriteBytes(objectId);
+        const set = await storyboard.sheetsOf(objectId);
+        const one = set && set.sheets.find((s) => sheetName(s.object) === req.params.name);
+        if (!one) return notFound(res);
+        const bytes = await storyboard.sheetBytes(one.object);
         if (!bytes) return notFound(res);
         res.set({
             'Cache-Control': d.cacheable ? SHEET_PUBLIC : 'private, no-store',

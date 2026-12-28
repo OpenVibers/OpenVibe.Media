@@ -1,6 +1,7 @@
 'use strict';
 // A video's enrichment is queued the moment it is ready (server/jobs/enrich-backfill.js queueReady), not on the timed
-// run: an upload that completes queues its seek sprite before it answers. Off by default (MEDIA_ENRICH_ON_READY). The
+// run: an upload that completes queues its seek sprite before it answers. On by default since 12-28 (MEDIA_ENRICH_ON_READY=0
+// turns it off); a video known to be shorter than 20 s is not queued. The
 // same eligibility, key and lanes as the backfill, read again at queue time; under review, held, deleted, audio, a
 // picture, a project tenant or an older object queue nothing; twice (or twice at once) is one job; a full room leaves
 // it to the timed run; a failed read is an error, not "nothing to do"; and the upload answers either way.
@@ -27,7 +28,8 @@ const crypto = require('crypto');
     // Run alone (`node test/enrich-on-ready.test.js`) it opens its migrated database the way test/run.js does.
     if (!globalThis.__ovMediaTestDb) await import('./helpers/pg-preload.mjs');
     const config = require('../server/config');
-    assert.strictEqual(config.jobs.enrichOnReady, false, 'off by default');
+    assert.strictEqual(config.jobs.enrichOnReady, true, 'on by default: every new recording and clip gets its hover pictures');
+    config.jobs.enrichOnReady = false;   // MEDIA_ENRICH_ON_READY=0
 
     const db = require('../server/db/database');
     const model = require('../server/objects/model');
@@ -79,7 +81,7 @@ const crypto = require('crypto');
     const offId = await upload();
     assert.deepStrictEqual(await jobsOf(offId), [], 'off: nothing queued at upload');
     assert.strictEqual(await enrich.queueReady(offId), null);
-    console.log('✅ off by default: an upload queues nothing');
+    console.log('✅ on by default; turned off, an upload queues nothing');
 
     config.jobs.enrichOnReady = true;
 
@@ -110,6 +112,15 @@ const crypto = require('crypto');
     assert.strictEqual(await enrich.queueReady(old), null);
     assert.deepStrictEqual(await jobsOf(old), []);
     console.log('✅ live first, new next; an older object waits for the backfill');
+
+    // ── Under 20 s: no hover pictures (fewer than 4 at 5 s apart); 20 s is enough ──
+    const short = await mk('a 19 s clip', { kind: 'clip', metadata: { duration_seconds: 19 } });
+    assert.strictEqual(await enrich.queueReady(short), null);
+    assert.deepStrictEqual(await jobsOf(short), []);
+    const enough = await mk('a 20 s clip', { kind: 'clip', metadata: { duration_seconds: 20 } });
+    assert.strictEqual((await enrich.queueReady(enough)).lane, 'new');
+    await db.run("UPDATE media_jobs SET status = 'succeeded', finished_at = ov_now() WHERE object_id = ?", [enough]);   // its room is the next step's
+    console.log('✅ a recording or clip under 20 s is not queued; one of 20 s is');
 
     // ── Not eligible: under review, held, deleted, audio, a project tenant, already has a sprite ──
     const none = [];

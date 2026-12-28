@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Hover pictures are made for every new recording and clip of 20 s or more, up to 240, on several small sheets
+  (2026-12-28).** `MEDIA_ENRICH_ON_READY` is now on by default (`0` turns it off): a finished recording, a cut clip or a
+  completed video upload queues its `object.sprite` job, unless it is known to be shorter than 20 s. In the heavy lane
+  every enrichment job now waits while any other job of the lane is due, so a recording's own work always goes first.
+  The default sheet: up to 240 pictures, evenly spaced and never closer than 5 s (`min_gap_s`; a caller that names
+  `frames` keeps the old 2 s floor), 160 px wide, 10 across and at most 6 rows a sheet (`sheet_rows`). Each sheet is the
+  smaller of a JPEG and a WebP, made again smaller once if it passes 400 KB. Sheet 1 is the `sprite` variant and is
+  adopted last; the others are its own private assets, named in its metadata (`sprite_sheets`). `GET
+  /v1/timelines/<id>` lists every sheet with its own tile indexes, and serves each one under its own name. An older
+  single-sheet sprite still answers, and a set with a sheet missing answers `pending`. The service's one-sheet
+  storyboard VTT is made only for a one-sheet sprite, and `sprite.jpg` names the type its bytes are.
+
 - **Seek-bar hover pictures for finished recordings and clips, without the live timeline service (2026-12-28).**
   Every watch page (openvibe.video, `/v`, `/c`) asks `GET /v1/timelines/<med_ id>` for its frames index; with
   `MEDIA_TIMELINE_ENABLED` off (production) all 24 measured on 12-28 answered 404. A finished recording or clip now

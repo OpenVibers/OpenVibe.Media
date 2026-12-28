@@ -32,6 +32,8 @@ const STEP = 'sprite';
 const TYPE = 'object.sprite';
 const LANES = ['live', 'new', 'backfill'];
 const keyFor = (objectId) => `enrich.${STEP}:${objectId}`;
+// A video shorter than this gets no hover pictures when it is ready (at 5 s apart, fewer than 4 of them).
+const READY_MIN_SECONDS = 20;
 
 /** created_at text (YYYY-MM-DD HH:MM:SS UTC, or ISO) → ms, NaN when unreadable. */
 function timeMs(value) {
@@ -134,7 +136,8 @@ async function sweep({ now = Date.now(), batch = config.jobs.enrichBackfillBatch
 
 /**
  * Queue the step for one object the moment it is ready (a recording finalized, a clip cut, an upload completed), so a
- * new video does not wait for the timed run. Off unless MEDIA_ENRICH_ON_READY. The same eligibility, key and lanes as
+ * new video does not wait for the timed run. On unless MEDIA_ENRICH_ON_READY=0; a video known to be shorter than
+ * READY_MIN_SECONDS is not queued (one of unknown length is, the job reads it). The same eligibility, key and lanes as
  * the sweep, read again here (the object may have been deleted, held or put under review since it became ready); only
  * a live or new object is queued (an older one is the backfill's, in its turn). At most MEDIA_ENRICH_BACKFILL_BATCH of
  * these live and new jobs are queued or running at a time: past it the object is left to the timed run. A failed read
@@ -146,6 +149,8 @@ async function queueReady(objectId, { now = Date.now(), batch = config.jobs.enri
         if (await activeCount(['live', 'new']) >= batch) return null;
         const [row] = await candidates(1, objectId);
         if (!row) return null;
+        const seconds = Number(require('../objects/model').parseJson(row.metadata, {}).duration_seconds) || 0;
+        if (seconds > 0 && seconds < READY_MIN_SECONDS) return null;
         const lane = laneOf(row, { now });
         if (lane === 'backfill') return null;
         const r = await require('./queue').enqueue({
@@ -158,4 +163,4 @@ async function queueReady(objectId, { now = Date.now(), batch = config.jobs.enri
     return out;
 }
 
-module.exports = { sweep, plan, queueReady, laneOf, keyFor, skipReason, LANES, BACKFILL_CREATOR: 'system:enrich-backfill' };
+module.exports = { sweep, plan, queueReady, laneOf, keyFor, skipReason, LANES, READY_MIN_SECONDS, BACKFILL_CREATOR: 'system:enrich-backfill' };

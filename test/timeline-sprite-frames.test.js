@@ -135,6 +135,40 @@ const http = require('node:http');
         assert.equal((await get(sheetOf(again))).buf.toString(), 'a newer, longer sheet');
     });
 
+    await check('several sheets (object.sprite since 12-28): every sheet listed with its own tile indexes, each served under its own name', async () => {
+        const v = await item('vod', { duration: 80 });
+        // 16 tiles 5 s apart, 4 a row, 2 rows a sheet: sheets of tiles 0-7 and 8-15; tile 9 is a gap.
+        const layout = { count: 16, interval_seconds: 5, columns: 4, rows: 4, tile_width: 160, tile_height: 90, sheet_rows: 2, black_tiles: [9] };
+        const sheet = async (bytes, mime, metadata) => {
+            const file = path.join(tmp, `sheet-${v.objectId}-${bytes.length}`);
+            fs.writeFileSync(file, bytes);
+            const id = await model.createObject({ app_id: 'live', kind: 'asset', visibility: 'private', lifecycle_status: 'ready', mime_type: mime,
+                size_bytes: bytes.length, owner_subject: 'user:fixture', owner_user_id: 5, metadata });
+            await model.upsertLocation(id, { provider: 'local', key: file, state: 'present', size_bytes: bytes.length });
+            return id;
+        };
+        const second = await sheet(Buffer.from('second sheet, webp'), 'image/webp', { sprite_sheet: { of: v.objectId, first: 8, count: 8, rows: 2 } });
+        const first = await sheet(Buffer.from('first sheet'), 'image/jpeg', { sprite: layout, source_duration_seconds: 80, sprite_sheets: [{ object_id: second, first: 8, count: 8 }] });
+        await model.setVariant(v.objectId, 'sprite', first);
+        const r = await get(`/v1/timelines/${v.objectId}`);
+        assert.equal(r.json.frames.status, 'ready');
+        const [a, b] = r.json.frames.sheets;
+        assert.equal(r.json.frames.sheets.length, 2);
+        assert.deepEqual([a.from_ms, a.to_ms, a.cols, a.rows, a.tiles.length], [0, 40000, 4, 2, 8]);
+        assert.deepEqual([b.from_ms, b.to_ms, b.cols, b.rows, b.tiles.length], [40000, 80000, 4, 2, 7], 'the gap tile is left out');
+        assert.deepEqual(b.tiles[0], { index: 0, at_ms: 42500 }, 'a sheet counts its tiles from its own first');
+        assert.ok(!b.tiles.some((t) => t.index === 1), 'tile 9 is the second sheet\'s tile 1');
+        assert.match(b.url, /\.webp$/);
+        const sa = await get(new URL(a.url, 'https://x.test').pathname);
+        const sb = await get(new URL(b.url, 'https://x.test').pathname);
+        assert.equal(sa.buf.toString(), 'first sheet');
+        assert.deepEqual([sb.status, sb.type, sb.buf.toString()], [200, 'image/webp', 'second sheet, webp']);
+        // A half set is never shown: with the second sheet gone the recording is pending again.
+        await db.run("UPDATE media_objects SET lifecycle_status = 'deleted' WHERE id = ?", [second]);
+        assert.equal((await get(`/v1/timelines/${v.objectId}`)).json.frames.status, 'pending');
+        sameAsMissing(await get(new URL(b.url, 'https://x.test').pathname), 'a sheet of a broken set');
+    });
+
     await check('a clip has them too', async () => {
         const c = await item('clip');
         await giveSprite(c.objectId);
