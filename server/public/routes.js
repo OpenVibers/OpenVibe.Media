@@ -746,7 +746,7 @@ router.get('/updates', (req, res) => {
         // The trail the structured data names is on the page: nothing in the data that the page does not show.
         css: '.ov-crumbs{font-size:.9rem;margin:0 0 1rem;color:var(--text-secondary,inherit)}.ov-crumbs a{color:inherit}',
         body: `<nav class="ov-crumbs" aria-label="Breadcrumbs"><a href="/">OpenVibe.Media</a> / <span aria-current="page">What shipped</span></nav>`
-            + frame.updatesBody({ service: 'media', siteName: 'OpenVibe.Media' }) + `<script src="${ovServe.url('shipped.js')}" defer></script>`,
+            + frame.updatesBody({ service: 'media', siteName: 'OpenVibe.Media', ...drill.shippedRows() }) + `<script src="${ovServe.url('shipped.js')}" defer></script>`,
         footer: { variant: 'full' },
     }));
 });
