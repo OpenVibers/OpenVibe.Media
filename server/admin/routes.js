@@ -221,7 +221,7 @@ router.get('/vods', async (req, res) => {
             SELECT user_id, COUNT(*) AS "vodCount", COALESCE(SUM(file_size), 0)::bigint AS "totalSize"
             FROM vods WHERE app_id = ?
             GROUP BY user_id
-            ORDER BY totalSize DESC
+            ORDER BY "totalSize" DESC
             LIMIT 20
         `, [req.appId]);
 
@@ -301,11 +301,11 @@ router.get('/tiers', async (req, res) => {
         const appCounts = await db.get(`
             SELECT
                 SUM(CASE WHEN COALESCE(storage_provider, 'local') = 'local' THEN 1 ELSE 0 END) AS "localCount",
-                SUM(CASE WHEN storage_provider = 'b2' THEN 1 ELSE 0 END) AS b2Count,
-                SUM(CASE WHEN storage_provider = 'r2' THEN 1 ELSE 0 END) AS r2Count,
+                SUM(CASE WHEN storage_provider = 'b2' THEN 1 ELSE 0 END) AS "b2Count",
+                SUM(CASE WHEN storage_provider = 'r2' THEN 1 ELSE 0 END) AS "r2Count",
                 SUM(CASE WHEN COALESCE(storage_provider, 'local') = 'local' THEN file_size ELSE 0 END)::bigint AS "localBytes",
-                SUM(CASE WHEN storage_provider = 'b2' THEN file_size ELSE 0 END)::bigint AS b2Bytes,
-                SUM(CASE WHEN storage_provider = 'r2' THEN file_size ELSE 0 END)::bigint AS r2Bytes
+                SUM(CASE WHEN storage_provider = 'b2' THEN file_size ELSE 0 END)::bigint AS "b2Bytes",
+                SUM(CASE WHEN storage_provider = 'r2' THEN file_size ELSE 0 END)::bigint AS "r2Bytes"
             FROM vods WHERE app_id = ?
         `, [req.appId]) || {};
 
@@ -716,7 +716,10 @@ router.get('/ops/object', async (req, res) => {
 // ── GET /b2-reads — the paid store's reads by purpose against its daily cap ──
 router.get('/b2-reads', async (req, res) => {
     try {
-        res.json(await require('../placement/b2-reads').report({ days: req.query.days }));
+        // One clock for both reads: across midnight they would otherwise describe two different UTC days.
+        const now = Date.now();
+        res.json({ ...(await require('../placement/b2-reads').report({ now, days: req.query.days })),
+            crawler_reservations: await require('../placement/crawler-share').snapshot(now) });
     } catch (err) {
         // Never an empty day: a report that could not be read is an error, not "nothing was read".
         console.error('[Admin] B2 reads report error:', err.message);

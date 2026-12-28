@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **A browser recording whose segments merge late keeps its order (2026-12-27).** When a MediaRecorder segment does
+  not merge, the later segments now wait behind it, at the next segment switch, at finalize and on the `vod.finalize`
+  retry. Once the merge works, they all go in, in the order they were recorded. Before this, a later segment could be
+  merged ahead of the one that had failed. A segment folder that cannot be read now counts as "still waiting", not
+  as "nothing to merge", so the retry keeps the recording hidden and does not publish only the part that merged. Two
+  merge passes of one recording now run one after the other. A recording waiting for that retry stays on this disk,
+  next to its segments: an admin's move to B2 and the R2 promotion now refuse it, as the storage sweep already did.
+
+- **Sign-out everywhere ends every older session token here (2026-12-27, audit).** After Network moves a person's
+  cutoff (`network.user.token_valid_after`), a session token issued before it is refused on every path that reads a
+  Network user JWT: frames, transcripts, audio events, timelines and clips (`timelines/access.authenticate`), the
+  view-count reader (`auth.viewerOf`, `viewerSubject`) and the attachment routes, as the site sign-in, share viewers
+  and delegated tokens already were. Tokens issued after the cutoff keep working.
+- **Admin storage lists show real figures (2026-12-27, audit).** `GET /api/v1/:app/admin/storage/vods` answers its
+  list and per-user summary (largest first) again instead of 500, and `GET /api/v1/:app/admin/storage/tiers` counts
+  the items and bytes in B2 and R2, for the app and service-wide (VODs and clips), instead of 0.
 - **Clips cut in recording time before the cap are capped once (2026-12-25, audit).** Before #890 a clip cut with
   `recording_time=1` over a private multi-part recording was saved public. At the first boot of this release, every
   clip in recording time that is more visible than its recording (its first part, the recording's own object and every
@@ -170,6 +186,17 @@
   finalize issue, no hold or broadcast-part protection. Otherwise the master stays and the log says why. The health
   job's clean scan only probes, so it decodes the served file's opening seconds itself before it reclaims a master (an
   offloaded file cannot be decoded here and keeps it). The sweep only takes masters of removed, unheld VODs.
+- **A clip download with a missing piece fails instead of saving a broken file (2026-12-23).** A virtual clip is
+  downloaded as its playlist remuxed by ffmpeg as it is sent. ffmpeg skips a segment it cannot read with only a
+  warning and still exits 0, and a remux that failed or was stopped after its first bytes ended the answer normally,
+  so the browser saved a clip with a hole or a missing end as a whole file. Now such a remux cuts the connection, and
+  the browser marks the download failed; one that fails before its first bytes stays a 502. A segment whose answer
+  breaks off part way counts as unread too: ffmpeg says only "Stream ends prematurely" of it, and nothing at all when
+  the connection is reset, so the remux's own reads of a B2 copy now come through Media whole and checked (failing
+  over to the next copy, or a 404 the remux stops on) instead of a redirect. Players keep the redirect. What those
+  reads take from B2 counts against its daily cap as clip downloads (`download`), not as playback. Media also watches
+  its own answers to the remux's reads: one that is an error or does not end whole (a file that failed while it was
+  sent, a reset connection) stops the remux, whatever ffmpeg says of it.
 - **A review queue for Network's review inbox (2026-12-22).** Images held by the unsafe-image review had no list a
   person could read, so Network's review inbox could not show them beside the publications. `GET
   /api/v1/review-queue` answers the pending and hidden images, oldest first, to staff holding
