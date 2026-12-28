@@ -23,6 +23,7 @@
 'use strict';
 
 const express = require('express');
+const seoLib = require('openvibe-shared/seo');
 const ovServe = require('openvibe-shared/serve');
 const cache = require('openvibe-shared/cache-policy');
 const path = require('path');
@@ -743,8 +744,19 @@ router.get('/updates', (req, res) => {
     const pf = require('./page-frame');
     const frame = require('openvibe-shared/frame');
     res.set('Cache-Control', cache.htmlHeaders({ maxAge: 60 })).type('html').send(pf.page({
-        seo: { title: 'What shipped on OpenVibe.Media', description: 'Every change deployed to OpenVibe.Media, newest first, with the Patch notes that gather them.', canonical: pf.abs('/updates') },
-        body: frame.updatesBody({ service: 'media', siteName: 'OpenVibe.Media' }) + `<script src="${ovServe.url('shipped.js')}" defer></script>`,
+        // The page says what it is, which site it is on and where it sits (the owner, 12-27), and names its Markdown twin.
+        seo: { title: 'What shipped on OpenVibe.Media', description: 'Every change deployed to OpenVibe.Media, newest first, with the Patch notes that gather them.', canonical: pf.abs('/updates'),
+            jsonLd: [seoLib.jsonLd.webPage({ name: 'What shipped on OpenVibe.Media', url: pf.abs('/updates'), description: 'Every change deployed to OpenVibe.Media, newest first, with the Patch notes that gather them.', siteUrl: pf.abs('/') }),
+                seoLib.jsonLd.breadcrumbs([{ name: 'OpenVibe.Media', url: pf.abs('/') }, { name: 'What shipped', url: pf.abs('/updates') }]),
+                // The site the page is part of, and OpenVibe as its publisher, named here as the home names them: the
+                // pinned Shared adds neither to a page that writes its own graph.
+                seoLib.jsonLd.website({ name: 'OpenVibe.Media', url: pf.abs('/'), description: 'Video hosting for the OpenVibe network: public videos, clips and files to watch without an account.' }),
+                seoLib.jsonLd.organization()] },
+        agentLayer: true,
+        // The trail the structured data names is on the page: nothing in the data that the page does not show.
+        css: '.ov-crumbs{font-size:.9rem;margin:0 0 1rem;color:var(--text-secondary,inherit)}.ov-crumbs a{color:inherit}',
+        body: `<nav class="ov-crumbs" aria-label="Breadcrumbs"><a href="/">OpenVibe.Media</a> / <span aria-current="page">What shipped</span></nav>`
+            + frame.updatesBody({ service: 'media', siteName: 'OpenVibe.Media' }) + `<script src="${ovServe.url('shipped.js')}" defer></script>`,
         footer: { variant: 'full' },
     }));
 });
