@@ -9,8 +9,7 @@
  * Isolated by construction: it refuses DATABASE_URL, NODE_ENV=production and MEDIA_HEADROOM_CMD, in the environment or
  * named in ./.env (exit 2), opens a
  * fresh embedded database and fresh folders in a temporary directory, and its "B2" is a fake S3 it serves itself on
- * 127.0.0.1, which also takes B2's native uploads in this process (the real uploader calls api.backblazeb2.com). No
- * real bucket, provider, host command or live workload is touched, and nothing costs money.
+ * 127.0.0.1. No real bucket, provider, host command or live workload is touched, and nothing costs money.
  *
  * Phases, each with the same jobs, the same work per job and the same lane caps:
  *   before            the gate off (today's default): heavy (batch) and light (critical) jobs both run
@@ -19,7 +18,7 @@
  * for each of the host's limits (OpenVibe.Host lib/headroom.js defaults): disk free 15 %, CPU busy 80 % over 15 min,
  * event-loop p99 0.25 s, and a firing DiskAlmostFull/MemoryLow alert. Their answers go through Media's real parse().
  * An above phase ends with the answer back at run and records how long the held batch took to drain.
- * Then one real offload fails (every upload answers 500): the recording must stay local and playable; the next offload
+ * Then one real offload fails (every PUT answers 500): the recording must stay local and playable; the next offload
  * must succeed with the same bytes in B2 and the copy served from there.
  *
  * Each phase records CPU (process user+system ms), event-loop delay (p50/p99/max ms) and utilization, jobs done
@@ -70,21 +69,10 @@ function dotenvFile(file = path.resolve('.env')) {
     try { return require('dotenv').parse(fs.readFileSync(file)); } catch (err) { if (err.code === 'ENOENT') return {}; throw err; }
 }
 
-/** A fake S3 on 127.0.0.1 (path style): HEAD, GET, PUT, DELETE, and B2's native upload (b2Upload, in this process);
- *  `fail` makes every upload answer 500. A HEAD shows a native upload's SHA-256 file info, as B2 does. */
+/** A fake S3 on 127.0.0.1 (path style): HEAD, GET, PUT, DELETE; `fail` makes every PUT answer 500. */
 async function fakeS3() {
     const store = new Map();
-    const meta = new Map();   // key → the SHA-256 file info of bytes put through B2's native API
     const s = { store, fail: false, puts: 0, failed: 0 };
-    // Stands in for server/vod/b2-native-upload.js upload(): the same answer, the bytes kept here.
-    s.b2Upload = async ({ key, filePath }) => {
-        s.puts++;
-        if (s.fail) { s.failed++; throw new Error('B2 file upload returned HTTP 500'); }
-        const body = await fs.promises.readFile(filePath);
-        const sha256 = crypto.createHash('sha256').update(body).digest('hex');
-        store.set(key, body); meta.set(key, sha256);
-        return { size: body.length, sha256 };
-    };
     const unchunk = (buf) => {
         const out = []; let i = 0;
         for (;;) {
@@ -105,11 +93,11 @@ async function fakeS3() {
                 if (s.fail) { s.failed++; res.writeHead(500, { 'Content-Type': 'application/xml' }); return res.end('<Error><Code>InternalError</Code></Error>'); }
                 let body = Buffer.concat(chunks);
                 if (req.headers['x-amz-decoded-content-length'] || /aws-chunked/.test(req.headers['content-encoding'] || '')) body = unchunk(body);
-                store.set(key, body); meta.delete(key); res.writeHead(200, { ETag: '"e"' }); return res.end();
+                store.set(key, body); res.writeHead(200, { ETag: '"e"' }); return res.end();
             }
-            if (req.method === 'DELETE') { store.delete(key); meta.delete(key); res.writeHead(204); return res.end(); }
+            if (req.method === 'DELETE') { store.delete(key); res.writeHead(204); return res.end(); }
             if (!obj) { res.writeHead(404); return res.end(); }
-            res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', ...(meta.has(key) ? { 'x-amz-meta-sha256': meta.get(key) } : {}) });
+            res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"' });
             res.end(req.method === 'GET' ? obj : undefined);
         });
     });
@@ -130,8 +118,6 @@ function isolate(root, s3) {
     });
     // Emptied, not deleted: config.js loads ./.env with dotenv, which puts a deleted key back from that file.
     for (const k of ['MEDIA_R2_ENDPOINT', 'MEDIA_R2_BUCKET', 'EVENTS_URL', 'MEDIA_HEADROOM_CMD']) process.env[k] = '';
-    // B2 uploads go through B2's native API, not the S3 endpoint: they too go to the fake (it reads no config).
-    require('../server/vod/b2-native-upload').upload = s3.b2Upload;
 }
 
 /**

@@ -11,7 +11,6 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
-const receipts = require('./helpers/fake-store-receipts');
 
 (async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-tierlog-'));
@@ -52,14 +51,14 @@ const receipts = require('./helpers/fake-store-receipts');
                 const obj = store.get(key);
                 if (req.method === 'HEAD' || req.method === 'GET') {
                     if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
-                    res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/webm', ...(req.method === 'HEAD' ? receipts.headers(obj) : {}) });
+                    res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/webm' });
                     return res.end(req.method === 'GET' ? obj : undefined);
                 }
                 if (req.method === 'PUT') {
                     if (refusePutTo === bucket) { res.writeHead(500, { 'Content-Type': 'application/xml' }); return res.end('<Error><Code>InternalError</Code></Error>'); }
                     let body = Buffer.concat(chunks);
                     if (req.headers['x-amz-decoded-content-length'] || /aws-chunked/.test(req.headers['content-encoding'] || '')) body = decodeAwsChunked(body);
-                    store.set(key, receipts.notePut(req, body));
+                    store.set(key, body);
                     res.writeHead(200, { ETag: '"e"' });
                     return res.end();
                 }
@@ -67,12 +66,6 @@ const receipts = require('./helpers/fake-store-receipts');
                 res.writeHead(405); res.end();
             }
         });
-    });
-
-    // B2 uploads go through B2's native API: here into the fake B2 bucket, refused like a PUT.
-    receipts.fakeB2Native((key, body) => {
-        if (refusePutTo === 'b2-bucket') throw new Error('B2 file upload returned HTTP 500');
-        buckets['b2-bucket'].set(key, body);
     });
 
     (async () => {
@@ -106,8 +99,7 @@ const receipts = require('./helpers/fake-store-receipts');
             const name = `vod-${app}-${id}-1726900000000.webm`;
             const key = `vods/${name}`;
             if (provider === 'local') fs.writeFileSync(path.join(process.env.VOD_PATH, name), bytes);
-            // Remote copies as the current code leaves them: each with its store's receipt for the bytes.
-            else { buckets['b2-bucket'].set(key, receipts.stored('b2', bytes)); if (provider === 'r2') buckets['r2-bucket'].set(key, receipts.stored('r2', bytes)); }
+            else { buckets['b2-bucket'].set(key, bytes); if (provider === 'r2') buckets['r2-bucket'].set(key, bytes); }
             await db.run(`INSERT INTO vods (id, app_id, title, file_path, file_size, is_public, visibility, duration_seconds, storage_provider, storage_key, view_count, last_accessed_at, created_at) OVERRIDING SYSTEM VALUE
                     VALUES (?, ?, 't', ?, ?, 1, 'public', 60, ?, ?, ?, ${accessed ? `datetime('now', '${accessed}')` : 'NULL'}, datetime('now')) RETURNING id`,
             [id, app, path.join(process.env.VOD_PATH, name), bytes.length, provider, provider === 'local' ? null : key, views]);

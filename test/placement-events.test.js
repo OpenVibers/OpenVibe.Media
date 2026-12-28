@@ -37,13 +37,10 @@ const path = require('path');
     storage.providerAvailable = () => true;
     storage.providerConfigured = () => true;
     storage.bucketFor = () => 'r2-bucket';
-    // Like the storage engine: the receipt of a validated upload names the size and SHA-256 of the bytes R2 holds.
     storage.uploadFile = async (_provider, key, file) => {
         const bytes = fs.readFileSync(file);
         if (corrupt) bytes[0] ^= 0xff;
         copies.set(key, bytes);
-        const digest = crypto.createHash('sha256').update(bytes).digest();
-        return { size: bytes.length, sha256: digest.toString('hex'), providerChecksum: digest.toString('base64') };
     };
     storage.headObject = async (_provider, key) => copies.has(key) ? { size: copies.get(key).length } : null;
     storage.sha256Object = async (_provider, key) => copies.has(key)

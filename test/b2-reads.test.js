@@ -10,7 +10,6 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const http = require('http');
-const receipts = require('./helpers/fake-store-receipts');
 
 (async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-b2reads-'));
@@ -34,20 +33,18 @@ const receipts = require('./helpers/fake-store-receipts');
                     if (refused) { res.writeHead(403, { 'Content-Type': 'application/xml' }); return res.end('<Error><Code>AccessDenied</Code><Message>cap exceeded</Message></Error>'); }
                 }
                 if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
-                res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/webm', ...(req.method === 'HEAD' ? receipts.headers(obj) : {}) });
+                res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/webm' });
                 if (req.method === 'HEAD') return res.end();
                 // A slow read: half now, the rest when the test lets it go.
                 if (key.includes('-slow-')) { res.write(obj.subarray(0, obj.length / 2)); return slowGate.then(() => res.end(obj.subarray(obj.length / 2))); }
                 if (key.includes('-cut-')) { res.write(obj.subarray(0, obj.length / 2)); return setTimeout(() => res.destroy(), 100); }
                 return res.end(obj);
             }
-            if (req.method === 'PUT') { store.set(key, receipts.notePut(req, receipts.putBody(req, chunks))); res.writeHead(200, { ETag: '"e"' }); return res.end(); }
+            if (req.method === 'PUT') { store.set(key, Buffer.concat(chunks)); res.writeHead(200, { ETag: '"e"' }); return res.end(); }
             if (req.method === 'DELETE') { store.delete(key); res.writeHead(204); return res.end(); }
             res.writeHead(405); res.end();
         });
     });
-    // B2 uploads go through B2's native API: here into the fake B2 bucket.
-    receipts.fakeB2Native((key, body) => { buckets['b2-bucket'].set(key, body); });
     await new Promise((r) => s3.listen(0, '127.0.0.1', r));
     const endpoint = `http://127.0.0.1:${s3.address().port}`;
     Object.assign(process.env, {
@@ -354,11 +351,9 @@ const receipts = require('./helpers/fake-store-receipts');
         const already = await storage.moveToCold(46, { layout: false });
         assert.deepStrictEqual([already.ok, already.already], [true, true], 'HEAD-only reconciliation still moves');
         assert.strictEqual((await db.get('SELECT storage_provider FROM vods WHERE id = 46')).storage_provider, 'b2');
-        // If R2 already has the complete copy, promotion likewise needs only HEAD. Both copies are as the current code
-        // leaves them, each with its store's SHA-256 receipt: the HEADs then show they are the same bytes.
+        // If R2 already has the complete copy, promotion likewise needs only HEAD.
         const placed = await db.get('SELECT * FROM vods WHERE id = 46');
-        buckets['b2-bucket'].set(placed.storage_key, receipts.stored('b2', buckets['b2-bucket'].get(placed.storage_key)));
-        buckets['r2-bucket'].set(placed.storage_key, receipts.stored('r2', bytes(4096, 7)));
+        buckets['r2-bucket'].set(placed.storage_key, bytes(4096, 7));
         const promoted = await storage.promoteToR2(46, { trigger: 'admin' });
         assert.strictEqual(promoted.ok, true, 'HEAD-only promotion is not a download');
         assert.strictEqual((await db.get('SELECT storage_provider FROM vods WHERE id = 46')).storage_provider, 'r2');
