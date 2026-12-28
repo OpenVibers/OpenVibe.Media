@@ -2,6 +2,53 @@
 
 ## Unreleased
 
+- **The older recordings get their hover pictures gently, within the B2 budget (2026-12-28).** The enrichment backfill
+  (`MEDIA_ENRICH_BACKFILL_MIN`, still off) now takes older objects with a copy on this disk first (no store read), then
+  by views per day since made (the newer and the more watched first), one at a time and at most
+  `MEDIA_ENRICH_BACKFILL_PER_HOUR` (30) queued in any hour, counted from the jobs table so a restart keeps the pace; `0`
+  pauses them. None is queued while somebody records or the host's headroom says defer. Once today's B2 reads reach the
+  background share of the daily cap (`b2BackgroundShare`) only objects on this disk go and the rest wait for the next
+  UTC day; a seek-path job over a remote copy waits too. Their ffmpeg runs at nice 15 on one thread. Every
+  `object.sprite` and `object.frames` result now says `read { store_bytes, seconds }` (`uncounted: true` when ffmpeg
+  also read a presigned link, whose bytes are not counted yet). A tenant's own request and new recordings keep full
+  speed.
+
+- **Hover pictures are made for every new recording and clip of 20 s or more, up to 240, on several small sheets
+  (2026-12-28).** `MEDIA_ENRICH_ON_READY` is now on by default (`0` turns it off): a finished recording, a cut clip or a
+  completed video upload queues its `object.sprite` job, unless it is known to be shorter than 20 s. One the queueing
+  left out (its room of `MEDIA_ENRICH_BACKFILL_BATCH` was full, its read failed, the process stopped between) is queued by
+  the worker's catch-up every 5 min once room opens, so no new video stays `pending` for good. In the heavy lane
+  every enrichment job now waits while any other job of the lane is due, so a recording's own work always goes first.
+  The default sheet: up to 240 pictures, evenly spaced and never closer than 5 s (`min_gap_s`; a caller that names
+  `frames` keeps the old 2 s floor), 160 px wide, 10 across and at most 6 rows a sheet (`sheet_rows`). Each sheet is the
+  smaller of a JPEG and a WebP, made again smaller once if it passes 400 KB. Sheet 1 is the `sprite` variant and is
+  adopted last; the others are its own private assets, named in its metadata (`sprite_sheets`). `GET
+  /v1/timelines/<id>` lists every sheet with its own tile indexes, and serves each one under its own name. An older
+  single-sheet sprite still answers, and a set with a sheet missing answers `pending`. The service's one-sheet
+  storyboard VTT is made only for a one-sheet sprite, and `sprite.jpg` names the type its bytes are.
+
+- **Seek-bar hover pictures for finished recordings and clips, without the live timeline service (2026-12-28).**
+  Every watch page (openvibe.video, `/v`, `/c`) asks `GET /v1/timelines/<med_ id>` for its frames index; with
+  `MEDIA_TIMELINE_ENABLED` off (production) all 24 measured on 12-28 answered 404. A finished recording or clip now
+  answers the index the players read (`frames { status, max_distance_ms, sheets [{ url, from_ms, to_ms, cols, rows,
+  tile_w, tile_h, tiles [{ index, at_ms }] }], recent }`, `gaps`) from its `sprite` variant, and the sheet at
+  `/v1/timelines/<id>/sheets/<name>`, a name that changes with the sheet. Without a sheet yet it answers status
+  `pending` (200), so the bar shows the time and no error. A tile the sprite job filled black for missing footage is
+  left out; there the bar shows the nearest picture, at most one interval away (5 to 30 s), as on a live stream.
+  Access is the watch page's, asked on every read of the index
+  and of each sheet: private, Specific people and sandbox items only for their owning app, owner, staff and share list;
+  a refusal is the missing id's 404. A sandbox item stays closed whatever its share row says: a public or link share
+  row no longer opens a closed item's pictures to every signed-in viewer (the SDK's `canView` grants those audiences
+  to everybody, so `mayReadClosed` no longer asks it for them; also `/t/`). The pictures are cut from
+  the item's own video, so whoever may watch its page may see them: a public clip of a closed recording has them, as
+  it has its page. A source under review or gone still makes a clip's missing. Only public items may be cached (a ready
+  index 60 s, a sheet 5 minutes under its content name; a pending index never); the rest
+  is `private, no-store`. A public or unlisted sheet may be painted by another site (openvibe.video), a closed one
+  only on this site. Made private, the item's index and sheets are purged at Cloudflare with its pictures. With the
+  service on, its snapshot gains these frames when it has none, and where it has no timeline the sprite answers
+  under the same rules. Every other timeline path stays 404 while the service is off
+  (`server/timelines/sprite-frames.js`, `server/thumbnails/private-pictures.js`).
+
 - **The preview and thumbnail backfills read each item's last job from an index, once per window (2026-12-28).**
   Finding the newest `preview.make` / `thumbnail.regenerate` job of a vod or clip was the database's busiest statement
   in production (11-18 to 12-28: 2.1 million reads, 22 ms each, 13 hours). Each read went through every job of the

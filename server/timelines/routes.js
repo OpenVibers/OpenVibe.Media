@@ -52,7 +52,7 @@ function parseAtParam(value) {
     return Number.isFinite(ms) ? ms : null;
 }
 
-function createRoutes({ service, clip = null }) {
+function createRoutes({ service, clip = null, enabled = true, sprites = null }) {
     const root = express.Router();
     const router = express.Router();
     // Preflight only for real timeline endpoint/method pairs (shared with server/index.js so the tenant
@@ -94,11 +94,26 @@ function createRoutes({ service, clip = null }) {
     const cors = (res, actor) => {
         if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
     };
-    router.get('/:objectId', read(async (req, res, actor) => {
-        const payload = await service.snapshot(req.params.objectId, actor);
+    // With the timeline service off, a finished recording's or clip's seek-bar pictures come from its sprite
+    // (sprite-frames.js) under the watch page's access; with it on, the service answers and the sprite fills in where
+    // it has no frames. Every other path keeps the service's answer (404 while it is off).
+    const spriteOnly = (handler) => withCors((req, res, next) => (sprites && !enabled ? handler(req, res) : next()));
+    router.get('/:objectId', spriteOnly((req, res) => sprites.index(req, res)), read(async (req, res, actor) => {
+        let payload;
+        try {
+            payload = await service.snapshot(req.params.objectId, actor);
+        } catch (err) {
+            if (sprites && err?.status === 404) return sprites.index(req, res);
+            throw err;
+        }
+        if (sprites && payload && !payload.frames) {
+            const frames = await sprites.framesFor(req, req.params.objectId).catch(() => null);
+            if (frames && frames.status === 'ready') payload = { ...payload, frames };
+        }
         cors(res, actor);
         return res.json(payload);
     }));
+    router.get('/:objectId/sheets/:name', withCors((req, res, next) => (sprites ? sprites.sheet(req, res) : next())));
     router.get('/:objectId/recap', read(async (req, res, actor) => {
         const parsed = parseQuery(req.query || {});
         if (!parsed.ok) return http.sendProblem(res, 400, 'timeline.invalid_query', { detail: parsed.detail });
@@ -138,7 +153,8 @@ function createRoutes({ service, clip = null }) {
     router.get('/:objectId/sprite.jpg', read(async (req, res, actor) => {
         const bytes = await service.sprite(req.params.objectId, actor);
         cors(res, actor);
-        return sendBytes(req, res, bytes, 'image/jpeg');
+        // A sheet is the smaller of a JPEG and a WebP (object.sprite since 12-28): name the type its bytes are.
+        return sendBytes(req, res, bytes, bytes.subarray(8, 12).toString('latin1') === 'WEBP' ? 'image/webp' : 'image/jpeg');
     }));
     const markerFailure = (res, next, err) => {
         if (res.headersSent) return next(err);

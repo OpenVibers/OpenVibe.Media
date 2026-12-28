@@ -5,7 +5,7 @@ const assert = require('assert');
 const http = require('http');
 const express = require('express');
 const { createRoutes } = require('../server/frames/routes');
-const { isFrameReadPreflight } = require('../server/frames/preflight');
+const { isFrameReadPreflight, isFrameBatchPreflight } = require('../server/frames/preflight');
 
 (async () => {
     const OBJECT = 'med_' + 'A'.repeat(26);
@@ -93,7 +93,17 @@ const { isFrameReadPreflight } = require('../server/frames/preflight');
             `/api/v1/frames/${OBJECT}/assets`, `/api/v1/frames/${OBJECT}/assets/a/b`, '/api/v1/frames/med_short/image', `/api/v2/frames/${OBJECT}`]) {
             assert.strictEqual(isFrameReadPreflight(p, 'GET'), false, `${p} keeps the tenant preflight`);
         }
-        console.log('frames cors: browser preflight for read routes, search unchanged, public read CORS');
+        // The frame batch (an anonymous POST read) leaves the tenant preflight only as a POST preflight on a canonical ID.
+        const batchPath = `/api/v1/frames/${OBJECT}/batch`;
+        assert.strictEqual(isFrameBatchPreflight(batchPath, 'POST'), true, 'batch POST bypasses the tenant preflight');
+        assert.strictEqual(isFrameBatchPreflight(batchPath + '/', 'post'), true, 'batch/ POST bypasses the tenant preflight');
+        for (const m of ['GET', 'PUT', 'DELETE', '', undefined]) assert.strictEqual(isFrameBatchPreflight(batchPath, m), false, `batch ${m} stays tenant-owned`);
+        for (const p of [`/v1/frames/${OBJECT}/batch`, '/api/v1/frames/med_short/batch', '/api/v1/frames/stats/batch',
+            `/api/v1/frames/${OBJECT}/batch/x`, `/api/v1/frames/${OBJECT}/search`, `/api/v2/frames/${OBJECT}/batch`]) {
+            assert.strictEqual(isFrameBatchPreflight(p, 'POST'), false, `${p} keeps the tenant preflight`);
+        }
+        assert.strictEqual(isFrameReadPreflight(batchPath, 'GET'), false, 'the batch is not a frame read');
+        console.log('frames cors: browser preflight for read routes and the batch, search unchanged, public read CORS');
     } finally {
         await new Promise((resolve) => server.close(resolve));
     }

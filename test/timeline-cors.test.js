@@ -36,7 +36,13 @@ const { isTimelinePreflight } = require('../server/timelines/preflight');
         setMarker: async (id, markerId, marker) => ({ marker: { id: markerId, at_ms: marker.at_ms, kind: marker.kind }, created: true, revision: 2 }),
         removeMarker: async (id, markerId) => ({ marker_id: markerId, removed: true, revision: 3 }),
     };
-    app.use(createRoutes({ service }));
+    // The seek-bar sheet route (sprite-frames.js): a bearer reader on openvibe.video preflights it cross-origin.
+    const sprites = {
+        index: (req, res) => res.json({ frames: { status: 'pending' } }),
+        framesFor: async () => null,
+        sheet: (req, res) => res.type('image/webp').end(Buffer.from('RIFF0000WEBP')),
+    };
+    app.use(createRoutes({ service, sprites }));
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -52,6 +58,9 @@ const { isTimelinePreflight } = require('../server/timelines/preflight');
             [`/${OBJECT}/storyboard.vtt`, 'GET', ['GET', 'HEAD']],
             [`/${OBJECT}/sprite.jpg`, 'GET', ['GET', 'HEAD']],
             [`/${OBJECT}/asset/${EPOCH}/init.mp4`, 'GET', ['GET', 'HEAD']],
+            [`/${OBJECT}/sheets/0123456789abcdef.jpg`, 'GET', ['GET', 'HEAD']],
+            [`/${OBJECT}/sheets/0123456789abcdef.webp`, 'GET', ['GET', 'HEAD']],
+            [`/${OBJECT}/sheets/0123456789abcdef.webp`, 'HEAD', ['GET', 'HEAD']],
             [`/${OBJECT}/markers/topic_1`, 'PUT', ['PUT', 'DELETE']],
             [`/${OBJECT}/markers/topic_1`, 'DELETE', ['PUT', 'DELETE']],
         ];
@@ -74,6 +83,11 @@ const { isTimelinePreflight } = require('../server/timelines/preflight');
             [`/api/v1/timelines/${OBJECT}/events`, 'GET'],
             [`/api/v1/timelines/${OBJECT}`, 'POST'],
             [`/api/v1/timelines/${OBJECT}/markers/topic_1`, 'GET'],
+            // Only a sheet's content name, and only a read, is a timeline sheet preflight.
+            [`/api/v1/timelines/${OBJECT}/sheets/0123456789abcdef.webp`, 'DELETE'],
+            [`/api/v1/timelines/${OBJECT}/sheets/0123456789abcdef.png`, 'GET'],
+            [`/api/v1/timelines/${OBJECT}/sheets/not-a-sheet.jpg`, 'GET'],
+            ['/api/v1/timelines/recordings/sheets/0123456789abcdef.jpg', 'GET'],
         ]) {
             const r = await preflight(pathname, method);
             assert.strictEqual(r.status, 204, `${pathname} OPTIONS status`);
@@ -123,6 +137,7 @@ const { isTimelinePreflight } = require('../server/timelines/preflight');
             ['/storyboard.vtt', 'GET', ['GET', 'HEAD']],
             ['/sprite.jpg', 'GET', ['GET', 'HEAD']],
             [`/asset/${EPOCH}/init.mp4`, 'GET', ['GET', 'HEAD']],
+            ['/sheets/0123456789abcdef.webp', 'GET', ['GET', 'HEAD']],
             ['/markers/topic_1', 'PUT', ['PUT', 'DELETE']],
             ['/markers/topic_1', 'DELETE', ['PUT', 'DELETE']],
         ];
@@ -172,6 +187,11 @@ const { isTimelinePreflight } = require('../server/timelines/preflight');
         const read = await fetch(`${base}/v1/timelines/${OBJECT}`, { headers: { Origin: 'https://openvibe.live' } });
         assert.strictEqual(read.status, 200);
         assert.strictEqual(read.headers.get('access-control-allow-origin'), '*', 'matched timeline read is readable cross-origin');
+        for (const basePath of ['/v1/timelines', '/api/v1/timelines']) {
+            const sheet = await fetch(`${base}${basePath}/${OBJECT}/sheets/0123456789abcdef.webp`, { headers: { Origin: 'https://openvibe.video', Authorization: 'Bearer viewer' } });
+            assert.strictEqual(sheet.status, 200, `${basePath} sheet read answers`);
+            assert.strictEqual(sheet.headers.get('access-control-allow-origin'), '*', `${basePath} bearer sheet read is readable cross-origin`);
+        }
         const put = await fetch(`${base}/v1/timelines/${OBJECT}/markers/topic_1`, {
             method: 'PUT', headers: { Origin: 'https://openvibe.live', Authorization: 'Bearer owner', 'Content-Type': 'application/json' },
             body: JSON.stringify({ at_ms: 1, kind: 'highlight' }),

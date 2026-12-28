@@ -1,9 +1,11 @@
 'use strict';
 // A video's enrichment is queued the moment it is ready (server/jobs/enrich-backfill.js queueReady), not on the timed
-// run: an upload that completes queues its seek sprite before it answers. Off by default (MEDIA_ENRICH_ON_READY). The
+// run: an upload that completes queues its seek sprite before it answers. On by default since 12-28 (MEDIA_ENRICH_ON_READY=0
+// turns it off); a video known to be shorter than 20 s is not queued. The
 // same eligibility, key and lanes as the backfill, read again at queue time; under review, held, deleted, audio, a
-// picture, a project tenant or an older object queue nothing; twice (or twice at once) is one job; a full room leaves
-// it to the timed run; a failed read is an error, not "nothing to do"; and the upload answers either way.
+// picture, a project tenant or an older object queue nothing; twice (or twice at once) is one job; a full room or a
+// failed queueing leaves it to the worker's catch-up (sweepReady), which queues it once room opens; a failed read is an
+// error, not "nothing to do"; and the upload answers either way.
 //   node --import ./test/helpers/pg-preload.mjs test/enrich-on-ready.test.js
 const assert = require('assert');
 const fs = require('fs');
@@ -27,7 +29,8 @@ const crypto = require('crypto');
     // Run alone (`node test/enrich-on-ready.test.js`) it opens its migrated database the way test/run.js does.
     if (!globalThis.__ovMediaTestDb) await import('./helpers/pg-preload.mjs');
     const config = require('../server/config');
-    assert.strictEqual(config.jobs.enrichOnReady, false, 'off by default');
+    assert.strictEqual(config.jobs.enrichOnReady, true, 'on by default: every new recording and clip gets its hover pictures');
+    config.jobs.enrichOnReady = false;   // MEDIA_ENRICH_ON_READY=0
 
     const db = require('../server/db/database');
     const model = require('../server/objects/model');
@@ -79,7 +82,7 @@ const crypto = require('crypto');
     const offId = await upload();
     assert.deepStrictEqual(await jobsOf(offId), [], 'off: nothing queued at upload');
     assert.strictEqual(await enrich.queueReady(offId), null);
-    console.log('✅ off by default: an upload queues nothing');
+    console.log('✅ on by default; turned off, an upload queues nothing');
 
     config.jobs.enrichOnReady = true;
 
@@ -110,6 +113,15 @@ const crypto = require('crypto');
     assert.strictEqual(await enrich.queueReady(old), null);
     assert.deepStrictEqual(await jobsOf(old), []);
     console.log('✅ live first, new next; an older object waits for the backfill');
+
+    // ── Under 20 s: no hover pictures (fewer than 4 at 5 s apart); 20 s is enough ──
+    const short = await mk('a 19 s clip', { kind: 'clip', metadata: { duration_seconds: 19 } });
+    assert.strictEqual(await enrich.queueReady(short), null);
+    assert.deepStrictEqual(await jobsOf(short), []);
+    const enough = await mk('a 20 s clip', { kind: 'clip', metadata: { duration_seconds: 20 } });
+    assert.strictEqual((await enrich.queueReady(enough)).lane, 'new');
+    await db.run("UPDATE media_jobs SET status = 'succeeded', finished_at = ov_now() WHERE object_id = ?", [enough]);   // its room is the next step's
+    console.log('✅ a recording or clip under 20 s is not queued; one of 20 s is');
 
     // ── Not eligible: under review, held, deleted, audio, a project tenant, already has a sprite ──
     const none = [];
@@ -147,25 +159,68 @@ const crypto = require('crypto');
     assert.strictEqual(await enrich.skipReason(job, await model.getObject(later)), 'under_review');
     console.log('✅ an object put under review after it was queued is skipped at run time');
 
-    // ── A full room: left to the timed run (still eligible there) ──
+    // ── A full room: the ready path leaves it, and the worker's catch-up (sweepReady) queues it once room opens, with
+    //    the timed backfill off (MEDIA_ENRICH_BACKFILL_MIN=0): it does not stay "pending" for good ──
+    assert.strictEqual(config.jobs.enrichBackfillMin, 0, 'the timed backfill is off');
     const active = Number((await db.get("SELECT COUNT(*) AS n FROM media_jobs WHERE created_by IN ('system:enrich-live', 'system:enrich-new') AND status IN ('queued', 'running')")).n);
+    assert.ok(active > 0);
     const full = await mk('room is full');
     assert.strictEqual(await enrich.queueReady(full, { batch: active }), null);
-    assert.ok((await enrich.plan({ limit: 50, now: NOW })).some((p) => p.id === full), 'the timed run still has it');
-    console.log('✅ past the batch an object is left to the timed run');
+    assert.deepStrictEqual(await jobsOf(full), [], 'past the batch the ready path queues nothing');
+    assert.deepStrictEqual(await enrich.sweepReady({ batch: active, now: NOW }), { queued: [], room: 0 }, 'still full: the catch-up waits too');
+    await db.run("UPDATE media_jobs SET status = 'succeeded', finished_at = ov_now() WHERE created_by LIKE 'system:enrich-%' AND status IN ('queued', 'running')");
+    // Room opens: it is queued in its lane under the ready path's key; so is the upload made while the ready path was
+    // off. The older object stays the backfill's and the 19 s clip gets none, as on the ready path.
+    const caught = await enrich.sweepReady({ batch: 20, now: NOW });
+    assert.deepStrictEqual(caught.queued.map((q) => q.id).sort(), [full, offId].sort(), JSON.stringify(caught));
+    assert.deepStrictEqual(await jobsOf(full), [{ job_type: 'object.sprite', status: 'queued', created_by: 'system:enrich-new', idempotency_key: `enrich.sprite:${full}` }]);
+    assert.deepStrictEqual(await jobsOf(old), []);
+    assert.deepStrictEqual(await jobsOf(short), []);
+    // Twice, or twice at once, beside the ready path: nothing more.
+    const again = await Promise.all([enrich.sweepReady({ batch: 20, now: NOW }), enrich.sweepReady({ batch: 20, now: NOW }), enrich.queueReady(full)]);
+    assert.deepStrictEqual([again[0].queued, again[1].queued, again[2]], [[], [], null]);
+    assert.strictEqual((await jobsOf(full)).length, 1);
+    // The catch-up fills only the room the live and new jobs leave.
+    const two = [await mk('room for one a'), await mk('room for one b')];
+    const one = await enrich.sweepReady({ batch: 3, now: NOW });   // full and offId hold 2 of 3
+    assert.strictEqual(one.queued.length, 1, JSON.stringify(one));
+    assert.strictEqual((await jobsOf(two[0])).length + (await jobsOf(two[1])).length, 1);
+    // Off (MEDIA_ENRICH_ON_READY=0): the catch-up queues nothing either.
+    config.jobs.enrichOnReady = false;
+    assert.deepStrictEqual(await enrich.sweepReady({ batch: 20, now: NOW }), { queued: [], room: 0 });
+    config.jobs.enrichOnReady = true;
+    await db.run("UPDATE media_jobs SET status = 'succeeded', finished_at = ov_now() WHERE created_by LIKE 'system:enrich-%' AND status IN ('queued', 'running')");
+    await enrich.sweepReady({ batch: 20, now: NOW });   // the other of the two
+    console.log('✅ past the batch an object is left, then queued by the catch-up once room opens (once, in its lane)');
 
-    // ── An error is not "nothing to do": a failed read throws; the upload still answers ──
+    // ── An error is not "nothing to do": a failed read throws; the upload still answers; the catch-up queues it ──
     const realGet = db.get;
     db.get = async () => { throw new Error('database unavailable'); };
     await assert.rejects(enrich.queueReady(full), /database unavailable/);
+    await assert.rejects(enrich.sweepReady({ now: NOW }), /database unavailable/, 'the catch-up\'s own failed read is an error too');
     db.get = realGet;
     const realReady = enrich.queueReady;
     enrich.queueReady = async () => { throw new Error('queue down'); };
     const still = await upload();
     enrich.queueReady = realReady;
     assert.deepStrictEqual(await jobsOf(still), []);
-    assert.ok((await enrich.plan({ limit: 50, now: NOW })).some((p) => p.id === still), 'the timed run picks it up later');
-    console.log('✅ a failed read throws, and the upload answers 200 with the object left for the timed run');
+    await db.run("UPDATE media_jobs SET status = 'succeeded', finished_at = ov_now() WHERE created_by LIKE 'system:enrich-%' AND status IN ('queued', 'running')");
+    // The worker runs the catch-up from its first tick, then every READY_SWEEP_MS (a clock moved on), while it is on.
+    const worker = require('../server/jobs/worker');
+    await worker.enrichSweeps(NOW);
+    assert.strictEqual((await jobsOf(still)).length, 1, 'the worker\'s catch-up queued the upload whose queueing failed');
+    enrich.queueReady = async () => { throw new Error('queue down'); };
+    const next = await upload();
+    enrich.queueReady = realReady;
+    await worker.enrichSweeps(NOW + 1000);
+    assert.deepStrictEqual(await jobsOf(next), [], 'not again within the interval');
+    config.jobs.enrichOnReady = false;
+    await worker.enrichSweeps(NOW + enrich.READY_SWEEP_MS + 1000);
+    assert.deepStrictEqual(await jobsOf(next), [], 'off: the worker runs no catch-up');
+    config.jobs.enrichOnReady = true;
+    await worker.enrichSweeps(NOW + 2 * enrich.READY_SWEEP_MS + 1000);
+    assert.strictEqual((await jobsOf(next)).length, 1, 'the clock moved on: the catch-up runs again');
+    console.log('✅ a failed read throws, the upload answers 200, and the worker\'s catch-up queues the object later');
 
     // ── Many at once: the room is read and filled one at a time, so uploads completing together (in two tenants), or
     //    one beside the timed run, never queue past the batch ──
