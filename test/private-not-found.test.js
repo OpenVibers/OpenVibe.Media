@@ -43,6 +43,7 @@ const http = require('http');
     const express = require('express');
 
     await db.upsertApp({ app_id: 'live', api_key: 'live-key' });
+    await db.upsertApp({ app_id: 'games', api_key: 'games-key' });
     const raw = db.getDb();
     const vodFile = (n) => { const p = path.join(process.env.VOD_PATH, n); fs.writeFileSync(p, Buffer.alloc(64, 1)); return p; };
     const clipFile = (n) => { const p = path.join(process.env.CLIPS_PATH, n); fs.writeFileSync(p, Buffer.alloc(32, 2)); return p; };
@@ -122,6 +123,19 @@ const http = require('http');
         assert.strictEqual((await get('/v/2', { ...video, authorization: 'Bearer live-key' })).status, 200, 'the owning app gets it');
         assert.strictEqual((await get('/c/11', { ...video, ...asUser(5) })).status, 200, 'the owner gets their private clip');
         console.log('✅ /v /c: private looks missing');
+        // A user id is a number in its own app's user space: user 5 of another app is someone else.
+        const asGamesUser = (id) => ({ authorization: 'Bearer games-key', 'x-ov-user-id': String(id) });
+        await same(['/v/2', { ...video, ...asGamesUser(5) }], ['/v/999', { ...video, ...asGamesUser(5) }], 'user 5 of another app does not own the private VOD');
+        await same(['/c/11', { ...video, ...asGamesUser(5) }], ['/c/999', { ...video, ...asGamesUser(5) }], 'user 5 of another app does not own the private clip');
+        await same(['/c/11', { ...nav, ...asGamesUser(5) }], ['/c/999', { ...nav, ...asGamesUser(5) }], 'nor its watch page');
+        await same(['/v/2', { ...video, authorization: 'Bearer games-key' }], ['/v/999', { ...video, authorization: 'Bearer games-key' }], 'another app\'s own key is nobody special');
+        const { canAccessPrivate } = require('../server/public/owner-access');
+        const row = { id: 11, app_id: 'live', user_id: 5 };
+        assert.strictEqual(canAccessPrivate(row, { authType: 'user', appId: 'live', userId: 5, query: {} }, 'clip'), true, 'the owner, through their own app');
+        assert.strictEqual(canAccessPrivate(row, { authType: 'app', appId: 'live', query: {} }, 'clip'), true, 'the owning app');
+        assert.strictEqual(canAccessPrivate(row, { authType: 'user', appId: 'games', userId: 5, query: {} }, 'clip'), false, 'the same number in another app');
+        assert.strictEqual(canAccessPrivate(row, { authType: 'user', appId: null, userId: 5, query: {} }, 'clip'), false, 'a user id with no app');
+        console.log('✅ /v /c: an owner is the owner within their own app');
 
         // ── Signed playback URLs (a reader with no key, e.g. OpenVibe.AI transcribing): only the owning app signs ──
         const signedVia = async (p, headers) => { const x = await get(p, headers); return x.status === 200 ? JSON.parse(x.text) : { status: x.status }; };

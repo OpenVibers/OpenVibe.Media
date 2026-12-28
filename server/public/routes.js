@@ -39,6 +39,7 @@ const sharingLib = require('../sharing');
 const sourceVod = require('./source-vod');
 const notFoundPage = require('./not-found-page');
 const aiTraining = require('../ai-training');
+const { canAccessPrivate } = require('./owner-access');
 // A restore drill (MEDIA_DRILL) serves no stored bytes: every byte route answers 503 before it looks
 // at a file path (the database's paths are production's files). Watch pages still render.
 const drill = require('../drill');
@@ -81,17 +82,6 @@ function notFound(req, res) {
 /** The JSON answer for a byte route (a player, an API client): never a page. */
 function notFoundBytes(res) {
     return res.status(404).json({ error: 'Not found' });
-}
-
-function canAccessPrivate(record, req, kind = null) {
-    // Private items: the owning app (its API key) or the owning user's JWT.
-    if (req.authType === 'app' && req.appId === record.app_id) return true;
-    if (req.authType === 'user' && req.userId != null && record.user_id === req.userId) return true;
-    // …or a short-lived URL the owning app signed for a reader that holds no key (GET /api/vods/:id/signed-url).
-    if (kind && req.query && req.query.exp && req.query.sig) {
-        return require('../objects/signing').verifyMedia(kind, record.id, req.query.exp, String(req.query.sig));
-    }
-    return false;
 }
 
 /** Pipe a file (or a byte range of it) to the response; objects/pipe-file.js closes it however the response ends. */
