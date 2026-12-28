@@ -26,6 +26,9 @@ const showcase = require('openvibe-shared/showcase');
 const kit = require('openvibe-shared/kit');
 const { pickBlock, foldBlock } = require('./short');
 const { nameAttr } = require('../name-mark');
+// A restore drill asks nobody (server/drill.js): since openvibe-shared 4.562.0 frame.shipped prints the changelog rows
+// on the server and fetches them from openvibe.network in the background; `items: null` leaves them to the browser.
+const noChangelogAsk = () => (require('../drill').enabled ? { items: null } : {});
 
 const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const abs = (u) => (!u ? null : (/^https?:\/\//i.test(u) ? u : `${config.publicUrl}${u.startsWith('/') ? '' : '/'}${u}`));
@@ -447,7 +450,7 @@ ${data.cards.length ? `<div class="grid">${data.cards.map(renderCard).join('')}<
     const body = `${heading}
 ${first ? `<section class="sc-sec sc-media">${kit.rail({ id: 'media', wrap: true, title: 'Latest public media', more: { href: '/?tab=all', label: `See all ${data.total.toLocaleString('en-US')}` }, items: data.cards.slice(0, 12).map(asCard) })}<p class="sc-kinds" aria-label="Browse by kind">${TABS.filter(([k]) => k !== 'all' && (counts[k] ?? 0) > 0).map(([k, label]) => kit.button({ href: `/?tab=${k}`, label: `${label} ${(counts[k] ?? 0).toLocaleString('en-US')}`, kind: 'quiet', small: true })).join(' ')}</p></section>` : list}
 ${first ? developerSections(rules) : ''}
-${first ? foldBlock({ id: 'shipped', head: '<h2 id="shipped-h">Recently shipped on OpenVibe.Media</h2>', html: frame.shipped({ service: 'media', title: 'Recently shipped on OpenVibe.Media' }) }) : ''}`;
+${first ? foldBlock({ id: 'shipped', head: '<h2 id="shipped-h">Recently shipped on OpenVibe.Media</h2>', html: frame.shipped({ service: 'media', title: 'Recently shipped on OpenVibe.Media', ...noChangelogAsk() }) }) : ''}`;
     return pageFrame.page({
         seo: {
             title: TITLE, description: DESCRIPTION, canonical,

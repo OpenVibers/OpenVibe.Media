@@ -229,6 +229,10 @@ const { spawnSync, execFileSync } = require('child_process');
             assert.ok(clips.text.includes('Restored clip'));
             assert.strictEqual((await request('GET', '/')).status, 200);
             assert.strictEqual((await request('GET', '/healthz')).status, 200);
+            // The shipped list and the update log leave their rows to the browser: the server asks Network for none.
+            const updates = await request('GET', '/updates');
+            assert.strictEqual(updates.status, 200);
+            assert.ok(updates.text.includes('data-ov-shipped="log"'), 'the update log box is there for shipped.js');
             const page = await request('GET', '/v/1', { headers: { Accept: 'text/html' } });
             assert.strictEqual(page.status, 200);
             assert.ok(page.text.includes('Restored VOD'), 'the watch page renders from the row');
