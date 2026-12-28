@@ -601,7 +601,10 @@ Watch pages (`/v/:id`, `/c/:id` on a browser navigation) offer a player only whe
 not available) and are `noindex`. They carry a schema.org `VideoObject` when the item is public and
 playable (none on unlisted or private pages). AI clips (`auto_generated`) are `noindex, follow`
 wherever they belong, labelled "AI clip", attributed to no person (`creator` OpenVibe AI) and
-`isBasedOn` their source VOD, as on Live.
+`isBasedOn` their source VOD, as on Live. The player is the network's one player (openvibe-shared
+`OVPlayer.create`, `server/public/pages.js`): preset `recording` for a VOD, `clip` for a clip, `audio` for an
+audio-only item, with the seek bar and its hover pictures in the player's bar; captions join at the first press, and
+only on an item with subtitle tracks. Without scripts it is a plain `<video controls>`.
 
 Private items (and legacy rows with no visibility and `is_public = 0`) answer
 exactly like a missing id — the same 404 and body — unless the request bears the

@@ -26,372 +26,241 @@ const VIDEO_MIME = { '.mp4': 'video/mp4', '.webm': 'video/webm', '.mkv': 'video/
 const PAGE_BOTS = /facebookexternalhit|twitterbot|discordbot|slackbot|linkedinbot|whatsapp|telegrambot|googlebot|bingbot|applebot|duckduckbot|yandex|pinterest|redditbot|mastodon|embedly/i;
 
 /**
- * The shared timeline bar on the watch page (M24, plan-dvr §4): ov-timeline under the <video>,
- * bound to it both ways, with hover previews from Media's frames index (frames-json-format-1217,
- * GET /v1/timelines/<objectId>). The same snapshot's gaps and markers ride the bar too (M27, D17);
- * the playhead in a gap raises the reconnecting chip over the last frame. ov-timeline.js joins the page only when the pinned
- * openvibe-shared carries it (4.464.0): ovServe.url throws for a file the pin lacks, so the URL is
- * probed once and cached. The mount script is inline (this site serves no first-party page JS);
- * the bar's own scripts are the shared ones. Duration comes from the row first (a long recording's
- * fragmented MP4 may never report one from metadata alone), then from the video itself. Shared
- * moment links follow plan-dvr §1: the snapshot's verified UTC ranges map ?t=<ISO> (or a relative
- * ?t=-90s from the end) to elapsed time, and Share writes ?t=<ISO> once the clock is known (plain
- * elapsed seconds stay the fallback for a timeline without calibrated UTC).
+ * The watch page's player is the network's one player (openvibe-shared ov-player-core.js, plan-one-player §5.2):
+ * OVPlayer.create(box, { preset, controls, data }) with the preset by kind (recording, clip, or audio for an
+ * audio-only item). Its parts are the ones this page wired by hand before: player.js chrome and keys, player-prefs
+ * speed, ov-captions (only when the item has subtitle tracks, as before; it joins at the first press, since nothing
+ * draws a caption before the picture moves), and ov-timeline in the player's bar with hover pictures (on every item, an audio-only one too, as before:
+ * the audio preset has no bar of its own, so the page asks for it). The core loads each part's file when create() runs; player.js and player.css are already on the page
+ * (page-frame), so the plain <video controls> still plays where no script runs.
+ *
+ * What stays Media's own, inline (this site serves no first-party page JS):
+ *   - the timeline snapshot (GET /v1/timelines/<objectId>, frames-json-format-1217): one same-origin fetch, read by
+ *     the shared OVSeekPreview.readIndex into ranges, gaps (M27), markers (D17), broadcast and the hover pictures,
+ *     then handed to the bar; an index still pending is asked once more after 30 s;
+ *   - shared moments (plan-dvr §1): ?t=<ISO> through the snapshot's verified UTC ranges, ?t=-90s from the end, plain
+ *     elapsed seconds; Share writes ?t=<ISO> once the clock is known;
+ *   - the reconnecting chip over the last frame while the playhead sits in a gap;
+ *   - the saved volume and mute in OVPlayerPrefs both ways (M25; the prefs part keeps the speed only).
+ * Two bridges until the shared timeline part takes them itself: the row's duration stands in for the video's while
+ * the bytes have not said one (no preload: a long fragmented MP4 may never say one), so the bar mounts before the
+ * first press; and the bar's remembered place (M29, kept under the broadcast id) is played from again, because the
+ * part puts the bar back to the video's zero when it binds.
  */
-let timelineSharedUrlCache = null;
-function timelineSharedUrl() {
-    if (timelineSharedUrlCache == null) {
-        try { timelineSharedUrlCache = ovServe.url('ov-timeline.js'); } catch { timelineSharedUrlCache = ''; }
+let playerCoreUrlCache = null;
+function playerCoreUrl() {
+    if (playerCoreUrlCache == null) {
+        try { playerCoreUrlCache = ovServe.url('ov-player-core.js'); } catch { playerCoreUrlCache = ''; }
     }
-    return timelineSharedUrlCache;
+    return playerCoreUrlCache;
 }
 
-function timelineBarAttrs(record) {
+/** recording, clip or audio: the one player's preset for this item. */
+function playerPreset(kind, record) {
+    if (Number(record.audio_only || 0)) return 'audio';
+    return kind === 'vod' ? 'recording' : 'clip';
+}
+
+function playerAttrs(kind, record, captionLangs) {
     const oid = /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(record.object_id || '')) ? record.object_id : '';
     const durationMs = Number.isFinite(+record.duration_seconds) && +record.duration_seconds > 0 ? Math.round(+record.duration_seconds * 1000) : 0;
-    return ` data-ovv-timeline${oid ? ` data-ovv-frames-url="/v1/timelines/${oid}"` : ''}${durationMs ? ` data-ovv-duration-ms="${durationMs}"` : ''}`;
+    const captions = Array.isArray(captionLangs) && captionLangs.length ? ' data-ovv-captions' : '';
+    return ` data-ovv-preset="${playerPreset(kind, record)}"${oid ? ` data-ovv-frames-url="/v1/timelines/${oid}"` : ''}${durationMs ? ` data-ovv-duration-ms="${durationMs}"` : ''}${captions}`;
 }
 
-const TIMELINE_BAR_SCRIPT = `<script>
-(function () {
-    function absolutize(frames, base) {
-        if (!frames || !base) return frames;
-        // The frames URL here is path-relative (/v1/timelines/<oid> is this service's own route);
-        // an asset URL resolves against its absolute form, never against the watch page (batch 7).
-        var absBase = base;
-        try { absBase = new URL(base, location.href).toString(); } catch { /* keep the raw base */ }
-        function fix(u) {
-            if (!u || /^(https?:|data:|blob:)/i.test(u)) return u;
-            try { return new URL(u, absBase).toString(); } catch { return u; }
-        }
-        (frames.sheets || []).forEach(function (sh) { sh.url = fix(sh.url); });
-        (frames.recent || []).forEach(function (fr) { fr.url = fix(fr.url); });
-        frames.frame_url_template = fix(frames.frame_url_template);
-        return frames;
+const PLAYER_SCRIPT_SRC = `(function () {
+    var ISO_SEEK = /^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2}):(\\d{2})(?:\\.(\\d{1,3}))?(Z|([+-])(\\d{2}):(\\d{2}))$/;
+    var REL_SEEK = /^-(\\d+(?:\\.\\d+)?)([smh])$/i;
+    var SECONDS_SEEK = /^(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:e[+-]?\\d+)?s?$/i;
+    var GAP_WORDS = { restart: 'Stream restarted', network: 'Network lost', away: 'Unreachable', unavailable: 'No recording there' };
+    function parseIsoMs(raw) {
+        var v = typeof raw === 'string' ? raw.trim() : '';
+        var m = ISO_SEEK.exec(v);
+        if (!m) return null;
+        var y = Number(m[1]), mo = Number(m[2]), day = Number(m[3]), hh = Number(m[4]), mi = Number(m[5]), sec = Number(m[6]);
+        var oh = m[9] === undefined ? 0 : Number(m[9]), om = m[10] === undefined ? 0 : Number(m[10]);
+        if (mo < 1 || mo > 12 || day < 1 || day > 31 || hh > 23 || mi > 59 || sec > 59 || oh > 23 || om > 59) return null;
+        var c = new Date(Date.UTC(y, mo - 1, day));
+        if (c.getUTCFullYear() !== y || c.getUTCMonth() !== mo - 1 || c.getUTCDate() !== day) return null;
+        var ms = Date.parse(v);
+        return Number.isFinite(ms) ? ms : null;
     }
     function mount() {
-        var bar = document.querySelector('[data-ovv-timeline]');
-        var video = document.querySelector('video[data-ov-player]');
-        if (!bar || !video || !window.OpenVibeTimeline || bar.dataset.ovvMounted) return;
-        bar.dataset.ovvMounted = '1';
-        var framesUrl = bar.getAttribute('data-ovv-frames-url') || '';
-        var durationAttr = +(bar.getAttribute('data-ovv-duration-ms') || 0);
-        var tl = null;
-        var framesCache = null;
-        var serverRanges = null;
-        var serverGaps = null;
-        var serverMarkers = null;
-        var serverBroadcast = null;
-        var serverStartedAt = null;
-        var serverWallRanges = [];
-        var overlay = null;
-        var overlayText = null;
-        var currentGap = null;
+        var box = document.querySelector('.player[data-ovv-preset]');
+        var video = box && box.querySelector('video');
+        if (!video || !window.OVPlayer || box.ovvPlayer) return;
+        var preset = box.getAttribute('data-ovv-preset');
+        var framesUrl = box.getAttribute('data-ovv-frames-url') || '';
+        var rowS = +(box.getAttribute('data-ovv-duration-ms') || 0) / 1000;
+        var oid = (/\\/timelines\\/([^/?#]+)/.exec(framesUrl) || [])[1];
         var linkRaw = null;
-        var linkApplied = false;
         try { linkRaw = new URLSearchParams(location.search).get('t'); } catch (e) { /* no t */ }
-        var ISO_SEEK = /^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2}):(\\d{2})(?:\\.(\\d{1,3}))?(Z|([+-])(\\d{2}):(\\d{2}))$/;
-        var REL_SEEK = /^-(\\d+(?:\\.\\d+)?)([smh])$/i;
-        var SECONDS_SEEK = /^(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:e[+-]?\\d+)?s?$/i;
-        var GAP_WORDS = { restart: 'Stream restarted', network: 'Network lost', away: 'Unreachable', unavailable: 'No recording there' };
-        function parseIsoMs(raw) {
-            var v = typeof raw === 'string' ? raw.trim() : '';
-            var m = ISO_SEEK.exec(v);
-            if (!m) return null;
-            var y = Number(m[1]), mo = Number(m[2]), day = Number(m[3]), hh = Number(m[4]), mi = Number(m[5]), sec = Number(m[6]);
-            var oh = m[9] === undefined ? 0 : Number(m[9]), om = m[10] === undefined ? 0 : Number(m[10]);
-            if (mo < 1 || mo > 12 || day < 1 || day > 31 || hh > 23 || mi > 59 || sec > 59 || oh > 23 || om > 59) return null;
-            var calendar = new Date(Date.UTC(y, mo - 1, day));
-            if (calendar.getUTCFullYear() !== y || calendar.getUTCMonth() !== mo - 1 || calendar.getUTCDate() !== day) return null;
-            var ms = Date.parse(v);
-            return Number.isFinite(ms) ? ms : null;
+        var tl = null, up = false, linked = false, index = null, startedAt = null, wall = [], gap = null, chip = null, chipText = null;
+        var own = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'duration');
+        if (rowS > 0 && own && own.get) {
+            Object.defineProperty(video, 'duration', { configurable: true, get: function () { var d = own.get.call(video); return d > 0 && d < Infinity ? d : rowS; } });
         }
-        function durationMsNow() {
-            return durationAttr || (Number.isFinite(video.duration) && video.duration > 0 ? video.duration * 1000 : 0);
-        }
-        function parseWall(raw, durationMs) {
+        function durMs() { var d = video.duration; return d > 0 && d < Infinity ? d * 1000 : 0; }
+        function toElapsed(raw, d) {
             var v = typeof raw === 'string' ? raw.trim() : '';
             if (!v) return null;
-            if (SECONDS_SEEK.test(v)) {
-                var secs = parseFloat(v);
-                return Number.isFinite(secs) && secs >= 0 ? Math.min(Math.round(secs * 1000), durationMs) : null;
-            }
+            if (SECONDS_SEEK.test(v)) { var s = parseFloat(v); return Number.isFinite(s) && s >= 0 ? Math.min(Math.round(s * 1000), d) : null; }
             var rel = REL_SEEK.exec(v);
-            if (rel) {
-                var off = Number(rel[1]) * ({ s: 1, m: 60, h: 3600 }[rel[2].toLowerCase()] || 0);
-                return Number.isFinite(off) && off > 0 ? Math.max(0, durationMs - Math.round(off * 1000)) : null;
-            }
+            if (rel) { var off = Number(rel[1]) * ({ s: 1, m: 60, h: 3600 }[rel[2].toLowerCase()] || 0); return Number.isFinite(off) && off > 0 ? Math.max(0, d - Math.round(off * 1000)) : null; }
             var utc = parseIsoMs(v);
             if (utc == null) return null;
-            for (var i = 0; i < serverWallRanges.length; i++) {
-                var r = serverWallRanges[i];
-                if (utc >= r.utcFrom && utc <= r.utcTo) {
-                    var elapsed = r.fromMs + (utc - r.utcFrom);
-                    return Math.max(0, Math.min(durationMs, elapsed));
-                }
+            for (var i = 0; i < wall.length; i++) {
+                if (utc >= wall[i].utcFrom && utc <= wall[i].utcTo) return Math.max(0, Math.min(d, wall[i].fromMs + (utc - wall[i].utcFrom)));
             }
-            // Only an uncalibrated timeline may extrapolate from started_at; with verified ranges, a gap or a time
-            // outside them has no wall-clock link.
-            if (serverStartedAt != null && !serverWallRanges.length) return Math.max(0, Math.min(durationMs, utc - serverStartedAt));
-            return null;
+            // Only an uncalibrated timeline extrapolates from started_at; a time in a gap or outside verified ranges has no link.
+            return startedAt != null && !wall.length ? Math.max(0, Math.min(d, utc - startedAt)) : null;
         }
-        function elapsedToUtc(atMs) {
-            for (var i = 0; i < serverWallRanges.length; i++) {
-                var r = serverWallRanges[i];
-                if (atMs >= r.fromMs && atMs <= r.toMs) return r.utcFrom + (atMs - r.fromMs);
-            }
-            return serverStartedAt != null && !serverWallRanges.length ? serverStartedAt + atMs : null;
-        }
-        function momentIso(ms) {
-            return new Date(ms).toISOString().replace(/\\.000Z$/, 'Z');
+        function toUtc(atMs) {
+            for (var i = 0; i < wall.length; i++) if (atMs >= wall[i].fromMs && atMs <= wall[i].toMs) return wall[i].utcFrom + (atMs - wall[i].fromMs);
+            return startedAt != null && !wall.length ? startedAt + atMs : null;
         }
         function shareUrl(atMs) {
-            var u = new URL(location.href);
-            var utc = elapsedToUtc(atMs);
+            var u = new URL(location.href), utc = toUtc(atMs);
+            u.hash = '';
             if (utc != null && Number.isFinite(utc)) {
-                u.searchParams.set('t', momentIso(utc));
-                u.hash = '';
+                u.searchParams.set('t', new Date(utc).toISOString().replace(/\\.000Z$/, 'Z'));
                 return u.toString().replace(/%3A/gi, ':');
             }
             u.searchParams.set('t', String(Math.round(atMs / 1000)));
-            u.hash = '';
             return u.toString();
         }
-        function applyLinkMs(ms) {
-            if (!tl) return;
-            var seg = typeof tl.segments === 'function' ? tl.segments() : null;
-            if (seg && Array.isArray(seg.ranges) && !seg.ranges.length) return;
-            linkApplied = true;
-            var landed = tl.seek(ms, 'link');
-            var sec = landed / 1000;
-            if (video.readyState >= 1) {
-                try { video.currentTime = sec; } catch (e) { /* still settling */ }
-            } else {
-                video.addEventListener('loadedmetadata', function () { try { video.currentTime = sec; } catch (e) { /* still settling */ } }, { once: true });
+        function seekTo(ms, how) {
+            var at = ms;
+            if (tl) {
+                var seg = tl.segments();
+                if (seg && Array.isArray(seg.ranges) && !seg.ranges.length) return false;
+                at = tl.seek(ms, how);
             }
+            var go = function () { try { video.currentTime = at / 1000; } catch (e) { /* still settling */ } };
+            if (video.readyState >= 1) go(); else video.addEventListener('loadedmetadata', go, { once: true });
+            return true;
         }
-        function applyPendingLink() {
-            if (linkApplied || linkRaw == null) return;
-            var durationMs = durationMsNow();
-            if (!durationMs) return;
-            var targetMs = parseWall(linkRaw, durationMs);
-            if (targetMs != null) applyLinkMs(targetMs);
+        function applyLink() {
+            if (!up || linked || linkRaw == null || !durMs()) return;
+            var at = toElapsed(linkRaw, durMs());
+            if (at != null && seekTo(at, 'link')) linked = true;
         }
-        function ensureOverlay() {
-            if (overlay) return;
-            var player = video.closest('.player');
-            if (!player) return;
-            overlay = document.createElement('div');
-            overlay.className = 'ovv-reconnecting';
-            overlay.setAttribute('role', 'status');
-            overlay.hidden = true;
-            var chip = document.createElement('p');
-            overlayText = document.createElement('span');
-            chip.textContent = 'Reconnecting… ';
-            chip.appendChild(overlayText);
-            overlay.appendChild(chip);
-            player.appendChild(overlay);
+        function resume() {
+            var at = 0;
+            try { at = +localStorage.getItem('ovt-pos:' + decodeURIComponent(oid)); } catch (e) { /* private mode */ }
+            if (at > (video.currentTime || 0) * 1000 + 1000 && at < durMs() - 2000) seekTo(at, 'resume');
         }
-        function paintOverlay() {
-            if (!overlay) return;
-            if (!currentGap) { overlay.hidden = true; return; }
-            var left = Math.max(0, currentGap.to - (tl ? tl.position() : 0));
-            var secs = Math.round(left / 1000);
-            overlayText.textContent = (GAP_WORDS[currentGap.reason] || 'Gap in the stream') + ' · back in ' + Math.floor(secs / 60) + ':' + ('0' + (secs % 60)).slice(-2);
-            overlay.hidden = false;
-        }
-        function timelineObj(durationMs) {
-            var out = {
-                start: 0,
-                ranges: serverRanges !== null ? serverRanges : [{ from: 0, to: durationMs }],
-                liveEdge: durationMs,
-                windowEnd: durationMs,
-                markers: serverMarkers || [],
-            };
-            if (serverGaps && serverGaps.length) out.gaps = serverGaps;
-            if (serverBroadcast) out.broadcast = serverBroadcast;
-            if (framesCache) out.frames = framesCache;
+        function timeline() {
+            var d = durMs(), x = index || {};
+            var out = { start: 0, ranges: x.ranges || [{ from: 0, to: d }], liveEdge: d, windowEnd: d, markers: x.markers || [] };
+            if (x.gaps && x.gaps.length) out.gaps = x.gaps;
+            if (x.broadcast) out.broadcast = x.broadcast;
+            if (x.frames) out.frames = x.frames;
+            if (x.thumbs) out.thumbs = x.thumbs;
             return out;
         }
-        function ensureTl() {
-            var durationMs = durationMsNow();
-            if (!durationMs) return;
-            if (!tl) {
-                // M29: resume keyed to the broadcast (the timeline object id), not the part; a shared
-                // ?t= link still wins over the remembered place. A wall-clock link needs the snapshot's
-                // verified UTC ranges, so it is applied once loadFrames has the snapshot.
-                var targetMs = linkRaw == null ? null : parseWall(linkRaw, durationMs);
-                var bcMatch = /\\/timelines\\/([^/?#]+)/.exec(framesUrl || '');
-                var createOpts = {
-                    mode: 'vod',
-                    timeline: timelineObj(durationMs),
-                    shareUrl: shareUrl,
-                    onGapChange: function (gap) { currentGap = gap; ensureOverlay(); paintOverlay(); },
-                    onAction: function (action, atMs, extra) {
-                        if (action === 'catchup') video.playbackRate = extra ? 1.1 : 1;
-                    },
-                };
-                if (bcMatch) createOpts.broadcastId = decodeURIComponent(bcMatch[1]);
-                if (targetMs != null) createOpts.position = Math.min(targetMs, durationMs);
-                tl = window.OpenVibeTimeline.create(bar, createOpts);
-                tl.bindVideo(video, { startMs: 0 });
-                // A shared ?t= link seeks on landing (02:37): the search param is not a
-                // media fragment, so nothing else ever applies it. Before metadata a
-                // seek throws (and the first ensureTl may run that early), so applyLinkMs
-                // waits for loadedmetadata when it has to.
-                if (targetMs != null) applyLinkMs(targetMs);
-                if (targetMs == null && tl.position() > (video.currentTime || 0) * 1000 + 1000 && tl.position() < durationMs - 2000) {
-                    try { video.currentTime = tl.position() / 1000; } catch (e) { /* metadata still settling */ }
-                }
-                video.addEventListener('timeupdate', function () { if (currentGap) paintOverlay(); });
-            } else {
-                tl.setTimeline(timelineObj(durationMs));
+        function paintChip() {
+            if (!chip) {
+                chip = document.createElement('div');
+                chip.className = 'ovv-reconnecting';
+                chip.setAttribute('role', 'status');
+                chip.hidden = true;
+                var p = document.createElement('p');
+                chipText = document.createElement('span');
+                p.textContent = 'Reconnecting… ';
+                p.appendChild(chipText);
+                chip.appendChild(p);
+                box.appendChild(chip);
             }
-            applyPendingLink();
+            if (!gap) { chip.hidden = true; return; }
+            var secs = Math.round(Math.max(0, gap.to - (tl ? tl.position() : 0)) / 1000);
+            chipText.textContent = (GAP_WORDS[gap.reason] || 'Gap in the stream') + ' · back in ' + Math.floor(secs / 60) + ':' + ('0' + (secs % 60)).slice(-2);
+            chip.hidden = false;
         }
-        function loadFrames(retryPending) {
+        function grab() {
+            if (!up) return;
+            var part = player.part('timeline'), was = tl;
+            tl = (part && part.timeline) || null;
+            if (tl && durMs()) { data.timeline = timeline(); tl.setTimeline(data.timeline); }
+            if (tl && !was && linkRaw == null && oid) resume();
+            applyLink();
+        }
+        function sound() {
+            var P = window.OVPlayerPrefs;
+            if (!P) return;
+            var apply = function () {
+                try { video.volume = P.get('volume'); } catch (e) { /* */ }
+                try { video.muted = !!P.get('mute'); } catch (e) { /* */ }
+                try { var r = P.get('rate'); if (Math.abs((video.playbackRate || 1) - r) > 0.01) video.playbackRate = r; } catch (e) { /* */ }
+            };
+            apply();
+            P.on(function (k) { if (k === 'volume' || k === 'mute' || k === 'rate') apply(); });
+            var t = 0;
+            video.addEventListener('volumechange', function () {
+                clearTimeout(t);
+                t = setTimeout(function () {
+                    if (Math.abs(P.get('volume') - video.volume) > 0.005) P.set('volume', video.volume);
+                    if (P.get('mute') !== !!video.muted) P.set('mute', !!video.muted);
+                }, 300);
+            });
+        }
+        function load(again) {
             if (!framesUrl) return;
             fetch(framesUrl, { headers: { accept: 'application/json' } })
                 .then(function (r) { return r.ok ? r.json() : null; })
                 .then(function (body) {
                     if (!body) return;
-                    if (typeof body.started_at === 'string') {
-                        var startedMs = parseIsoMs(body.started_at);
-                        if (startedMs != null) serverStartedAt = startedMs;
-                    }
-                    // An explicit ranges: [] stays empty (04:20): the timeline reports
-                    // nothing watchable, so the whole recording is a gap -- only an
-                    // ABSENT ranges field falls back to the full-duration paint.
+                    var started = typeof body.started_at === 'string' ? parseIsoMs(body.started_at) : null;
+                    if (started != null) startedAt = started;
                     if (Array.isArray(body.ranges)) {
-                        serverWallRanges = [];
-                        serverRanges = body.ranges.map(function (r) {
-                            var fromMs = r.from_ms != null ? +r.from_ms : NaN;
-                            var toMs = r.to_ms != null ? +r.to_ms : NaN;
-                            var utcFrom = typeof r.from === 'string' ? parseIsoMs(r.from) : null;
-                            var utcTo = typeof r.to === 'string' ? parseIsoMs(r.to) : null;
-                            if (utcFrom != null && utcTo != null && Number.isFinite(fromMs) && Number.isFinite(toMs)
-                                && toMs > fromMs && utcTo > utcFrom) {
-                                serverWallRanges.push({ fromMs: fromMs, toMs: toMs, utcFrom: utcFrom, utcTo: utcTo });
-                            }
-                            return { from: r.from_ms != null ? +r.from_ms : +r.from, to: r.to_ms != null ? +r.to_ms : +r.to };
-                        }).filter(function (r) { return Number.isFinite(r.from) && Number.isFinite(r.to) && r.to > r.from; });
+                        wall = body.ranges.map(function (r) {
+                            return { fromMs: r.from_ms != null ? +r.from_ms : NaN, toMs: r.to_ms != null ? +r.to_ms : NaN, utcFrom: typeof r.from === 'string' ? parseIsoMs(r.from) : null, utcTo: typeof r.to === 'string' ? parseIsoMs(r.to) : null };
+                        }).filter(function (r) { return r.utcFrom != null && r.utcTo != null && Number.isFinite(r.fromMs) && Number.isFinite(r.toMs) && r.toMs > r.fromMs && r.utcTo > r.utcFrom; });
                     }
-                    if (Array.isArray(body.gaps)) {
-                        serverGaps = body.gaps.map(function (g) {
-                            var o = { from: +g.from_ms, to: +g.to_ms };
-                            if (g.reason) o.reason = String(g.reason);
-                            return o;
-                        }).filter(function (g) { return Number.isFinite(g.from) && Number.isFinite(g.to) && g.to > g.from; });
-                    }
-                    if (Array.isArray(body.markers)) {
-                        serverMarkers = body.markers.filter(function (m) { return m && Number.isFinite(+m.at_ms); }).map(function (m) {
-                            var o = { at_ms: +m.at_ms };
-                            if (m.kind) o.kind = String(m.kind);
-                            if (m.label || m.title) o.label = String(m.label || m.title);
-                            if (m.id) o.id = String(m.id);
-                            return o;
-                        });
-                    }
-                    if (body.broadcast && typeof body.broadcast === 'object') serverBroadcast = body.broadcast;
-                    if (body.frames) framesCache = absolutize(body.frames, framesUrl);
-                    ensureTl();
-                    if (retryPending && framesCache && framesCache.status === 'pending') setTimeout(function () { loadFrames(false); }, 30000);
+                    if (window.OVSeekPreview) index = window.OVSeekPreview.readIndex(body, new URL(framesUrl, location.href).href);
+                    grab();
+                    if (!again && index && index.frames && index.frames.status === 'pending') setTimeout(function () { load(true); }, 30000);
                 })
-                .catch(function () { /* no index yet: the bar stays, previews show the time */ });
+                .catch(function () { /* no index yet: the bar stays, its hover shows the time */ });
         }
-        video.addEventListener('loadedmetadata', ensureTl);
-        video.addEventListener('durationchange', ensureTl);
-        if (video.readyState >= 1 || durationAttr) ensureTl();
-        loadFrames(true);
+        var data = {};
+        var controls = { captions: false };
+        // Every item keeps the bar, an audio-only one too (the shared audio preset has none): its chapters, gaps, Share
+        // at a moment and the remembered place are the snapshot's, not the pictures'. mode is said, since the audio
+        // preset gives the part no options of its own (without it the part would wait for a live timeline).
+        controls.timeline = { mode: 'vod', shareUrl: shareUrl, onGapChange: function (g) { gap = g; paintChip(); } };
+        if (oid) controls.timeline.broadcastId = decodeURIComponent(oid);
+        if (durMs()) data.timeline = timeline();
+        var player = window.OVPlayer.create(box, { preset: preset, controls: controls, data: data });
+        box.ovvPlayer = player;
+        video.addEventListener('loadedmetadata', grab);
+        video.addEventListener('durationchange', grab);
+        video.addEventListener('timeupdate', function () { if (gap) paintChip(); });
+        player.ready.then(function () { up = true; sound(); grab(); load(false); });
+        // Captions draw nothing before the picture moves: their part (and its file) joins at the first press.
+        var press = ['pointerdown', 'keydown', 'play'];
+        function captions() {
+            press.forEach(function (t) { box.removeEventListener(t, captions, true); });
+            player.ready.then(function () {
+                box.ovvCaptions = window.OVPlayer.create(video.closest('.ov-player') || box, { preset: preset, controls: { prefs: false, player: false, timeline: false } });
+            });
+        }
+        if (box.hasAttribute('data-ovv-captions')) press.forEach(function (t) { box.addEventListener(t, captions, true); });
     }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount);
     else mount();
-})();
-</` + 'script>';
+})();`;
+// The page carries this on every playable item: minified once by openvibe-shared/minify (as /shared/ files are served),
+// sent without its indentation until that is done or if it fails.
+let playerScriptBody = PLAYER_SCRIPT_SRC.replace(/^ +/gm, '');
+const playerScriptMinified = require('openvibe-shared/minify').minifyJs(PLAYER_SCRIPT_SRC)
+    .then((code) => { if (code && code.length < playerScriptBody.length) playerScriptBody = code; })
+    .catch(() => { /* keep the plain body */ });
 
-/**
- * Player preferences on the watch page (M25): player-prefs.js joins the page only when the pinned
- * openvibe-shared carries it (ovServe.url throws otherwise; probed once and cached). The mount
- * script is inline (this site serves no first-party page JS): it applies volume/mute/speed from
- * OVPlayerPrefs both ways. The prefs sync half lives on the account (Network #1461's sibling
- * routes); signed out everything stays in this site's localStorage.
- *
- * Captions (M31): /v and /c emit <track kind="subtitles"> for exactly the languages AI holds
- * stored caption tracks in for the object (probed by the page handler; captions.js), and the
- * shared ov-captions renderer joins the page only then — adopting those tracks with its language
- * menu and the player-prefs captions preference. No stored track, no track element, no renderer
- * (the M25 inert state), and the descriptions track is unchanged beside them.
- */
-let prefsSharedCache = null;
-function prefsSharedUrls() {
-    if (prefsSharedCache == null) {
-        const probe = (n) => { try { return ovServe.url(n); } catch { return ''; } };
-        prefsSharedCache = { prefs: probe('player-prefs.js'), captions: probe('ov-captions.js') };
-    }
-    return prefsSharedCache;
-}
-
-const VIDEO_PREFS_SCRIPT = `<script>
-(function () {
-    function mount() {
-        var video = document.querySelector('video[data-ov-player]');
-        if (!video) return;
-        // Captions (M31): the shared renderer adopts this video's subtitle tracks (language
-        // menu + player-prefs preference inside it). Attached here, once, whatever prefs do.
-        if (window.OVCaptions && !video._ovvCaptions && video.parentElement) {
-            video._ovvCaptions = true;
-            try { window.OVCaptions.attach(video.parentElement, { video }); } catch (e) { /* captions never break the player */ }
-        }
-        if (!window.OVPlayerPrefs) {
-            if (document.readyState !== 'complete') window.addEventListener('load', mount, { once: true });
-            return;
-        }
-        if (video._ovvPrefs) return;
-        video._ovvPrefs = true;
-        function apply() {
-            try { video.volume = window.OVPlayerPrefs.get('volume'); } catch (e) { /* */ }
-            try { video.muted = !!window.OVPlayerPrefs.get('mute'); } catch (e) { /* */ }
-            try {
-                var r = window.OVPlayerPrefs.get('rate');
-                if (Math.abs((video.playbackRate || 1) - r) > 0.01) video.playbackRate = r;
-            } catch (e) { /* */ }
-        }
-        apply();
-        window.OVPlayerPrefs.on(function (k) {
-            if (k === 'volume' || k === 'mute' || k === 'rate') apply();
-        });
-        var volTimer = 0;
-        video.addEventListener('volumechange', function () {
-            clearTimeout(volTimer);
-            volTimer = setTimeout(function () {
-                if (Math.abs(window.OVPlayerPrefs.get('volume') - video.volume) > 0.005) window.OVPlayerPrefs.set('volume', video.volume);
-                if (window.OVPlayerPrefs.get('mute') !== !!video.muted) window.OVPlayerPrefs.set('mute', !!video.muted);
-            }, 300);
-        });
-        video.addEventListener('ratechange', function () {
-            var r = video.playbackRate;
-            if (Math.abs(r * 4 - Math.round(r * 4)) < 0.01 && Math.abs(window.OVPlayerPrefs.get('rate') - r) > 0.01) window.OVPlayerPrefs.set('rate', r);
-        });
-        // Captions ride the <track> elements above; OVCaptions adopted them at mount.
-    }
-    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount);
-    else mount();
-})();
-</` + 'script>';
-
-function timelineScripts() {
-    const url = timelineSharedUrl();
+function playerScripts() {
+    const url = playerCoreUrl();
     if (!url) return '';
-    return `\n  <script src="${url}" defer></script>\n  ${TIMELINE_BAR_SCRIPT}`;
-}
-
-function prefsScripts(captionLangs) {
-    const u = prefsSharedUrls();
-    if (!u.prefs) return '';
-    const captions = u.captions && Array.isArray(captionLangs) && captionLangs.length
-        ? `\n  <script src="${u.captions}" defer></script>`
-        : '';
-    return `\n  <script src="${u.prefs}" defer></script>${captions}\n  ${VIDEO_PREFS_SCRIPT}`;
+    return `\n  <script src="${url}" defer></script>\n  <script>\n${playerScriptBody}\n</` + 'script>';
 }
 
 /**
@@ -598,11 +467,10 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null, { 
     // whole file to find one, never reaches HAVE_METADATA, and the window's load event waits for it (v/6170: 30 s+
     // timeout). The poster is the first frame, and pressing play still fetches the bytes; the page itself must load.
     const player = playable
-        ? `<div class="player">
+        ? `<div class="player"${playerAttrs(kind, record, captionLangs)}>
     <video data-ov-player controls playsinline preload="none"${thumb ? ` poster="${esc(thumb)}"` : ''} src="${esc(rawUrl)}">${descriptionTrack}${captionTracks}
       Your browser cannot play this video. <a href="${esc(rawUrl)}">Download it</a> instead.
     </video>
-    <div class="ovv-timelinebar"${timelineBarAttrs(record)}></div>
   </div>`
         : `<div class="player unavailable" role="status" data-readiness="${esc(readiness.reason || 'unavailable')}">
     <p class="state">${esc(stateTitle)}</p>
@@ -630,7 +498,7 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null, { 
     const body = `
   <h1>${esc(title)}</h1>
   <p class="meta">${metaBits.map(b => `<span>${b}</span>`).join('<span aria-hidden="true">·</span>')}</p>
-  ${player}${playable ? timelineScripts() : ''}${playable ? prefsScripts(captionLangs) : ''}
+  ${player}${playable ? playerScripts() : ''}
   <div class="actions">
     ${playable ? `<a class="btn ghost" href="${esc(rawUrl)}" download>Download ${isVod ? 'VOD' : 'clip'}</a>` : ''}
     ${publicVod ? `<a class="btn ghost" href="${esc(`${self}/transcript.txt`)}">Transcript (text)</a>` : ''}
@@ -650,8 +518,10 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null, { 
   .ovv-reconnecting p { margin: 0; padding: 8px 16px; border-radius: 999px; background: color-mix(in srgb, var(--panel, #131c2e) 82%, transparent); border: 1px solid var(--line); font-size: .9rem; font-weight: 600; color: #fff; }
   .ovv-reconnecting span { opacity: .75; font-weight: 500; }
   .player video { display: block; width: 100%; max-height: 72vh; background: #000; }
-  .player .ovv-timelinebar { padding: 2px 12px 10px; }
-  .player .ovv-timelinebar .ovtl-trackwrap { padding-top: 40px; }
+  /* The shared player hides its volume slider on a screen of 380 px or less; this player is narrower than its screen,
+     so the same cut follows the player's own width (at 390 px the slider pushed Fullscreen out of the bar). */
+  .player { container-type: inline-size; }
+  @container (max-width: 380px) { .ov-player.can-volume .ov-player-volume-slider { display: none; } }
   .player.unavailable { background: var(--panel); padding: 2.5rem 1.2rem; text-align: center; }
   .player .state { font-size: 1.15rem; font-weight: 600; margin: 0 0 .4rem; color: var(--text); }
   .player .state-detail { margin: 0; color: var(--muted); }
@@ -715,4 +585,4 @@ function renderShareGate(kind, id, { signedInAs = null, signInUrl = '/auth/login
     });
 }
 
-module.exports = { wantsHtmlPage, renderWatchPage, renderShareGate, sourcePage, canonicalPageUrl, watchIndexable, relatedQueryAllowed, isAiClip };
+module.exports = { playerScriptMinified, wantsHtmlPage, renderWatchPage, renderShareGate, sourcePage, canonicalPageUrl, watchIndexable, relatedQueryAllowed, isAiClip };
