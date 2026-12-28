@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **The preview and thumbnail backfills read each item's last job from an index, once per window (2026-12-28).**
+  Finding the newest `preview.make` / `thumbnail.regenerate` job of a vod or clip was the database's busiest statement
+  in production (11-18 to 12-28: 2.1 million reads, 22 ms each, 13 hours). Each read went through every job of the
+  tenant and type. The backfills sent it again for every candidate in their window, every 2 to 5 minutes, and mostly
+  about the same items. Migration `0071` adds an expand-only expression index on `(app_id, job_type, params kind,
+  params id, created_at DESC, id DESC)` for those two job types. The sweeps now read the last job of every candidate
+  in one statement (`server/jobs/attempts.js`), so each item is one index entry. An item that list calls due is asked
+  again, alone, right before it is queued: a job of it that ended while the sweep checked the items before it (a
+  stored copy's HEAD takes time) is seen, as the one-item read saw it, and is not queued a second time. Due times and
+  what gets queued do not change.
+
 - **A frame is decoded on one thread (2026-12-28).** Every frame Media builds on demand (`/v1/frames`, strips,
   batches, search, keep) runs ffmpeg with `-threads 1 -filter_threads 1`. Before this, ffmpeg started a thread for each
   CPU the machine shows. Under a CPU quota smaller than that (a systemd scope or a container), those threads fought for
