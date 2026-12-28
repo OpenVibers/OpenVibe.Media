@@ -320,6 +320,21 @@ const crypto = require('node:crypto');
         sameAsMissing(await get(sheetOf(before)), 'source quarantined: sheet');
     });
 
+    await check('the sheet itself under review: the bar has no pictures (pending), and the sheet is gone', async () => {
+        for (const status of ['pending', 'hidden', 'quarantined']) {
+            const v = await item('vod');
+            await giveSprite(v.objectId);
+            const before = await get(`/v1/timelines/${v.objectId}`);
+            assert.equal((await get(sheetOf(before))).status, 200, 'the control');
+            const variant = await model.getVariant(v.objectId, 'sprite');
+            await db.run('UPDATE media_objects SET review_status = ? WHERE id = ?', [status, variant.derived_object_id]);
+            const after = await get(`/v1/timelines/${v.objectId}`);
+            assert.deepEqual([after.status, after.json.frames.status, after.json.frames.sheets], [200, 'pending', []], status);
+            assert.equal(after.cache, 'private, no-store');
+            sameAsMissing(await get(sheetOf(before)), `${status}: the sheet by its old address`);
+        }
+    });
+
     await check('a public clip of a closed recording: its pictures open exactly as its page does; the recording\'s own stay closed', async () => {
         for (const visibility of ['private', 'unlisted']) {
             const v = await item('vod', { visibility });
