@@ -88,8 +88,12 @@ const path = require('path');
     assert.deepStrictEqual([r2.queued.length, r2.active, r2.room], [0, 3, 0], 'a full batch queues nothing');
     // The jobs finish (here: fail for good, no file) and room opens: only the two never queued are taken.
     await db.run("UPDATE media_jobs SET status = 'failed', finished_at = ov_now() WHERE created_by LIKE 'system:enrich-%'");
+    // Older objects go one at a time: the next only once the last has ended.
     const r3 = await enrich.sweep({ now: NOW, batch: 3 });
-    assert.deepStrictEqual(r3.queued.map((q) => q.id), [oldA, liveOld]);
+    assert.deepStrictEqual([r3.queued.map((q) => q.id), r3.room], [[oldA], 3]);
+    assert.deepStrictEqual([(await enrich.sweep({ now: NOW, batch: 3 })).queued.length], [0], 'one older object at a time');
+    await db.run("UPDATE media_jobs SET status = 'succeeded', finished_at = ov_now() WHERE created_by LIKE 'system:enrich-%' AND status = 'queued'");
+    assert.deepStrictEqual((await enrich.sweep({ now: NOW, batch: 3 })).queued.map((q) => q.id), [liveOld]);
     await db.run("UPDATE media_jobs SET status = 'succeeded', finished_at = ov_now() WHERE created_by LIKE 'system:enrich-%' AND status = 'queued'");
     const r4 = await enrich.sweep({ now: NOW, batch: 3 });
     assert.deepStrictEqual([r4.queued.length, r4.room], [0, 3], 'a second pass over the same objects queues nothing');

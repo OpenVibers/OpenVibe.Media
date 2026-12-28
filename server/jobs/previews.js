@@ -217,9 +217,16 @@ function takeFrame(tmp, frame) {
 }
 function dropTry(tmp) { try { fs.unlinkSync(tmp); } catch { /* gone */ } }
 
+/** ffmpeg for a sheet. An older object's (ctx.gentle: a job of the enrichment backfill) runs at nice 15 on one thread
+ *  (decoder, filters and encoder), so it never takes a core a recording needs. */
+function ff(ctx, args, opts) {
+    if (!ctx.gentle) return d.ffmpeg(args, opts);
+    return d.ffmpeg(['-filter_threads', '1', '-threads', '1', ...args.slice(0, -1), '-threads', '1', args[args.length - 1]], { ...opts, niceness: 15 });
+}
+
 /** A frame that cannot be read (a gap in a recording) is black rather than failing the sheet. */
 async function blackTile(file, layout, ctx) {
-    await d.ffmpeg(['-y', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', `color=c=black:s=${layout.tile_width}x${layout.tile_height}`, '-frames:v', '1', file], { signal: ctx.signal, timeoutMs: 60000 });
+    await ff(ctx, ['-y', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', `color=c=black:s=${layout.tile_width}x${layout.tile_height}`, '-frames:v', '1', file], { signal: ctx.signal, timeoutMs: 60000 });
 }
 
 const SHEET_MAX_BYTES = 400 * 1024;
@@ -237,7 +244,7 @@ async function encodeSheet({ job, ctx, dir, layout, sheet, k }) {
     for (const round of tries) {
         for (const [ext, args] of round) {
             const out = path.join(dir, `sheet-${k}-${args[args.length - 1]}${ext}`);
-            const r = await d.ffmpeg([...input, ...args, out], { signal: ctx.signal, timeoutMs: 10 * 60 * 1000 });
+            const r = await ff(ctx, [...input, ...args, out], { signal: ctx.signal, timeoutMs: 10 * 60 * 1000 });
             if (ctx.signal.aborted) throw ctx.signal.reason || new Error('aborted');
             const size = r.ok && d.existing(out) ? fs.statSync(out).size : 0;
             if (!size) { last = r; continue; }   // no WebP encoder in this ffmpeg: the JPEG stands
@@ -294,6 +301,12 @@ async function finishSprite({ src, job, ctx, dir, layout, duration, black = null
 async function runSeekSprite(job, ctx, src, p) {
     const source = await d.resolveSource(src);
     if (!source) throw new JobError('media_unavailable', 'The source bytes are unavailable (no local file and no cloud copy)', { permanent: true });
+    if (source.remote) {
+        // ffmpeg reads a presigned link: its bytes are not counted (b2-reads.js not_counted_yet), so an older object's
+        // job does not start one once the background share of today's B2 reads is used; it waits for the next day.
+        ctx.readUncounted = true;
+        if (ctx.gentle) await require('../placement/b2-reads').requireRoom('b2', 'preview');
+    }
     await d.checkRoom(src, 16 * MB);
     const meta = await streamsOf(source.input);
     const md = require('../objects/model').parseJson(src.metadata, {});
@@ -314,7 +327,7 @@ async function runSeekSprite(job, ctx, src, p) {
         if (d.existing(frame) && decodedSet.has(i) && !black.has(i)) continue;
         const at = sampleAt(layout, duration, i);
         const tmp = freshTry(frame);
-        const r = await d.ffmpeg(['-y', '-nostdin', '-v', 'error', ...d.inputArgs(source), '-ss', String(Math.max(0, at).toFixed(3)), '-i', source.input,
+        const r = await ff(ctx, ['-y', '-nostdin', '-v', 'error', ...d.inputArgs(source), '-ss', String(Math.max(0, at).toFixed(3)), '-i', source.input,
             '-frames:v', '1', '-vf', tile, '-q:v', '5', tmp], { signal: ctx.signal, timeoutMs: 5 * 60 * 1000 });
         if (!r.ok || !takeFrame(tmp, frame)) { dropTry(tmp); await blackTile(frame, layout, ctx); markBlack(dir, black, i); clearDecoded(dir, decodedSet, i); }
         else { markDecoded(dir, decodedSet, i); clearBlack(dir, black, i); }
@@ -374,6 +387,7 @@ async function rowBuffer(row, ctx) {
             if (Number(res.headers.get('content-length')) !== length) return refuse();
         } else if (!res.ok) return refuse();
         const b = await require('../placement/b2-reads').readResponse(row.durable_provider, 'preview', res);
+        if (ctx) ctx.readBytes = (ctx.readBytes || 0) + b.length;
         if (b.length === length && crypto.createHash('sha256').update(b).digest('hex') === row.sha256) return b;
     }
     return null;
@@ -486,7 +500,7 @@ async function runTimelineSprite(job, ctx, src, p, rows, segs) {
                     // Seek is relative to the segment's own start (ffmpeg shifts the fMP4 segment's tfdt to 0 with the init).
                     const rel = Math.max(0, at - Number(row.start_ms) / 1000);
                     const tmp = freshTry(frame);
-                    const r = await d.ffmpeg(['-y', '-nostdin', '-v', 'error', ...(rel > 0 ? ['-ss', rel.toFixed(3)] : []), '-i', file,
+                    const r = await ff(ctx, ['-y', '-nostdin', '-v', 'error', ...(rel > 0 ? ['-ss', rel.toFixed(3)] : []), '-i', file,
                         '-frames:v', '1', '-vf', tile, '-q:v', '5', tmp], { signal: ctx.signal, timeoutMs: 5 * 60 * 1000 });
                     ok = r.ok && takeFrame(tmp, frame);
                     if (!ok) dropTry(tmp);
@@ -514,9 +528,14 @@ async function runSprite(job, ctx) {
     const skipped = frames ? null : await require('./enrich-backfill').skipReason(job, src);
     if (skipped) { d.cleanupWork(job.id); return { source_id: src.id, method: 'sprite', skipped: true, reason: skipped }; }
     // Sprites ride the timeline when there is one (MEDIA_HLS_ENABLED); a source without one keeps the seek path.
+    const started = Date.now();
+    Object.assign(ctx, { gentle: job.created_by === require('./enrich-backfill').BACKFILL_CREATOR, readBytes: 0, readUncounted: false });
     const rows = config.hls.enabled ? await timeline.list(src.id) : [];
     const segs = rows.filter((r) => Number(r.seq) > 0);
-    return segs.length ? runTimelineSprite(job, ctx, src, p, rows, segs) : runSeekSprite(job, ctx, src, p);
+    const out = segs.length ? await runTimelineSprite(job, ctx, src, p, rows, segs) : await runSeekSprite(job, ctx, src, p);
+    // What it cost: the bytes read from the store (B2/R2, counted as they came; uncounted: ffmpeg read a presigned link
+    // too) and how long it took.
+    return { ...out, read: { store_bytes: ctx.readBytes, seconds: Math.round((Date.now() - started) / 100) / 10, ...(ctx.readUncounted ? { uncounted: true } : {}) } };
 }
 
 module.exports = {

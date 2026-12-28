@@ -11,7 +11,9 @@
  * Its jobs do not count against a tenant's active-job cap (queue.js enqueue), so they never refuse the tenant's work.
  *
  * Order, in three lanes: `live` (made in the last MEDIA_ENRICH_NEW_HOURS from a live stream: a recording that has
- * just ended), then `new` (any other object made in that window), then `backfill` (older), newest first within each.
+ * just ended), then `new` (any other object made in that window), newest first, then `backfill` (older): those with a
+ * copy on this disk first (they cost no store read), then by views per day since they were made (the newer and the
+ * more watched first).
  * The jobs say their lane in created_by (system:enrich-live|new|backfill); the worker's claim takes a
  * system:enrich-backfill job only when no other job of its lane is due (queue.js claim), so a backlog of old objects
  * never delays a live or a new one, even one queued after it.
@@ -20,9 +22,17 @@
  * nothing new for an object already queued, done, failed or skipped, and an object that has a sprite is never
  * picked. At most MEDIA_ENRICH_BACKFILL_BATCH of these jobs are queued or running at a time; a run fills the room.
  *
+ * The older objects go gently (backfillGate): one of their jobs queued or running at a time, at most
+ * MEDIA_ENRICH_BACKFILL_PER_HOUR (30) queued in any hour (0 pauses them), counted from the jobs table so a restart
+ * keeps the pace; none while somebody records (unless MEDIA_JOBS_HEAVY_WHILE_RECORDING) or the host's headroom says
+ * defer; and once today's B2 reads reach the background share of the daily cap (b2-reads.js room, b2BackgroundShare)
+ * only those with a copy on this disk, the rest the next UTC day. Their ffmpeg runs at nice 15 on one thread
+ * (previews.js).
+ *
  * Off by default: MEDIA_ENRICH_BACKFILL_MIN = 0 (the worker never runs it). sweep() → { queued: [{ id, app_id,
- * lane, job_id }], active, room }. The ready path (queueReady, on by default) and its catch-up (sweepReady, run by the
- * worker every READY_SWEEP_MS while it is on) queue live and new objects only.
+ * lane, job_id }], active, room, backfill: null | why the older objects queued nothing }. The ready path (queueReady,
+ * on by default) and its catch-up (sweepReady, run by the worker every READY_SWEEP_MS while it is on) queue live and
+ * new objects only.
  */
 'use strict';
 
@@ -33,6 +43,7 @@ const STEP = 'sprite';
 const TYPE = 'object.sprite';
 const LANES = ['live', 'new', 'backfill'];
 const keyFor = (objectId) => `enrich.${STEP}:${objectId}`;
+const BACKFILL_CREATOR = 'system:enrich-backfill';
 // A video shorter than this gets no hover pictures when it is ready (at 5 s apart, fewer than 4 of them).
 const READY_MIN_SECONDS = 20;
 
@@ -56,11 +67,24 @@ function laneOf(row, { now = Date.now(), newHours = config.jobs.enrichNewHours }
     return stream ? 'live' : 'new';
 }
 
+const LOCAL_SQL = "EXISTS (SELECT 1 FROM media_locations l WHERE l.object_id = o.id AND l.provider = 'local' AND l.state = 'present')";
+// A recording's or clip's views (content_view_counts, every site), 0 for any other object.
+const VIEWS_SQL = `COALESCE((SELECT SUM(cv.views) FROM content_view_counts cv WHERE cv.service = 'media' AND (
+        (cv.kind = 'vod' AND cv.item_id IN (SELECT CAST(vv.id AS text) FROM vods vv WHERE vv.object_id = o.id))
+        OR (cv.kind = 'clip' AND cv.item_id IN (SELECT CAST(cc.id AS text) FROM clips cc WHERE cc.object_id = o.id)))), 0)`;
+const sqlTime = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
+
 /** The eligible objects, newest first: at most `window` rows (only `objectId` when it is given). Under a content review
- *  (pending, hidden or quarantined, objects/review.js) an object is not eligible: no frames are drawn from it. */
-async function candidates(window, objectId = null) {
-    return await db.all(`SELECT o.id, o.app_id, o.kind, o.mime_type, o.metadata, o.created_at FROM media_objects o
-        WHERE o.lifecycle_status = 'ready' AND o.deleted_at IS NULL${objectId ? ' AND o.id = ?' : ''}
+ *  (pending, hidden or quarantined, objects/review.js) an object is not eligible: no frames are drawn from it.
+ *  `ranked`: the backfill's order instead (on this disk first, then views per day since made); `localOnly`: only
+ *  those with a copy on this disk. */
+async function candidates(window, objectId = null, { ranked = false, localOnly = false, now = Date.now() } = {}) {
+    const order = ranked
+        ? `CASE WHEN ${LOCAL_SQL} THEN 0 ELSE 1 END, (1 + ${VIEWS_SQL})
+            / (1 + GREATEST(0, EXTRACT(EPOCH FROM (CAST(? AS timestamp) - CAST(o.created_at AS timestamp))) / 86400.0)) DESC NULLS LAST,`
+        : '';
+    return await db.all(`SELECT o.id, o.app_id, o.kind, o.mime_type, o.metadata, o.created_at, ${LOCAL_SQL} AS local FROM media_objects o
+        WHERE o.lifecycle_status = 'ready' AND o.deleted_at IS NULL${objectId ? ' AND o.id = ?' : ''}${localOnly ? ` AND ${LOCAL_SQL}` : ''}
           AND COALESCE(o.review_status, 'clear') = 'clear'
           AND (o.kind IN ('vod', 'clip') OR o.mime_type LIKE 'video/%')
           AND COALESCE(o.mime_type, '') NOT LIKE 'audio/%'
@@ -71,8 +95,9 @@ async function candidates(window, objectId = null) {
           AND NOT EXISTS (SELECT 1 FROM clips c WHERE c.object_id = o.id AND c.audio_only)
           AND NOT EXISTS (SELECT 1 FROM media_variants v WHERE v.object_id = o.id AND v.variant_name = ?)
           AND NOT EXISTS (SELECT 1 FROM media_jobs j WHERE j.app_id = o.app_id AND j.idempotency_key = ? || o.id)
-          AND NOT EXISTS (SELECT 1 FROM media_jobs s WHERE s.object_id = o.id AND s.job_type = ? AND s.status IN ('proposed', 'queued', 'running'))
-        ORDER BY o.created_at DESC, o.id DESC LIMIT ?`, [...(objectId ? [objectId] : []), STEP, `enrich.${STEP}:`, TYPE, window]);
+          AND NOT EXISTS (SELECT 1 FROM media_jobs s WHERE s.object_id = o.id AND s.job_type = ? AND s.status IN ('proposed', 'queued', 'running'))${ranked ? `
+          AND o.created_at < ?` : ''}
+        ORDER BY ${order} o.created_at DESC, o.id DESC LIMIT ?`, [...(objectId ? [objectId] : []), STEP, `enrich.${STEP}:`, TYPE, ...(ranked ? [sqlTime(now - config.jobs.enrichNewHours * 3600 * 1000), sqlTime(now)] : []), window]);
 }
 
 /** A backfill job about to run: why it should not, or null. Checked again at run time (previews.js runSprite), since
@@ -99,24 +124,59 @@ const activeCount = async (lanes = null) => Number((await db.get(`SELECT COUNT(*
     WHERE ${lanes ? `created_by IN (${lanes.map(() => '?').join(', ')})` : "created_by LIKE 'system:enrich-%'"} AND status IN ('queued', 'running')`,
 lanes ? lanes.map((l) => `system:enrich-${l}`) : [])).n);
 
-/** The objects a run would queue, in order (live, new, backfill; newest first in each). */
-async function plan({ limit, now = Date.now() } = {}) {
-    const rows = await candidates(Math.max(100, limit * 10));
-    const ranked = rows.map((row, i) => ({ row, i, lane: laneOf(row, { now }) }))
-        .sort((a, b) => LANES.indexOf(a.lane) - LANES.indexOf(b.lane) || a.i - b.i);
-    return ranked.slice(0, limit).map(({ row, lane }) => ({ id: row.id, app_id: row.app_id, lane, row }));
+/** The objects a run would queue, in order: live, new (newest first), then at most `backfill` older ones in the
+ *  backfill's order (only those on this disk with `localOnly`). */
+async function plan({ limit, now = Date.now(), backfill = limit, localOnly = false } = {}) {
+    const fresh = (await candidates(Math.max(100, limit * 10))).map((row, i) => ({ row, i, lane: laneOf(row, { now }) }))
+        .filter((x) => x.lane !== 'backfill')
+        .sort((a, b) => LANES.indexOf(a.lane) - LANES.indexOf(b.lane) || a.i - b.i).slice(0, limit);
+    const room = Math.min(backfill, limit - fresh.length);
+    const old = room > 0 ? (await candidates(Math.max(100, room * 10), null, { ranked: true, localOnly, now }))
+        .filter((row) => laneOf(row, { now }) === 'backfill').slice(0, room).map((row) => ({ row, lane: 'backfill' })) : [];
+    return [...fresh, ...old].map(({ row, lane }) => ({ id: row.id, app_id: row.app_id, lane, row }));
 }
 
-async function sweep({ now = Date.now(), batch = config.jobs.enrichBackfillBatch } = {}) {
-    let active = 0, room = 0;
+/**
+ * The older objects' gate this run: { take: 0 | 1, localOnly, why }. One of their jobs at a time, at most `perHour`
+ * queued in the last hour (0 pauses), none while somebody records or the host says defer (the heavy lane's own rule,
+ * worker.js), and past today's background share of B2 reads only objects on this disk.
+ */
+async function backfillGate({ now = Date.now(), perHour = config.jobs.enrichBackfillPerHour, load = null } = {}) {
+    const no = (why) => ({ take: 0, localOnly: false, why });
+    if (!(perHour > 0)) return no('paused');
+    if (await activeCount(['backfill'])) return no('one_at_a_time');
+    const lastHour = Number((await db.get('SELECT COUNT(*) AS n FROM media_jobs WHERE created_by = ? AND created_at >= ?',
+        [BACKFILL_CREATOR, sqlTime(now - 3600 * 1000)])).n);
+    if (lastHour >= perHour) return no('paced');
+    if (load) return no(load);
+    const b2 = await require('../placement/b2-reads').room('preview', { now });
+    // Past it, only objects on this disk go; the others wait for the next UTC day (the share counts per day).
+    return { take: 1, localOnly: !b2, why: b2 ? null : 'b2_background_share_used' };
+}
+let lastGateWhy = null;
+
+/** 'recording' (somebody records, MEDIA_JOBS_HEAVY_WHILE_RECORDING off), 'host_busy' (the host's headroom says defer)
+ *  or null. Asked before the room's lock is taken: the host's command may take seconds. */
+async function loadNow({ now = Date.now() } = {}) {
+    let recording = false;
+    try { recording = require('../vod/recorder').activeCount() > 0; } catch { /* no recorder: nothing records */ }
+    if (recording && !config.jobs.heavyWhileRecording) return 'recording';
+    return (await require('./headroom').ask({ now })).batch === 'defer' ? 'host_busy' : null;
+}
+
+async function sweep({ now = Date.now(), batch = config.jobs.enrichBackfillBatch, perHour = config.jobs.enrichBackfillPerHour } = {}) {
+    let active = 0, room = 0, gate = null;
     const queued = [];
+    const load = await loadNow({ now });
     await inRoom(async () => {
         active = await activeCount();
         room = Math.max(0, batch - active);
         if (!room) return;
+        gate = await backfillGate({ now, perHour, load });
         const queue = require('./queue');
         const spec = require('./previews').sprite;
-        for (const { row, ...item } of await plan({ limit: room, now })) {
+        const items = await plan({ limit: room, now, backfill: gate.take, localOnly: gate.localOnly });
+        for (const { row, ...item } of items) {
             try {
                 const r = await queue.enqueue({
                     appId: item.app_id, type: TYPE, objectId: item.id, params: spec.validate({ obj: row, params: {} }),
@@ -132,7 +192,12 @@ async function sweep({ now = Date.now(), batch = config.jobs.enrichBackfillBatch
         console.log(`[Enrich] backfill: queued ${queued.length} sprite job(s) (${LANES.map((l) => `${l} ${queued.filter((q) => q.lane === l).length}`).join(', ')})`);
         try { require('./worker').kick(); } catch { /* the next tick */ }
     }
-    return { queued, active, room };
+    const why = gate ? gate.why : null;
+    if (gate && why !== lastGateWhy && !['one_at_a_time', 'paced'].includes(why)) {
+        console.log(why ? `[Enrich] older objects wait: ${why.replace(/_/g, ' ')}` : '[Enrich] older objects go on');
+        lastGateWhy = why;
+    }
+    return { queued, active, room, backfill: why };
 }
 
 /** The lane an eligible row is queued in when it is ready: live or new, or null (an older object is the backfill's; a
@@ -215,4 +280,4 @@ async function sweepReady({ now = Date.now(), batch = config.jobs.enrichBackfill
     return { queued, room };
 }
 
-module.exports = { sweep, plan, queueReady, sweepReady, READY_SWEEP_MS, laneOf, keyFor, skipReason, LANES, READY_MIN_SECONDS, BACKFILL_CREATOR: 'system:enrich-backfill' };
+module.exports = { sweep, plan, backfillGate, queueReady, sweepReady, READY_SWEEP_MS, laneOf, keyFor, skipReason, LANES, READY_MIN_SECONDS, BACKFILL_CREATOR };
