@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Seek-bar hover pictures for finished recordings and clips, without the live timeline service (2026-12-28).**
+  Every watch page (openvibe.video, `/v`, `/c`) asks `GET /v1/timelines/<med_ id>` for its frames index; with
+  `MEDIA_TIMELINE_ENABLED` off (production) all 24 measured on 12-28 answered 404. A finished recording or clip now
+  answers the index the players read (`frames { status, max_distance_ms, sheets [{ url, from_ms, to_ms, cols, rows,
+  tile_w, tile_h, tiles [{ index, at_ms }] }], recent }`, `gaps`) from its `sprite` variant, and the sheet at
+  `/v1/timelines/<id>/sheets/<name>`, a name that changes with the sheet. Without a sheet yet it answers status
+  `pending` (200), so the bar shows the time and no error. Access is the watch page's, asked on every read of the index
+  and of each sheet: private, Specific people and sandbox items only for their owning app, owner, staff and share list;
+  a refusal is the missing id's 404. Only public items may be cached (index 60 s, sheet an hour under its content
+  name); the rest is `private, no-store`. With the service on, its snapshot gains these frames when it has none, and
+  where it has no timeline the sprite answers. Every other timeline path stays 404 while the service is off
+  (`server/timelines/sprite-frames.js`).
+
 - **The preview and thumbnail backfills read each item's last job from an index, once per window (2026-12-28).**
   Finding the newest `preview.make` / `thumbnail.regenerate` job of a vod or clip was the database's busiest statement
   in production (11-18 to 12-28: 2.1 million reads, 22 ms each, 13 hours). Each read went through every job of the
