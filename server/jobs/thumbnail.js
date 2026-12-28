@@ -21,6 +21,7 @@ const path = require('path');
 const db = require('../db/database');
 const config = require('../config');
 const { JobError } = require('./queue');
+const { latestAttempts } = require('./attempts');
 
 function targetOf(obj, params = {}) {
     let kind = params.kind != null ? String(params.kind) : null;
@@ -424,13 +425,6 @@ function pictureUnreadable(row) {
     return require('../thumbnails/thumbnail-service').pictureState(row && row.thumbnail_url) === 'unknown';
 }
 
-/** This item's latest thumbnail job (any status), for the due time. */
-async function lastAttempt(appId, kind, id) {
-    return await db.get(`SELECT status, error_code, result, created_at FROM media_jobs
-        WHERE app_id = ? AND job_type = ? AND params::jsonb ->> 'kind' = ? AND params::jsonb ->> 'id' = ?
-        ORDER BY created_at DESC, id DESC LIMIT 1`, [appId, TYPE, kind, String(id)]);
-}
-
 /** The earliest moment the next attempt may run; Infinity while one is queued or running. */
 function dueAt(last, sourceId = null, sourceSig = null) {
     if (!last) return 0;
@@ -510,20 +504,29 @@ async function sweepKind(app, kind, { now, batch, minAgeMs }) {
               AND (file_path IS NOT NULL OR vod_id IS NOT NULL)
               AND id < ?
             ORDER BY id DESC LIMIT ?`, [app, cursor || '9223372036854775807', CANDIDATE_WINDOW]);
-    let missing = 0, queued = 0, examined = 0, lastId = 0;
-    for (const row of rows) {
-        examined++;
-        lastId = Number(row.id);
+    // → { dark } for a row whose picture is missing or black, null for one the sweep leaves alone.
+    const look = (row) => {
         // A black picture is a missing one too, once (the owner, 12-05: openvibe.video's cards were black; their names end
         // in -000000, a frame from the black start of a stream still live). After one regeneration of the finished
         // recording, a black picture stays: that recording really is dark.
-        if (pictureUnreadable(row)) continue;
+        if (pictureUnreadable(row)) return null;
         const pic = hasPicture(row);
         const dark = pic && isBlackName(row.thumbnail_url);
-        if (pic && !dark) continue;
+        if (pic && !dark) return null;
         const created = dbTimeMs(row.created_at);
-        if (Number.isFinite(created) && now - created < minAgeMs) continue;   // finalize/cut may still make it
-        const last = await lastAttempt(app, kind, row.id);
+        if (Number.isFinite(created) && now - created < minAgeMs) return null;   // finalize/cut may still make it
+        return { dark };
+    };
+    const looks = rows.map(look);
+    // Every candidate's last attempt in one read (it was one read per item, every sweep: server/jobs/attempts.js).
+    const lasts = await latestAttempts(app, TYPE, kind, rows.filter((row, i) => looks[i]).map((row) => row.id));
+    let missing = 0, queued = 0, examined = 0, lastId = 0;
+    for (const [i, row] of rows.entries()) {
+        examined++;
+        lastId = Number(row.id);
+        if (!looks[i]) continue;
+        const { dark } = looks[i];
+        const last = lasts.get(String(row.id)) || null;
         if (dark && last && last.status === 'succeeded') {
             // Only a successful draw (a frame produced) stops a dark picture being redone; a skipped job drew nothing
             // (media_unavailable) and a cancelled or failed try produced nothing, so its source is checked again.

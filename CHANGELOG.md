@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **The preview and thumbnail backfills read each item's last job from an index, once per window (2026-12-28).**
+  Finding the newest `preview.make` / `thumbnail.regenerate` job of a vod or clip was the database's busiest statement
+  in production (11-18 to 12-28: 2.1 million reads, 22 ms each, 13 hours). Each read went through every job of the
+  tenant and type. The backfills sent it again for every candidate in their window, every 2 to 5 minutes, and mostly
+  about the same items. Migration `0071` adds an expand-only expression index on `(app_id, job_type, params kind,
+  params id, created_at DESC, id DESC)` for those two job types. The sweeps now read the last job of every candidate
+  in one statement (`server/jobs/attempts.js`), so each item is one index entry. Due times and what gets queued do
+  not change.
+
 - **Pictures and clips follow who may see the recording they come from (2026-12-28).** The thumbnail object of a
   private VOD or clip is private too, so `/o/<id>` asks it for a signature as it asks the VOD (`/download` still signs
   it for the owner); public and unlisted ones are unchanged. A recording made unlisted or private later, on any part,
