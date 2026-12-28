@@ -2,9 +2,11 @@
  * OpenVibe.Media — job type sound.render (the `sound` lane; docs/sounds.md).
  *
  * Renders one version of a sound (media_sounds) in one format to a private `asset` object owned by the sound's maker,
- * derived from every source: a `derived_from` relationship and a media_variants row (`snd-<key16>-<format>`) per
- * source, so migration 0013's trigger deletes the render when any source is deleted, and restore brings it back only
- * once every source is ready (objects/model.js). The render cache row (media_sound_renders) names the object.
+ * marked as a render by its `render_of_sound` column (only this job writes it) and derived from every source: a
+ * `derived_from` relationship and a media_variants row (`snd-<render id>-<format>`) per source, so migration 0013's
+ * trigger deletes the render when any source is deleted, and restore brings it back only once every source is ready
+ * (objects/model.js). The variant is named by the render's own id: two makers' identical edits are two renders with one
+ * variant row each, never one row the second overwrites. The render cache row (media_sound_renders) names the object.
  *
  * params { sound_id, version, format, render_key }. Started by POST /api/v2/:app/sounds and its /download, never by
  * the jobs API. A source that changed since the request (another generation: a re-cut clip, new bytes) fails the job
@@ -36,8 +38,11 @@ async function renderLineage(obj) {
     let cur = obj;
     for (let hop = 0; cur && hop < 8; hop++) {
         const md = model.parseJson(cur.metadata, {}) || {};
-        if (md.sound_id && md.render_key) {
-            return { render: cur, sound: await db.get('SELECT * FROM media_sounds WHERE id = ? AND app_id = ?', [String(md.sound_id), cur.app_id]) };
+        // A render is known by its render_of_sound column, which only this job writes (derive.isSoundRender): metadata is
+        // the uploader's, so an ordinary upload naming a sound_id and a render_key is no render.
+        if (derive.isSoundRender(cur)) {
+            const soundId = cur.render_of_sound || md.sound_id;
+            return { render: cur, sound: await db.get('SELECT * FROM media_sounds WHERE id = ? AND app_id = ?', [String(soundId), cur.app_id]) };
         }
         if (!md.derived_from) return null;
         const parent = await model.getObject(String(md.derived_from));
@@ -59,8 +64,10 @@ async function loadSources(appId, recipe) {
     const renders = {};
     for (const id of new Set(recipe.parts.map((p) => p.src))) {
         const obj = await model.getObject(id);
-        if (!obj || obj.app_id !== appId || obj.lifecycle_status !== 'ready' || !derive.isMediaObject(obj)) { unavailable.push(id); continue; }
+        if (!obj || obj.app_id !== appId || obj.lifecycle_status !== 'ready') { unavailable.push(id); continue; }
+        // Asked before isMediaObject, which a render never is: it is refused as a sound, not as a missing source.
         if (await renderLineage(obj)) { renders[id] = obj; unavailable.push(id); continue; }
+        if (!derive.isMediaObject(obj)) { unavailable.push(id); continue; }
         objects[id] = obj;
         generations[id] = recipes.generation(obj, await derive.fileVersion(obj));
     }
@@ -92,6 +99,22 @@ function commentFor(recipe) {
 }
 
 /**
+ * The object a render cache row names, as a cache hit counts it (it may be deleted: the caller asks its lifecycle), or
+ * null: none, or a render whose own sound (render_of_sound) is deleted or taken back. GET /o/:id refuses such a render
+ * for good (sounds/routes.js liveSources), also when a hold on it or its MP4 kept it ready, so the maker's other sound of
+ * the same edit, which the row answers too, renders its own instead of handing out a link that answers 404. dropRenders
+ * evicts the row then; this answers the rows the previous release left behind. A failed lookup throws.
+ */
+async function cachedObject(row) {
+    if (!row || !row.object_id) return null;
+    const obj = await model.getObject(row.object_id);
+    if (!obj || !derive.isSoundRender(obj)) return obj || null;
+    const own = obj.render_of_sound || (model.parseJson(obj.metadata, {}) || {}).sound_id;
+    const sound = own ? await db.get('SELECT status FROM media_sounds WHERE id = ? AND app_id = ?', [String(own), obj.app_id]) : null;
+    return sound && sound.status === 'active' ? obj : null;
+}
+
+/**
  * The cached render of this key and format, or a job making it. Inside the caller's transaction.
  * `admit` (async) runs only when a new encode starts — a first render or a retry of a cache row whose render is gone
  * or whose job ended — and throws to refuse it (the day's allowance); each encode it lets through is written to
@@ -102,7 +125,7 @@ async function ensureRender({ appId, owner, ownerUserId, soundId, version, recip
     const row = await db.get('SELECT * FROM media_sound_renders WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ? FOR UPDATE',
         [appId, owner, key, format]);
     if (row && row.object_id) {
-        const obj = await model.getObject(row.object_id);
+        const obj = await cachedObject(row);
         if (obj && obj.lifecycle_status === 'ready') return { row, job: row.job_id ? await queue.get(row.job_id) : null, deduped: true };
     }
     if (row && row.job_id && !row.object_id) {
@@ -141,6 +164,9 @@ async function run(job, ctx) {
     const { objects, generations, unavailable, renders } = await loadSources(job.app_id, recipe);
     if (Object.keys(renders).length) throw new JobError('media.sound.source_is_sound', 'A sound quotes recordings, not another sound\'s render', { permanent: true });
     if (unavailable.length) throw new JobError('not_ready', `A source is no longer ready: ${unavailable.join(', ')}`, { permanent: true });
+    // A source hidden, quarantined or held for review since the request is heard by nobody: no audio is made of it.
+    const unsafe = Object.values(objects).filter((o) => !access.safe(o)).map((o) => o.id);
+    if (unsafe.length) throw new JobError('sound.source_unavailable', `A source may not be heard now: ${unsafe.join(', ')}`, { permanent: true });
     if (recipes.renderKey(recipe, generations, format) !== key) throw new JobError('sound.source_changed', 'A source changed since the request: ask again', { permanent: true });
     // A source made private or hidden since the request: not encoded for the maker (the reads refuse it as well).
     if (!makerMayQuote(sound, objects)) throw new JobError('media.object.not_found', 'A source is no longer the maker\'s to quote', { permanent: true });
@@ -188,16 +214,16 @@ async function run(job, ctx) {
                     throw new JobError('media.object.not_found', 'A source was made private or hidden while it rendered', { permanent: true });
                 }
                 await db.run(`INSERT INTO media_objects (id, app_id, namespace, kind, owner_subject, owner_app, owner_user_id, visibility, lifecycle_status,
-                            mime_type, size_bytes, content_hash, canonical_provider, canonical_key, legacy_ref, metadata)
-                        VALUES (?, ?, ?, 'asset', ?, ?, ?, 'private', 'ready', ?, ?, ?, 'local', ?, NULL, ?)`,
+                            mime_type, size_bytes, content_hash, canonical_provider, canonical_key, legacy_ref, metadata, render_of_sound)
+                        VALUES (?, ?, ?, 'asset', ?, ?, ?, 'private', 'ready', ?, ?, ?, 'local', ?, NULL, ?, ?)`,
                 [id, job.app_id, sound.namespace, sound.owner_subject, job.app_id, sound.owner_user_id == null ? null : Number(sound.owner_user_id),
                     recipes.FORMATS[format], size, hash, dest,
                     JSON.stringify({ title: sound.title || null, sound_id: soundId, sound_version: version, job_id: job.id, render_key: key,
-                        filename: `${soundId}-v${version}.${format}`, duration_ms: measured, duration_seconds: measured / 1000, cuts })]);
+                        filename: `${soundId}-v${version}.${format}`, duration_ms: measured, duration_seconds: measured / 1000, cuts }), soundId]);
                 await model.upsertLocation(id, { provider: 'local', key: dest, state: 'present', size_bytes: size, checksum: hash, verified: true });
                 for (const src of Object.keys(objects)) {
                     await model.setRelationship(id, 'derived_from', src, { job_id: job.id, method: 'sound.render', sound_id: soundId, generation: generations[src] });
-                    await model.setVariant(src, `snd-${key.slice(0, 16)}-${format}`, id, `sound.render@1:${key}`);
+                    await model.setVariant(src, `snd-${id}-${format}`, id, `sound.render@1:${key}`);
                 }
                 await db.run('UPDATE media_sound_renders SET object_id = ?, job_id = ?, duration_ms = ? WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?',
                     [id, job.id, durationMs, job.app_id, sound.owner_subject, key, format]);
@@ -213,7 +239,7 @@ async function run(job, ctx) {
 }
 
 module.exports = {
-    TYPE, loadSources, renderLineage, ensureRender, commentFor, makerMayQuote,
+    TYPE, loadSources, renderLineage, ensureRender, cachedObject, commentFor, makerMayQuote,
     // Each ffmpeg run has its own budget (4× the output's length, at least 2 min); this bounds the whole job.
     spec: { lane: 'sound', maxAttempts: 3, timeoutMs: 2 * 3600 * 1000, needsObject: false, validate, run },
 };

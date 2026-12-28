@@ -58,6 +58,27 @@ function verifyDownload(objectId, exp, sig) {
 }
 
 /**
+ * A sound's render handed to a listener by GET /s/:snd/audio (sounds/routes.js), not to its maker. Its own purpose
+ * ('hear'), so /o/:id knows who holds the link: it serves the render only while a listener may still hear the sound
+ * (not private, every source not private), not while only its maker may. A 'get' signature is the maker's. The link
+ * names the sound it was handed out for (`snd`, signed with the object): one render answers every sound of its maker
+ * with the same edit (the render cache), so the render's own first sound is not the one a listener asked to hear.
+ */
+function signedHearUrl(objectId, soundId, ttlS = 300) {
+    const exp = nowS() + Math.min(3600, Math.max(30, Number(ttlS) || 300));
+    return {
+        url: `${config.publicUrl}/o/${encodeURIComponent(objectId)}?snd=${encodeURIComponent(soundId)}&exp=${exp}&sig=${mac('hear', `${objectId}\n${soundId}`, exp)}`,
+        expires_at: new Date(exp * 1000).toISOString(),
+    };
+}
+
+function verifyHear(objectId, soundId, exp, sig) {
+    const e = Number(exp);
+    if (!soundId || !Number.isInteger(e) || e < nowS()) return false;
+    return safeEqual(sig, mac('hear', `${objectId}\n${soundId}`, e));
+}
+
+/**
  * A 60-second operator evidence view of a hidden/quarantined object. Its own purpose ('operator') so a
  * normal download signature never opens a quarantine and this one expires quickly; the route that mints it
  * logs who asked. Only the public object route accepts it.
@@ -216,7 +237,7 @@ function verifyMultipartToken(token, { tenant, objectId, uploadId, totalSize }) 
 }
 
 module.exports = {
-    signedDownloadUrl, verifyDownload, signedOperatorUrl, verifyOperator, signedPlaylistUrl, verifyPlaylist, signedFileUrl, verifyFile, signedMediaUrl, verifyMedia,
+    signedDownloadUrl, verifyDownload, signedHearUrl, verifyHear, signedOperatorUrl, verifyOperator, signedPlaylistUrl, verifyPlaylist, signedFileUrl, verifyFile, signedMediaUrl, verifyMedia,
     signedPictureQuery, verifyPicture,
     uploadToken, uploadTtl, checkUploadToken, verifyUploadToken, multipartToken, verifyMultipartToken,
 };

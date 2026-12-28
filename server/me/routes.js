@@ -17,6 +17,8 @@
  *
  *   GET  /api/v2/me/ops[?app]            failed jobs, missing media, projection, tiering, namespaces (me/ops.js)
  *   POST /api/v2/me/ops/recompute[?app]  refresh the namespaces' usage snapshot
+ *   GET  /api/v2/me/ops/object[?app]&object_id|vod_id|clip_id   one object's stored thumbnail, preview and CMAF
+ *                                        state (objects/derivative-state.js)
  *   GET  /me/ops, POST /me/ops/recompute the page and its form
  *
  * The app-key twin of the operator report is GET/POST /api/v1/:app/admin/storage/ops (admin/routes.js).
@@ -123,7 +125,7 @@ function opsScope(req) {
  * { api, pages }: `api` is mounted at /api/v2/me (ahead of /api/v2/:app/…, so "me" is never a tenant
  * there), `pages` at /me. `auth` is user-auth.createAuthClient's (verify(token) → claims | null).
  */
-function createMeRoutes({ auth }) {
+function createMeRoutes({ auth, opsProjects } = {}) {
     const api = express.Router();
     api.use(privateHeaders, identify(auth));
 
@@ -168,6 +170,22 @@ function createMeRoutes({ auth }) {
         } catch (err) {
             console.error('[Me] ops report error:', err.message);
             problem(res, 500, 'media.ops.report_failed', 'Failed to build the operator report');
+        }
+    });
+
+    api.get('/ops/object', limits('media.me.ops_object'), async (req, res) => {
+        if (!needPerson(req, res)) return;
+        if (!can(req.person, 'staff.site.view')) return problem(res, 403, 'capability.denied', 'staff.site.view not granted');
+        const s = opsScope(req);
+        if (s.error) return problem(res, 400, 'media.me.invalid', s.error);
+        try {
+            const ds = require('../objects/derivative-state');
+            const t = await ds.target({ appId: s.appId, object_id: req.query.object_id, vod_id: req.query.vod_id, clip_id: req.query.clip_id });
+            if (!t.obj) return problem(res, t.status, t.status === 404 ? 'media.object.not_found' : 'media.me.invalid', t.error);
+            res.json(await ds.report(t.obj));
+        } catch (err) {
+            console.error('[Me] object report error:', err.message);
+            problem(res, 500, 'media.ops.report_failed', 'Failed to build the object report');
         }
     });
 
@@ -233,8 +251,10 @@ function createMeRoutes({ auth }) {
         if (!req.person) return signedOut(req, res, 'Media operations', '/me/ops');
         if (!can(req.person, 'staff.site.view')) return html(res, 403, pages.renderForbidden({ person: req.person, need: 'staff.site.view' }));
         const s = opsScope(req);
+        const report = await require('./ops').report({ appId: s.error ? null : s.appId });
+        const names = await require('./ops-names').namesFor(report, { subject: req.person.subject, token: extractToken(req), projects: opsProjects });
         html(res, s.error ? 400 : 200, pages.renderOps({
-            person: req.person, report: await require('./ops').report({ appId: s.error ? null : s.appId }), canRecompute: can(req.person, 'staff.site.configure'),
+            person: req.person, report, names, canRecompute: can(req.person, 'staff.site.configure'),
             recomputed: /^\d+$/.test(String(req.query.recomputed || '')) ? String(req.query.recomputed) : null,
         }));
     });
@@ -253,4 +273,4 @@ function createMeRoutes({ auth }) {
     return { api, pages: site };
 }
 
-module.exports = { createMeRoutes, personFromClaims, sameOrigin };
+module.exports = { createMeRoutes, personFromClaims, sameOrigin, identify };

@@ -156,6 +156,7 @@ async function publishRendition({ job, ctx, src, rendition, out, list, label = '
             if (!durable && target) {
                 try {
                     if (!vodStorage.providerAvailable(target)) throw new Error(`${target} is unavailable`);
+                    await require('../placement/b2-reads').requireRoom(target, 'verify');
                     await vodStorage.uploadFile(target, key, localPath, f.seq <= 0 ? 'video/mp4' : 'video/iso.segment', { signal: ctx.signal });
                     stagedRemote.push({ provider: target, key });
                     const back = await vodStorage.sha256Object(target, key);
@@ -163,6 +164,7 @@ async function publishRendition({ job, ctx, src, rendition, out, list, label = '
                     durable = target;
                     uploaded++;
                 } catch (err) {
+                    if (require('../placement/b2-reads').isDeferred(err)) throw err;
                     if (ctx.signal.aborted) throw ctx.signal.reason || err;   // a cancelled upload is not "not durable yet"
                     failed.push(`${f.name}: ${err.message}`);
                 }

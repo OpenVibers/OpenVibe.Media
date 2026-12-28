@@ -7,14 +7,15 @@
  *     holds and whose file has not grown for MEDIA_FINALIZE_ORPHAN_GRACE_S (default 180 s). At boot
  *     (every recording of the previous process) and every MEDIA_FINALIZE_SWEEP_S (120 s) after that.
  *   - finalize itself, when it could not settle a recording: nothing measurable (duration stored 0,
- *     needs_review), the file could not be stat'ed, or it threw. First retry after 5 minutes.
+ *     needs_review), a chunk segment that would not merge (the measured part stored, needs_review),
+ *     the file could not be stat'ed, or it threw. First retry after 5 minutes.
  *   - the v2 jobs API (POST /api/v2/:app/jobs { type: 'vod.finalize', params: { vod_id } }).
  *
  *   params { vod_id }   (derived from the object's legacy ref when omitted)
  *   result { outcome: ready | needs_review | corrupt | deleted | skipped, vod_id, duration_seconds?,
  *            duration_source?, health_status?, reason? }
  * A run that still cannot measure the recording fails with a retryable code (unmeasurable,
- * stat_failed, finalize_threw); the worker retries it (5 min, 15 min, 45 min, 2 h 15, then 6 h;
+ * stat_failed, finalize_threw, merge_failed); the worker retries it (5 min, 15 min, 45 min, 2 h 15, then 6 h;
  * 6 attempts). When the attempts run out the VOD stays needs_review, hidden, for a person.
  * The job never stops a running recording and never runs while a chunk upload is still adding to it.
  */
@@ -28,7 +29,7 @@ const protection = require('../broadcasts/legacy-protection');
 const { JobError } = queue;
 const TYPE = 'vod.finalize';
 // Outcomes of a finalize that another attempt may fix (see server/vod/finalize.js FINALIZE_ISSUES).
-const RETRYABLE = { probe_failed: 'unmeasurable', inflated_duration: 'unmeasurable', stat_failed: 'stat_failed', finalize_failed: 'finalize_threw' };
+const RETRYABLE = { probe_failed: 'unmeasurable', inflated_duration: 'unmeasurable', stat_failed: 'stat_failed', finalize_failed: 'finalize_threw', merge_failed: 'merge_failed' };
 
 function envInt(name, fallback) {
     const v = parseInt(process.env[name] || '', 10);
@@ -40,6 +41,8 @@ const sweepEveryMs = () => envInt('MEDIA_FINALIZE_SWEEP_S', 120) * 1000;
 function issuesOf(vod) {
     try { const v = JSON.parse(vod.health_issues_json || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
 }
+
+const chunkSessions = () => require('../vod/chunk-sessions');
 
 function chunkUploadActive(vodId) {
     try { return require('../vod/routes').activeChunkUploads.has(Number(vodId)); } catch { return false; }
@@ -87,8 +90,17 @@ async function run(job) {
     if (await protection.isProtected(vodId)) return { outcome: 'skipped', vod_id: vodId, reason: 'canonical recorder authority owns this part' };
     const holder = busy(vodId);
     if (holder === 'finalizing') throw new JobError('busy', 'a finalize of this vod is already running', { retryAfterS: 60 });
-    if (holder) return { outcome: 'skipped', vod_id: vodId, reason: `${holder}: that path finalizes it` };
     const why = needsFinalize(vod);
+    if (holder === 'chunk upload in progress' && !vod.is_recording && why) {
+        // The recording was already finished (this is its retry): the session is a chunk that came after it (a retried
+        // upload), and no complete call will finalize it. Wait while it is still being written; an idle session is
+        // closed (vod/chunk-sessions.js), so this run drops it and settles the recording.
+        const rec = chunkSessions().sessions.get(vodId);
+        if (rec && Date.now() - (rec.lastChunkAt || 0) <= chunkSessions().CHUNK_SESSION_IDLE_MS) {
+            throw new JobError('busy', 'a chunk upload is still adding to this finished recording', { retryAfterS: 300 });
+        }
+        chunkSessions().sessions.delete(vodId);
+    } else if (holder) return { outcome: 'skipped', vod_id: vodId, reason: `${holder}: that path finalizes it` };
     if (!why) return { outcome: 'skipped', vod_id: vodId, reason: 'already finalized', health_status: vod.health_status };
 
     try {

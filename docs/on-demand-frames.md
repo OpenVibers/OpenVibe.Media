@@ -31,7 +31,13 @@ video stream's own duration (not a longer audio/container duration), cached per 
 returned as `recent` asset entries with the same `frame_url_template`. The probe and rebuilds share one bounded
 worker slot and total work deadline; a later timestamp with no decodable picture (for example a video shorter than
 its audio track, or a successful seek past the last picture when no stream duration tag exists) keeps the already
-valid prefix, while failed work such as a timeout returns 503 rather than a partial `ready` strip. Shared probe and
+valid prefix, while failed work such as a timeout returns 503 rather than a partial `ready` strip. With
+`MEDIA_FRAMES_STRIP_PENDING=1` (off by default) the HTTP strip route answers a strip that runs out of its budget
+with `202`, `Retry-After: 2` and `private, no-store` instead: the frames it finished as a `ready` strip whose `to_ms`
+is cut to the first sample not built yet (after the same access, source and recording recheck as a full strip), or
+`frames: { "status": "pending" }` with no URL when none finished or the strip never left the queue. A retry
+reuses the finished frames from the cache and answers `200` once the whole window is built. A quick ffmpeg failure
+stays 503, and the MCP strip tool keeps the 503. Shared probe and
 rebuild waits are bounded by the caller's deadline, and a queue wait cannot outlive the strip budget. An all-warm
 strip and warm single frames are served before queueing and never wait behind cold rebuilds or receive 429. The
 emitted strip batch is pinned against disk-cache pruning until the response finishes, and before `ready` the route
@@ -61,6 +67,18 @@ failed lookup deletes nothing), and a restored object rebuilds its frames from i
 the object's current row under its row lock, so a restore that lands first keeps its last usable frames; the erase
 fences frame work still pending for that object, so a retired result never recreates the cache; and one object whose
 erase fails is counted and retried by the next sweep without holding up the others.
+
+Pending work is told apart from finished work when `MEDIA_FRAMES_PENDING_AFTER_MS` is above 0 (off by default; it
+must be shorter than the 30 s work deadline to take effect). Then a metadata or image read waits at most that long for
+a cold rebuild; if the rebuild is still queued or running, the answer is `202` JSON `{ object_id, at_ms, status:
+"pending", code: "frames.pending", detail, retry_after_s }` with `Retry-After` and `private, no-store`, never a frame
+URL or bytes. The rebuild goes on under its own deadline, worker slot and removal fence; a retry joins that same
+build, and once it ends the next read is a normal 200 from the cache. Only an authorized, non-active object can be
+pending: denied and missing objects stay 404, and access and open state are checked again right before a pending
+answer, so an object made private, deleted or reopened as a recording during the wait is never answered 202. A build
+that fails still answers its error (for example 503 `frames.unavailable`) to the next read. This wait covers only these
+two single-frame HTTP routes: strips keep their single work budget (and answer pending only under
+`MEDIA_FRAMES_STRIP_PENDING`, above), and search and the MCP frame tools wait as before.
 
 The deployed SDK surface is `sdk.frames(objectId).at()`, `.strip()` and `.search()`; search calls the mounted
 `POST /v1/frames/:objectId/search` route documented in `docs/frame-search.md`. The Media MCP server exposes read-only

@@ -244,10 +244,16 @@ async function brightestOverWindow({ videoPath, isUrl, picked, pickedLuma, windo
     return { file: picked, dark: complete ? true : null };
 }
 
-/** One ffmpeg grab of one frame; true when a usable file was written. */
-function grabFrame(videoPath, isUrl, seekTime, outPath) {
+/** What ffmpeg says when a presigned URL's store did not hand over the bytes (an answer of 4xx/5xx, a dropped or
+ *  refused connection, a timeout, a TLS failure), as opposed to bytes it read and could not decode. */
+const STORE_READ_ERROR = /Server returned|HTTP error|Connection (?:refused|reset|timed out)|timed out|Failed to resolve|Network is unreachable|No route to host|Input\/output error|I\/O error|Stream ends prematurely|\b(?:TLS|SSL)\b|Broken pipe/i;
+
+/** One ffmpeg grab of one frame; true when a usable file was written. `read` (optional) is marked unread when the grab
+ *  could not read the source: ffmpeg did not start, its timer cut it off, or the store of a URL did not answer. */
+function grabFrame(videoPath, isUrl, seekTime, outPath, read = null) {
     return new Promise((resolve) => {
         const args = [
+            '-v', 'error',
             '-y',
             '-ss', String(Math.max(0, seekTime)),
             '-i', videoPath,
@@ -256,15 +262,20 @@ function grabFrame(videoPath, isUrl, seekTime, outPath) {
             '-q:v', String(THUMB_QUALITY),
             outPath,
         ];
-        const ff = spawn('ffmpeg', args, { stdio: 'ignore' });
-        const killTimer = setTimeout(() => { try { ff.kill('SIGKILL'); } catch { /* */ } }, isUrl ? 35000 : 20000);
+        let ff;
+        try { ff = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', isUrl ? 'pipe' : 'ignore'] }); } catch { if (read) read.unread = true; return resolve(false); }
+        let errText = '';
+        if (ff.stderr) ff.stderr.on('data', (d) => { if (errText.length < 8192) errText += d; });
+        let killed = false;
+        const killTimer = setTimeout(() => { killed = true; try { ff.kill('SIGKILL'); } catch { /* */ } }, isUrl ? 35000 : 20000);
         ff.on('close', (code) => {
             clearTimeout(killTimer);
             let ok = false;
             try { ok = code === 0 && fs.statSync(outPath).size > 256; } catch { ok = false; }
+            if (!ok && read && (killed || (isUrl && STORE_READ_ERROR.test(errText)))) read.unread = true;
             resolve(ok);
         });
-        ff.on('error', () => { clearTimeout(killTimer); resolve(false); });
+        ff.on('error', () => { clearTimeout(killTimer); if (read) read.unread = true; resolve(false); });
     });
 }
 
@@ -282,11 +293,18 @@ function grabFrame(videoPath, isUrl, seekTime, outPath) {
  *   black all the way (null = not judged), or null
  */
 function generatePicture(videoPath, prefix, entityId, opts = {}) {
+    // opts.outcome (an object, optional) is told why no picture came: `busy` (another draw of this item runs), `unread`
+    // (the source was not read: no file, ffmpeg did not start or was cut off, the store of a URL did not answer) or
+    // `no_frame` (the bytes were read and gave no frame), else `drawn`. Only `no_frame` says something about the bytes.
+    const outcome = opts.outcome && typeof opts.outcome === 'object' ? opts.outcome : {};
     const jobKey = `${prefix}-${entityId}`;
     if (_activeThumbJobs.has(jobKey)) {
+        outcome.reason = 'busy';
         return Promise.resolve(null); // Already generating for this entity
     }
     _activeThumbJobs.add(jobKey);
+    outcome.reason = 'unread';
+    const read = { unread: false };
 
     return new Promise((resolve) => {
         const isUrl = /^https?:\/\//i.test(String(videoPath || ''));
@@ -301,12 +319,14 @@ function generatePicture(videoPath, prefix, entityId, opts = {}) {
 
         // First, probe the duration
         const probe = spawn('ffprobe', [
-            '-v', 'quiet', '-print_format', 'json', '-show_format', videoPath,
+            '-v', isUrl ? 'error' : 'quiet', '-print_format', 'json', '-show_format', videoPath,
         ]);
-        let probeData = '';
+        let probeData = '', probeErr = '';
         probe.stdout.on('data', (d) => (probeData += d));
+        probe.stderr.on('data', (d) => { if (probeErr.length < 8192) probeErr += d; });
 
         const onProbeClose = async (probeCode) => {
+            if (probeCode !== 0 && isUrl && STORE_READ_ERROR.test(probeErr)) read.unread = true;
             let duration = 0;
             let lastPts = 0;
             if (probeCode === 0) {
@@ -331,7 +351,7 @@ function generatePicture(videoPath, prefix, entityId, opts = {}) {
             let picked = null, pickedLuma = null;
             for (let i = 0; i < candidates.length; i++) {
                 const tryPath = candidates.length > 1 ? path.join(THUMB_DIR, `${prefix}-${entityId}-${stamp}-try${i}.jpg`) : outPath;
-                const made = await grabFrame(videoPath, isUrl, candidates[i], tryPath);
+                const made = await grabFrame(videoPath, isUrl, candidates[i], tryPath, read);
                 if (!made) continue;
                 const luma = await frameLuma(tryPath);
                 if (!fallback) fallback = { file: tryPath, luma };
@@ -347,7 +367,11 @@ function generatePicture(videoPath, prefix, entityId, opts = {}) {
             // a black one that decoded is the last resort, and an item that never decoded has none.
             if (!picked && fallback) ({ file: picked, luma: pickedLuma } = fallback);
             else if (fallback && fallback.file !== picked) { try { fs.unlinkSync(fallback.file); } catch { /* */ } }
-            if (!picked) return resolve(null);
+            if (!picked) {
+                outcome.reason = read.unread ? 'unread' : 'no_frame';
+                return resolve(null);
+            }
+            outcome.reason = 'drawn';
             // Nearly black (12-24, clip 604: black but for 1.8 s in the middle): look over the whole length. Never at the
             // live edge: a picture of a stream in progress is made every two minutes and must cost the streamer nothing.
             let dark = null;
@@ -386,7 +410,7 @@ async function generateVodThumbnail(vodId, filePath, opts = {}) {
     if (opts.audioOnly || (row && row.audio_only)) return await generateAudioThumbnail('vod', vodId, row);
     const isRecording = opts.liveEdge != null ? !!opts.liveEdge : !!(row && row.is_recording);
     const pic = await generatePicture(filePath, 'vod', vodId,
-        isRecording ? { liveEdge: true } : { seekPercent: 10 });
+        { ...(isRecording ? { liveEdge: true } : { seekPercent: 10 }), outcome: opts.outcome });
     if (!pic || !pic.url) return null;
     return await _storePicture('vod', vodId, row, pic, opts);
 }
@@ -454,7 +478,7 @@ async function generateClipThumbnail(clipId, filePath, opts = {}) {
     // opts.window: where a virtual clip (opts.seekSeconds into its VOD) lies, searched when its frame is nearly black.
     // A clip's own file is searched whole; a seek into a file with no window is never searched beyond its clip.
     const window = opts.seekSeconds ? (opts.window || false) : undefined;
-    const pic = await generatePicture(filePath, 'clip', clipId, { seekSeconds: opts.seekSeconds || 0.5, window });
+    const pic = await generatePicture(filePath, 'clip', clipId, { seekSeconds: opts.seekSeconds || 0.5, window, outcome: opts.outcome });
     if (!pic || !pic.url) return null;
     return await _storePicture('clip', clipId, row, pic, opts);
 }

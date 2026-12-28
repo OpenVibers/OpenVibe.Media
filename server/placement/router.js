@@ -213,8 +213,9 @@ const DEMAND_PURPOSES = new Set(['playback', 'download']);
  * `exclude` names providers this read should avoid (the shield just failed to fetch from one): last resort only.
  * `objectId` names the object a demand hit belongs to when the caller passes no object/vod/clip row (a segment
  * read: the route already resolved its row and passes explicit locations); `segment` is the timeline segment served.
- * returns: { provider, key, url, reason, fallbacks, candidates } — `fallbacks` are provider names, ranked;
- *          `candidates` the ranked copies with their keys ({ provider, key }), the chosen one first.
+ * returns: { provider, key, url, reason, fallbacks, candidates, stored } — `fallbacks` are provider names, ranked;
+ *          `candidates` the ranked copies with their keys ({ provider, key }), the chosen one first; `stored` how many
+ *          present copies there are, eligible or not.
  */
 async function route(opts = {}) {
     const purpose = opts.purpose || 'playback';
@@ -229,7 +230,11 @@ async function route(opts = {}) {
     const seen = new Set();
     let candidates = [];
     const degraded = [];
+    const resting = locs.some(l => l.provider === 'b2') && await require('./b2-reads').capRefused().catch(() => false);
     for (const l of locs) {
+        // A confirmed daily refusal is not an unhealthy last-resort copy. Do not
+        // mutate its stored location: it becomes available again at midnight.
+        if (resting && l.provider === 'b2') continue;
         if (seen.has(l.provider)) continue;
         if (!isEligible(l.provider)) continue;
         seen.add(l.provider);
@@ -281,9 +286,12 @@ async function route(opts = {}) {
         } catch { /* demand is a hint */ }
     }
     const chain = [primary, ...ordered.filter((c) => c !== primary)].filter(Boolean).map((c) => ({ provider: c.provider, key: c.key }));
+    // `stored`: the present copies the object has, served or not. A read that served none of them is "try again", not
+    // "missing": a provider that is down or not probed yet still holds the bytes (objects/routes.js storageBusy).
+    const stored = locs.length;
     return primary
-        ? { provider: primary.provider, key: primary.key, url, reason, fallbacks, candidates: chain }
-        : { provider: null, key: null, url: null, reason, fallbacks: [], candidates: [] };
+        ? { provider: primary.provider, key: primary.key, url, reason, fallbacks, candidates: chain, stored, ...(resting ? { resting } : {}) }
+        : { provider: null, key: null, url: null, reason, fallbacks: [], candidates: [], stored, ...(resting ? { resting } : {}) };
 }
 
 /**

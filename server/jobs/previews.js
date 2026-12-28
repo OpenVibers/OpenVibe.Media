@@ -289,12 +289,15 @@ async function rowBuffer(row, ctx) {
     }
     if (row.durable_provider && row.durability === 'durable' && row.key) {
         const vodStorage = require('../vod/vod-storage');
+        const reads = require('../placement/b2-reads');
+        await reads.requireRoom(row.durable_provider, 'preview');
         const url = await vodStorage.presignGet(row.durable_provider, row.key, 900).catch(() => null);
         if (!url) return null;
         const packed = !!row.packed_object_id;
         const headers = packed ? { range: `bytes=${Number(row.byte_offset)}-${Number(row.byte_offset) + length - 1}` } : {};
         const res = await fetch(url, { headers, signal: ctx.signal }).catch(() => null);
         if (!res) return null;
+        if (await reads.noteResponse(row.durable_provider, res)) throw reads.waitError();
         // A packed row is a byte range of the chunk: a server that ignores Range answers 200 with the whole
         // (many MB) chunk. Refuse that without reading a byte, and never read past the length we asked for.
         const refuse = () => {
@@ -442,6 +445,9 @@ async function runSprite(job, ctx) {
     const frames = job.type === 'object.frames';
     const p = frames ? validateFrames({ obj: src, params: job.params }) : validateSprite({ obj: src, params: job.params });
     if (ctx.checkpoint && ctx.checkpoint.object_id) { d.cleanupWork(job.id); return { source_id: src.id, method: frames ? 'frames' : 'sprite', ...ctx.checkpoint }; }
+    // An enrichment backfill job (enrich-backfill.js) is checked again now: a hold or a sprite since it was queued ends it.
+    const skipped = frames ? null : await require('./enrich-backfill').skipReason(job, src);
+    if (skipped) { d.cleanupWork(job.id); return { source_id: src.id, method: 'sprite', skipped: true, reason: skipped }; }
     // Sprites ride the timeline when there is one (MEDIA_HLS_ENABLED); a source without one keeps the seek path.
     const rows = config.hls.enabled ? await timeline.list(src.id) : [];
     const segs = rows.filter((r) => Number(r.seq) > 0);

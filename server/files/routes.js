@@ -8,7 +8,8 @@
  * GET    /:key    meta
  * DELETE /:key    delete
  *
- * Files live at FILES_PATH/<app>/<key> with key = <sha256-prefix>-<name>.
+ * Files live at FILES_PATH/<app>/<key> with key = <sha256-prefix>-<name>; a file uploaded for a user
+ * carries a tag of the app and the user before the name, so each user's identical upload is their own.
  * Public serving (Content-Type + Range) is at GET /f/:key.
  * Files live in the tenant's root namespace. Its quotas (bytes: apps.quota_bytes unless the root
  * sets its own, 0 = unlimited; objects: the root's quota_objects) count v1 files, native v2 objects
@@ -75,6 +76,16 @@ async function filePublic(row) {
     };
 }
 
+// The key tag of a user's file in an app (the same user in another app gets another tag).
+function ownerTag(appId, userId) {
+    return crypto.createHash('sha256').update(`owner:${appId}:${String(userId)}`).digest('hex').slice(0, 8);
+}
+
+// A stored row is the caller's own when both the app and the user match (no user on either side counts as the app's).
+function sameOwner(row, appId, userId) {
+    return row.app_id === appId && String(row.user_id ?? '') === String(userId ?? '');
+}
+
 function sha256File(filePath) {
     return new Promise((resolve, reject) => {
         const hash = crypto.createHash('sha256');
@@ -97,15 +108,21 @@ router.post('/', tenantAuth({ allowUser: true, verb: 'write', project: true }), 
         // Keys are global. A developer-project tenant's keys carry a tag of the tenant id, so two
         // tenants never collide on (and so never learn about) each other's identical uploads.
         const tag = req.appRow.project_id ? `${crypto.createHash('sha256').update(`tenant:${req.appId}`).digest('hex').slice(0, 8)}-` : '';
-        const key = `${digest.slice(0, 12)}-${tag}${name}`;
+        const asked = req.authType === 'user' ? req.userId : req.body?.user_id;
+        const userId = asked == null || asked === '' ? null : asked;   // createFile stores an empty user_id as none
+        const baseKey = `${digest.slice(0, 12)}-${tag}${name}`;
+        // A file uploaded for a user carries a tag of the app and the user, so two users of one app who upload
+        // the same bytes under the same name each get their own file, which only they delete.
+        const key = userId == null ? baseKey : `${digest.slice(0, 12)}-${tag}${ownerTag(req.appId, userId)}-${name}`;
 
-        const existing = await db.getFileByKey(key);
+        // Rows made before the owner tag keep their untagged key: their own owner's repeat upload still finds them.
+        const legacy = userId == null ? null : await db.getFileByKey(baseKey);
+        const existing = (legacy && sameOwner(legacy, req.appId, userId)) ? legacy : await db.getFileByKey(key);
         if (existing) {
-            // Same content + name already stored (any app hash-collides only on
-            // identical bytes+name for its own app; cross-app: key is global, so
-            // treat a foreign owner as a conflict).
+            // Same content + name already stored: it is the caller's file only when the app and the user match;
+            // any other owner's row is a conflict, never answered as the caller's.
             try { fs.unlinkSync(req.file.path); } catch { /* */ }
-            if (existing.app_id !== req.appId) {
+            if (!sameOwner(existing, req.appId, userId)) {
                 return res.status(409).json({ error: 'Key conflict — rename the file and retry' });
             }
             return res.status(200).json({ ...await filePublic(existing), deduplicated: true });
@@ -115,11 +132,10 @@ router.post('/', tenantAuth({ allowUser: true, verb: 'write', project: true }), 
         // the row written in one transaction under the tenant's quota lock, so concurrent uploads cannot all fit.
         const root = db.rootNamespace(req.appRow);
         const dest = path.join(appDir(req.appId), key);
-        const userId = req.authType === 'user' ? req.userId : (req.body?.user_id ?? null);
         const q = await db.getDb().tx(async () => {
             const over = await namespaces.checkQuota(req.appRow, root, { bytes: req.file.size, objects: 1 });
             if (over) return over;
-            // A same-tenant upload of the same bytes and name that committed while this one hashed.
+            // An upload of the same bytes and name under the same key that committed while this one hashed.
             const same = await db.getFileByKey(key);
             if (same) return { same };
             await db.createFile({
@@ -141,7 +157,7 @@ router.post('/', tenantAuth({ allowUser: true, verb: 'write', project: true }), 
         });
         if (q && q.same) {
             try { fs.unlinkSync(req.file.path); } catch { /* */ }
-            if (q.same.app_id !== req.appId) return res.status(409).json({ error: 'Key conflict — rename the file and retry' });
+            if (!sameOwner(q.same, req.appId, userId)) return res.status(409).json({ error: 'Key conflict — rename the file and retry' });
             return res.status(200).json({ ...await filePublic(q.same), deduplicated: true });
         }
         if (q) {

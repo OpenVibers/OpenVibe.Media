@@ -16,12 +16,19 @@
  *   POST /api/v2/:app/sounds/:snd/withdraw      { reason? } → 200: the owner of a quoted object takes the sound back
  *   GET  /api/v2/:app/sounds/:snd/download?format=m4a|opus|mp3|wav|flac
  *                                               → 302 to a signed URL when that format is rendered, else 202 { job }
+ *   GET  /s/:snd                                → the sound's page (its player, length and cuts), for anyone who may hear it
+ *                                               (a bearer credential, else the person the ov_token cookie signs in)
  *   GET  /s/:snd/audio                          → 302 to the playback render, rechecked on every read; 404 for anyone who
  *                                               may not hear it (the sound or any source private to someone else, a hidden or
- *                                               deleted source, a sandbox tenant)
+ *                                               deleted source, a sandbox tenant). Anyone but the maker gets a listener's
+ *                                               link (signing.signedHearUrl), bound to this sound and checked as a listener's
  *
  * Auth as the jobs API: the app key (with X-OV-User-Id, the caller acts for one of the app's users and quotes only what
  * that user may see), a Network token with the verb, or a project token. X-OV-Subject names the maker's user subject.
+ * A sound made for an app's user is always owned by that person's Network subject (usr_…), the id their account's
+ * export and erasure name: without X-OV-Subject it is resolved through Network (identity_legacy_map) before anything is
+ * stored. An app whose user ids Network cannot map must send X-OV-Subject (400 media.sound.subject_required), a user with
+ * no account cannot make one (422 media.sound.subject_unknown), and a failed lookup is 503 media.sound.identity_unavailable.
  * A sound is never more visible than its least visible source. Errors are RFC 9457 problems.
  */
 'use strict';
@@ -36,6 +43,7 @@ const access = require('../timelines/access');
 const queue = require('../jobs/queue');
 const jobs = require('../jobs/sound-render');
 const recipes = require('./recipe');
+const ownerSubjects = require('../objects/owner-subject');
 const { tenantAuth, tenantCors, namespaceGrant } = require('../auth');
 const { limits } = require('../actor-limits');
 
@@ -74,6 +82,67 @@ function makerOf(req) {
     const owner = subject || (userId != null ? `app:${req.appId}:user:${userId}` : req.principal ? req.principal.sub : `app:${req.appId}`);
     return { owner, userId };
 }
+let resolver = null;
+/**
+ * The Network subject (usr_…) of this app's user, from identity_legacy_map. Throws a SoundError when there is none:
+ * an app with no user-id space at Network, a user without an account, or Network unavailable (never read as "none").
+ */
+async function userSubject(appId, userId) {
+    const system = Object.prototype.hasOwnProperty.call(ownerSubjects.SOURCE_SYSTEMS, appId) ? ownerSubjects.SOURCE_SYSTEMS[appId] : null;
+    if (!system) throw new recipes.SoundError(400, 'media.sound.subject_required', "Name the maker in X-OV-Subject: this app's user ids have no OpenVibe account here");
+    let got;
+    try {
+        if (!resolver) resolver = ownerSubjects.createResolver();
+        got = await resolver.resolve(system, [String(userId)]);
+    } catch (err) {
+        console.warn('[Sounds] the maker could not be resolved:', err.message);
+        const e = new recipes.SoundError(503, 'media.sound.identity_unavailable', "The maker's account could not be looked up; ask again");
+        e.retryAfterS = 30;
+        throw e;
+    }
+    const subject = got.get(String(userId));
+    if (!ownerSubjects.isUserSubject(subject)) throw new recipes.SoundError(422, 'media.sound.subject_unknown', 'This user has no OpenVibe account to own a sound');
+    return subject;
+}
+
+/** makerOf for a sound about to be stored: an app's user is their Network subject, never an app-local owner. */
+async function storedMakerOf(req) {
+    const maker = makerOf(req);
+    if (!maker || ownerSubjects.isUserSubject(maker.owner) || maker.userId == null) return maker;
+    return { ...maker, owner: await userSubject(req.appId, maker.userId) };
+}
+
+/** The app-local owner (app:<app>:user:<id>) makerOf names an app's user by when no X-OV-Subject is sent, else null. */
+const appLocalOwner = (req, maker) => (maker && maker.userId != null && maker.owner === `app:${req.appId}:user:${maker.userId}` ? maker.owner : null);
+
+/**
+ * The maker as the sound stores them, for a caller loadSound found to be the sound's own maker: an app's user (no
+ * X-OV-Subject) is named app-locally by makerOf, but the sound was stored under the Network subject create resolved for
+ * that same user id (storedMakerOf), whose own objects may carry that subject alone. Quoting is asked as that subject
+ * then, as at create, never as the app-local name (which owns none of them). Any other caller is asked as they are.
+ */
+function soundMakerOf(req, maker, sound) {
+    if (!appLocalOwner(req, maker) || !sound || sound.owner_user_id == null || String(sound.owner_user_id) !== String(maker.userId)) return maker;
+    return ownerSubjects.isUserSubject(sound.owner_subject) ? { ...maker, owner: sound.owner_subject } : maker;
+}
+
+/**
+ * The person a generic read (the objects and jobs APIs) acts for, as ownsSound reads the request: null for the app or a
+ * service acting for nobody (it sees its namespace, a sound's renders and render jobs too), else { subject, userId } for
+ * an app's user (X-OV-User-Id) or the person named in X-OV-Subject (subject null when malformed: it owns nothing by it).
+ * A render and its job carry the maker's private draft (its title, sound id and every cut: source ids and offsets), so
+ * such a caller sees them only when the sound is theirs (ownedBy).
+ */
+function personOf(req) {
+    const named = req.headers['x-ov-subject'] != null && req.headers['x-ov-subject'] !== '';
+    if (req.authType !== 'user' && !named) return null;
+    const maker = named ? makerOf(req) : null;
+    return { subject: maker ? maker.owner : null, userId: req.authType === 'user' ? req.userId : null };
+}
+/** Is this sound, or a render of it (owned as its sound is), the person's own? */
+const ownedBy = (person, row) => (!!person.subject && row.owner_subject === person.subject)
+    || (person.userId != null && row.owner_user_id != null && String(row.owner_user_id) === String(person.userId));
+
 const ownsObject = (maker, obj) => (!!obj.owner_subject && obj.owner_subject === maker.owner)
     || (maker.userId != null && obj.owner_user_id != null && Number(obj.owner_user_id) === Number(maker.userId));
 const ownsSound = (req, maker, sound) => (req.authType !== 'user' && !req.headers['x-ov-subject']) || sound.owner_subject === maker.owner
@@ -92,7 +161,7 @@ async function playback(sound) {
     const key = recipes.renderKey(recipe, generations, recipes.PLAYBACK_FORMAT);
     const row = await db.get('SELECT * FROM media_sound_renders WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?',
         [sound.app_id, sound.owner_subject, key, recipes.PLAYBACK_FORMAT]);
-    const object = row && row.object_id ? await model.getObject(row.object_id) : null;
+    const object = await jobs.cachedObject(row);
     return { recipe, key, row, object: object && object.lifecycle_status === 'ready' ? object : null, stored: object, objects, generations };
 }
 
@@ -209,7 +278,7 @@ async function renderRefused(req, obj, { restoring = false } = {}) {
     if (!objects) return true;
     const maker = makerOf(req);
     if (!maker) return true;
-    try { await mayQuote(req, maker, objects); } catch (err) {
+    try { await mayQuote(req, soundMakerOf(req, maker, lin.sound), objects); } catch (err) {
         if (err instanceof recipes.SoundError) return true;
         throw err;
     }
@@ -226,6 +295,41 @@ async function renderWithheld(obj) {
     if (!lin) return false;
     const objects = await liveSources(lin, obj);
     return !objects || !jobs.makerMayQuote(lin.sound, objects);
+}
+
+/**
+ * May a listener's link (/s/:snd/audio, a 'hear' signature naming `soundId`) open this render now? renderWithheld asks
+ * the maker's own rules of the render's sound; a listener's are stricter, and are asked of the sound the link was handed
+ * out for: the render cache answers every sound of one maker with the same edit by one render, whose own sound
+ * (render_of_sound) is the first of them, maybe a private draft while the one asked for is public. That sound is active,
+ * plays this render (the same maker, the same edit), not in a sandbox, and neither it nor any source is private, so a
+ * listener's saved link stops once the maker makes the sound or their own source private. A failed lookup throws.
+ */
+async function renderServable(obj, { listener = false, soundId = null } = {}) {
+    if (!require('../jobs/derive').isSoundRender(obj)) return true;
+    if (!listener) return !await renderWithheld(obj);
+    if (!soundId) return false;
+    const lin = await renderLineage(obj);
+    if (!lin || !lin.render || lin.render.id !== obj.id) return false;
+    const sound = await db.get('SELECT * FROM media_sounds WHERE id = ? AND app_id = ?', [String(soundId), obj.app_id]);
+    if (!sound || sound.status !== 'active' || sound.visibility === 'private' || await db.isSandboxTenant(sound.app_id)) return false;
+    const ownId = obj.render_of_sound || model.parseJson(obj.metadata, {}).sound_id;
+    if (String(soundId) !== String(ownId) && !await playsRender(sound, obj, ownId)) return false;
+    const objects = await liveSources({ render: obj, sound }, obj);
+    if (!objects || !Object.keys(objects).length || !jobs.makerMayQuote(sound, objects)) return false;
+    return !Object.values(objects).some((o) => o.visibility === 'private');
+}
+
+/**
+ * Is this render one the sound plays: made for the same maker from the same edit (its own sound's version has the same
+ * body hash as this sound's head)? A render cached for one sound answers the maker's other sounds of that edit.
+ */
+async function playsRender(sound, obj, ownId) {
+    if (!ownId || !obj.owner_subject || obj.owner_subject !== sound.owner_subject) return false;
+    const md = model.parseJson(obj.metadata, {});
+    const made = await db.get('SELECT body_hash FROM media_sound_versions WHERE sound_id = ? AND version = ?', [String(ownId), Number(md.sound_version) || 1]);
+    const head = await db.get('SELECT body_hash FROM media_sound_versions WHERE sound_id = ? AND version = ?', [sound.id, sound.head_version]);
+    return !!made && !!head && made.body_hash === head.body_hash;
 }
 
 /** May this maker quote these sources? → { objects, generations, allOwn, durationMs }, or throws the problem. */
@@ -329,7 +433,11 @@ function quotesMine(req, maker) {
 /**
  * A sound that is deleted or taken back loses its renders: each one made for it, and the files its head version would
  * serve (a render shared with another sound of the same maker is made again for that one on its next read). The
- * variant rows go first, so restoring a source never brings a render back. A held render stays, as every held object.
+ * variant rows go first, so restoring a source never brings a render back. A held render stays, as every held object,
+ * and so does one whose derivative (its MP4) is held: deleting it would delete that too (0013) and raise in the hold
+ * guard, rolling back the delete, withdrawal or erasure it is part of. Whichever of two twin sounds goes first, the
+ * second one's delete still finds such a render once its hold is released: its own by the render_of_sound mark, the
+ * first one's by its render key.
  * `shared` is false when this sound was already deleted or taken back (a replay of the request): its served files went
  * then, so the cache row now names what a surviving twin made for itself since, and only files made for this sound go.
  */
@@ -341,15 +449,32 @@ async function dropRenders(sound, { shared = true } = {}) {
         AND render_key IN (${keys.map(() => '?').join(', ')})`, [sound.app_id, sound.owner_subject, ...keys])).map((r) => r.object_id) : []);
     const made = await db.all(`SELECT DISTINCT v.derived_object_id AS id FROM media_sound_inputs i JOIN media_variants v ON v.object_id = i.object_id
         WHERE i.sound_id = ? AND v.variant_name LIKE 'snd-%'`, [sound.id]);
-    for (const id of new Set([...served, ...made.map((r) => r.id)])) {
+    // Its renders by their mark too: a twin deleted or taken back while a hold kept one ready took its variants and cache
+    // rows, the two links above, so without the mark it would stay ready for good once the hold is released.
+    const owned = await db.all("SELECT id FROM media_objects WHERE app_id = ? AND render_of_sound = ? AND lifecycle_status != 'deleted'", [sound.app_id, sound.id]);
+    // And a twin's render of this edit (same maker, a render key this sound is answered by) that a hold kept ready when
+    // its own sound went first, for good (deleted by its maker or taken back): that delete evicted its cache row, so this
+    // sound rendered its own, and it is the last sound left to take it.
+    const orphans = new Set();
+    if (keys.length) {
+        for (const r of await db.all(`SELECT o.id, o.metadata FROM media_objects o JOIN media_sounds s ON s.id = o.render_of_sound AND s.app_id = o.app_id
+                WHERE o.app_id = ? AND o.owner_subject = ? AND o.render_of_sound != ? AND o.lifecycle_status != 'deleted'
+                  AND (s.status = 'withdrawn' OR (s.status = 'deleted' AND s.deleted_by = 'owner'))`, [sound.app_id, sound.owner_subject, sound.id])) {
+            if (keys.includes((model.parseJson(r.metadata, {}) || {}).render_key)) orphans.add(r.id);
+        }
+    }
+    for (const id of new Set([...served, ...made.map((r) => r.id), ...owned.map((r) => r.id), ...orphans])) {
         const obj = await model.getObject(id);
         if (!obj || obj.app_id !== sound.app_id || obj.owner_subject !== sound.owner_subject) continue;
         let md = obj.metadata && typeof obj.metadata === 'object' ? obj.metadata : {};
         try { if (typeof obj.metadata === 'string') md = JSON.parse(obj.metadata) || {}; } catch { /* not a render */ }
-        if (!served.has(id) && md.sound_id !== sound.id) continue;
+        if (!served.has(id) && !orphans.has(id) && (obj.render_of_sound || md.sound_id) !== sound.id) continue;
         await db.run("DELETE FROM media_variants WHERE derived_object_id = ? AND variant_name LIKE 'snd-%'", [id]);
+        // Its cache rows go too, also when a hold keeps it (or its MP4) ready below: /o/:id refuses it once its sound is
+        // gone, so a surviving sound of the same edit renders its own on its next read instead of being sent there.
+        await db.run('DELETE FROM media_sound_renders WHERE app_id = ? AND object_id = ?', [sound.app_id, id]);
         await dropCopies(id);
-        if (obj.lifecycle_status === 'deleted') continue;
+        if (obj.lifecycle_status === 'deleted' || await model.isHeldBelow(id)) continue;
         try { await model.softDelete(obj, { by: 'sound.removed' }); } catch (err) {
             if (!(err instanceof model.HeldError)) throw err;
         }
@@ -363,7 +488,7 @@ async function dropCopies(id, depth = 0) {
         const copy = await model.getObject(r.from_object_id);
         if (!copy || (model.parseJson(copy.metadata, {}) || {}).derived_from !== id) continue;
         await dropCopies(copy.id, depth + 1);
-        if (copy.lifecycle_status === 'deleted') continue;
+        if (copy.lifecycle_status === 'deleted' || await model.isHeldBelow(copy.id)) continue;
         try { await model.softDelete(copy, { by: 'sound.removed' }); } catch (err) {
             if (!(err instanceof model.HeldError)) throw err;
         }
@@ -375,8 +500,7 @@ router.use(tenantCors);
 
 router.post('/', transform, limits('media.sound.create', QUEUE), async (req, res) => {
     try {
-        const maker = makerOf(req);
-        if (!maker) return problem(res, 400, 'media.sound.invalid', 'X-OV-Subject must be a user subject');
+        if (!makerOf(req)) return problem(res, 400, 'media.sound.invalid', 'X-OV-Subject must be a user subject');
         const key = req.headers['idempotency-key'];
         if (!key || !/^[\x21-\x7e]{1,200}$/.test(String(key))) return problem(res, 400, 'media.sound.idempotency_key_required', 'Send an Idempotency-Key of 1-200 visible ASCII characters');
         const b = req.body || {};
@@ -384,17 +508,41 @@ router.post('/', transform, limits('media.sound.create', QUEUE), async (req, res
         const visibility = b.visibility == null ? 'private' : String(b.visibility);
         if (!(visibility in VISIBILITY_RANK)) return problem(res, 400, 'media.sound.invalid', 'visibility is public, unlisted or private');
         const recipe = recipes.validate(b.recipe);
-        const chk = await checkSources(req, maker, recipe);
         const hash = recipes.bodyHash({ title, visibility, recipe });
+        // A sound the previous release stored for this app's user under their app-local owner (it did not resolve the
+        // Network subject) is the same request's answer: replayed (or 409) as it was, with no lookup, encode or second sound.
+        const local = makerOf(req);
+        const legacy = appLocalOwner(req, local);
+        const legacyPrior = () => (legacy ? db.get('SELECT * FROM media_sounds WHERE app_id = ? AND owner_subject = ? AND owner_user_id = ? AND idempotency_key = ?',
+            [req.appId, legacy, String(local.userId), String(key)]) : null);
+        const replayOf = (prior) => {
+            if (prior.request_hash !== hash) throw new recipes.SoundError(409, 'media.sound.idempotency_conflict', 'This Idempotency-Key was used for a different sound');
+            return { sound: prior, replayed: true };
+        };
+        const early = await legacyPrior();
+        if (early) {
+            const out = replayOf(early);
+            await checkSources(req, local, recipe);   // as any replay: may the maker (as that sound names them) still quote it
+            return res.set('Idempotent-Replayed', 'true').status(200).json({ sound: await view(out.sound) });
+        }
+        const maker = await storedMakerOf(req);
+        const chk = await checkSources(req, maker, recipe);
         const out = await db.getDb().tx(async () => {
             await db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`media.sounds:${req.appId}:${maker.owner}`]);
-            const prior = await db.get('SELECT * FROM media_sounds WHERE app_id = ? AND owner_subject = ? AND idempotency_key = ?', [req.appId, maker.owner, String(key)]);
-            if (prior) {
-                if (prior.request_hash !== hash) throw new recipes.SoundError(409, 'media.sound.idempotency_conflict', 'This Idempotency-Key was used for a different sound');
-                return { sound: prior, replayed: true };
-            }
+            // The previous release's lock on the app-local owner too (taken after this one, as by every caller here): a sound
+            // it is storing for this key meanwhile is found below, not made twice.
+            if (legacy && legacy !== maker.owner) await db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`media.sounds:${req.appId}:${legacy}`]);
+            const prior = await db.get('SELECT * FROM media_sounds WHERE app_id = ? AND owner_subject = ? AND idempotency_key = ?', [req.appId, maker.owner, String(key)])
+                || await legacyPrior();
+            if (prior) return replayOf(prior);
             const id = `snd_${ids.ulid()}`;
             const effective = await capVisibility(Object.keys(chk.objects), visibility);
+            // The sources again, now that capVisibility holds their rows (FOR SHARE) until the inputs below are stored: one
+            // deleted, hidden or made private to someone else since the check above is not quoted (a change after this
+            // waits for the inputs, then lowers or deletes the sound through trigger 0055).
+            const fresh = await jobs.loadSources(req.appId, recipe);
+            if (fresh.unavailable.length) throw Object.keys(fresh.renders).length ? quotesSound() : missingSource(fresh.unavailable[0]);
+            await mayQuote(req, maker, fresh.objects);
             await db.run(`INSERT INTO media_sounds (id, app_id, namespace, owner_subject, owner_user_id, title, visibility, idempotency_key, request_hash)
                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [id, req.appId, db.rootNamespace(req.appRow), maker.owner, maker.userId == null ? null : String(maker.userId), title, effective, String(key), hash]);
@@ -416,7 +564,8 @@ router.get('/:snd', read, limits('media.sound.read'), async (req, res) => {
         const sound = await loadSound(req, res, maker);
         if (!sound) return;
         // A source made private or hidden since: no file and no new encode for the maker (as /s/ refuses them too).
-        const refused = sound.status === 'active' ? await headRefusal(req, maker, sound) : null;
+        // Asked as the sound stores its maker (soundMakerOf): an app's user is the subject create resolved for them.
+        const refused = sound.status === 'active' ? await headRefusal(req, soundMakerOf(req, maker, sound), sound) : null;
         if (!refused && (await renderOnRead(sound)).started) require('../jobs/worker').kick();
         res.json({ sound: await view(sound, { refused }) });
     } catch (err) { sendError(res, err); }
@@ -430,7 +579,7 @@ router.get('/', read, limits('media.sound.read'), async (req, res) => {
         const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 50));
         const before = SOUND_ID.test(String(req.query.before || '')) ? String(req.query.before) : null;
         const mine = quotesMine(req, maker);
-        const rows = await db.all(`SELECT s.id, s.title, s.visibility, s.status, s.owner_subject, s.withdrawn_by, s.created_at, i.object_id, i.from_ms, i.to_ms
+        const rows = await db.all(`SELECT s.id, s.title, s.visibility, s.status, s.owner_subject, s.owner_user_id, s.withdrawn_by, s.created_at, i.object_id, i.from_ms, i.to_ms
               FROM media_sounds s JOIN media_sound_inputs i ON i.sound_id = s.id JOIN media_objects o ON o.id = i.object_id
              WHERE s.id IN (SELECT i2.sound_id FROM media_sound_inputs i2 JOIN media_objects o ON o.id = i2.object_id JOIN media_sounds s2 ON s2.id = i2.sound_id
                              WHERE s2.app_id = ? AND s2.status != 'deleted' AND ${mine.sql}${before ? ' AND s2.id < ?' : ''}
@@ -440,8 +589,10 @@ router.get('/', read, limits('media.sound.read'), async (req, res) => {
         const sounds = new Map();
         for (const r of rows) {
             if (!sounds.has(r.id)) {
-                sounds.set(r.id, { id: r.id, title: r.visibility === 'private' && r.owner_subject !== maker.owner ? null : r.title,
-                    visibility: r.visibility, status: r.status, yours: r.owner_subject === maker.owner,
+                // A sound made for an app's user is owned by their Network subject (storedMakerOf): theirs by user id too.
+                const yours = ownedBy({ subject: maker.owner, userId: maker.userId }, r);
+                sounds.set(r.id, { id: r.id, title: r.visibility === 'private' && !yours ? null : r.title,
+                    visibility: r.visibility, status: r.status, yours,
                     withdrawn_by_you: r.status === 'withdrawn' && r.withdrawn_by === maker.owner, moments: [], created_at: r.created_at });
             }
             const m = sounds.get(r.id).moments;
@@ -468,7 +619,8 @@ router.patch('/:snd', transform, limits('media.sound.update', QUEUE), async (req
         if (b.version !== undefined && !Number.isInteger(b.version)) return problem(res, 400, 'media.sound.invalid', 'version is the whole number of the version you edited');
         if (b.visibility !== undefined && !(String(b.visibility) in VISIBILITY_RANK)) return problem(res, 400, 'media.sound.invalid', 'visibility is public, unlisted or private');
         const edited = b.recipe === undefined ? null : recipes.validate(b.recipe);
-        const chk = edited ? await checkSources(req, maker, edited) : null;   // may the maker quote the new recipe's sources now
+        const asMaker = soundMakerOf(req, maker, sound);   // the maker as the sound stores them, as at create
+        const chk = edited ? await checkSources(req, asMaker, edited) : null;   // may the maker quote the new recipe's sources now
         const out = await db.getDb().tx(async () => {
             const cur = await db.get('SELECT * FROM media_sounds WHERE id = ? AND app_id = ? FOR UPDATE', [sound.id, req.appId]);
             if (!cur || cur.status === 'deleted') throw new recipes.SoundError(404, 'media.sound.not_found', 'No such sound');
@@ -484,10 +636,10 @@ router.patch('/:snd', transform, limits('media.sound.update', QUEUE), async (req
             // Capped by the sources of the recipe that will be the head, read in this transaction (not the one loaded before it).
             const visibility = recipe || b.visibility !== undefined ? await capVisibility([...new Set((recipe || head).parts.map((p) => p.src))], wanted) : wanted;
             if (!recipe && title === cur.title && visibility === cur.visibility) return { sound: cur, changed: false };
-            if (recipe) await addVersion(cur.id, version, recipe, chk.objects, maker.owner);
+            if (recipe) await addVersion(cur.id, version, recipe, chk.objects, asMaker.owner);
             await db.run('UPDATE media_sounds SET title = ?, visibility = ?, head_version = ?, updated_at = ov_now() WHERE id = ?', [title, visibility, version, cur.id]);
             const next = await db.get('SELECT * FROM media_sounds WHERE id = ?', [cur.id]);
-            if (recipe) await startPlayback(next, version, recipe, chk, maker);
+            if (recipe) await startPlayback(next, version, recipe, chk, asMaker);
             return { sound: next, changed: true, rendering: !!recipe };
         });
         if (out.rendering) require('../jobs/worker').kick();
@@ -566,21 +718,25 @@ router.get('/:snd/download', transform, limits('media.sound.download', QUEUE), a
         const { objects, generations, unavailable } = await jobs.loadSources(sound.app_id, recipe);
         if (unavailable.length) return problem(res, 404, 'media.sound.not_found', 'No such sound');
         // Asked again now: a source made private or hidden since the sound was made is neither handed out nor encoded.
-        try { await mayQuote(req, maker, objects); } catch (err) {
+        // As the sound stores its maker (soundMakerOf): an app's user is the subject create resolved for them.
+        const asMaker = soundMakerOf(req, maker, sound);
+        try { await mayQuote(req, asMaker, objects); } catch (err) {
             if (err instanceof recipes.SoundError) return problem(res, 404, 'media.sound.not_found', 'No such sound');
             throw err;
         }
+        // And as the sound's own maker: a source taken from them since is handed to nobody, also not to the app key.
+        if (!jobs.makerMayQuote(sound, objects)) return problem(res, 404, 'media.sound.not_found', 'No such sound');
         const key = recipes.renderKey(recipe, generations, format);
         const out = await db.getDb().tx(async () => {
             const row = await db.get('SELECT * FROM media_sound_renders WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?', [sound.app_id, sound.owner_subject, key, format]);
-            const obj = row && row.object_id ? await model.getObject(row.object_id) : null;
+            const obj = await jobs.cachedObject(row);
             if (obj && obj.lifecycle_status === 'ready') {
                 await db.run('UPDATE media_sound_renders SET last_read_at = ov_now() WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?', [sound.app_id, sound.owner_subject, key, format]);
                 return { object: obj };
             }
             return await jobs.ensureRender({ appId: sound.app_id, owner: sound.owner_subject, ownerUserId: sound.owner_user_id, soundId: sound.id,
-                version: sound.head_version, recipe, key, format, createdBy: maker.owner,
-                admit: () => checkDaily(sound.app_id, sound.owner_subject, recipes.timeline(recipe).duration_ms, Object.values(objects).every((o) => ownsObject(maker, o))) });
+                version: sound.head_version, recipe, key, format, createdBy: asMaker.owner,
+                admit: () => checkDaily(sound.app_id, sound.owner_subject, recipes.timeline(recipe).duration_ms, Object.values(objects).every((o) => ownsObject(asMaker, o))) });
         });
         if (out.object) return res.redirect(302, signing.signedDownloadUrl(out.object.id).url);
         require('../jobs/worker').kick();
@@ -591,36 +747,114 @@ router.get('/:snd/download', transform, limits('media.sound.download', QUEUE), a
 // ── Public: the playback render, for anyone who may hear it ──
 
 const publicRouter = express.Router();
+
+/** The ov_token cookie of the visitor signed in to this site (index.js parses cookies; read here too when it did not). */
+function cookieToken(req) {
+    if (req.cookies) return req.cookies.ov_token || null;
+    for (const part of String(req.headers.cookie || '').split(';')) {
+        const i = part.indexOf('=');
+        if (i > 0 && part.slice(0, i).trim() === 'ov_token') { try { return decodeURIComponent(part.slice(i + 1).trim()); } catch { return null; } }
+    }
+    return null;
+}
+
+/**
+ * The caller of a public sound route: a bearer credential (access.authenticate), else the person signed in to this site
+ * by the ov_token cookie (a browser opening the page and its player sends no bearer), else anonymous. A cookie that does
+ * not verify is a visitor who is not signed in: anonymous, never refused, never anyone.
+ */
+async function publicPrincipal(req) {
+    if (req.get('Authorization')) return await access.authenticate(req);
+    const token = cookieToken(req);
+    if (!token) return { type: 'anonymous' };
+    const user = await require('../auth').viewerOf(token).catch(() => null);
+    return user && ownerSubjects.isUserSubject(user.subject) ? { type: 'user', subject: user.subject, key: user.subject } : { type: 'anonymous' };
+}
+
+/**
+ * Who hears this sound now: the principal (anonymous, a person, a service) when the sound is active, not in a sandbox,
+ * not private to someone else, and every source of its head may be read by them (access.allow: ready, not hidden or
+ * held, not private to someone else) and is no other sound's render → { principal, maker }, or null for the same 404
+ * as a missing id.
+ */
+async function hearer(req, sound) {
+    if (!sound || sound.status !== 'active' || await db.isSandboxTenant(sound.app_id)) return null;
+    let principal;
+    try { principal = await publicPrincipal(req); } catch { return null; }
+    const maker = principal.type === 'user' && principal.subject === sound.owner_subject;
+    if (sound.visibility === 'private' && !maker) return null;
+    const recipe = await headRecipe(sound);
+    for (const src of new Set(recipe.parts.map((p) => p.src))) {
+        const obj = await model.getObject(src);
+        if (!obj || obj.app_id !== sound.app_id || !await access.allow({ object: obj, principal })) return null;
+        if (await renderLineage(obj)) return null;   // another sound's render: no check here sees its sources
+    }
+    return { principal, maker };
+}
+const publicSound = async (req) => {
+    const id = String(req.params.snd || '');
+    return SOUND_ID.test(id) ? await db.get('SELECT * FROM media_sounds WHERE id = ?', [id]) : null;
+};
+
 publicRouter.get('/s/:snd/audio', limits('media.sound.audio', { minute: 120, hour: 2400 }), async (req, res) => {
     if (require('../drill').refuseBytes(res)) return;
     const missing = () => res.status(404).set('Cache-Control', 'private, no-store').json({ error: 'Not found' });
     try {
-        const id = String(req.params.snd || '');
-        const sound = SOUND_ID.test(id) ? await db.get('SELECT * FROM media_sounds WHERE id = ?', [id]) : null;
-        if (!sound || sound.status !== 'active' || await db.isSandboxTenant(sound.app_id)) return missing();
-        let principal;
-        try { principal = await access.authenticate(req); } catch { return missing(); }
-        const maker = principal.type === 'user' && principal.subject === sound.owner_subject;
-        if (sound.visibility === 'private' && !maker) return missing();
-        const recipe = await headRecipe(sound);
-        for (const src of new Set(recipe.parts.map((p) => p.src))) {
-            const obj = await model.getObject(src);
-            if (!obj || obj.app_id !== sound.app_id || !await access.allow({ object: obj, principal })) return missing();
-            if (await renderLineage(obj)) return missing();   // another sound's render: no check here sees its sources
-        }
+        const sound = await publicSound(req);
+        const who = await hearer(req, sound);
+        if (!who) return missing();
         const again = await renderOnRead(sound);
         if (again.started) require('../jobs/worker').kick();
         if (again.limited) {
             return res.status(503).set('Retry-After', String(again.limited.retryAfterS)).set('Cache-Control', 'no-store')
                 .json({ error: 'The sound is waiting for its maker\'s daily allowance', code: 'media.sound.daily_limit' });
         }
-        const { key, object } = await playback(sound);
-        if (!object) return res.status(503).set('Retry-After', '5').set('Cache-Control', 'no-store').json({ error: 'The sound is still being made', code: 'media.sound.rendering' });
+        const { key, row, object } = await playback(sound);
+        if (!object) {
+            const job = row && row.job_id ? await queue.get(row.job_id) : null;
+            if (job && ['failed', 'cancelled'].includes(job.status)) {
+                // It failed for this sound and is not made again by a read: asking again in 5 s changes nothing.
+                return res.status(503).set('Cache-Control', 'no-store').json({ error: 'The sound could not be made', code: 'media.sound.failed' });
+            }
+            return res.status(503).set('Retry-After', '5').set('Cache-Control', 'no-store').json({ error: 'The sound is still being made', code: 'media.sound.rendering' });
+        }
         await db.run('UPDATE media_sound_renders SET last_read_at = ov_now() WHERE app_id = ? AND owner_subject = ? AND render_key = ? AND format = ?',
             [sound.app_id, sound.owner_subject, key, recipes.PLAYBACK_FORMAT]);
-        res.set('Cache-Control', 'private, no-store').redirect(302, signing.signedDownloadUrl(object.id, 300).url);
+        // The maker's link is theirs (a 'get' signature); anyone else's is a listener's of this sound, served by /o/:id
+        // only while a listener may still hear this sound (not the render's first sound, maybe another of the maker's).
+        const link = who.maker ? signing.signedDownloadUrl(object.id, 300) : signing.signedHearUrl(object.id, sound.id, 300);
+        res.set('Cache-Control', 'private, no-store').redirect(302, link.url);
     } catch (err) {
         console.error('[Sounds] audio:', err.message);
+        missing();
+    }
+});
+
+const clock = (ms) => { const s = Math.round(ms / 100) / 10; return `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, '0')}`; };
+
+/** The page the sound's `url` names: its player and its cuts, for whoever may hear it (the same check as its audio). */
+publicRouter.get('/s/:snd', limits('media.sound.page', { minute: 120, hour: 2400 }), async (req, res) => {
+    const missing = () => res.status(404).set('Cache-Control', 'private, no-store').type('html').send(require('../public/not-found-page').renderNotFound());
+    try {
+        const sound = await publicSound(req);
+        if (!await hearer(req, sound)) return missing();
+        const { duration_ms: durationMs, cuts, moments } = recipes.timeline(await headRecipe(sound));
+        const pageFrame = require('../public/page-frame');
+        const { esc } = pageFrame;
+        const title = sound.title || 'A sound';
+        const cutItems = cuts.map((c) => `<li>${esc(clock(c.at_ms))}: ${esc(c.kind === 'gap' ? 'a gap' : c.kind === 'crossfade' ? 'a crossfade' : 'a cut')}</li>`).join('');
+        res.set('Cache-Control', 'private, no-store').type('html').send(pageFrame.page({
+            seo: { title: `${title} — ${pageFrame.SITE_NAME}`, description: `A sound made from ${moments.length} moment${moments.length === 1 ? '' : 's'}`,
+                canonical: `${config.publicUrl}/s/${sound.id}`, robots: sound.visibility === 'public' ? 'index, follow' : 'noindex, nofollow', ogType: 'music.song' },
+            body: `
+  <h1>${esc(title)}</h1>
+  <audio controls preload="none" src="${esc(`${config.publicUrl}/s/${sound.id}/audio`)}"></audio>
+  <p class="note">${esc(clock(durationMs))} long, made on OpenVibe from ${moments.length} moment${moments.length === 1 ? '' : 's'}.</p>
+  ${cuts.length ? `<h2>Cuts</h2><ul>${cutItems}</ul>` : '<p class="note">One moment, no cuts.</p>'}`,
+            footer: { variant: 'compact' },
+        }));
+    } catch (err) {
+        console.error('[Sounds] page:', err.message);
         missing();
     }
 });
@@ -632,3 +866,6 @@ module.exports.dropRenders = dropRenders;
 module.exports.renderRefused = renderRefused;
 module.exports.renderWithheld = renderWithheld;
 module.exports.renderLineage = renderLineage;
+module.exports.renderServable = renderServable;
+module.exports.personOf = personOf;
+module.exports.ownedBy = ownedBy;

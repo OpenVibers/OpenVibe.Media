@@ -3,7 +3,7 @@
 // IP address or subject id (server/objects/popularity.js), rolled into a 7-day figure; the revisioned policy
 // media.object_tier with its activation gate off by default (server/objects/tier-policy.js); and the sweep
 // and moves (server/objects/tiering.js): dry runs while the gate is off, thresholds, holds, the verified
-// canonical copy, promotion (copy, then size and sha256 of the R2 copy) and demotion (never the last good
+// canonical copy, promotion (validated upload and HEAD checksum) and demotion (never the last good
 // copy), every decision logged and counted, the admin API, the operator views and /o/:id playing from R2.
 // A fake S3 (B2 and R2 buckets) is spoken to by the real AWS SDK through the storage engine.
 const assert = require('assert');
@@ -20,6 +20,7 @@ const crypto = require('crypto');
 
     const buckets = { 'b2-bucket': new Map(), 'r2-bucket': new Map() };
     const fault = { refusePut: null, corruptPut: null, keepOnDelete: null };
+    let r2Gets = 0;
     function decodeAwsChunked(buf) {
         const out = [];
         let i = 0;
@@ -45,7 +46,9 @@ const crypto = require('crypto');
             const obj = store.get(key);
             if (req.method === 'HEAD' || req.method === 'GET') {
                 if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
-                res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'application/octet-stream' });
+                if (bucket === 'r2-bucket' && req.method === 'GET') r2Gets++;
+                res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'application/octet-stream',
+                    ...(bucket === 'r2-bucket' ? { 'x-amz-checksum-sha256': crypto.createHash('sha256').update(obj).digest('base64') } : {}) });
                 return res.end(req.method === 'GET' ? obj : undefined);
             }
             if (req.method === 'PUT') {
@@ -54,7 +57,8 @@ const crypto = require('crypto');
                 if (req.headers['x-amz-decoded-content-length'] || /aws-chunked/.test(req.headers['content-encoding'] || '')) body = decodeAwsChunked(body);
                 if (fault.corruptPut === bucket) { body = Buffer.from(body); body[0] ^= 0xff; }     // same size, other bytes
                 store.set(key, body);
-                res.writeHead(200, { ETag: '"e"' });
+                res.writeHead(200, { ETag: '"e"',
+                    ...(bucket === 'r2-bucket' ? { 'x-amz-checksum-sha256': crypto.createHash('sha256').update(body).digest('base64') } : {}) });
                 return res.end();
             }
             if (req.method === 'DELETE') { if (fault.keepOnDelete !== bucket) store.delete(key); res.writeHead(204); return res.end(); }
@@ -195,7 +199,7 @@ const crypto = require('crypto');
         console.log('✅ a finished day\'s hashes and salt are deleted (counts stay); the 7-day window sums the daily counts; counts go after 30 days');
 
         // ── 3. The policy: revisioned, validated, the gate off by default ──
-        assert.deepStrictEqual(policy.DEFAULTS, { active: false, promoteMinUniqueViewers7d: 500, promoteRecentAccessDays: 3, promoteMinDaysViewed: 1, promoteMinSizeMb: 16,
+        assert.deepStrictEqual(policy.DEFAULTS, { active: false, promoteMinUniqueViewers7d: 500, promoteRecentAccessDays: 3, promoteMinDaysViewed: 1, promoteMinOriginMisses7d: 0, promoteMinOriginUsd7d: 0, promoteScoreByOriginCost: false, promoteMinSizeMb: 16,
             promoteMaxSizeMb: 4096, maxPromotionsPerSweep: 3, demoteIdleDays: 14, maxDemotionsPerSweep: 10 });
         assert.strictEqual(policy.settings().active, false);
         const rev0 = policy.get().revision();
@@ -319,6 +323,8 @@ const crypto = require('crypto');
         await get(`${base}/o/${web.id}`, { 'X-Forwarded-For': '192.0.2.45', 'Sec-GPC': '1' });
         assert.strictEqual((await popularity.stats({ ids: [web.id] })).get(web.id).unique_viewers, 1, '/o/:id counts its viewers (not the opted-out one)');
         assert.strictEqual((await tiering.promote(web.id, { trigger: 'manual', reason: 'test' })).outcome, 'done');
+        assert.strictEqual(r2Gets, 0, 'promotion verifies R2 by HEAD without a full R2 read');
+        assert.strictEqual((await r2Row(web.id)).provider_checksum, crypto.createHash('sha256').update(web.bytes).digest('base64'));
         g = await get(`${base}/o/${web.id}`, { 'X-Forwarded-For': '192.0.2.46' });
         assert.strictEqual(g.status, 302);
         const loc = new URL(g.headers.location);
@@ -333,7 +339,7 @@ const crypto = require('crypto');
         let m = await tiering.promote(bad.id, { reason: 'test' });
         fault.corruptPut = null;
         assert.deepStrictEqual([m.ok, m.outcome], [false, 'failed']);
-        assert.ok(/does not match the sha256/.test(m.error), m.error);
+        assert.ok(/SHA-256|checksum/i.test(m.error), m.error);
         assert.ok(!buckets['r2-bucket'].has(`objects/live/${bad.id}`) && !await r2Row(bad.id), 'an R2 copy that does not verify is removed and never recorded');
         assert.ok((await last(bad.id)).error);
         fault.refusePut = 'r2-bucket';
@@ -352,7 +358,41 @@ const crypto = require('crypto');
         assert.ok(buckets['r2-bucket'].get(`objects/live/${fromB2.id}`).equals(fromB2.bytes), 'a B2 canonical copy is copied to R2 under its key');
         assert.strictEqual((await last(fromB2.id)).from_provider, 'b2');
         assert.strictEqual((await tiering.promote(fromB2.id, { reason: 'again' })).outcome, 'already');
-        console.log('✅ promotion copies the canonical copy, checks the R2 copy\'s size and sha256 before recording it; /o/:id then redirects to R2 with its own headers; failures leave nothing and back off');
+        console.log('✅ promotion checks R2 upload SHA-256 with HEAD, without a second download; failed checks keep the copy unrecorded and back off');
+
+        // multipart-receipt-moves: a VOD of 64 MiB + 1 goes to R2 in two parts, so R2's HEAD SHA-256 is the composite of the
+        // part hashes ("…-2"), never the whole-file SHA-256 B2 records. The validated upload's receipt (the whole-file
+        // SHA-256 of the bytes sent, and the composite) lets the promotion record it; the recorded pair lets a later
+        // promotion and the demotion match B2 and R2 by HEAD alone. Inert decision fixtures: no provider, row or delete.
+        {
+            const size = 64 * 1024 * 1024 + 1;
+            const full = sha256(Buffer.from('the whole 64 MiB + 1 file'));
+            const partSum = (s) => crypto.createHash('sha256').update(s).digest('base64');
+            const composite = storage.expectedR2Checksum({ uploadedParts: [{ ChecksumSHA256: partSum('part 1') }, { ChecksumSHA256: partSum('part 2') }] }, full);
+            assert.match(composite, /-2$/, 'a two-part upload has a composite receipt');
+            const b2Head = { size, metadataSha256: full };
+            const r2Head = { size, checksumSha256: composite };
+            const sent = { size, sha256: full, providerChecksum: composite };                // checkedR2Upload's receipt
+            assert.strictEqual(storage.r2ReceiptForB2(sent, b2Head), composite, 'promotion: the validated two-part copy is recorded');
+            const recorded = { b2: full, r2: composite, r2Sha: full };     // the R2 receipt recorded with the B2 bytes it was checked against
+            assert.strictEqual(storage.r2HoldsB2Bytes(r2Head, b2Head, recorded), true, 'demotion / a later promotion: the recorded pair matches by HEAD');
+            // Receipts recorded independently (B2's by a move, R2's by a repair of other bytes) each match their own HEAD, never each other.
+            assert.strictEqual(storage.r2HoldsB2Bytes(r2Head, b2Head, { ...recorded, r2Sha: sha256(Buffer.from('newer bytes')) }), false, 'independent receipts are no pair');
+            assert.strictEqual(storage.r2HoldsB2Bytes(r2Head, b2Head, { b2: full, r2: composite }), false, 'an R2 receipt bound to no whole-file SHA-256 is no pair');
+            assert.strictEqual(storage.r2HoldsB2Bytes(r2Head, b2Head, {}), false, 'an unrecorded composite proves nothing');
+            assert.strictEqual(storage.r2HoldsB2Bytes(r2Head, { size, metadataSha256: sha256(Buffer.from('other')) }, recorded), false, 'B2 holds other bytes now');
+            assert.strictEqual(storage.r2HoldsB2Bytes({ size, checksumSha256: `${partSum('x')}-2` }, b2Head, recorded), false, 'R2 holds other bytes now');
+            assert.strictEqual(storage.r2HoldsB2Bytes({ size: size - 1, checksumSha256: composite }, b2Head, recorded), false, 'size differs');
+            assert.strictEqual(storage.r2ReceiptForB2({ ...sent, sha256: sha256(Buffer.from('other')) }, b2Head), null, 'the copy sent other bytes');
+            assert.strictEqual(storage.r2ReceiptForB2({ size, sha256: full }, b2Head), null, 'no R2 receipt');
+            // Single-part controls: the R2 SHA-256 is the whole-file hash and compares directly, recorded or not.
+            const single = storage.expectedR2Checksum({ uploadedParts: [] }, full);
+            assert.strictEqual(storage.r2HoldsB2Bytes({ size, checksumSha256: single }, b2Head), true);
+            assert.strictEqual(storage.r2ReceiptForB2({ size, sha256: full, providerChecksum: single }, b2Head), single);
+            assert.strictEqual(storage.r2HoldsB2Bytes({ size, checksumSha256: Buffer.from('f'.repeat(64), 'hex').toString('base64') }, b2Head), false);
+            assert.strictEqual(storage.r2HoldsB2Bytes({ size }, b2Head), false, 'an R2 HEAD without SHA-256 is no match');
+            console.log('✅ multipart-receipt-moves: a two-part R2 receipt is recorded on promotion and matched by HEAD on demotion; single-part controls hold');
+        }
 
         // ── 8. Demotion: idle or not ready; never the last good copy; holds; purge waits for it ──
         await db.run('DELETE FROM media_object_views_daily');
@@ -595,12 +635,16 @@ const crypto = require('crypto');
             AND NOT EXISTS (SELECT 1 FROM media_locations l WHERE l.object_id = o.id AND l.provider = 'r2' AND l.state = 'present')
             AND NOT EXISTS (SELECT 1 FROM apps a WHERE a.app_id = o.app_id AND a.env = 'sandbox')`, [Math.ceil(sz.promoteMinSizeMb * 1048576), Math.floor(sz.promoteMaxSizeMb * 1048576)])).n);
         const copies = Number((await db.get("SELECT COUNT(*) AS n FROM media_locations l JOIN media_objects o ON o.id = l.object_id WHERE l.provider = 'r2' AND o.legacy_ref IS NULL")).n);
+        // The sweep's oversize count (oversize_blocked) reads the objects over the bound the same way, a page at a time.
+        const oversized = Number((await db.get(`SELECT COUNT(*) AS n FROM media_objects o WHERE o.legacy_ref IS NULL AND o.lifecycle_status = 'ready' AND o.size_bytes > ?
+            AND NOT EXISTS (SELECT 1 FROM media_locations l WHERE l.object_id = o.id AND l.provider = 'r2' AND l.state = 'present')
+            AND NOT EXISTS (SELECT 1 FROM apps a WHERE a.app_id = o.app_id AND a.env = 'sandbox')`, [Math.floor(sz.promoteMaxSizeMb * 1048576)])).n);
         console.warn = (...a) => { sweepWarns.push(a.join(' ')); };
         s = await tiering.runSweep();
         console.warn = warn0;
         assert.deepStrictEqual([s.demand_source, s.demand_fallback], ['valkey', undefined], JSON.stringify(s));
         assert.ok(scanned > 1000, `the scan spans several pages (${scanned} objects)`);
-        assert.strictEqual(mgets.length, Math.ceil(copies / 500) + Math.ceil(scanned / 500), `one MGET per page, never one per object: ${mgets}`);
+        assert.strictEqual(mgets.length, Math.ceil(copies / 500) + Math.ceil(scanned / 500) + Math.ceil(oversized / 500), `one MGET per page, never one per object: ${mgets}`);
         assert.ok(mgets.every((n) => n <= 500 * demand.WINDOW_BUCKETS), 'a page reads its objects\' hour of buckets in one MGET');
         assert.ok(!sweepWarns.some((w) => /PostgreSQL counts/.test(w)), sweepWarns.join('\n'));
         assert.ok(await r2Row(hotVid.id), 'hot in Valkey: promoted');

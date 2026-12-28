@@ -449,20 +449,25 @@ function clipRows(rows, startMs, endMs) {
  * mediaPlaylist() then writes #EXT-X-DISCONTINUITY + #EXT-X-MAP at each join, exactly as at a change of shape.
  * `parts` is [rows of part 1, rows of part 2, …]. A part with no media row, or one with a materialized clip's edge inits
  * (parts are recordings, never clips), makes the whole join empty: a recording plays whole or not at all.
+ * `lengths` (ms per part) joins only a window's parts: a part given as null is skipped and only moves the next one by
+ * its length, and the first part joined decodes with the seq 0 init. Its names stay `p<k>-…`, as in the whole join.
  */
-function joinRows(parts) {
+function joinRows(parts, { lengths = null } = {}) {
     const out = [];
     let offset = 0;
     let seq = 0;
+    let first = 0;
     for (const [i, rows] of parts.entries()) {
         const k = i + 1;
+        if (rows === null && lengths) { offset += Number(lengths[i]) || 0; continue; }
+        if (!first) first = k;
         const media = (rows || []).filter((r) => Number(r.seq) > 0);
         const init = (rows || []).find((r) => Number(r.seq) === 0);
         if (!media.length || !init) return [];
         if ((rows || []).some((r) => (Number(r.seq) < 0 && shapeInitSeq(r.name) == null) || r.init_name === HEAD_INIT || r.init_name === TAIL_INIT)) return [];
         const base = `p${k}-init.mp4`;
-        const renamedInit = (name) => (!name || name === INIT_NAME ? (k === 1 ? null : base) : `p${k}-${name}`);
-        out.push({ ...init, seq: k === 1 ? 0 : -(10000 * k), name: base, start_ms: 0, end_ms: 0, init_name: null });
+        const renamedInit = (name) => (!name || name === INIT_NAME ? (k === first ? null : base) : `p${k}-${name}`);
+        out.push({ ...init, seq: k === first ? 0 : -(10000 * k), name: base, start_ms: 0, end_ms: 0, init_name: null });
         for (const r of rows.filter((x) => Number(x.seq) < 0)) {
             out.push({ ...r, seq: -(10000 * k + Number(SHAPE_INIT.exec(r.name)[1])), name: `p${k}-${r.name}`, start_ms: 0, end_ms: 0, init_name: null });
         }

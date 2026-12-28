@@ -5,7 +5,7 @@ podcast". Media keeps the recipe, renders it on request and caches the file, so 
 and nothing is destroyed: the sources are only read.
 
 Code: `server/sounds/recipe.js` (validate, arithmetic, cache key), `server/sounds/render.js` (recipe → one ffmpeg
-graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/routes.js` (HTTP), `migrations/0055_sounds.sql`.
+graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/routes.js` (HTTP), `migrations/0055_sounds.sql`, `migrations/0056_sound_encodes.sql`, `migrations/0058_sound_render_mark.sql`.
 
 ## The recipe (`media.sound-recipe@1`)
 
@@ -43,9 +43,41 @@ graph), `server/jobs/sound-render.js` (job `sound.render`), `server/sounds/route
 - Formats: `m4a` (AAC 96 kb/s mono, 128 kb/s stereo; the playback copy, it plays everywhere including iPhone), `opus`
   (Ogg Opus 64/96 kb/s), `mp3` (VBR V2), `wav` (16-bit) and `flac`. Every file carries the comment
   `Made on OpenVibe from: <moment links>; stitched from N moments`.
-- A render is a private `asset` object of the maker, with a `derived_from` relationship and a `media_variants` row
-  (`snd-<key16>-<format>`) for **every** source. Migration 0013's trigger therefore deletes it when any source is
-  deleted; restoring brings it back only once every source is ready again (`objects/model.js` `restore()`).
+- A render is a private `asset` object of the maker, marked by its `render_of_sound` column (written only by the render
+  job; metadata is the uploader's, so an ordinary upload naming a `sound_id` and `render_key` is no render), with a
+  `derived_from` relationship and a `media_variants` row (`snd-<render id>-<format>`) for **every** source. The variant
+  is named by the render's own id, so two makers' identical edits are two renders, each deleted with its sources.
+  Migration 0013's trigger therefore deletes it when any source is deleted; restoring brings it back only once every
+  source is ready again (`objects/model.js` `restore()`).
+- A render is handed out only while its sources may still be quoted, on every path and every read: the objects API
+  (`GET /api/v2/:app/objects/:id/download` answers 404 as the sounds download does, also to an app acting for another
+  `X-OV-Subject` or app user than the sound's maker) and the signed link itself
+  (`GET /o/:id` answers 404 once its sound is gone or a source is not ready, hidden, quarantined, held for review or
+  made private to someone else than a person's sound's maker, before the link expires). A listener's link (signed by
+  `/s/:snd/audio` for anyone but the maker, its own purpose `hear`) names the sound it was handed out for (`snd`, signed
+  with the render's id) and is checked as that listener of that sound: it also stops once the sound or any source is
+  private, also when the maker made it so. The render cache answers a maker's sounds of the same edit with one render
+  (an edit saved privately, then published), so the link is checked against the sound asked for, not the render's first. A copy of a render on B2/R2 is read by Media and passed
+  on, never handed out as a presigned remote URL that would outlive that check. The S3 surface never lists, serves
+  or copies a render, nor a job's copy of one (its MP4, also one a hold keeps after the sound was taken back, followed
+  by its `derived_from` links; `sounds/schema.js` `notRenderSql`): an access key reads by namespace alone. Nothing is made from it: it is no source of an MP4 copy, a
+  timeline, another job or another sound (`derive.isSoundRender`), so no copy outlives that check. Its other formats
+  come from the sounds download.
+- A render and its job carry the maker's draft: its title, sound id and every cut (source ids and offsets). A caller
+  acting for a person (an app's user by `X-OV-User-Id`, or anyone named in `X-OV-Subject`) sees them only when the
+  sound is theirs: `GET /api/v2/:app/objects/:id` and `/jobs/:id` answer 404, and `GET /objects` and `/jobs` leave
+  them out, for anyone else (`sounds/routes.js` `personOf`). The app or a service acting for nobody sees its namespace.
+  A render is never an upload's duplicate (`POST /objects` with a `content_hash`): it is no upload, and naming its
+  maker's `user_id` and its hash would otherwise hand out the draft. A listener's file is named for the sound they
+  hear (`<snd>.m4a`), never the render's own name (the first sound's id and version, maybe a private draft's).
+- A restore drill (`MEDIA_DRILL`) opens its copy without migrations: over one from before sounds (no `media_sounds`,
+  no `render_of_sound`; `sounds/schema.js`) the object, job and S3 reads still answer, and a render is known there by
+  the marks the render job left (its `sound.render` variant, `derived_from` link or render cache row, as migration 0058
+  reads them), never by its metadata: an ordinary asset naming a `render_key` is listed and served as ever.
+- Migration 0058 gives a render back its variant only while its sound is active or deleted with a source (a withdrawn,
+  maker-deleted or erased sound's renders lost theirs on purpose), and never deletes a held render, nor one whose
+  derivative is held (its MP4, which 0013 would delete with it): a hold placed before a withdrawal and a source delete
+  leaves the render as it was, and Media boots.
 - The job runs in its own `sound` lane (`MEDIA_JOBS_SOUND_CONCURRENCY`, default 1), which keeps running while a
   stream records.
 
@@ -67,6 +99,17 @@ that user can see), a Network token with the verb (`media.object.read` to read, 
 `media.derivative.create` for the rest), or a project token. `X-OV-Subject` names the maker's user subject. A browser
 caller from an allowed origin gets every verb in the preflight, `PATCH` included.
 
+**The maker is a Network subject.** A sound made for an app's user is owned by that person's `usr_…` subject, the id
+their account's export and erasure name. Without `X-OV-Subject`, the `X-OV-User-Id` is resolved through Network
+(`identity.subject.resolve`, the legacy id map) before anything is stored: an app whose user ids Network does not map
+(only Live's are) must send `X-OV-Subject` (`400 media.sound.subject_required`), a user with no account cannot make a
+sound (`422 media.sound.subject_unknown`), and a lookup that fails is `503 media.sound.identity_unavailable` with
+`Retry-After`, never a sound under an app-local owner that no erasure would find. A sound the previous release stored
+under the app-local owner (`app:<app>:user:<id>`) still answers its own `Idempotency-Key` for that user: replayed, or
+`409` for another body, never made a second time. Every later check of that maker's sources (the status, a download, an
+edit, the render's object) asks as the subject the sound is stored under, so their own objects that name them by that
+subject alone stay theirs to quote.
+
 | Route | What |
 |---|---|
 | `POST /api/v2/:app/sounds` | `{ title?, visibility?, recipe }`, `Idempotency-Key` required → `202 { sound, deduped }`. The same key and body → `200` + `Idempotent-Replayed: true`; another body → `409 media.sound.idempotency_conflict`. |
@@ -76,11 +119,13 @@ caller from an allowed origin gets every verb in the preflight, `PATCH` included
 | `GET /api/v2/:app/sounds/:snd/versions` | `{ versions }`: every recipe with its length, cuts and moments, newest first; `head` marks the one that plays. |
 | `GET /api/v2/:app/sounds?made_from=me` | `{ sounds, next_before }`: the sounds that quote the caller's own objects (in any version), not deleted ones, newest first (`limit` up to 100, `before=<snd>`). Each shows only the caller's own moments, never who made it; a private sound's title is `null` unless it is the caller's. |
 | `POST /api/v2/:app/sounds/:snd/withdraw` | `{ reason? }` (`not_consented`, `out_of_context` or `other`) → `200 { sound: { id, status } }`. Only the owner of a quoted object may; to anyone else it is `404`. |
-| `GET /api/v2/:app/sounds/:snd/download?format=` | `302` to a signed URL when that format is rendered, otherwise `202 { job }`. |
-| `GET /s/:snd/audio` | `302` to a short signed URL of the playback render, rechecked on every read; `404` for anyone who may not hear it; `503` with `Retry-After` while it is being made (again). |
+| `GET /api/v2/:app/sounds/:snd/download?format=` | `302` to a signed URL when that format is rendered, otherwise `202 { job }`. Every source is checked again first, as at create, and as the sound's own maker: one made private to someone else, hidden or quarantined since answers `404 media.sound.not_found`, cached or not. |
+| `GET /s/:snd` | The sound's page (the `url` of the answer): its player, length and cuts, for anyone who may hear it; `404` otherwise. The person signed in to openvibe.media (the `ov_token` cookie) is that person here and on `/s/:snd/audio`, so a maker opens their private sound; a cookie that does not verify is anonymous. |
+| `GET /s/:snd/audio` | `302` to a short signed URL of the playback render, rechecked on every read; `404` for anyone who may not hear it; `503` with `Retry-After` while it is being made (again). A render that failed for the sound itself is not made again by a read: `503 media.sound.failed`, no `Retry-After`. Anyone but the maker gets a listener's link (purpose `hear`, naming this sound): `/o/:id` serves it only while this sound and every source are not private and the render is one this sound plays. |
 
 **Who may hear a sound.** A sound is never more visible than its least visible source: it is created at most as
-visible as each source, and lowering a source lowers every sound that quotes it (raising never raises it). On every
+visible as each source (read again with the source rows locked just before the sound is stored, so a source made
+private, hidden or deleted meanwhile is seen, or its change waits and then lowers or deletes the sound), and lowering a source lowers every sound that quotes it (raising never raises it). On every
 read of `/s/:snd/audio` each source is checked again for that viewer, and any failure answers 404, the same as a
 missing id. The maker's own `GET …/sounds/:snd`, `/download` and the render's object (`/api/v2/:app/objects/:id`) ask
 again too: once a source is private to someone else or hidden, the sound reads `failed` (`error_code`
@@ -93,7 +138,10 @@ Restoring brings both back once every source of the sound is ready again.
 **A deleted account.** The account export carries `sounds.json`: the sounds the person made, each with every version's
 recipe. When the account is deleted, its sounds go with their renders (as a `DELETE` does), versions and moments; a held
 render stays and is counted as held media. Sounds by others that quote the person's objects are theirs: the deleted
-sources mark them `deleted`, as above.
+sources mark them `deleted`, as above, and stop naming the person as a source's owner. A sound the previous release
+stored under an app-local owner (`app:<app>:user:<id>`), with its renders, is the person's too when Network maps that id
+to them: it is exported and erased with the rest. A lookup that fails refuses the export or deletion (it is
+redelivered), never answers without those sounds.
 
 **Taking a sound back.** The owner of any moment in a sound can withdraw it (`/withdraw`): it stops playing at once,
 its renders are deleted (so an address signed before answers 410), and it cannot be edited or downloaded again. The
@@ -102,7 +150,9 @@ and restoring a source brings back neither the sound nor its renders (their vari
 own `DELETE` works the same way. Asking again (a retry after a lost reply) changes nothing: the files the sound shared
 with a twin went the first time, and what the twin made for itself since stays. A render that is running when its sound is deleted or withdrawn, or one of its
 sources is made private or hidden, checks again before it saves, and saves no file. A render under a legal hold stays,
-as every held object, but is handed out to nobody.
+as every held object, and so does one whose MP4 is held (deleting it would delete the MP4 too), but is handed out to nobody.
+Its render cache rows go with its sound all the same, so a twin of the same edit renders its own on its next read; a
+cached render whose own sound is gone (a row an earlier release left) is no cache hit either (`cachedObject`).
 
 **The render through the objects API.** A render, and any copy a job made of one (a remux, a split part: adopt()'s
 `derived_from` chain), is read, downloaded and restored only while its sound is active, every source is ready and not

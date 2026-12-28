@@ -87,6 +87,8 @@ replay, the transcript merge.
 - A part keeps its id and its own playback, so nothing that linked it breaks.
 - Pages redirect a part to the recording at the right second: `/v/6026` → `/v/<recording>?t=681`.
 - Lists show recordings, not parts. `include_parts=1` lists the parts too, for staff and tools.
+- Who may see a part is who may see the whole video. A change on one part, from `PUT /vods/:id` or the share sheet,
+  goes to the recording's object and to every other part: its row, its object and its share row (`syncPart`).
 
 **When a recording forms.** A part is created with the app's group key (Live: `stream:<id>`; any app may send its own).
 - **The first part** is the recording, with no new row: one id, nothing new to show.
@@ -150,6 +152,18 @@ A clip is a window over a recording: `{ recording, start_ms, end_ms }`. Every wa
   what Mux calls an instant clip and what MediaPackage's harvest does from a live window. It works while the stream is
   still live, because the open recording's timeline grows, and it can cross a part boundary: the window simply covers
   rows of two parts.
+- **Pending, not refused, while a part is not cut.** A window across a join whose parts have no timeline yet (an old
+  stream, a cold part) answers 202 `{ status: 'processing', pending: true, code: 'media.recording.pending', job_id,
+  recovering }`. Only the parts the window touches are cut, each from its verified copy; the `clip.cut` job (reason
+  `recording`) waits for them and then makes the clip virtual over those parts, so a part outside the window is never
+  needed. A touched part with no verified copy is still 409 `media.recording.not_ready`. A part whose earlier cut failed or
+  was cancelled is cut afresh (a new job keyed on the clip's job, never the failed one replayed), and only that cut
+  failing fails the clip (`clip.failed`); a re-cut tries again with a fresh cut. The clip is never more visible than the recording. A re-cut (`POST …/clips/:id/recut`) of a
+  clip over a recording stays in recording time: virtual over the parts its window touches, or pending again on them,
+  never cut from its first part alone; so is a trim (the narrower window of the recording's parts) and the retry sweep's
+  retry of a failed one (pending again on its parts). A restart keeps a pending clip whose job still waits; one whose job is
+  gone (cancelled, failed) fails, and the retry sweep makes it pending again (up to its attempts); one its job gave up on
+  waits for a re-cut.
 - **Exact when it matters.** A clip that is downloaded, shared outside, or watched past a threshold is materialized:
   only its two edge segments are re-encoded, frame-accurate ([materialized-clips.md](materialized-clips.md)).
 - **Named by AI when nobody named it.** The form says so ("Leave empty: AI names it").

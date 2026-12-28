@@ -16,6 +16,7 @@ const http = require('http');
     const dir = (n) => { const d = path.join(tmp, n); fs.mkdirSync(d, { recursive: true }); return d; };
     let letSlowGo; const slowGate = new Promise((r) => { letSlowGo = r; });
     const buckets = { 'b2-bucket': new Map(), 'r2-bucket': new Map() };
+    let refused = false, b2Gets = 0;
     const s3 = http.createServer((req, res) => {
         const chunks = [];
         req.on('data', (c) => chunks.push(c));
@@ -27,6 +28,10 @@ const http = require('http');
             if (!key && req.method === 'HEAD') { res.writeHead(200); return res.end(); }
             const obj = store.get(key);
             if (req.method === 'HEAD' || req.method === 'GET') {
+                if (bucket === 'b2-bucket' && req.method === 'GET') {
+                    b2Gets++;
+                    if (refused) { res.writeHead(403, { 'Content-Type': 'application/xml' }); return res.end('<Error><Code>AccessDenied</Code><Message>cap exceeded</Message></Error>'); }
+                }
                 if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
                 res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/webm' });
                 if (req.method === 'HEAD') return res.end();
@@ -47,6 +52,8 @@ const http = require('http');
         MEDIA_B2_ENDPOINT: endpoint, MEDIA_B2_BUCKET: 'b2-bucket', MEDIA_B2_KEY_ID: 'k', MEDIA_B2_APP_KEY: 's', MEDIA_B2_REGION: 'us-west-004',
         MEDIA_R2_ENDPOINT: endpoint, MEDIA_R2_BUCKET: 'r2-bucket', MEDIA_R2_ACCESS_KEY_ID: 'k', MEDIA_R2_SECRET_ACCESS_KEY: 's',
         AWS_REQUEST_CHECKSUM_CALCULATION: 'WHEN_REQUIRED', AWS_RESPONSE_CHECKSUM_VALIDATION: 'WHEN_REQUIRED',
+        // The fixture's few-KB restores must not depend on a CI worker having 15 GB free.
+        VOD_DISK_WARN_GB: '1',
     });
     delete process.env.MEDIA_SHIELD;
     // The service migrates at boot and the SDK refuses two migrations with one number: main took 0051.
@@ -77,6 +84,27 @@ const http = require('http');
     };
 
     try {
+        // The counted day, not a process-local timer, determines who may start.
+        const close = Date.parse('2025-01-01T23:59:59.999Z');
+        reads.add('b2', 'playback', 80e9 - 1, { now: close });
+        assert.strictEqual(await reads.room('move', { now: close }), true);
+        reads.add('b2', 'playback', 1, { now: close });
+        assert.strictEqual(await reads.room('move', { now: close }), false);
+        for (const purpose of ['verify', 'pack', 'preview', 'rebuild', 'drill']) assert.strictEqual(await reads.room(purpose, { now: close }), false);
+        for (const purpose of ['playback', 'clip', 's3', 'cache_refresh']) assert.strictEqual(await reads.room(purpose, { now: close }), true);
+        await reads.flush();
+        reads._reset();
+        assert.strictEqual(await reads.room('move', { now: close }), false, 'persisted counts survive a process restart');
+        assert.strictEqual(await reads.room('move', { now: close + 1 }), true, 'next UTC day opens room');
+        assert.strictEqual(await reads.noteRefusal('b2', { status: 403, message: 'access denied' }, { now: close + 1 }), false);
+        assert.strictEqual(await reads.noteRefusal('r2', { status: 403, message: 'cap exceeded' }, { now: close + 1 }), false);
+        assert.strictEqual(await reads.noteRefusal('b2', { status: 403, message: 'cap exceeded' }, { now: close + 1 }), true);
+        reads._reset();
+        assert.strictEqual(await reads.room('verify', { now: close + 1 }), false, 'refusal survives restart');
+        assert.strictEqual(await reads.room('playback', { now: close + 1 }), true);
+        assert.strictEqual(await reads.room('move', { now: close + 86400001 }), true);
+        console.log('✅ background allowance persists, resets at midnight UTC, and a cap refusal stops new background reads');
+
         // ── 1. Own reads, by the bytes their stream carried; R2 is never counted ──
         buckets['b2-bucket'].set('vods/a.webm', bytes(300000, 1));
         buckets['r2-bucket'].set('vods/b.webm', bytes(5000, 2));
@@ -287,6 +315,153 @@ const http = require('http');
         const { b2_reads: _gone, ...older } = report;
         assert.ok(!pages.renderOps({ person: { subject: 'usr_01J8Z3Q4X5Y6Z7A8B9C0D1E2F3' }, report: older, canRecompute: false }).includes('Paid store reads'), 'a report without it still renders');
         console.log('✅ GET /admin/storage/b2-reads and /me/ops show it; a failed read answers 500');
+
+        // An actual fake-provider 403 (not an invented outage): keep both copies and stop reads.
+        const key = 'vods/a.webm', beforeB2 = buckets['b2-bucket'].get(key), beforeR2 = buckets['r2-bucket'].get(key);
+        refused = true;
+        const oldGets = b2Gets;
+        await assert.rejects(storage.sha256Object('b2', key), e => reads.isDeferred(e));
+        assert.strictEqual(b2Gets, oldGets + 1);
+        await assert.rejects(storage.copyBetweenProviders('b2', 'r2', key), e => reads.isDeferred(e));
+        await assert.rejects(storage.sha256Object('b2', key), e => reads.isDeferred(e));
+        assert.strictEqual(b2Gets, oldGets + 1, 'no background fetch starts after the actual refusal');
+        assert.deepStrictEqual(buckets['b2-bucket'].get(key), beforeB2);
+        assert.deepStrictEqual(buckets['r2-bucket'].get(key), beforeR2);
+        await addVod(44, 120000);
+        const vodBefore = await db.get('SELECT storage_provider, health_status, is_public FROM vods WHERE id = 44');
+        assert.strictEqual((await storage.moveToHot(44, { trigger: 'health' })).deferred, true);
+        assert.deepStrictEqual(await db.get('SELECT storage_provider, health_status, is_public FROM vods WHERE id = 44'), vodBefore, 'waiting never quarantines or moves a row');
+        // The download allowance does not pay for an upload or HEAD. A disk drain and an already-offloaded
+        // row must both complete after that real provider refusal, without a GET or a false missing verdict.
+        await addVod(45, 8192);
+        let localVod = await db.get('SELECT * FROM vods WHERE id = 45');
+        buckets['b2-bucket'].delete(localVod.storage_key);
+        fs.writeFileSync(localVod.file_path, bytes(8192, 5));
+        await db.run("UPDATE vods SET storage_provider = 'local' WHERE id = 45");
+        await model.sync('vod', 45);
+        const moved = await storage.moveToCold(45, { layout: false });
+        assert.deepStrictEqual([moved.ok, moved.bytes], [true, 8192], 'CLI/admin/drain upload plus HEAD still moves');
+        assert.deepStrictEqual(buckets['b2-bucket'].get(localVod.storage_key), bytes(8192, 5));
+        assert.ok(!fs.existsSync(localVod.file_path), 'verified upload frees the disk');
+        assert.strictEqual((await db.get('SELECT storage_provider FROM vods WHERE id = 45')).storage_provider, 'b2');
+        // A row out of sync with an existing remote object needs only a HEAD, never a byte read.
+        await addVod(46, 4096);
+        await db.run("UPDATE vods SET storage_provider = 'local' WHERE id = 46");
+        await model.sync('vod', 46);
+        const already = await storage.moveToCold(46, { layout: false });
+        assert.deepStrictEqual([already.ok, already.already], [true, true], 'HEAD-only reconciliation still moves');
+        assert.strictEqual((await db.get('SELECT storage_provider FROM vods WHERE id = 46')).storage_provider, 'b2');
+        // If R2 already has the complete copy, promotion likewise needs only HEAD.
+        const placed = await db.get('SELECT * FROM vods WHERE id = 46');
+        buckets['r2-bucket'].set(placed.storage_key, bytes(4096, 7));
+        const promoted = await storage.promoteToR2(46, { trigger: 'admin' });
+        assert.strictEqual(promoted.ok, true, 'HEAD-only promotion is not a download');
+        assert.strictEqual((await db.get('SELECT storage_provider FROM vods WHERE id = 46')).storage_provider, 'r2');
+        assert.strictEqual(b2Gets, oldGets + 1, 'moves have not downloaded any bytes');
+        console.log('✅ upload and HEAD-only drain continue during a download refusal');
+        assert.strictEqual((await storage.resolvePlayback(await db.get('SELECT * FROM vods WHERE id = 44'))).kind, 'resting');
+
+        assert.strictEqual(await reads.room('playback'), true, 'reserved-share gate never refuses a viewer');
+        const placement = require('../server/placement/router');
+        const locations = [{ provider: 'b2', key, state: 'present' }, { provider: 'r2', key, state: 'present', verified_at: new Date().toISOString() }];
+        let chosen = await placement.route({ locations, purpose: 'playback', presign: false });
+        assert.strictEqual(chosen.provider, 'r2');
+        const local = path.join(tmp, 'local-copy'), localBytes = Buffer.from('existing local copy');
+        fs.writeFileSync(local, localBytes);
+        chosen = await placement.route({ locations: [locations[0], { provider: 'local', key: local, state: 'present' }], purpose: 'playback', presign: false });
+        assert.strictEqual(chosen.provider, 'local');
+        chosen = await placement.route({ locations: [locations[0]], purpose: 'playback', presign: false });
+        assert.strictEqual(chosen.resting, true);
+        assert.strictEqual(chosen.provider, null);
+        assert.strictEqual(chosen.stored, 1, 'known resting is not missing');
+        const answer = { headers: {}, set(h) { Object.assign(this.headers, h); return this; }, status(code) { this.code = code; return this; }, json(body) { this.body = body; return this; } };
+        await reads.sendResting(answer, { now: Date.parse('2025-01-01T23:59:59.001Z') });
+        assert.strictEqual(answer.code, 503);
+        assert.strictEqual(answer.headers['Retry-After'], '1');
+        assert.strictEqual(answer.body.code, 'media.storage_resting');
+        assert.strictEqual(answer.body.retry_at, '2025-01-02T00:00:00.000Z');
+        assert.ok(!/cap|B2|Backblaze/i.test(answer.body.error));
+        const resting = await reads.report();
+        assert.strictEqual(resting.cap_refused, true);
+        assert.strictEqual(resting.background_paused, true);
+        console.log('✅ provider refusal remains a wait; actual copy bytes retained, alternate copies selected, and viewer reason is neutral');
+        const row = { seq: 1, name: '000001.m4s', key, durable_provider: 'b2', durability: 'durable',
+            byte_length: beforeB2.length, sha256: require('crypto').createHash('sha256').update(beforeB2).digest('hex') };
+        const ctx = { signal: new AbortController().signal };
+        await assert.rejects(require('../server/jobs/pack').segmentFile(row, tmp, ctx), e => reads.isDeferred(e));
+        await assert.rejects(require('../server/jobs/previews').rowBuffer(row, ctx), e => reads.isDeferred(e));
+        const queue = require('../server/jobs/queue'), worker = require('../server/jobs/worker');
+        queue.register('test.daily-read-wait', { lane: 'light', maxAttempts: 1, run: async (_job, c) => {
+            await c.saveCheckpoint({ kept: true });
+            throw reads.waitError();
+        }});
+        const waiting = await queue.enqueue({ appId: 'live', type: 'test.daily-read-wait', params: {} });
+        const claimed = await queue.claim(['test.daily-read-wait'], { id: waiting.job.id });
+        await worker.execute(claimed, 'light');
+        const requeued = await queue.get(waiting.job.id);
+        assert.strictEqual(requeued.status, 'queued');
+        assert.strictEqual(Number(requeued.attempts), 0, 'waiting for the day consumes no attempt');
+        assert.strictEqual(requeued.error, null);
+        assert.deepStrictEqual(queue.parseJson(requeued.checkpoint, {}), { kept: true });
+        assert.ok(Date.parse(requeued.run_after) > Date.now());
+        assert.strictEqual(b2Gets, oldGets + 1, 'no deferred pack or preview requested the provider');
+        console.log('✅ pack and preview wait without an error, consumed attempt or lost checkpoint');
+
+        // Use the real object.waveform handler, derive resolver, leased queue and worker. The only stand-in
+        // besides S3 is the decoder: fetch the selected fixture, then write one synthetic output file.
+        const derive = require('../server/jobs/derive');
+        const sourceKey = 'synthetic-waveform-source.webm';
+        const sourceBytes = bytes(2048, 9);
+        buckets['b2-bucket'].set(sourceKey, sourceBytes);
+        const native = await model.createObject({ app_id: 'live', kind: 'file', lifecycle_status: 'ready',
+            mime_type: 'video/webm', size_bytes: sourceBytes.length, canonical_provider: 'b2', canonical_key: sourceKey });
+        await model.upsertLocation(native, { provider: 'b2', key: sourceKey, state: 'present', size_bytes: sourceBytes.length, verified: true });
+        const projected = await model.getObject((await db.get('SELECT object_id FROM vods WHERE id = 44')).object_id);
+        const decode = derive.ffmpeg, clock = Date.now;
+        let decodeCalls = 0;
+        derive.ffmpeg = async (args) => {
+            decodeCalls++;
+            const response = await fetch(args[args.indexOf('-i') + 1]);
+            assert.strictEqual(response.status, 200);
+            assert.deepStrictEqual(Buffer.from(await response.arrayBuffer()), sourceBytes);
+            fs.writeFileSync(args.at(-1), Buffer.from('synthetic waveform'));
+            return { ok: true };
+        };
+        try {
+            const nextDay = reads.resetsAt();
+            const wave = await queue.enqueue({ appId: 'live', type: 'object.waveform', objectId: native, params: { width: 200, height: 40 } });
+            const waveClaim = await queue.claim(['object.waveform']);
+            assert.strictEqual(waveClaim?.id, wave.job.id);
+            await worker.execute(waveClaim, 'heavy');
+            const parked = await queue.get(wave.job.id);
+            assert.deepStrictEqual([parked.status, Number(parked.attempts), parked.error, parked.error_code], ['queued', 0, null, null],
+                'a resting native source refunds the attempt, not media_unavailable forever');
+            assert.ok(Math.abs(Date.parse(queue.jobEvent(parked).run_after) - nextDay) < 5000, 'retry is at the next UTC day: ' + parked.run_after + ' vs ' + new Date(nextDay).toISOString());
+            assert.strictEqual(decodeCalls, 0);
+            assert.strictEqual(b2Gets, oldGets + 1);
+            await assert.rejects(derive.resolveSource(projected), e => reads.isDeferred(e), 'projected VOD source also waits');
+            assert.strictEqual(await queue.claim(['object.waveform']), null, 'cannot claim before the scheduled reset');
+            // No wall-clock sleeping: advance the JS provider clock and make the SQL fixture's scheduled row due.
+            Date.now = () => nextDay + 1000;
+            refused = false;
+            await db.run("UPDATE media_jobs SET run_after = datetime('now', '-1 second') WHERE id = ?", [wave.job.id]);
+            const retry = await queue.claim(['object.waveform']);
+            assert.strictEqual(retry?.id, wave.job.id);
+            await worker.execute(retry, 'heavy');
+            const done = await queue.get(wave.job.id);
+            assert.deepStrictEqual([done.status, Number(done.attempts), done.error, decodeCalls], ['succeeded', 1, null, 1]);
+            const result = queue.parseJson(done.result, {});
+            assert.strictEqual(result.source_id, native);
+            assert.strictEqual(result.method, 'waveform');
+            assert.ok(result.object_id && (await model.getObject(result.object_id)).lifecycle_status === 'ready');
+            assert.strictEqual(b2Gets, oldGets + 2, 'one read, on the next day');
+            const reopened = await derive.resolveSource(projected);
+            assert.ok(reopened?.remote, 'projected source becomes readable again too');
+            console.log('✅ resting native waveform job waits and succeeds once after the UTC reset; projected source also waits');
+        } finally { derive.ffmpeg = decode; Date.now = clock; }
+
+
+
     } finally {
         s3.close();
         fs.rmSync(tmp, { recursive: true, force: true });

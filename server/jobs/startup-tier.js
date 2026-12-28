@@ -102,6 +102,8 @@ async function run(job, ctx) {
                     : Number((await vs.headObject(row.durable_provider,row.key) || {}).size);
                 if (!(size > 0) || bytes + size > MAX_BYTES) throw new JobError('startup_budget','Startup move exceeds 512 MiB or has no readable source',{permanent:true});
                 bytes += size;
+                await require('../placement/b2-reads').requireRoom(provider, 'verify');
+                if (!local) await require('../placement/b2-reads').requireRoom(row.durable_provider, 'move');
                 staged.push({...row,local_path:null,durable_provider:provider});
                 if (local) await vs.uploadFile(provider,row.key,row.local_path,Number(row.seq)<=0?'video/mp4':'video/iso.segment',{signal:ctx.signal});
                 else if (row.durability === 'durable') await vs.copyBetweenProviders(row.durable_provider,provider,row.key);

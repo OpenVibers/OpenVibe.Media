@@ -35,10 +35,15 @@ const stub = (rel, exports) => {
 const runs = [];
 let rows = [];
 let fresh = null;
+let dailyRefused = false;
 const byId = {};          // rows db.get answers by id (the publish step re-reads its row)
 stub('server/db/database', {
     run: async (sql, params) => { runs.push([sql.replace(/\s+/g, ' ').trim(), params]); return { changes: 1 }; },
-    get: async (sql, params) => (params && byId[params[0]]) || fresh,
+    get: async (sql, params) => {
+        if (/media_b2_read_refusals/.test(sql)) return dailyRefused ? { day: params[0] } : null;
+        if (/media_b2_read_days/.test(sql)) return { bytes: 0 };
+        return (params && byId[params[0]]) || fresh;
+    },
     all: async () => rows,
 });
 stub('server/objects/model', { withObject: async (kind, id, fn) => await fn() });
@@ -52,6 +57,8 @@ const uploads = [];        // [provider, key] of every upload
 const heads = {};         // B2 object key -> { size }
 const urls = {};          // B2 object key -> a presigned URL
 stub('server/vod/vod-storage', {
+    getSettings: () => ({ b2DailyReadCapGb: 200, b2BackgroundShare: 0.4 }),
+    settingSource: () => 'default',
     providerConfigured: (p) => (p === 'b2' && b2on) || (p === 'r2' && r2on),
     keyForVod: (v) => `vods/${v.id}.mp4`,
     headObject: async (p, key) => heads[`${p}:${key}`] || heads[key] || null,   // 'r2:key' for one provider's copy
@@ -135,6 +142,20 @@ function serve(file) {
         assert.strictEqual(out.status, 'remuxed');
         assert.deepStrictEqual(storageCalls, [['moveToHot', 13, 1]]);
         assert.strictEqual((await layout.layoutOf({ filePath: hotFile })).fragmented, false);
+
+        // A real refusal pauses only a remote read. Even a row that still says B2 can have its bytes on disk.
+        dailyRefused = true;
+        const paid = require('../server/placement/b2-reads');
+        const remoteOnly = await job._checkLayout({ id: 130, storage_provider: 'b2', storage_key: 'vods/130.mp4', duration_seconds: 6 });
+        assert.strictEqual(remoteOnly.status, 'deferred');
+        const retained = copy(FRAG, 'retained.mp4');
+        byId[131] = { id: 131, local: retained, file_path: retained };
+        const localAfterRefusal = await job._checkLayout({ ...byId[131], storage_provider: 'b2', storage_key: 'vods/131.mp4', duration_seconds: 6 });
+        assert.strictEqual(localAfterRefusal.status, 'remuxed', 'a retained local file needs no B2 read');
+        assert.strictEqual((await layout.layoutOf({ filePath: retained })).fragmented, false);
+        dailyRefused = false;
+        paid._reset();
+
 
         // A remux that does not check out (its copy measures 2 s, the file 6 s): the recording stays exactly as it was.
         const keep = copy(FRAG, 'keep.mp4');

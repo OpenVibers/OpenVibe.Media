@@ -65,7 +65,9 @@ async function repairVod(vod, { full = false, apply = false, recut = true, annou
     const out = { vod: vod && vod.id, ok: false };
     const can = eligible(vod);
     if (!can.ok) return { ...out, skipped: can.reason };
-    try { if (await objects().isHeldRow(vod)) return { ...out, skipped: 'held' }; } catch { /* the scan is read-only */ }
+    // Only the repair writes: a scan goes on when the hold could not be read, a repair waits for the next pass.
+    try { if (await objects().isHeldRow(vod)) return { ...out, skipped: 'held' }; }
+    catch { if (apply) return { ...out, skipped: 'hold_unknown' }; }
     const scanOpts = { seconds: full ? 0 : decode.FIRST_SECONDS, timeoutMs: full ? FULL_SCAN_TIMEOUT_MS : undefined };
     const before = await decode.scan(vod.file_path, scanOpts);
     out.before = { ok: before.ok, code: before.code, timedOut: before.timedOut, errors: before.errors };

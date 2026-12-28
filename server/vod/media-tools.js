@@ -404,7 +404,11 @@ function getPendingSegmentFiles(filePath) {
 
 async function concatWebmFiles(basePath, appendPath) {
     if (!appendPath || !fs.existsSync(appendPath)) return true;
-    if (!basePath || !fs.existsSync(basePath)) {
+    // Nothing before the segment (no base file, or an empty one): the segment is the recording so far. ffmpeg's concat
+    // cannot open an empty first file, so concatenating onto it would fail on every attempt. Only a stat that worked
+    // says empty: a stat error is not a size of 0.
+    const emptyBase = () => { try { const st = fs.statSync(basePath); return st.isFile() && st.size === 0; } catch { return false; } };
+    if (!basePath || !fs.existsSync(basePath) || emptyBase()) {
         try { await fsp.rename(appendPath, basePath); return true; } catch { return false; }
     }
 

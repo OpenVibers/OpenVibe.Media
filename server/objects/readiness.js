@@ -35,9 +35,20 @@ function metadataOf(obj) {
     try { const md = JSON.parse(obj.metadata == null ? '{}' : obj.metadata); return md && typeof md === 'object' && !Array.isArray(md) ? md : null; } catch { return null; }
 }
 
+/** A stale copy: its recorded checksum is not the object's current sha256 (older bytes, e.g. a B2/R2 copy left from
+ *  before a picture turn). Unknown (no checksum or no hash) is not stale. One rule for readiness, reconcile and verify. */
+function checksumContradicts(obj, l) {
+    return !!(l && obj && l.checksum && obj.content_hash && l.checksum !== obj.content_hash);
+}
+
+/** SQL twin of checksumContradicts() negated: the copy `l` agrees with (or cannot contradict) the object `o`. */
+function checksumAgreesSql(l, o) {
+    return `(${l}.checksum IS NULL OR ${o}.content_hash IS NULL OR ${l}.checksum = ${o}.content_hash)`;
+}
+
 /** A copy counts as verified: present, checked, and no recorded checksum that disagrees with the object's hash. */
 function isVerifiedCopy(obj, l) {
-    return l.state === 'present' && !!l.verified_at && !(l.checksum && obj.content_hash && l.checksum !== obj.content_hash);
+    return l.state === 'present' && !!l.verified_at && !checksumContradicts(obj, l);
 }
 
 /** A ready clip object with no file of its own, played as a window of its source's timeline (model.js clipProjection). */
@@ -96,8 +107,8 @@ function playableSql(ref) {
     return `EXISTS (SELECT 1 FROM media_objects ro WHERE ro.id = ${ref} AND ro.lifecycle_status = 'ready'
         AND ro.kind IN (${PLAYBACK_KINDS.map(k => `'${k}'`).join(', ')}) AND (CASE WHEN json_valid(ro.metadata) THEN json_type(ro.metadata) END) = 'object'
         AND (EXISTS (SELECT 1 FROM media_locations rl WHERE rl.object_id = ro.id AND rl.state = 'present' AND rl.verified_at IS NOT NULL
-                    AND (rl.checksum IS NULL OR ro.content_hash IS NULL OR rl.checksum = ro.content_hash))
+                    AND ${checksumAgreesSql('rl', 'ro')})
              OR ${virtualSql('ro')}))`;
 }
 
-module.exports = { compute, forRow, playableSql, isVerifiedCopy, isVirtualClip, isVirtual, virtualSql, PLAYBACK_KINDS, REASONS };
+module.exports = { compute, forRow, playableSql, isVerifiedCopy, checksumContradicts, checksumAgreesSql, isVirtualClip, isVirtual, virtualSql, PLAYBACK_KINDS, REASONS };

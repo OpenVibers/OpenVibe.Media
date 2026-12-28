@@ -110,6 +110,7 @@ function extraHead(seo, css, kit = false, kitCss = false) {
         seo.video ? `<link rel="stylesheet" href="${ovServe.url('player.css')}">\n<script src="${ovServe.url('player.js')}" defer></script>` : '',
         `<style>${baseCss()}${css}</style>`,
         videoTags,
+        ...(seo.alternates || []).map(({ href, type, title }) => `<link rel="alternate" href="${esc(href)}" type="${esc(type)}" title="${esc(title)}">`),
         // The default share card is 1200×630; a media thumbnail carries its own dimensions.
         image === DEFAULT_OG_IMAGE ? '<meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">' : '',
     ].filter(Boolean).join('\n');

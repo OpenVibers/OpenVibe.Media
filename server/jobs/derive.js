@@ -34,8 +34,26 @@ const MB = 1024 * 1024;
 const MAX_PARTS = 1000;
 const MEDIA_KINDS = ['vod', 'clip'];
 
+/**
+ * A sound's render (jobs/sound-render.js, docs/sounds.md). It is no media object for anything derived here: its other
+ * formats come from the sounds API, which checks every source again first, so no copy, timeline or sound made from it
+ * outlives that check. A render is marked by its render_of_sound column, which only the render job writes: metadata is
+ * the uploader's, so an ordinary asset whose metadata names a sound_id and a render_key is no render. A row read
+ * without that column (a restore drill over a copy from before 0058) is judged by the render marks that copy holds
+ * (sounds/schema.js renderIds): a copy from before sounds has none. Only when that answer was never asked (or the row
+ * was built in memory) is it judged by the render's metadata marks, so it is never taken for an ordinary object.
+ */
+function isSoundRender(obj) {
+    if (!obj || obj.kind !== 'asset') return false;
+    if (obj.render_of_sound !== undefined) return !!obj.render_of_sound;
+    const known = require('../sounds/schema').peek();
+    if (known && known.renderIds) return known.renderIds.has(obj.id);
+    const md = obj.metadata && typeof obj.metadata === 'object' ? obj.metadata : model.parseJson(obj.metadata, {});
+    return !!(md && md.sound_id && md.render_key);
+}
+
 function isMediaObject(obj) {
-    return !!obj && (MEDIA_KINDS.includes(obj.kind) || /^(video|audio)\//.test(String(obj.mime_type || '')));
+    return !!obj && !isSoundRender(obj) && (MEDIA_KINDS.includes(obj.kind) || /^(video|audio)\//.test(String(obj.mime_type || '')));
 }
 
 function extFor(obj, sourcePath) {
@@ -75,7 +93,7 @@ async function resolveSource(obj) {
             ? existing(vodStorage.localPathForVod(row)) || existing(row.file_path)
             : existing(row.file_path) || existing(path.join(path.resolve(config.vod.clipsPath), path.basename(row.file_path)));
         if (local) return { input: local, name: row.file_path };
-        const src = await vodStorage.resolveMediaSource(row);
+        const src = await vodStorage.resolveMediaSource(row, { deferResting: true });
         return src ? { input: src.value, name: row.file_path, remote: src.kind === 'url' } : null;
     }
     const locs = await model.listLocations(obj.id);
@@ -91,6 +109,9 @@ async function resolveSource(obj) {
         const url = await vodStorage.presignGet(provider, loc.key, 6 * 3600).catch(() => null);
         if (url) return { input: url, name: loc.key, remote: true };
     }
+    // A known B2 copy is still there. Only after trying the other candidates do we wait for
+    // the next UTC allowance; the worker refunds this claim rather than failing permanently.
+    if (decision.resting) throw require('../placement/b2-reads').waitError();
     return null;
 }
 
@@ -402,7 +423,7 @@ async function runRemux(job, ctx) {
 module.exports = {
     split: { lane: 'heavy', maxAttempts: 3, timeoutMs: 6 * 3600 * 1000, needsObject: true, validate: validateSplit, run: runSplit },
     remux: { lane: 'heavy', maxAttempts: 3, timeoutMs: 3 * 3600 * 1000, needsObject: true, validate: validateRemux, run: runRemux },
-    resolveSource, fileVersion, isMediaObject, extFor,
+    resolveSource, fileVersion, isMediaObject, isSoundRender, extFor, MAX_PARTS,
     // for the preview jobs (previews.js)
     loadSource, adopt, ffmpeg, inputArgs, probeDuration, workDir, cleanupWork, sweepWork, existing, checkRoom,
     // and object.cmaf (cmaf.js)

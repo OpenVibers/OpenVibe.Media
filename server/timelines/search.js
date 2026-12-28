@@ -4,6 +4,10 @@
  * Searches authorized transcript text, sound events and timeline markers using the same snapshot and transcript
  * sharing/consent reads as the transcript and timeline routes. Results are bounded snippets/events only; no raw
  * private or withheld transcript data is returned and unavailable transcripts never fabricate matches.
+ * Access is checked again after every signal read, right before the answer: an object made private, deleted or
+ * taken back while the transcript was read answers 404 (never markers under a "transcript missing" reason), a
+ * failed recheck answers 503, and markers are matched against that current snapshot. Scene and vision signals have
+ * no index behind this search yet, so they are reported as not indexed rather than read as "no match".
  */
 const express = require('express');
 const { http } = require('openvibe-contracts');
@@ -11,6 +15,8 @@ const access = require('./access');
 const { resolveObjectId } = require('./alias');
 
 const KINDS = ['transcript', 'sound', 'markers'];
+// Signals a cross-signal caller may expect but that this search has no index for (frame search covers markers only).
+const NOT_INDEXED = ['scene', 'vision'];
 const MAX_SPAN_MS = 30 * 24 * 60 * 60 * 1000;
 
 function intParam(q, name, { min = 0 } = {}) {
@@ -43,7 +49,20 @@ function clean(text, max = 160) {
 }
 function matchesAll(hay, terms) { const h = String(hay || '').toLowerCase(); return terms.every((t) => h.includes(t)); }
 
-function createSearchService({ timeline, transcript = null } = {}) {
+function createSearchService({ timeline, transcript = null, now = () => Date.now() } = {}) {
+    /** The current authorized snapshot, read again after the signal reads; anything but a fresh answer fails closed. */
+    async function recheck(objectId, actor, first) {
+        let current;
+        try {
+            current = typeof timeline.snapshotReadOnly === 'function'
+                ? await timeline.snapshotReadOnly(objectId, actor) : await timeline.snapshot(objectId, actor);
+        } catch (err) {
+            if (err && (err.status === 403 || err.status === 404)) throw err;
+            throw Object.assign(new Error('Timeline access could not be confirmed'), { status: 503 });
+        }
+        if (!current || current.object_id !== first.object_id) throw Object.assign(new Error('missing'), { status: 404 });
+        return current;
+    }
     async function read(objectId, actor, query = {}, options = {}) {
         const p = parseQuery(query);
         if (!p.ok) throw Object.assign(new Error(p.detail), { status: 400, code: 'timeline.invalid_query' });
@@ -76,6 +95,8 @@ function createSearchService({ timeline, transcript = null } = {}) {
         let toMs = p.toMs != null ? p.toMs : defaultEnd;
         if (p.toMs == null && !timelineEnd && markerMax == null) toMs = fromMs;
         if (fromMs < 0 || toMs < fromMs || toMs - fromMs > MAX_SPAN_MS) throw Object.assign(new Error('Search range must be 0..30 days'), { status: 400, code: 'timeline.invalid_query' });
+        const current = await recheck(objectId, actor, snapshot);
+        const searchedAt = new Date(now()).toISOString();
         const overlaps = (a, b) => Number.isFinite(a) && Number.isFinite(b) && b > fromMs && a < toMs;
         const matches = [];
         const okDoc = transcriptState === 'ok' && doc;
@@ -94,7 +115,8 @@ function createSearchService({ timeline, transcript = null } = {}) {
             }
         }
         if (p.kinds.includes('markers')) {
-            for (const m of markers) {
+            for (const m of Array.isArray(current.markers) ? current.markers : []) {
+                if (!m || typeof m !== 'object') continue;
                 const at = Number(m.at_ms);
                 if (!Number.isFinite(at) || at < fromMs || at >= toMs || !matchesAll(`${m.kind || ''} ${m.label || ''} ${m.title || ''}`, p.terms)) continue;
                 matches.push({ kind: 'marker', at_ms: at, marker_kind: m.kind || null, ...(m.label ? { label: clean(m.label) } : {}), ...(m.title ? { title: clean(m.title) } : {}) });
@@ -111,11 +133,13 @@ function createSearchService({ timeline, transcript = null } = {}) {
             return { available: false, reason: 'not_requested' };
         };
         return {
-            object_id: snapshot.object_id, revision: snapshot.revision, query: p.q, from_ms: fromMs, to_ms: toMs,
+            object_id: current.object_id, revision: current.revision, snapshot_at: current.snapshot_at || null,
+            searched_at: searchedAt, query: p.q, from_ms: fromMs, to_ms: toMs,
             tracks: {
                 transcript: track('transcript'),
                 sound: track('sound'),
-                markers: { available: true },
+                markers: queried('markers') ? { available: true } : { available: false, reason: 'not_requested' },
+                ...Object.fromEntries(NOT_INDEXED.map((k) => [k, { available: false, reason: 'not_indexed' }])),
             },
             matches: limited, truncated: matches.length > limited.length,
         };
