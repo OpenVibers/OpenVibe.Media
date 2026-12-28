@@ -288,6 +288,11 @@ const path = require('path');
         const res = await storage.promoteToR2(31, { trigger: 'admin', reason: 'test: an old file on the disk' });
         assert.strictEqual(res.ok, false, JSON.stringify(res));
         assert.ok(buckets['r2-bucket'].get(key).body.equals(good), 'the recording stays'); assert.ok(!buckets['b2-bucket'].has(key), 'and the old file goes nowhere');
+        // R2's copy is another revision than the one that was read: the old file is still not the recording.
+        await db.run("UPDATE media_locations SET provider_etag = '\"older\"' WHERE provider = 'r2' AND object_id = (SELECT object_id FROM vods WHERE id = 31)");
+        const moved = await storage.promoteToR2(31, { trigger: 'admin', reason: 'test: an old file, another revision on R2' });
+        assert.strictEqual(moved.ok, false, JSON.stringify(moved)); assert.ok(buckets['r2-bucket'].get(key).body.equals(good)); assert.ok(!buckets['b2-bucket'].has(key));
+        await readOnce(31, 'r2', good);
         // The same when no hash of the VOD is recorded: nobody knows the old file to be the newer one.
         await db.run('UPDATE media_objects SET content_hash = NULL WHERE id = (SELECT object_id FROM vods WHERE id = 31)');
         const unsaid = await storage.promoteToR2(31, { trigger: 'admin', reason: 'test: an old file, no recorded hash' });

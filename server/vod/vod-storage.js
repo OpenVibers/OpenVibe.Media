@@ -1115,13 +1115,12 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
         let b2Head = await headObject('b2', key);
         let b2Written = false;
         const localHash = fs.existsSync(local) ? await require('./b2-native-upload').sha256File(local) : null;
-        // A local file is a source only while it is the recording: when R2 is known to hold the VOD's current content and the
-        // file holds something else (an old one left behind), nothing is uploaded over either copy. The same when no hash of the
-        // VOD says which of the two it is and R2's bytes were read by an audit: nobody knows the file to be the newer one.
+        // While R2 has a copy, a local file is a source only when it is the recording: its hash is the VOD's, or, when no hash of the
+        // VOD is recorded, the one an audit read from R2. Whether R2's copy is still the revision that was read does not matter here:
+        // a file known to be something else (an old one left behind) is never uploaded over either copy.
         if (localHash) {
-            const known = await tierReceipts(vodId, key), there = known.vodSha !== localHash && (known.vodSha || known.r2Read) ? await headObject('r2', key) : null;
-            const holds = there && knownR2Sha(there, known);
-            if (holds && holds !== localHash && (known.vodSha ? holds === known.vodSha : there.etag === known.r2Read.etag)) return { ok: false, error: 'the local file is not the VOD content that R2 holds; nothing was copied' };
+            const known = await tierReceipts(vodId, key), wanted = known.vodSha || (known.r2Read && known.r2Read.sha) || null;
+            if (wanted && wanted !== localHash && await headObject('r2', key)) return { ok: false, error: 'the local file is not the recording, and R2 has a copy; nothing was copied' };
         }
         if (!b2Head || (localHash && (b2Head.size !== fs.statSync(local).size || b2Head.metadataSha256 !== localHash))) {
             if (!fs.existsSync(local)) return { ok: false, error: 'No source available for promotion' };
