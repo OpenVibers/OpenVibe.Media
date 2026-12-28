@@ -279,7 +279,7 @@ async function _moved(vodId, verified, write = null) { return await objects().af
  *  copy's earlier receipt, which named other bytes, is cleared, so no later check holds the new bytes to it. */
 async function recordTierChecksum(vodId, provider, key, checksum, sha256 = null) {
     if (!checksum) {
-        await db.run(`UPDATE media_locations SET provider_checksum = NULL WHERE object_id =
+        await db.run(`UPDATE media_locations SET provider_checksum = NULL, provider_etag = NULL WHERE object_id =
             (SELECT object_id FROM vods WHERE id = ?) AND provider = ? AND key = ?`, [vodId, provider, key]);
         return;
     }
@@ -376,12 +376,16 @@ function checkedR2Upload(upload, head, sha256, size) {
 }
 
 /** The receipts recorded for a VOD's B2 and R2 copies at `key`, or nulls: b2 (B2's SHA-256), r2 (R2's store
- *  checksum) and r2Sha (the whole-file SHA-256 recorded with the R2 receipt: the bytes that receipt covers). */
+ *  checksum) and r2Sha (the whole-file SHA-256 recorded with the R2 receipt: the bytes that receipt covers). A copy from
+ *  before receipts that was read once (objects/legacy-audit.js) has no receipt, its store names none: b2Read / r2Read
+ *  are what that read found, { sha, etag }, good for the revision it read. */
 async function tierReceipts(vodId, key) {
-    const rows = await db.all(`SELECT provider, provider_checksum, checksum FROM media_locations WHERE object_id =
+    const rows = await db.all(`SELECT provider, provider_checksum, provider_etag, checksum FROM media_locations WHERE object_id =
         (SELECT object_id FROM vods WHERE id = ?) AND provider IN ('b2', 'r2') AND key = ?`, [vodId, key]);
     const row = (p) => rows.find((r) => r.provider === p) || {};
-    return { b2: row('b2').provider_checksum || null, r2: row('r2').provider_checksum || null, r2Sha: row('r2').checksum || null };
+    const receipt = (p) => (row(p).provider_etag ? null : row(p).provider_checksum || null);
+    const readOnce = (p) => (row(p).provider_etag && row(p).provider_checksum ? { sha: row(p).provider_checksum.toLowerCase(), etag: row(p).provider_etag } : null);
+    return { b2: receipt('b2'), r2: receipt('r2'), r2Sha: receipt('r2') ? row('r2').checksum || null : null, b2Read: readOnce('b2'), r2Read: readOnce('r2') };
 }
 
 /**
@@ -390,11 +394,18 @@ async function tierReceipts(vodId, key) {
  * receipt recorded for it and none on its HEAD (a B2 copy without SHA-256 metadata, an R2 copy whose HEAD names no
  * SHA-256). Then the size check from before receipts, so the VODs stored until now keep moving between the tiers.
  * A copy with a receipt on record whose HEAD now names no SHA-256 is not such a copy: its current bytes are unknown
- * (replaced, or a HEAD that lost the header), so nothing is proven and the answer is no.
+ * (replaced, or a HEAD that lost the header), so nothing is proven and the answer is no. A copy that was read once is
+ * known by that read while its revision (ETag) is the one that was read, and compares by the SHA-256 found then.
  */
 function r2MatchesB2(r2Head, b2Head, recorded = {}) {
     if (!r2Head || !b2Head) return false;
     if ((recorded.b2 && !b2Head.metadataSha256) || (recorded.r2 && !r2Head.checksumSha256)) return false;
+    if ((recorded.b2Read && b2Head.etag !== recorded.b2Read.etag) || (recorded.r2Read && r2Head.etag !== recorded.r2Read.etag)) return false;
+    if (recorded.b2Read || recorded.r2Read) {
+        const whole = /^[A-Za-z0-9+/]{43}=$/.test(r2Head.checksumSha256 || '') ? Buffer.from(r2Head.checksumSha256, 'base64').toString('hex') : null;
+        const b2 = b2Head.metadataSha256 || recorded.b2Read?.sha, r2 = recorded.r2Read?.sha || whole || (recorded.r2 && recorded.r2 === r2Head.checksumSha256 ? recorded.r2Sha : null);
+        if (b2 && r2) return b2 === r2 && Number(r2Head.size) === Number(b2Head.size);
+    }
     if (!b2Head.metadataSha256 || !r2Head.checksumSha256) return Number(r2Head.size) === Number(b2Head.size);
     return r2HoldsB2Bytes(r2Head, b2Head, recorded);
 }
@@ -1090,6 +1101,9 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
         if (!b2Sha && recorded.b2 && !b2Written) {
             return { ok: false, error: 'B2 copy names no SHA-256 for its recorded receipt; nothing was copied' };
         }
+        if (recorded.b2Read && b2Head.etag !== recorded.b2Read.etag && !b2Written) {
+            return { ok: false, error: 'B2 copy is another revision than the one that was checked; nothing was copied' };
+        }
         // The R2 receipt to record, with the whole-file SHA-256 it covers; undefined = leave the recorded one as it is.
         let r2Receipt, r2Sha;
         if (r2MatchesB2(r2Head, b2Head, recorded)) {
@@ -1108,7 +1122,7 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
         }
 
         await _moved(vodId, REMOTE_PROVIDERS, async () => await db.run("UPDATE vods SET storage_provider = 'r2', storage_key = ? WHERE id = ?", [key, vodId]));
-        await recordTierChecksum(vodId, 'b2', key, b2Sha);
+        if (b2Sha || b2Written || !recorded.b2Read) await recordTierChecksum(vodId, 'b2', key, b2Sha);   // what the one read found stays with an untouched copy
         if (r2Receipt !== undefined) await recordTierChecksum(vodId, 'r2', key, r2Receipt && r2Sha ? r2Receipt : null, r2Sha);
 
         // Popular VODs live in R2+B2; free the local copy

@@ -147,7 +147,7 @@ async function verifyObject(obj, opts) {
         if (receipt === 'unknown' && !loc.provider_checksum) {
             try {
                 const migrated = await legacyAudit.check(loc, obj, h, { head, read });
-        if (migrated) { state = migrated.state; r.note = migrated.note; receipt = 'match'; if (migrated.receipt) loc.provider_checksum = migrated.receipt; }
+        if (migrated) { state = migrated.state; r.note = migrated.note; receipt = 'match'; if (migrated.receipt) { loc.provider_checksum = migrated.receipt; loc.bucket = legacyAudit.provenIn(loc); } }
             } catch (err) { r.note = `unverifiable: legacy audit failed: ${err.message}`; }
         }
         if (receipt === 'unknown') {

@@ -177,6 +177,11 @@ const path = require('path');
             ['independent receipts', { size: 12, checksumSha256: C }, { size: 12, metadataSha256: A }, { b2: A, r2: C, r2Sha: B }, false],
             ['unbound R2 receipt', { size: 12, checksumSha256: C }, { size: 12, metadataSha256: A }, { b2: A, r2: C, r2Sha: null }, false],
             ['receiptless legacy, equal size', legacy(12), legacy(12), {}, true],
+            ['both read once, same bytes', { ...legacy(12), etag: 'r' }, { ...legacy(12), etag: 'b' }, { b2Read: { sha: A, etag: 'b' }, r2Read: { sha: A, etag: 'r' } }, true],
+            ['both read once, other bytes', { ...legacy(12), etag: 'r' }, { ...legacy(12), etag: 'b' }, { b2Read: { sha: A, etag: 'b' }, r2Read: { sha: B, etag: 'r' } }, false],
+            ['B2 read once, another revision now', legacy(12), { ...legacy(12), etag: 'b2' }, { b2Read: { sha: A, etag: 'b' } }, false],
+            ['B2 read once, R2 bound to other bytes', { size: 12, checksumSha256: C }, { ...legacy(12), etag: 'b' }, { b2Read: { sha: A, etag: 'b' }, r2: C, r2Sha: B }, false],
+            ['B2 read once, R2 bound to the same bytes', { size: 12, checksumSha256: C }, { ...legacy(12), etag: 'b' }, { b2Read: { sha: A, etag: 'b' }, r2: C, r2Sha: A }, true],
             ['receiptless legacy, different size', legacy(12), legacy(13), {}, false],
         ];
         const wrong = cases.filter(([, r2, b2, rec, want]) => storage.r2MatchesB2(r2, b2, rec) !== want).map(([n]) => n);

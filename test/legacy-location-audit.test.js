@@ -149,6 +149,15 @@ const path = require('path');
         ['other-bucket', 'pending', null, null, null]);
     const afterMove = await job.verifyObject(moving, { ...opts, head, read: async () => { throw new Error('not read in this case'); } });
     assert.deepStrictEqual(afterMove.good_providers, [], 'the old bucket\'s revision proves nothing in the new one');
+    // A row that never named its bucket was looked up in the configured one: the proof names it from then on, so another
+    // bucket at the same key does not carry it.
+    const unnamed = await create('r2', 'legacy/unnamed');
+    await db.run('UPDATE media_locations SET bucket = NULL WHERE object_id = ?', [unnamed.id]);
+    const first = await job.verifyObject(unnamed, { ...opts, head, read: async () => ({ sha256: sum, size: bytes.length }) });
+    assert.deepStrictEqual([first.good_providers, (await locOf(unnamed.id)).bucket], [['r2'], 'r2-bucket']);
+    await model.upsertLocation(unnamed.id, { provider: 'r2', bucket: 'other-bucket', key: (await locOf(unnamed.id)).key, state: 'pending', size_bytes: bytes.length, checksum: sum });
+    const elsewhere = await locOf(unnamed.id);
+    assert.deepStrictEqual([elsewhere.state, elsewhere.provider_checksum, elsewhere.provider_etag, elsewhere.verified_at], ['pending', null, null, null]);
     const sameBucket = await create('r2', 'legacy/same-bucket', 'r2-bucket');
     await job.verifyObject(sameBucket, { ...opts, head, read });
     await model.upsertLocation(sameBucket.id, { provider: 'r2', bucket: 'r2-bucket', key: 'legacy/same-bucket', state: 'pending', checksum: sum });

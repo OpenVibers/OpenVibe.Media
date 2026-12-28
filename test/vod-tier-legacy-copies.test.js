@@ -166,6 +166,35 @@ const path = require('path');
         assert.strictEqual(await providerOf(4), 'b2');
     });
 
+    // read-once-copies-move: an old copy that was read once (objects/legacy-audit.js keeps what it found with the revision it
+    // read) has no upload receipt: its store still names no SHA-256. It moves both ways, and what the read found stays.
+    const readOnce = async (id, provider, body, etag = '"e"') => await db.run(`UPDATE media_locations SET provider_checksum = ?, provider_etag = ?, checksum = ?
+        WHERE object_id = (SELECT object_id FROM vods WHERE id = ?) AND provider = ?`, [sha(body).digest('hex'), etag, sha(body).digest('hex'), id, provider]);
+    const etagOf = async (id, provider) => (await db.get('SELECT provider_etag FROM media_locations WHERE object_id = (SELECT object_id FROM vods WHERE id = ?) AND provider = ?', [id, provider])).provider_etag;
+    await check('read-once-copies-move', async () => {
+        const body = crypto.randomBytes(2700), key = await addVod(5, 'b2', body.length);
+        buckets['b2-bucket'].set(key, { body, checksum: false }); await readOnce(5, 'b2', body);
+        const up = await storage.promoteToR2(5, { trigger: 'admin', reason: 'test: popular again' });
+        assert.strictEqual(up.ok, true, JSON.stringify(up)); assert.strictEqual(await providerOf(5), 'r2');
+        assert.deepStrictEqual([(await rows(5))[0][1], await etagOf(5, 'b2')], [sha(body).digest('hex'), '"e"'], 'what the read found stays with the untouched copy');
+        const down = await storage.demoteFromR2(5, { trigger: 'sweep', reason: 'test: idle' });
+        assert.strictEqual(down.ok, true, JSON.stringify(down)); assert.ok(!buckets['r2-bucket'].has(key)); assert.strictEqual(await providerOf(5), 'b2');
+    });
+    // read-once-other-bytes-stay: same size, but the reads found different bytes, or the copy is another revision by now.
+    await check('read-once-other-bytes-stay', async () => {
+        const a = crypto.randomBytes(2600), b = crypto.randomBytes(2600);
+        for (const [id, etag, r2Body] of [[6, '"e"', b], [7, '"older"', a]]) {
+            const key = await addVod(id, 'r2', 2600);
+            buckets['b2-bucket'].set(key, { body: a, checksum: false }); buckets['r2-bucket'].set(key, { body: r2Body, checksum: false });
+            await readOnce(id, 'b2', a, etag); await readOnce(id, 'r2', r2Body);
+            const res = await storage.demoteFromR2(id, { trigger: 'sweep', reason: 'test: idle' });
+            assert.strictEqual(res.ok, false, JSON.stringify(res)); assert.ok(buckets['r2-bucket'].has(key), 'the R2 copy stays');
+        }
+        const key = await addVod(8, 'b2', 2600); buckets['b2-bucket'].set(key, { body: a, checksum: false }); await readOnce(8, 'b2', a, '"older"');
+        const res = await storage.promoteToR2(8, { trigger: 'admin', reason: 'test: another revision' });
+        assert.strictEqual(res.ok, false, 'bytes nobody checked are not copied over'); assert.ok(!buckets['r2-bucket'].has(key));
+    });
+
     s3.close();
     globalThis.fetch = realFetch;
     assert.deepStrictEqual(failed, [], `failed: ${failed.join(', ')}`);
