@@ -239,16 +239,21 @@ async function runOnce({ batch = config.verify.batch, head = defaultHead, upload
         runId = (await db.run('INSERT INTO media_verify_runs (started_at) VALUES (?) RETURNING id', [summary.started_at])).lastInsertRowid;
         const n = Math.max(1, Number(batch) || 1);
         const auditRoom = await legacyAudit.remaining();
-        const objects = await db.all(`SELECT o.* FROM media_objects o LEFT JOIN media_verifications v ON v.object_id = o.id
-                                WHERE o.lifecycle_status = 'ready'
-                                  AND NOT ${virtualSql('o')}
-                                ORDER BY CASE WHEN EXISTS (SELECT 1 FROM media_locations l
+        // Up to half a run goes to copies whose one-time read still fits in today's room, each at most once a day; the rest is
+        // the ordinary turn (never looked at first, then the longest ago). A look moves an object to the end of both, so one
+        // that cannot be settled never keeps the others waiting.
+        const PICK = `SELECT o.* FROM media_objects o LEFT JOIN media_verifications v ON v.object_id = o.id
+                                WHERE o.lifecycle_status = 'ready' AND NOT ${virtualSql('o')}`;
+        const dayAgo = new Date(Date.now() - 86400000).toISOString();
+        const audits = auditRoom > 0 && n > 1 ? await db.all(`${PICK} AND (v.verified_at IS NULL OR v.verified_at < ?)
+                                  AND EXISTS (SELECT 1 FROM media_locations l
                                     WHERE l.object_id = o.id AND l.provider IN ('b2', 'r2') AND l.provider_checksum IS NULL
                                       AND COALESCE(l.size_bytes, o.size_bytes) > 0
-                                      AND COALESCE(l.size_bytes, o.size_bytes) <= ?) THEN 0 ELSE 1 END,
-                                    (SELECT MIN(l.created_at) FROM media_locations l WHERE l.object_id = o.id
-                                        AND l.provider IN ('b2', 'r2') AND l.provider_checksum IS NULL),
-                                    (v.verified_at IS NOT NULL), v.verified_at, o.id LIMIT ?`, [auditRoom, n]);
+                                      AND COALESCE(l.size_bytes, o.size_bytes) <= ?)
+                                ORDER BY (v.verified_at IS NOT NULL), v.verified_at, o.id LIMIT ?`, [dayAgo, auditRoom, Math.floor(n / 2)]) : [];
+        const picked = new Set(audits.map((o) => o.id));
+        const turn = await db.all(`${PICK} ORDER BY (v.verified_at IS NOT NULL), v.verified_at, o.id LIMIT ?`, [n]);
+        const objects = [...audits, ...turn.filter((o) => !picked.has(o.id))].slice(0, n);
         const budget = { left: Math.max(0, Number(maxReuploads) || 0) };
         for (const obj of objects) {
             let res;

@@ -194,6 +194,26 @@ const path = require('path');
     const deferred = await job.verifyObject(unknown, { ...opts, head: async () => ({ size: bytes.length, etag: 'new' }), read });
     assert.strictEqual(deferred.locations[0].unverifiable, true);
     assert.strictEqual(reads, 4);
+
+    // Old copies that can never be settled (every read of them fails) take turns with everything else: within five runs of two,
+    // each of three such copies and two ordinary objects has had its look.
+    await db.run('DELETE FROM media_legacy_audit_days');
+    await db.run("UPDATE media_objects SET lifecycle_status = 'deleted'");
+    const waiting = [];
+    for (const k of ['a', 'b', 'c']) waiting.push((await create('r2', `legacy/stuck-${k}`)).id);
+    for (const k of ['a', 'b']) {
+        const o = await create('r2', `new/${k}`);
+        await db.run('UPDATE media_locations SET provider_checksum = ? WHERE object_id = ?', [Buffer.from(sum, 'hex').toString('base64'), o.id]);
+        waiting.push(o.id);
+    }
+    const looked = new Set();
+    for (let i = 0; i < 5; i++) {
+        const run = await job.runOnce({ batch: 2, head, read: async () => null, upload: async () => undefined });
+        assert.ok(run.objects.length === 2 && !run.error, run.error);
+        run.objects.forEach((o) => looked.add(o.object_id));
+    }
+    assert.deepStrictEqual([...looked].sort(), [...waiting].sort(), 'no copy keeps the others waiting');
+
     s3.close(); s3.closeAllConnections();
     console.log('legacy-location-audit: store HEAD, one bounded full read, revision and bucket bound, daily cap');
     process.exit(0);
