@@ -158,6 +158,9 @@ async function main() {
         app.use('/o', objects.publicRouter);
         // A clip download's remux (public/routes.js) names its own reads; the value itself is that module's to check.
         require('../server/public/routes').isRemuxRead = req => req.headers['x-ov-remux'] === 'running-remux';
+        // Every HLS read is handed to that module's watch, which stops a remux whose read here is not answered whole.
+        const watched = [];
+        require('../server/public/routes').watchRemuxRead = (req, res) => watched.push([req.headers['x-ov-remux'] || null, !!res]);
         const media = await listen(app);
         servers.push(media.server);
 
@@ -263,6 +266,8 @@ async function main() {
         assert.equal(failedOver.body, opening.toString('ascii'), 'the next copy, whole');
         const packedRemux = await get(media.url + '/o/b2/source/000001.m4s', null, remux);
         assert.equal(packedRemux.body, chunk.subarray(6, 15).toString('ascii'), 'a packed B2 slice, read by the remux');
+        assert.deepEqual(watched.filter(([value]) => value === 'running-remux'), Array(5).fill(['running-remux', true]),
+            "each of the remux's five reads is watched");
         const downloads = heldBy();
         assert.deepEqual(Object.keys(downloads), ['download'], `remux reads of B2 are counted as downloads only: ${JSON.stringify(downloads)}`);
         // Six reads: b2-init twice whole, b2-cut alone, b2-cut then the whole copy, the slice. The cut ones count what

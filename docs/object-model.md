@@ -514,7 +514,9 @@ remuxed by ffmpeg (stream copy, fragmented MP4) as it is sent, two at once at mo
 remux that fails before its first bytes is a 502; one that fails after them (a segment it could not read, which ffmpeg
 would otherwise skip, or a remux stopped as stuck) cuts the connection, so the browser shows the download as failed.
 A segment answer that breaks off part way counts as unread; the remux's own reads (an `X-OV-Remux` value good only
-while it runs) get a B2 copy through Media, whole and checked like an R2 one, never a redirect.
+while it runs) get a B2 copy through Media, whole and checked like an R2 one, never a redirect. Media's HLS routes
+watch their answers to those reads: one that is a 4xx/5xx or does not end whole stops the remux, since ffmpeg says
+nothing of a reset connection.
 Private items need the usual owner credentials or a signed URL (Live's `GET /api/vods/:id/download-url` hands one out).
 OpenVibe.Video's Download menu links here.
 

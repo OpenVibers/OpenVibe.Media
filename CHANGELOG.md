@@ -176,7 +176,9 @@
   breaks off part way counts as unread too: ffmpeg says only "Stream ends prematurely" of it, and nothing at all when
   the connection is reset, so the remux's own reads of a B2 copy now come through Media whole and checked (failing
   over to the next copy, or a 404 the remux stops on) instead of a redirect. Players keep the redirect. What those
-  reads take from B2 counts against its daily cap as clip downloads (`download`), not as playback.
+  reads take from B2 counts against its daily cap as clip downloads (`download`), not as playback. Media also watches
+  its own answers to the remux's reads: one that is an error or does not end whole (a file that failed while it was
+  sent, a reset connection) stops the remux, whatever ffmpeg says of it.
 - **A review queue for Network's review inbox (2026-12-22).** Images held by the unsafe-image review had no list a
   person could read, so Network's review inbox could not show them beside the publications. `GET
   /api/v1/review-queue` answers the pending and hidden images, oldest first, to staff holding

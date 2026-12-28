@@ -1120,6 +1120,8 @@ async function hlsObject(req, res, next) {
 }
 
 const hlsRoute = (fn) => async (req, res, next) => {
+    // A clip download's own remux stops when one of its reads here is not answered whole (public/routes.js).
+    require('../public/routes').watchRemuxRead(req, res);
     try {
         const h = await hlsObject(req, res, next);
         if (h) await fn(req, res, h);

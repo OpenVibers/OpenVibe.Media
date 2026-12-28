@@ -148,12 +148,33 @@ const REMUX_SKIPPED = /Failed to open segment|failed too many times, skipping|St
 // The X-OV-Remux header each running remux sends on its own reads (ffmpeg -headers), a random value per remux. A
 // segment it reads from a cloud copy is then fetched whole and checked by Media (objects/routes.js sendSegmentRow)
 // instead of redirected: a copy reset in the middle of its answer is read by ffmpeg as a short segment without a word.
-const _remuxReads = new Set();
+// Each value maps to its remux's stop(why).
+const _remuxReads = new Map();
+
+const remuxOf = (req) => {
+    const value = req && req.headers ? req.headers['x-ov-remux'] : null;
+    return typeof value === 'string' ? _remuxReads.get(value) || null : null;
+};
 
 /** Whether this request is one of a running download remux's own reads (its X-OV-Remux value). */
 function isRemuxRead(req) {
-    const value = req && req.headers ? req.headers['x-ov-remux'] : null;
-    return typeof value === 'string' && _remuxReads.has(value);
+    return !!remuxOf(req);
+}
+
+/**
+ * Called by Media's HLS routes (objects/routes.js hlsRoute) on every request: when it is a running download remux's
+ * own read and Media's answer to it fails (4xx/5xx) or ends before it is whole (a file that failed while it was sent,
+ * a reset connection), that remux stops and its download is cut. ffmpeg says nothing of a reset answer and only a
+ * warning of the others, and goes on with the next segment either way.
+ */
+function watchRemuxRead(req, res) {
+    const stop = remuxOf(req);
+    if (!stop) return;
+    res.once('close', () => {
+        const what = String(req.originalUrl || req.url || '').split('?')[0].slice(0, 120);
+        if (res.statusCode >= 400) stop(`its read of ${what} answered ${res.statusCode}`);
+        else if (!res.writableFinished) stop(`its read of ${what} broke off`);
+    });
 }
 
 /** The file name ?name asks for: no control, quote or path characters, at most 150 characters. '' when none. */
@@ -190,7 +211,6 @@ function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly 
     const src = `http://127.0.0.1:${config.port}/o/${encodeURIComponent(record.object_id)}/source/index.m3u8${query}`;
     _remuxing++;
     const readToken = require('crypto').randomBytes(16).toString('hex');
-    _remuxReads.add(readToken);
     let released = false;
     const release = () => { if (!released) { released = true; _remuxing--; _remuxReads.delete(readToken); } };
     // 'warning', not 'error': ffmpeg's HLS reader skips a segment it cannot open with only a warning and exits 0.
@@ -200,15 +220,19 @@ function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly 
     let started = false;
     let lastErr = '';
     let broken = false;
+    const stop = (why) => {
+        if (broken || released) return;
+        broken = true;
+        lastErr = why.slice(0, 200);
+        try { ff.kill('SIGKILL'); } catch { /* */ }
+    };
+    _remuxReads.set(readToken, stop);
     const timer = setTimeout(() => { try { ff.kill('SIGKILL'); } catch { /* */ } }, REMUX_KILL_MS);
     ff.stderr.on('data', (d) => {
         const text = String(d);
+        if (broken) return;   // the reason it was stopped stays the one logged
         lastErr = text.trim().split('\n').pop().slice(0, 200) || lastErr;
-        if (!broken && REMUX_SKIPPED.test(text)) {
-            broken = true;
-            lastErr = text.trim().split('\n').find((l) => REMUX_SKIPPED.test(l)).slice(0, 200);
-            try { ff.kill('SIGKILL'); } catch { /* */ }
-        }
+        if (REMUX_SKIPPED.test(text)) stop(text.trim().split('\n').find((l) => REMUX_SKIPPED.test(l)));
     });
     ff.stdout.on('data', (chunk) => {
         if (broken) return;
@@ -968,4 +992,5 @@ router.get('/p/:slug/screenshot', async (req, res) => {
 module.exports = router;
 module.exports.streamFileWithRange = streamFileWithRange;
 module.exports.isRemuxRead = isRemuxRead;
+module.exports.watchRemuxRead = watchRemuxRead;
 module.exports.recordVisibility = recordVisibility;
