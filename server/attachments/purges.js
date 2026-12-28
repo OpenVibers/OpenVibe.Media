@@ -32,10 +32,12 @@ const RETRY_MAX_MS = 6 * 3600 * 1000;
 // Longer than any response of a file of at most 300 MB that was already running when the attachment went.
 const SETTLE_MS = 3600 * 1000;
 
+// Written again by a delete tried again (one that failed after it was written down): the hour then counts from this
+// try, when the folder really goes, and the purge is due at once.
 async function remember(ids, nowMs = Date.now()) {
     if (!ids.length || !configured()) return;
     await db.run(`INSERT INTO media_attachment_purges (attachment_id, created_ms, next_ms) VALUES ${ids.map(() => '(?, ?, ?)').join(', ')}
-        ON CONFLICT (attachment_id) DO NOTHING`, ids.flatMap((id) => [id, nowMs, nowMs]));
+        ON CONFLICT (attachment_id) DO UPDATE SET created_ms = EXCLUDED.created_ms, next_ms = EXCLUDED.next_ms`, ids.flatMap((id) => [id, nowMs, nowMs]));
 }
 
 /** Purge the ids' prefixes at Cloudflare; throws on anything but a confirmed success. */

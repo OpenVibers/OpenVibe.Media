@@ -112,6 +112,28 @@ const { ids } = require('openvibe-contracts');
         assert.deepStrictEqual(sent.pop(), { prefixes: [prefix(c)] });
         await settle([c]);
 
+        // A delete that failed after the id was written down, tried again 50 minutes later: the hour before the id is
+        // crossed off counts from when the folder really went, not from the first try.
+        const g = await upload();
+        const run = db.run;
+        let failOnce = true;
+        db.run = async (sql, params) => {
+            if (failOnce && /^DELETE FROM media_attachment_keeps/.test(sql)) { failOnce = false; throw new Error('the database is busy'); }
+            return run.call(db, sql, params);
+        };
+        assert.strictEqual((await del(g)).status, 500, 'the first delete fails after the id was written down');
+        db.run = run;
+        assert.ok(await db.get('SELECT id FROM media_attachments WHERE id = ?', [g]), 'the attachment is still there');
+        await db.run('UPDATE media_attachment_purges SET created_ms = created_ms - ?, next_ms = next_ms - ? WHERE attachment_id = ?',
+            [50 * 60 * 1000, 50 * 60 * 1000, g]);
+        assert.strictEqual((await del(g)).status, 204, 'tried again 50 minutes on');
+        await lastSend;
+        assert.deepStrictEqual(sent.pop(), { prefixes: [prefix(g)] });
+        assert.deepStrictEqual(await purges.sweepPurges({ now: () => Date.now() + 15 * 60 * 1000 }), { sent: 0, failed: 0, expired: 0 },
+            'a quarter of an hour after the folder went it is not crossed off: a response still running can be stored again');
+        assert.deepStrictEqual((await waiting()).map((r) => r.attachment_id), [g], 'still waiting for its purge an hour after it went');
+        await settle([g]);
+
         // Expired: the hourly sweep purges what it removes.
         const d = await upload();
         await db.run('UPDATE media_attachments SET expires_at = ? WHERE id = ?', [new Date(Date.now() - 1000).toISOString(), d]);
