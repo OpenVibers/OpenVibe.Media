@@ -177,7 +177,7 @@ function r2Policy(settings = getSettings()) {
     return {
         thresholds: t,
         promote: `a local or B2 VOD that is not recording and not private, with view_count >= r2MinViews (${settings.r2MinViews}) or public and read from B2, and last accessed within r2RecentAccessDays (${settings.r2RecentAccessDays} days); at most r2MaxPerSweep (${settings.r2MaxPerSweep}) per sweep`,
-        demote: `an R2 VOD not accessed for r2MaxIdleDays (${settings.r2MaxIdleDays} days), or never, or private; at most ${R2_DEMOTE_PER_SWEEP} per sweep; the B2 canonical copy is checked (or copied back) first, and a held VOD is never moved`,
+        demote: `an R2 VOD not accessed for r2MaxIdleDays (${settings.r2MaxIdleDays} days), or never, or private; at most ${R2_DEMOTE_PER_SWEEP} per sweep, least recently tried first; the B2 canonical copy is checked (or copied back) first, and a held VOD is never moved`,
         demote_per_sweep: R2_DEMOTE_PER_SWEEP,
     };
 }
@@ -378,14 +378,16 @@ function checkedR2Upload(upload, head, sha256, size) {
 /** The receipts recorded for a VOD's B2 and R2 copies at `key`, or nulls: b2 (B2's SHA-256), r2 (R2's store
  *  checksum) and r2Sha (the whole-file SHA-256 recorded with the R2 receipt: the bytes that receipt covers). A copy from
  *  before receipts that was read once (objects/legacy-audit.js) has no receipt, its store names none: b2Read / r2Read
- *  are what that read found, { sha, etag }, good for the revision it read. */
+ *  are what that read found, { sha, etag }, good for the revision it read. b2Corrupt / r2Corrupt: that copy was found not to
+ *  hold the recorded content (by that read, or by a check of the store's own checksum or size). */
 async function tierReceipts(vodId, key) {
-    const rows = await db.all(`SELECT provider, provider_checksum, provider_etag, checksum FROM media_locations WHERE object_id =
+    const rows = await db.all(`SELECT provider, provider_checksum, provider_etag, checksum, state FROM media_locations WHERE object_id =
         (SELECT object_id FROM vods WHERE id = ?) AND provider IN ('b2', 'r2') AND key = ?`, [vodId, key]);
     const row = (p) => rows.find((r) => r.provider === p) || {};
     const receipt = (p) => (row(p).provider_etag ? null : row(p).provider_checksum || null);
     const readOnce = (p) => (row(p).provider_etag && row(p).provider_checksum ? { sha: row(p).provider_checksum.toLowerCase(), etag: row(p).provider_etag } : null);
-    return { b2: receipt('b2'), r2: receipt('r2'), r2Sha: receipt('r2') ? row('r2').checksum || null : null, b2Read: readOnce('b2'), r2Read: readOnce('r2') };
+    const corrupt = (p) => row(p).state === 'corrupt' || !!(readOnce(p) && row(p).checksum && readOnce(p).sha !== row(p).checksum.toLowerCase());
+    return { b2Corrupt: corrupt('b2'), r2Corrupt: corrupt('r2'), b2: receipt('b2'), r2: receipt('r2'), r2Sha: receipt('r2') ? row('r2').checksum || null : null, b2Read: readOnce('b2'), r2Read: readOnce('r2') };
 }
 
 /**
@@ -399,7 +401,11 @@ async function tierReceipts(vodId, key) {
  */
 function r2MatchesB2(r2Head, b2Head, recorded = {}) {
     if (!r2Head || !b2Head) return false;
+    if (recorded.b2Corrupt || recorded.r2Corrupt) return false;   // a damaged copy stands for nothing, whatever its size
     if ((recorded.b2 && !b2Head.metadataSha256) || (recorded.r2 && !r2Head.checksumSha256)) return false;
+    // An R2 receipt recorded since (a promotion from a B2 copy stored before receipts) must still be what R2 shows:
+    // other bytes of the same size there are newer than B2's, and the size check alone would let a demotion drop them.
+    if (!b2Head.metadataSha256 && recorded.r2 && r2Head.checksumSha256 !== recorded.r2) return false;
     if ((recorded.b2Read && b2Head.etag !== recorded.b2Read.etag) || (recorded.r2Read && r2Head.etag !== recorded.r2Read.etag)) return false;
     if (recorded.b2Read || recorded.r2Read) {
         const whole = /^[A-Za-z0-9+/]{43}=$/.test(r2Head.checksumSha256 || '') ? Buffer.from(r2Head.checksumSha256, 'base64').toString('hex') : null;
@@ -856,6 +862,7 @@ async function _rebuildFirst(vod, { waitForIdle = false, remux = true } = {}) {
     const again = await db.get('SELECT * FROM vods WHERE id = ?', [vod.id]);
     if (!again || !again.file_path) return { refused: { ok: false, error: 'VOD not found' } };
     if (again.is_recording) return { refused: { ok: false, error: 'VOD is currently recording' } };
+    if (awaitingMerge(again)) return { refused: { ok: false, error: AWAITING_MERGE } };
     if (await _held(again)) return { refused: { ok: false, held: true, error: 'VOD is under a retention hold' } };
     return { vod: again, rebuilt: true };
 }
@@ -864,6 +871,7 @@ async function _moveToCold(vodId, { layout = true, waitForIdle = false, remux = 
     let vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
     if (!vod || !vod.file_path) return { ok: false, error: 'VOD not found' };
     if (vod.is_recording) return { ok: false, error: 'VOD is currently recording' };
+    if (awaitingMerge(vod)) return { ok: false, error: AWAITING_MERGE };
     if (await _held(vod)) return { ok: false, held: true, error: 'VOD is under a retention hold' };
     if (!providerConfigured('b2')) return { ok: false, error: 'B2 not configured' };
     const reads = require('../placement/b2-reads');
@@ -1063,6 +1071,7 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
     let vod = await db.get('SELECT * FROM vods WHERE id = ?', [vodId]);
     if (!vod || !vod.file_path) return { ok: false, error: 'VOD not found' };
     if (vod.is_recording) return { ok: false, error: 'VOD is currently recording' };
+    if (awaitingMerge(vod)) return { ok: false, error: AWAITING_MERGE };
     if (await _held(vod)) return { ok: false, held: true, error: 'VOD is under a retention hold' };
     if (!providerAvailable('r2')) return { ok: false, error: 'R2 not available' };
     if (!providerConfigured('b2')) return { ok: false, error: 'B2 not configured' };
@@ -1100,6 +1109,9 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
         // clearing the receipt (which would let a later demotion take B2 for a pre-receipt copy) could lose data.
         if (!b2Sha && recorded.b2 && !b2Written) {
             return { ok: false, error: 'B2 copy names no SHA-256 for its recorded receipt; nothing was copied' };
+        }
+        if (recorded.b2Corrupt && !b2Written) {   // R2 may hold the only good copy: it is not written over from a damaged one
+            return { ok: false, error: 'B2 copy does not hold the recorded content; nothing was copied' };
         }
         if (recorded.b2Read && b2Head.etag !== recorded.b2Read.etag && !b2Written) {
             return { ok: false, error: 'B2 copy is another revision than the one that was checked; nothing was copied' };
@@ -1311,6 +1323,17 @@ const OFFLOADABLE_WHERE = `
     AND file_path IS NOT NULL
     AND COALESCE(health_status, 'ok') NOT IN ('missing_file', 'zero_byte')
     AND NOT (COALESCE(health_status, '') = 'needs_review' AND COALESCE(health_issues_json, '') LIKE '%"merge_failed"%')`;
+
+/**
+ * The same rule for a move asked for by id (an admin's move to B2, the R2 promotion, the health job's put-backs): a
+ * recording whose chunk segment did not merge keeps its file on this disk, beside its segments, until the vod.finalize
+ * retry merges them (or a person settles it). Both moves delete the local file once the copy is up.
+ */
+const AWAITING_MERGE = 'VOD waits for a segment merge retry';
+function awaitingMerge(vod) {
+    if (!vod || vod.health_status !== 'needs_review') return false;
+    try { const v = JSON.parse(vod.health_issues_json || '[]'); return Array.isArray(v) && v.includes('merge_failed'); } catch { return false; }
+}
 
 async function quarantineMissing(vodId, reason) {
     try {
@@ -1692,11 +1715,14 @@ async function runSweep() {
                 else if (!result.ok && !result.deferred) errors.push({ id: vod.id, error: result.error });
             }
 
-            // 3) R2 demotion for stale VODs, and at once for private ones: R2's price buys free downloads for everybody
+            // 3) R2 demotion for stale VODs, and at once for private ones: R2's price buys free downloads for everybody.
+            // Least recently tried first (every try is a media_tier_decisions row): a VOD whose demotion was refused or
+            // deferred goes to the back, so a few that cannot be demoted never keep the rest in R2.
             const stale = await db.all(`
                 SELECT id, last_accessed_at, visibility FROM vods
                 WHERE storage_provider = 'r2'
                   AND (last_accessed_at IS NULL OR last_accessed_at <= datetime('now', ?) OR visibility = 'private')
+                ORDER BY COALESCE((SELECT MAX(d.id) FROM media_tier_decisions d WHERE d.vod_id = vods.id AND d.action = 'demote'), 0) ASC, id ASC
                 LIMIT ${R2_DEMOTE_PER_SWEEP}
             `, [`-${settings.r2MaxIdleDays} days`]);
             for (const vod of stale) {

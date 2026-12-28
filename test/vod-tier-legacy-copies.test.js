@@ -194,6 +194,23 @@ const path = require('path');
         const res = await storage.promoteToR2(8, { trigger: 'admin', reason: 'test: another revision' });
         assert.strictEqual(res.ok, false, 'bytes nobody checked are not copied over'); assert.ok(!buckets['r2-bucket'].has(key));
     });
+    // damaged-b2-never-wins: the one read found that B2's old copy is not the recorded content. R2 holds the good one: it is neither
+    // written over by a promotion nor removed by a demotion, also when the sizes are the same.
+    await check('damaged-b2-never-wins', async () => {
+        const good = crypto.randomBytes(2500), bad = crypto.randomBytes(2500);
+        const damaged = async (id, provider) => {
+            const key = await addVod(id, provider, 2500);
+            buckets['b2-bucket'].set(key, { body: bad, checksum: false }); buckets['r2-bucket'].set(key, { body: good, checksum: false });
+            await readOnce(id, 'b2', bad);
+            await db.run(`UPDATE media_locations SET checksum = ?, state = 'corrupt' WHERE object_id = (SELECT object_id FROM vods WHERE id = ?) AND provider = 'b2'`, [sha(good).digest('hex'), id]);
+            return key;
+        };
+        const up = await damaged(9, 'b2'), promoted = await storage.promoteToR2(9, { trigger: 'admin', reason: 'test: damaged B2' });
+        assert.strictEqual(promoted.ok, false, JSON.stringify(promoted)); assert.ok(buckets['r2-bucket'].get(up).body.equals(good), 'the good copy is not written over');
+        const down = await damaged(10, 'r2'), demoted = await storage.demoteFromR2(10, { trigger: 'sweep', reason: 'test: idle' });
+        assert.strictEqual(demoted.ok, false, JSON.stringify(demoted)); assert.ok(buckets['r2-bucket'].get(down).body.equals(good), 'and it is not removed');
+        assert.strictEqual(await providerOf(10), 'r2');
+    });
 
     s3.close();
     globalThis.fetch = realFetch;

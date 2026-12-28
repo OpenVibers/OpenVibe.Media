@@ -195,8 +195,8 @@ const path = require('path');
 
     const remaining = await audit.remaining();
     // Reserved before each read: the grown copy, the three earlier reads, and the moving copy twice (its audit, and
-    // the check after the move whose read failed), the same-bucket and the racing copies.
-    assert.strictEqual(remaining, audit.LIMIT - bytes.length * 8);
+    // the check after the move whose read failed), the unnamed, the same-bucket and the racing copies.
+    assert.strictEqual(remaining, audit.LIMIT - bytes.length * 9);
     assert.strictEqual(await audit.reserve(remaining + 1), false, 'the daily 10 GB reservation cannot be exceeded');
     assert.strictEqual(await audit.reserve(remaining), true);
     assert.strictEqual(await audit.remaining(), 0);
