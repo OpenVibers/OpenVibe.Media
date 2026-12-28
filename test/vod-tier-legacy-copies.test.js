@@ -1,0 +1,173 @@
+'use strict';
+// VODs stored before upload receipts: no B2 copy carries SHA-256 metadata and no R2 copy has a receipt recorded. They
+// still move between the tiers by the size check from before receipts, and a receipt the stores give is recorded from
+// then on: a cold VOD with no local file is promoted (copied from B2), an R2 VOD is demoted, a missing B2 copy is
+// copied back before the R2 one goes, and a size that does not match keeps the R2 copy. The B2 store here is a plain
+// S3 endpoint (no Backblaze native API), so B2 writes go through S3 and reach nothing outside this process.
+// A fake S3 (B2 and R2 buckets) is spoken to by the real AWS SDK through the storage engine.
+const assert = require('assert');
+const crypto = require('crypto');
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
+const path = require('path');
+
+(async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-legacy-tier-'));
+    const dir = (n) => { const d = path.join(tmp, n); fs.mkdirSync(d, { recursive: true }); return d; };
+    // bucket → key → { body, checksum }: an R2 copy with checksum true answers its SHA-256 as R2 does; a copy from
+    // before receipts (and every B2 copy here) answers none.
+    const buckets = { 'b2-bucket': new Map(), 'r2-bucket': new Map() };
+    const calls = [];
+    function decodeAwsChunked(buf) {
+        const out = [];
+        let i = 0;
+        for (;;) {
+            const nl = buf.indexOf('\r\n', i);
+            const size = parseInt(buf.subarray(i, nl).toString().split(';')[0], 16);
+            if (!size) break;
+            out.push(buf.subarray(nl + 2, nl + 2 + size));
+            i = nl + 2 + size + 2;
+        }
+        return Buffer.concat(out);
+    }
+    const sha = (b) => crypto.createHash('sha256').update(b);
+    const s3 = http.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+            const u = new URL(req.url, 'http://x');
+            const [, bucket, ...rest] = decodeURIComponent(u.pathname).split('/');
+            const key = rest.join('/');
+            const store = buckets[bucket];
+            if (!store) { res.writeHead(404); return res.end(); }
+            if (!key && req.method === 'HEAD') { res.writeHead(200); return res.end(); }
+            calls.push(`${req.method} ${bucket}`);
+            const obj = store.get(key);
+            if (req.method === 'HEAD' || req.method === 'GET') {
+                if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
+                res.writeHead(200, { 'Content-Length': obj.body.length, ETag: '"e"', 'Content-Type': 'video/webm',
+                    ...(obj.checksum ? { 'x-amz-checksum-sha256': sha(obj.body).digest('base64') } : {}) });
+                return res.end(req.method === 'GET' ? obj.body : undefined);
+            }
+            if (req.method === 'PUT') {
+                let body = Buffer.concat(chunks);
+                if (req.headers['x-amz-decoded-content-length'] || /aws-chunked/.test(req.headers['content-encoding'] || '')) body = decodeAwsChunked(body);
+                const checksum = bucket === 'r2-bucket';
+                store.set(key, { body, checksum });
+                res.writeHead(200, { ETag: '"e"', ...(checksum ? { 'x-amz-checksum-sha256': sha(body).digest('base64') } : {}) });
+                return res.end();
+            }
+            if (req.method === 'DELETE') { store.delete(key); res.writeHead(204); return res.end(); }
+            res.writeHead(405); res.end();
+        });
+    });
+    await new Promise((r) => s3.listen(0, '127.0.0.1', r));
+    const endpoint = `http://127.0.0.1:${s3.address().port}`;
+    Object.assign(process.env, {
+        VOD_PATH: dir('vods'), CLIPS_PATH: dir('clips'), FILES_PATH: dir('files'),
+        THUMBNAILS_PATH: dir('thumbnails'), PASTES_PATH: dir('pastes'), OBJECTS_PATH: dir('objects'), ASSETS_PATH: dir('assets'),
+        MEDIA_B2_ENDPOINT: endpoint, MEDIA_B2_BUCKET: 'b2-bucket', MEDIA_B2_KEY_ID: 'k', MEDIA_B2_APP_KEY: 's', MEDIA_B2_REGION: 'us-west-004',
+        MEDIA_R2_ENDPOINT: endpoint, MEDIA_R2_BUCKET: 'r2-bucket', MEDIA_R2_ACCESS_KEY_ID: 'k', MEDIA_R2_SECRET_ACCESS_KEY: 's',
+    });
+    // Nothing may leave this process: a native B2 upload would call Backblaze's API.
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, ...args) => {
+        if (!String(url).startsWith('http://127.0.0.1')) throw new Error(`unexpected request to ${url}`);
+        return await realFetch(url, ...args);
+    };
+    const db = require('../server/db/database');
+    const model = require('../server/objects/model');
+    const storage = require('../server/vod/vod-storage');
+    await storage.tierConfig.init(storage.DEFAULTS);
+    await require('../server/objects/tier-policy').init();
+    await db.upsertApp({ app_id: 'live', api_key: 'live-key-legacy-tier' });
+
+    const addVod = async (id, provider, size) => {
+        const name = `vod-live-${id}-1726900000000.webm`;
+        const key = `vods/${name}`;
+        await db.run(`INSERT INTO vods (id, app_id, title, file_path, file_size, is_public, visibility, duration_seconds, storage_provider, storage_key, view_count, created_at) OVERRIDING SYSTEM VALUE
+                VALUES (?, 'live', 't', ?, ?, 1, 'public', 60, ?, ?, 0, datetime('now')) RETURNING id`,
+        [id, path.join(process.env.VOD_PATH, name), size, provider, key]);
+        await model.sync('vod', id);
+        return key;
+    };
+    const rows = async (id) => (await db.all(`SELECT provider, provider_checksum, checksum FROM media_locations
+            WHERE object_id = (SELECT object_id FROM vods WHERE id = ?) AND provider IN ('b2', 'r2') ORDER BY provider`, [id]))
+        .map((r) => [r.provider, r.provider_checksum, r.checksum]);
+    const providerOf = async (id) => (await db.get('SELECT storage_provider FROM vods WHERE id = ?', [id])).storage_provider;
+
+    const failed = [];
+    const check = async (name, fn) => {
+        try { await fn(); console.log(`ok ${name}`); } catch (err) { failed.push(name); console.error(`not ok ${name}:`, err.message); }
+    };
+
+    // legacy-b2-promotes: a cold VOD whose only copy is in B2, stored before receipts (no SHA-256 metadata), no local
+    // file. The promotion copies it to R2, checks R2's copy by size against B2's, and records the R2 receipt with the
+    // SHA-256 of the bytes it sent; B2 records none (its HEAD names none).
+    const body1 = crypto.randomBytes(4096);
+    await check('legacy-b2-promotes', async () => {
+        const key = await addVod(1, 'b2', body1.length);
+        buckets['b2-bucket'].set(key, { body: body1, checksum: false });
+        const res = await storage.promoteToR2(1, { trigger: 'admin', reason: 'test: a B2 copy from before receipts' });
+        assert.strictEqual(res.ok, true, JSON.stringify(res));
+        assert.strictEqual(await providerOf(1), 'r2', 'playback now comes from R2, not from B2');
+        assert.ok(buckets['r2-bucket'].get(key)?.body.equals(body1), 'R2 holds the B2 bytes');
+        assert.deepStrictEqual(await rows(1), [['b2', null, null], ['r2', sha(body1).digest('base64'), sha(body1).digest('hex')]],
+            'the R2 receipt is recorded with the bytes it covers from now on');
+    });
+
+    // legacy-b2-new-r2-demotes: the VOD promoted above (B2 still without SHA-256, R2 with a receipt) goes idle: B2 has
+    // nothing to compare with, so the size check decides, and the R2 copy is removed.
+    await check('legacy-b2-new-r2-demotes', async () => {
+        const key = 'vods/vod-live-1-1726900000000.webm';
+        assert.strictEqual(await providerOf(1), 'r2', 'promoted by the case above');
+        const res = await storage.demoteFromR2(1, { trigger: 'admin', reason: 'test: idle' });
+        assert.strictEqual(res.ok, true, JSON.stringify(res));
+        assert.ok(!buckets['r2-bucket'].has(key), 'the R2 copy is removed');
+        assert.ok(buckets['b2-bucket'].has(key), 'the B2 copy stays');
+        assert.strictEqual(await providerOf(1), 'b2');
+    });
+
+    // legacy-pair-demotes: an R2 VOD stored before receipts: neither copy names a SHA-256, neither row has a receipt,
+    // both have the same size. It is demoted as before receipts, not refused on every sweep.
+    await check('legacy-pair-demotes', async () => {
+        const body = crypto.randomBytes(3000);
+        const key = await addVod(2, 'r2', body.length);
+        buckets['b2-bucket'].set(key, { body, checksum: false });
+        buckets['r2-bucket'].set(key, { body, checksum: false });
+        const res = await storage.demoteFromR2(2, { trigger: 'sweep', reason: 'test: idle' });
+        assert.strictEqual(res.ok, true, JSON.stringify(res));
+        assert.ok(!buckets['r2-bucket'].has(key));
+        assert.strictEqual(await providerOf(2), 'b2');
+    });
+
+    // legacy-size-mismatch-keeps-r2: before receipts, too, a B2 copy of another size does not stand for the R2 copy.
+    await check('legacy-size-mismatch-keeps-r2', async () => {
+        const key = await addVod(3, 'r2', 3000);
+        buckets['b2-bucket'].set(key, { body: crypto.randomBytes(2999), checksum: false });
+        buckets['r2-bucket'].set(key, { body: crypto.randomBytes(3000), checksum: false });
+        const res = await storage.demoteFromR2(3, { trigger: 'sweep', reason: 'test: idle' });
+        assert.strictEqual(res.ok, false, JSON.stringify(res));
+        assert.ok(buckets['r2-bucket'].has(key), 'the R2 copy stays');
+        assert.strictEqual(await providerOf(3), 'r2');
+    });
+
+    // missing-b2-copied-back: an R2 VOD whose B2 copy is gone: the R2 bytes are copied back to B2 first, then the R2
+    // copy goes (as before receipts), through S3 for a B2 store that is not Backblaze's.
+    await check('missing-b2-copied-back', async () => {
+        const body = crypto.randomBytes(2500);
+        const key = await addVod(4, 'r2', body.length);
+        buckets['r2-bucket'].set(key, { body, checksum: true });
+        const res = await storage.demoteFromR2(4, { trigger: 'sweep', reason: 'test: idle' });
+        assert.strictEqual(res.ok, true, JSON.stringify(res));
+        assert.ok(buckets['b2-bucket'].get(key)?.body.equals(body), 'B2 holds the R2 bytes');
+        assert.ok(!buckets['r2-bucket'].has(key));
+        assert.strictEqual(await providerOf(4), 'b2');
+    });
+
+    s3.close();
+    globalThis.fetch = realFetch;
+    assert.deepStrictEqual(failed, [], `failed: ${failed.join(', ')}`);
+    console.log('vod-tier-legacy-copies: copies stored before receipts are promoted and demoted by size; receipts are recorded from then on');
+})().catch((err) => { console.error(err); process.exitCode = 1; });

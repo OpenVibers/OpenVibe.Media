@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Sign-out everywhere ends every older session token here (2026-12-27, audit).** After Network moves a person's
+  cutoff (`network.user.token_valid_after`), a session token issued before it is refused on every path that reads a
+  Network user JWT: frames, transcripts, audio events, timelines and clips (`timelines/access.authenticate`), the
+  view-count reader (`auth.viewerOf`, `viewerSubject`) and the attachment routes, as the site sign-in, share viewers
+  and delegated tokens already were. Tokens issued after the cutoff keep working.
+- **Admin storage lists show real figures (2026-12-27, audit).** `GET /api/v1/:app/admin/storage/vods` answers its
+  list and per-user summary (largest first) again instead of 500, and `GET /api/v1/:app/admin/storage/tiers` counts
+  the items and bytes in B2 and R2, for the app and service-wide (VODs and clips), instead of 0.
 - **Clips cut in recording time before the cap are capped once (2026-12-25, audit).** Before #890 a clip cut with
   `recording_time=1` over a private multi-part recording was saved public. At the first boot of this release, every
   clip in recording time that is more visible than its recording (its first part, the recording's own object and every
@@ -43,6 +51,30 @@
   `.search` now say "The frame is still being built; try again shortly" instead of "Frame data is unavailable". The
   owner is checked again first, so access withdrawn during the build still answers "Broadcast not found". Failed work
   keeps its old message. The tools do not ask for pending answers yet, so nothing changes in production.
+- **A thumbnail job checks the stored bytes, and remembers when it gives up (2026-12-24).** The too-small check for a
+  B2 or R2 copy now uses the store's HEAD of the copy it chose, not the size the row recorded. That size was missing on
+  some rows (a 526-byte copy went to ffmpeg every few hours) and out of date on others (a replaced full copy was rated
+  empty). The recorded size is used only when the HEAD fails or gives no length. After three failed draws from the same
+  bytes, the item saves their fingerprint in `thumbnail_gave_up` (migration `0060`). Before, only the week's failed
+  jobs were counted, so after a week or a prune the same file was tried again. Now a later ask, a restart or the
+  backfill makes no job for it, and a replaced file is tried again. A failed HEAD is never saved as given up. Only draws
+  in which ffmpeg read the bytes and found no frame count toward it: a draw the store did not answer (a 5xx, a timeout),
+  one that met another draw of the item, or one where ffmpeg did not start still counts for the week, as before, but is
+  never saved (three such draws during a B2 outage had kept a healthy file from ever getting a picture).
+- **The offload mode and the waiting uploads on `/me/ops` (2026-12-24, plan card 75).** Next to "VODs eligible to
+  offload", two cards show how the VOD sweep offloads (Usual, Draining, Draining with the disk critical, Paused while
+  B2 does not answer, Off) and how many uploads its last pass left waiting. Under Tiering they are split into uploads
+  waiting after a failed upload and uploads waiting to be rebuilt for seeking first. The sweep's result now keeps that
+  second count (`skippedWaiting`). It was only logged before. Before the first pass, while paused, after a pass that failed, or for a
+  count a pass did not record, the page says "not known", never 0. When a pass left one count out, the total is "not
+  known" too (`partial`, `missing` in the JSON) and the page names the missing count, never the sum of the ones it has. The JSON is `tiering.offload` in `/api/v2/me/ops` and
+  `/api/v1/:app/admin/storage/ops`. Nothing changes what the sweep does.
+- **A new video is queued for enrichment straight away (2026-12-24, off).** With `MEDIA_ENRICH_ON_READY=1` a
+  recording that finalizes, a clip that is cut and a video upload that completes have their seek sprite queued at
+  once, in the live or new lane, instead of waiting for the timed run. It uses the backfill's rules and its one key per
+  object, so the timed run never queues it again. At most `MEDIA_ENRICH_BACKFILL_BATCH` (4) of these are queued or
+  running; past that the timed run takes the object. No frames are drawn from an object under review (pending, hidden
+  or quarantined), on either path, and a job whose object went under review after it was queued ends skipped.
 - **No black card when the video has a picture (2026-12-24, the owner: clip 604 on openvibe.live/clips was pure
   black, while 16.6–18.4 s of it showed the scene).** When the frame the picture job picks is nearly black (mean under
   about 2 %), it now tries 16 moments spread over the item's whole length (a virtual clip's own window in its VOD) and

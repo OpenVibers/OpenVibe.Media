@@ -45,6 +45,7 @@ const https = require('https');
         'server/vod/recorder.js': 'a GET on an app-supplied MPEG-TS source: checkMpegtsUrl admits only the literal host:port pairs in MEDIA_MPEGTS_PULL_ALLOW (default: Live\'s relay ports on this host), no redirects; tested below',
         'server/drill.js': 'restore drill: only this server itself',
         'server/me/client.js': 'browser script, same-origin',
+        'server/me/ops-names.js': 'Network public URL (OV_NETWORK_URL, operator config), fixed path /api/v1/projects?all=1 with the signed-in person\'s own token, no redirects; pinned below',
     };
     {
         const found = new Set();
@@ -76,6 +77,14 @@ const https = require('https');
             assert.strictEqual(calls.length, 1, 'server/public/pages.js must keep exactly the one same-origin browser frames fetch');
             assert.ok(pagesSrc.includes('fetch(framesUrl,'), 'the one fetch is the watch script framesUrl call');
             assert.ok(pagesSrc.includes('data-ovv-frames-url="/v1/timelines/'), 'the frames URL is the same-origin path the server prints');
+        }
+        // ops-names.js: the one fetch reads the same person's project list from the configured
+        // Network URL on a fixed path and refuses redirects; nothing in a request picks the address.
+        {
+            const src = fs.readFileSync(path.join(ROOT, 'server/me/ops-names.js'), 'utf8');
+            assert.strictEqual((src.match(/\bfetch\(/g) || []).length, 1, 'server/me/ops-names.js keeps exactly one outbound call');
+            assert.ok(src.includes("String(config.network.url || '')") && src.includes("fetch(base + '/api/v1/projects?all=1',") && src.includes("redirect: 'error'"),
+                'the ops-names call is the configured Network URL, a fixed path, no redirects');
         }
         // The schema and db.upsertApp retain the legacy columns, but no server code uses them
         // as an outbound destination.

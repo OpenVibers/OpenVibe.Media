@@ -74,7 +74,7 @@ async function sourceOf(appId, kind, row) {
     const virtual = kind === 'clip' && !row.file_path && row.vod_id != null;
     const recording = virtual ? await db.getVodById(row.vod_id, appId) : (kind === 'vod' ? row : null);
     if (virtual && !recording) return null;
-    const source = await vodStorage.resolveMediaSource(virtual ? recording : row);
+    const source = await vodStorage.resolveMediaSource(virtual ? recording : row, { deferResting: true });
     if (!source) return null;
     return {
         input: source.value,

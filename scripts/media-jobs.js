@@ -10,6 +10,8 @@
  *   node scripts/media-jobs.js show <job id> [--json]
  *   node scripts/media-jobs.js scan [--app live] [--apply] [--json]
  *        the size-invariant validator; a dry run unless --apply (which records violations and proposals)
+ *   node scripts/media-jobs.js oversize [--app live] [--apply] [--json]
+ *        objects in demand but over promoteMaxSizeMb: proposes their split/remux; a dry run unless --apply
  *   node scripts/media-jobs.js approve <job id>... [--by <who>]       proposed -> queued
  *   node scripts/media-jobs.js cancel <job id>... [--by <who>] [--reason <text>]
  *   (the database is the service's: DATABASE_URL, from its env file)
@@ -33,7 +35,7 @@ const path = require('path');
 
     function usage(msg) {
         if (msg) console.error(msg);
-        console.error('usage: media-jobs.js list|show|scan|approve|cancel … (see the header of this file)');
+        console.error('usage: media-jobs.js list|show|scan|oversize|approve|cancel … (see the header of this file)');
         process.exit(2);
     }
 
@@ -66,6 +68,21 @@ const path = require('path');
                     console.log(`${a}: ${r.violations} public object(s) over ${(r.thresholds.maxBytes / 1048576).toFixed(0)} MB; ${r.dry_run ? 'would propose' : 'proposed'} ${r.proposed}, already proposed ${r.already_proposed}, ${r.dry_run ? 'would withdraw' : 'withdrawn'} ${r.withdrawn} ${JSON.stringify(r.by_type)}`);
                 }
                 if (!has('apply')) console.log('(dry run: nothing recorded; --apply records the violations and the proposals)');
+            }
+        } else if (cmd === 'oversize') {
+            await require('../server/objects/tier-policy').init();
+            await require('../server/placement/storage-policy').init();
+            await require('../server/placement/cost-tiers').init();
+            const oversize = require('../server/jobs/oversize-scan');
+            const apps = arg('app') ? [arg('app')] : (await db.all('SELECT DISTINCT app_id FROM media_objects ORDER BY app_id')).map(r => r.app_id);
+            const reports = {};
+            for (const a of apps) reports[a] = await oversize.scanTenant(a, { dryRun: !has('apply') });
+            if (has('json')) console.log(JSON.stringify(reports, null, 2));
+            else {
+                for (const [a, r] of Object.entries(reports)) {
+                    console.log(`${a}: ${r.candidates} object(s) in demand over ${(r.bound_bytes / 1048576).toFixed(0)} MB; ${r.dry_run ? 'would propose' : 'proposed'} ${r.proposed}, already proposed ${r.already_proposed}, other work on record ${r.has_work}, cannot split ${r.cannot_split}, ${r.dry_run ? 'would withdraw' : 'withdrawn'} ${r.withdrawn}${r.truncated ? ' (list cut: nothing withdrawn)' : ''} ${JSON.stringify(r.by_type)}`);
+                }
+                if (!has('apply')) console.log('(dry run: nothing recorded; --apply records the proposals)');
             }
         } else if (cmd === 'approve' || cmd === 'cancel') {
             if (!ids.length) usage(`${cmd}: name at least one job`);

@@ -28,8 +28,11 @@
  *                           Step 4 of the storage sweep (server/vod/vod-storage.js runSweep), which a restore
  *                           drill never starts (and this refuses under MEDIA_DRILL anyway)
  *   promote(id, ctx)        add a verified R2 copy: the canonical copy is hashed again (sha256 = content_hash),
- *                           uploaded (or copied from B2), and the R2 copy HEADed and read back (size and sha256)
- *                           before it is recorded present, which makes it the playback source
+ *                           uploaded (or copied from B2), and the R2 copy HEADed for its store-validated
+ *                           SHA-256 and size without downloading it again (a store that names no SHA-256: its
+ *                           size, and the copy read back to the sha256, as before receipts) before it is
+ *                           recorded present, which makes it the playback source; a copy that does not verify,
+ *                           or that a hold or delete overtook, is removed again (it was never recorded)
  *   demote(id, ctx)         remove the R2 copy, after the canonical copy is confirmed good (hashed again)
  *   candidates({ appId })   what the policy would promote now, and what would refuse it (database only)
  *   report({ appId })       the operator views' part (database only), with the objects over promoteMaxSizeMb
@@ -364,6 +367,8 @@ async function promote(objectId, ctx = {}) {
     const vs = vodStorage();
     if (!settings.active) return await log('dry_run', `gate off (active = false): would promote: ${why}${vs.providerAvailable('r2') ? '' : ' (R2 is not available now)'}`);
     if (!vs.providerAvailable('r2')) return await log('refused', `${why}; refused: R2 is not available`, { error: 'R2 not available' });
+    const reads = require('../placement/b2-reads');
+    if (canon?.provider === 'b2' && !await reads.room('move')) return { ok: false, outcome: 'refused', deferred: true, retry_at: new Date(reads.resetsAt()).toISOString() };
 
     await db.getDb().tx(async () => {
         await events().recordPlacement('media.replica.requested', obj.app_id, subjectOf(obj), {
@@ -376,14 +381,22 @@ async function promote(objectId, ctx = {}) {
     if (!check.ok) return await log('refused', `${why}; refused: ${check.why}`, { error: check.why });
     const key = r2KeyFor(obj, canon);
     const size = Number(obj.size_bytes);
+    let copied;
     try {
-        if (check.source.file) await vs.uploadFile('r2', key, check.source.file, obj.mime_type || 'application/octet-stream');
-        else await vs.copyBetweenProviders('b2', 'r2', key);
-        const head = await vs.headObject('r2', key);
-        if (!head || head.size !== size) throw new Error(`the R2 copy is ${head ? `${head.size} bytes` : 'missing'}, not ${size} bytes`);
-        const read = await vs.sha256Object('r2', key);
-        if (!read || read.sha256 !== obj.content_hash) throw new Error('the R2 copy read back does not match the sha256 on record');
+        copied = check.source.file ? await vs.uploadFile('r2', key, check.source.file, obj.mime_type || 'application/octet-stream')
+            : await vs.copyBetweenProviders('b2', 'r2', key);
+        if (!copied?.providerChecksum) {
+            // The store named no SHA-256 for the copy: its size and the bytes read back, as before receipts.
+            const head = await vs.headObject('r2', key);
+            if (!head || head.size !== size) throw new Error(`the R2 copy is ${head ? `${head.size} bytes` : 'missing'}, not ${size} bytes`);
+            const read = await vs.sha256Object('r2', key);
+            if (!read || read.sha256 !== obj.content_hash) throw new Error('the R2 copy read back does not match the sha256 on record');
+            copied = { size, sha256: read.sha256, providerChecksum: null };
+        }
+        if (copied.size !== size) throw new Error(`the R2 copy is ${copied.size} bytes, not ${size} bytes`);
+        if (copied.sha256 !== obj.content_hash) throw new Error('the R2 copy does not match the sha256 on record');
     } catch (err) {
+        if (require('../placement/b2-reads').isDeferred(err)) return { ok: false, outcome: 'refused', deferred: true, retry_at: err.retryAt };
         await vs.deleteObject('r2', key).catch(() => {});      // never leave an unrecorded or unverified copy behind
         return await log('failed', `${why}; the copy to R2 did not verify`, { error: err.message });
     }
@@ -401,7 +414,7 @@ async function promote(objectId, ctx = {}) {
         // A fresh row: its created_at is when the object entered R2 (the demotion's "in R2 at least that long").
         await db.run("DELETE FROM media_locations WHERE object_id = ? AND provider = 'r2'", [obj.id]);
         await model().upsertLocation(obj.id, { provider: 'r2', bucket: vs.bucketFor('r2'), key, storage_class: 'cache', state: 'present',
-            checksum: obj.content_hash, size_bytes: size, verified: true });
+            checksum: obj.content_hash, providerChecksum: copied.providerChecksum, size_bytes: size, verified: true });
         await model().setLocationState(canon.id, { state: 'present', size_bytes: size });
         await events().recordPlacement('media.replica.ready', obj.app_id, subjectOf(obj), {
             object_id: obj.id, app_id: obj.app_id || null, class: storagePolicy.classOf(obj), action: 'promote',
@@ -433,6 +446,8 @@ async function demote(objectId, ctx = {}) {
     if (!vs.providerConfigured('r2')) return await log('refused', `${why}; refused: R2 is not configured`, { error: 'R2 not configured' });
     if (!canon || canon.provider === 'r2') return await log('refused', `${why}; refused: no canonical copy besides R2 (the R2 copy is kept)`, { error: 'no canonical copy' });
 
+    const reads = require('../placement/b2-reads');
+    if (canon.provider === 'b2' && await reads.capRefused().catch(() => false)) return { ok: false, outcome: 'refused', deferred: true, retry_at: new Date(reads.resetsAt()).toISOString() };
     // The last good copy is never the one removed: the canonical copy must check out now. A dry run checks it too,
     // so it proposes (and projects the freed R2 cost of) only the demotions a live sweep could make.
     const check = await confirmCanonical(obj, canon);
@@ -894,7 +909,10 @@ async function runSweep({ trigger = 'sweep', now = Date.now() } = {}) {
         if (headroom.gate === 'on') out.headroom = { batch: headroom.batch, storage: headroom.storage, reasons: headroom.reasons };
         const promote_ = headroom.batch === 'defer' ? [] : picked.promote;
         out.candidates.promote = picked.promote.length;
-        if (headroom.batch === 'defer') out.deferred_promotions = picked.promote.length;
+        if (headroom.batch === 'defer') {
+            out.deferred_promotions = picked.promote.length;
+            require('../jobs/headroom').held('r2_promotion', picked.promote.map((c) => c.id));   // media_headroom_held_total
+        }
         for (const c of promote_) {
             const cls = c.class;
             if (!room('promote', cls) || closed.has(cls)) continue;

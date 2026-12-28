@@ -5,7 +5,8 @@
 // Gate off, the policy is exactly as before. A fake S3 (the B2 and R2 buckets) is spoken to by the real AWS SDK.
 // The answer is asked again before each move and promotion: a defer that comes while a pass uploads holds the rest, and
 // a pass chosen on 'offload' stops when the host no longer says it. The sweep's R2 promotions wait on defer, and so does
-// the rebuild for seeking before a move (heavy work, as while something records).
+// the rebuild for seeking before a move (heavy work, as while something records). Each VOD a defer holds back is on
+// /metrics once per defer run: media_headroom_held_total{work="vod_offload"|"vod_r2_promotion"}.
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -85,6 +86,14 @@ const host = (batch, storage, reasons = []) => async () => ({ code: batch === 'r
     await storage.tierConfig.init(storage.DEFAULTS);
     await require('../server/objects/tier-policy').init();
     await db.upsertApp({ app_id: 'live', api_key: 'live-key-offload-headroom' });
+    const registry = require('openvibe-shared/metrics').createRegistry();
+    require('../server/observability').domainMetrics(registry, { db, recorder: { activeCount: () => 0 }, events: { status: async () => ({ enabled: false }) } });
+    const heldN = async (work) => {
+        const series = `media_headroom_held_total{work="${work}"}`;
+        const line = (await registry.metricsAsync()).split('\n').find((l) => l.startsWith(`${series} `));
+        return line === undefined ? undefined : Number(line.slice(series.length + 1));
+    };
+    assert.deepStrictEqual([await heldN('vod_offload'), await heldN('vod_r2_promotion')], [0, 0], 'both series are there from the start');
 
     // ── 1. The plan (pure): gate off changes nothing; offload is sooner; defer waits, except under disk pressure ──
     const on = (batch, s) => ({ gate: 'on', batch, storage: s, reasons: [] });
@@ -120,7 +129,10 @@ const host = (batch, storage, reasons = []) => async () => ({ code: batch === 'r
     let s = await storage.runSweep();
     assert.deepStrictEqual([s.migrated, s.deferredOffloads, s.offloadMode, s.headroom.batch], [0, 1, 'wait', 'defer'], JSON.stringify(s));
     assert.ok(fs.existsSync(old.file) && (await where(2)) === 'local' && !b2.size, 'nothing uploaded while the host says defer');
-    console.log('✅ defer: the routine offload waits (deferredOffloads 1), nothing is uploaded');
+    assert.strictEqual(await heldN('vod_offload'), 1, 'the held offload is on /metrics');
+    s = await storage.runSweep();   // the same defer run: the same VOD is held again and counts once
+    assert.deepStrictEqual([s.deferredOffloads, await heldN('vod_offload')], [1, 1], JSON.stringify(s));
+    console.log('✅ defer: the routine offload waits (deferredOffloads 1), nothing is uploaded, held_total counts it once');
 
     // ── 3. Gate off: the policy as before (a day old moves; three hours old stays) ──
     config.jobs.headroomCmd = '';
@@ -156,6 +168,7 @@ const host = (batch, storage, reasons = []) => async () => ({ code: batch === 'r
     s = await storage.runSweep();
     assert.deepStrictEqual([s.migrated, s.deferredOffloads, s.offloadMode], [1, 1, 'wait'], JSON.stringify(s));
     assert.deepStrictEqual([await where(4), await where(5)].sort(), ['b2', 'local'], 'one moved before the defer, one waits');
+    assert.strictEqual(await heldN('vod_offload'), 2, 'the offload held in the middle of a pass is counted too');
     headroom._setRunner(host('run', 'keep'));
     s = await storage.runSweep();
     assert.deepStrictEqual([s.migrated, s.offloadMode, await where(4), await where(5)], [1, null, 'b2', 'b2'], JSON.stringify(s));
@@ -178,12 +191,17 @@ const host = (batch, storage, reasons = []) => async () => ({ code: batch === 'r
     s = await storage.runSweep();
     assert.deepStrictEqual([s.promoted, s.deferredPromotions > 0], [0, true], JSON.stringify(s));
     assert.ok(fs.existsSync(popular.file) && (await where(12)) === 'local' && !b2.has(popular.key) && !r2.size, 'nothing uploaded to B2 or R2 while the host says defer');
+    const heldPromotions = s.deferredPromotions;
+    assert.strictEqual(await heldN('vod_r2_promotion'), heldPromotions, 'each held promotion is on /metrics');
+    s = await storage.runSweep();   // the same defer run: counted once
+    assert.strictEqual(await heldN('vod_r2_promotion'), heldPromotions, JSON.stringify(s));
     headroom._setRunner(host('run', 'keep'));
     s = await storage.runSweep();
     assert.ok(s.promoted >= 1 && s.deferredPromotions === 0, JSON.stringify(s));
+    assert.strictEqual(await heldN('vod_r2_promotion'), heldPromotions, 'nothing is counted while the host says run');
     assert.ok((await where(12)) === 'r2' && r2.has(popular.key) && b2.has(popular.key), 'promoted once the host says run');
     await storage.setSettings({ r2Enabled: false }, { reason: 'test: R2 promotions off again' });
-    console.log('✅ the VOD sweep\'s R2 promotions wait while the host says defer, and run after');
+    console.log('✅ the VOD sweep\'s R2 promotions wait while the host says defer (each counted once on /metrics), and run after');
 
     // ── 8. No rebuild for seeking while the host says defer: without pressure the move waits, under pressure it goes as it is ──
     const have = (bin) => { try { execFileSync(bin, ['-version'], { stdio: 'ignore' }); return true; } catch { return false; } };
@@ -207,12 +225,17 @@ const host = (batch, storage, reasons = []) => async () => ({ code: batch === 'r
         const layoutOfBytes = async (buf) => { const f = path.join(tmp, 'peek.mp4'); fs.writeFileSync(f, buf); return await layout.layoutOf({ filePath: f }); };
         const row = async () => await db.get('SELECT storage_provider, layout_checked_at FROM vods WHERE id = 13');
 
+        const heldOffloads = await heldN('vod_offload');
         headroom._setRunner(host('defer', 'offload', ['disk free 12.0% is below 15.0%']));
         s = await storage.runSweep();
         assert.strictEqual(s.offloadMode, 'sooner', JSON.stringify(s));   // (section 6's VOD 11 moves now; VOD 13 must not)
         assert.ok(fs.existsSync(file) && !b2.has(key), 'without pressure the fragmented recording waits, nothing uploaded');
         assert.deepStrictEqual([(await row()).storage_provider, (await row()).layout_checked_at], ['local', null], 'not rebuilt while the host says defer');
         assert.strictEqual((await layout.layoutOf({ filePath: file })).fragmented, true, 'the file is as it was');
+        assert.strictEqual(await heldN('vod_offload') - heldOffloads, 1, 'the offload its rebuild holds for headroom is on /metrics');
+        s = await storage.runSweep();
+        assert.ok(fs.existsSync(file) && !b2.has(key) && s.migrated === 0 && s.offloadMode === 'sooner', JSON.stringify(s));
+        assert.strictEqual(await heldN('vod_offload') - heldOffloads, 1, 'a second deferred sweep holds the same VOD: still one');
 
         // Media's own disk pressure (free space under its floor): the drain never waits, and uploads the file as it is.
         await storage.setSettings({ minFreeGb: 1000000, targetFreeGb: 1000000 }, { reason: 'test: pressure' });

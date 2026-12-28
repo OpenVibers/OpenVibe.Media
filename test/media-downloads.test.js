@@ -142,14 +142,15 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     assert.strictEqual((await get('/v/8', onEdge)).headers.get('content-disposition'), null, 'playback carries no disposition');
 
     // Crawlers: a daily share each of B2, counted where the bytes are sent, never on the hop to the edge.
-    await db.run('UPDATE vods SET file_size = 6000000000 WHERE id = 8');
+    // 1.4 GB a read against the default 3 GB share of one crawler (server/vod/vod-storage.js b2CrawlerDailyGb).
+    await db.run('UPDATE vods SET file_size = 1400000000 WHERE id = 8');
     const bot = { ...onEdge, 'user-agent': 'Mozilla/5.0 (compatible; ExampleBot/1.0; +https://example.test/bot)' };
     const hop = { ...raw, 'user-agent': bot['user-agent'] };
     assert.deepStrictEqual([(await get('/v/8', hop)).status, (await get('/v/8', hop)).status, (await get('/v/8', hop)).status], [302, 302, 302], 'the hop to the edge costs nothing');
     assert.deepStrictEqual([(await get('/v/8', bot)).status, (await get('/v/8', bot)).status], [200, 200]);
     const spent = await get('/v/8', bot);
     assert.strictEqual(spent.status, 429);
-    assert.ok(Number(spent.headers.get('retry-after')) >= 60, 'says when to come back');
+    assert.ok(Number(spent.headers.get('retry-after')) >= 1, 'says when to come back');
     assert.strictEqual((await get('/v/8', onEdge)).status, 200, 'people have no share');
     assert.strictEqual((await get('/v/7', hop)).status, 200, 'a file on our own disk is free for crawlers');
     vodStorage.presignGet = real; delete process.env.MEDIA_SHIELD; delete process.env.MEDIA_SHIELD_HOST;

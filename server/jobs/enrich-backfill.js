@@ -53,10 +53,12 @@ function laneOf(row, { now = Date.now(), newHours = config.jobs.enrichNewHours }
     return stream ? 'live' : 'new';
 }
 
-/** The eligible objects, newest first: at most `window` rows. */
-async function candidates(window) {
+/** The eligible objects, newest first: at most `window` rows (only `objectId` when it is given). Under a content review
+ *  (pending, hidden or quarantined, objects/review.js) an object is not eligible: no frames are drawn from it. */
+async function candidates(window, objectId = null) {
     return await db.all(`SELECT o.id, o.app_id, o.kind, o.mime_type, o.metadata, o.created_at FROM media_objects o
-        WHERE o.lifecycle_status = 'ready' AND o.deleted_at IS NULL
+        WHERE o.lifecycle_status = 'ready' AND o.deleted_at IS NULL${objectId ? ' AND o.id = ?' : ''}
+          AND COALESCE(o.review_status, 'clear') = 'clear'
           AND (o.kind IN ('vod', 'clip') OR o.mime_type LIKE 'video/%')
           AND COALESCE(o.mime_type, '') NOT LIKE 'audio/%'
           AND o.app_id NOT LIKE 'prj\\_%'
@@ -67,7 +69,7 @@ async function candidates(window) {
           AND NOT EXISTS (SELECT 1 FROM media_variants v WHERE v.object_id = o.id AND v.variant_name = ?)
           AND NOT EXISTS (SELECT 1 FROM media_jobs j WHERE j.app_id = o.app_id AND j.idempotency_key = ? || o.id)
           AND NOT EXISTS (SELECT 1 FROM media_jobs s WHERE s.object_id = o.id AND s.job_type = ? AND s.status IN ('proposed', 'queued', 'running'))
-        ORDER BY o.created_at DESC, o.id DESC LIMIT ?`, [STEP, `enrich.${STEP}:`, TYPE, window]);
+        ORDER BY o.created_at DESC, o.id DESC LIMIT ?`, [...(objectId ? [objectId] : []), STEP, `enrich.${STEP}:`, TYPE, window]);
 }
 
 /** A backfill job about to run: why it should not, or null. Checked again at run time (previews.js runSprite), since
@@ -75,9 +77,24 @@ async function candidates(window) {
 async function skipReason(job, src) {
     if (!job || !String(job.created_by || '').startsWith('system:enrich-')) return null;
     if (await require('../objects/model').isHeld(src.id)) return 'held';
+    if ((src.review_status || 'clear') !== 'clear') return 'under_review';
     if (await db.get('SELECT 1 AS x FROM media_variants WHERE object_id = ? AND variant_name = ?', [src.id, STEP])) return 'has_sprite';
     return null;
 }
+
+/** The room's count and the enqueues that fill it run one at a time, across requests and the timed run (an advisory lock
+ *  held to the commit): two uploads completing at once, or one beside the sweep, would otherwise both read the same
+ *  count and together queue past MEDIA_ENRICH_BACKFILL_BATCH. */
+const ROOM_LOCK = 'media.enrich.room';
+async function inRoom(fn) {
+    return await db.getDb().tx(async () => {
+        await db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [ROOM_LOCK]);
+        return await fn();
+    });
+}
+const activeCount = async (lanes = null) => Number((await db.get(`SELECT COUNT(*) AS n FROM media_jobs
+    WHERE ${lanes ? `created_by IN (${lanes.map(() => '?').join(', ')})` : "created_by LIKE 'system:enrich-%'"} AND status IN ('queued', 'running')`,
+lanes ? lanes.map((l) => `system:enrich-${l}`) : [])).n);
 
 /** The objects a run would queue, in order (live, new, backfill; newest first in each). */
 async function plan({ limit, now = Date.now() } = {}) {
@@ -88,24 +105,26 @@ async function plan({ limit, now = Date.now() } = {}) {
 }
 
 async function sweep({ now = Date.now(), batch = config.jobs.enrichBackfillBatch } = {}) {
-    const active = Number((await db.get(`SELECT COUNT(*) AS n FROM media_jobs
-        WHERE created_by LIKE 'system:enrich-%' AND status IN ('queued', 'running')`)).n);
-    const room = Math.max(0, batch - active);
+    let active = 0, room = 0;
     const queued = [];
-    if (!room) return { queued, active, room };
-    const queue = require('./queue');
-    const spec = require('./previews').sprite;
-    for (const { row, ...item } of await plan({ limit: room, now })) {
-        try {
-            const r = await queue.enqueue({
-                appId: item.app_id, type: TYPE, objectId: item.id, params: spec.validate({ obj: row, params: {} }),
-                idempotencyKey: keyFor(item.id), createdBy: `system:enrich-${item.lane}`,
-            });
-            if (r.created) queued.push({ ...item, job_id: r.job.id });
-        } catch (err) {
-            console.warn(`[Enrich] backfill could not queue ${item.id}: ${err.message}`);
+    await inRoom(async () => {
+        active = await activeCount();
+        room = Math.max(0, batch - active);
+        if (!room) return;
+        const queue = require('./queue');
+        const spec = require('./previews').sprite;
+        for (const { row, ...item } of await plan({ limit: room, now })) {
+            try {
+                const r = await queue.enqueue({
+                    appId: item.app_id, type: TYPE, objectId: item.id, params: spec.validate({ obj: row, params: {} }),
+                    idempotencyKey: keyFor(item.id), createdBy: `system:enrich-${item.lane}`,
+                });
+                if (r.created) queued.push({ ...item, job_id: r.job.id });
+            } catch (err) {
+                console.warn(`[Enrich] backfill could not queue ${item.id}: ${err.message}`);
+            }
         }
-    }
+    });
     if (queued.length) {
         console.log(`[Enrich] backfill: queued ${queued.length} sprite job(s) (${LANES.map((l) => `${l} ${queued.filter((q) => q.lane === l).length}`).join(', ')})`);
         try { require('./worker').kick(); } catch { /* the next tick */ }
@@ -113,4 +132,30 @@ async function sweep({ now = Date.now(), batch = config.jobs.enrichBackfillBatch
     return { queued, active, room };
 }
 
-module.exports = { sweep, plan, laneOf, keyFor, skipReason, LANES, BACKFILL_CREATOR: 'system:enrich-backfill' };
+/**
+ * Queue the step for one object the moment it is ready (a recording finalized, a clip cut, an upload completed), so a
+ * new video does not wait for the timed run. Off unless MEDIA_ENRICH_ON_READY. The same eligibility, key and lanes as
+ * the sweep, read again here (the object may have been deleted, held or put under review since it became ready); only
+ * a live or new object is queued (an older one is the backfill's, in its turn). At most MEDIA_ENRICH_BACKFILL_BATCH of
+ * these live and new jobs are queued or running at a time: past it the object is left to the timed run. A failed read
+ * throws (the caller logs it; the object stays eligible for the timed run). → { job_id, lane } or null.
+ */
+async function queueReady(objectId, { now = Date.now(), batch = config.jobs.enrichBackfillBatch } = {}) {
+    if (!config.jobs.enrichOnReady || !objectId) return null;
+    const out = await inRoom(async () => {
+        if (await activeCount(['live', 'new']) >= batch) return null;
+        const [row] = await candidates(1, objectId);
+        if (!row) return null;
+        const lane = laneOf(row, { now });
+        if (lane === 'backfill') return null;
+        const r = await require('./queue').enqueue({
+            appId: row.app_id, type: TYPE, objectId: row.id, params: require('./previews').sprite.validate({ obj: row, params: {} }),
+            idempotencyKey: keyFor(row.id), createdBy: `system:enrich-${lane}`,
+        });
+        return r.created ? { job_id: r.job.id, lane } : null;
+    });
+    if (out) { try { require('./worker').kick(); } catch { /* the next tick */ } }
+    return out;
+}
+
+module.exports = { sweep, plan, queueReady, laneOf, keyFor, skipReason, LANES, BACKFILL_CREATOR: 'system:enrich-backfill' };
