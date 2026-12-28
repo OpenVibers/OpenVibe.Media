@@ -12,9 +12,10 @@
  *
  * and the sheet itself at /v1/timelines/<id>/sheets/<name>, where the name changes with the sheet's content. A
  * recording with no sheet yet answers status "pending" (200): the bar shows the time alone, never an error. Tiles the
- * sprite job filled black for missing footage are left out, and max_distance_ms stops at the edge of their intervals
- * (reachOf), so a gap shows no fake picture and no neighbour's either. No `ranges`: the page then paints the whole
- * duration of the video it plays.
+ * sprite job filled black for missing footage are left out, and max_distance_ms stops at the edges of their half-open
+ * intervals (reachOf, the tile before a gap listed up to 1 ms early), so a gap shows no fake picture and no
+ * neighbour's either, from its first ms to its last. No `ranges`: the page then paints the whole duration of the
+ * video it plays.
  *
  * Access is the object's own, asked on every read of the index and of each sheet, by the watch page's rules
  * (server/public/routes.js serveMediaRecord): the share row's audience when it has one, else the visibility column;
@@ -154,21 +155,39 @@ function sheetName(variant) {
 }
 
 /**
- * How far from its own moment a tile may illustrate the bar (max_distance_ms). The player shows the nearest tile within
- * this distance (ov-timeline frameFor), and the index has no ranges to fence a missing tile off, so the distance alone
- * keeps a gap empty: it never reaches past the edge of a missing tile's interval [j·interval, (j+1)·interval) from the
- * tile on either side of it. Without a missing tile it stays a full interval (at least 5 s); never above the
- * contract's 30 s (media/frames-preview.v1.json), never below its 1 ms.
+ * How far from its own moment a tile may illustrate the bar (max_distance_ms), and the moment it is listed at (at_ms).
+ * The player shows the nearest tile no farther than this distance, the distance itself included (ov-timeline frameFor
+ * `best.d <= maxD`), and the index has no ranges to fence a missing tile off, so the distance alone keeps a gap
+ * empty. A missing tile's interval is half-open, [j·interval, (j+1)·interval) in whole ms: its first ms must be out of
+ * reach of the tile before it, and the first ms after it within reach of the tile after it. A tile listed exactly at
+ * the reach from the gap's first ms (mid-interval tiles always are) would still show there. So that tile is listed
+ * 1 ms earlier, never more: the last ms before the gap still shows it, the gap's first ms no longer does. The
+ * contract's integers leave no other way: one reach for the whole bar, the edge after the gap needs it equal to the
+ * next tile's distance and the edge before needs one less. A tile alone between two missing intervals has to be more
+ * than the reach from both, so its interval must be at least twice the reach plus 1 ms. When it is not (an even
+ * number of ms), the reach drops to fit: the gaps stay empty, and each tile edge loses 1 ms. Without a missing
+ * tile it stays a full interval (at least 5 s); never above the contract's 30 s (media/frames-preview.v1.json),
+ * never below its 1 ms. Returns { reach, anchors } (anchors: tile index → at_ms).
  */
 function reachOf(layout, black, atMs) {
     const intervalMs = layout.interval_seconds * 1000;
+    const startOf = (j) => Math.round(j * intervalMs);
+    const missing = (j) => j >= 0 && j < layout.count && black.has(j);
     let reach = Math.min(30000, Math.max(5000, Math.ceil(intervalMs)));
     for (const j of black) {
         if (j >= layout.count) continue;
-        if (atMs.has(j - 1)) reach = Math.min(reach, Math.round(j * intervalMs) - atMs.get(j - 1));
-        if (atMs.has(j + 1)) reach = Math.min(reach, atMs.get(j + 1) - Math.round((j + 1) * intervalMs));
+        if (atMs.has(j - 1)) reach = Math.min(reach, startOf(j) - atMs.get(j - 1));
+        if (atMs.has(j + 1)) reach = Math.min(reach, atMs.get(j + 1) - startOf(j + 1));
     }
-    return Math.max(1, reach);
+    for (const i of atMs.keys()) {
+        if (missing(i - 1) && missing(i + 1)) reach = Math.min(reach, Math.floor((startOf(i + 1) - startOf(i) - 1) / 2));
+    }
+    reach = Math.max(1, reach);
+    const anchors = new Map(atMs);
+    for (const [i, at] of atMs) {
+        if (missing(i + 1)) anchors.set(i, Math.max(0, Math.min(at, startOf(i + 1) - reach - 1)));
+    }
+    return { reach, anchors };
 }
 
 /** The frames block for an object: "ready" with its sheet, or "pending" while it has none the route can serve. */
@@ -181,20 +200,19 @@ async function framesOf(objectId, record) {
     const durationS = Number(meta.source_duration_seconds) > 0 ? Number(meta.source_duration_seconds) : Number(record.duration_seconds) || 0;
     const { sampleAt } = require('../jobs/previews');
     const black = new Set(layout.black_tiles);
-    const tiles = [];
     const atMs = new Map();
     for (let i = 0; i < layout.count; i++) {
         if (black.has(i)) continue;
         const at = durationS > 0 ? sampleAt(layout, durationS, i) : i * layout.interval_seconds + layout.interval_seconds / 2;
-        const ms = Math.max(0, Math.round(at * 1000));
-        atMs.set(i, ms);
-        tiles.push({ index: i, at_ms: ms });
+        atMs.set(i, Math.max(0, Math.round(at * 1000)));
     }
-    if (!tiles.length) return pending;
+    if (!atMs.size) return pending;
+    const { reach, anchors } = reachOf(layout, black, atMs);
+    const tiles = [...anchors].map(([index, at_ms]) => ({ index, at_ms }));
     const toMs = Math.round((durationS > 0 ? durationS : layout.count * layout.interval_seconds) * 1000);
     return {
         status: 'ready',
-        max_distance_ms: reachOf(layout, black, atMs),
+        max_distance_ms: reach,
         sheets: [{
             url: `/v1/timelines/${objectId}/sheets/${sheetName(sp.object)}`, from_ms: 0, to_ms: toMs,
             cols: layout.columns, rows: layout.rows, tile_w: layout.tile_width, tile_h: layout.tile_height, tiles,

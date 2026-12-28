@@ -149,6 +149,7 @@ const crypto = require('node:crypto');
         assert.equal(sh.tiles.length, 11, 'the black (gap) tile is left out');
         assert.ok(!sh.tiles.some((t) => t.index === 2));
         assert.deepEqual(sh.tiles[0], { index: 0, at_ms: 3000 }, 'tile 0 was taken mid-interval');
+        assert.deepEqual(sh.tiles[1], { index: 1, at_ms: 8999 }, 'the tile before the gap is listed 1 ms early, so 12.000 s is out of its reach');
         assert.deepEqual(sh.tiles[2], { index: 3, at_ms: 21000 });
         const s = await get(sheetOf(r));
         assert.equal(s.status, 200);
@@ -167,26 +168,29 @@ const crypto = require('node:crypto');
     // The player's own picker (the pinned openvibe-shared ov-timeline.js frameFor), fed the index as the watch page feeds
     // it: no ranges in the answer, so the page's one range is the whole duration.
     const { frameFor } = require(path.join(path.dirname(require.resolve('openvibe-shared/package.json')), 'ov-timeline.js'));
+    // Which tile the bar shows at a moment (its index on the sheet), or null for no picture.
     const pick = (frames, ms, durationMs = 72000) => {
         const f = frameFor(frames, ms, [{ from: 0, to: durationMs }]);
-        return f ? f.at : null;
+        return f ? (f.y / f.h) * f.cols + f.x / f.w : null;
     };
 
     await check('missing-interval-no-nearest-preview: the player shows no neighbour inside a missing tile\'s interval', async () => {
         const v = await item('vod');
         await giveSprite(v.objectId);
         const { frames } = (await get(`/v1/timelines/${v.objectId}`)).json;
-        // Tile 2 (12-18 s) was filled black: nothing there, the old index showed 9 s at 15 s and 21 s from 15.001 s.
-        for (const ms of [12001, 13000, 15000, 15001, 16500, 17999]) assert.equal(pick(frames, ms), null, `${ms} ms is in the gap`);
-        assert.equal(pick(frames, 9000), 9000, 'the tile before the gap still chooses itself');
-        assert.equal(pick(frames, 21000), 21000, 'the tile after the gap still chooses itself');
-        assert.equal(pick(frames, 11999), 9000);
-        assert.equal(pick(frames, 18001), 21000);
+        // Tile 2, [12, 18) s, was filled black: nothing there. An older index showed 9 s at 15 s and 21 s from 15.001 s,
+        // the last one still the 9 s tile at exactly 12.000 s (the player keeps a tile at the reach itself).
+        for (const ms of [12000, 12001, 13000, 15000, 15001, 16500, 17999]) assert.equal(pick(frames, ms), null, `${ms} ms is in the gap`);
+        assert.equal(pick(frames, 9000), 1, 'the tile before the gap still chooses itself');
+        assert.equal(pick(frames, 21000), 3, 'the tile after the gap still chooses itself');
+        assert.equal(pick(frames, 11999), 1, 'the last ms before the gap keeps its picture');
+        assert.equal(pick(frames, 18000), 3, 'the gap ends at 18 s: its end is the next tile\'s');
+        assert.equal(pick(frames, 18001), 3);
         // Every moment outside the gap still shows its own tile.
         for (let ms = 1; ms < 72000; ms += 250) {
-            if (ms >= 12000 && ms <= 18000) continue;
+            if (ms >= 12000 && ms < 18000) continue;
             const tile = Math.min(11, Math.floor(ms / 6000));
-            assert.equal(pick(frames, ms), tile * 6000 + 3000, `${ms} ms shows tile ${tile}`);
+            assert.equal(pick(frames, ms), tile, `${ms} ms shows tile ${tile}`);
         }
     });
 
@@ -196,11 +200,31 @@ const crypto = require('node:crypto');
         await giveSprite(v.objectId, Buffer.from('a two-second sheet'), layout);
         const { frames } = (await get(`/v1/timelines/${v.objectId}`)).json;
         assert.equal(frames.max_distance_ms, 1000);
-        for (const ms of [0, 1000, 1999, 14001, 15000, 16000, 17999, 70001, 71500, 71999]) assert.equal(pick(frames, ms), null, `${ms} ms is in a gap`);
-        assert.equal(pick(frames, 2500), 3000);
-        assert.equal(pick(frames, 13500), 13000);
-        assert.equal(pick(frames, 18500), 19000);
-        assert.equal(pick(frames, 69500), 69000);
+        for (const ms of [0, 1000, 1999, 14000, 14001, 15000, 16000, 17999, 70000, 70001, 71500, 71999]) assert.equal(pick(frames, ms), null, `${ms} ms is in a gap`);
+        // Each gap's edges, exactly: the ms before its start and its end keep their own tile.
+        assert.equal(pick(frames, 2000), 1);
+        assert.equal(pick(frames, 2500), 1);
+        assert.equal(pick(frames, 13500), 6);
+        assert.equal(pick(frames, 13999), 6);
+        assert.equal(pick(frames, 18000), 9);
+        assert.equal(pick(frames, 18500), 9);
+        assert.equal(pick(frames, 69500), 34);
+        assert.equal(pick(frames, 69999), 34);
+    });
+
+    await check('missing-interval-no-nearest-preview: a tile alone between two gaps leaves both gaps empty to the ms', async () => {
+        const v = await item('vod');
+        // Tiles 2 and 4 missing: tile 3, [18, 24) s, sits between [12, 18) and [24, 30).
+        await giveSprite(v.objectId, Buffer.from('a sheet with a lone tile'), { ...LAYOUT, black_tiles: [2, 4] });
+        const { frames } = (await get(`/v1/timelines/${v.objectId}`)).json;
+        // Six seconds hold 6000 whole ms: no one reach is out at 17.999 and 24.000 s and in at 18.000 and 23.999 s. The
+        // gaps win: the reach is 1 ms short, so a tile edge (18.000 s here) shows nothing for its first ms.
+        assert.equal(frames.max_distance_ms, 2999);
+        for (const ms of [12000, 15000, 17999, 18000, 24000, 27000, 29999]) assert.equal(pick(frames, ms), null, `${ms} ms has no picture`);
+        assert.equal(pick(frames, 11999), 1);
+        assert.equal(pick(frames, 18001), 3);
+        assert.equal(pick(frames, 23999), 3);
+        assert.equal(pick(frames, 30001), 5);
     });
 
     await check('a sheet with no missing tile keeps a full interval of reach, never above the contract\'s 30 s', async () => {
