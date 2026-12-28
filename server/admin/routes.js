@@ -215,7 +215,7 @@ router.get('/vods', async (req, res) => {
             SELECT user_id, COUNT(*) AS "vodCount", COALESCE(SUM(file_size), 0)::bigint AS "totalSize"
             FROM vods WHERE app_id = ?
             GROUP BY user_id
-            ORDER BY totalSize DESC
+            ORDER BY "totalSize" DESC
             LIMIT 20
         `, [req.appId]);
 
@@ -295,11 +295,11 @@ router.get('/tiers', async (req, res) => {
         const appCounts = await db.get(`
             SELECT
                 SUM(CASE WHEN COALESCE(storage_provider, 'local') = 'local' THEN 1 ELSE 0 END) AS "localCount",
-                SUM(CASE WHEN storage_provider = 'b2' THEN 1 ELSE 0 END) AS b2Count,
-                SUM(CASE WHEN storage_provider = 'r2' THEN 1 ELSE 0 END) AS r2Count,
+                SUM(CASE WHEN storage_provider = 'b2' THEN 1 ELSE 0 END) AS "b2Count",
+                SUM(CASE WHEN storage_provider = 'r2' THEN 1 ELSE 0 END) AS "r2Count",
                 SUM(CASE WHEN COALESCE(storage_provider, 'local') = 'local' THEN file_size ELSE 0 END)::bigint AS "localBytes",
-                SUM(CASE WHEN storage_provider = 'b2' THEN file_size ELSE 0 END)::bigint AS b2Bytes,
-                SUM(CASE WHEN storage_provider = 'r2' THEN file_size ELSE 0 END)::bigint AS r2Bytes
+                SUM(CASE WHEN storage_provider = 'b2' THEN file_size ELSE 0 END)::bigint AS "b2Bytes",
+                SUM(CASE WHEN storage_provider = 'r2' THEN file_size ELSE 0 END)::bigint AS "r2Bytes"
             FROM vods WHERE app_id = ?
         `, [req.appId]) || {};
 
