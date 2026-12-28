@@ -52,9 +52,11 @@ const http = require('http');
         MEDIA_B2_ENDPOINT: endpoint, MEDIA_B2_BUCKET: 'b2-bucket', MEDIA_B2_KEY_ID: 'k', MEDIA_B2_APP_KEY: 's', MEDIA_B2_REGION: 'us-west-004',
         MEDIA_R2_ENDPOINT: endpoint, MEDIA_R2_BUCKET: 'r2-bucket', MEDIA_R2_ACCESS_KEY_ID: 'k', MEDIA_R2_SECRET_ACCESS_KEY: 's',
         AWS_REQUEST_CHECKSUM_CALCULATION: 'WHEN_REQUIRED', AWS_RESPONSE_CHECKSUM_VALIDATION: 'WHEN_REQUIRED',
-        // The fixture's few-KB restores must not depend on a CI worker having 15 GB free.
-        VOD_DISK_WARN_GB: '1',
+        // The fixture's few-KB restores must not depend on the disk of the machine the test runs on: a full one refused them
+        // (a tenth of the disk stays free, server/vod/media-tools.js hasRoomFor), and a copy waits below this many MB.
+        VOD_DISK_WARN_GB: '1', MEDIA_UPLOAD_MIN_FREE_MB: '0',
     });
+    fs.promises.statfs = async () => ({ bsize: 4096, blocks: 50e6, bfree: 40e6, bavail: 40e6 });
     delete process.env.MEDIA_SHIELD;
     // The service migrates at boot and the SDK refuses two migrations with one number: main took 0051.
     const numbers = fs.readdirSync(path.join(__dirname, '../migrations')).filter((f) => /^\d{4}_.*\.sql$/.test(f)).map((f) => f.slice(0, 4));
