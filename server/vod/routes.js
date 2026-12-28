@@ -271,9 +271,11 @@ router.post('/:id/chunks', tenantAuth({ verb: 'write', allowUser: true }), chunk
 
         if (rec.currentSegmentId !== segmentId) {
             // New MediaRecorder segment (fresh WebM header) — buffer separately,
-            // concat into the base file (ffmpeg concat demuxer) between segments.
+            // concat into the base file (ffmpeg concat demuxer) between segments. Every waiting segment, in recording
+            // order: one that did not merge at an earlier switch goes first, and none is appended past one that still
+            // does not merge (they wait for the next switch or finalize).
             if (rec.currentSegmentPath && rec.currentSegmentPath !== rec.filePath) {
-                await tools.concatWebmFiles(rec.filePath, rec.currentSegmentPath);
+                await tools.mergePendingSegments(rec.filePath);
             }
             rec.currentSegmentId = segmentId;
             rec.currentSegmentPath = tools.makeSegmentPath(rec.filePath, segmentId);
