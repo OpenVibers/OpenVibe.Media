@@ -13,6 +13,8 @@
  *     choices, fullscreen, and the keys (k, m);
  *   - no sideways scroll, no page errors.
  * Plus the bar's remembered place is played from again (the part puts the bar back to zero when it binds).
+ * An audio-only item keeps the bar too (the shared audio preset has none; main drew it on every item): its chapter
+ * draws and snaps, and its remembered place plays again, with no pictures (Media makes none for audio).
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -25,6 +27,7 @@ if (!h.findChrome()) { console.log('◌ watch player parity: skipped (no Chrome)
 
 const OID = 'med_' + '0123456789ABCDEFGHJKMNPQRS';
 const CLIP_OID = 'med_' + '1123456789ABCDEFGHJKMNPQRS';
+const AUDIO_OID = 'med_' + '2123456789ABCDEFGHJKMNPQRS';
 const frames = () => ({
     status: 'ready', max_distance_ms: 60000, recent: [],
     sheets: [{ url: 'frames/s0.svg', from_ms: 0, to_ms: 12000, cols: 12, rows: 1, tile_w: 160, tile_h: 90,
@@ -34,9 +37,10 @@ const frames = () => ({
 const SNAPSHOTS = {
     [OID]: { ranges: [{ from_ms: 0, to_ms: 6000 }], markers: [{ id: 'ch1', at_ms: 3000, kind: 'chapter', label: 'Part two' }], frames: frames() },
     [CLIP_OID]: { ranges: [{ from_ms: 0, to_ms: 6000 }], frames: frames() },
+    [AUDIO_OID]: { ranges: [{ from_ms: 0, to_ms: 6000 }], markers: [{ id: 'ch1', at_ms: 3000, kind: 'chapter', label: 'Part two' }] },
 };
 const VTT = 'WEBVTT\n\n00:00:00.000 --> 00:00:05.000\nHello there.\n';
-const PARTS = { recording: ['prefs', 'player', 'timeline'], clip: ['prefs', 'player', 'timeline'], audio: ['prefs', 'player'] };
+const PARTS = { recording: ['prefs', 'player', 'timeline'], clip: ['prefs', 'player', 'timeline'], audio: ['prefs', 'player', 'timeline'] };
 
 (async () => {
     const server = http.createServer();
@@ -53,7 +57,7 @@ const PARTS = { recording: ['prefs', 'player', 'timeline'], clip: ['prefs', 'pla
     const PAGES = {
         recording: { path: '/v/42', html: pages.renderWatchPage('vod', { ...row, id: 42, object_id: OID }, null, [{ lang: 'en', label: 'English' }]) },
         clip: { path: '/c/43', html: pages.renderWatchPage('clip', { ...row, id: 43, object_id: CLIP_OID }) },
-        audio: { path: '/v/44', html: pages.renderWatchPage('vod', { ...row, id: 44, object_id: OID, audio_only: 1 }) },
+        audio: { path: '/v/44', html: pages.renderWatchPage('vod', { ...row, id: 44, object_id: AUDIO_OID, audio_only: 1 }) },
     };
     for (const [preset, pg] of Object.entries(PAGES)) {
         assert.ok(pg.html.includes(`data-ovv-preset="${preset}"`), `${preset}: the page asks for its preset`);
@@ -89,7 +93,8 @@ const PARTS = { recording: ['prefs', 'player', 'timeline'], clip: ['prefs', 'pla
         for (const [preset, pg] of Object.entries(PAGES)) {
             for (const [width, mode] of [[390, 'light'], [1280, 'dark']]) await check(browser, base, preset, pg.path, width, mode);
         }
-        await resumes(browser, base);
+        await resumes(browser, base, '/v/42', OID);
+        await resumes(browser, base, '/v/44', AUDIO_OID);
         held.on = true;
         await beforeBytes(browser, base);
         held.on = false;
@@ -154,7 +159,7 @@ async function check(browser, base, preset, pagePath, width, mode) {
         assert.strictEqual(await ev(`typeof window.OVCaptions`), 'undefined', `${label}: no captions file before the first press`);
         const v = 'document.querySelector("video")';
 
-        if (preset !== 'audio') {
+        {   // every preset: the bar
             await h.eventually(async () => assert.ok(await ev(`!!document.querySelector('.ov-player-bar > .ovp-timeline .ovtl-track') && !document.querySelector('.ov-player-scrub')`),
                 `${label}: before any press, the seek bar sits in the player's bar from the row's duration`), { timeout: 10000 });
             const tr = await centre('.ovtl-track');
@@ -167,20 +172,22 @@ async function check(browser, base, preset, pagePath, width, mode) {
                     await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: tr.x, y: tr.y });
                 }
             };
-            await h.eventually(async () => {
+            if (preset !== 'audio') await h.eventually(async () => {
                 await hover();
                 const got = await ev(`(() => { const pv = document.querySelector('.ovtl-preview'), th = pv.querySelector('.ovtl-thumb'); return { shown: pv.classList.contains('is-show'), picture: !th.classList.contains('is-empty') && /url\\(/.test(th.style.backgroundImage) }; })()`);
                 assert.ok(got.shown && got.picture, `${label}: the hover shows a picture (${JSON.stringify(got)})`);
             }, { timeout: 8000 });
-            if (touch) await p.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
-            else await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 5, y: 5 });
-            if (preset === 'recording') assert.ok(await ev(`!!document.querySelector('.ovtl-marker[data-kind="chapter"]')`), `${label}: the chapter draws on the bar`);
+            if (preset !== 'audio') {   // an audio item has no pictures: its hover shows the time
+                if (touch) await p.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+                else await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 5, y: 5 });
+            }
+            if (preset !== 'clip') assert.ok(await ev(`!!document.querySelector('.ovtl-marker[data-kind="chapter"]')`), `${label}: the chapter draws on the bar`);
         }
 
-        // Seek: pressed three quarters along (4.5 s of 6); a recording's bar snaps to its chapter at 3 s.
-        const bar = preset === 'audio' ? '.ov-player-scrub' : '.ovtl-track';
+        // Seek: pressed three quarters along (4.5 s of 6); a recording's (and an audio item's) bar snaps to its chapter at 3 s.
+        const bar = '.ovtl-track';
         const sb = await ev(`(() => { const r = document.querySelector('${bar}').getBoundingClientRect(); return { x: r.left + r.width * 0.75, y: r.top + r.height / 2 }; })()`);
-        const want = preset === 'recording' ? 3 : 4.5;
+        const want = preset === 'clip' ? 4.5 : 3;
         await h.eventually(async () => {
             await press(sb.x, sb.y);
             const t = await ev(`${v}.currentTime`);
@@ -252,14 +259,14 @@ async function beforeBytes(browser, base) {
 }
 
 /** M29: the bar keeps a recording's place under its broadcast id; a fresh page plays from there again. */
-async function resumes(browser, base) {
+async function resumes(browser, base, pagePath, oid) {
     const p = await open(browser, `${base}/`, 1280);
     try {
-        await p.evaluate(`localStorage.setItem('ovt-pos:${OID}', '3000')`);
-        await p.goto(`${base}/v/42`, { quietMs: 25, minMs: 0 });
+        await p.evaluate(`localStorage.setItem('ovt-pos:${oid}', '3000')`);
+        await p.goto(`${base}${pagePath}`, { quietMs: 25, minMs: 0 });
         await h.eventually(async () => {
             const t = await p.evaluate(`document.querySelector('.player').ovvPlayer ? document.querySelector('.player').ovvPlayer.ready.then(() => [document.querySelector('video').currentTime, document.querySelector('.player').ovvPlayer.part('timeline').timeline.position()]) : [0, 0]`);
-            assert.ok(Math.abs(t[0] - 3) < 0.3 && Math.abs(t[1] - 3000) < 300, `the remembered place (3 s) is where the video and the bar stand (${t})`);
+            assert.ok(Math.abs(t[0] - 3) < 0.3 && Math.abs(t[1] - 3000) < 300, `${pagePath}: the remembered place (3 s) is where the video and the bar stand (${t})`);
         }, { timeout: 10000 });
     } finally {
         await p.close();

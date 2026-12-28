@@ -30,7 +30,8 @@ const PAGE_BOTS = /facebookexternalhit|twitterbot|discordbot|slackbot|linkedinbo
  * OVPlayer.create(box, { preset, controls, data }) with the preset by kind (recording, clip, or audio for an
  * audio-only item). Its parts are the ones this page wired by hand before: player.js chrome and keys, player-prefs
  * speed, ov-captions (only when the item has subtitle tracks, as before; it joins at the first press, since nothing
- * draws a caption before the picture moves), and ov-timeline in the player's bar with hover pictures. The core loads each part's file when create() runs; player.js and player.css are already on the page
+ * draws a caption before the picture moves), and ov-timeline in the player's bar with hover pictures (on every item, an audio-only one too, as before:
+ * the audio preset has no bar of its own, so the page asks for it). The core loads each part's file when create() runs; player.js and player.css are already on the page
  * (page-frame), so the plain <video controls> still plays where no script runs.
  *
  * What stays Media's own, inline (this site serves no first-party page JS):
@@ -224,11 +225,12 @@ const PLAYER_SCRIPT_SRC = `(function () {
         }
         var data = {};
         var controls = { captions: false };
-        if (preset !== 'audio') {
-            controls.timeline = { shareUrl: shareUrl, onGapChange: function (g) { gap = g; paintChip(); } };
-            if (oid) controls.timeline.broadcastId = decodeURIComponent(oid);
-            if (durMs()) data.timeline = timeline();
-        }
+        // Every item keeps the bar, an audio-only one too (the shared audio preset has none): its chapters, gaps, Share
+        // at a moment and the remembered place are the snapshot's, not the pictures'. mode is said, since the audio
+        // preset gives the part no options of its own (without it the part would wait for a live timeline).
+        controls.timeline = { mode: 'vod', shareUrl: shareUrl, onGapChange: function (g) { gap = g; paintChip(); } };
+        if (oid) controls.timeline.broadcastId = decodeURIComponent(oid);
+        if (durMs()) data.timeline = timeline();
         var player = window.OVPlayer.create(box, { preset: preset, controls: controls, data: data });
         box.ovvPlayer = player;
         video.addEventListener('loadedmetadata', grab);
