@@ -31,7 +31,26 @@ function layoutOf(variantObject) {
         ? layout.black_tiles.filter((n) => Number.isInteger(n) && n >= 0) : [];
     // Several sheets (object.sprite since 12-28): sheet_rows rows a sheet. An older layout is one sheet.
     if (Number.isInteger(layout.sheet_rows) && layout.sheet_rows > 0 && layout.sheet_rows < out.rows) out.sheet_rows = layout.sheet_rows;
+    // An app's own stills (vod/stills-sprite.js): each sheet its own grid and each tile the moment it was taken.
+    if (layout.source === 'stills') {
+        const sheets = stillsSheetsOf(layout.sheets);
+        if (!sheets) return null;
+        out.sheets = sheets;
+    }
     return out;
+}
+
+/** A stills layout's sheets as stored ([{ first, count, cols, rows, tiles: [{ index, at_ms }] }]), or null. */
+function stillsSheetsOf(sheets) {
+    if (!Array.isArray(sheets) || !sheets.length) return null;
+    const ok = (n) => Number.isInteger(n) && n >= 0;
+    let first = 0;
+    for (const s of sheets) {
+        if (!s || s.first !== first || !(s.cols > 0) || !(s.rows > 0) || !Array.isArray(s.tiles) || !s.tiles.length) return null;
+        if (!s.tiles.every((t) => t && ok(t.index) && ok(t.at_ms))) return null;
+        first += s.tiles.length;
+    }
+    return sheets.map((s) => ({ first: s.first, count: s.tiles.length, cols: s.cols, rows: s.rows, tiles: s.tiles.map((t) => ({ index: t.index, at_ms: t.at_ms })) }));
 }
 
 /** The object's sprite variant and its layout, or null when it has none usable. */
@@ -53,7 +72,7 @@ async function sheetsOf(objectId) {
     const sp = await spriteOf(objectId);
     if (!sp) return null;
     const { sheetsOf: split } = require('../jobs/previews');
-    const parts = split(sp.layout);
+    const parts = sp.layout.sheets || split(sp.layout);
     const named = model.parseJson(sp.object.metadata, {}).sprite_sheets;
     const more = Array.isArray(named) ? named : [];
     const out = [];
@@ -101,7 +120,7 @@ function planOf(layout) {
     const count = Number(layout && layout.count);
     if (!(base > 0) || !Number.isInteger(count) || count < 1) return null;
     // The VTT names one sheet (sprite.jpg): a sprite of several sheets rides the frames index instead (sprite-frames.js).
-    if (layout.sheet_rows) return null;
+    if (layout.sheet_rows || layout.sheets) return null;
     for (let k = 1; k <= count; k++) {
         const eff = Math.round(base * k * 1000) / 1000;
         if (eff > 10) break;

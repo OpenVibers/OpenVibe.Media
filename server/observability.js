@@ -236,6 +236,8 @@ function domainMetrics(registry, { db: supplied, recorder, events }) {
     placement.bind(registry);
     // The host's headroom answers and the batch jobs they held back (plan card 75; off unless MEDIA_HEADROOM_CMD).
     require('./jobs/headroom').bind(registry);
+    // Hover pictures an app sent from its own stills (vod/stills-sprite.js): answers and bytes stored.
+    require('./vod/stills-sprite').bind(registry);
 }
 
 function createMediaReadiness({ release, db: supplied, config, auth, recorder, events, remote, drill = false }) {
