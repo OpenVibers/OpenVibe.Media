@@ -385,6 +385,9 @@ function b2ReadsSection(b) {
     </dl>
     <h3>Today by purpose</h3>
     ${table('Paid store reads today by purpose', ['Purpose', 'Read', 'Reads'], t.by_purpose.map(x => [esc(x.label), esc(gb(x.bytes)), num(x.reads)]), { numeric: [1, 2] }) || '<p class="empty">Nothing read today.</p>'}
+    <h3>Crawler B2 reservations today</h3>
+    <p class="hint">Reservations can overlap the purpose totals. Direct provider reads are not counted here.</p>
+    ${table('Crawler B2 reservations', ['Crawler', 'Reserved'], Object.entries(b.crawler_reservations?.crawlers || {}).map(([name, amount]) => [esc(name), esc(`${amount} GB`)]), { numeric: [1] }) || '<p class="empty">No crawler reservations today.</p>'}
     <h3>Last ${num(b.days.length)} days</h3>
     ${table('Paid store reads by day', ['Day', 'Read', 'Of the cap', 'Most from'], b.days.map(d => {
         const m = top(d);

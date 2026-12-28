@@ -1,7 +1,8 @@
 'use strict';
 // Actual server/index.js route order: the tenant OPTIONS handler mounted before the frames router must not swallow
 // the /api/v1 frames search alias preflight or the frame read preflights (the frame at a time, /image, /strip,
-// /assets/:leaf), and both mounts must answer the route-scoped OPTIONS the same way.
+// /assets/:leaf) and transcript/caption/translation/audio-event read preflights, and both mounts must answer the
+// route-scoped OPTIONS the same way.
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -77,13 +78,38 @@ const freePort = () => new Promise((resolve) => {
             assert.strictEqual(res.status, 204, `${method} ${p}`);
             assert.strictEqual(res.headers.get('access-control-allow-origin'), null, `${method} ${p} keeps the tenant preflight`);
         }
+        // Transcript, caption, translation and audio-event reads answer the same route-scoped GET preflight on both
+        // mounts, and keep the tenant answer for other methods and tenant overlap paths.
+        const transcriptReads = [`/transcripts/${objectId}`, `/transcripts/${objectId}.vtt`, `/transcripts/${objectId}.srt`,
+            `/transcripts/${objectId}/translations/es`, `/transcripts/${objectId}/translations/pt-BR.vtt`, `/audio-events/${objectId}`];
+        for (const prefix of ['/api/v1', '/v1']) {
+            for (const r of transcriptReads) {
+                const p = prefix + r;
+                const res = await fetch(base + p, {
+                    method: 'OPTIONS',
+                    headers: { Origin: 'https://openvibe.live', 'Access-Control-Request-Method': 'GET', 'Access-Control-Request-Headers': 'authorization,traceparent,x-openvibe-request-id' },
+                });
+                assert.strictEqual(res.status, 204, `OPTIONS ${p} through the real route order\n${stderr}`);
+                assert.strictEqual(res.headers.get('allow'), 'OPTIONS, GET', p);
+                assert.strictEqual(res.headers.get('access-control-allow-origin'), '*', p);
+                assert.strictEqual(res.headers.get('access-control-allow-methods'), 'GET, OPTIONS', p);
+                for (const h of [/Authorization/i, /traceparent/i, /X-OpenVibe-Request-Id/i]) assert.match(res.headers.get('access-control-allow-headers') || '', h, p);
+                assert.strictEqual(res.headers.get('cache-control'), 'private, no-store', p);
+            }
+        }
+        for (const [p, method] of [[`/api/v1/transcripts/${objectId}`, 'DELETE'], ['/api/v1/transcripts/stats', 'GET'],
+            [`/api/v1/transcripts/${objectId}/unknown`, 'GET'], ['/api/v1/audio-events/stats', 'GET'], [`/api/v1/audio-events/${objectId}`, 'POST']]) {
+            const res = await fetch(base + p, { method: 'OPTIONS', headers: { Origin: 'https://openvibe.live', 'Access-Control-Request-Method': method } });
+            assert.strictEqual(res.status, 204, `${method} ${p}`);
+            assert.strictEqual(res.headers.get('access-control-allow-origin'), null, `${method} ${p} keeps the tenant preflight`);
+        }
         const post = await fetch(`${base}/api/v1/frames/${objectId}/search`, {
             method: 'POST', headers: { 'content-type': 'application/json' },
             body: JSON.stringify({}),
         });
         assert.strictEqual(post.status, 400, 'the /api/v1 alias reaches the frame search route, not a tenant 404');
         assert.strictEqual((await post.json()).code, 'frames.invalid_request');
-        console.log('frame-search boot: real route order serves the /api/v1 alias search and read preflights and POST');
+        console.log('frame-search boot: real route order serves the /api/v1 alias search, frame, transcript and audio-event read preflights and POST');
     } finally {
         child.kill('SIGKILL');
         await new Promise((resolve) => { if (child.exitCode !== null || child.signalCode !== null) resolve(); else child.once('exit', resolve); });
