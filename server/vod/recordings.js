@@ -373,10 +373,21 @@ async function syncPart(vodId, { visibility, title, syncAudience = null } = {}) 
                 if (syncAudience) await syncAudience('vod', o.vod_id, vis);
                 if (vis === 'private' && (o.visibility || (Number(o.is_public) ? 'public' : 'private')) !== 'private') hidden.push(o.vod_id);
             }
-            // Made private: the parts' pictures get new names (thumbnails/private-pictures.js), once this commits.
-            if (hidden.length) {
+            // The clips cut in recording time over it are never more visible than it, as at their cut
+            // (recording-clip-caps.js): lowered with the parts, in this transaction. Never raised.
+            const hiddenClips = [];
+            const caps = require('./recording-clip-caps');
+            const clips = await db.all(`SELECT id FROM clips WHERE recording_object_id = ? AND ${caps.SHOWN} <> 'private' ORDER BY id`, [p.recording_object_id]);
+            for (const c of clips) {
+                const done = await caps.capInTx(c.id, { syncAudience });
+                if (done && done.to === 'private') hiddenClips.push(done.id);
+            }
+            // Made private: the parts' and clips' pictures get new names (thumbnails/private-pictures.js), once this commits.
+            if (hidden.length || hiddenClips.length) {
                 raw.afterCommit(async () => {
-                    for (const id of hidden) await require('../thumbnails/private-pictures').rename('vod', id).catch((err) => console.warn('[Recordings] pictures not renamed:', err.message));
+                    const pictures = require('../thumbnails/private-pictures');
+                    for (const id of hidden) await pictures.rename('vod', id).catch((err) => console.warn('[Recordings] pictures not renamed:', err.message));
+                    for (const id of hiddenClips) await pictures.rename('clip', id).catch((err) => console.warn('[Recordings] clip pictures not renamed:', err.message));
                 });
             }
         });
