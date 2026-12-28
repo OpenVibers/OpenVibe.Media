@@ -150,6 +150,7 @@ async function framesOf(objectId, record) {
     const { layout } = set;
     const meta = model.parseJson(set.object.metadata, {});
     const durationS = Number(meta.source_duration_seconds) > 0 ? Number(meta.source_duration_seconds) : Number(record.duration_seconds) || 0;
+    if (layout.sheets) return stillsFrames(objectId, set, durationS);
     const { sampleAt } = require('../jobs/previews');
     const black = new Set(layout.black_tiles);
     const atMs = new Map();
@@ -178,6 +179,26 @@ async function framesOf(objectId, record) {
     }
     // One interval, 5 to 30 s (the contract's most, media/frames-preview.v1.json).
     return { status: 'ready', max_distance_ms: Math.min(30000, Math.max(5000, Math.ceil(layout.interval_seconds * 1000))), sheets, recent: [] };
+}
+
+/**
+ * The frames block of an app's own stills (vod/stills-sprite.js): every tile at the moment it was taken, as sent. A
+ * sheet reaches from its first tile to the next sheet's first (the first from 0, the last to the end); the reach is
+ * the widest half-gap between two stills, or the edge to the first or last one, 5 to 30 s.
+ */
+function stillsFrames(objectId, set, durationS) {
+    const ats = set.sheets.flatMap((one) => one.tiles.map((t) => t.at_ms));
+    const endMs = Math.max(Math.round(durationS * 1000), ats[ats.length - 1]);
+    let reach = Math.max(ats[0], endMs - ats[ats.length - 1]);
+    for (let i = 1; i < ats.length; i++) reach = Math.max(reach, Math.ceil((ats[i] - ats[i - 1]) / 2));
+    const sheets = set.sheets.map((one, k) => ({
+        url: `/v1/timelines/${objectId}/sheets/${sheetName(one.object)}`,
+        from_ms: k ? one.tiles[0].at_ms : 0,
+        to_ms: k + 1 < set.sheets.length ? set.sheets[k + 1].tiles[0].at_ms : endMs,
+        cols: one.cols, rows: one.rows, tile_w: set.layout.tile_width, tile_h: set.layout.tile_height,
+        tiles: one.tiles.map((t) => ({ index: t.index, at_ms: t.at_ms })),
+    }));
+    return { status: 'ready', max_distance_ms: Math.min(30000, Math.max(5000, reach)), sheets, recent: [] };
 }
 
 function notFound(res) {

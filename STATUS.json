@@ -7,7 +7,7 @@
   "port": 4100,
   "domain": "openvibe.media",
   "contracts": "openvibe-contracts v0.518.0",
-  "sdk": "openvibe-sdk v0.262.0",
+  "sdk": "openvibe-sdk v0.263.0",
   "shared": "openvibe-shared v4.564.0",
   "capabilities": [
     "media.object.upload",

@@ -519,6 +519,12 @@ async function runTimelineSprite(job, ctx, src, p, rows, segs) {
     }
 }
 
+/** Does the object's sprite come from its app's own stills (and stand: not deleted, not under review)? */
+async function hasStills(objectId) {
+    const sp = await require('../timelines/storyboard').spriteOf(objectId).catch(() => null);
+    return !!(sp && sp.layout.sheets);
+}
+
 async function runSprite(job, ctx) {
     const src = await d.loadSource(job);
     const frames = job.type === 'object.frames';
@@ -527,6 +533,8 @@ async function runSprite(job, ctx) {
     // An enrichment backfill job (enrich-backfill.js) is checked again now: a hold or a sprite since it was queued ends it.
     const skipped = frames ? null : await require('./enrich-backfill').skipReason(job, src);
     if (skipped) { d.cleanupWork(job.id); return { source_id: src.id, method: 'sprite', skipped: true, reason: skipped }; }
+    // The app sent the stills it took (vod/stills-sprite.js): those are the hover pictures, nothing is decoded.
+    if (!frames && await hasStills(src.id)) { d.cleanupWork(job.id); return { source_id: src.id, method: 'sprite', skipped: true, reason: 'has_stills' }; }
     // Sprites ride the timeline when there is one (MEDIA_HLS_ENABLED); a source without one keeps the seek path.
     const started = Date.now();
     Object.assign(ctx, { gentle: job.created_by === require('./enrich-backfill').BACKFILL_CREATOR, readBytes: 0, readUncounted: false });

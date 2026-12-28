@@ -10,6 +10,7 @@
  * POST   /:id/chunks             multipart chunk append (user JWT ok)
  * POST   /:id/complete           finalize chunked upload
  * POST   /:id/finalize           close recording, kick off thumbnail+probe
+ * POST   /:id/sprite             the app's own stills as the hover pictures (multipart layout + sheet; ./stills-sprite.js)
  * GET    /:id                    VOD meta
  * GET    /                       list (?limit&offset&user_id&stream_id)
  * PUT    /:id                    update title/description/visibility
@@ -338,6 +339,7 @@ async function _finalizeHandler(req, res) {
 
 router.post('/:id/complete', tenantAuth({ verb: 'write', allowUser: true }), _finalizeHandler);
 router.post('/:id/finalize', tenantAuth({ verb: 'write' }), _finalizeHandler);
+router.post('/:id/sprite', ...require('./stills-sprite').handlers);
 
 // ── List ─────────────────────────────────────────────────────
 // Filters follow the inherited query shapes: user_id, stream_id,

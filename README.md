@@ -48,7 +48,7 @@ without `DATABASE_URL`, development uses an embedded PGlite database in `data/pg
   export and deletion), OpenVibe.Live (`live.lineage.resolve`), OpenVibe.Events (the outbox relay and
   the account and revocation subscriptions)
 - Backblaze B2 and Cloudflare R2 (S3 API) when configured; `ffmpeg`/`ffprobe` on the host
-- `openvibe-contracts` v0.518.0, `openvibe-sdk` v0.262.0 (tokens, events outbox, usage readings, per-actor limits),
+- `openvibe-contracts` v0.518.0, `openvibe-sdk` v0.263.0 (tokens, events outbox, usage readings, per-actor limits),
   `openvibe-shared` v4.564.0, pinned by release tarball
 
 ## Capabilities
@@ -134,7 +134,7 @@ server/
                          storage.orphans.scan (monthly storage orphan report, service-wide, report only),
                          storage.move.cleanup (the alert for placement moves whose delete keeps failing, service-wide)
   client-ip.js           trust proxy = loopback; req.ip is the only client address
-(openvibe-shared v4.564.0, openvibe-contracts v0.518.0, openvibe-sdk v0.262.0: pinned release tarballs, installed by npm)
+(openvibe-shared v4.564.0, openvibe-contracts v0.518.0, openvibe-sdk v0.263.0: pinned release tarballs, installed by npm)
 scripts/smoke-test.sh    end-to-end smoke test (boots a temp instance)
 scripts/reconcile-objects.js / object-invariant.js / no-good-copy-report.js   object-model operator tools
 scripts/media-jobs.js     list jobs, run the size-invariant scan (dry run by default), approve/cancel proposals
@@ -254,6 +254,7 @@ and in `scripts/smoke-test.sh`.
 | POST | `/vods/:id/chunks` | multipart `chunk` (+`segmentId`), user JWT ok — browser MediaRecorder append flow |
 | POST | `/vods/:id/complete` | finalize chunked upload (user JWT ok) |
 | POST | `/vods/:id/finalize` | close recording; remux, probe, thumbnail, event |
+| POST | `/vods/:id/sprite` | the app's own stills as the finished recording's hover pictures, so Media decodes nothing ([server/vod/stills-sprite.js](server/vod/stills-sprite.js)). The app's own key or service token only (404 otherwise). Multipart: one `layout` JSON field `{ version: 1, tile_w: 160, tile_h: 90, sheets: [{ cols, rows, tiles: [{ index, at_ms }] }] }` (cols and rows 1-10, every index inside its sheet once, `at_ms` rising and within the recording) and one `sheet` image per entry (at most 48, 512 KB each, 8 MB in all), each exactly `cols×160` by `rows×90`; every image is decoded and stored again as a JPEG. **201** stored as the `sprite` variant (its access is the recording's), **200** unchanged when it already has one Media made or one of stills with as many tiles, **409** + `Retry-After` while it is not ready, **400** one sentence and nothing stored. `object.sprite` then skips the decode |
 | GET | `/vods/:id` | `{ id, watch_id, title, status, duration, playback_url, hls_url, thumbnail_url, storage_provider, readiness, … }` (`watch_id`: the item's 11-character id on openvibe.video's `/watch?v=` page, [below](#watch-ids); `readiness`: [below](#readiness); `hls_url`, with `hls_expires_at` when signed: the object's master playlist with `MEDIA_HLS_ENABLED`, docs/media-fabric.md §3) |
 | GET | `/vods/:id/rundown-authority?stream_id=…` | Internal Live-only check (`svc:live`, existing `media.object.read` grant, no user delegation). Reads the exact finished Live recording's eligibility and its current share together; 200 returns only `{ exists, visibility }` with `no-store` and `x-ov-fresh-read: 1`. Missing, mismatched or ineligible recordings return `false/null`; a failed check is not proof. |
 | GET | `/vods?limit&offset&user_id&stream_id&managed_stream_id&include_private&order&since` | list; `include_private` app-key only; `order` = newest\|oldest\|views; `since` = created at or after (ISO 8601 or `YYYY-MM-DD HH:MM:SS`, UTC) |
@@ -848,6 +849,6 @@ restart; afterwards `sudo ovhost rollback media --to <sha>`.
 
 <!-- versions:start -->
 - openvibe-contracts: v0.518.0
-- openvibe-sdk: v0.262.0
+- openvibe-sdk: v0.263.0
 - openvibe-shared: v4.564.0
 <!-- versions:end -->
