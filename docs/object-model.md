@@ -21,7 +21,7 @@ Code: `server/objects/` (`model.js`, `routes.js`, `reconcile.js`, `invariant.js`
 | table | what it holds |
 |---|---|
 | `media_objects` | `id` (med_…), `app_id` (tenant), `namespace` (a [`media_namespaces`](#namespaces-grants-and-quotas) row: the tenant's root or a child of it), `kind` (`vod` `clip` `file` `thumbnail` `screenshot` `avatar` `asset`), `owner_subject` (usr_… when known), `owner_app` + `owner_user_id` (legacy owner in the app's own user-id space), `visibility` (`public` `unlisted` `private`), `lifecycle_status` (`uploading` `ready` `failed` `archived` `deleted`), `mime_type`, `size_bytes`, `content_hash` (sha256), `canonical_provider` + `canonical_key`, `legacy_ref`, `metadata` (JSON), `created_at` / `updated_at` / `deleted_at` |
-| `media_locations` | one row per provider copy (`UNIQUE(object_id, provider)`): `provider` (`local` `b2` `r2`), `bucket`, `key` (absolute path for local, object key for B2/R2), `storage_class` (`hot` local, `cold` B2, `cache` R2), `state`, `checksum`, `provider_checksum` (R2's validated SHA-256 or B2's SHA-256 metadata backed by validated part SHA-1 checks; a multipart R2 SHA-256 is the composite of its part hashes, `…-N`, which no whole-file hash can be compared with, so a VOD's R2 copy matches its B2 copy by HEAD only as the receipt pair a validated promotion recorded: the R2 receipt is written with the whole-file SHA-256 it was checked against in `checksum`, and a demotion removes the R2 copy only while that equals the B2 receipt; receipts recorded independently by a move or a repair are no pair. A copy stored before receipts, or by a store that names no SHA-256 (B2 through a non-Backblaze S3 endpoint), has none: it is promoted, demoted and verified by its size as before, and a receipt the store gives is recorded from then on. That allowance is for a copy with no receipt at all: a copy whose receipt is on record but whose HEAD names no SHA-256 now has unknown bytes, so a demotion keeps the R2 copy and a promotion copies nothing and leaves the receipt on record), `size_bytes`, `verified_at` |
+| `media_locations` | one row per provider copy (`UNIQUE(object_id, provider)`): `provider` (`local` `b2` `r2`), `bucket`, `key` (absolute path for local, object key for B2/R2), `storage_class` (`hot` local, `cold` B2, `cache` R2), `state`, `checksum`, `provider_checksum` (R2's validated SHA-256 or B2's SHA-256 metadata backed by validated part SHA-1 checks; a multipart R2 SHA-256 is the composite of its part hashes, `…-N`, which no whole-file hash can be compared with, so a VOD's R2 copy matches its B2 copy by HEAD only as the receipt pair a validated promotion recorded: the R2 receipt is written with the whole-file SHA-256 it was checked against in `checksum`, and a demotion removes the R2 copy only while that equals the B2 receipt; receipts recorded independently by a move or a repair are no pair. A copy stored before receipts, or by a store that names no SHA-256 (B2 through a non-Backblaze S3 endpoint), has none: it is promoted, demoted and verified by its size as before, and a receipt the store gives is recorded from then on. That allowance is for a copy with no receipt at all: a copy whose receipt is on record but whose HEAD names no SHA-256 now has unknown bytes, so a demotion keeps the R2 copy and a promotion copies nothing and leaves the receipt on record. Likewise an R2 receipt recorded beside a B2 copy that names no SHA-256 must still be what R2's HEAD shows: other bytes of the same size there keep the R2 copy. The VOD demotion sweep tries the VODs it tried least recently first, so the ones it cannot demote never hold the rest in R2), `size_bytes`, `verified_at` |
 | `media_relationships` | `from_object_id`, `relation`, `to_object_id`, `metadata`. In use: `clip_of` (clip to vod, with start/end), `thumbnail_of` (thumbnail to vod/clip). Reserved: `derived_from`, `screenshot_of` |
 | `media_variants` | `object_id`, `variant_name`, `derived_object_id`, `recipe`. In use: `thumbnail` |
 | `media_jobs` | derivative/maintenance jobs: `id` (mjob_…), `app_id`, `object_id`, `job_type`, `status`, `idempotency_key`, `params`, `result`, `attempts`/`max_attempts`, `run_after`, `lease_until`, `lease_token`, `checkpoint`, `error`/`error_code`, `cancel_requested`, `created_by`, `decided_by`. See [Jobs](#jobs) |
@@ -510,7 +510,13 @@ requests, `/o/:id`) are unchanged: Live's DVR player reads a recording while it 
 instead of playing them; `?name` names the file (control, quote and path characters dropped, at most 150 characters,
 the real extension added; `vod-<id>`/`clip-<id>` without it). A file on disk carries the header; a copy in B2/R2 is a
 presigned URL asking the store for it (`ResponseContentDisposition`, never the shield); a virtual clip is its playlist
-remuxed by ffmpeg (stream copy, fragmented MP4) as it is sent, two at once at most (503 with `Retry-After` beyond).
+remuxed by ffmpeg (stream copy, fragmented MP4) as it is sent, two at once at most (503 with `Retry-After` beyond). A
+remux that fails before its first bytes is a 502; one that fails after them (a segment it could not read, which ffmpeg
+would otherwise skip, or a remux stopped as stuck) cuts the connection, so the browser shows the download as failed.
+A segment answer that breaks off part way counts as unread; the remux's own reads (an `X-OV-Remux` value good only
+while it runs) get a B2 copy through Media, whole and checked like an R2 one, never a redirect. Media's HLS routes
+watch their answers to those reads: one that is a 4xx/5xx or does not end whole stops the remux, since ffmpeg says
+nothing of a reset connection.
 Private items need the usual owner credentials or a signed URL (Live's `GET /api/vods/:id/download-url` hands one out).
 OpenVibe.Video's Download menu links here.
 
@@ -769,7 +775,9 @@ that needs them GETs the job with its own tenant-scoped token (`GET /api/v2/:app
 same request (type, object, params) answers with the job it made (`Idempotent-Replayed: true`); a
 different request under a used key is 409 `media.job.idempotency_conflict`. At most 50 jobs per tenant
 may be queued or running **in each lane** (429 `media.job.too_many`): the heavy lane waits while a recording runs,
-so a backlog of transcodes never stops a thumbnail, a content hash or a clip.
+so a backlog of transcodes never stops a thumbnail, a content hash or a clip. A clip whose cut the full clips lane
+refuses (create, re-cut or trim) is 429 with `Retry-After`: a new clip is not made, and an existing one is left as it
+was, never `processing` with no job to follow.
 
 **Cancellation, by the owner.** A proposed or queued job is cancelled at once. A running job gets
 `cancel_requested`; the worker aborts it (its ffmpeg is killed) and it ends `cancelled`. Finished

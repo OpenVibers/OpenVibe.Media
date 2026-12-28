@@ -129,6 +129,7 @@ async function verifyUser(token) {
         const aud = Array.isArray(p.aud) ? p.aud : [p.aud];
         if (!aud.includes('openvibe.media')) return null;
     }
+    if (require('../revocations').isRevoked(p)) return null;
     // Network's session token carries the numeric account id in `sub` and the person's subject in `subject_id`.
     const subject = String(p.subject_id || p.sub || '');
     return SUBJECT_RE.test(subject) ? { payload: p, subject } : null;

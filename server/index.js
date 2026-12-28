@@ -216,15 +216,18 @@ const ready = (async () => {
     app.use('/auth', userAuth.createAuthRoutes(userAuthConfig, userAuthClient));
     app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
-    // CORS preflight for tenant API routes (per-app allow-list; auth-less OPTIONS). The frame search, frame read and
-    // canonical timeline routes below are not tenant routes: their route-scoped preflight must answer on the /api/v1
-    // alias too. Frame reads (server/frames/preflight.js) pass only for a canonical Media ID and a GET preflight, so tenant
-    // overlap paths and other methods keep the tenant preflight.
+    // CORS preflight for tenant API routes (per-app allow-list; auth-less OPTIONS). The frame search, frame read,
+    // transcript/audio-event read and canonical timeline routes below are not tenant routes: their route-scoped preflight
+    // must answer on the /api/v1 alias too. Frame reads (server/frames/preflight.js) and transcript/audio-event reads
+    // (server/transcripts/preflight.js) pass only for a canonical Media ID and a GET preflight, so tenant overlap paths
+    // and other methods keep the tenant preflight.
     const FRAME_SEARCH_OPTIONS = /^\/api\/v1\/frames\/[^/]+\/search\/?$/;
     const { isFrameReadPreflight } = require('./frames/preflight');
+    const { isTranscriptReadPreflight } = require('./transcripts/preflight');
     const { isTimelinePreflight } = require('./timelines/preflight');
     app.options(['/api/v1/:app/*', '/api/v2/:app/*'], async (req, res, next) => {
         if (FRAME_SEARCH_OPTIONS.test(req.path) || isFrameReadPreflight(req.path, req.get('Access-Control-Request-Method'))
+            || isTranscriptReadPreflight(req.path, req.get('Access-Control-Request-Method'))
             || isTimelinePreflight(req.path, req.get('Access-Control-Request-Method'))) return next();
         await auth.tenantPreflight(req, res);
     });
@@ -517,7 +520,10 @@ const ready = (async () => {
         every(30 * 1000, async () => { try { await s3usage.flush(); } catch (err) { console.warn('[S3] usage flush:', err.message); } });
         // Bytes read out of B2 by purpose, against its daily cap (server/placement/b2-reads.js; the admin storage page),
         // and what a script kept on disk because its own last write failed (scripts/r2-eviction-drill.js).
-        every(30 * 1000, async () => { try { await require('./placement/b2-reads').flush({ spooled: true }); } catch (err) { console.warn('[B2] read counts flush:', err.message); } });
+        every(30 * 1000, async () => {
+            try { await require('./placement/b2-reads').flush({ spooled: true }); } catch (err) { console.warn('[B2] read counts flush:', err.message); }
+            try { await require('./placement/b2-cap-alerts').check(); } catch (err) { console.warn('[B2] cap alert check:', err.message); }
+        });
         every(60 * 1000, async () => { try { await s3usage.sample(); } catch (err) { console.warn('[S3] usage sample:', err.message); } });
         every(5 * 60 * 1000, async () => {
             try { const n = await s3usage.emit(); if (n) console.log(`[S3] ${n} usage rollup(s) sent`); } catch (err) { console.warn('[S3] usage rollups:', err.message); }

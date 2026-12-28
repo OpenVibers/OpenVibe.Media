@@ -67,6 +67,18 @@ const anon = { type: 'anonymous' };
     assert.equal(fresh.searched_at, '2026-12-23T10:05:00.000Z');
     assert.equal(moved.snapshots, 1, 'the recheck is read-only: it derives and bumps nothing');
 
+    // A marker written during the read past the old end is in the default range of the revision that is answered.
+    const grown = world();
+    grown.timeline.snapshot = async () => { const out = snap(3, grown.markers); grown.revision = 4; grown.markers = [...grown.markers, { at_ms: 90000, kind: 'chapter', title: 'Tunnel end' }]; return out; };
+    const longer = await createSearchService(grown).readRequest(OBJECT, anon, { q: 'tunnel', kinds: 'markers' });
+    assert.equal(longer.revision, 4);
+    assert.equal(longer.to_ms, 90001, 'the default end covers the current markers');
+    assert.deepEqual(longer.matches.map((m) => m.at_ms), [5000, 90000]);
+    const grownSpeech = world();
+    grownSpeech.onRead = () => { grownSpeech.revision = 4; grownSpeech.markers = [...grownSpeech.markers, { at_ms: 90000, kind: 'chapter', title: 'Tunnel end' }]; };
+    assert.deepEqual((await createSearchService(grownSpeech).readRequest(OBJECT, anon, { q: 'tunnel' })).matches.map((m) => [m.kind, m.at_ms]),
+        [['transcript', 1000], ['marker', 5000], ['marker', 90000]]);
+
     // Coverage: scene and vision have no index behind this search; they are named, never silently empty.
     assert.deepEqual(fresh.tracks.scene, { available: false, reason: 'not_indexed' });
     assert.deepEqual(fresh.tracks.vision, { available: false, reason: 'not_indexed' });
