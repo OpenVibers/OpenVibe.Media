@@ -4,7 +4,9 @@
 
 - **Hover pictures are made for every new recording and clip of 20 s or more, up to 240, on several small sheets
   (2026-12-28).** `MEDIA_ENRICH_ON_READY` is now on by default (`0` turns it off): a finished recording, a cut clip or a
-  completed video upload queues its `object.sprite` job, unless it is known to be shorter than 20 s. In the heavy lane
+  completed video upload queues its `object.sprite` job, unless it is known to be shorter than 20 s. One the queueing
+  left out (its room of `MEDIA_ENRICH_BACKFILL_BATCH` was full, its read failed, the process stopped between) is queued by
+  the worker's catch-up every 5 min once room opens, so no new video stays `pending` for good. In the heavy lane
   every enrichment job now waits while any other job of the lane is due, so a recording's own work always goes first.
   The default sheet: up to 240 pictures, evenly spaced and never closer than 5 s (`min_gap_s`; a caller that names
   `frames` keeps the old 2 s floor), 160 px wide, 10 across and at most 6 rows a sheet (`sheet_rows`). Each sheet is the
@@ -25,7 +27,8 @@
   a refusal is the missing id's 404. Only public items may be cached (index 60 s, sheet an hour under its content
   name); the rest is `private, no-store`. With the service on, its snapshot gains these frames when it has none, and
   where it has no timeline the sprite answers. Every other timeline path stays 404 while the service is off
-  (`server/timelines/sprite-frames.js`).
+  (`server/timelines/sprite-frames.js`). The sheet path has the timeline routes' CORS preflight on both mounts, so a
+  signed-in viewer's bearer read from another site (openvibe.video) is not sent to the tenant preflight.
 
 - **The preview and thumbnail backfills read each item's last job from an index, once per window (2026-12-28).**
   Finding the newest `preview.make` / `thumbnail.regenerate` job of a vod or clip was the database's busiest statement
