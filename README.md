@@ -446,8 +446,9 @@ delete (`restorable_until` in the result; restore through `POST /api/v1/objects/
 legacy-managed one (a VOD, clip or file) are refused. The object's owner may act, and so may an admin or owner of its
 project (asked of Network with `network.project.member.read`, `server/registry/projects.js`); anyone else gets
 `resources.unknown_resource`. Dry runs; the first final answer (`done` or `refused`) per (caller, project, key) is kept
-in `media_control_log` and returned for a repeat. A `failed` answer (Network could not say, nothing changed) is not
-kept, so a retry with the same key decides again. `test/resource-control.test.js`.
+in `media_control_log` and returned for a repeat; the same key with another request is refused, also while the first is
+still being decided. A `failed` answer (Network could not say, or answered something other than its membership answer;
+nothing changed) is not kept, so a retry with the same key decides again. `test/resource-control.test.js`.
 
 ## Restore drills (`MEDIA_DRILL=1`)
 

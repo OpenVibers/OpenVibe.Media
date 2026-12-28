@@ -5,7 +5,8 @@
  * Media's own client-credentials token. The control API (server/registry/resource-control.js) uses it so a project's
  * admins can delete the objects its apps stored.
  *
- *   await createProjects().isAdmin(projectId, subjectId)   → true | false; throws when Network cannot answer
+ *   await createProjects().isAdmin(projectId, subjectId)   → true | false; throws when Network cannot answer, or answers
+ *                                                            something that is not its membership answer
  */
 const { serviceAuth } = require('openvibe-contracts');
 const config = require('../config');
@@ -28,10 +29,18 @@ function createProjects({
         const res = await fetchImpl(`${base}/internal/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(subjectId)}`, {
             headers: { Accept: 'application/json', ...(await tokens.authHeaders()) }, signal: AbortSignal.timeout(10_000),
         });
-        if (res.status === 404) return false;
-        if (!res.ok) throw new Error(`Network answered ${res.status} for a project membership`);
+        // Only Network's own answers decide (network.project-member-result@1, or its 404 project.member_not_found): any
+        // other answer (a proxy's page, a body that is not that membership) is "could not say", never "not an admin".
         const out = await res.json().catch(() => null);
-        return !!out && out.project_id === projectId && out.subject === subjectId && ADMIN_ROLES.has(out.role) && out.archived === false;
+        if (res.status === 404) {
+            if (out && out.code === 'project.member_not_found') return false;
+            throw new Error('Network answered 404 without project.member_not_found for a project membership');
+        }
+        if (!res.ok) throw new Error(`Network answered ${res.status} for a project membership`);
+        if (!out || out.project_id !== projectId || out.subject !== subjectId || typeof out.role !== 'string' || typeof out.archived !== 'boolean') {
+            throw new Error('Network answered a project membership Media could not read');
+        }
+        return ADMIN_ROLES.has(out.role) && out.archived === false;
     }
 
     return { isAdmin };
