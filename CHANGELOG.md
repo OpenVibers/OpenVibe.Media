@@ -8,8 +8,10 @@
   tenant and type. The backfills sent it again for every candidate in their window, every 2 to 5 minutes, and mostly
   about the same items. Migration `0071` adds an expand-only expression index on `(app_id, job_type, params kind,
   params id, created_at DESC, id DESC)` for those two job types. The sweeps now read the last job of every candidate
-  in one statement (`server/jobs/attempts.js`), so each item is one index entry. Due times and what gets queued do
-  not change.
+  in one statement (`server/jobs/attempts.js`), so each item is one index entry. An item that list calls due is asked
+  again, alone, right before it is queued: a job of it that ended while the sweep checked the items before it (a
+  stored copy's HEAD takes time) is seen, as the one-item read saw it, and is not queued a second time. Due times and
+  what gets queued do not change.
 
 - **Pictures and clips follow who may see the recording they come from (2026-12-28).** The thumbnail object of a
   private VOD or clip is private too, so `/o/<id>` asks it for a signature as it asks the VOD (`/download` still signs

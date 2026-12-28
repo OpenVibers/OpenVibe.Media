@@ -425,6 +425,15 @@ function pictureUnreadable(row) {
     return require('../thumbnails/thumbnail-service').pictureState(row && row.thumbnail_url) === 'unknown';
 }
 
+/** Whether this job drew a picture: only a successful draw (a frame produced) stops a dark picture being redone; a
+ *  skipped job drew nothing (media_unavailable) and a cancelled or failed try produced nothing. */
+function drew(last) {
+    if (!last || last.status !== 'succeeded') return false;
+    let result = null;
+    try { result = typeof last.result === 'string' ? JSON.parse(last.result) : last.result; } catch { /* legacy draw */ }
+    return !(result && result.skipped === true);
+}
+
 /** The earliest moment the next attempt may run; Infinity while one is queued or running. */
 function dueAt(last, sourceId = null, sourceSig = null) {
     if (!last) return 0;
@@ -527,19 +536,18 @@ async function sweepKind(app, kind, { now, batch, minAgeMs }) {
         if (!looks[i]) continue;
         const { dark } = looks[i];
         const last = lasts.get(String(row.id)) || null;
-        if (dark && last && last.status === 'succeeded') {
-            // Only a successful draw (a frame produced) stops a dark picture being redone; a skipped job drew nothing
-            // (media_unavailable) and a cancelled or failed try produced nothing, so its source is checked again.
-            let lastResult = null;
-            try { lastResult = typeof last.result === 'string' ? JSON.parse(last.result) : last.result; } catch { /* legacy draw */ }
-            if (!(lastResult && lastResult.skipped === true)) continue;
-        }
+        if (dark && drew(last)) continue;
         missing++;
         if (last && (last.status === 'queued' || last.status === 'running')) continue;
         try {
             const source = await checkSource(app, kind, row.id);
             if (!source.ok) continue;
             if (now < dueAt(last, source.sourceId, source.sourceSig)) continue;
+            // Asked again right before the write: the list above was read at the start of the window and the source
+            // checks before this one take time (a stored copy's HEAD), so a job of this item may have ended since.
+            const fresh = (await latestAttempts(app, TYPE, kind, [row.id])).get(String(row.id)) || null;
+            if (dark && drew(fresh)) { missing--; continue; }
+            if (now < dueAt(fresh, source.sourceId, source.sourceSig)) continue;
             const out = await require('./queue').enqueue({
                 appId: app, type: TYPE, params: { kind, id: row.id },
                 dedupeActive: true, createdBy: 'system:thumbnail-backfill',

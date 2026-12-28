@@ -304,6 +304,9 @@ async function sweepKind(appId, kind, { now, batch, minAgeMs }) {
         missing++;
         if (now < dueAt(lasts.get(String(row.id)) || null)) continue;
         try {
+            // Asked again right before the write: the list above was read at the start of the window, and a job of this
+            // item may have ended since (one item, one index entry; only for items the list calls due).
+            if (now < dueAt((await latestAttempts(appId, TYPE, kind, [row.id])).get(String(row.id)) || null)) continue;
             const out = await require('./queue').enqueue({ appId, type: TYPE, params: { kind, id: row.id }, dedupeActive: true, createdBy: 'system:preview-backfill' });
             if (out && out.created && queued < batch) queued++;
             if (queued >= batch) break;
