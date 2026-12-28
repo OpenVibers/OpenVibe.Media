@@ -71,12 +71,12 @@ const crypto = require('node:crypto');
         return { id, objectId };
     }
     const LAYOUT = { count: 12, interval_seconds: 6, columns: 4, rows: 3, tile_width: 160, tile_height: 90, black_tiles: [2] };
-    async function giveSprite(objectId, bytes = Buffer.from(`sheet of ${objectId}`)) {
+    async function giveSprite(objectId, bytes = Buffer.from(`sheet of ${objectId}`), layout = LAYOUT) {
         const file = path.join(tmp, `sprite-${objectId}-${bytes.length}.jpg`);
         fs.writeFileSync(file, bytes);
         const variantId = await model.createObject({ app_id: 'live', kind: 'asset', visibility: 'private', lifecycle_status: 'ready',
             mime_type: 'image/jpeg', size_bytes: bytes.length, owner_subject: 'user:fixture', owner_user_id: 5,
-            metadata: { sprite: LAYOUT, source_duration_seconds: 72 } });
+            metadata: { sprite: layout, source_duration_seconds: layout.count * layout.interval_seconds } });
         await model.upsertLocation(variantId, { provider: 'local', key: file, state: 'present', size_bytes: bytes.length });
         await model.setVariant(objectId, 'sprite', variantId);
         return bytes;
@@ -141,7 +141,7 @@ const crypto = require('node:crypto');
         const f = r.json.frames;
         assert.equal(f.status, 'ready');
         assert.deepEqual(f.recent, []);
-        assert.equal(f.max_distance_ms, 6000);
+        assert.equal(f.max_distance_ms, 3000, 'no farther than the edge of the missing tile 2');
         assert.equal(r.json.ranges, undefined, 'no ranges: the page paints the whole video');
         const sh = f.sheets[0];
         assert.match(sh.url, new RegExp(`^/v1/timelines/${v.objectId}/sheets/[a-f0-9]{16}\\.jpg$`));
@@ -162,6 +162,56 @@ const crypto = require('node:crypto');
         assert.notEqual(sheetOf(again), sheetOf(r));
         sameAsMissing(await get(sheetOf(r)), 'the replaced sheet');
         assert.equal((await get(sheetOf(again))).buf.toString(), 'a newer, longer sheet');
+    });
+
+    // The player's own picker (the pinned openvibe-shared ov-timeline.js frameFor), fed the index as the watch page feeds
+    // it: no ranges in the answer, so the page's one range is the whole duration.
+    const { frameFor } = require(path.join(path.dirname(require.resolve('openvibe-shared/package.json')), 'ov-timeline.js'));
+    const pick = (frames, ms, durationMs = 72000) => {
+        const f = frameFor(frames, ms, [{ from: 0, to: durationMs }]);
+        return f ? f.at : null;
+    };
+
+    await check('missing-interval-no-nearest-preview: the player shows no neighbour inside a missing tile\'s interval', async () => {
+        const v = await item('vod');
+        await giveSprite(v.objectId);
+        const { frames } = (await get(`/v1/timelines/${v.objectId}`)).json;
+        // Tile 2 (12-18 s) was filled black: nothing there, the old index showed 9 s at 15 s and 21 s from 15.001 s.
+        for (const ms of [12001, 13000, 15000, 15001, 16500, 17999]) assert.equal(pick(frames, ms), null, `${ms} ms is in the gap`);
+        assert.equal(pick(frames, 9000), 9000, 'the tile before the gap still chooses itself');
+        assert.equal(pick(frames, 21000), 21000, 'the tile after the gap still chooses itself');
+        assert.equal(pick(frames, 11999), 9000);
+        assert.equal(pick(frames, 18001), 21000);
+        // Every moment outside the gap still shows its own tile.
+        for (let ms = 1; ms < 72000; ms += 250) {
+            if (ms >= 12000 && ms <= 18000) continue;
+            const tile = Math.min(11, Math.floor(ms / 6000));
+            assert.equal(pick(frames, ms), tile * 6000 + 3000, `${ms} ms shows tile ${tile}`);
+        }
+    });
+
+    await check('missing-interval-no-nearest-preview: gaps at the ends and side by side stay empty, short tiles too', async () => {
+        const layout = { count: 36, interval_seconds: 2, columns: 6, rows: 6, tile_width: 160, tile_height: 90, black_tiles: [0, 7, 8, 35] };
+        const v = await item('vod');
+        await giveSprite(v.objectId, Buffer.from('a two-second sheet'), layout);
+        const { frames } = (await get(`/v1/timelines/${v.objectId}`)).json;
+        assert.equal(frames.max_distance_ms, 1000);
+        for (const ms of [0, 1000, 1999, 14001, 15000, 16000, 17999, 70001, 71500, 71999]) assert.equal(pick(frames, ms), null, `${ms} ms is in a gap`);
+        assert.equal(pick(frames, 2500), 3000);
+        assert.equal(pick(frames, 13500), 13000);
+        assert.equal(pick(frames, 18500), 19000);
+        assert.equal(pick(frames, 69500), 69000);
+    });
+
+    await check('a sheet with no missing tile keeps a full interval of reach, never above the contract\'s 30 s', async () => {
+        const v = await item('vod');
+        await giveSprite(v.objectId, Buffer.from('a whole sheet'), { ...LAYOUT, black_tiles: undefined });
+        const r = (await get(`/v1/timelines/${v.objectId}`)).json.frames;
+        assert.equal(r.max_distance_ms, 6000);
+        assert.equal(r.sheets[0].tiles.length, 12);
+        const sparse = await item('vod', { duration: 36000 });
+        await giveSprite(sparse.objectId, Buffer.from('a sparse sheet'), { count: 100, interval_seconds: 360, columns: 10, rows: 10, tile_width: 160, tile_height: 90 });
+        assert.equal((await get(`/v1/timelines/${sparse.objectId}`)).json.frames.max_distance_ms, 30000, 'media/frames-preview.v1.json caps it at 30000');
     });
 
     await check('a clip has them too', async () => {

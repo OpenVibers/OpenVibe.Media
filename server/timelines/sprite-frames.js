@@ -12,8 +12,9 @@
  *
  * and the sheet itself at /v1/timelines/<id>/sheets/<name>, where the name changes with the sheet's content. A
  * recording with no sheet yet answers status "pending" (200): the bar shows the time alone, never an error. Tiles the
- * sprite job filled black for missing footage are left out, so a gap shows no fake picture. No `ranges`: the page then
- * paints the whole duration of the video it plays.
+ * sprite job filled black for missing footage are left out, and max_distance_ms stops at the edge of their intervals
+ * (reachOf), so a gap shows no fake picture and no neighbour's either. No `ranges`: the page then paints the whole
+ * duration of the video it plays.
  *
  * Access is the object's own, asked on every read of the index and of each sheet, by the watch page's rules
  * (server/public/routes.js serveMediaRecord): the share row's audience when it has one, else the visibility column;
@@ -152,6 +153,24 @@ function sheetName(variant) {
     return `${token}.${variant.mime_type === 'image/webp' ? 'webp' : 'jpg'}`;
 }
 
+/**
+ * How far from its own moment a tile may illustrate the bar (max_distance_ms). The player shows the nearest tile within
+ * this distance (ov-timeline frameFor), and the index has no ranges to fence a missing tile off, so the distance alone
+ * keeps a gap empty: it never reaches past the edge of a missing tile's interval [j·interval, (j+1)·interval) from the
+ * tile on either side of it. Without a missing tile it stays a full interval (at least 5 s); never above the
+ * contract's 30 s (media/frames-preview.v1.json), never below its 1 ms.
+ */
+function reachOf(layout, black, atMs) {
+    const intervalMs = layout.interval_seconds * 1000;
+    let reach = Math.min(30000, Math.max(5000, Math.ceil(intervalMs)));
+    for (const j of black) {
+        if (j >= layout.count) continue;
+        if (atMs.has(j - 1)) reach = Math.min(reach, Math.round(j * intervalMs) - atMs.get(j - 1));
+        if (atMs.has(j + 1)) reach = Math.min(reach, atMs.get(j + 1) - Math.round((j + 1) * intervalMs));
+    }
+    return Math.max(1, reach);
+}
+
 /** The frames block for an object: "ready" with its sheet, or "pending" while it has none the route can serve. */
 async function framesOf(objectId, record) {
     const pending = { status: 'pending', max_distance_ms: PENDING_DISTANCE_MS, sheets: [], recent: [] };
@@ -163,16 +182,19 @@ async function framesOf(objectId, record) {
     const { sampleAt } = require('../jobs/previews');
     const black = new Set(layout.black_tiles);
     const tiles = [];
+    const atMs = new Map();
     for (let i = 0; i < layout.count; i++) {
         if (black.has(i)) continue;
         const at = durationS > 0 ? sampleAt(layout, durationS, i) : i * layout.interval_seconds + layout.interval_seconds / 2;
-        tiles.push({ index: i, at_ms: Math.max(0, Math.round(at * 1000)) });
+        const ms = Math.max(0, Math.round(at * 1000));
+        atMs.set(i, ms);
+        tiles.push({ index: i, at_ms: ms });
     }
     if (!tiles.length) return pending;
     const toMs = Math.round((durationS > 0 ? durationS : layout.count * layout.interval_seconds) * 1000);
     return {
         status: 'ready',
-        max_distance_ms: Math.max(5000, Math.ceil(layout.interval_seconds * 1000)),
+        max_distance_ms: reachOf(layout, black, atMs),
         sheets: [{
             url: `/v1/timelines/${objectId}/sheets/${sheetName(sp.object)}`, from_ms: 0, to_ms: toMs,
             cols: layout.columns, rows: layout.rows, tile_w: layout.tile_width, tile_h: layout.tile_height, tiles,

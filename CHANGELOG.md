@@ -8,7 +8,10 @@
   answers the index the players read (`frames { status, max_distance_ms, sheets [{ url, from_ms, to_ms, cols, rows,
   tile_w, tile_h, tiles [{ index, at_ms }] }], recent }`, `gaps`) from its `sprite` variant, and the sheet at
   `/v1/timelines/<id>/sheets/<name>`, a name that changes with the sheet. Without a sheet yet it answers status
-  `pending` (200), so the bar shows the time and no error. Access is the watch page's, asked on every read of the index
+  `pending` (200), so the bar shows the time and no error. A tile the sprite job filled black for missing footage is
+  left out, and `max_distance_ms` stops at the edge of its interval, so the player's nearest-tile pick (ov-timeline
+  `frameFor`) never shows a neighbour inside the gap (it is a full interval, at least 5 s, at most the contract's
+  30 s, when no tile is missing). Access is the watch page's, asked on every read of the index
   and of each sheet: private, Specific people and sandbox items only for their owning app, owner, staff and share list;
   a refusal is the missing id's 404. A sandbox item stays closed whatever its share row says: a public or link share
   row no longer opens a closed item's pictures to every signed-in viewer (the SDK's `canView` grants those audiences
