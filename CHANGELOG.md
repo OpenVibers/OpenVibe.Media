@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- **Seek-bar hover pictures for finished recordings and clips, without the live timeline service (2026-12-28).**
+  Every watch page (openvibe.video, `/v`, `/c`) asks `GET /v1/timelines/<med_ id>` for its frames index; with
+  `MEDIA_TIMELINE_ENABLED` off (production) all 24 measured on 12-28 answered 404. A finished recording or clip now
+  answers the index the players read (`frames { status, max_distance_ms, sheets [{ url, from_ms, to_ms, cols, rows,
+  tile_w, tile_h, tiles [{ index, at_ms }] }], recent }`, `gaps`) from its `sprite` variant, and the sheet at
+  `/v1/timelines/<id>/sheets/<name>`, a name that changes with the sheet. Without a sheet yet it answers status
+  `pending` (200), so the bar shows the time and no error. A tile the sprite job filled black for missing footage is
+  left out; there the bar shows the nearest picture, at most one interval away (5 to 30 s), as on a live stream.
+  Access is the watch page's, asked on every read of the index
+  and of each sheet: private, Specific people and sandbox items only for their owning app, owner, staff and share list;
+  a refusal is the missing id's 404. A sandbox item stays closed whatever its share row says: a public or link share
+  row no longer opens a closed item's pictures to every signed-in viewer (the SDK's `canView` grants those audiences
+  to everybody, so `mayReadClosed` no longer asks it for them; also `/t/`). The pictures are cut from
+  the item's own video, so whoever may watch its page may see them: a public clip of a closed recording has them, as
+  it has its page. A source under review or gone still makes a clip's missing. Only public items may be cached (a ready
+  index 60 s, a sheet 5 minutes under its content name; a pending index never); the rest
+  is `private, no-store`. A public or unlisted sheet may be painted by another site (openvibe.video), a closed one
+  only on this site. Made private, the item's index and sheets are purged at Cloudflare with its pictures. With the
+  service on, its snapshot gains these frames when it has none, and where it has no timeline the sprite answers
+  under the same rules. Every other timeline path stays 404 while the service is off
+  (`server/timelines/sprite-frames.js`, `server/thumbnails/private-pictures.js`).
+
 - **The preview and thumbnail backfills read each item's last job from an index, once per window (2026-12-28).**
   Finding the newest `preview.make` / `thumbnail.regenerate` job of a vod or clip was the database's busiest statement
   in production (11-18 to 12-28: 2.1 million reads, 22 ms each, 13 hours). Each read went through every job of the

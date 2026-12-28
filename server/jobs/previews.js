@@ -460,6 +460,7 @@ module.exports = {
     // At most 12 frames: the light work of a sprite, on the same lane and paths.
     frames: { lane: 'heavy', maxAttempts: 3, timeoutMs: 30 * 60 * 1000, needsObject: true, validate: validateFrames, run: runSprite },
     spriteLayout,
+    sampleAt,    // where tile i was taken: the seek-bar index (timelines/sprite-frames.js) names the same times
     framesLayout,
     initRowFor,  // tested directly: each segment decodes with its own init (materialized clips, F3.6)
     rowBuffer,   // tested directly: the durable ranged-GET guards
