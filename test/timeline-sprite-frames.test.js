@@ -10,6 +10,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
+const crypto = require('node:crypto');
 
 (async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-timeline-sprite-frames-'));
@@ -18,7 +19,10 @@ const http = require('node:http');
         VOD_PATH: dir('vods'), CLIPS_PATH: dir('clips'), FILES_PATH: dir('files'), THUMBNAILS_PATH: dir('thumbnails'),
         PASTES_PATH: dir('pastes'), OBJECTS_PATH: dir('objects'), MEDIA_PUBLIC_URL: 'https://media.fixture.test',
         MEDIA_JOBS_ENABLED: '0', MEDIA_INVARIANT_SCAN_HOURS: '0',
+        OV_NETWORK_URL: 'https://openvibe.network', OV_NETWORK_INTERNAL_URL: 'https://openvibe.network',
+        MEDIA_CLOUDFLARE_PURGE_TOKEN: 'cf-test-token', MEDIA_CLOUDFLARE_ZONE_ID: 'zone-test',
     });
+    delete process.env.OV_OAUTH_CLIENT_SECRET;
     delete process.env.MEDIA_TIMELINE_ENABLED;
 
     const express = require('express');
@@ -28,6 +32,21 @@ const http = require('node:http');
     const { createTimelineService } = require('../server/timelines/service');
     const { createStore } = require('../server/timelines/store');
     const sprites = require('../server/timelines/sprite-frames');
+    const sharingLib = require('../server/sharing');
+    const { ids } = require('openvibe-contracts');
+
+    // Signed-in viewers carry a real Network token, verified the way the watch page verifies it.
+    const keys = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    require('../server/auth')._setNetworkPublicKeyForTests(keys.publicKey.export({ type: 'spki', format: 'pem' }));
+    const enc = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+    const signIn = (subject) => {
+        const t = Math.floor(Date.now() / 1000);
+        const input = `${enc({ alg: 'RS256', typ: 'JWT' })}.${enc({ sub: 1, subject_id: subject, username: 'someone', role: 'user',
+            iss: 'https://openvibe.network', aud: ['openvibe.network', 'openvibe.media'], iat: t, exp: t + 600 })}`;
+        return { authorization: `Bearer ${input}.${crypto.sign('RSA-SHA256', Buffer.from(input), keys.privateKey).toString('base64url')}` };
+    };
+    const STRANGER = ids.newId('user');
+    const FRIEND = ids.newId('user');
 
     await db.upsertApp({ app_id: 'live', api_key: 'live-key-sprites' });
     await db.upsertApp({ app_id: 'sbx', api_key: 'sbx-key-sprites' });
@@ -63,12 +82,22 @@ const http = require('node:http');
         return bytes;
     }
 
-    // Shares: the watch page's audience authority, stubbed (a row per item; a failing lookup on demand).
-    const shares = new Map();
+    // Shares: the real share store (the SDK's canView, which grants a public or link audience to everybody), with a
+    // failing lookup on demand.
+    const real = sharingLib.createSharing({ db: db.getDb(), config: require('../server/config'), log: console,
+        networkJson: async () => { throw Object.assign(new Error('no Network here'), { status: 404 }); } });
     let shareFails = false;
-    const sharing = {
-        shareOf: async (kind, id) => { if (shareFails) throw new Error('db down'); return shares.get(`${kind}:${id}`) || null; },
-        canView: async () => false,
+    const sharing = Object.assign(Object.create(real), {
+        shareOf: async (kind, id) => { if (shareFails) throw new Error('db down'); return await real.shareOf(kind, id); },
+    });
+    const setShare = async (kind, id, audience) => {
+        await real.register(kind, id, 'private');
+        await db.run("UPDATE shares SET audience = ? WHERE service = 'media' AND kind = ? AND resource_id = ?", [audience, kind, String(id)]);
+    };
+    const addMember = async (kind, id, subject) => {
+        await db.run(`INSERT INTO share_members (service, kind, resource_id, subject, role, added_by, added_at)
+                      VALUES ('media', ?, ?, ?::jsonb, 'viewer', ?::jsonb, now())`,
+        [kind, String(id), JSON.stringify({ type: 'user', id: subject }), JSON.stringify({ type: 'service', id: 'media' })]);
     };
     const listen = async (routes) => {
         const app = express();
@@ -87,7 +116,7 @@ const http = require('node:http');
         let json = null;
         try { json = JSON.parse(buf.toString()); } catch { /* bytes */ }
         return { status: r.status, cache: r.headers.get('cache-control'), acao: r.headers.get('access-control-allow-origin'),
-            type: r.headers.get('content-type'), buf, json };
+            type: r.headers.get('content-type'), corp: r.headers.get('cross-origin-resource-policy'), buf, json };
     };
 
     let failed = 0;
@@ -149,6 +178,11 @@ const http = require('node:http');
         const r = await get(`/v1/timelines/${v.objectId}`);
         assert.equal(r.status, 200);
         assert.deepEqual(r.json, { frames: { status: 'pending', max_distance_ms: 10000, sheets: [], recent: [] }, gaps: [] });
+        assert.equal(r.cache, 'private, no-store', 'a pending answer is never kept: the retry 30 s later must see the sheet');
+        await giveSprite(v.objectId);
+        const later = await get(`/v1/timelines/${v.objectId}`);
+        assert.equal(later.json.frames.status, 'ready');
+        assert.equal(later.cache, 'public, max-age=60');
     });
 
     await check('unlisted: anyone with the link, never a shared cache', async () => {
@@ -160,6 +194,7 @@ const http = require('node:http');
         const s = await get(sheetOf(r));
         assert.equal(s.status, 200);
         assert.equal(s.cache, 'private, no-store');
+        assert.equal(s.corp, 'cross-origin', 'openvibe.video paints the sheet of an unlisted link it plays');
     });
 
     await check('private: not found for strangers (index and sheet), its owning app reads it uncached', async () => {
@@ -174,18 +209,25 @@ const http = require('node:http');
         const s = await get(sheetOf(own), LIVE);
         assert.equal(s.status, 200);
         assert.equal(s.cache, 'private, no-store');
+        assert.equal(s.corp, 'same-site', 'a closed sheet stays on this site');
     });
 
     await check('shared with named people: the share row decides, over a public column', async () => {
         const v = await item('vod');
         await giveSprite(v.objectId);
-        shares.set(`vod:${v.id}`, { audience: 'people' });
+        await setShare('vod', v.id, 'people');
+        await addMember('vod', v.id, FRIEND);
         sameAsMissing(await get(`/v1/timelines/${v.objectId}`), 'people index, not on the list');
+        sameAsMissing(await get(`/v1/timelines/${v.objectId}`, signIn(STRANGER)), 'people index, signed in, not on the list');
         const own = await get(`/v1/timelines/${v.objectId}`, LIVE);
         assert.equal(own.status, 200);
         assert.equal(own.cache, 'private, no-store');
         sameAsMissing(await get(sheetOf(own)), 'people sheet, not on the list');
-        shares.delete(`vod:${v.id}`);
+        sameAsMissing(await get(sheetOf(own), signIn(STRANGER)), 'people sheet, signed in, not on the list');
+        const friend = await get(`/v1/timelines/${v.objectId}`, signIn(FRIEND));
+        assert.equal(friend.status, 200, 'a member of the list reads it');
+        assert.equal(friend.cache, 'private, no-store');
+        assert.equal((await get(sheetOf(own), signIn(FRIEND))).status, 200);
     });
 
     await check('a sandbox tenant\'s item is never open, even marked public', async () => {
@@ -195,6 +237,75 @@ const http = require('node:http');
         const own = await get(`/v1/timelines/${v.objectId}`, { authorization: 'Bearer sbx-key-sprites' });
         assert.equal(own.status, 200);
         assert.equal(own.cache, 'private, no-store');
+    });
+
+    await check('a sandbox item with a public or link share row: a signed-in stranger still gets not found', async () => {
+        for (const audience of ['public', 'link']) {
+            const v = await item('vod', { app: 'sbx' });
+            await giveSprite(v.objectId);
+            await setShare('vod', v.id, audience);
+            sameAsMissing(await get(`/v1/timelines/${v.objectId}`, signIn(STRANGER)), `sandbox ${audience} share: index`);
+            const own = await get(`/v1/timelines/${v.objectId}`, { authorization: 'Bearer sbx-key-sprites' });
+            assert.equal(own.status, 200, 'its own app still reads it');
+            sameAsMissing(await get(sheetOf(own), signIn(STRANGER)), `sandbox ${audience} share: sheet`);
+            sameAsMissing(await get(sheetOf(own)), `sandbox ${audience} share: sheet, anonymous`);
+        }
+    });
+
+    // A public clip of another recording: its source decides with it (service.js sourcePolicy).
+    async function clipOf(source, { visibility = 'public' } = {}) {
+        const c = await item('clip', { visibility });
+        await db.run('UPDATE clips SET vod_id = ? WHERE id = ?', [source.id, c.id]);
+        await model.setRelationship(c.objectId, 'clip_of', source.objectId, {});
+        await giveSprite(c.objectId);
+        return c;
+    }
+
+    await check('a public clip of a quarantined recording: not found, index and sheet, service off', async () => {
+        const v = await item('vod');
+        const c = await clipOf(v);
+        const before = await get(`/v1/timelines/${c.objectId}`);
+        assert.equal(before.status, 200, 'the control: while its source is clear');
+        await db.run("UPDATE media_objects SET review_status = 'quarantined' WHERE id = ?", [v.objectId]);
+        sameAsMissing(await get(`/v1/timelines/${c.objectId}`), 'source quarantined: index');
+        sameAsMissing(await get(sheetOf(before)), 'source quarantined: sheet');
+    });
+
+    await check('a public clip of a private recording: only whoever may read the source, never cached', async () => {
+        const v = await item('vod', { visibility: 'private' });
+        const c = await clipOf(v);
+        sameAsMissing(await get(`/v1/timelines/${c.objectId}`), 'private source: index, anonymous');
+        sameAsMissing(await get(`/v1/timelines/${c.objectId}`, signIn(STRANGER)), 'private source: index, signed in');
+        const own = await get(`/v1/timelines/${c.objectId}`, LIVE);
+        assert.equal(own.status, 200);
+        assert.equal(own.cache, 'private, no-store');
+        sameAsMissing(await get(sheetOf(own)), 'private source: sheet, anonymous');
+    });
+
+    await check('a public clip of an unlisted recording: open, but never in a shared cache', async () => {
+        const v = await item('vod', { visibility: 'unlisted' });
+        const c = await clipOf(v);
+        const r = await get(`/v1/timelines/${c.objectId}`);
+        assert.equal(r.status, 200);
+        assert.equal(r.cache, 'private, no-store');
+        assert.equal((await get(sheetOf(r))).cache, 'private, no-store');
+    });
+
+    await check('made private: its seek-bar index and every sheet under it leave Cloudflare with its pictures', async () => {
+        const v = await item('vod');
+        await giveSprite(v.objectId);
+        await db.run("UPDATE vods SET visibility = 'private', is_public = 0 WHERE id = ?", [v.id]);
+        const bodies = [];
+        const fetchImpl = async (url, opts) => { bodies.push(JSON.parse(opts.body)); return new Response(JSON.stringify({ success: true }), { status: 200 }); };
+        const out = await require('../server/thumbnails/private-pictures').rename('vod', v.id, { fetchImpl });
+        await out.purge;
+        const files = bodies.flatMap((b) => b.files || []);
+        const prefixes = bodies.flatMap((b) => b.prefixes || []);
+        for (const mount of ['/v1/timelines', '/api/v1/timelines']) {
+            assert.ok(files.includes(`https://media.fixture.test${mount}/${v.objectId}`), `${mount}: the index`);
+            assert.ok(prefixes.includes(`media.fixture.test${mount}/${v.objectId}/`), `${mount}: every sheet, by prefix`);
+        }
+        assert.ok(!files.some((f) => /\/(t|p)\/med_/.test(f)), 'an object id is never sent as a picture name');
     });
 
     await check('public, then private: the next read of the index and of the sheet is refused', async () => {
@@ -255,6 +366,14 @@ const http = require('node:http');
             assert.equal(fallback.status, 200);
             assert.equal(fallback.json.frames.status, 'ready');
             assert.equal((await get(sheetOf(fallback), {}, on.base)).status, 200);
+            // The service refuses a clip whose source is quarantined (404); the sprite must not answer in its place.
+            const src = await item('vod');
+            const c = await clipOf(src);
+            const open = await get(`/v1/timelines/${c.objectId}`, {}, on.base);
+            assert.equal(open.status, 200, 'the control: while its source is clear');
+            await db.run("UPDATE media_objects SET review_status = 'quarantined' WHERE id = ?", [src.objectId]);
+            sameAsMissing(await get(`/v1/timelines/${c.objectId}`, {}, on.base), 'service on, source quarantined: index');
+            sameAsMissing(await get(sheetOf(open), {}, on.base), 'service on, source quarantined: sheet');
         } finally { on.server.close(); }
     });
 

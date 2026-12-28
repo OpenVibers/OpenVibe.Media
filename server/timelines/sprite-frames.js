@@ -19,9 +19,11 @@
  * (server/public/routes.js serveMediaRecord): the share row's audience when it has one, else the visibility column;
  * public and unlisted open to anyone with the link; private and Specific people only to the owning app, the owner,
  * staff and the share list (thumbnails/private-pictures.js mayReadClosed); a developer project's sandbox is closed
- * like private. The object must be ready and clear of review. Anyone refused gets exactly the "not found" a missing id
- * gets. Only a public item is cacheable (index a minute, sheets an hour under their content name); everything else is
- * `private, no-store`. A share lookup that fails answers 503, never the pictures.
+ * like private, whatever its share row says. The object must be ready and clear of review, and so must every source
+ * of a clip (sourcesOf, the timeline service's rule). Anyone refused gets exactly the "not found" a missing id gets.
+ * Only a public item with public sources is cacheable (a ready index a minute, never a pending one; sheets an hour
+ * under their content name); everything else is `private, no-store`. A share lookup that fails answers 503, never
+ * the pictures.
  */
 const crypto = require('node:crypto');
 const db = require('../db/database');
@@ -34,19 +36,79 @@ const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SHEET = /^([a-f0-9]{16})\.(jpg|webp)$/;
 const PENDING_DISTANCE_MS = 10000;
 const INDEX_PUBLIC = 'public, max-age=60';
-// An hour, not a year: an item made private keeps its old public copy at the edge at most this long.
+// An hour, not a year: an item made private is purged at the edge with its pictures (private-pictures.js rename), and
+// where no purge is configured keeps its old public copy at most this long.
 const SHEET_PUBLIC = 'public, max-age=3600, immutable';
 
-/** The finished recording or clip behind an object id, or null (still recording, not ready, under review, gone). */
+const visibilityOf = (record) => record.visibility || (Number(record.is_public) ? 'public' : 'private');
+
+/** The vods or clips row of an object, as { kind, record }, or null. */
+async function recordOf(objectId) {
+    const vod = await db.get('SELECT * FROM vods WHERE object_id = ? ORDER BY id LIMIT 1', [objectId]);
+    if (vod) return { kind: 'vod', record: vod };
+    const clip = await db.get('SELECT * FROM clips WHERE object_id = ? ORDER BY id LIMIT 1', [objectId]);
+    return clip ? { kind: 'clip', record: clip } : null;
+}
+
+/**
+ * What a clip's (or a joined recording's) sources add to its access, by the timeline service's rule
+ * (service.js sourcePolicy): each source (its clip_of edge, the clip row's vod_id, a recording's parts, and theirs in
+ * turn) must exist and be clear of review, or the item is missing; a private source opens it only to whoever may read
+ * that source; a source that is not public makes it uncacheable. null when a source refuses.
+ */
+async function sourcesOf(obj, record, out = { closed: false, gates: [] }, seen = new Set()) {
+    if (seen.size >= 4 || seen.has(obj.id)) return null;
+    seen = new Set(seen).add(obj.id);
+    const sources = [];
+    if (require('../vod/recordings').isRecording(obj)) {
+        const parts = await db.all('SELECT v.object_id, v.visibility FROM media_recording_parts p LEFT JOIN vods v ON v.id = p.vod_id AND v.app_id = ? WHERE p.recording_object_id = ? ORDER BY p.seq',
+            [obj.app_id, obj.id]);
+        if (!parts.length || parts.length > 200) return null;
+        sources.push(...parts);
+    }
+    if (obj.kind === 'clip') {
+        const ancestry = await db.all("SELECT to_object_id AS object_id FROM media_relationships WHERE from_object_id = ? AND relation = 'clip_of' LIMIT 2", [obj.id]);
+        if (ancestry.length > 1 || (model.parseJson(obj.metadata, {}).utc_clip === true && !ancestry.length)) return null;
+        sources.push(...ancestry);
+    }
+    if (record && record.vod_id != null) {
+        const vod = await db.get('SELECT * FROM vods WHERE id = ?', [Number(record.vod_id)]);
+        if (vod && !sources.some((p) => p.object_id && p.object_id === vod.object_id)) {
+            if (!vod.object_id) {
+                // A source with no object has no review state to ask: its own visibility still closes the clip.
+                if (visibilityOf(vod) === 'private') out.gates.push({ kind: 'vod', record: vod });
+                if (visibilityOf(vod) !== 'public') out.closed = true;
+            } else sources.push({ object_id: vod.object_id });
+        }
+    }
+    for (const p of sources) {
+        const src = p.object_id ? await model.getObject(p.object_id) : null;
+        if (!src || !safe(src)) return null;
+        const row = await recordOf(src.id);
+        const isPrivate = src.visibility === 'private' || p.visibility === 'private' || (row && visibilityOf(row.record) === 'private');
+        if (isPrivate) {
+            if (!row) return null;   // nobody can be shown to read a private source that has no row
+            out.gates.push(row);
+        }
+        if (src.visibility !== 'public' || (p.visibility && p.visibility !== 'public') || (row && visibilityOf(row.record) !== 'public')) out.closed = true;
+        if (!(await sourcesOf(src, row && row.record, out, seen))) return null;
+    }
+    return out;
+}
+
+/** The finished recording or clip behind an object id, or null (still recording, not ready, under review, gone, or a
+ *  source that is under review or gone). */
 async function targetOf(objectId) {
     if (!OBJECT.test(String(objectId || ''))) return null;
     const obj = await model.getObject(objectId);
     if (!obj || obj.lifecycle_status !== 'ready' || !safe(obj)) return null;
-    const vod = await db.get('SELECT * FROM vods WHERE object_id = ? ORDER BY id LIMIT 1', [objectId]);
-    if (vod) return vod.clips_only || Number(vod.is_recording) ? null : { kind: 'vod', record: vod, object: obj };
-    const clip = await db.get('SELECT * FROM clips WHERE object_id = ? ORDER BY id LIMIT 1', [objectId]);
-    if (clip) return (clip.status || 'ready') !== 'ready' ? null : { kind: 'clip', record: clip, object: obj };
-    return null;
+    const found = await recordOf(objectId);
+    if (!found) return null;
+    const { kind, record } = found;
+    if (kind === 'vod' && (record.clips_only || Number(record.is_recording))) return null;
+    if (kind === 'clip' && (record.status || 'ready') !== 'ready') return null;
+    const sources = await sourcesOf(obj, record);
+    return sources ? { kind, record, object: obj, sources } : null;
 }
 
 /** The request's identity, as the watch page reads it (an app key, a Network sign-in), once per request. */
@@ -60,22 +122,26 @@ async function identify(req) {
     await run(require('../sharing').attachViewer);
 }
 
-/** { allowed, cacheable } for this request and item. A failed lookup throws (the route answers 503). */
-async function decide(req, { kind, record }) {
-    const visibility = record.visibility || (Number(record.is_public) ? 'public' : 'private');
+/** { allowed, cacheable, open } for this request and item (open: anyone with the link may read it, so another site's
+ *  player may paint its sheet). A failed lookup throws (the route answers 503). */
+async function decide(req, { kind, record, sources = { closed: false, gates: [] } }) {
+    const visibility = visibilityOf(record);
     let audience = visibility === 'private' ? 'private' : visibility === 'unlisted' ? 'link' : 'public';
     const sharing = req.app && req.app.locals ? req.app.locals.sharing : null;
     if (sharing) {
         const share = await sharing.shareOf(kind, record.id);
         if (share && ['public', 'link', 'people', 'private'].includes(share.audience)) audience = share.audience;
     }
+    const { mayReadClosed } = require('../thumbnails/private-pictures');
     const sandbox = await db.isSandboxTenant(record.app_id);
-    if (sandbox || audience === 'people' || audience === 'private') {
-        await identify(req);
-        const allowed = await require('../thumbnails/private-pictures').mayReadClosed(req, kind, record);
-        return { allowed, cacheable: false };
+    const closed = sandbox || audience === 'people' || audience === 'private';
+    if (closed || sources.gates.length) await identify(req);
+    if (closed && !(await mayReadClosed(req, kind, record))) return { allowed: false, cacheable: false, open: false };
+    for (const gate of sources.gates) {
+        if (!(await mayReadClosed(req, gate.kind, gate.record))) return { allowed: false, cacheable: false, open: false };
     }
-    return { allowed: true, cacheable: audience === 'public' && visibility === 'public' };
+    const open = !closed && !sources.gates.length;
+    return { allowed: true, open, cacheable: open && !sources.closed && audience === 'public' && visibility === 'public' };
 }
 
 /** The sheet's content name: it changes whenever a new sheet replaces the old one. */
@@ -142,7 +208,8 @@ async function index(req, res) {
         const d = await decide(req, target);
         if (!d.allowed) return notFound(res);
         const frames = await framesOf(objectId, target.record);
-        res.set('Cache-Control', d.cacheable ? INDEX_PUBLIC : 'private, no-store');
+        // A pending answer is never kept: the player asks again in 30 s and must see the sheet that finished meanwhile.
+        res.set('Cache-Control', d.cacheable && frames.status === 'ready' ? INDEX_PUBLIC : 'private, no-store');
         if (d.cacheable) res.set('Access-Control-Allow-Origin', '*');
         return res.json({ frames, gaps: [] });
     } catch (err) { return res.headersSent ? res.end() : unavailable(res, err); }
@@ -167,8 +234,8 @@ async function sheet(req, res) {
             'Content-Type': m[2] === 'webp' ? 'image/webp' : 'image/jpeg',
             'Content-Length': String(bytes.length),
             'X-Content-Type-Options': 'nosniff',
-            // Another site's player may paint a public sheet; a closed one stays on this site.
-            'Cross-Origin-Resource-Policy': d.cacheable ? 'cross-origin' : 'same-site',
+            // Another site's player (openvibe.video) may paint a public or unlisted sheet; a closed one stays on this site.
+            'Cross-Origin-Resource-Policy': d.open ? 'cross-origin' : 'same-site',
         });
         if (d.cacheable) res.set('Access-Control-Allow-Origin', '*');
         return req.method === 'HEAD' ? res.end() : res.end(bytes);

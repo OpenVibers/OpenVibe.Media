@@ -10,10 +10,17 @@
   `/v1/timelines/<id>/sheets/<name>`, a name that changes with the sheet. Without a sheet yet it answers status
   `pending` (200), so the bar shows the time and no error. Access is the watch page's, asked on every read of the index
   and of each sheet: private, Specific people and sandbox items only for their owning app, owner, staff and share list;
-  a refusal is the missing id's 404. Only public items may be cached (index 60 s, sheet an hour under its content
-  name); the rest is `private, no-store`. With the service on, its snapshot gains these frames when it has none, and
-  where it has no timeline the sprite answers. Every other timeline path stays 404 while the service is off
-  (`server/timelines/sprite-frames.js`).
+  a refusal is the missing id's 404. A sandbox item stays closed whatever its share row says: a public or link share
+  row no longer opens a closed item's pictures to every signed-in viewer (the SDK's `canView` grants those audiences
+  to everybody, so `mayReadClosed` no longer asks it for them; also `/t/`). A clip's sources decide with it, by the
+  timeline service's rule: a source under review or gone makes it missing, a private source opens it only to whoever
+  may read that source, a source that is not public keeps it out of shared caches. Only public items with public
+  sources may be cached (a ready index 60 s, sheet an hour under its content name; a pending index never); the rest
+  is `private, no-store`. A public or unlisted sheet may be painted by another site (openvibe.video), a closed one
+  only on this site. Made private, the item's index and sheets are purged at Cloudflare with its pictures. With the
+  service on, its snapshot gains these frames when it has none, and where it has no timeline the sprite answers
+  under the same rules. Every other timeline path stays 404 while the service is off
+  (`server/timelines/sprite-frames.js`, `server/thumbnails/private-pictures.js`).
 
 - **The preview and thumbnail backfills read each item's last job from an index, once per window (2026-12-28).**
   Finding the newest `preview.make` / `thumbnail.regenerate` job of a vod or clip was the database's busiest statement

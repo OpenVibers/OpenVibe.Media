@@ -29,6 +29,10 @@ const COLUMNS = ['thumbnail_url', 'preview_url', 'preview_webm_url'];
 const tableOf = (kind) => (kind === 'clip' ? 'clips' : 'vods');
 const dir = () => path.resolve(config.thumbnails.path);
 const isPrivate = (row) => (row.visibility || (Number(row.is_public) ? 'public' : 'private')) === 'private';
+const OPEN_AUDIENCES = ['public', 'link'];
+// A recording's or clip's seek-bar index and sheet (server/timelines/sprite-frames.js) live under its object id.
+const OBJECT_ID = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
+const TIMELINE_MOUNTS = ['/v1/timelines', '/api/v1/timelines'];
 const PRIVATE_SQL = "COALESCE(NULLIF(visibility, ''), CASE WHEN is_public = 1 THEN 'public' ELSE 'private' END) = 'private'";
 
 /** The file name a stored picture URL names when it is this item's own (/t/, or the first preview release's /p/). */
@@ -53,9 +57,11 @@ function freshName(kind, id, old) {
 async function rename(kind, id, { fetchImpl = globalThis.fetch, now = Date.now } = {}) {
     const out = { renamed: 0, missing: 0, purge: Promise.resolve(null) };
     const table = tableOf(kind);
-    const row = await db.get(`SELECT id, visibility, is_public, ${COLUMNS.join(', ')} FROM ${table} WHERE id = ?`, [Number(id)]);
+    const row = await db.get(`SELECT id, visibility, is_public, object_id, ${COLUMNS.join(', ')} FROM ${table} WHERE id = ?`, [Number(id)]);
     if (!row || !isPrivate(row)) return out;
     const old = [];
+    // Its seek-bar index and sheet were cacheable while it was public: they leave Cloudflare's cache with the pictures.
+    if (OBJECT_ID.test(String(row.object_id || ''))) old.push(String(row.object_id));
     const moves = [];
     for (const col of COLUMNS) {
         const from = ownName(kind, row.id, row[col]);
@@ -137,7 +143,8 @@ async function sweepPurges({ fetchImpl = globalThis.fetch, now = Date.now } = {}
     return out;
 }
 
-/** Purge the old names' URLs (/t/ and /p/) and their ?w=&fmt= variants (by prefix). Off when not configured. */
+/** Purge the old names' URLs (/t/ and /p/) and their ?w=&fmt= variants (by prefix), and for an object id its seek-bar
+ *  index and every sheet under it (by prefix). Off when not configured. */
 async function purge(names, fetchImpl) {
     const { purgeToken, zoneId } = config.cloudflare || {};
     if (!names.length || !purgeToken || !zoneId) return null;
@@ -151,9 +158,13 @@ async function purge(names, fetchImpl) {
         const j = await r.json().catch(() => null);
         if (!r.ok || !j || j.success !== true) throw new Error(`Cloudflare answered ${r.status}`);
     };
-    const files = names.flatMap((n) => [`${base}/t/${n}`, `${base}/p/${n}`]);
+    const pictures = names.filter((n) => !OBJECT_ID.test(n));
+    const objects = names.filter((n) => OBJECT_ID.test(n));
+    const files = [...pictures.flatMap((n) => [`${base}/t/${n}`, `${base}/p/${n}`]),
+        ...objects.flatMap((id) => TIMELINE_MOUNTS.map((m) => `${base}${m}/${id}`))];
+    const prefixes = [...pictures.map((n) => `${host}/t/${n}`), ...objects.flatMap((id) => TIMELINE_MOUNTS.map((m) => `${host}${m}/${id}/`))];
     for (let i = 0; i < files.length; i += 30) await call({ files: files.slice(i, i + 30) });
-    await call({ prefixes: names.map((n) => `${host}/t/${n}`) });
+    for (let i = 0; i < prefixes.length; i += 30) await call({ prefixes: prefixes.slice(i, i + 30) });
     return { ok: true, files: files.length };
 }
 
@@ -180,7 +191,14 @@ async function mayReadClosed(req, kind, row, name = null) {
         const obj = await db.get('SELECT owner_subject FROM media_objects WHERE legacy_ref = ?', [`legacy:${row.app_id}:${kind}:${row.id}`]);
         if (viewer && obj && obj.owner_subject && obj.owner_subject === viewer.subject.id) return true;
         const sharing = req.app && req.app.locals ? req.app.locals.sharing : null;
-        if (sharing && await sharing.canView(kind, row.id, claims)) return true;
+        // canView admits everybody to a public or link audience: a closed item whose share row says so (a sandbox's,
+        // or a row the column has not caught up with yet) does not ask it, so only the checks above open it. A people
+        // or private row asks it for its list and a pending transfer.
+        if (sharing) {
+            const share = typeof sharing.shareOf === 'function' ? await sharing.shareOf(kind, row.id) : null;
+            if (share && OPEN_AUDIENCES.includes(share.audience)) return false;
+            if (await sharing.canView(kind, row.id, claims)) return true;
+        }
     }
     return false;
 }
