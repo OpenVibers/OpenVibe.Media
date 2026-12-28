@@ -5,8 +5,11 @@ const db = require('../db/database');
 const LIMIT = 10e9; // decimal GB, across B2 and R2, per UTC day
 const SHA256 = /^[a-f0-9]{64}$/i;
 
+/** The bytes a copy must hold: the object's current content hash. A location's own checksum is what was recorded when
+ *  that copy was written and may be stale (model.js recordCopyChecksum), so it stands in only when the object has none:
+ *  a copy holding an old revision is not proven good by its own old hash, nor a copy holding the current one damaged. */
 function knownDigest(loc, obj) {
-    const value = loc.checksum || obj.content_hash;
+    const value = obj.content_hash || loc.checksum;
     return SHA256.test(value || '') ? value.toLowerCase() : null;
 }
 
@@ -46,7 +49,8 @@ async function sameProjection(loc, obj) {
     return !!current;
 }
 
-/** Returns null when no migration verdict can be made. Never deletes or overwrites a copy. */
+/** Returns null when no migration verdict can be made, else { state, note, receipt, checksum } with the checksum the row now
+ *  records. Never deletes or overwrites a copy. */
 async function check(loc, obj, h, { head, read } = {}) {
     if (loc.provider_checksum) return null;
     const expected = knownDigest(loc, obj);
@@ -62,7 +66,7 @@ async function check(loc, obj, h, { head, read } = {}) {
         [loc.provider === 'b2' ? h.metadataSha256 : h.checksumSha256, expected || digest, provenIn(loc),
             loc.id, loc.key, loc.bucket ?? null, loc.checksum, loc.size_bytes, loc.state, obj.content_hash]);
         if (saved.changes !== 1) return null;
-        return { state: 'present', note: 'store SHA-256 checked by HEAD', receipt: loc.provider === 'b2' ? h.metadataSha256 : h.checksumSha256 };
+        return { state: 'present', note: 'store SHA-256 checked by HEAD', receipt: loc.provider === 'b2' ? h.metadataSha256 : h.checksumSha256, checksum: expected || digest };
     }
     const size = Number(h.size);
     if (!read || !head || !h.etag || !await reserve(size)) return null;
@@ -82,7 +86,8 @@ async function check(loc, obj, h, { head, read } = {}) {
     [actual.sha256.toLowerCase(), h.etag, matches ? actual.sha256.toLowerCase() : expected, provenIn(loc), loc.id, loc.key, loc.bucket ?? null,
         loc.checksum, loc.size_bytes, loc.state, obj.content_hash]);
     if (saved.changes !== 1) return null;
-    return { state: matches ? 'present' : 'corrupt', note: matches ? 'one-time SHA-256 read, revision retained' : 'one-time SHA-256 read differs from recorded content', receipt: actual.sha256.toLowerCase() };
+    return { state: matches ? 'present' : 'corrupt', note: matches ? 'one-time SHA-256 read, revision retained' : 'one-time SHA-256 read differs from recorded content', receipt: actual.sha256.toLowerCase(),
+        checksum: matches ? actual.sha256.toLowerCase() : expected };
 }
 
 module.exports = { check, provenIn, remaining, reserve, storeDigest, LIMIT };

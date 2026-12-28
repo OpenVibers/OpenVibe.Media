@@ -207,6 +207,23 @@ const path = require('path');
     // Old copies that can never be settled (every read of them fails) take turns with everything else: within five runs of two,
     // each of three such copies and two ordinary objects has had its look.
     await db.run('DELETE FROM media_legacy_audit_days');
+
+    // held-to-the-object-hash: a copy is checked against the object's current content hash; its row's own checksum may be
+    // the stale hash of an older revision. A store SHA-256 that is the content is good, an old row hash notwithstanding;
+    // a read that finds the old revision's bytes (the row's own hash) is not the content.
+    const oldSum = crypto.createHash('sha256').update('older revision').digest('hex');
+    const staleRow = async (provider, key) => {
+        const o = await create(provider, key);
+        await db.run('UPDATE media_locations SET checksum = ? WHERE object_id = ?', [oldSum, o.id]);
+        return o;
+    };
+    const nativeGood = await job.verifyObject(await staleRow('r2', 'legacy/stale-row-native'), { ...opts, read: noRead,
+        head: async () => ({ size: bytes.length, etag: 'e', checksumSha256: Buffer.from(sum, 'hex').toString('base64') }) });
+    assert.deepStrictEqual([nativeGood.locations[0].state, nativeGood.good_providers], ['present', ['r2']], 'R2 SHA-256 of the content is good');
+    const oldRead = await job.verifyObject(await staleRow('b2', 'legacy/stale-row-read'), { ...opts,
+        head: async () => ({ size: bytes.length, etag: 'e' }), read: async () => ({ sha256: oldSum, size: bytes.length }) });
+    assert.deepStrictEqual([oldRead.locations[0].state, oldRead.good_providers], ['corrupt', []], 'the old revision is not the content');
+
     await db.run("UPDATE media_objects SET lifecycle_status = 'deleted'");
     const waiting = [];
     for (const k of ['a', 'b', 'c']) waiting.push((await create('r2', `legacy/stuck-${k}`)).id);

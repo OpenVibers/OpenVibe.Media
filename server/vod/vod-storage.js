@@ -387,7 +387,31 @@ async function tierReceipts(vodId, key) {
     const receipt = (p) => (row(p).provider_etag ? null : row(p).provider_checksum || null);
     const readOnce = (p) => (row(p).provider_etag && row(p).provider_checksum ? { sha: row(p).provider_checksum.toLowerCase(), etag: row(p).provider_etag } : null);
     const corrupt = (p) => row(p).state === 'corrupt' || !!(readOnce(p) && row(p).checksum && readOnce(p).sha !== row(p).checksum.toLowerCase());
-    return { b2Corrupt: corrupt('b2'), r2Corrupt: corrupt('r2'), b2: receipt('b2'), r2: receipt('r2'), r2Sha: receipt('r2') ? row('r2').checksum || null : null, b2Read: readOnce('b2'), r2Read: readOnce('r2') };
+    const obj = await db.get('SELECT o.content_hash FROM media_objects o JOIN vods v ON v.object_id = o.id WHERE v.id = ?', [vodId]);
+    const vodSha = /^[a-f0-9]{64}$/i.test(obj?.content_hash || '') ? obj.content_hash.toLowerCase() : null;
+    return { b2Corrupt: corrupt('b2'), r2Corrupt: corrupt('r2'), b2: receipt('b2'), r2: receipt('r2'), r2Sha: receipt('r2') ? row('r2').checksum || null : null, b2Read: readOnce('b2'), r2Read: readOnce('r2'), vodSha };
+}
+
+/** The whole-file SHA-256 a copy is known to hold now, or null: B2's SHA-256 metadata or what the one read found while its
+ *  revision stands; for R2 that read, a single-part store SHA-256, or the SHA-256 recorded with a receipt R2 still shows. */
+function knownB2Sha(b2Head, recorded = {}) {
+    if (b2Head?.metadataSha256) return b2Head.metadataSha256.toLowerCase();
+    return recorded.b2Read && b2Head?.etag === recorded.b2Read.etag ? recorded.b2Read.sha : null;
+}
+function knownR2Sha(r2Head, recorded = {}) {
+    if (recorded.r2Read && r2Head?.etag === recorded.r2Read.etag) return recorded.r2Read.sha;
+    if (/^[A-Za-z0-9+/]{43}=$/.test(r2Head?.checksumSha256 || '')) return Buffer.from(r2Head.checksumSha256, 'base64').toString('hex');
+    return recorded.r2 && recorded.r2 === r2Head?.checksumSha256 && recorded.r2Sha ? String(recorded.r2Sha).toLowerCase() : null;
+}
+
+/** May a promotion with no local file copy B2 over the R2 copy that is there (r2MatchesB2 said no)? Not when R2 may be the
+ *  only good copy: one an audit judged (either copy read once, or R2 found damaged, a verdict that may rest on a stale
+ *  hash), or one known to hold the VOD's current content. Then B2 must be known to hold the VOD's current content too. */
+function b2MayReplaceR2(r2Head, b2Head, recorded = {}) {
+    if (!r2Head) return true;
+    const vod = recorded.vodSha || null;
+    const judged = !!(recorded.b2Read || recorded.r2Read || recorded.r2Corrupt) || (!!vod && knownR2Sha(r2Head, recorded) === vod);
+    return !judged || (!!vod && knownB2Sha(b2Head, recorded) === vod);
 }
 
 /**
@@ -1121,6 +1145,9 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
         if (r2MatchesB2(r2Head, b2Head, recorded)) {
             if (b2Sha && r2Head.checksumSha256) { r2Receipt = r2Head.checksumSha256; r2Sha = b2Sha; }
         } else {
+            if (!fs.existsSync(local) && !b2MayReplaceR2(r2Head, b2Head, recorded)) {
+                return { ok: false, error: 'B2 copy is not known to hold the VOD content; the R2 copy was not written over' };
+            }
             // uploadFile / copyBetweenProviders HEAD the copy against the receipt of the bytes they sent.
             const sent = fs.existsSync(local) ? await uploadFile('r2', key, local) : await copyBetweenProviders('b2', 'r2', key);
             const size = sent?.size ?? (await headObject('r2', key))?.size;
@@ -2146,6 +2173,7 @@ module.exports = {
     expectedR2Checksum,
     r2HoldsB2Bytes,
     r2MatchesB2,
+    b2MayReplaceR2,
     r2ReceiptForB2,
 };
 

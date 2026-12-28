@@ -212,6 +212,70 @@ const path = require('path');
         assert.strictEqual(await providerOf(10), 'r2');
     });
 
+    // The scheduled audit (verify job, real HEAD and bounded read against the store), then the promotion it informs. An old
+    // B2-only VOD with a leftover R2 copy at its key, no local file; the VOD's current content hash is `good`.
+    const job = require('../server/objects/verify-job');
+    const reconcile = require('../server/objects/reconcile');
+    const audited = async (id, { b2, r2, b2Hash, r2Hash, r2Native = false, readB2 = true }) => {
+        const key = await addVod(id, 'b2', b2.length);
+        const objectId = (await db.get('SELECT object_id FROM vods WHERE id = ?', [id])).object_id;
+        await model.upsertLocation(objectId, { provider: 'r2', bucket: 'r2-bucket', key, state: 'pending', size_bytes: r2.length });
+        buckets['b2-bucket'].set(key, { body: b2, checksum: false }); buckets['r2-bucket'].set(key, { body: r2, checksum: r2Native });
+        await db.run('UPDATE media_objects SET content_hash = ? WHERE id = ?', [sha(r2).digest('hex'), objectId]);
+        for (const [provider, hash] of [['b2', b2Hash], ['r2', r2Hash]]) {
+            await db.run('UPDATE media_locations SET checksum = ? WHERE object_id = ? AND provider = ?', [hash, objectId, provider]);
+        }
+        const read = async (provider, ...rest) => {
+            if (provider === 'b2' && !readB2) throw new Error('test: the B2 read fails');
+            return await job.defaultRead(provider, ...rest);
+        };
+        await job.verifyObject(await model.getObject(objectId), { head: reconcile.defaultHead, read,
+            upload: async () => { throw new Error('unexpected upload'); }, hashMaxBytes: 0, repairCorrupt: false, budget: { left: 0 } });
+        return { key, states: Object.fromEntries((await db.all('SELECT provider, state FROM media_locations WHERE object_id = ? AND provider IN (\'b2\', \'r2\')', [objectId])).map((r) => [r.provider, r.state])) };
+    };
+    // stale-b2-hash-keeps-r2: both copies are read once. B2's row names the hash of the older bytes it holds, R2 holds the
+    // VOD's content. Held to the VOD hash, B2 is the copy that is not the content, and the promotion keeps R2.
+    await check('stale-b2-hash-keeps-r2', async () => {
+        const good = crypto.randomBytes(2400), old = crypto.randomBytes(2400);
+        const { key, states } = await audited(11, { b2: old, r2: good, b2Hash: sha(old).digest('hex'), r2Hash: null });
+        assert.deepStrictEqual(states, { b2: 'corrupt', r2: 'present' }, 'each copy is held to the VOD hash, not to its row\'s own');
+        const res = await storage.promoteToR2(11, { trigger: 'admin', reason: 'test: stale B2 hash' });
+        assert.strictEqual(res.ok, false, JSON.stringify(res));
+        assert.ok(buckets['r2-bucket'].get(key).body.equals(good), 'the only good copy is not written over');
+        assert.strictEqual(await providerOf(11), 'b2');
+    });
+    // stale-r2-hash-keeps-r2: R2's row names an old hash, but R2's own SHA-256 is the VOD's. That is a good copy, not a
+    // damaged one, and a B2 copy of other bytes that no read checked (the read failed) never replaces it.
+    await check('stale-r2-hash-keeps-r2', async () => {
+        const good = crypto.randomBytes(2300), bad = crypto.randomBytes(2300), older = sha(crypto.randomBytes(8)).digest('hex');
+        const { key, states } = await audited(12, { b2: bad, r2: good, b2Hash: null, r2Hash: older, r2Native: true, readB2: false });
+        assert.deepStrictEqual(states, { b2: 'pending', r2: 'present' }, 'R2\'s own SHA-256 is the VOD content; B2 is unchecked');
+        await storage.promoteToR2(12, { trigger: 'admin', reason: 'test: stale R2 hash' });
+        assert.ok(buckets['r2-bucket'].get(key).body.equals(good), 'the good R2 copy is not written over');
+    });
+    // unproven-b2-never-replaces-judged-r2: whatever the rows say of R2 (here: found damaged before), a promotion with no
+    // local file copies B2 over it only when B2 is known to hold the VOD content: unchecked B2 is refused, B2 read once and
+    // found to be the VOD content repairs R2.
+    await check('unproven-b2-never-replaces-judged-r2', async () => {
+        const good = crypto.randomBytes(2200), r2Bytes = crypto.randomBytes(2200);
+        for (const [id, proven] of [[13, false], [14, true]]) {
+            const key = await addVod(id, 'b2', good.length);
+            const objectId = (await db.get('SELECT object_id FROM vods WHERE id = ?', [id])).object_id;
+            await model.upsertLocation(objectId, { provider: 'r2', bucket: 'r2-bucket', key, state: 'corrupt', size_bytes: r2Bytes.length });
+            await db.run('UPDATE media_objects SET content_hash = ? WHERE id = ?', [sha(good).digest('hex'), objectId]);
+            buckets['b2-bucket'].set(key, { body: good, checksum: false }); buckets['r2-bucket'].set(key, { body: r2Bytes, checksum: false });
+            if (proven) await readOnce(id, 'b2', good);
+            const res = await storage.promoteToR2(id, { trigger: 'admin', reason: 'test: R2 judged' });
+            assert.strictEqual(res.ok, proven, JSON.stringify(res));
+            assert.ok(buckets['r2-bucket'].get(key).body.equals(proven ? good : r2Bytes), proven ? 'proven B2 bytes repair R2' : 'R2 is not written over from unchecked bytes');
+        }
+        const vod = sha(good).digest('hex'), head = { size: 1, etag: '"e"' };
+        assert.strictEqual(storage.b2MayReplaceR2(null, head, { r2Corrupt: true, vodSha: vod }), true, 'no R2 copy, nothing to lose');
+        assert.strictEqual(storage.b2MayReplaceR2(head, head, { r2Corrupt: true, vodSha: null }), false, 'no VOD hash, nothing to prove B2 by');
+        assert.strictEqual(storage.b2MayReplaceR2(head, { ...head, metadataSha256: vod }, { r2Corrupt: true, vodSha: vod }), true);
+        assert.strictEqual(storage.b2MayReplaceR2(head, head, {}), true, 'copies no audit judged move as before');
+    });
+
     s3.close();
     globalThis.fetch = realFetch;
     assert.deepStrictEqual(failed, [], `failed: ${failed.join(', ')}`);
