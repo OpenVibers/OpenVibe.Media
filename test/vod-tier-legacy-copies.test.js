@@ -276,6 +276,24 @@ const path = require('path');
         assert.strictEqual(storage.b2MayReplaceR2(head, head, {}), true, 'copies no audit judged move as before');
     });
 
+    // stale-local-file-stays-out: B2 is missing, an old file lies on the disk, and R2 holds the recording (its one read says so).
+    await check('stale-local-file-stays-out', async () => {
+        const good = crypto.randomBytes(1900), old = crypto.randomBytes(1900), hex = (b) => sha(b).digest('hex');
+        const key = await addVod(31, 'r2', 1900), file = (await db.get('SELECT file_path FROM vods WHERE id = 31')).file_path;
+        buckets['r2-bucket'].set(key, { body: good, checksum: false }); await readOnce(31, 'r2', good);
+        await db.run('UPDATE media_objects SET content_hash = ? WHERE id = (SELECT object_id FROM vods WHERE id = 31)', [hex(good)]);
+        await db.run("UPDATE vods SET storage_provider = 'b2' WHERE id = 31");
+        const local = storage.localPathForVod ? storage.localPathForVod({ file_path: file }) : file;
+        fs.mkdirSync(path.dirname(local), { recursive: true }); fs.writeFileSync(local, old);
+        const res = await storage.promoteToR2(31, { trigger: 'admin', reason: 'test: an old file on the disk' });
+        assert.strictEqual(res.ok, false, JSON.stringify(res));
+        assert.ok(buckets['r2-bucket'].get(key).body.equals(good), 'the recording stays'); assert.ok(!buckets['b2-bucket'].has(key), 'and the old file goes nowhere');
+        // The recording itself on the disk is a source as before.
+        fs.writeFileSync(local, good);
+        const ok = await storage.promoteToR2(31, { trigger: 'admin', reason: 'test: the recording on the disk' });
+        assert.strictEqual(ok.ok, true, JSON.stringify(ok)); assert.ok(buckets['b2-bucket'].get(key).body.equals(good));
+    });
+
     s3.close();
     globalThis.fetch = realFetch;
     assert.deepStrictEqual(failed, [], `failed: ${failed.join(', ')}`);

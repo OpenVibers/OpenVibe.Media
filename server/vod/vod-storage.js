@@ -1115,6 +1115,12 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
         let b2Head = await headObject('b2', key);
         let b2Written = false;
         const localHash = fs.existsSync(local) ? await require('./b2-native-upload').sha256File(local) : null;
+        // A local file is a source only while it is the recording: when R2 is known to hold the VOD's current content and the
+        // file holds something else (an old one left behind), nothing is uploaded over either copy.
+        if (localHash) {
+            const known = await tierReceipts(vodId, key), there = known.vodSha && known.vodSha !== localHash ? await headObject('r2', key) : null;
+            if (there && knownR2Sha(there, known) === known.vodSha) return { ok: false, error: 'the local file is not the VOD content that R2 holds; nothing was copied' };
+        }
         if (!b2Head || (localHash && (b2Head.size !== fs.statSync(local).size || b2Head.metadataSha256 !== localHash))) {
             if (!fs.existsSync(local)) return { ok: false, error: 'No source available for promotion' };
             await uploadFile('b2', key, local);
