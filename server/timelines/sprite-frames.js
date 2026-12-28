@@ -13,16 +13,25 @@
  * and each sheet at /v1/timelines/<id>/sheets/<name>, where the name changes with the sheet's content (a sprite of
  * several sheets lists them all; an older single-sheet sprite is one). A
  * recording with no sheet yet answers status "pending" (200): the bar shows the time alone, never an error. Tiles the
- * sprite job filled black for missing footage are left out, so a gap shows no fake picture. No `ranges`: the page then
- * paints the whole duration of the video it plays.
+ * sprite job filled black for missing footage are left out; there the bar shows the nearest picture, at most one
+ * interval away, as it does on a live stream, and nothing in the middle of a wide gap. (The index has one reach for
+ * the whole bar, so an exact edge at every gap cannot be said in it.) No `ranges`: the page then paints the whole
+ * duration of the video it plays.
  *
- * Access is the object's own, asked on every read of the index and of each sheet, by the watch page's rules
- * (server/public/routes.js serveMediaRecord): the share row's audience when it has one, else the visibility column;
- * public and unlisted open to anyone with the link; private and Specific people only to the owning app, the owner,
- * staff and the share list (thumbnails/private-pictures.js mayReadClosed); a developer project's sandbox is closed
- * like private. The object must be ready and clear of review. Anyone refused gets exactly the "not found" a missing id
- * gets. Only a public item is cacheable (index a minute, sheets an hour under their content name); everything else is
- * `private, no-store`. A share lookup that fails answers 503, never the pictures.
+ * Access is one sentence: whoever may watch the item's page may see its hover pictures, and nobody else. They are cut
+ * from the item's own video, so they show nothing that video does not. The rule is the watch page's
+ * (server/public/routes.js serveMediaRecord), asked on every read of the index and of each sheet: the share row's
+ * audience when it has one, else the visibility column; public and unlisted open to anyone with the link; private and
+ * Specific people only to the owning app, the owner, staff and the share list (thumbnails/private-pictures.js
+ * mayReadClosed). A public clip of a closed recording therefore has its pictures, as it has its page: its owner
+ * published that clip. test/timeline-sprite-frames.test.js asks both addresses and compares.
+ * Two things are stricter than the page: a developer project's sandbox is closed like private whatever its share row
+ * says, and an item under review, or cut from something under review, has none.
+ *
+ * Anyone refused gets exactly the "not found" a missing id gets. Only a public item is cacheable: a ready index for a
+ * minute, never a pending one; a sheet for five minutes under its content name, so one that is closed or put under
+ * review afterwards is gone from every cache in that time even where nothing purges it. Everything else is `private,
+ * no-store`. A share lookup that fails answers 503, never the pictures.
  */
 const crypto = require('node:crypto');
 const db = require('../db/database');
@@ -35,19 +44,63 @@ const OBJECT = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SHEET = /^([a-f0-9]{16})\.(jpg|webp)$/;
 const PENDING_DISTANCE_MS = 10000;
 const INDEX_PUBLIC = 'public, max-age=60';
-// An hour, not a year: an item made private keeps its old public copy at the edge at most this long.
-const SHEET_PUBLIC = 'public, max-age=3600, immutable';
+const SHEET_PUBLIC = 'public, max-age=300';
 
-/** The finished recording or clip behind an object id, or null (still recording, not ready, under review, gone). */
+const visibilityOf = (record) => record.visibility || (Number(record.is_public) ? 'public' : 'private');
+
+/** The vods or clips row of an object, as { kind, record }, or null. */
+async function recordOf(objectId) {
+    const vod = await db.get('SELECT * FROM vods WHERE object_id = ? ORDER BY id LIMIT 1', [objectId]);
+    if (vod) return { kind: 'vod', record: vod };
+    const clip = await db.get('SELECT * FROM clips WHERE object_id = ? ORDER BY id LIMIT 1', [objectId]);
+    return clip ? { kind: 'clip', record: clip } : null;
+}
+
+/**
+ * Is everything an item was cut or joined from there and clear of review? Its clip_of edge, a clip row's vod_id, a
+ * recording's parts, and theirs in turn, four deep. Who may see a source does not matter here (see above): review does.
+ */
+async function sourcesClear(obj, record, seen = new Set()) {
+    if (seen.size >= 4 || seen.has(obj.id)) return false;
+    seen = new Set(seen).add(obj.id);
+    const ids = [];
+    if (require('../vod/recordings').isRecording(obj)) {
+        const parts = await db.all('SELECT v.object_id FROM media_recording_parts p LEFT JOIN vods v ON v.id = p.vod_id AND v.app_id = ? WHERE p.recording_object_id = ? ORDER BY p.seq',
+            [obj.app_id, obj.id]);
+        if (!parts.length || parts.length > 200) return false;
+        ids.push(...parts.map((x) => x.object_id));
+    }
+    if (obj.kind === 'clip') {
+        const ancestry = await db.all("SELECT to_object_id AS object_id FROM media_relationships WHERE from_object_id = ? AND relation = 'clip_of' LIMIT 2", [obj.id]);
+        if (ancestry.length > 1 || (model.parseJson(obj.metadata, {}).utc_clip === true && !ancestry.length)) return false;
+        ids.push(...ancestry.map((x) => x.object_id));
+    }
+    if (record && record.vod_id != null) {
+        // A source row that is gone, or has no object, has no review state to ask.
+        const vod = await db.get('SELECT object_id FROM vods WHERE id = ?', [Number(record.vod_id)]);
+        if (vod && vod.object_id) ids.push(vod.object_id);
+    }
+    for (const id of new Set(ids)) {
+        const src = id ? await model.getObject(id) : null;
+        if (!src || !safe(src)) return false;
+        const row = await recordOf(src.id);
+        if (!(await sourcesClear(src, row && row.record, seen))) return false;
+    }
+    return true;
+}
+
+/** The finished recording or clip behind an object id, or null (still recording, not ready, under review, gone, or a
+ *  source that is under review or gone). */
 async function targetOf(objectId) {
     if (!OBJECT.test(String(objectId || ''))) return null;
     const obj = await model.getObject(objectId);
     if (!obj || obj.lifecycle_status !== 'ready' || !safe(obj)) return null;
-    const vod = await db.get('SELECT * FROM vods WHERE object_id = ? ORDER BY id LIMIT 1', [objectId]);
-    if (vod) return vod.clips_only || Number(vod.is_recording) ? null : { kind: 'vod', record: vod, object: obj };
-    const clip = await db.get('SELECT * FROM clips WHERE object_id = ? ORDER BY id LIMIT 1', [objectId]);
-    if (clip) return (clip.status || 'ready') !== 'ready' ? null : { kind: 'clip', record: clip, object: obj };
-    return null;
+    const found = await recordOf(objectId);
+    if (!found) return null;
+    const { kind, record } = found;
+    if (kind === 'vod' && (record.clips_only || Number(record.is_recording))) return null;
+    if (kind === 'clip' && (record.status || 'ready') !== 'ready') return null;
+    return await sourcesClear(obj, record) ? { kind, record, object: obj } : null;
 }
 
 /** The request's identity, as the watch page reads it (an app key, a Network sign-in), once per request. */
@@ -61,22 +114,24 @@ async function identify(req) {
     await run(require('../sharing').attachViewer);
 }
 
-/** { allowed, cacheable } for this request and item. A failed lookup throws (the route answers 503). */
+/** { allowed, cacheable, open } for this request and item (open: anyone with the link may read it, so another site's
+ *  player may paint its sheet). A failed lookup throws (the route answers 503). */
 async function decide(req, { kind, record }) {
-    const visibility = record.visibility || (Number(record.is_public) ? 'public' : 'private');
+    const visibility = visibilityOf(record);
     let audience = visibility === 'private' ? 'private' : visibility === 'unlisted' ? 'link' : 'public';
     const sharing = req.app && req.app.locals ? req.app.locals.sharing : null;
     if (sharing) {
         const share = await sharing.shareOf(kind, record.id);
         if (share && ['public', 'link', 'people', 'private'].includes(share.audience)) audience = share.audience;
     }
+    const { mayReadClosed } = require('../thumbnails/private-pictures');
     const sandbox = await db.isSandboxTenant(record.app_id);
-    if (sandbox || audience === 'people' || audience === 'private') {
+    const closed = sandbox || audience === 'people' || audience === 'private';
+    if (closed) {
         await identify(req);
-        const allowed = await require('../thumbnails/private-pictures').mayReadClosed(req, kind, record);
-        return { allowed, cacheable: false };
+        if (!(await mayReadClosed(req, kind, record))) return { allowed: false, cacheable: false, open: false };
     }
-    return { allowed: true, cacheable: audience === 'public' && visibility === 'public' };
+    return { allowed: true, open: !closed, cacheable: !closed && audience === 'public' && visibility === 'public' };
 }
 
 /** The sheet's content name: it changes whenever a new sheet replaces the old one. */
@@ -117,7 +172,8 @@ async function framesOf(objectId, record) {
         });
     }
     if (!sheets.length) return pending;
-    return { status: 'ready', max_distance_ms: Math.max(5000, Math.ceil(layout.interval_seconds * 1000)), sheets, recent: [] };
+    // One interval, 5 to 30 s (the contract's most, media/frames-preview.v1.json).
+    return { status: 'ready', max_distance_ms: Math.min(30000, Math.max(5000, Math.ceil(layout.interval_seconds * 1000))), sheets, recent: [] };
 }
 
 function notFound(res) {
@@ -147,7 +203,8 @@ async function index(req, res) {
         const d = await decide(req, target);
         if (!d.allowed) return notFound(res);
         const frames = await framesOf(objectId, target.record);
-        res.set('Cache-Control', d.cacheable ? INDEX_PUBLIC : 'private, no-store');
+        // A pending answer is never kept: the player asks again in 30 s and must see the sheet that finished meanwhile.
+        res.set('Cache-Control', d.cacheable && frames.status === 'ready' ? INDEX_PUBLIC : 'private, no-store');
         if (d.cacheable) res.set('Access-Control-Allow-Origin', '*');
         return res.json({ frames, gaps: [] });
     } catch (err) { return res.headersSent ? res.end() : unavailable(res, err); }
@@ -173,8 +230,8 @@ async function sheet(req, res) {
             'Content-Type': m[2] === 'webp' ? 'image/webp' : 'image/jpeg',
             'Content-Length': String(bytes.length),
             'X-Content-Type-Options': 'nosniff',
-            // Another site's player may paint a public sheet; a closed one stays on this site.
-            'Cross-Origin-Resource-Policy': d.cacheable ? 'cross-origin' : 'same-site',
+            // Another site's player (openvibe.video) may paint a public or unlisted sheet; a closed one stays on this site.
+            'Cross-Origin-Resource-Policy': d.open ? 'cross-origin' : 'same-site',
         });
         if (d.cacheable) res.set('Access-Control-Allow-Origin', '*');
         return req.method === 'HEAD' ? res.end() : res.end(bytes);
