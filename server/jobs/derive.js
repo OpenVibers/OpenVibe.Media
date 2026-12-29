@@ -68,7 +68,7 @@ function extFor(obj, sourcePath) {
 }
 
 function mimeFor(ext, obj) {
-    return { '.webm': 'video/webm', '.mp4': 'video/mp4', '.mkv': 'video/x-matroska', '.m4a': 'audio/mp4', '.ogg': 'video/ogg', '.mp3': 'audio/mpeg', '.png': 'image/png', '.jpg': 'image/jpeg' }[ext]
+    return { '.webm': 'video/webm', '.mp4': 'video/mp4', '.mkv': 'video/x-matroska', '.m4a': 'audio/mp4', '.ogg': 'video/ogg', '.mp3': 'audio/mpeg', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp' }[ext]
         || obj.mime_type || 'application/octet-stream';
 }
 
@@ -93,7 +93,7 @@ async function resolveSource(obj) {
             ? existing(vodStorage.localPathForVod(row)) || existing(row.file_path)
             : existing(row.file_path) || existing(path.join(path.resolve(config.vod.clipsPath), path.basename(row.file_path)));
         if (local) return { input: local, name: row.file_path };
-        const src = await vodStorage.resolveMediaSource(row);
+        const src = await vodStorage.resolveMediaSource(row, { deferResting: true });
         return src ? { input: src.value, name: row.file_path, remote: src.kind === 'url' } : null;
     }
     const locs = await model.listLocations(obj.id);
@@ -109,6 +109,9 @@ async function resolveSource(obj) {
         const url = await vodStorage.presignGet(provider, loc.key, 6 * 3600).catch(() => null);
         if (url) return { input: url, name: loc.key, remote: true };
     }
+    // A known B2 copy is still there. Only after trying the other candidates do we wait for
+    // the next UTC allowance; the worker refunds this claim rather than failing permanently.
+    if (decision.resting) throw require('../placement/b2-reads').waitError();
     return null;
 }
 

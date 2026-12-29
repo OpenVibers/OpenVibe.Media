@@ -232,6 +232,10 @@ const { spawnSync, execFileSync } = require('child_process');
             const page = await request('GET', '/v/1', { headers: { Accept: 'text/html' } });
             assert.strictEqual(page.status, 200);
             assert.ok(page.text.includes('Restored VOD'), 'the watch page renders from the row');
+            // "What shipped" (the home's list and /updates) asks Network for no changelog in a drill.
+            const updates = await request('GET', '/updates');
+            assert.strictEqual(updates.status, 200);
+            assert.ok(updates.text.includes('data-ov-shipped="log"'), 'the log is left to shipped.js');
             assert.deepStrictEqual(drill.blocked, []);
             assert.deepStrictEqual(spied.dbPathTouches, []);
         });

@@ -358,8 +358,9 @@ function dueWhere(types, waitedS = 0) {
  * Take the oldest due queued job of these types (or exactly `id`): running, attempts + 1, leased, with
  * a fresh lease_token. Returns the row (its lease_token is the holder's fence) or null. `waitedS`: only a job
  * queued at least that long ago (an approved proposal is queued when it was approved, decided_at, not when proposed).
- * An enrichment backfill job of an older object (created_by system:enrich-backfill, enrich-backfill.js) waits while
- * any other job of these types is due, so live and new work goes first even when it was queued later.
+ * An enrichment job (created_by system:enrich-*, enrich-backfill.js: the hover pictures) waits while any other job of
+ * these types is due, so a recording's own work goes first even when it was queued later; of those, one of an older
+ * object (system:enrich-backfill) waits behind a live or new one.
  */
 async function claim(types, { leaseS = 120, id = null, waitedS = 0 } = {}) {
     if (!id && !types.length) return null;
@@ -368,7 +369,7 @@ async function claim(types, { leaseS = 120, id = null, waitedS = 0 } = {}) {
         const next = id
             ? await db.get("SELECT id FROM media_jobs WHERE id = ? AND status = 'queued'", [id])
             : await db.get(`SELECT id FROM media_jobs WHERE ${dueWhere(types, waitedS)}
-                        ORDER BY CASE WHEN created_by = 'system:enrich-backfill' THEN 1 ELSE 0 END, id LIMIT 1`, types);
+                        ORDER BY CASE WHEN created_by = 'system:enrich-backfill' THEN 2 WHEN created_by LIKE 'system:enrich-%' THEN 1 ELSE 0 END, id LIMIT 1`, types);
         if (!next) return;
         if (!await update(next.id, 'queued', `status = 'running', attempts = attempts + 1, started_at = COALESCE(started_at, ov_now()),
                                           lease_until = datetime('now', '+${Math.round(leaseS)} seconds'), run_after = NULL, lease_token = ?`, [newLeaseToken()])) return;
@@ -462,6 +463,16 @@ async function fail(id, { message, code = null, retryInS = null, result = null, 
             "status = 'failed', error = ?, error_code = ?, result = COALESCE(?, result), lease_until = NULL, lease_token = NULL, finished_at = ov_now()",
             [msg, code, result == null ? null : JSON.stringify(result)], fence));
     }
+    if (!row && !fence.takeover) await refuseStale('fail', id);
+    return row;
+}
+
+/** Budget waiting is not a failed attempt. Keep the checkpoint, refund only this claim's attempt and lease-fence it. */
+async function defer(id, { retryInS, ...opts }) {
+    const fence = holder(opts, 'fail', id);
+    const row = await commit(id, 'retrying', async () => await update(id, 'running',
+        `status = 'queued', error = NULL, error_code = NULL, attempts = GREATEST(0, attempts - 1), lease_until = NULL, lease_token = NULL, run_after = datetime('now', '+${Math.max(1, Math.round(retryInS))} seconds')`,
+        [], fence));
     if (!row && !fence.takeover) await refuseStale('fail', id);
     return row;
 }
@@ -560,5 +571,5 @@ module.exports = {
     register, typeSpec, typeNames, typesInLane, requestHash, parseJson, canonical,
     get, getForApp, jobPublic, jobEvent, list, counts,
     enqueue, approve, cancel, withdraw,
-    claim, dueIds, renew, saveCheckpoint, succeed, fail, markCancelled, recoverInterrupted, waitFor, prune, staleStats,
+    claim, dueIds, renew, saveCheckpoint, succeed, fail, defer, markCancelled, recoverInterrupted, waitFor, prune, staleStats,
 };

@@ -60,6 +60,11 @@ const MAX_MEMORY_ENTRIES = 64;
 const MAX_MEMORY_BYTES = 32 * 1024 * 1024;
 const MAX_PROBE_ENTRIES = 128;
 const MAX_WORKERS = 2;
+// One frame is decoded and scaled on one thread. Left to itself ffmpeg starts a decoder thread per CPU it can see (up to
+// 16) plus a filter thread per CPU, and frame threading decodes pictures past the one asked for. Where a CPU quota is
+// smaller than the CPUs the machine shows (a systemd scope or container), those threads fight over the quota and one
+// frame takes about twice as long. The work stays bounded by MAX_WORKERS ffmpeg processes of one thread each.
+const SINGLE_FRAME_THREADS = Object.freeze(['-threads', '1', '-filter_threads', '1']);
 const MAX_QUEUE = 32;
 const MAX_DISK_BYTES = 256 * 1024 * 1024;
 const MAX_DISK_ENTRIES = 4096;
@@ -522,7 +527,7 @@ function createFrameService({ database = db, objectAccess = access, deriveJobs =
         const tmp = path.join(dir, `frame-${crypto.randomUUID()}.png`);
         const still = isStillImage(obj);
         try {
-            const r = await deriveJobs.ffmpeg(['-y', '-nostdin', '-v', 'error', ...deriveJobs.inputArgs(source),
+            const r = await deriveJobs.ffmpeg(['-y', '-nostdin', '-v', 'error', ...SINGLE_FRAME_THREADS, ...deriveJobs.inputArgs(source),
                 ...(still ? [] : ['-ss', (atMs / 1000).toFixed(3)]), '-i', source.input, '-frames:v', '1', '-an', '-sn', '-dn',
                 '-vf', shapeFilter(shape), '-f', 'image2', '-c:v', 'png', tmp,
             ], { timeoutMs });

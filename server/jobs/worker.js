@@ -58,6 +58,7 @@ let lastPruneAt = 0;
 let lastThumbBackfillAt = 0;
 let lastPreviewBackfillAt = 0;
 let lastEnrichBackfillAt = 0;
+let lastEnrichReadyAt = 0;
 let kicked = false;
 
 function lanes() {
@@ -124,6 +125,8 @@ async function execute(row, laneName) {
         const fresh = await queue.get(row.id);
         if (cancelRequested || (fresh && fresh.cancel_requested)) {
             await queue.markCancelled(row.id, { result: ctx.checkpoint ? { checkpoint: ctx.checkpoint } : null, token });
+        } else if (require('../placement/b2-reads').isDeferred(err)) {
+            await queue.defer(row.id, { retryInS: err.retryAfterS, token });
         } else {
             const permanent = !!(err && err.permanent);
             const attempts = fresh ? fresh.attempts : row.attempts;
@@ -173,6 +176,25 @@ async function scheduleInvariantScans(nowMs = Date.now()) {
     return n;
 }
 
+/** The enrichment runs due at `now` (tick): the timed backfill (enrich-backfill.js sweep; off unless
+ *  MEDIA_ENRICH_BACKFILL_MIN): live, new, then older; and, while MEDIA_ENRICH_ON_READY is on, the ready path's
+ *  catch-up (sweepReady): a new video whose queueing found its room full or failed is queued once room opens, not
+ *  left without hover pictures. Both run from the first tick after boot. A failure is logged and tried next time. */
+async function enrichSweeps(now = Date.now()) {
+    const enrich = require('./enrich-backfill');
+    const enrichMs = cfg().enrichBackfillMin * 60 * 1000;
+    if (enrichMs > 0 && now - lastEnrichBackfillAt > enrichMs) {
+        lastEnrichBackfillAt = now;
+        try { await enrich.sweep({ now }); }
+        catch (err) { console.warn('[Jobs] enrichment backfill:', err.message); }
+    }
+    if (cfg().enrichOnReady && now - lastEnrichReadyAt > enrich.READY_SWEEP_MS) {
+        lastEnrichReadyAt = now;
+        try { await enrich.sweepReady({ now }); }
+        catch (err) { console.warn('[Jobs] enrichment catch-up:', err.message); }
+    }
+}
+
 async function tick() {
     if (ticking) { kicked = true; return; }
     ticking = true;
@@ -210,13 +232,7 @@ async function tick() {
                 try { await require('./preview').sweepMissing({ now, limit: cfg().previewBackfillBatch }); }
                 catch (err) { console.warn('[Jobs] preview backfill:', err.message); }
             }
-            // Media enrichment backfill (enrich-backfill.js; off unless MEDIA_ENRICH_BACKFILL_MIN): live, new, then older.
-            const enrichMs = cfg().enrichBackfillMin * 60 * 1000;
-            if (enrichMs > 0 && now - lastEnrichBackfillAt > enrichMs) {
-                lastEnrichBackfillAt = now;
-                try { await require('./enrich-backfill').sweep({ now }); }
-                catch (err) { console.warn('[Jobs] enrichment backfill:', err.message); }
-            }
+            await enrichSweeps(now);
             if (now - lastSweepAt > 3600 * 1000) {
                 lastSweepAt = now;
                 await sweepWorkDirs();
@@ -299,4 +315,4 @@ async function status() {
     return { enabled: cfg().enabled, started, running: [...running.entries()].map(([id, r]) => ({ id, lane: r.lane })), counts: await queue.counts(), stale_refused: queue.staleStats(), headroom: headroom.last() };
 }
 
-module.exports = { start, stop, kick, tick, abort, runNow, execute, status, scheduleInvariantScans, isStarted: () => started, _running: running };
+module.exports = { start, stop, kick, tick, abort, runNow, execute, status, scheduleInvariantScans, enrichSweeps, isStarted: () => started, _running: running };

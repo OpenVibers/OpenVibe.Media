@@ -16,6 +16,7 @@ const path = require('path');
 const pageFrame = require('../public/page-frame');
 const glyphs = require('openvibe-shared/glyphs');
 const model = require('../objects/model');
+const { siteOf, key: opsKey } = require('./ops-names');
 
 const { esc, SITE_NAME } = pageFrame;
 
@@ -101,10 +102,28 @@ const CSS = `
   .card b { display: block; font-size: 1.2rem; }
   .card span { color: var(--muted); font-size: .82rem; }
   pre.err { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; font: 12px/1.4 ui-monospace, Menlo, monospace; }
+  .ops-report { min-width: 0; }
+  .ops-report .grid { table-layout: fixed; }
+  .ops-report .grid td, .ops-report .grid th { overflow-wrap: anywhere; }
+  .ops-report .identity { display: block; min-width: 0; max-width: 100%; }
+  .ops-report .site-label { display: inline-flex; align-items: center; gap: .35rem; min-width: 0; overflow-wrap: anywhere; }
+  .ops-report .site-label img { width: 18px; height: 18px; flex: none; border-radius: 4px; }
+  .ops-report .project-mark { font-size: 1rem; color: var(--muted); flex: none; }
+  .ops-report details { min-width: 0; max-width: 100%; }
+  .ops-report details summary { min-height: 44px; padding: .55rem .15rem; color: var(--link); font-size: .8rem; cursor: pointer; }
+  .ops-report details code { display: block; overflow-wrap: anywhere; white-space: normal; }
+  .ops-report button[data-copy-id] { min-height: 44px; min-width: 44px; padding: .4rem .65rem; margin-block: .2rem; font: inherit; font-size: .8rem; color: var(--text); border: 1px solid var(--line); border-radius: 8px; background: var(--panel); cursor: pointer; }
+  .ops-report .copy-result { display: block; color: var(--muted); font-size: .8rem; }
+  .ops-report .filters button, .ops-report .filters select { min-height: 44px; }
   @media (max-width: 760px) {
 ${stackRules('.grid.stack')}
     .filters input { width: 100%; }
-    .filters div { flex: 1 1 100%; }
+    .filters div { flex: 1 1 100%; min-width: 0; }
+    .ops-report .grid.stack td, .ops-report .grid.stack th { min-width: 0; gap: .5rem; white-space: normal; overflow-wrap: anywhere; }
+    .ops-report .grid.stack td::before { flex: 0 0 36%; white-space: normal; overflow-wrap: anywhere; }
+    .ops-report .grid.stack td > * { max-width: 61%; min-width: 0; }
+    .ops-report dl.facts { grid-template-columns: minmax(0, 34%) minmax(0, 1fr); gap: .4rem .7rem; }
+    .ops-report dl.facts dt { overflow-wrap: anywhere; }
   }
   @media (min-width: 761px) and (max-width: 1060px) {
 ${stackRules('.grid.stack.objects')}
@@ -149,6 +168,15 @@ function renderForbidden({ person, heading = 'Media operations', need }) {
 
 function renderDrill(heading = 'Your media') {
     return doc({ title: heading, description: 'Restore-drill instance.', body: `<h1>${esc(heading)}</h1><p class="note">This is a restore-drill instance (MEDIA_DRILL): nobody signs in here.</p>` });
+}
+
+/** A page that could not be built just now (a database read failed): say so, and offer the page again. */
+function renderFailed({ person, heading = 'Your media', again = '/me' }) {
+    const body = `
+  <h1>${esc(heading)}</h1>
+  <p class="note">Signed in as <strong${nameAttr({ subject: person.subject, username: person.username })}>${esc(personLabel(person))}</strong>. This page could not be loaded just now. Try again in a moment.</p>
+  <div class="actions"><a class="btn" href="${esc(again)}">Try again</a> <a class="btn ghost" href="/me">Your media</a></div>`;
+    return doc({ title: heading, description: 'This page could not be loaded just now.', body });
 }
 
 // ── Explorer (/me) ───────────────────────────────────────────
@@ -361,10 +389,14 @@ function b2ReadsSection(b) {
     <dl class="facts">
       <dt>Today</dt><dd><strong>${esc(gb(t.bytes))}</strong>${b.cap_bytes ? ` of ${esc(gb(b.cap_bytes))} · ${esc(pct(t.share))} of the cap` : ' · no cap set'} · ${num(t.reads)} reads</dd>
       <dt>Resets</dt><dd>${esc(fmtWhen(t.resets_at))}</dd>
+      <dt>Background reads</dt><dd>${b.cap_refused ? 'Provider refused the daily allowance; waiting until reset' : b.background_paused ? 'Daily viewer reserve reached; waiting until reset' : 'Room available'} · ${esc(pct(b.background_share))} share</dd>
       <dt>Not counted yet</dt><dd>${(b.not_counted_yet || []).map(esc).join(' · ')}</dd>
     </dl>
     <h3>Today by purpose</h3>
     ${table('Paid store reads today by purpose', ['Purpose', 'Read', 'Reads'], t.by_purpose.map(x => [esc(x.label), esc(gb(x.bytes)), num(x.reads)]), { numeric: [1, 2] }) || '<p class="empty">Nothing read today.</p>'}
+    <h3>Crawler B2 reservations today</h3>
+    <p class="hint">Reservations can overlap the purpose totals. Direct provider reads are not counted here.</p>
+    ${table('Crawler B2 reservations', ['Crawler', 'Reserved'], Object.entries(b.crawler_reservations?.crawlers || {}).map(([name, amount]) => [esc(name), esc(`${amount} GB`)]), { numeric: [1] }) || '<p class="empty">No crawler reservations today.</p>'}
     <h3>Last ${num(b.days.length)} days</h3>
     ${table('Paid store reads by day', ['Day', 'Read', 'Of the cap', 'Most from'], b.days.map(d => {
         const m = top(d);
@@ -398,13 +430,93 @@ function storeCostsHtml(sc) {
     ]), { numeric: [1, 2] })}`;
 }
 
-function renderOps({ person, report, canRecompute, recomputed = null }) {
+/** The VOD sweep's offload mode and the uploads its last pass left waiting (ops.js offloadView), in plain words. */
+const OFFLOAD_MODE = { off: 'Off', paused: 'Paused', failed: 'Last pass failed', usual: 'Usual', pressure: 'Draining', critical: 'Draining, disk critical' };
+const OFFLOAD_HOST = { sooner: 'the host asks to move sooner', wait: 'the host asks to wait' };
+function offloadWords(o) {
+    if (!o) return { mode: 'No pass yet', why: 'the sweep has not run since Media started', waiting: 'Not known' };
+    const why = { off: 'offload is off or B2 is not configured', paused: 'B2 is not answering, so the sweep skips each pass', usual: 'the usual policy', pressure: 'the disk is over its limit', critical: 'the disk is nearly full' }[o.mode] || o.mode;
+    if (o.mode === 'failed') return { mode: OFFLOAD_MODE.failed, why: `the sweep's latest pass stopped with an error, so what waits is not known${o.at ? ` · ${fmtWhen(o.at)}` : ''}`, waiting: 'Not known' };
+    if (!o.waiting) return { mode: OFFLOAD_MODE[o.mode] || o.mode, why, waiting: o.mode === 'off' ? 'None' : 'Not known' };
+    const w = o.waiting;
+    // A count the pass should have recorded but did not is named as not recorded, so the known ones are not read as all.
+    const gone = new Set(w.missing || []);
+    const part = (k, v, words) => (gone.has(k) ? `${words}: not recorded` : v === null ? null : `${num(v)} ${words}`);
+    const parts = [
+        part('back_off', w.back_off, 'after a failed upload'),
+        part('rebuild', w.rebuild, 'to be rebuilt for seeking first'),
+        part('host', w.host, "for the host's headroom"),
+    ].filter(Boolean);
+    return {
+        mode: `${OFFLOAD_MODE[o.mode] || o.mode}${o.host ? ` (${OFFLOAD_HOST[o.host]})` : ''}`,
+        why: `${why}${o.host ? ` · ${OFFLOAD_HOST[o.host]}` : ''}${o.at ? ` · last pass ${fmtWhen(o.at)}` : ''}`,
+        waiting: w.total === null ? 'Not known' : num(w.total),
+        partial: !!w.partial,
+        parts: parts.length ? parts.join(' · ') : 'not known',
+    };
+}
+
+// IDs are recovery handles, not a row's visible name. The native disclosure works without
+// JavaScript; its text can be selected when the clipboard API is unavailable.
+function opsId(label, id, extra = null) {
+    if (id == null || id === '') return label;
+    const line = (v) => `<code class="id">${esc(v)}</code><button type="button" data-copy-id="${esc(v)}">Copy id</button><span class="copy-result" role="status"></span>`;
+    return `<span class="identity">${label}<details><summary>Details</summary>${line(id)}${extra && extra !== id ? line(extra) : ''}</details></span>`;
+}
+const JOB_WORDS = {
+    'thumbnail.regenerate': 'Regenerate thumbnail', 'invariant.scan': 'Check object sizes', 'tiering.oversize.scan': 'Find large objects',
+    'object.split': 'Split', 'object.remux': 'Remux for seeking', 'object.waveform': 'Make audio waveform', 'object.sprite': 'Make seek preview',
+    'object.frames': 'Make frame sheet', 'preview.make': 'Make hover preview', 'object.cmaf': 'Make playback segments', 'object.pack': 'Pack playback segments',
+    'object.startup-tier': 'Prepare startup copy', 'storage.startup.cleanup': 'Clean startup copies', 'rendition.create': 'Make playback rendition',
+    'vod.finalize': 'Finish recording', 'clip.cut': 'Cut clip', 'vod.duration.reconcile': 'Measure recording duration', 'object.hash': 'Check file hash',
+    'storage.orphans.scan': 'Check storage orphans', 'storage.move.cleanup': 'Clean old storage copies', 'storage.recordings.cleanup': 'Clean old recordings',
+    'attachment.playback': 'Prepare attachment playback', 'sound.render': 'Render sound',
+};
+const jobWords = (type) => Object.hasOwn(JOB_WORDS, type) ? JOB_WORDS[type] : 'Other job';
+const errorWords = (code) => typeof code === 'string' && !/^(prj|med|mjob|usr|app|zon)[_-]/i.test(code) && /^[a-z][a-z_.-]{0,79}$/i.test(code) ? code.replace(/[_.-]+/g, ' ') : 'An error';
+function opsError(code, error) {
+    if (!code && !error) return '';
+    return `<span class="identity">${esc(code ? errorWords(code) : 'An error')}<details><summary>Error details</summary>${code ? `<code>${esc(code)}</code>` : ''}${error ? `<pre class="err">${esc(error)}</pre>` : ''}</details></span>`;
+}
+function namespaceWords(n) {
+    const a = String(n.app_id || ''), id = String(n.namespace || '');
+    if (id === a || id === 'app.' + a || id === 'app.' + a.replace(/-sandbox$/, '.sandbox')) return 'Root namespace';
+    const last = id.split('.').pop();
+    const known = { avatars:'Avatars', files:'Files', objects:'Objects', media:'Media', assets:'Assets', thumbnails:'Thumbnails', recordings:'Recordings' };
+    return Object.hasOwn(known, last) ? known[last] : 'Namespace';
+}
+// Repeat observations with precisely the same recorded object/copy facts are one
+// line with their count. Keep the first occurrence's order and all distinct rows.
+function identicalCopies(rows) {
+    const groups = new Map();
+    for (const row of rows) {
+        const k = JSON.stringify([row.app_id, row.object_id, row.kind, row.legacy_ref, row.provider, row.state, row.verified_at]);
+        if (groups.has(k)) groups.get(k).count++;
+        else groups.set(k, { ...row, count: 1 });
+    }
+    return [...groups.values()];
+}
+
+function renderOps({ person, report, names = null, canRecompute, recomputed = null }) {
     const r = report;
+    const appName = app => siteOf(app) || names?.apps?.get(app) || { name: 'a private project' };
+    const appLabel = (app, withId = true) => {
+        if (!app) return '';
+        const a = appName(app);
+        const label = `<span class="site-label">${a.icon ? `<img src="${esc(a.icon)}" alt="" width="18" height="18">` : '<span class="project-mark" aria-hidden="true">▦</span>'}<span>${esc(a.name)}</span></span>`;
+        return withId ? opsId(label, app) : label;
+    };
+    const fileLabel = (app, id, extra = null, vod = false) => {
+        if (id === null || id === undefined || id === '') return '';
+        const label = (vod ? names?.vods : names?.objects)?.get(opsKey(app, id)) || 'a private file';
+        return opsId(esc(label), id, extra);
+    };
     const opt = (v, label) => `<option value="${esc(v)}"${(r.scope === 'all' ? '' : r.scope) === v ? ' selected' : ''}>${esc(label)}</option>`;
     const scopeQs = r.scope === 'all' ? '' : `?app=${encodeURIComponent(r.scope)}`;
     const card = (value, label) => `<div class="card"><b>${value}</b><span>${esc(label)}</span></div>`;
     const kv = (obj) => Object.entries(obj || {}).map(([k, v]) => `${esc(k.replace(/_/g, ' '))} ${num(v)}`).join(' · ') || 'none';
     const t = r.tiering;
+    const ow = offloadWords(t.offload);
     const no = t.native_objects || null;
     const big = no && no.oversize_blocked ? no.oversize_blocked : null;
     const bigWork = (w) => (w.type === 'object.split' ? `split into ${num(w.parts)} parts of about ${fmtBytes(w.part_bytes || w.target_bytes)}`
@@ -416,19 +528,22 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     const projection = r.projection;
     const m = r.missing;
     const body = `
+  <div class="ops-report">
   <h1>Media operations</h1>
-  <p class="meta"><span>Signed in as <strong${nameAttr({ subject: person.subject, username: person.username })}>${esc(personLabel(person))}</strong></span><span aria-hidden="true">·</span><span>generated ${esc(fmtWhen(r.generated_at))}</span></p>
+  <p class="meta"><span>Signed in as <strong${nameAttr({ subject: person.subject, username: person.username })}>${esc(person.display_name || (person.username ? '@' + person.username : 'your account'))}</strong></span><span aria-hidden="true">·</span><span>generated ${esc(fmtWhen(r.generated_at))}</span></p>
   <form class="filters" method="get" action="/me/ops" aria-label="Scope">
-    <div><label for="ops-app">Tenant</label><select id="ops-app" name="app">${opt('', 'All tenants')}${r.tenants.map(a => opt(a, a)).join('')}</select></div>
+    <div><label for="ops-app">Tenant</label><select id="ops-app" name="app">${opt('', 'All tenants')}${r.tenants.map(a => opt(a, appName(a).name)).join('')}</select></div>
     <div class="go"><button type="submit" class="btn">Show</button></div>
   </form>
   ${recomputed ? `<p class="note" role="status">Usage recomputed for ${num(recomputed)} namespace${recomputed === '1' ? '' : 's'}.</p>` : ''}
   <div class="cols">
     ${card(num(r.jobs.failed.total), 'failed jobs')}
-    ${card(num(m.no_good_copy.total), 'ready objects with no good copy')}
+    ${card(m.no_good_copy.total == null ? 'Unknown' : num(m.no_good_copy.total), 'ready objects with no good copy' + (m.no_good_copy.as_of ? ` · counted ${fmtWhen(m.no_good_copy.as_of)}${m.no_good_copy.stale ? ' (last known)' : ''}` : ' · not counted yet'))}
     ${card(num(m.locations.missing_or_corrupt.length), 'missing or corrupt copies listed')}
     ${card(num(Object.values(projection.unprojected).reduce((a, b) => a + b, 0)), 'rows without an object')}
     ${card(num(t.pending_offload), 'VODs eligible to offload')}
+    ${card(esc(ow.mode), 'offload mode')}
+    ${card(esc(ow.waiting), 'uploads waiting')}
   </div>
 
   ${b2ReadsSection(r.b2_reads)}
@@ -437,21 +552,21 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     <h2 id="jobs-h">Failed jobs</h2>
     <p class="hint">Jobs by status: ${kv(r.jobs.by_status)}.</p>
     <h3>Last 7 days by type and error</h3>
-    ${table('Failed jobs in the last 7 days', ['Type', 'Error code', 'Jobs'], r.jobs.failed.last_7_days.map(x => [esc(x.type), esc(x.error_code || 'none'), num(x.count)]), { numeric: [2] }) || '<p class="empty">None.</p>'}
+    ${table('Failed jobs in the last 7 days', ['Type', 'Error code', 'Jobs'], r.jobs.failed.last_7_days.map(x => [esc(jobWords(x.type)), esc(x.error_code ? errorWords(x.error_code) : 'none'), num(x.count)]), { numeric: [2] }) || '<p class="empty">None.</p>'}
     <h3>Most recent</h3>
     ${table('Most recent failed jobs', ['Finished', 'Tenant', 'Job', 'Error', 'Attempts', 'Object'], r.jobs.failed.recent.map(j => [
-        esc(fmtWhen(j.finished_at)), esc(j.app_id), `${esc(j.type)}<span class="id">${esc(j.id)}</span>`,
-        `${j.error_code ? `<code>${esc(j.error_code)}</code>` : ''}${j.error ? `<pre class="err">${esc(j.error)}</pre>` : ''}`,
-        `${num(j.attempts)} of ${num(j.max_attempts)}`, j.object_id ? `<code class="id">${esc(j.object_id)}</code>` : '',
+        esc(fmtWhen(j.finished_at)), appLabel(j.app_id), opsId(esc(jobWords(j.type)), j.id),
+        opsError(j.error_code, j.error),
+        `${num(j.attempts)} of ${num(j.max_attempts)}`, fileLabel(j.app_id, j.object_id),
     ])) || '<p class="empty">None.</p>'}
   </section>
 
   <section aria-labelledby="usage-h">
     <h2 id="usage-h">Usage</h2>
     <p class="hint">The namespaces' usage snapshot (refreshed at complete, delete and restore, when read, and hourly). Checks always count from the rows.</p>
-    ${canRecompute ? `<form method="post" action="/me/ops/recompute${scopeQs}"><button type="submit" class="btn">Recompute usage${r.scope === 'all' ? '' : ` of ${esc(r.scope)}`} now</button></form>` : '<p class="hint">Recomputing needs the staff capability <code>staff.site.configure</code>.</p>'}
+    ${canRecompute ? `<form method="post" action="/me/ops/recompute${scopeQs}"><button type="submit" class="btn">Recompute usage${r.scope === 'all' ? '' : ` of ${esc(appName(r.scope).name)}`} now</button></form>` : '<p class="hint">Recomputing needs the staff capability <code>staff.site.configure</code>.</p>'}
     ${table('Namespaces', ['Tenant', 'Namespace', 'Quota', 'Used', 'Reserved', 'Snapshot'], r.namespaces.map(n => [
-        esc(n.app_id), esc(n.namespace),
+        appLabel(n.app_id), opsId(esc(namespaceWords(n)), n.namespace),
         `${n.quota.bytes ? esc(fmtBytes(n.quota.bytes)) : 'no byte limit'}${n.quota.objects ? ` · ${num(n.quota.objects)} objects` : ''}`,
         `${esc(fmtBytes(n.usage.used_bytes))} · ${num(n.usage.used_objects)}`, `${esc(fmtBytes(n.usage.reserved_bytes))} · ${num(n.usage.reserved_objects)}`,
         esc(fmtWhen(n.usage.reconciled_at) || 'never'),
@@ -464,17 +579,17 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     <p>Quarantined VODs: ${kv(m.vods_quarantined)}. Verification: ${kv(m.verification.statuses)}${m.verification.last_run ? `; last run ${esc(fmtWhen(m.verification.last_run.finished_at))}, ${num(m.verification.last_run.objects_checked)} checked, ${num(m.verification.last_run.no_good_copy)} with no good copy` : '; no run yet'}.</p>
     <h3>No good copy</h3>
     ${table('Ready objects with no good copy', ['Object', 'Tenant', 'Kind', 'Size', 'Last verification'], m.no_good_copy.objects.map(o => [
-        `<code class="id">${esc(o.id)}</code>${o.legacy_ref ? `<span class="sub">${esc(o.legacy_ref)}</span>` : ''}`, esc(o.app_id), esc(o.kind), esc(fmtBytes(o.size_bytes)),
+        fileLabel(o.app_id, o.id, o.legacy_ref), appLabel(o.app_id), esc(KIND_LABEL[o.kind] || 'Other file'), esc(fmtBytes(o.size_bytes)),
         o.last_verification ? `${esc(o.last_verification.status)} ${esc(fmtWhen(o.last_verification.at))}` : 'never',
     ]), { numeric: [3] }) || '<p class="empty">None.</p>'}
     <h3>Missing or corrupt copies</h3>
-    ${table('Copies recorded missing or corrupt', ['Object', 'Tenant', 'Kind', 'Provider', 'State', 'Checked'], m.locations.missing_or_corrupt.map(l => [
-        `<code class="id">${esc(l.object_id)}</code>${l.legacy_ref ? `<span class="sub">${esc(l.legacy_ref)}</span>` : ''}`, esc(l.app_id), esc(l.kind), esc(l.provider), esc(l.state), esc(fmtWhen(l.verified_at)),
-    ])) || '<p class="empty">None.</p>'}
+    ${table('Copies recorded missing or corrupt', ['Object', 'Tenant', 'Kind', 'Provider', 'State', 'Checked', 'Copies'], identicalCopies(m.locations.missing_or_corrupt).map(l => [
+        fileLabel(l.app_id, l.object_id, l.legacy_ref), appLabel(l.app_id), esc(KIND_LABEL[l.kind] || 'Other file'), esc(l.provider), esc(l.state), esc(fmtWhen(l.verified_at)), num(l.count),
+    ]), { numeric: [6] }) || '<p class="empty">None.</p>'}
     <h3>Not rebuilt for seeking</h3>
     <p class="hint">Two rebuilds did not check out, so the file stays as it is. It plays, but seeking waits.</p>
     ${!m.layout_left ? '<p class="empty">Not known.</p>' : table('Recordings not rebuilt for seeking', ['VOD', 'Tenant', 'Size', 'Tries', 'Why'], m.layout_left.vods.map(v => [
-        `<code class="id">${esc(v.id)}</code>`, esc(v.app_id), esc(fmtBytes(v.file_size)), num(v.tries), v.error ? `<pre class="err">${esc(v.error)}</pre>` : '',
+        fileLabel(v.app_id, v.id, null, true), appLabel(v.app_id), esc(fmtBytes(v.file_size)), num(v.tries), opsError(null, v.error),
     ]), { numeric: [2, 3] }) || '<p class="empty">None.</p>'}
     <h3>Copies by provider and state</h3>
     ${table('Copies by provider and state', ['Provider', 'State', 'Copies'], m.locations.by_provider_state.map(x => [esc(x.provider), esc(x.state), num(x.count)]), { numeric: [2] }) || '<p class="empty">None.</p>'}
@@ -485,7 +600,7 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     <p class="hint">${esc(projection.note)}</p>
     <dl class="facts">
       <dt>Rows without an object</dt><dd>${kv(projection.unprojected)}</dd>
-      <dt>Owner subject unresolved</dt><dd>${num(projection.owner_subject.missing)}${projection.owner_subject.by_app.length ? ` (${projection.owner_subject.by_app.map(a => `${esc(a.app_id)} ${num(a.count)}`).join(', ')})` : ''}</dd>
+      <dt>Owner subject unresolved</dt><dd>${num(projection.owner_subject.missing)}${projection.owner_subject.by_app.length ? ` (${projection.owner_subject.by_app.map(a => `${esc(appName(a.app_id).name)} ${num(a.count)}`).join(', ')})` : ''}</dd>
       <dt>Upload reservations seeded</dt><dd>${projection.namespace_reservations_seeded ? 'yes' : 'no'}</dd>
     </dl>
   </section>
@@ -498,6 +613,8 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
       <dt>Policy</dt><dd>offload ${t.policy.enabled ? 'on' : 'off'} (age ${esc(t.policy.min_age_days)} d, at most ${esc(t.policy.max_views_for_cold)} views, idle ${esc(t.policy.min_last_access_days)} d) · R2 ${t.policy.r2_enabled ? 'on' : 'off'}</dd>
       <dt>Sweep</dt><dd>${t.sweep.running ? 'running' : 'idle'}${t.sweep.stalled ? ` · <strong>stalled</strong> (${num(t.sweep.stalled_passes)} passes)` : ''}; last ${esc(fmtWhen(t.sweep.last_run_at) || 'not in this process')}${t.sweep.next_run_at ? `; next ${esc(fmtWhen(t.sweep.next_run_at))}` : ''}${t.sweep.last_result ? `; moved ${num(t.sweep.last_result.migrated)} to B2, ${num(t.sweep.last_result.promoted)} to R2, ${num(t.sweep.last_result.demoted)} back, ${num(t.sweep.last_result.errors)} errors` : ''}</dd>
       <dt>Eligible to offload</dt><dd>${num(t.pending_offload)} VODs</dd>
+      <dt>Offload mode</dt><dd>${esc(ow.mode)}: ${esc(ow.why)}</dd>
+      <dt>Uploads waiting</dt><dd>${esc(ow.waiting)}${ow.partial ? ` (the last pass did not record every count): ${esc(ow.parts)}` : ow.waiting === 'Not known' || ow.waiting === 'None' ? '' : `: ${esc(ow.parts)}`}</dd>
       <dt>R2 decisions, 24 h</dt><dd>promote: ${kv(t.decisions_24h.promote)} · demote: ${kv(t.decisions_24h.demote)}</dd>
     </dl>
     ${table('VODs by provider', ['Provider', 'VODs', 'Bytes'], Object.entries(t.vods).map(([p, v]) => [esc(p), num(v.count), esc(fmtBytes(v.bytes))]), { numeric: [1, 2] })}
@@ -505,7 +622,7 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
     ${t.store_costs ? storeCostsHtml(t.store_costs) : ''}
     <h3>Recent refused or failed moves</h3>
     ${table('Recent refused or failed tier moves', ['When', 'Tenant', 'VOD', 'Move', 'Outcome', 'Why'], t.recent_problems.map(d => [
-        esc(fmtWhen(d.decided_at)), esc(d.app_id || ''), esc(d.vod_id), `${esc(d.action)} ${esc(d.from_provider || '')} to ${esc(d.to_provider || '')}`, esc(d.outcome), esc(d.error || d.reason || ''),
+        esc(fmtWhen(d.decided_at)), appLabel(d.app_id), d.object_id ? fileLabel(d.app_id, d.object_id, d.vod_id) : fileLabel(d.app_id, d.vod_id, null, true), `${esc(d.action)} ${esc(d.from_provider || '')} to ${esc(d.to_provider || '')}`, esc(d.outcome), opsError(null, d.error || d.reason),
     ])) || '<p class="empty">None.</p>'}
     ${no ? `<h3>Native objects</h3>
     <dl class="facts">
@@ -519,27 +636,28 @@ function renderOps({ person, report, canRecompute, recomputed = null }) {
       <dt>Reads without R2, 7 days</dt><dd>${originLine(no.origin_7d)}</dd>
     </dl>
     ${big && big.objects.length ? table('Objects too big to promote', ['Tenant', 'Object', 'Size', 'Viewers, 7 days', 'Work needed', 'Job'], big.objects.map(o => [
-        esc(o.app_id), `<code class="id">${esc(o.object_id)}</code>`, esc(fmtBytes(o.size_bytes)), num(o.unique_viewers_7d), esc(bigWork(o.work)),
-        o.job ? `${esc(o.job.type.replace('object.', ''))} ${esc(o.job.status)}` : 'none yet',
+        appLabel(o.app_id), fileLabel(o.app_id, o.object_id), esc(fmtBytes(o.size_bytes)), num(o.unique_viewers_7d), esc(bigWork(o.work)),
+        o.job ? `${esc(o.job.type === 'object.split' ? 'split' : jobWords(o.job.type))} ${esc(o.job.status)}` : 'none yet',
     ]), { numeric: [2, 3] }) : ''}
     ${rc && rc.backoff.objects.length ? `<p class="hint">Recent failed moves still in their cooldown. The sweep retries one after that only if it still selects it.</p>
     ${table('Recent failed moves in cooldown', ['Tenant', 'Object', 'Action', 'Failed', 'Cooldown ends', 'Why'], rc.backoff.objects.map(o => [
-        esc(o.app_id || ''), `<code class="id">${esc(o.object_id)}</code>`, esc(o.action), esc(fmtWhen(o.failed_at)), esc(fmtWhen(o.retry_after) || ''), esc(o.error || ''),
+        appLabel(o.app_id), fileLabel(o.app_id, o.object_id), esc(o.action), esc(fmtWhen(o.failed_at)), esc(fmtWhen(o.retry_after) || ''), opsError(null, o.error),
     ]))}` : ''}
     ${no.origin_7d && no.origin_7d.objects.length ? '<p class="hint">Reads a local or B2 copy served, and what they cost at list price. Pick the two origin thresholds from these figures before you turn them on.</p>' : ''}
     ${no.origin_7d ? table('Objects read most without the R2 copy, last 7 days', ['Object', 'Tenant', 'Kind', 'Size', 'Reads', 'From origin', 'Cost'], no.origin_7d.objects.map(o => [
-        `<code class="id">${esc(o.object_id)}</code>`, esc(o.app_id), esc(KIND_LABEL[o.kind] || o.kind), esc(fmtBytes(o.size_bytes)), num(o.misses), esc(fmtBytes(o.bytes)), esc(fmtUsd(o.usd)),
+        fileLabel(o.app_id, o.object_id), appLabel(o.app_id), esc(KIND_LABEL[o.kind] || 'Other file'), esc(fmtBytes(o.size_bytes)), num(o.misses), esc(fmtBytes(o.bytes)), esc(fmtUsd(o.usd)),
     ]), { numeric: [3, 4, 5, 6] }) : ''}
     ${table('Recent native object tier decisions', ['When', 'Tenant', 'Object', 'Action', 'Outcome', 'Why'], no.recent.map(d => [
-        esc(fmtWhen(d.decided_at)), esc(d.app_id || ''), `<code class="id">${esc(d.object_id)}</code>`, esc(d.action), esc(d.outcome.replace('_', ' ')), esc(d.error || d.reason || ''),
+        esc(fmtWhen(d.decided_at)), appLabel(d.app_id), fileLabel(d.app_id, d.object_id), esc(d.action), esc(d.outcome.replace('_', ' ')), opsError(null, d.error || d.reason),
     ])) || '<p class="empty">None.</p>'}` : ''}
   </section>
 
-  <p class="hint">JSON: <a href="/api/v2/me/ops${scopeQs}">/api/v2/me/ops</a>.</p>`;
-    return doc({ title: 'Media operations', description: 'Operator views of OpenVibe.Media: failed jobs, usage, missing media, projection and tiering.', body });
+  <p class="hint">JSON: <a href="/api/v2/me/ops${scopeQs}">/api/v2/me/ops</a>.</p>
+  </div>`;
+    return doc({ title: 'Media operations', description: 'Operator views of OpenVibe.Media: failed jobs, usage, missing media, projection and tiering.', body, script: true });
 }
 
 module.exports = {
-    renderSignIn, renderForbidden, renderDrill, renderExplorer, renderDetail, renderOps,
+    renderSignIn, renderForbidden, renderDrill, renderFailed, renderExplorer, renderDetail, renderOps,
     fmtBytes, fmtWhen, displayName, CLIENT_SOURCE, CLIENT_VERSION,
 };

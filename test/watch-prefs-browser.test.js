@@ -7,8 +7,7 @@
  * (only kind="descriptions" audio description) and loads no captions renderer; the renderer
  * path itself is covered by ov-captions-chrome and MediaHub's video-prefs-chrome.
  *
- * Skips (exit 0) where Chrome/Playwright are unavailable, or where the pin has no
- * player-prefs.js yet (4.464.0). PLAYWRIGHT_MODULE overrides the Playwright path.
+ * Skips (exit 0) where Chrome/Playwright are unavailable. PLAYWRIGHT_MODULE overrides the Playwright path.
  */
 const assert = require('assert');
 const http = require('http');
@@ -63,10 +62,8 @@ const dataServer = http.createServer((req, res) => {
     assert.ok(!html.includes('OVCaptions'), 'nothing on the page attaches a captions renderer');
     assert.ok(!html.includes('kind="captions"') && !html.includes('kind="subtitles"'), 'no captions track is emitted');
     assert.ok(html.includes('kind="descriptions"'), 'the audio-description track is still offered (it is not captions)');
-    if (!html.includes('/shared/player-prefs.js')) {
-        dataServer.close();
-        return console.log('◌ watch prefs browser: skipped (the pin has no player-prefs.js yet)');
-    }
+    // The one player's prefs part brings player-prefs.js (plan-one-player §5.2); a pin without the player is a failure.
+    assert.ok(html.includes('/shared/ov-player-core.js'), 'the watch page plays in the one shared player');
 
     const app = express();
     app.use('/shared', require('openvibe-shared/serve').handler());

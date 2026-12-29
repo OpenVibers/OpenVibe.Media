@@ -230,7 +230,11 @@ async function route(opts = {}) {
     const seen = new Set();
     let candidates = [];
     const degraded = [];
+    const resting = locs.some(l => l.provider === 'b2') && await require('./b2-reads').capRefused().catch(() => false);
     for (const l of locs) {
+        // A confirmed daily refusal is not an unhealthy last-resort copy. Do not
+        // mutate its stored location: it becomes available again at midnight.
+        if (resting && l.provider === 'b2') continue;
         if (seen.has(l.provider)) continue;
         if (!isEligible(l.provider)) continue;
         seen.add(l.provider);
@@ -286,8 +290,8 @@ async function route(opts = {}) {
     // "missing": a provider that is down or not probed yet still holds the bytes (objects/routes.js storageBusy).
     const stored = locs.length;
     return primary
-        ? { provider: primary.provider, key: primary.key, url, reason, fallbacks, candidates: chain, stored }
-        : { provider: null, key: null, url: null, reason, fallbacks: [], candidates: [], stored };
+        ? { provider: primary.provider, key: primary.key, url, reason, fallbacks, candidates: chain, stored, ...(resting ? { resting } : {}) }
+        : { provider: null, key: null, url: null, reason, fallbacks: [], candidates: [], stored, ...(resting ? { resting } : {}) };
 }
 
 /**

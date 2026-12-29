@@ -75,20 +75,31 @@ function named(summary) {
 /** A stable (kind, id) ordering, so a cursor can be a position in it. */
 const order = (x, y) => (x.kind < y.kind ? -1 : x.kind > y.kind ? 1 : x.id < y.id ? -1 : x.id > y.id ? 1 : 0);
 
-/** The object + tenant-project select every read shares. */
-const SELECT_OBJECT = `SELECT o.*, a.project_id AS project FROM media_objects o
+/** The object + tenant-project select every read shares: only the columns objectSummary reads. */
+const SELECT_OBJECT = `SELECT o.id, o.owner_subject, o.lifecycle_status, o.created_at, a.project_id AS project FROM media_objects o
     LEFT JOIN apps a ON a.app_id = o.app_id`;
 
-/** The summaries matching the filters: `project` scopes tenancy, `owner` scopes subjects, `kind` picks one kind. Sorted by (kind, id). */
-async function collect(db, { project = null, owner = null, kind = null } = {}) {
+/**
+ * The summaries matching the filters, sorted by (kind, id): `project` scopes tenancy, `owner` scopes subjects, `kind`
+ * picks one kind. With `cursor` only those after it, and with `limit` at most that many: both are in the query, so a
+ * page reads its own rows and one more, never the whole table. Ids compare COLLATE "C" (byte order), the order the
+ * JS cursor uses.
+ */
+async function collect(db, { project = null, owner = null, kind = null, cursor = null, limit = null } = {}) {
     if (kind && kind !== OBJECT_KIND) return [];
     if (owner && !USER_SUBJECT_RE.test(owner)) return [];
     const conditions = [];
     const params = [];
     if (project) { conditions.push('a.project_id = ?'); params.push(project); }
     if (owner) { conditions.push('o.owner_subject = ?'); params.push(owner); }
+    if (cursor) {
+        const [ck, cid] = cursor;
+        if (ck > OBJECT_KIND) return [];                       // the cursor is past every object
+        if (ck === OBJECT_KIND) { conditions.push('o.id COLLATE "C" > ? COLLATE "C"'); params.push(cid); }
+    }
     const where = conditions.length ? ` WHERE ${conditions.join(' AND ')}` : '';
-    const rows = await db.all(`${SELECT_OBJECT}${where} ORDER BY o.id`, params);
+    const cap = Number.isInteger(limit) && limit > 0 ? ` LIMIT ${limit}` : '';
+    const rows = await db.all(`${SELECT_OBJECT}${where} ORDER BY o.id COLLATE "C"${cap}`, params);
     return rows.map((o) => named(objectSummary(o))).sort(order);
 }
 
@@ -130,8 +141,8 @@ function router({ guard, db = require('../db/database') }) {
     async function page(req, res) {
         const f = filtersOf(req.query);
         if (f.error) return bad(res, f.error);
-        const all = await collect(db, f);
-        const rest = f.cursor ? all.filter((s) => afterCursor(s, f.cursor)) : all;
+        // limit + 1: the one past the page says whether there is a next one.
+        const rest = (await collect(db, { ...f, limit: f.limit + 1 })).filter((s) => !f.cursor || afterCursor(s, f.cursor));
         const resources = rest.slice(0, f.limit);
         const next_cursor = rest.length > f.limit ? encodeCursor(resources[resources.length - 1]) : null;
         open(res).json({ resources, next_cursor });

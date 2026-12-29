@@ -166,6 +166,9 @@ const http = require('http');
         assert.strictEqual(c.real.engaged, 2);
         assert.ok(c.peak_concurrent >= 2, `peak ${c.peak_concurrent}`);
         assert.ok((await countsOf('live', 'stream', '301')).peak_concurrent >= 2, 'the live peak is public, like any viewer count');
+        const site = (await get('/aggregate?scope=site&id=live&days=7&by_day=1')).json;
+        assert.ok(site.totals.peak_concurrent >= 2, 'the delivering site retains the live peak');
+        assert.ok(site.daily.some((day) => day.peak_concurrent >= 2), 'the site day retains the live peak');
     });
 
     await check('a room opened: public at once, real after 5 s, engaged after 60 s', async () => {

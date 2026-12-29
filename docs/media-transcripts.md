@@ -52,3 +52,49 @@ captions, never stored audio descriptions or another caller.
   resource.not_found`. The stored translation answer is bounded at 4 MiB and 10000 segments, so an oversized AI response
   is an unavailable source rather than a full read or segment iteration. Responses carry `Cache-Control: private, no-store`.
 - **Disable:** set `MEDIA_TRANSCRIPT_API_ENABLED=0`; restore-drill instances never mount the routes.
+
+## Durable transcript indexing (media brain §4, item 169)
+
+Search holds exactly the transcripts anyone can read **without a link**. A successful **anonymous** transcript
+read (`GET /v1/transcripts/:objectId`, `.vtt`, `.srt` or `?format=`) whose every part is shared with Everyone
+sends one plain-text Search document through Media's `media.index_document.upserted` event (`owner: "media"`,
+`type: "transcript"`, `id: <objectId>`, `visibility: "public"`, `canonical_url:
+<publicUrl>/api/v1/transcripts/<objectId>`, title `Transcript (<lang>)`, summary ≤400 chars, body ≤40,000
+chars, facets `{ app, duration_seconds }`, `language` when a valid BCP 47 tag, `publication_state:
+"published"`, `indexability.decision: "index"`) so OpenVibe.Search keeps the words after the source transcript
+goes away. Signed-in and service reads never index, and the transcript response never fails because indexing did.
+
+Public means the narrowest audience of the read is `public`: the requested object's visibility, its VOD/clip
+share row (else its column), every source part's row and object, and a clip's recording source
+(`service.get`'s non-enumerable `audience`; the JSON answer is unchanged). A **link-only** (unlisted) transcript
+answers anonymous readers that have the link but is never sent; `people`, private, hidden, sandbox and deleted
+ones are refused before that. Right before each send, under the push row's lock, Media asks again
+(`service.indexAudience`, the current anonymous decision without reading words); a failed recheck sends nothing.
+When the read's words differ from what Search holds, the words sent are read again under that lock as an
+anonymous reader gets them now (`service.get`): a read that began before a correction and finished after it
+cannot send the superseded words as a newer revision. If that recheck finds the transcript refused to anonymous
+readers (made private, people, hidden or deleted while the read's indexing waited), the read answers 404 without
+the words it captured, the same as a missing transcript, and a document Search held is tombstoned. A source or
+access check that fails under the lock sends nothing and is not a refusal.
+
+The refusal does not depend on indexing: whatever the indexer did (sent, unchanged, off, nothing held to
+retract, failed), the route asks the current anonymous decision (`service.indexAudience`) once more right before
+the words go out. `none` (refused) or `people` (a people-only share never admits an anonymous reader) is a 404;
+`link`, `public` and the conservative index-only `private` of a private column under an intentional link share
+answer the words (that one is still never sent to Search); a lookup that fails is a 503 without the words,
+neither a refusal nor a permission. `private` is only ever that classification of a readable item: a source
+confirmed gone since the plan was authorised (the legacy row, a part's VOD row or object, a clip's recording
+source missing, remapped, deleted, hidden or quarantined) is `none`, a refusal, never a readable `private`.
+
+A transcript Search holds that stops being public (made link-only, people or private, hidden, deleted, a
+source withdrawn) gets a `media.index_document.deleted` tombstone (`{ type: "transcript", id, revision }`):
+on its next anonymous read (a 404, or a link-only answer), after every object visibility change or deletion
+(`events.recordObjectChanges` schedules a sweep), and every 10 minutes (the sweep rechecks each held transcript;
+`MEDIA_TRANSCRIPT_INDEX=off` stops the sweep). A recheck that fails is never taken as gone.
+
+`transcript_index_pushes` (migration `0064_transcript_index_pushes.sql`) keeps each object's content hash
+(excluding the read timestamp), monotonic revision and whether the last send was a tombstone. The revision is
+computed inside the transaction that holds the row (a placeholder row is created first for a new object), so
+two reads at once send one document; an unchanged transcript sends nothing, a changed one or one public again
+after a tombstone bumps the revision once, and a refused outbox record leaves no push row. Off when Media's
+events outbox is off (`/events` disabled), so no document is sent outside the normal relay.

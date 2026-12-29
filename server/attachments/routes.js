@@ -48,6 +48,7 @@ const playback = require('./playback');
 const { safeFetchImage } = require('../avatars/ingest');
 const { limits } = require('../actor-limits');
 const { openVibeOrigins } = require('./origins');
+const purges = require('./purges');
 
 const { capabilities, http, ids } = contracts;
 const MB = 1024 * 1024;
@@ -128,6 +129,7 @@ async function verifyUser(token) {
         const aud = Array.isArray(p.aud) ? p.aud : [p.aud];
         if (!aud.includes('openvibe.media')) return null;
     }
+    if (require('../revocations').isRevoked(p)) return null;
     // Network's session token carries the numeric account id in `sub` and the person's subject in `subject_id`.
     const subject = String(p.subject_id || p.sub || '');
     return SUBJECT_RE.test(subject) ? { payload: p, subject } : null;
@@ -358,10 +360,16 @@ router.post('/', attachmentAuth, limits('media.attachment.upload', { minute: 30,
             [id, req.person.subject, req.person.principal, req.file.originalname || name, stored, kind, mime, req.file.size, sha256, info.width, info.height,
                 info.thumb_name, info.duration_s, state.status === 'none' ? null : state.status, state.reason, state.name, state.mime, expiresAt]);
         // A video no browser can play gets its web copy made in the background; the answer says 'processing'
-        // until the copy is there (GET /api/v1/attachments/:id says where it is now).
+        // until the copy is there (GET /api/v1/attachments/:id says where it is now). A copy that cannot be queued
+        // now (the lane is full, the queue failed) waits with that reason, and the hourly sweep queues it.
         if (state.status === 'processing') {
-            try { await require('../jobs/attachment-playback').enqueue(id); }
-            catch (err) { console.warn('[Attachments] could not queue the web copy for ' + id + ': ' + err.message); }
+            const copies = require('../jobs/attachment-playback');
+            try { await copies.enqueue(id); }
+            catch (err) {
+                console.warn('[Attachments] could not queue the web copy for ' + id + ' yet: ' + err.message);
+                await db.run("UPDATE media_attachments SET playback_reason = ? WHERE id = ? AND playback_status = 'processing'", [copies.WAITING, id])
+                    .catch((e) => console.warn('[Attachments] waiting reason not written for ' + id + ': ' + e.message));
+            }
         }
         const row = await getRow(id);
         res.status(201).json(shape(row));
@@ -484,9 +492,12 @@ router.delete('/:id', attachmentAuth, limits('media.attachment.delete', { minute
     try {
         const row = await getRow(String(req.params.id || ''));
         if (!row || row.subject !== req.person.subject) return problem(res, 404, 'media.attachment.not_found', 'no such attachment for this person');
+        // Written down first, so Cloudflare's copy of its addresses is purged even if this process stops now.
+        await purges.remember([row.id]);
         await deleteRow(row.id);
         fs.rmSync(dirOf(row.id), { recursive: true, force: true });
         res.status(204).end();
+        purges.send([row.id]).catch(() => {});
     } catch (err) {
         console.error('[Attachments] Delete error:', err.message);
         problem(res, 500, 'media.attachment.delete_failed', 'the attachment could not be deleted');
@@ -497,14 +508,25 @@ router.delete('/:id', attachmentAuth, limits('media.attachment.delete', { minute
 /** Remove the rows (and directories) whose expires_at has passed. Returns how many went. */
 async function cleanupExpired({ now = new Date(), limit = 500 } = {}) {
     const rows = await db.all('SELECT id FROM media_attachments WHERE expires_at < ? ORDER BY expires_at LIMIT ?', [now.toISOString(), limit]);
+    if (!rows.length) return 0;
+    await purges.remember(rows.map((r) => r.id));
+    const gone = [];
     for (const r of rows) {
         try { await deleteRow(r.id); } catch { continue; }
         fs.rmSync(dirOf(r.id), { recursive: true, force: true });
+        gone.push(r.id);
     }
+    await purges.send(gone);
     return rows.length;
 }
+/** The hourly sweep: expired attachments go, and a video whose web copy no job is making gets one queued. */
+async function sweep() {
+    await cleanupExpired().catch(err => console.warn('[Attachments] cleanup:', err.message));
+    const r = await require('../jobs/attachment-playback').requeueStuck().catch((err) => { console.warn('[Attachments] web copy sweep:', err.message); return null; });
+    if (r && (r.queued || r.failed)) console.log(`[Attachments] web copies: ${r.queued} queued again, ${r.failed} could not be made`);
+}
 function startCleanup() {
-    const timer = setInterval(() => { cleanupExpired().catch(err => console.warn('[Attachments] cleanup:', err.message)); }, 60 * 60 * 1000);
+    const timer = setInterval(() => { sweep().catch(err => console.warn('[Attachments] sweep:', err.message)); }, 60 * 60 * 1000);
     if (timer.unref) timer.unref();
     return timer;
 }
@@ -560,6 +582,7 @@ module.exports = router;
 module.exports.publicRouter = publicRouter;
 module.exports.cleanupExpired = cleanupExpired;
 module.exports.startCleanup = startCleanup;
+module.exports.sweep = sweep;
 module.exports.shape = shape;
 module.exports.classify = classify;
 module.exports.isExecutable = isExecutable;

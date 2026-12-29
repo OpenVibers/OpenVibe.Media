@@ -434,8 +434,9 @@ const http = require('http');
     });
 
     await check('the clip create that reuses a clip answers an id and a status', async () => {
-        // The window is the one the fixture's clip already covers, so the create answers the clip it reused.
-        const body = { vod_id: 1, start_s: 0, end_s: 1 };
+        // The window is the one the fixture's clip already covers, made for the same person (user 5), so the create
+        // answers the clip it reused.
+        const body = { vod_id: 1, start_s: 0, end_s: 1, user_id: 5 };
         for (const [callerName, headers] of [['the app key', () => appKey], ['a first-party service', () => ({ authorization: 'Bearer ' + svcToken() })]]) {
             const r = await post('/clips?real=1', headers(), body);
             assert.strictEqual(r.status, 200, r.text.slice(0, 200));

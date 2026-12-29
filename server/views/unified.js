@@ -414,14 +414,15 @@ async function bumpAll(ref, d, { creator = null, livePeak = null } = {}, ms = Da
                     ELSE COALESCE(content_view_days.creator_subject, excluded.creator_subject) END,
                 ${peak('content_view_days')}`,
     [ref.service, ref.kind, ref.id, day, site, creator, ...vals, livePeak]);
-    if (!vals.some(Boolean)) return;
-    await db.run(`INSERT INTO content_view_site_days (service, kind, item_id, site, day, creator_subject, ${cols})
-            VALUES (?, ?, ?, ?, ?, ?, ${qs})
+    await db.run(`INSERT INTO content_view_site_days (service, kind, item_id, site, day, creator_subject, ${cols}, live_peak)
+            VALUES (?, ?, ?, ?, ?, ?, ${qs}, ?)
             ON CONFLICT(service, kind, item_id, site, day) DO UPDATE SET ${add('content_view_site_days')},
                 creator_subject = CASE WHEN excluded.service = 'network' AND excluded.kind = 'profile'
                     THEN COALESCE(excluded.creator_subject, content_view_site_days.creator_subject)
-                    ELSE COALESCE(content_view_site_days.creator_subject, excluded.creator_subject) END`,
-    [ref.service, ref.kind, ref.id, site, day, creator, ...vals]);
+                    ELSE COALESCE(content_view_site_days.creator_subject, excluded.creator_subject) END,
+                ${peak('content_view_site_days')}`,
+    [ref.service, ref.kind, ref.id, site, day, creator, ...vals, livePeak]);
+    if (!vals.some(Boolean)) return;
     // Views by hour (Task D; 0037): real views and engagements only, never bots or public-only sightings.
     const realViews = Number(d.watched) || 0;
     const engagedViews = Number(d.engaged) || 0;
@@ -977,7 +978,7 @@ async function aggregate({ now = null, scope = 'item', id = null, days = 30, off
         ? ', ' + COUNTERS.map((c) => `SUM(CASE WHEN t.service <> 'wiki' THEN t.${c} ELSE 0 END)${c === 'watch_seconds' ? '' : '::bigint'} AS __r_${c}`).join(', ')
             + ", COUNT(CASE WHEN t.service <> 'wiki' THEN 1 END) AS __r_rows"
         : '';
-    const peakCol = table === 'content_view_days' ? 'MAX(t.live_peak) AS live_peak' : 'NULL AS live_peak';
+    const peakCol = 'MAX(t.live_peak) AS live_peak';
     const restrictedRow = (r) => {
         if (!restrictReal) return r;
         if (!r || !(Number(r.__r_rows) > 0)) return null;
@@ -1014,7 +1015,7 @@ async function aggregate({ now = null, scope = 'item', id = null, days = 30, off
     const answer = { scope, id: id || null, days: d, from, to, computed_at: new Date(at).toISOString(), real: !!real, rows: out, totals };
     // By kind (12-17, plan views step 4: Report's by-kind breakdown): the same filtered days grouped by service and kind.
     if (by_kind) {
-        const kindPeak = table === 'content_view_days' ? 'MAX(t.live_peak) AS live_peak' : 'NULL AS live_peak';
+        const kindPeak = 'MAX(t.live_peak) AS live_peak';
         const kindRows = await db.all(
             `SELECT t.service, t.kind, ${sumCols}, ${kindPeak}${restrictedCols} FROM ${table} t ${CHAT_JOIN('t')} WHERE ${publicWhere.join(' AND ')}
              GROUP BY t.service, t.kind ORDER BY views DESC, t.service ASC, t.kind ASC LIMIT 50`,

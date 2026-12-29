@@ -217,6 +217,15 @@ function refuseBytes(res) {
     return true;
 }
 
+/**
+ * Options for frame.shipped / frame.updatesBody (openvibe-shared 4.565.0 prints the "What shipped" rows on the server
+ * from Network's changelog, fetched in the background). A drill asks Network nothing: { items: null } leaves the
+ * list to shipped.js in the visitor's browser, the way it was before 4.565.0. Outside a drill, {} (the server's rows).
+ */
+function shippedRows() {
+    return enabled ? { items: null } : {};
+}
+
 module.exports = {
     enabled,
     parse,
@@ -226,6 +235,7 @@ module.exports = {
     installGuards,
     readOnly,
     refuseBytes,
+    shippedRows,
     blocked,
     isLoopbackHost,
     PRODUCTION_ROOT,

@@ -40,10 +40,17 @@ const http = require('http');
     assert.strictEqual(pageFrame.watchPageUrl('clip', null, 9), 'https://openvibe.video/c/9');
     assert.strictEqual(pageFrame.watchPageUrl('vod', 'games', 3), 'https://openvibe.games/vod/3');
     assert.ok(html.includes('<meta name="robots" content="noindex, follow">'));
+    assert.ok(html.includes('<link rel="alternate" href="https://media.test/v/42/transcript.txt" type="text/plain" title="Transcript and summary">'));
+    assert.ok(html.includes('href="https://media.test/v/42/transcript.txt">Transcript (text)</a>'));
+    const withPreview = pages.renderWatchPage('vod', { ...vod, preview_url: '/p/vod-42-1234567890.mp4' });
+    assert.ok(withPreview.includes('<link rel="alternate" href="https://media.test/t/vod-42-1234567890.mp4" type="video/mp4" title="Short preview">'));
     assert.ok(/\/shared\/theme-loader\.js\?v=[0-9a-f]{12}/.test(html), 'this site\'s own pinned Frame files');
-    // The shell loads the theme-loader eagerly (no defer) inside <head>, so it applies the user's
-    // theme before the first paint; the page palette rides in the shell's extra head.
-    assert.ok(/<script src="[^"]*theme-loader\.js\?v=[0-9a-f]{12}"><\/script>/.test(html), 'theme-loader is eager, before the first paint');
+    // The first paint has the person's own colours, or the season's (openvibe-shared 4.576.0): the season's sheet and the small
+    // theme-first.js block it, in this order, first in <head>; the whole theme-loader.js follows without blocking.
+    const head = html.slice(0, html.indexOf('</head>')), at = (re) => { const m = re.exec(head); return m ? m.index : -1; };
+    const season = at(/<link rel="stylesheet" href="[^"]*\/shared\/theme-season\.css\?v=[0-9a-f]{12}">/), first = at(/<script src="[^"]*\/shared\/theme-first\.js\?v=[0-9a-f]{12}"><\/script>/);
+    assert.ok(season > 0 && first > season, 'the season sheet, then theme-first.js, before the first paint');
+    assert.ok(at(/<script defer src="[^"]*theme-loader\.js\?v=[0-9a-f]{12}"><\/script>|<script src="[^"]*theme-loader\.js\?v=[0-9a-f]{12}" defer><\/script>/) > first, 'theme-loader.js after them, deferred');
     assert.ok(/\/shared\/web-runtime\.js\?v=[0-9a-f]{12}/.test(html), 'the shared web runtime from this site\'s own pinned copy');
     assert.ok(/\/shared\/navbar\.js\?v=[0-9a-f]{12}/.test(html) && /\/shared\/footer\.js\?v=[0-9a-f]{12}/.test(html), 'the Frame from this site\'s own pinned copy');
     assert.ok(html.includes('"service":"media"'));
@@ -61,6 +68,7 @@ const http = require('http');
     assert.ok(!html.includes('data-ov-related'), 'a caller that did not read the audience (crawl renders) sends no query');
     const privateHtml = pages.renderWatchPage('vod', { ...vod, id: 43, visibility: 'private', is_public: 0 }, null, null, pub);
     assert.ok(!privateHtml.includes('data-ov-related'), 'no related place on a private item');
+    assert.ok(!privateHtml.includes('rel="alternate" href="https://media.test/v/43/transcript.txt"'), 'private words have no discovery metadata');
     const unlistedHtml = pages.renderWatchPage('clip', { ...vod, id: 44, visibility: 'unlisted', is_public: 0, title: 'Secret "cut" <x>' }, null, null, pub);
     assert.ok(!unlistedHtml.includes('data-ov-related'), 'no related place on an unlisted item');
     const untitledHtml = pages.renderWatchPage('vod', { ...vod, id: 45, title: '' }, null, null, pub);
@@ -110,7 +118,8 @@ const http = require('http');
     assert.ok(unknownMaker.includes('by <span>Maker Name</span>'), 'a display name with no username still shows');
     assert.ok(!/by <span[^>]*data-ov-(user|subject)[^>]*>Maker Name/.test(unknownMaker), 'no username or subject: no mark');
     assert.strictEqual(ld.isLiveBroadcast, undefined);
-    assert.ok(!pages.renderWatchPage('vod', { ...vod, username: null }).includes('application/ld+json'), 'unknown maker has no invented attribution');
+    // The head may still name the site and OpenVibe (12-27); what it must not do is name a maker for this item.
+    assert.ok(!/"@type":"VideoObject"/.test(pages.renderWatchPage('vod', { ...vod, username: null })), 'unknown maker has no invented attribution');
     assert.ok(!html.includes('</script>"'), 'no script-closing sequence smuggled through JSON');
 
     const other = pages.renderWatchPage('clip', { ...vod, id: 7, app_id: 'games', title: 'Frag' });
@@ -177,7 +186,10 @@ const http = require('http');
     assert.ok(!cards(pending).includes('https://openvibe.live/?ov_from=media'), 'no "go live" card without a player');
 
     // Paste pages are Community's: there is no viewer here (public/routes.js only redirects).
-    assert.ok(!/\bfree\b(?!\s+tools)/i.test(html + pageFrame.baseCss()), 'no cost claims in served HTML (the shared footer\'s "Free tools" group is a place, not a price)');
+    // What the page shows, not what its structured data says: the Organization node every page now carries describes
+    // OpenVibe's "one free account" in words, and those are not a price on this page.
+    const shown = (html + pageFrame.baseCss()).replace(/<script[\s\S]*?<\/script>/gi, '');
+    assert.ok(!/\bfree\b(?!\s+tools)/i.test(shown), 'no cost claims in served HTML (the shared footer\'s "Free tools" group is a place, not a price)');
 
     // ── End to end through the router: navigation → page, ?raw=1 → bytes path ──
     const express = require('express');

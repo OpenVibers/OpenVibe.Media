@@ -341,7 +341,10 @@ async function putContent(req, res) {
 
 // ── API router ───────────────────────────────────────────────
 
-const router = express.Router({ mergeParams: true });
+// Every handler may be async: a step that fails (a database read, a check, a quota transaction) reaches `failed` below
+// as a 500 problem, instead of leaving the request without an answer (Express 4 does not catch a rejected promise).
+const { asyncRouter, wrapHandler } = require('openvibe-sdk/site');
+const router = asyncRouter(express.Router({ mergeParams: true }));
 router.use(tenantCors);
 
 // Image clients that remove EXIF must first bake its orientation into pixels. Keep this operation in Media so
@@ -524,10 +527,16 @@ async function completeUpload(req, res, obj, { expectedHash = null } = {}) {
             });
         });
     }
+    // A ready video's enrichment (the seek sprite) is queued now, after its review, not on the timed run
+    // (MEDIA_ENRICH_ON_READY). It is read again there: one still under review, hidden or quarantined is not queued.
+    const enrichNow = () => require('../jobs/enrich-backfill').queueReady(current.id)
+        .catch(err => console.warn(`[Objects] ${current.id}: queueing its enrichment failed: ${err.message}`));
     if (current.review_status === 'pending') {
         const reviewed = await review.reviewObject(current);
+        await enrichNow();
         return res.json(await model.objectPublic(reviewed));
     }
+    await enrichNow();
     return res.json(body);
 }
 
@@ -1058,8 +1067,9 @@ const objectVariants = () => _objectVariants || (_objectVariants = require('../t
 // object's media_timeline rows (objects/timeline.js), never read from files. Every one passes the same check as
 // GET /o/:id: public and unlisted objects openly, private and sandbox ones only with the object's valid ?exp&sig
 // (a playlist token from /download's hls_url, or a download signature), which a signed playlist carries onto each URI;
-// deleted 410, not ready 404. Off, these paths 404. The master playlist lists a rendition only once its rows exist
-// and queues the missing ones on demand (objects/hls.js, MEDIA_RENDITIONS).
+// deleted 410, not ready 404. Off, these paths 404. The master playlist lists a rendition only once its rows exist and
+// an administrator approved it for the object, and queues the approved missing ones on demand (objects/hls.js,
+// MEDIA_RENDITIONS, objects/rendition-grants.js).
 // Like GET /o/:id, a private or sandbox answer carries no Access-Control-Allow-Origin; a public one may be read cross-origin.
 // A segment's copy is the placement router's choice; a packed one (F3.3) is a ranged read of its ~60 s chunk.
 const HLS_TYPE = 'application/vnd.apple.mpegurl';
@@ -1069,6 +1079,10 @@ const HLS_TYPE = 'application/vnd.apple.mpegurl';
 // A recording's joined rows (docs/recordings.md) name part k's segments and inits `p<k>-<name>`.
 const SEGMENT_NAME = /^(p\d{1,4}-)?(init\.mp4|init-head\.mp4|init-tail\.mp4|init-\d{1,4}\.mp4|\d{6,9}\.m4s)$/;
 const RENDITION_NAME = /^[a-z0-9_-]{1,32}$/;
+// An optional rung (rendition-grants.js) is served only while its approval stands, checked on each request: its
+// playlist, its segments and a master listing it are never kept by a browser or CDN (a withdrawal would otherwise go on
+// playing from a cache), and its remote bytes are passed on through Media, never a presigned URL that outlives the check.
+const RUNG_CACHE = 'public, no-cache';
 const SLICE_FETCH_MS = 15000;   // a ranged read of one packed segment from B2/R2
 const STORAGE_RETRY_S = 30;     // Retry-After of a read whose stored copies could not be served just now
 
@@ -1078,8 +1092,10 @@ const STORAGE_RETRY_S = 30;     // Retry-After of a read whose stored copies cou
  * proxy and a browser try again instead of drawing a missing picture. Reached only after the signature, review and
  * lifecycle checks, so it says nothing a 404 hides. A read with no stored copy at all is still the 404.
  */
-function storageBusy(res, decision, missing) {
+async function storageBusy(res, decision, missing) {
     if (!(decision && decision.stored > 0)) return res.status(404).json({ error: missing });
+    const reads = require('../placement/b2-reads');
+    if (decision.resting || decision.candidates?.some(c => c.provider === 'b2') && await reads.capRefused().catch(() => false)) return reads.sendResting(res);
     res.set({ 'Retry-After': String(STORAGE_RETRY_S), 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' });
     return res.status(503).json({ error: 'Media storage is unavailable right now: try again shortly', code: 'media.storage_unavailable', retry_after_seconds: STORAGE_RETRY_S });
 }
@@ -1112,6 +1128,8 @@ async function hlsObject(req, res, next) {
 }
 
 const hlsRoute = (fn) => async (req, res, next) => {
+    // A clip download's own remux stops when one of its reads here is not answered whole (public/routes.js).
+    require('../public/routes').watchRemuxRead(req, res);
     try {
         const h = await hlsObject(req, res, next);
         if (h) await fn(req, res, h);
@@ -1121,7 +1139,7 @@ const hlsRoute = (fn) => async (req, res, next) => {
     }
 };
 
-publicRouter.get('/:id/master.m3u8', hlsRoute(async (req, res, { obj, query }) => {
+publicRouter.get('/:id/master.m3u8', hlsRoute(async (req, res, { obj, closed, query }) => {
     const timeline = require('./timeline');
     const { rows } = await hls.timelineOf(obj);
     if (!rows.some((r) => Number(r.seq) > 0)) return res.status(404).json({ error: 'No timeline' });
@@ -1130,7 +1148,10 @@ publicRouter.get('/:id/master.m3u8', hlsRoute(async (req, res, { obj, query }) =
     await hls.queueRenditionsOnce(obj);
     // Existing recordings are warmed in the bounded worker queue; playlist delivery never waits for a copy.
     require('../jobs/startup-tier').queueOnce(obj).catch(err => console.warn('[HLS] startup queue:', err.message));
-    res.type(HLS_TYPE).send(timeline.masterPlaylist(await hls.renditionsFor(obj, rows), { query }));
+    const variants = await hls.renditionsFor(obj, rows);
+    // A master that lists an approved rung is asked again on every play (RUNG_CACHE), so a withdrawal unlists it at once.
+    if (variants.length > 1 && !closed) res.set('Cache-Control', RUNG_CACHE);
+    res.type(HLS_TYPE).send(timeline.masterPlaylist(variants, { query }));
 }));
 
 publicRouter.get('/:id/source/index.m3u8', hlsRoute(async (req, res, { obj, query }) => {
@@ -1144,7 +1165,7 @@ publicRouter.get('/:id/source/index.m3u8', hlsRoute(async (req, res, { obj, quer
  * A packed segment: bytes [offset, offset + length) of its chunk, from a local file or a ranged GET of a presigned URL,
  * answered as if the segment were its own file (Range over the segment, 206/416, Content-Length).
  */
-async function sendSlice(req, res, { file, url, provider = null, offset, length, packed = false, headers }) {
+async function sendSlice(req, res, { file, url, provider = null, purpose = 'playback', offset, length, packed = false, headers }) {
     const sliceEnd = offset + length;
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length)
         || length <= 0 || !Number.isSafeInteger(sliceEnd)) return false;
@@ -1176,8 +1197,9 @@ async function sendSlice(req, res, { file, url, provider = null, offset, length,
         if (up.status === 206 && matchesUpstreamRange(up.headers.get('content-range'), offset + start, offset + end, limits)) {
             // Media reads these bytes itself to pass them on: counted against B2's daily cap as they arrive, so a slice
             // cut halfway (the viewer seeked away, a timeout) still counts what came.
-            body = await require('../placement/b2-reads').readResponse(provider, 'playback', up);
+            body = await require('../placement/b2-reads').readResponse(provider, purpose, up);
         } else {
+            await require('../placement/b2-reads').noteResponse(provider, up);
             // Release a failed copy before trying the next one.
             await up.body?.cancel();
         }
@@ -1212,6 +1234,7 @@ async function streamThrough(req, res, { url, provider, headers }) {
         clearTimeout(slow);
     }
     if (!up || ![200, 206, 416].includes(up.status) || (up.status !== 416 && !up.body)) {
+        await require('../placement/b2-reads').noteResponse(provider, up);
         await up?.body?.cancel().catch(() => {});
         res.off('close', gone);
         return res.destroyed ? undefined : false;
@@ -1236,7 +1259,8 @@ async function streamThrough(req, res, { url, provider, headers }) {
 async function sendSegmentRow(req, res, { obj, closed }, row, rendition) {
     const timeline = require('./timeline');
     const mime = Number(row.seq) <= 0 ? 'video/mp4' : 'video/iso.segment';
-    const headers = { 'Content-Type': mime, 'Cache-Control': closed ? 'private, no-store' : 'public, max-age=3600' };
+    const rung = rendition !== timeline.SOURCE;   // an optional rung: its approval is checked on every read (RUNG_CACHE)
+    const headers = { 'Content-Type': mime, 'Cache-Control': closed ? 'private, no-store' : rung ? RUNG_CACHE : 'public, max-age=3600' };
     const packed = !!row.packed_object_id;
     const slice = { offset: Number(row.byte_offset), length: Number(row.byte_length), packed, headers };
     // The router ranks this node's copy and the durable one, and the served read counts as demand for the object and
@@ -1248,6 +1272,10 @@ async function sendSegmentRow(req, res, { obj, closed }, row, rendition) {
         purpose: 'playback', session: router.sessionFor(req, `${obj.id}/${rendition}`),
         contentType: mime, expiresIn: 300, presign: !packed,
         preferredProvider: require('../jobs/startup-tier').playbackPreference(row) });
+    // A clip download's own remux (public/routes.js): its B2 bytes count against the daily cap as a download's, not as
+    // playback (placement/b2-reads.js).
+    const remuxRead = require('../public/routes').isRemuxRead(req);
+    const purpose = remuxRead ? 'download' : 'playback';
     for (const loc of decision.candidates || []) {
         headers['X-OV-Media-Provider'] = loc.provider;
         if (loc.provider === 'local') {
@@ -1263,17 +1291,20 @@ async function sendSegmentRow(req, res, { obj, closed }, row, rendition) {
             || await require('../vod/vod-storage').presignGet(loc.provider, loc.key, 300, packed ? {} : { contentType: mime }).catch(() => null);
         if (!url) continue;
         if (packed) {
-            if (await sendSlice(req, res, { url, provider: loc.provider, ...slice }) !== false) return;
+            if (await sendSlice(req, res, { url, provider: loc.provider, purpose, ...slice }) !== false) return;
             continue;
         }
         // R2 answers without Access-Control-Allow-Origin, so a browser in CORS mode (native HLS and hls.js both)
         // cannot read a cross-origin redirect to it; an init segment would fail and the page falls back to the file.
         // Stream an unpacked opening row through Media like a packed slice, which carries Media's CORS headers.
-        if (loc.provider === 'r2') {
+        // A clip download's own remux (public/routes.js) reads every cloud copy this way too: a copy that breaks off
+        // mid-answer then fails over or is a 404 the remux stops on, where a redirect gave ffmpeg a short segment.
+        // An optional rung's copy too: a redirect's presigned URL would keep playing for its five minutes after a withdrawal.
+        if (loc.provider === 'r2' || remuxRead || rung) {
             const size = Number(row.byte_length)
-                || Number((await require('../vod/vod-storage').headObject('r2', loc.key).catch(() => null) || {}).size);
+                || Number((await require('../vod/vod-storage').headObject(loc.provider, loc.key).catch(() => null) || {}).size);
             if (!(size > 0)) continue;
-            if (await sendSlice(req, res, { url, provider: loc.provider, offset: 0, length: size, headers }) !== false) return;
+            if (await sendSlice(req, res, { url, provider: loc.provider, purpose, offset: 0, length: size, headers }) !== false) return;
             continue;
         }
         res.set('Cache-Control', 'private, max-age=0');
@@ -1299,12 +1330,15 @@ publicRouter.get('/:id/source/:name', hlsRoute(async (req, res, h) => {
 
 // A produced rendition (F4, rendition.create): its own media playlist and segments, under /o/:id/<rendition>/…. The
 // master playlist's variant URI is `<rendition>/index.m3u8`; a rendition with no rows answers 404 (nothing to play).
-publicRouter.get('/:id/:rendition/index.m3u8', hlsRoute(async (req, res, { obj, query }) => {
+publicRouter.get('/:id/:rendition/index.m3u8', hlsRoute(async (req, res, { obj, closed, query }) => {
     const timeline = require('./timeline');
     const rendition = String(req.params.rendition || '');
     if (!RENDITION_NAME.test(rendition) || rendition === timeline.SOURCE) return res.status(404).json({ error: 'Not found' });
+    // Not approved for this object (now): not offered, as the master playlist does not list it (objects/rendition-grants.js).
+    if (!await require('./rendition-grants').grantOf(obj.id, rendition)) return res.status(404).json({ error: 'Not found' });
     const rows = await timeline.list(obj.id, rendition);
     if (!rows.some((r) => Number(r.seq) > 0)) return res.status(404).json({ error: 'No timeline' });
+    if (!closed) res.set('Cache-Control', RUNG_CACHE);
     res.type(HLS_TYPE).send(timeline.mediaPlaylist(rows, { query }));
 }));
 
@@ -1313,6 +1347,8 @@ publicRouter.get('/:id/:rendition/:name', hlsRoute(async (req, res, h) => {
     const rendition = String(req.params.rendition || '');
     const name = String(req.params.name || '');
     if (!RENDITION_NAME.test(rendition) || rendition === timeline.SOURCE) return res.status(404).json({ error: 'Not found' });
+    // As its playlist: an unapproved or withdrawn rung's stored init/segments are not served by their predictable names.
+    if (!await require('./rendition-grants').grantOf(h.obj.id, rendition)) return res.status(404).json({ error: 'Not found' });
     const row = SEGMENT_NAME.test(name) ? await timeline.byName(h.obj.id, rendition, name) : null;
     if (!row) return res.status(404).json({ error: 'Not found' });
     return sendSegmentRow(req, res, h, row, rendition);
@@ -1486,12 +1522,27 @@ async function putPart(req, res) {
     res.json(got);
 }
 
+/**
+ * An object request whose work failed unexpectedly: logged, and answered 500 media.object.request_failed (the
+ * error's own text stays in the log). A refused body (too large, malformed: a 4xx from a body parser) keeps the
+ * app's answer; an answer already under way is cut off, so the client sees it is incomplete.
+ */
+// eslint-disable-next-line no-unused-vars
+function failed(err, req, res, next) {
+    const status = Number(err && err.status);
+    if (status >= 400 && status < 500) return next(err);
+    console.error(`[Objects] ${req.method} ${req.baseUrl}${req.route ? req.route.path : ''} error:`, err && err.message);
+    if (res.headersSent) { if (!res.writableEnded) res.destroy(); return; }
+    return problem(res, 500, 'media.object.request_failed', 'The request could not be completed; try again');
+}
+router.use(failed);
+
 module.exports = router;
 // The bytes of one object: sent once, retried after a failure.
-module.exports.contentHandlers = [contentAuth, tenantCors, limits('media.object.content', { minute: 60, hour: 1200 }), putContent];
+module.exports.contentHandlers = [...[contentAuth, tenantCors, limits('media.object.content', { minute: 60, hour: 1200 }), putContent].map(wrapHandler), failed];
 // A multipart upload sends its parts in a row (at least MEDIA_MULTIPART_MIN_PART_MB each, 5 MB: 600 a
 // minute is 50 MB/s) and its session already bounds them; this stops only a runaway loop.
-module.exports.partHandlers = [mpWrite, tenantCors, limits('media.object.part', { minute: 600, hour: 20000 }), putPart];
+module.exports.partHandlers = [...[mpWrite, tenantCors, limits('media.object.part', { minute: 600, hour: 20000 }), putPart].map(wrapHandler), failed];
 module.exports.publicRouter = publicRouter;
 module.exports.sendSegmentRow = sendSegmentRow; // socket-free verification of durable ranged fallback
 module.exports.INLINE = INLINE;

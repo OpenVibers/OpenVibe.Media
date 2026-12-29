@@ -125,7 +125,7 @@ function opsScope(req) {
  * { api, pages }: `api` is mounted at /api/v2/me (ahead of /api/v2/:app/…, so "me" is never a tenant
  * there), `pages` at /me. `auth` is user-auth.createAuthClient's (verify(token) → claims | null).
  */
-function createMeRoutes({ auth }) {
+function createMeRoutes({ auth, opsProjects } = {}) {
     const api = express.Router();
     api.use(privateHeaders, identify(auth));
 
@@ -145,9 +145,14 @@ function createMeRoutes({ auth }) {
 
     api.get('/objects/:id', limits('media.me.object'), async (req, res) => {
         if (!needPerson(req, res)) return;
-        const obj = await explorer.detail(req.person.subject, req.params.id);
-        if (!obj) return problem(res, 404, 'media.object.not_found', 'No such object of yours');
-        res.json(obj);
+        try {
+            const obj = await explorer.detail(req.person.subject, req.params.id);
+            if (!obj) return problem(res, 404, 'media.object.not_found', 'No such object of yours');
+            res.json(obj);
+        } catch (err) {
+            console.error('[Me] detail error:', err.message);
+            problem(res, 500, 'media.me.detail_failed', 'Failed to load this object');
+        }
     });
 
     api.get('/usage', limits('media.me.usage'), async (req, res) => {
@@ -196,9 +201,14 @@ function createMeRoutes({ auth }) {
         if (!sameOrigin(req)) return problem(res, 403, 'media.request.cross_origin', 'Only this site\'s own pages may ask for this');
         const s = opsScope(req);
         if (s.error) return problem(res, 400, 'media.me.invalid', s.error);
-        const out = await require('./ops').recompute({ appId: s.appId });
-        console.log(`[Me] Namespace usage recomputed by ${req.person.subject} (${out.scope}): ${out.namespaces} namespace(s)`);
-        res.json(out);
+        try {
+            const out = await require('./ops').recompute({ appId: s.appId });
+            console.log(`[Me] Namespace usage recomputed by ${req.person.subject} (${out.scope}): ${out.namespaces} namespace(s)`);
+            res.json(out);
+        } catch (err) {
+            console.error('[Me] usage recompute error:', err.message);
+            problem(res, 500, 'media.ops.recompute_failed', 'Failed to recompute usage');
+        }
     });
 
     api.use((req, res) => problem(res, 404, 'media.not_found', 'No such route'));
@@ -242,7 +252,13 @@ function createMeRoutes({ auth }) {
 
     site.get('/objects/:id', async (req, res, next) => {
         if (!req.person) return signedOut(req, res, 'Your media', `/me/objects/${encodeURIComponent(req.params.id)}`);
-        const obj = await explorer.detail(req.person.subject, req.params.id);
+        let obj;
+        try {
+            obj = await explorer.detail(req.person.subject, req.params.id);
+        } catch (err) {
+            console.error('[Me] detail page error:', err.message);
+            return html(res, 500, pages.renderFailed({ person: req.person, heading: 'Your media', again: `/me/objects/${encodeURIComponent(req.params.id)}` }));
+        }
         if (!obj) return next();   // the site's own not-found, exactly as for an id that does not exist
         html(res, 200, pages.renderDetail({ person: req.person, obj }));
     });
@@ -251,8 +267,16 @@ function createMeRoutes({ auth }) {
         if (!req.person) return signedOut(req, res, 'Media operations', '/me/ops');
         if (!can(req.person, 'staff.site.view')) return html(res, 403, pages.renderForbidden({ person: req.person, need: 'staff.site.view' }));
         const s = opsScope(req);
+        let report, names;
+        try {
+            report = await require('./ops').report({ appId: s.error ? null : s.appId });
+            names = await require('./ops-names').namesFor(report, { subject: req.person.subject, token: extractToken(req), projects: opsProjects });
+        } catch (err) {
+            console.error('[Me] ops page error:', err.message);
+            return html(res, 500, pages.renderFailed({ person: req.person, heading: 'Media operations', again: '/me/ops' }));
+        }
         html(res, s.error ? 400 : 200, pages.renderOps({
-            person: req.person, report: await require('./ops').report({ appId: s.error ? null : s.appId }), canRecompute: can(req.person, 'staff.site.configure'),
+            person: req.person, report, names, canRecompute: can(req.person, 'staff.site.configure'),
             recomputed: /^\d+$/.test(String(req.query.recomputed || '')) ? String(req.query.recomputed) : null,
         }));
     });
@@ -262,7 +286,13 @@ function createMeRoutes({ auth }) {
         if (!can(req.person, 'staff.site.configure')) return html(res, 403, pages.renderForbidden({ person: req.person, need: 'staff.site.configure' }));
         if (!sameOrigin(req)) return problem(res, 403, 'media.request.cross_origin', 'Only this site\'s own pages may ask for this');
         const s = opsScope(req);
-        const out = await require('./ops').recompute({ appId: s.error ? null : s.appId });
+        let out;
+        try {
+            out = await require('./ops').recompute({ appId: s.error ? null : s.appId });
+        } catch (err) {
+            console.error('[Me] usage recompute error:', err.message);
+            return html(res, 500, pages.renderFailed({ person: req.person, heading: 'Media operations', again: '/me/ops' }));
+        }
         console.log(`[Me] Namespace usage recomputed by ${req.person.subject} (${out.scope}): ${out.namespaces} namespace(s)`);
         const qs = new URLSearchParams({ ...(s.appId ? { app: s.appId } : {}), recomputed: String(out.namespaces) });
         res.redirect(303, `/me/ops?${qs}`);

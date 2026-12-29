@@ -70,14 +70,6 @@ function createSearchService({ timeline, transcript = null, now = () => Date.now
         if (!timeline || typeof timeline.snapshot !== 'function') throw Object.assign(new Error('Timeline unavailable'), { status: 503 });
         const snapshot = await timeline.snapshot(objectId, actor);
         const fromMs = p.fromMs ?? 0;
-        const ranges = Array.isArray(snapshot.ranges) ? snapshot.ranges : [];
-        const markers = Array.isArray(snapshot.markers) ? snapshot.markers : [];
-        const rangeEnd = Math.max(0, ...ranges.map((r) => Number(r.to_ms) || 0), Number(snapshot.live_edge_ms) || 0);
-        let markerMax = null;
-        for (const m of markers) {
-            const at = Number(m && m.at_ms);
-            if (Number.isFinite(at) && at >= fromMs && at - fromMs < MAX_SPAN_MS && (markerMax == null || at > markerMax)) markerMax = at;
-        }
         let doc = null, transcriptState = transcript ? 'unavailable' : 'disabled';
         if (transcript && p.kinds.some((k) => k === 'transcript' || k === 'sound')) {
             try {
@@ -85,6 +77,18 @@ function createSearchService({ timeline, transcript = null, now = () => Date.now
                 transcriptState = 'ok';
             } catch (err) { transcriptState = err && err.status === 404 ? 'missing' : 'unavailable'; }
         } else if (transcript && !p.kinds.some((k) => k === 'transcript' || k === 'sound')) transcriptState = 'ok';
+        // The default range comes from the same current snapshot as the markers, revision and snapshot_at it answers
+        // with, so a marker written during the transcript read is never left out under that newer revision.
+        const current = await recheck(objectId, actor, snapshot);
+        const searchedAt = new Date(now()).toISOString();
+        const ranges = Array.isArray(current.ranges) ? current.ranges : [];
+        const markers = Array.isArray(current.markers) ? current.markers : [];
+        const rangeEnd = Math.max(0, ...ranges.map((r) => Number(r.to_ms) || 0), Number(current.live_edge_ms) || 0);
+        let markerMax = null;
+        for (const m of markers) {
+            const at = Number(m && m.at_ms);
+            if (Number.isFinite(at) && at >= fromMs && at - fromMs < MAX_SPAN_MS && (markerMax == null || at > markerMax)) markerMax = at;
+        }
         const docDuration = Math.max(0, Number(doc && doc.duration_ms) || 0);
         const timelineEnd = rangeEnd || docDuration;
         let defaultEnd = timelineEnd;
@@ -95,8 +99,6 @@ function createSearchService({ timeline, transcript = null, now = () => Date.now
         let toMs = p.toMs != null ? p.toMs : defaultEnd;
         if (p.toMs == null && !timelineEnd && markerMax == null) toMs = fromMs;
         if (fromMs < 0 || toMs < fromMs || toMs - fromMs > MAX_SPAN_MS) throw Object.assign(new Error('Search range must be 0..30 days'), { status: 400, code: 'timeline.invalid_query' });
-        const current = await recheck(objectId, actor, snapshot);
-        const searchedAt = new Date(now()).toISOString();
         const overlaps = (a, b) => Number.isFinite(a) && Number.isFinite(b) && b > fromMs && a < toMs;
         const matches = [];
         const okDoc = transcriptState === 'ok' && doc;
@@ -115,7 +117,7 @@ function createSearchService({ timeline, transcript = null, now = () => Date.now
             }
         }
         if (p.kinds.includes('markers')) {
-            for (const m of Array.isArray(current.markers) ? current.markers : []) {
+            for (const m of markers) {
                 if (!m || typeof m !== 'object') continue;
                 const at = Number(m.at_ms);
                 if (!Number.isFinite(at) || at < fromMs || at >= toMs || !matchesAll(`${m.kind || ''} ${m.label || ''} ${m.title || ''}`, p.terms)) continue;

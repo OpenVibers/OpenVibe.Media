@@ -12,6 +12,8 @@ const OBJECT_ID = '(?:med_[0-9A-HJKMNP-TV-Z]{26}|(?:(?:live|stream)(?::|%3[Aa]))
 const EPOCH = 'e[a-f0-9]{32}';
 const ASSET = '(?:init(?:-[0-9]{1,6})?\\.mp4|(?:part|seg)-[0-9]{1,16}\\.m4s)';
 const MARKER = '[A-Za-z0-9][A-Za-z0-9_-]{0,127}';
+// A seek-bar picture sheet under its content name (server/timelines/sprite-frames.js SHEET).
+const SHEET = '[a-f0-9]{16}\\.(?:jpg|webp)';
 const CLIP_MOUNTS = '(?:\\/v1|\\/api\\/v1)\\/clips';
 const CLIP_ID = 'med_[0-9A-HJKMNP-TV-Z]{26}';
 const CLIP_ROOT = new RegExp(`^${CLIP_MOUNTS}\\/?$`);
@@ -20,6 +22,7 @@ const SNAPSHOT = new RegExp(`^${MOUNTS}/${OBJECT_ID}\\/?$`);
 const ENDPOINTS = [
     { re: new RegExp(`^${MOUNTS}/${OBJECT_ID}/(?:hls\\.m3u8|storyboard\\.vtt|sprite\\.jpg|at|recap|search)\\/?$`), methods: ['GET', 'HEAD'] },
     { re: new RegExp(`^${MOUNTS}/${OBJECT_ID}/asset/${EPOCH}/${ASSET}\\/?$`), methods: ['GET', 'HEAD'] },
+    { re: new RegExp(`^${MOUNTS}/${OBJECT_ID}/sheets/${SHEET}\\/?$`), methods: ['GET', 'HEAD'] },
     { re: new RegExp(`^${MOUNTS}/${OBJECT_ID}/markers/${MARKER}\\/?$`), methods: ['PUT', 'DELETE'] },
 ];
 
