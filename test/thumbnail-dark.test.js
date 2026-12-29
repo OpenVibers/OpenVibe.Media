@@ -164,7 +164,9 @@ const { spawnSync } = require('child_process');
         if (!hooked && kind === 'clip' && Number(id) === cRace) {
             hooked = true;   // the upload's own write passes straight through
             uploaded = await uploadTo(cRace);
-            made = fs.readdirSync(thumbs.THUMB_DIR).find((f) => f.startsWith(`clip-${cRace}-`) && `/t/${f}` !== uploaded);
+            // The frame being made is staged privately (a .thumb-* folder), never under the gallery root before it wins.
+            made = fs.readdirSync(thumbs.THUMB_DIR).filter((d) => d.startsWith('.thumb-'))
+                .flatMap((d) => fs.readdirSync(path.join(thumbs.THUMB_DIR, d)).map((f) => path.join(thumbs.THUMB_DIR, d, f)))[0];
         }
         return await realWithObject(kind, id, write);
     };
@@ -176,7 +178,9 @@ const { spawnSync } = require('child_process');
     assert.strictEqual(rowRace.thumbnail_url, uploaded, 'the uploaded picture stays');
     assert.strictEqual(rowRace.picture_dark, null, 'and it is not marked dark');
     assert.ok(onDisk(uploaded), 'its file stays');
-    assert.ok(!onDisk(`/t/${made}`), 'the black frame made meanwhile is not left behind');
+    assert.ok(!fs.existsSync(made), 'the black frame made meanwhile is not left behind');
+    assert.deepStrictEqual(fs.readdirSync(thumbs.THUMB_DIR).filter((f) => f.startsWith(`clip-${cRace}-`)), [path.basename(uploaded)],
+        'nor published under the gallery root');
 
     // ── 8. The previous release (mixed-version window) writes a picture without knowing picture_dark: not called dark. ──
     const cOld = await clip({ file: allBlack });

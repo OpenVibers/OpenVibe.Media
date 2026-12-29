@@ -15,6 +15,7 @@ const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const independent = new Set([
     ...(process.env.MEDIA_TEST_STORE === 'pg' ? ['h15-repair.test.js'] : []),
     'indexnow.test.js',
+    'migration-order.test.js',
     'n-1.test.js',
     'range-cap.test.js',
     'watch-timeline-chrome.test.js',

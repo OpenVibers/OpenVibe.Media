@@ -21,8 +21,6 @@
 'use strict';
 
 const express = require('express');
-const path = require('path');
-const fs = require('fs');
 const multer = require('multer');
 const db = require('../db/database');
 const thumbService = require('./thumbnail-service');
@@ -64,6 +62,7 @@ router.post('/:kind/:id', tenantAuth({ verb: 'write', allowUser: true }), upload
         }
 
         const numId = parseInt(id, 10);
+        const thumbnailVersion = imageData ? thumbService.reserveThumbnailVersion() : undefined;
         const row = kind === 'vod' ? await db.getVodById(numId, req.appId) : await db.getClipById(numId, req.appId);
         if (!row) return res.status(404).json({ error: `${kind} not found` });
         // Acting for one of the app's users (X-OV-User-Id): only that user's own VOD or clip. Someone
@@ -79,12 +78,10 @@ router.post('/:kind/:id', tenantAuth({ verb: 'write', allowUser: true }), upload
                 ? imageData
                 : Buffer.from(String(imageData).replace(/^data:image\/\w+;base64,/, ''), 'base64');
             if (buffer.length < 4) return res.status(400).json({ error: 'Invalid image data' });
-            const filename = `${kind}-${numId}-${Date.now()}.jpg`;
-            fs.writeFileSync(path.join(thumbService.THUMB_DIR, filename), buffer);
-            const url = `/t/${filename}`;
-            const table = kind === 'vod' ? 'vods' : 'clips';
-            // A chosen picture is not a frame of the video: no dark mark from an earlier judgement stays under it.
-            await db.withObject(kind, numId, async () => await db.run(`UPDATE ${table} SET thumbnail_url = ?, picture_dark = NULL WHERE id = ?`, [url, numId]));   // row + objects together
+            // A chosen picture is not a frame of the video: no dark mark from an earlier judgement stays under it
+            // (saveItemThumbnail writes the row with picture_dark NULL, the row and its objects together).
+            const url = await thumbService.saveItemThumbnail(kind, numId, buffer, thumbnailVersion);
+            if (!url) return res.status(404).json({ error: `${kind} not found` });
             return res.json({ url });
         }
 

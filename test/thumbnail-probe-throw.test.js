@@ -17,12 +17,20 @@ const { EventEmitter } = require('events');
     // The probe's ffprobe child closes cleanly; the ffmpeg spawn that follows throws.
     const cp = require('child_process');
     const realSpawn = cp.spawn;
+    let probeFails = false;
+    let frameCalls = 0;
     cp.spawn = (cmd) => {
-        if (cmd !== 'ffprobe') throw new Error(`cannot spawn ${cmd}`);
+        if (cmd !== 'ffprobe') {
+            frameCalls++;
+            throw new Error(`cannot spawn ${cmd}`);
+        }
         const child = new EventEmitter();
         child.stdout = new EventEmitter();
         child.stderr = new EventEmitter();
-        setImmediate(() => child.emit('close', 0));
+        setImmediate(() => {
+            if (probeFails) child.emit('error', new Error('cannot spawn ffprobe'));
+            child.emit('close', probeFails ? -1 : 0);
+        });
         return child;
     };
     let unhandled = null;
@@ -40,6 +48,11 @@ const { EventEmitter } = require('events');
         assert.notStrictEqual(result, 'HUNG', 'the thumbnail request must settle when the close handler throws');
         assert.strictEqual(result, null);
         assert.strictEqual(unhandled, null, `unhandled rejection: ${unhandled && unhandled.message}`);
+        assert.strictEqual(frameCalls, 1, 'the close-handler failure reached frame extraction');
+
+        probeFails = true;
+        assert.strictEqual(await thumb.generateFromVideo(file, 'vod', 4242, { seekSeconds: 1 }), null);
+        assert.strictEqual(frameCalls, 1, 'close after spawn error never starts frame extraction or publication');
     } finally {
         cp.spawn = realSpawn;
         process.off('unhandledRejection', onUnhandled);
