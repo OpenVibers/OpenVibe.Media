@@ -14,9 +14,11 @@
  * Any other action is refused `control.unsupported_action`. The object's owner may act on it, and so may an admin or
  * owner of its project (asked of Network: server/registry/projects.js), which is how a project's admins delete what
  * its apps stored. Anyone else is refused as not found, never confirmed to exist; and only inside the project the OVRN
- * names. `dry_run` decides and explains without applying. The first answer per (caller, project, idempotency_key) is
- * kept in media_control_log and returned for a repeat; the same key with another request is refused
- * `control.idempotency_conflict`.
+ * names. `dry_run` decides and explains without applying. The first final answer ('done' or 'refused') per (caller,
+ * project, idempotency_key) is kept in media_control_log and returned for a repeat; the same key with another request
+ * is refused `control.idempotency_conflict`, also while the first is still being decided (the key is bound to its request
+ * first). A 'failed' answer (Network could not answer, nothing changed) is not kept, so a retry with the same key decides
+ * again; a 'failed' row an earlier release kept is decided again and replaced.
  */
 const crypto = require('crypto');
 const express = require('express');
@@ -90,16 +92,36 @@ function router({ guard, projects = require('./projects').createProjects(), db =
             if (!check.valid) return contracts.http.sendProblem(res, 400, 'control.bad_request', { detail: JSON.stringify(check.errors).slice(0, 500) });
             const caller = req.principal.sub;
             const digest = digestOf(request);
-            const seen = await db.get('SELECT digest, response FROM media_control_log WHERE caller = ? AND project_id = ? AND idempotency_key = ?',
-                [caller, request.project_id, request.idempotency_key]);
-            if (seen) {
-                if (seen.digest !== digest) return contracts.http.sendProblem(res, 409, 'control.idempotency_conflict', { detail: 'this idempotency_key was used for another request' });
-                return res.json(typeof seen.response === 'string' ? JSON.parse(seen.response) : seen.response);
-            }
-            const answer = await decide(request, caller);
+            const key = [caller, request.project_id, request.idempotency_key];
+            const kept = async () => {
+                const row = await db.get('SELECT digest, response FROM media_control_log WHERE caller = ? AND project_id = ? AND idempotency_key = ?', key);
+                return row && { digest: row.digest, response: typeof row.response === 'string' ? JSON.parse(row.response) : row.response };
+            };
+            const conflict = () => contracts.http.sendProblem(res, 409, 'control.idempotency_conflict', { detail: 'this idempotency_key was used for another request' });
+            // The key is bound to this request before anything is decided, so another request sent with the same key at
+            // the same time is refused before it changes anything. The binding is a 'failed' answer (not decided yet):
+            // this release decides a repeat again, and an earlier release replays it as "retry".
+            const pending = result(request, 'failed', { problem: problem(503, 'control.in_progress', 'this request was not decided yet; nothing was changed by this answer') });
             await db.run(`INSERT INTO media_control_log (caller, project_id, idempotency_key, digest, response, created_at)
-                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, [caller, request.project_id, request.idempotency_key, digest, JSON.stringify(answer), now()]);
-            return res.json(answer);
+                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, [...key, digest, JSON.stringify(pending), now()]);
+            const seen = await kept();
+            if (seen && seen.digest !== digest) return conflict();
+            if (seen && seen.response.state !== 'failed') return res.json(seen.response);
+            const answer = await decide(request, caller);
+            if (answer.state === 'failed') {
+                // Nothing changed: the key is free again, and no 'failed' row stays to be replayed.
+                await db.run(`DELETE FROM media_control_log WHERE caller = ? AND project_id = ? AND idempotency_key = ? AND digest = ?
+                    AND response->>'state' = 'failed'`, [...key, digest]);
+                return res.json(answer);
+            }
+            await db.run(`INSERT INTO media_control_log (caller, project_id, idempotency_key, digest, response, created_at)
+                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (caller, project_id, idempotency_key)
+                DO UPDATE SET digest = excluded.digest, response = excluded.response, created_at = excluded.created_at
+                WHERE media_control_log.response->>'state' = 'failed'`, [...key, digest, JSON.stringify(answer), now()]);
+            // Two repeats at once both decide; each answers the one kept, so the key gives one answer.
+            const stored = await kept();
+            if (stored && stored.digest !== digest) return conflict();
+            return res.json(stored ? stored.response : answer);
         } catch (err) { return next(err); }
     });
     return r;
