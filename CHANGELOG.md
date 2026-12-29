@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Watch pages play in the one shared player (2026-12-28).** `/v/:id` and `/c/:id` call openvibe-shared's
+  `OVPlayer.create` (4.565.0) with the preset by kind (`recording`, `clip`, `audio` for an audio-only item) instead of
+  wiring player.js, ov-timeline, player-prefs and ov-captions by hand. The seek bar with its hover pictures now sits in
+  the player's bar; ?t= links, Share, gaps, chapters, the remembered place, the saved volume and speed and the keys work
+  as before. Captions load at the first press. On a narrow player the volume slider gives way, so Fullscreen stays in
+  the bar at 390 px.
+
 - **The older recordings get their hover pictures gently, within the B2 budget (2026-12-28).** The enrichment backfill
   (`MEDIA_ENRICH_BACKFILL_MIN`, still off) now takes older objects with a copy on this disk first (no store read), then
   by views per day since made (the newer and the more watched first), one at a time and at most

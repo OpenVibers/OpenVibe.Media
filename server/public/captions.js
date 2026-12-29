@@ -54,24 +54,15 @@ function recordVisibility(record) {
     return record.visibility || (record.is_public ? 'public' : 'private');
 }
 
-// Mirrors routes.js canAccessPrivate: the owning app (its API key) or the owning user's JWT,
-// or a short-lived signed URL. (Duplicated deliberately: routes.js's copy is module-local and
-// the watch route is the authority this mirrors; keep the two in step.)
+// The owner question is the watch route's own (owner-access.js): the owning app, the owning app acting
+// for the owning user, or a short-lived signed URL.
+const { canAccessPrivate: ownerAccessOf } = require('./owner-access');
 const parseSubject = (v) => {
     if (!v) return null;
     if (typeof v === 'string') { try { v = JSON.parse(v); } catch { return null; } }
     return v && typeof v === 'object' && typeof v.type === 'string' && typeof v.id === 'string' ? v : null;
 };
 const sameSubject = (a, b) => !!a && !!b && a.type === b.type && a.id === b.id;
-
-function ownerAccessOf(record, req, kind) {
-    if (req.authType === 'app' && req.appId === record.app_id) return true;
-    if (req.authType === 'user' && req.userId != null && record.user_id === req.userId) return true;
-    if (kind && req.query && req.query.exp && req.query.sig) {
-        try { return require('../objects/signing').verifyMedia(kind, record.id, req.query.exp, String(req.query.sig)); } catch { return false; }
-    }
-    return false;
-}
 
 /** The effective share audience, computed as serveMediaRecord computes it (share row wins
  *  over the column; people/private then ask the share list). */

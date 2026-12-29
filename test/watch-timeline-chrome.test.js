@@ -92,7 +92,8 @@ const dataServer = http.createServer((req, res) => {
         username: 'maker',
     };
     const html = pages.renderWatchPage('vod', record);
-    assert.ok(html.includes('/shared/ov-timeline.js'), 'the pinned openvibe-shared carries ov-timeline.js (no silent skip)');
+    assert.ok(html.includes('/shared/ov-player-core.js'), 'the pinned openvibe-shared carries the one player, which brings ov-timeline.js (no silent skip)');
+    assert.ok(html.includes('data-ovv-preset="recording"'), 'a recording plays in the recording preset');
     assert.ok(html.includes(`data-ovv-frames-url="/v1/timelines/${OID}"`), 'the frames url rides on the mount');
     assert.ok(html.includes('data-ovv-duration-ms="6000"'), 'the row duration rides on the mount');
 
