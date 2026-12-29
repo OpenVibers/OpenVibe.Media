@@ -216,15 +216,19 @@ const ready = (async () => {
     app.use('/auth', userAuth.createAuthRoutes(userAuthConfig, userAuthClient));
     app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
-    // CORS preflight for tenant API routes (per-app allow-list; auth-less OPTIONS). The frame search, frame read and
-    // canonical timeline routes below are not tenant routes: their route-scoped preflight must answer on the /api/v1
-    // alias too. Frame reads (server/frames/preflight.js) pass only for a canonical Media ID and a GET preflight, so tenant
-    // overlap paths and other methods keep the tenant preflight.
+    // CORS preflight for tenant API routes (per-app allow-list; auth-less OPTIONS). The frame search, frame read, frame
+    // batch, transcript/audio-event read and canonical timeline routes below are not tenant routes: their route-scoped
+    // preflight must answer on the /api/v1 alias too. Frame reads and the frame batch (server/frames/preflight.js) and
+    // transcript/audio-event reads (server/transcripts/preflight.js) pass only for a canonical Media ID and a GET
+    // preflight (POST for the batch), so tenant overlap paths and other methods keep the tenant preflight.
     const FRAME_SEARCH_OPTIONS = /^\/api\/v1\/frames\/[^/]+\/search\/?$/;
-    const { isFrameReadPreflight } = require('./frames/preflight');
+    const { isFrameReadPreflight, isFrameBatchPreflight } = require('./frames/preflight');
+    const { isTranscriptReadPreflight } = require('./transcripts/preflight');
     const { isTimelinePreflight } = require('./timelines/preflight');
     app.options(['/api/v1/:app/*', '/api/v2/:app/*'], async (req, res, next) => {
         if (FRAME_SEARCH_OPTIONS.test(req.path) || isFrameReadPreflight(req.path, req.get('Access-Control-Request-Method'))
+            || isFrameBatchPreflight(req.path, req.get('Access-Control-Request-Method'))
+            || isTranscriptReadPreflight(req.path, req.get('Access-Control-Request-Method'))
             || isTimelinePreflight(req.path, req.get('Access-Control-Request-Method'))) return next();
         await auth.tenantPreflight(req, res);
     });
@@ -255,7 +259,7 @@ const ready = (async () => {
             release: release.release, db, config, auth,
             recorder: require('./vod/recorder'),
             events: require('./events'),
-            remote: { configured: (n) => vodStorageForReady.providerConfigured(n), probe: async (n) => await vodStorageForReady.probeProvider(n) },
+            remote: { configured: (n) => vodStorageForReady.providerConfigured(n), probe: async (n) => await vodStorageForReady.readyProbe(n) },
             drill: drill.enabled,
         });
     }
@@ -435,7 +439,7 @@ const ready = (async () => {
     app.use('/o', require('./objects/routes').publicRouter);        // object bytes (public, or signed)
     app.use(require('./sounds/routes').publicRouter);                // /s/:snd/audio: the playback render, access rechecked
     // The agent layer (openvibe-shared/agent-layer): /.well-known/agent.json, and the Markdown twins of the public
-    // pages (the media index and a watch page). Entered only for the manifest and a twin request — a `.md` path,
+    // pages (the media index, the update log and a watch page). Entered only for the manifest and a twin request — a `.md` path,
     // ?format=markdown or an explicit text/markdown preference — because the layer renders every page signed out, and a
     // watch page is not one page (the owner's Manage panel, a signed-in person's playlist form); /v/x.md would also be
     // read as an item id ending in .md. The app's own page names its twin in the head (server/public/page-frame.js).
@@ -517,7 +521,10 @@ const ready = (async () => {
         every(30 * 1000, async () => { try { await s3usage.flush(); } catch (err) { console.warn('[S3] usage flush:', err.message); } });
         // Bytes read out of B2 by purpose, against its daily cap (server/placement/b2-reads.js; the admin storage page),
         // and what a script kept on disk because its own last write failed (scripts/r2-eviction-drill.js).
-        every(30 * 1000, async () => { try { await require('./placement/b2-reads').flush({ spooled: true }); } catch (err) { console.warn('[B2] read counts flush:', err.message); } });
+        every(30 * 1000, async () => {
+            try { await require('./placement/b2-reads').flush({ spooled: true }); } catch (err) { console.warn('[B2] read counts flush:', err.message); }
+            try { await require('./placement/b2-cap-alerts').check(); } catch (err) { console.warn('[B2] cap alert check:', err.message); }
+        });
         every(60 * 1000, async () => { try { await s3usage.sample(); } catch (err) { console.warn('[S3] usage sample:', err.message); } });
         every(5 * 60 * 1000, async () => {
             try { const n = await s3usage.emit(); if (n) console.log(`[S3] ${n} usage rollup(s) sent`); } catch (err) { console.warn('[S3] usage rollups:', err.message); }
@@ -531,6 +538,11 @@ const ready = (async () => {
                 const r = await require('./thumbnails/private-pictures').sweepPurges();
                 if (r.sent || r.failed || r.expired) console.log(`[Pictures] purge retry: ${r.sent} sent, ${r.failed} still failing, ${r.expired} past the edge's max-age`);
             } catch (err) { console.warn('[Pictures] purge retry:', err.message); }
+            // A deleted, expired or erased attachment's /a/<id>/ addresses, the same way (server/attachments/purges.js).
+            try {
+                const r = await require('./attachments/purges').sweepPurges();
+                if (r.sent || r.failed || r.expired) console.log(`[Attachments] purge retry: ${r.sent} sent, ${r.failed} still failing, ${r.expired} past the edge's max-age`);
+            } catch (err) { console.warn('[Attachments] purge retry:', err.message); }
         });
         // On-demand frames of deleted or missing objects: their cached files, variants and retained index are erased.
         // One sweep at a time; an object whose removal failed keeps its folder and is retried by the next sweep.
@@ -616,6 +628,9 @@ const ready = (async () => {
         try { require('./events').init(); } catch (err) { console.warn('[Events] not started:', err.message); }
         // Media's own watch pages in OpenVibe.Search (WS-O task 10): media.index_document.* through the same outbox.
         require('./public/search-documents').start().catch((err) => console.warn('[Search] documents not started:', err.message));
+        // Transcripts Search holds (item 169): each is asked again every 10 minutes and on every object visibility
+        // change or deletion, and tombstoned once no longer shared with Everyone (transcripts/index-document.js).
+        require('./transcripts/index-document').start({ service: app.locals.transcriptService });
         // Watch ids (plan track U): fill the rows that predate them, a batch at a time, until none is left. It only
         // writes where watch_id IS NULL, so a restart resumes and a second run changes nothing; a read that needs an
         // id sooner fills its own row (watch-ids.ensure). A drill writes nothing and skips it.

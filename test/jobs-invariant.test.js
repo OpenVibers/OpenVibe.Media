@@ -115,7 +115,7 @@ const { spawnSync } = require('child_process');
         assert.deepStrictEqual([r.status, r.body.job.status, r.body.job.decided_by], [200, 'cancelled', 'app:live'], 'the owner rejects a proposal');
         await scan.scanTenant('live');
         assert.strictEqual((await queue.get(remux.id)).status, 'cancelled', 'a rejected proposal stays rejected');
-        assert.strictEqual((await db.get('SELECT COUNT(*) AS n FROM media_jobs WHERE object_id = ?', [noDur])).n, 1, 'and is not proposed again');
+        assert.strictEqual((await db.get('SELECT COUNT(*) AS n FROM media_jobs WHERE object_id = ? AND job_type = ?', [noDur, 'object.remux'])).n, 1, 'and is not proposed again');
         await model.updateObject(bigVod, { visibility: 'private' });
         const w = await scan.scanTenant('live');
         assert.strictEqual(w.withdrawn, 1);

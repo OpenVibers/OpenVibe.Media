@@ -27,9 +27,15 @@ process.env.MEDIA_PUBLIC_URL = 'https://media.test';
 
     const admins = new Set();
     let networkDown = false;
-    const projects = { isAdmin: async (p, s) => { if (networkDown) throw new Error('down'); return admins.has(`${p}|${s}`); } };
+    let held = null;   // { waiting, gate }: isAdmin waits for the gate (two requests deciding at once)
+    const projects = { isAdmin: async (p, s) => {
+        if (held) { held.waiting++; await held.gate; }
+        if (networkDown) throw new Error('down');
+        return admins.has(`${p}|${s}`);
+    } };
     const app = express();
-    app.use('/api/v1/resources', control.router({ guard: guard('media.resource.control'), projects, db }));
+    let tick = 0;   // every answer has its own time, so two answers to one key are told apart
+    app.use('/api/v1/resources', control.router({ guard: guard('media.resource.control'), projects, db, now: () => Date.now() + (tick++) }));
     const server = http.createServer(app);
 
     const prjA = ids.newId('project'); const prjB = ids.newId('project');
@@ -98,6 +104,128 @@ process.env.MEDIA_PUBLIC_URL = 'https://media.test';
             networkDown = false;
             assert.strictEqual((await post(ask(id, lee))).body.result.changed, true);
             admins.clear();
+        });
+
+        await check('a delete Network could not decide is decided again on a retry with the same key', async () => {
+            admins.add(`${prjA}|${lee}`);
+            const id = await obj(prjA, null);
+            const body = ask(id, lee);
+            networkDown = true;
+            const down = await post(body);
+            assert.deepStrictEqual([down.body.state, down.body.problem.code], ['failed', 'identity.unavailable']);
+            assert.strictEqual(await statusOf(id), 'ready', 'nothing changed');
+            networkDown = false;
+            const retry = await post(body);
+            valid(retry.body);
+            assert.deepStrictEqual([retry.body.state, retry.body.result.changed], ['done', true], JSON.stringify(retry.body));
+            assert.strictEqual(await statusOf(id), 'deleted');
+            assert.deepStrictEqual((await post(body)).body, retry.body, 'the final answer is the one kept');
+
+            // A 'failed' answer kept by the release before this one is decided again as well, and replaced.
+            const older = await obj(prjA, null);
+            const oldBody = ask(older, lee);
+            await db.run('INSERT INTO media_control_log (caller, project_id, idempotency_key, digest, response, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+                ['svc:services', prjA, oldBody.idempotency_key, control.digestOf(oldBody), JSON.stringify(down.body), Date.now()]);
+            const decided = await post(oldBody);
+            assert.deepStrictEqual([decided.body.state, decided.body.result.changed], ['done', true], JSON.stringify(decided.body));
+            assert.deepStrictEqual((await post(oldBody)).body, decided.body);
+            assert.strictEqual((await post({ ...oldBody, dry_run: true })).body.code, 'control.idempotency_conflict');
+
+            // Two repeats sent at once give the same answer.
+            const twin = await obj(prjA, null);
+            const twinBody = ask(twin, lee);
+            let release;
+            held = { waiting: 0, gate: new Promise((r) => { release = r; }) };
+            const both = Promise.all([post(twinBody), post(twinBody)]);
+            while (held.waiting < 2) await new Promise((r) => setTimeout(r, 5));
+            release();
+            held = null;
+            const [x, y] = await both;
+            assert.deepStrictEqual(x.body, y.body, 'both answer the one answer kept');
+            assert.strictEqual(await statusOf(twin), 'deleted');
+            admins.clear();
+        });
+
+        await check('one key, two different requests at once: the second is refused before it changes anything', async () => {
+            admins.add(`${prjA}|${lee}`);
+            const first = await obj(prjA, null); const second = await obj(prjA, null);
+            const key = `k-${crypto.randomUUID()}`;
+            let release;
+            held = { waiting: 0, gate: new Promise((r) => { release = r; }) };
+            const a = post({ ...ask(first, lee), idempotency_key: key });
+            while (held.waiting < 1) await new Promise((r) => setTimeout(r, 5));
+            // What an earlier release would replay for this key meanwhile: a valid answer that says "retry".
+            const binding = await db.get('SELECT response FROM media_control_log WHERE idempotency_key = ?', [key]);
+            if (binding) valid(typeof binding.response === 'string' ? JSON.parse(binding.response) : binding.response);
+            // The first is still asking Network. The second either answers at once, or (the fault) reaches Network too.
+            let b = null;
+            const bp = post({ ...ask(second, lee), idempotency_key: key }).then((x) => { b = x; });
+            while (!b && held.waiting < 2) await new Promise((r) => setTimeout(r, 5));
+            release();
+            held = null;
+            const [x] = await Promise.all([a, bp]);
+            assert.deepStrictEqual([x.body.state, x.body.result.changed], ['done', true], JSON.stringify(x.body));
+            assert.deepStrictEqual([b.status, b.body.code], [409, 'control.idempotency_conflict'], JSON.stringify(b.body));
+            assert.strictEqual(await statusOf(first), 'deleted');
+            assert.strictEqual(await statusOf(second), 'ready', 'the refused request deleted nothing');
+
+            // A failed answer leaves no row: an earlier release running beside this one has nothing to replay.
+            const down = await obj(prjA, null);
+            const body = ask(down, lee);
+            networkDown = true;
+            assert.strictEqual((await post(body)).body.state, 'failed');
+            networkDown = false;
+            assert.strictEqual(await db.get('SELECT 1 AS x FROM media_control_log WHERE idempotency_key = ?', [body.idempotency_key]), undefined);
+            admins.clear();
+        });
+
+        await check('only Network\'s own membership answers decide; anything else is failed, kept for no retry', async () => {
+            const { createProjects } = require('../server/registry/projects');
+            let reply = null;
+            const fetchImpl = async (url) => (String(url).endsWith('/oauth/token')
+                ? new Response(JSON.stringify({ access_token: 'tok', token_type: 'Bearer', expires_in: 300 }), { status: 200, headers: { 'content-type': 'application/json' } })
+                : reply());
+            const jsonReply = (status, body) => () => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+            const real = createProjects({ networkUrl: 'http://network.test', clientSecret: 'test-secret', fetchImpl });
+            const member = (over = {}) => ({ project_id: prjA, subject: lee, role: 'admin', archived: false, added_at: null, ...over });
+            const says = async () => { try { return await real.isAdmin(prjA, lee); } catch { return 'unavailable'; } };
+            reply = jsonReply(200, member()); assert.strictEqual(await says(), true);
+            reply = jsonReply(200, member({ archived: true })); assert.strictEqual(await says(), false);
+            reply = jsonReply(200, member({ role: 'developer' })); assert.strictEqual(await says(), false);
+            reply = jsonReply(404, { code: 'project.member_not_found' }); assert.strictEqual(await says(), false);
+            for (const other of [
+                () => new Response('<html>down for maintenance</html>', { status: 200, headers: { 'content-type': 'text/html' } }),
+                jsonReply(200, member({ subject: kim })),
+                jsonReply(200, member({ project_id: prjB })),
+                jsonReply(200, {}),
+                () => new Response('not found', { status: 404 }),
+                jsonReply(503, { code: 'unavailable' }),
+            ]) {
+                reply = other;
+                assert.strictEqual(await says(), 'unavailable', String(other));
+            }
+
+            // Through the control API: a page in place of Network's answer refuses nothing for good.
+            const viaNetwork = express();
+            viaNetwork.use('/api/v1/resources', control.router({ guard: guard('media.resource.control'), projects: real, db }));
+            const srv = http.createServer(viaNetwork);
+            await new Promise((ok) => srv.listen(0, '127.0.0.1', ok));
+            try {
+                const id = await obj(prjA, null);
+                const body = ask(id, lee);
+                const send = async () => {
+                    const r = await fetch(`http://127.0.0.1:${srv.address().port}/api/v1/resources/control`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${tok()}` }, body: JSON.stringify(body) });
+                    return r.json();
+                };
+                reply = () => new Response('<html>down for maintenance</html>', { status: 200, headers: { 'content-type': 'text/html' } });
+                const odd = await send();
+                valid(odd);
+                assert.deepStrictEqual([odd.state, odd.problem.code], ['failed', 'identity.unavailable'], JSON.stringify(odd));
+                assert.strictEqual(await statusOf(id), 'ready');
+                reply = jsonReply(200, member());
+                const retry = await send();
+                assert.deepStrictEqual([retry.state, retry.result.changed], ['done', true], JSON.stringify(retry));
+            } finally { srv.close(); }
         });
 
         await check('held and legacy objects are refused; only delete; only inside the object\'s own project', async () => {

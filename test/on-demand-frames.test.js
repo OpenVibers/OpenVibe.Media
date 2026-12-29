@@ -650,11 +650,16 @@ const jwt = require('jsonwebtoken');
         }
 
         // The owning strip request is bounded by its deadline while its worker slot stays held until work stops.
+        // The source is probed here, before the clock starts: the strip's 250 ms budget is for the gated ffmpeg work
+        // under test, and a real ffprobe inside it can take longer than that on a busy machine (ov-node-02, ov-hil1:
+        // the strip then gave up before it reached ffmpeg, and "the strip started its rebuild" failed every run).
         {
             const ownerVod = await mk('Owner deadline frames', 'public');
-            let block = true, entered = 0, releaseGate;
+            const probed = await realDerive.probeStreams({ input: video });
+            assert.ok(probed.video && probed.duration > 0, 'the fixture probes as a video');
+            let block = true, entered = 0, probes = 0, releaseGate;
             const gate = new Promise((resolve) => { releaseGate = resolve; });
-            const wrapped = { ...realDerive, ffmpeg: async (ffArgs, opts) => {
+            const wrapped = { ...realDerive, probeStreams: async () => { probes++; return probed; }, ffmpeg: async (ffArgs, opts) => {
                 const i = ffArgs.indexOf('-ss');
                 const at = i >= 0 ? Number(ffArgs[i + 1]) : 0;
                 if (block) { entered++; await gate; return { ok: false, stderr: 'Invalid data found when processing input' }; }
@@ -676,6 +681,7 @@ const jwt = require('jsonwebtoken');
                 assert.strictEqual(strip.status, 503, 'the owning strip request returns within its deadline');
                 assert.strictEqual((await strip.json()).code, 'frames.unavailable');
                 assert.ok(elapsed < 1200, `the owning request obeyed its deadline (${elapsed} ms)`);
+                assert.strictEqual(probes, 1, 'the strip read the probe made before the clock started');
                 const cold1 = fetch(`${base15}/v1/frames/${ownerVod.objId}?at_ms=1000`);
                 assert.ok(await until(() => entered >= 2), 'the second worker starts the next frame');
                 const cold2 = fetch(`${base15}/v1/frames/${ownerVod.objId}?at_ms=2000`);

@@ -23,6 +23,7 @@
 'use strict';
 
 const express = require('express');
+const seoLib = require('openvibe-shared/seo');
 const ovServe = require('openvibe-shared/serve');
 const cache = require('openvibe-shared/cache-policy');
 const path = require('path');
@@ -38,6 +39,7 @@ const sharingLib = require('../sharing');
 const sourceVod = require('./source-vod');
 const notFoundPage = require('./not-found-page');
 const aiTraining = require('../ai-training');
+const { canAccessPrivate } = require('./owner-access');
 // A restore drill (MEDIA_DRILL) serves no stored bytes: every byte route answers 503 before it looks
 // at a file path (the database's paths are production's files). Watch pages still render.
 const drill = require('../drill');
@@ -80,17 +82,6 @@ function notFound(req, res) {
 /** The JSON answer for a byte route (a player, an API client): never a page. */
 function notFoundBytes(res) {
     return res.status(404).json({ error: 'Not found' });
-}
-
-function canAccessPrivate(record, req, kind = null) {
-    // Private items: the owning app (its API key) or the owning user's JWT.
-    if (req.authType === 'app' && req.appId === record.app_id) return true;
-    if (req.authType === 'user' && req.userId != null && record.user_id === req.userId) return true;
-    // …or a short-lived URL the owning app signed for a reader that holds no key (GET /api/vods/:id/signed-url).
-    if (kind && req.query && req.query.exp && req.query.sig) {
-        return require('../objects/signing').verifyMedia(kind, record.id, req.query.exp, String(req.query.sig));
-    }
-    return false;
 }
 
 /** Pipe a file (or a byte range of it) to the response; objects/pipe-file.js closes it however the response ends. */
@@ -142,6 +133,40 @@ function streamFileWithRange(req, res, filePath, extraHeaders = {}, { completeOp
 const REMUX_MAX = 2;               // virtual clips remuxed at once; more wait (503, Retry-After)
 const REMUX_KILL_MS = 120000;      // a clip is at most a minute or two: a remux that runs longer is stuck
 let _remuxing = 0;
+// ffmpeg's HLS reader on a segment it could not read: it skips the segment and still exits 0, so the file has a hole.
+// A segment whose answer ended before its Content-Length is read only as far as it came, with nothing else said.
+const REMUX_SKIPPED = /Failed to open segment|failed too many times, skipping|Stream ends prematurely/;
+// The X-OV-Remux header each running remux sends on its own reads (ffmpeg -headers), a random value per remux. A
+// segment it reads from a cloud copy is then fetched whole and checked by Media (objects/routes.js sendSegmentRow)
+// instead of redirected: a copy reset in the middle of its answer is read by ffmpeg as a short segment without a word.
+// Each value maps to its remux's stop(why).
+const _remuxReads = new Map();
+
+const remuxOf = (req) => {
+    const value = req && req.headers ? req.headers['x-ov-remux'] : null;
+    return typeof value === 'string' ? _remuxReads.get(value) || null : null;
+};
+
+/** Whether this request is one of a running download remux's own reads (its X-OV-Remux value). */
+function isRemuxRead(req) {
+    return !!remuxOf(req);
+}
+
+/**
+ * Called by Media's HLS routes (objects/routes.js hlsRoute) on every request: when it is a running download remux's
+ * own read and Media's answer to it fails (4xx/5xx) or ends before it is whole (a file that failed while it was sent,
+ * a reset connection), that remux stops and its download is cut. ffmpeg says nothing of a reset answer and only a
+ * warning of the others, and goes on with the next segment either way.
+ */
+function watchRemuxRead(req, res) {
+    const stop = remuxOf(req);
+    if (!stop) return;
+    res.once('close', () => {
+        const what = String(req.originalUrl || req.url || '').split('?')[0].slice(0, 120);
+        if (res.statusCode >= 400) stop(`its read of ${what} answered ${res.statusCode}`);
+        else if (!res.writableFinished) stop(`its read of ${what} broke off`);
+    });
+}
 
 /** The file name ?name asks for: no control, quote or path characters, at most 150 characters. '' when none. */
 function downloadBase(name) {
@@ -160,7 +185,9 @@ function downloadDisposition(req, kind, record, ext) {
 /**
  * A virtual clip as one MP4: ffmpeg copies its own playlist (/o/<object>/source/index.m3u8 over loopback, signed when
  * the clip is closed) into a fragmented MP4 piped to the reader, so it starts at once and no file is kept. The headers
- * go out with the first bytes: a remux that fails before them is a 502 the caller can show.
+ * go out with the first bytes: a remux that fails before them is a 502 the caller can show. One that fails after them
+ * (a segment it could not read, ffmpeg's own error, the stuck-remux kill) cuts the connection instead of ending the
+ * answer, so the browser marks the download failed rather than saving a clip with a hole or a missing end as whole.
  */
 function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly = false, robots = 'noindex') {
     if (_remuxing >= REMUX_MAX) {
@@ -174,16 +201,32 @@ function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly 
     }
     const src = `http://127.0.0.1:${config.port}/o/${encodeURIComponent(record.object_id)}/source/index.m3u8${query}`;
     _remuxing++;
+    const readToken = require('crypto').randomBytes(16).toString('hex');
     let released = false;
-    const release = () => { if (!released) { released = true; _remuxing--; } };
-    const ff = require('child_process').spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', src,
+    const release = () => { if (!released) { released = true; _remuxing--; _remuxReads.delete(readToken); } };
+    // 'warning', not 'error': ffmpeg's HLS reader skips a segment it cannot open with only a warning and exits 0.
+    const ff = require('child_process').spawn('ffmpeg', ['-hide_banner', '-loglevel', 'warning', '-headers', `X-OV-Remux: ${readToken}\r\n`, '-i', src,
         '-map', '0:v:0?', '-map', '0:a:0?', '-c', 'copy', '-movflags', '+frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1'],
     { stdio: ['ignore', 'pipe', 'pipe'] });
     let started = false;
     let lastErr = '';
+    let broken = false;
+    const stop = (why) => {
+        if (broken || released) return;
+        broken = true;
+        lastErr = why.slice(0, 200);
+        try { ff.kill('SIGKILL'); } catch { /* */ }
+    };
+    _remuxReads.set(readToken, stop);
     const timer = setTimeout(() => { try { ff.kill('SIGKILL'); } catch { /* */ } }, REMUX_KILL_MS);
-    ff.stderr.on('data', (d) => { lastErr = String(d).trim().split('\n').pop().slice(0, 200) || lastErr; });
+    ff.stderr.on('data', (d) => {
+        const text = String(d);
+        if (broken) return;   // the reason it was stopped stays the one logged
+        lastErr = text.trim().split('\n').pop().slice(0, 200) || lastErr;
+        if (REMUX_SKIPPED.test(text)) stop(text.trim().split('\n').find((l) => REMUX_SKIPPED.test(l)));
+    });
     ff.stdout.on('data', (chunk) => {
+        if (broken) return;
         if (!started) {
             started = true;
             res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Disposition': disposition, 'Cache-Control': closed || membersOnly ? 'private, no-store' : 'private, max-age=0',
@@ -194,8 +237,11 @@ function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly 
     const end = (code) => {
         clearTimeout(timer);
         release();
-        if (started) return res.end();
-        if (code !== 0) console.warn(`[Public] clip ${record.id} download remux failed: ${lastErr || `exit ${code}`}`);
+        const ok = code === 0 && !broken;
+        if (started && ok) return res.end();
+        if (!ok) console.warn(`[Public] clip ${record.id} download remux failed${started ? ' after it started' : ''}: ${lastErr || `exit ${code}`}`);
+        // The headers (and some bytes) are out: only a cut connection tells the browser the file is not whole.
+        if (started) return res.destroy();
         if (!res.headersSent) res.status(502).json({ error: 'The clip could not be prepared for download' });
     };
     ff.on('close', end);
@@ -334,20 +380,26 @@ async function serveMediaRecord(kind, record, req, res) {
         const router = require('../placement/router');
         // The shield could not fetch this read (nginx handed it back): another copy, and no shield for this one.
         const shieldFailed = require('../placement/shield').failedOf(req);
-        const plan = await vodStorage.resolvePlayback(record, { session: router.sessionFor(req, `${kind}:${record.id}`), exclude: shieldFailed ? [shieldFailed] : [] });
+        let plan = await vodStorage.resolvePlayback(record, { session: router.sessionFor(req, `${kind}:${record.id}`), exclude: shieldFailed ? [shieldFailed] : [] });
+        const shield = require('../placement/shield');
+        if (plan?.kind === 'redirect' && plan.provider === 'b2') {
+            const crawlerShare = require('../placement/crawler-share');
+            const initialEdge = shield.enabled('b2') && shieldFailed !== 'b2' && visibility !== 'private' && !record.is_recording && shield.toEdge(req, 'b2');
+            const share = await crawlerShare.take(req, { provider: 'b2', size: record.file_size, count: !initialEdge });
+            if (!share.ok) {
+                const alternate = await vodStorage.resolvePlayback(record, { exclude: ['b2'], purpose: 'playback' });
+                if (alternate?.kind === 'file') plan = alternate;
+                else if (alternate?.kind === 'redirect' && alternate.provider !== 'b2') plan = alternate;
+                else return crawlerShare.refuse(res, share, await crawlerShare.lightUrl(kind, record, { audience, sharing, confirmed: shareRead }));
+            }
+        }
         const key = plan?.kind === 'redirect' ? (plan.key || vodStorage.keyForVod(record)) : null;
         const asFile = key && downloadDisposition(req, kind, record, path.extname(key) || path.extname(record.file_path || ''));
         // The origin shield (placement/shield.js): a public copy on a shielded provider is served by nginx through
         // its slice cache with a long internal presign (only on the DNS-only edge host), a download too (nginx keeps
         // this answer's Content-Disposition); everything else keeps the short-lived 302.
-        const shield = require('../placement/shield');
         const shieldable = plan?.kind === 'redirect' && shield.enabled(plan.provider) && plan.provider !== shieldFailed && visibility !== 'private' && !record.is_recording;
         const edge = shieldable && shield.toEdge(req, plan.provider);
-        if (plan?.kind === 'redirect') {
-            const crawlerShare = require('../placement/crawler-share');
-            const share = crawlerShare.take(req, { provider: plan.provider, size: record.file_size, count: !edge });
-            if (!share.ok) return crawlerShare.refuse(res, share);
-        }
         if (plan?.kind === 'redirect') {
             const own = { 'Cache-Control': audience === 'people' ? 'private, no-store' : 'private, max-age=0', ...noindex };
             if (edge) { res.set(own); return res.redirect(302, edge); }
@@ -682,8 +734,19 @@ router.get('/updates', (req, res) => {
     const pf = require('./page-frame');
     const frame = require('openvibe-shared/frame');
     res.set('Cache-Control', cache.htmlHeaders({ maxAge: 60 })).type('html').send(pf.page({
-        seo: { title: 'What shipped on OpenVibe.Media', description: 'Every change deployed to OpenVibe.Media, newest first, with the Patch notes that gather them.', canonical: pf.abs('/updates') },
-        body: frame.updatesBody({ service: 'media', siteName: 'OpenVibe.Media' }) + `<script src="${ovServe.url('shipped.js')}" defer></script>`,
+        // The page says what it is, which site it is on and where it sits (the owner, 12-27), and names its Markdown twin.
+        seo: { title: 'What shipped on OpenVibe.Media', description: 'Every change deployed to OpenVibe.Media, newest first, with the Patch notes that gather them.', canonical: pf.abs('/updates'),
+            jsonLd: [seoLib.jsonLd.webPage({ name: 'What shipped on OpenVibe.Media', url: pf.abs('/updates'), description: 'Every change deployed to OpenVibe.Media, newest first, with the Patch notes that gather them.', siteUrl: pf.abs('/') }),
+                seoLib.jsonLd.breadcrumbs([{ name: 'OpenVibe.Media', url: pf.abs('/') }, { name: 'What shipped', url: pf.abs('/updates') }]),
+                // The site the page is part of, and OpenVibe as its publisher, named here as the home names them: the
+                // pinned Shared adds neither to a page that writes its own graph.
+                seoLib.jsonLd.website({ name: 'OpenVibe.Media', url: pf.abs('/'), description: 'Video hosting for the OpenVibe network: public videos, clips and files to watch without an account.' }),
+                seoLib.jsonLd.organization()] },
+        agentLayer: true,
+        // The trail the structured data names is on the page: nothing in the data that the page does not show.
+        css: '.ov-crumbs{font-size:.9rem;margin:0 0 1rem;color:var(--text-secondary,inherit)}.ov-crumbs a{color:inherit}',
+        body: `<nav class="ov-crumbs" aria-label="Breadcrumbs"><a href="/">OpenVibe.Media</a> / <span aria-current="page">What shipped</span></nav>`
+            + frame.updatesBody({ service: 'media', siteName: 'OpenVibe.Media', ...drill.shippedRows() }) + `<script src="${ovServe.url('shipped.js')}" defer></script>`,
         footer: { variant: 'full' },
     }));
 });
@@ -691,13 +754,14 @@ router.get('/browse', async (req, res) => await require('./browse').handle(req, 
 
 // ── Dev data APIs: transcripts / AI timelines / chat insight ─
 // JSON companions to the frame API — same selector grammar, 30s cache as the
-// rate limit, CORS-open. See README "Public serving".
-function _devDataRoute(handler) {
+// rate limit, CORS-open. See README "Public serving". `revocable`: the answer carries words a recording's owner can take
+// back at any time (the transcript routes), so no shared or browser cache may keep it (no-store, whatever the status).
+function _devDataRoute(handler, { revocable = false } = {}) {
     return async (req, res) => {
         try {
             res.set('Access-Control-Allow-Origin', '*');
             const { status, body } = await handler(req, res);
-            res.status(status).set('Cache-Control', status >= 500 ? 'no-store' : 'public, max-age=15').json(body);
+            res.status(status).set('Cache-Control', revocable || status >= 500 ? 'no-store' : 'public, max-age=15').json(body);
         } catch (err) {
             console.error('[Public] dev-data error:', err.message);
             if (!res.headersSent) res.status(500).json({ error: 'Failed to load data' });
@@ -705,41 +769,131 @@ function _devDataRoute(handler) {
     };
 }
 
-/**
- * A transcript answer names recordings (vod_id, current, sessions): their words say noai, noimageai when any of their
- * uploaders said no to AI training (server/ai-training.js; the kept answer only, as the bytes; an unreadable owner is
- * off). The body is unchanged. → the answer.
- */
-async function markTranscripts(res, out) {
-    if (!out || out.status !== 200 || !out.body || !aiTraining.enabled()) return out;
-    const b = out.body;
-    const ids = [...new Set([b.vod_id, b.current && b.current.vod_id, ...(Array.isArray(b.sessions) ? b.sessions.map((v) => v && v.vod_id) : [])]
+/** The recordings a transcript answer names (vod_id, current, sessions). → [id…] */
+function transcriptVodIds(b) {
+    if (!b) return [];
+    return [...new Set([b.vod_id, b.current && b.current.vod_id, ...(Array.isArray(b.sessions) ? b.sessions.map((v) => v && v.vod_id) : [])]
         .filter((v) => v != null).map(Number).filter((v) => Number.isSafeInteger(v) && v > 0))];
-    if (!ids.length) return out;
-    let train = false;
+}
+
+/**
+ * Which recordings a transcript answer names may be used for AI training (server/ai-training.js; the kept answer only,
+ * as the bytes; an unreadable owner is off). Sets no header: the answer is marked only once it is sure to go out, so a
+ * refusal looks exactly like a missing id. → (ids) => true when every one of them may train (always true when off).
+ */
+async function transcriptTraining(out) {
+    const ids = out && out.status === 200 ? transcriptVodIds(out.body) : [];
+    if (!aiTraining.enabled() || !ids.length) return () => true;
+    const may = new Map();
     try {
         const rows = await db.all(`SELECT id, app_id, object_id, user_id FROM vods WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
-        const owners = rows.length === ids.length ? await aiTraining.ownersOfRows(rows.map((row) => ({ kind: 'vod', row }))) : null;
-        train = owners ? await aiTraining.mayTrain(owners.flat(), { wait: false }) : false;
-    } catch { train = false; }
-    aiTraining.markText(res, train);
-    return out;
+        const owners = await aiTraining.ownersOfRows(rows.map((row) => ({ kind: 'vod', row })));
+        if (owners) await Promise.all(rows.map(async (row, i) => { may.set(Number(row.id), await aiTraining.mayTrain(owners[i], { wait: false })); }));
+    } catch { may.clear(); }
+    return (named) => named.every((id) => may.get(id) === true);
+}
+
+/**
+ * The recordings among `ids` whose words may go out now. The dev-data answers are kept 30 s, so the audience is read
+ * here, after the kept answer and right before it is sent: a recording made private, turned into a clips-only source
+ * or shared with Specific people since then is not in the set. `allowed` names the share audiences that may read
+ * (the share row wins over the column, as on the watch page; a column-private row stays closed). The share rows are
+ * read first and the vods row last, so a revoke on the row that lands while the share store answers is still seen.
+ * A lookup that fails throws: the caller answers 503, never the kept words. → Set of ids.
+ */
+async function transcriptReadableIds(req, ids, allowed) {
+    const list = [...new Set(ids.map(Number).filter((v) => Number.isSafeInteger(v) && v > 0))];
+    if (!list.length) return new Set();
+    const sharing = req.app && req.app.locals ? req.app.locals.sharing : null;
+    const audiences = sharing ? await sharing.audiencesOf('vod', list) : null;
+    const rows = await db.all(`SELECT id, visibility, is_public, clips_only FROM vods WHERE id IN (${list.map(() => '?').join(',')})`, list);
+    const open = new Set();
+    for (const row of rows) {
+        const column = recordVisibility(row);
+        if (row.clips_only || column === 'private') continue;
+        const audience = audiences ? audiences.get(Number(row.id)) : (column === 'unlisted' ? 'link' : 'public');
+        if (allowed.includes(audience)) open.add(Number(row.id));
+    }
+    return open;
+}
+
+const transcriptsUnavailable = () => ({ status: 503, body: { error: 'Transcripts are temporarily unavailable' } });
+
+/** One recording's kept transcript answer, given out only while the recording may still be read by its id. */
+async function currentVodTranscript(req, id, out) {
+    if (!out || out.status === 404) return out;
+    let open;
+    try { open = await transcriptReadableIds(req, [id], ['public', 'link']); }
+    catch (err) { console.warn('[Public] transcript audience:', err.message); return transcriptsUnavailable(); }
+    return open.has(id) ? out : require('./dev-data').vodNotFound();
+}
+
+/** A kept timeline without the recordings that may no longer be listed (only public ones ever are). */
+async function currentTimeline(req, out) {
+    if (!out || out.status !== 200 || !out.body) return out;
+    const b = out.body;
+    const sessions = Array.isArray(b.sessions) ? b.sessions : [];
+    let open;
+    try { open = await transcriptReadableIds(req, [b.current && b.current.vod_id, ...sessions.map((v) => v && v.vod_id)], ['public']); }
+    catch (err) { console.warn('[Public] timeline audience:', err.message); return transcriptsUnavailable(); }
+    const keep = (v) => !!v && open.has(Number(v.vod_id));
+    // A copy: the kept answer is shared by every request in its 30 s.
+    return { status: 200, body: { ...b, live: keep(b.current), current: keep(b.current) ? b.current : null, sessions: sessions.filter(keep) } };
+}
+
+/**
+ * A kept transcript answer as it may be sent now. Every other wait (the AI-training owner lookups) comes first and the
+ * audience is read last (`current(out)`); the caller sends what this returns without waiting on anything else, so a
+ * recording made private or restricted while the answer was being prepared is refused like a missing id. The
+ * AI-training mark is set only on an answer that goes out, and only for the recordings it still names.
+ */
+async function sendableTranscript(res, out, current) {
+    const trainable = await transcriptTraining(out);
+    const now = await current(out);
+    if (now && now.status === 200 && now.body) aiTraining.markText(res, trainable(transcriptVodIds(now.body)));
+    return now;
 }
 
 // Full transcript log + AI overview timeline for a slot (id/slug) or streamer (@username).
 router.get('/live/:sel/transcript.json', _devDataRoute(async (req, res) =>
-    await markTranscripts(res, await require('./dev-data').getTranscriptTimeline(String(req.query.app || 'live'), req.params.sel, req.query.limit))));
+    await sendableTranscript(res, await require('./dev-data').getTranscriptTimeline(String(req.query.app || 'live'), req.params.sel, req.query.limit),
+        (out) => currentTimeline(req, out)), { revocable: true }));
 
 // A user's chat-related AI insight + timeline (@username or numeric user id).
 router.get('/live/:sel/chat-insight.json', _devDataRoute((req) =>
     require('./dev-data').getChatInsight(String(req.query.app || 'live'), req.params.sel)));
 
+/** One recording's transcript answer as it may be sent now (see sendableTranscript). */
+async function vodTranscriptNow(req, res, id) {
+    return await sendableTranscript(res, await require('./dev-data').getVodTranscript(id), (out) => currentVodTranscript(req, id, out));
+}
+
 // Transcript + AI overview for one existing VOD id.
 router.get('/v/:id/transcript.json', _devDataRoute(async (req, res) => {
     const id = parseInt(req.params.id, 10);
     if (!Number.isFinite(id)) return { status: 400, body: { error: 'Bad VOD id' } };
-    return await markTranscripts(res, await require('./dev-data').getVodTranscript(id));
-}));
+    return await vodTranscriptNow(req, res, id);
+}, { revocable: true }));
+
+// Plain text keeps a recording's words and overview available without fetching its video bytes.
+// The same answer as transcript.json (vodTranscriptNow: the audience read last, not the kept one), AI marks and no-store.
+router.get('/v/:id/transcript.txt', async (req, res) => {
+    try {
+        res.set({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Access-Control-Allow-Origin': '*' });
+        const id = Number(req.params.id);
+        if (!Number.isSafeInteger(id) || id < 1) return res.status(404).type('text/plain').send('Recording not found.\n');
+        const out = await vodTranscriptNow(req, res, id);
+        if (out.status !== 200) return res.status(out.status).type('text/plain').send(out.status === 404 ? 'Recording not found.\n' : 'Transcript is temporarily unavailable.\n');
+        const item = out.body;
+        const lines = [item.title || `Recording ${id}`];
+        if (item.ai_overview) lines.push('', 'Summary', String(item.ai_overview));
+        lines.push('', 'Transcript', item.transcript ? String(item.transcript) : 'Transcript is not available yet.');
+        return res.status(200).type('text/plain; charset=utf-8').send(lines.join('\n') + '\n');
+    } catch (err) {
+        console.error('[Public] transcript text error:', err.message);
+        if (!res.headersSent) res.status(500).type('text/plain').send('Transcript is temporarily unavailable.\n');
+    }
+});
 
 // ── Files ────────────────────────────────────────────────────
 router.get('/f/:key', async (req, res) => {
@@ -839,4 +993,6 @@ router.get('/p/:slug/screenshot', async (req, res) => {
 
 module.exports = router;
 module.exports.streamFileWithRange = streamFileWithRange;
+module.exports.isRemuxRead = isRemuxRead;
+module.exports.watchRemuxRead = watchRemuxRead;
 module.exports.recordVisibility = recordVisibility;

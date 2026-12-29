@@ -30,7 +30,7 @@ function schemaFor(defaults) {
         else if (typeof v === 'number') {
             properties[k] = { type: 'number', minimum: MS_FLOOR[k] || 0 };
             if (PCT.has(k)) Object.assign(properties[k], { minimum: 1, maximum: 100 });
-            if (k === 'b2BackgroundShare') properties[k].maximum = 1;
+            if (k === 'b2BackgroundShare' || k === 'b2CrawlerStopFraction') properties[k].maximum = 1;
         } else properties[k] = { type: typeof v };
     }
     return { type: 'object', additionalProperties: false, properties };

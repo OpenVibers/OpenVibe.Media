@@ -34,9 +34,30 @@ async function subject(obj) {
     const parent = await db.get('SELECT p.recording_object_id FROM media_recording_parts p JOIN vods v ON v.id = p.vod_id WHERE v.object_id = ? LIMIT 1', [obj.id]);
     return parent ? await model.getObject(parent.recording_object_id) : obj;
 }
-async function rowsOf(obj) {
+// The source rows and those of every rung an administrator approved for the object now (objects/rendition-grants.js).
+// A rung made before approvals were needed, or kept after a withdrawal, is never listed or served, so it is never
+// copied to R2 either. A failed approval lookup counts as none when queueing (only the source is planned); inside the
+// job (`strict`) it throws, so the job is retried rather than run without the approved rungs.
+async function rowsOf(obj, { strict = false } = {}) {
     if (require('../vod/recordings').isRecording(obj)) return (await require('../objects/hls').timelineOf(obj)).rows;
-    return db.all('SELECT * FROM media_timeline WHERE object_id = ? ORDER BY rendition, seq', [obj.id]);
+    const rows = await db.all('SELECT * FROM media_timeline WHERE object_id = ? ORDER BY rendition, seq', [obj.id]);
+    if (!rows.some(r => r.rendition !== timeline.SOURCE)) return rows;
+    let grants = new Map();
+    try { grants = await require('../objects/rendition-grants').grantsOf(obj.id); } catch (err) {
+        if (strict) throw err;
+        console.warn(`[Startup] Rendition approvals unreadable for ${obj.id}:`, err.message);
+    }
+    return rows.filter(r => r.rendition === timeline.SOURCE || grants.has(r.rendition));
+}
+// In the commit's transaction: every rung row about to move is still approved, its approval held FOR SHARE until the
+// commit (a withdrawal during the copy moves nothing; the staged copies are removed and the retry plans without it).
+async function checkApproved(moving) {
+    const pairs = new Map();
+    for (const r of moving) if (r.rendition !== timeline.SOURCE) pairs.set(`${r.object_id}\n${r.rendition}`, r);
+    for (const r of pairs.values()) {
+        if (!await require('../objects/rendition-grants').grantNow(r.object_id, r.rendition, { lock: true }))
+            throw new JobError('media.rendition.not_approved', `${r.rendition} was withdrawn during the startup copy`, { retryAfterS: 60 });
+    }
 }
 function providersReady() {
     const storage = require('../vod/vod-storage');
@@ -45,13 +66,32 @@ function providersReady() {
         && providers.placementGate('r2','online-hot').eligible
         && providers.placementGate('b2','online-canonical').eligible;
 }
-async function queueOnce(obj) {
+/**
+ * `changed`: the caller has just changed the timeline (a cut, server/jobs/segments.js), so an answer remembered
+ * from before it (nothing to move yet) is not the answer now: it decides again, and that answer is remembered.
+ */
+async function queueOnce(obj, { changed = false } = {}) {
     if (!config.hls.enabled || !config.hls.startupSeconds) return null;
     if (!providersReady()) return null;
+    const now = Date.now();
+    const fresh = (id) => !changed && recent.has(id) && now - recent.get(id) < 600000;
+    const asked = obj && obj.id;
+    if (asked && fresh(asked)) return null;
     obj = await subject(obj);
     if (!obj || obj.lifecycle_status !== 'ready') return null;
-    const now = Date.now();
-    if (recent.has(obj.id) && now - recent.get(obj.id) < 600000) return null;
+    if (fresh(obj.id)) return null;
+    // An answer is remembered for 10 minutes, under the recording and the part that was asked for: nothing to move
+    // and over the hourly cap too, so the next master playlist fetch repeats no lookup and counts the hour's jobs no
+    // second time. A decision that threw (a lookup or the queue failed) is no answer and is not remembered: the next
+    // fetch asks again.
+    const result = await decide(obj, now);
+    for (const id of new Set([obj.id, asked].filter(Boolean))) {
+        if (recent.size >= 1000 && !recent.has(id)) recent.delete(recent.keys().next().value);
+        recent.set(id, now);
+    }
+    return result;
+}
+async function decide(obj, now) {
     const rows = await rowsOf(obj);
     if (!rows.some(r => Number(r.seq) > 0)) return null;
     const groups = plan(rows);
@@ -67,8 +107,6 @@ async function queueOnce(obj) {
         dedupeActive:true,idempotencyKey:`startup-tier:${obj.id}:${hash.digest('hex').slice(0,20)}`,createdBy:'system:startup-tier'});
         if (result.created) queuedAt.push(now);
     } finally { pending--; }
-    if (recent.size >= 1000) recent.delete(recent.keys().next().value);
-    recent.set(obj.id,now);
     return result;
 }
 function validate({obj,params}) {
@@ -80,7 +118,7 @@ async function run(job, ctx) {
     if (!config.hls.enabled || !config.hls.startupSeconds) return {skipped:'startup placement disabled'};
     const obj = await model.getObject(job.object_id);
     if (!obj || obj.app_id !== job.app_id || obj.lifecycle_status !== 'ready') throw new JobError('not_ready','Recording is not ready',{permanent:true});
-    const rows = await rowsOf(obj), groups = plan(rows);
+    const rows = await rowsOf(obj, { strict: true }), groups = plan(rows);
     const vs = require('../vod/vod-storage');
     if (!providersReady()) throw new JobError('provider_unavailable','R2 and B2 must both be healthy and eligible',{retryAfterS:300});
     const ids = [...new Set([obj.id,...rows.map(r=>r.object_id)])].sort();
@@ -125,6 +163,7 @@ async function run(job, ctx) {
                 if (!current || ['key','sha256','durable_provider','packed_object_id','local_path'].some(k=>current[k]!==row[k]))
                     throw new JobError('media.timeline.changed','Timeline changed during startup copy',{retryAfterS:60});
             }
+            await checkApproved(moving);
             const queue = require('./queue');
             await queue.enqueue({appId:queue.SYSTEM_APP,type:'storage.startup.cleanup',params:{rows:moving.map(r=>({object_id:r.object_id,durable_provider:r.durable_provider,key:r.key})),object_ids:ids},runAfterS:360,idempotencyKey:`startup-cleanup:${job.id}`,createdBy:'system:startup-tier'});
             for (const row of updated) await db.run("UPDATE media_timeline SET durable_provider = ?, durability = 'durable', updated_at = ov_now() WHERE object_id = ? AND rendition = ? AND seq = ?",[row.durable_provider,row.object_id,row.rendition,row.seq]);
