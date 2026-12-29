@@ -253,6 +253,12 @@
   opening minutes to R2 only while it is approved, so playing a video spends nothing on an unapproved rung either.
   `object.pack` of a rung is refused the same way (409 `media.rendition.not_approved` when posted, a failed job when
   it runs), so stored or withdrawn 720p rows cost no chunk upload. Migration `0072_rendition_grants`.
+  Token-only tenants (Live) approve with their own Network service token (`svc:…`, read for `GET`, transform for
+  `PUT`/`DELETE`); a call naming a creator in `X-OV-User-Id` or `X-OV-Subject` is 403 there and on the rest of admin
+  storage. A rung's playlist and segments, and a master playlist listing a rung, are sent `Cache-Control: public,
+  no-cache`, and a rung's B2 copy is passed on by Media rather than redirected to a presigned URL, so a withdrawal ends
+  playback at the next request. A re-approval that joins a still queued job shows that job's progress and failure. An
+  encode larger than its source is not stored (`media.rendition.over_source`), as the estimate promised.
 
 - **An enrichment backfill that puts live and new videos first (2026-12-23, off).** `MEDIA_ENRICH_BACKFILL_MIN`
   (default `0`, never) runs `server/jobs/enrich-backfill.js`: it queues seek sprites (`object.sprite`) for ready videos

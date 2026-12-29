@@ -336,7 +336,9 @@ formats (AVIF/WebP), preview clips and AI thumbnails are `rebuildable = true`:
   also per object: source-only is the default, and `rendition.create` is queued, run and listed only for an object an
   administrator approved that rung for after reading its CPU/storage estimate (`/api/v1/:app/admin/storage/renditions`,
   `server/objects/rendition-grants.js`); a play request or analytics never approves one, and withdrawing keeps the
-  source and the stored rows. Keep-vs-regenerate economics, AV1 and compute placement stay open.
+  source and the stored rows. A rung's playlist and segments (and a master listing one) are `public, no-cache` and its
+  B2 bytes go through Media, so a withdrawal takes effect at the next request; an encode larger than its source is not
+  stored (`media.rendition.over_source`). Keep-vs-regenerate economics, AV1 and compute placement stay open.
 
 ## 6. Placement: one engine, every class, down to the segment bucket
 

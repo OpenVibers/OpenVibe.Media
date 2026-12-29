@@ -331,6 +331,25 @@ const { spawn, spawnSync } = require('child_process');
         assert.ok(!fs.existsSync(slowFiles) || !fs.readdirSync(slowFiles, { recursive: true }).some((f) => /\.(m4s|mp4)$/.test(f)), 'the staged 720p files are removed');
         console.log('✅ an approval withdrawn during the upload publishes nothing and removes the staged files');
 
+        // ── An encode larger than its source (a low-bitrate source; CRF has no byte cap): the approved estimate capped
+        // the rung's storage at the source's size, so nothing is stored and the job fails for good, the source untouched ──
+        const lean = await media(srcFile, 'public', { duration_seconds: 6 });
+        await runJob('object.cmaf', lean, { segment_seconds: 2 });
+        await approve(lean);
+        const leanSource = (await timeline.segments(lean, 'source')).map((r) => r.sha256);
+        await db.run('UPDATE media_objects SET size_bytes = 2000 WHERE id = ?', [lean]);
+        assert.strictEqual((await require('../server/objects/rendition-grants').estimate(await model.getObject(lean), '720p')).storage_bytes, 2000,
+            'the estimate shows the source size as the rung storage cap');
+        const lj2 = await runJob('rendition.create', lean, {});
+        assert.deepStrictEqual([lj2.status, lj2.error_code], ['failed', 'media.rendition.over_source'], JSON.stringify(lj2));
+        assert.strictEqual(await timeline.has(lean, '720p'), false, 'an encode over the source is not stored');
+        assert.strictEqual(fs.readdirSync(path.join(process.env.OBJECTS_PATH, '.jobs')).length, 0, 'its work directory is removed');
+        const leanFiles = path.join(timeline.localRoot(), 'live', lean, '720p');
+        assert.ok(!fs.existsSync(leanFiles) || !fs.readdirSync(leanFiles, { recursive: true }).some((f) => /\.(m4s|mp4)$/.test(f)), 'no 720p file is left');
+        assert.deepStrictEqual((await timeline.segments(lean, 'source')).map((r) => r.sha256), leanSource, 'the source is untouched');
+        assert.ok(!(await get(`/o/${lean}/master.m3u8`)).buf.toString().includes('720p/index.m3u8'), 'source only');
+        console.log('✅ an encode larger than its source is not stored: the approved storage cap holds');
+
         // ── MEDIA_RENDITIONS off: nothing is queued or cut; the job is refused ──
         const off = await media(srcFile, 'public', { duration_seconds: 6 });
         await runJob('object.cmaf', off, { segment_seconds: 2 });

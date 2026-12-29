@@ -13,6 +13,8 @@
  * A lookup that fails counts as "not approved" for listing and queueing; inside the job it throws (grantNow), so the job
  * is retried rather than refused for good. Withdrawing an approval keeps the stored rows (cleanup is a separate
  * decision) and never touches the source. Analytics or a play request never approve anything.
+ * The estimate's storage is capped at the source's size, and jobs/rendition.js holds the encode to that cap: a rung that
+ * comes out larger than its source is refused before anything is stored (media.rendition.over_source).
  */
 'use strict';
 
@@ -22,7 +24,7 @@ const db = require('../db/database');
 // The basis of the estimate, shown with it: libx264 veryfast CRF 21 + AAC 128k, measured roughly on this host class.
 const CPU_SECONDS_PER_MEDIA_SECOND = 1.5;
 const BYTES_PER_MEDIA_SECOND = { '720p': 340000 };   // about 2.7 Mbit/s
-const BASIS = 'libx264 veryfast CRF 21 with 128k AAC: about 1.5 CPU seconds and 340 kB of storage per second of video, never more storage than the source';
+const BASIS = 'libx264 veryfast CRF 21 with 128k AAC: about 1.5 CPU seconds and 340 kB of storage per second of video, never more storage than the source (an encode larger than the source is not stored)';
 
 function rungs() { return require('../jobs/rendition').RENDITIONS; }
 
@@ -84,6 +86,19 @@ async function estimate(obj, rendition) {
 function keySuffix(grant) { return grant ? `:${grant.grant_id}` : ''; }
 
 /**
+ * The job an approval is waiting on, from the rung's rendition.create jobs (newest first): the one queued under its own
+ * key, else the one queueRendition joined instead (dedupeActive: a job of an earlier approval still queued or running
+ * when this one was made runs under this approval, since the job checks the approval standing now), queued or running,
+ * or finished since this approval was made. Without either, null (waiting: the next play request queues it).
+ */
+function jobOf(grant, rungJobs) {
+    return rungJobs.find((j) => String(j.idempotency_key).endsWith(keySuffix(grant)))
+        || rungJobs.find((j) => j.status === 'queued' || j.status === 'running')
+        || rungJobs.find((j) => j.finished_at && String(j.finished_at) >= String(grant.granted_at))
+        || null;
+}
+
+/**
  * Each rung of an object, with its estimate, its approval, and how far it got: off (no approval), waiting (approved,
  * no job yet), queued/running/failed (the job of this approval), skipped (the job found nothing to make) or ready
  * (rows exist, so the master playlist lists it), with the actual bytes and encode time once ready.
@@ -97,7 +112,7 @@ async function status(obj) {
         const g = grants.get(name) || null;
         const rows = await timeline.segments(obj.id, name);
         const stored = rows.reduce((a, r) => a + Number(r.byte_length), 0);
-        const job = g && jobs.find((j) => String(j.idempotency_key || '').startsWith(`rendition.create:${obj.id}:${name}:`) && j.idempotency_key.endsWith(keySuffix(g)));
+        const job = g && jobOf(g, jobs.filter((j) => String(j.idempotency_key || '').startsWith(`rendition.create:${obj.id}:${name}:`)));
         let readiness = 'off';
         if (g && rows.length) readiness = 'ready';
         else if (g && job) readiness = job.status === 'succeeded' ? (require('./model').parseJson(job.result, {}).skipped ? 'skipped' : 'waiting') : job.status;

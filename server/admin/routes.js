@@ -48,6 +48,8 @@
  * PUT    /renditions/:objectId/:rung    { estimate_id, approved_by } approve that rung for that object; the estimate_id
  *                           must be the one just read (409 media.rendition.estimate_changed otherwise). Queues its job.
  * DELETE /renditions/:objectId/:rung    withdraw: no new job, not listed; stored rows and the source stay
+ *                           The three also take the tenant's own Network service token (svc:…, read for GET, transform
+ *                           for PUT/DELETE), as token-only tenants such as Live have no key; never X-OV-User-Id or X-OV-Subject.
  */
 'use strict';
 
@@ -65,16 +67,29 @@ const { tenantAuth, tenantCors } = require('../auth');
 
 const router = express.Router({ mergeParams: true });
 router.use(tenantCors);
+// The optional renditions (below) also take the tenant's own first-party service token: a token-only tenant (Live) has
+// no app key, and its operator approves through its server. Mounted before the app-key-only gate; anything else falls
+// through to it.
+router.use('/renditions', (req, res, next) => renditionsRouter(req, res, next));
 router.use(tenantAuth());   // app API key only — no user-JWT access to admin storage
-// Nor a call acting for one of the app's users (X-OV-User-Id), reads included: bulk deletes, tier moves,
-// the settings and the holds (staff notes) reach every user's media. Holds and the operator report
-// answer with their own codes.
+// Nor a call acting for one of the app's users (X-OV-User-Id) or for a person it names (X-OV-Subject), reads
+// included: bulk deletes, tier moves, the settings and the holds (staff notes) reach every user's media. Holds and the
+// operator report answer with their own codes.
 router.use((req, res, next) => {
-    if (req.authType === 'app') return next();
+    if (!_actsForSomeone(req)) return next();
     if (/^\/holds(\/|$)/.test(req.path)) return _staffOnly(req, res);
     if (/^\/ops(\/|$)/.test(req.path)) return _opsStaffOnly(req, res);
     res.status(403).json({ error: 'Admin storage is for the app itself: call with the app key, not on behalf of a user', code: 'media.admin.forbidden' });
 });
+
+/**
+ * Is this call made for someone other than the app itself? X-OV-User-Id (authType 'user') or X-OV-Subject, which names
+ * a person without changing authType: either way the caller is acting for one creator, and admin storage is the app's.
+ */
+function _actsForSomeone(req) {
+    const subject = req.headers['x-ov-subject'];
+    return req.authType !== 'app' || (subject != null && subject !== '');
+}
 
 const SHARED_DIRS_NOTE = 'Disk totals and directory sizes are host-wide (data directories are shared across apps); DB-derived stats are scoped to this app.';
 
@@ -559,7 +574,7 @@ const objectsModel = () => require('../objects/model');
 
 /** Staff actions are the app's own (its server fronts its admins), never a call acting for one of its users. */
 function _staffOnly(req, res) {
-    if (req.authType === 'app') return true;
+    if (!_actsForSomeone(req)) return true;
     res.status(403).json({ error: 'Retention holds are staff actions: call with the app key, not on behalf of a user', code: 'media.hold.forbidden' });
     return false;
 }
@@ -668,7 +683,7 @@ router.delete('/holds/:holdId', _releaseHold);
 
 /** The operator views are the app's own (its server fronts its admins), never a call acting for one of its users. */
 function _opsStaffOnly(req, res) {
-    if (req.authType === 'app') return true;
+    if (!_actsForSomeone(req)) return true;
     res.status(403).json({ error: 'The operator report is for the app itself: call with the app key, not on behalf of a user', code: 'media.ops.forbidden' });
     return false;
 }
@@ -755,7 +770,25 @@ async function renditionTarget(req, res) {
 }
 const renditionsOn = () => config.hls.enabled && config.hls.renditions;
 
-router.get('/renditions/:objectId', async (req, res) => {
+/**
+ * Who may read, approve or withdraw a rendition: the app key, or the tenant's own first-party service token (svc:…,
+ * Network-issued for this tenant) holding the verb for the tenant's root namespace — read for the status, transform
+ * (media.derivative.create, or media.object.upload as on the jobs API) to approve or withdraw. Live is token-only, so
+ * its operator could not reach these with the key alone. Never a call acting for someone (X-OV-User-Id or
+ * X-OV-Subject): approving spends the tenant's CPU and storage on one creator's video, which is the app's decision.
+ */
+const renditionAuth = (verb) => [tenantAuth({ verb }), (req, res, next) => {
+    if (_actsForSomeone(req)) {
+        return res.status(403).json({ error: 'Renditions are approved by the app itself: call with its key or service token, not on behalf of a user', code: 'media.admin.forbidden' });
+    }
+    if (req.grant && !String((req.principal && req.principal.sub) || '').startsWith('svc:')) {
+        return res.status(403).json({ error: 'Only the tenant\'s own service token approves renditions', code: 'capability.denied' });
+    }
+    next();
+}];
+const renditionsRouter = express.Router({ mergeParams: true });
+
+renditionsRouter.get('/:objectId', ...renditionAuth('read'), async (req, res) => {
     try {
         const obj = await renditionTarget(req, res);
         if (!obj) return;
@@ -766,7 +799,7 @@ router.get('/renditions/:objectId', async (req, res) => {
     }
 });
 
-router.put('/renditions/:objectId/:rung', async (req, res) => {
+renditionsRouter.put('/:objectId/:rung', ...renditionAuth('transform'), async (req, res) => {
     try {
         if (!renditionsOn()) return res.status(409).json({ error: 'Renditions are off on this server (MEDIA_HLS_ENABLED, MEDIA_RENDITIONS)', code: 'media.renditions.disabled' });
         const obj = await renditionTarget(req, res);
@@ -788,7 +821,7 @@ router.put('/renditions/:objectId/:rung', async (req, res) => {
     }
 });
 
-router.delete('/renditions/:objectId/:rung', async (req, res) => {
+renditionsRouter.delete('/:objectId/:rung', ...renditionAuth('transform'), async (req, res) => {
     try {
         const obj = await renditionTarget(req, res);
         if (!obj) return;

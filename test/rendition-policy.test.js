@@ -50,7 +50,21 @@ const http = require('http');
 
     const config = require('../server/config');
     const db = require('../server/db/database');
-    await db.upsertApp({ app_id: 'live', api_key: 'live-key-policy' });
+    // Live as production seeds it: token-only, no app key (auth.ensureTokenOnlyApps). Its server calls with the Network
+    // service token Network issues it (svc:live, media.object.read/list/upload/delete for namespace live).
+    const auth = require('../server/auth');
+    await auth.ensureTokenOnlyApps();
+    assert.strictEqual((await db.getApp('live')).api_key_hash, '', 'Live has no app key');
+    const crypto = require('crypto');
+    const { serviceAuth } = require('openvibe-contracts');
+    const netKeys = crypto.generateKeyPairSync('rsa', { modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+    auth._setNetworkPublicKeyForTests(netKeys.publicKey);
+    let jti = 0;
+    const svc = ({ sub = 'svc:live', cap = ['media.object.read', 'media.object.list', 'media.object.upload', 'media.object.delete'], ns = ['live'] } = {}) => serviceAuth.signServiceToken({
+        iss: 'https://openvibe.network', sub, actor_type: 'service', aud: ['openvibe.media'], cap, ns,
+        iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 600, jti: `tok_policy_${++jti}` }, netKeys.privateKey);
+    const LIVE = svc();
+    // An app-key tenant, for the key's own path (and for X-OV-Subject under a key).
     await db.upsertApp({ app_id: 'other', api_key: 'other-key-policy' });
     const model = require('../server/objects/model');
     const queue = require('../server/jobs/queue');
@@ -66,7 +80,7 @@ const http = require('http');
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const api = `http://127.0.0.1:${server.address().port}`;
-    const call = async (method, p, { body, key = 'live-key-policy', headers = {} } = {}) => {
+    const call = async (method, p, { body, key = LIVE, headers = {} } = {}) => {
         const res = await fetch(api + p, { method, headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
         return { status: res.status, body: await res.json().catch(() => null) };
     };
@@ -86,8 +100,8 @@ const http = require('http');
     // The rung's init and a media segment, fetched by their predictable names: [status, status].
     const segs = async (id, rendition = '720p') => Promise.all(['init.mp4', '000001.m4s'].map(async (n) => (await fetch(`${api}/o/${id}/${rendition}/${n}`)).status));
     // A ready 1080p video with a 6 s source timeline.
-    const video = async (extraRows = null) => {
-        const id = await model.createObject({ app_id: 'live', owner_user_id: 5, visibility: 'public', lifecycle_status: 'ready', kind: 'file', mime_type: 'video/mp4', size_bytes: 50000000,
+    const video = async (extraRows = null, appId = 'live') => {
+        const id = await model.createObject({ app_id: appId, owner_user_id: 5, visibility: 'public', lifecycle_status: 'ready', kind: 'file', mime_type: 'video/mp4', size_bytes: 50000000,
             metadata: { duration_seconds: 6, renditions: { source: { width: 1920, height: 1080, codecs: 'avc1.640028' } } } });
         await rows(id, 'source', 3);
         if (extraRows) await rows(id, extraRows, 3);
@@ -143,13 +157,41 @@ const http = require('http');
     assert.strictEqual(user.status, 403, 'a call on behalf of a user (the creator) cannot approve');
     const foreign = await call('PUT', `/api/v1/other/admin/storage/renditions/${v}/720p`, { key: 'other-key-policy', body: { approved_by: 'x', estimate_id: est.estimate_id } });
     assert.strictEqual(foreign.status, 404, 'another tenant cannot name the object');
+    // Live's own service token reaches the status (above) and the approval; one without the verb, another service's,
+    // or one acting for a creator does not.
+    const readOnly = await call('PUT', `/api/v1/live/admin/storage/renditions/${v}/720p`, { key: svc({ cap: ['media.object.read'] }), body: { approved_by: 'admin:1', estimate_id: est.estimate_id } });
+    assert.strictEqual(readOnly.status, 403, 'reading is not approving');
+    const community = await call('PUT', `/api/v1/live/admin/storage/renditions/${v}/720p`, { key: svc({ sub: 'svc:community', ns: ['community'] }), body: { approved_by: 'admin:1', estimate_id: est.estimate_id } });
+    assert.strictEqual(community.status, 403, "another service's token does not reach Live's tenant");
+    for (const headers of [{ 'X-OV-Subject': 'usr_01JCREATOR00000000000000000' }, { 'X-OV-User-Id': '5' }]) {
+        for (const method of ['GET', 'PUT', 'DELETE']) {
+            const r = await call(method, `/api/v1/live/admin/storage/renditions/${v}${method === 'GET' ? '' : '/720p'}`, { headers, body: method === 'PUT' ? { approved_by: 'creator', estimate_id: est.estimate_id } : undefined });
+            assert.deepStrictEqual([r.status, r.body && r.body.code], [403, 'media.admin.forbidden'], `${method} with ${Object.keys(headers)[0]} under the service token: ${JSON.stringify(r.body)}`);
+        }
+    }
+    // Under an app key, X-OV-Subject alone (authType stays 'app') acts for that creator too: no approval or withdrawal.
+    const ov = await video(null, 'other');
+    const oe = (await call('GET', `/api/v1/other/admin/storage/renditions/${ov}`, { key: 'other-key-policy' })).body.renditions[0];
+    const subj = { 'X-OV-Subject': 'usr_01JCREATOR00000000000000000' };
+    for (const method of ['GET', 'PUT', 'DELETE']) {
+        const r = await call(method, `/api/v1/other/admin/storage/renditions/${ov}${method === 'GET' ? '' : '/720p'}`, { key: 'other-key-policy', headers: subj, body: method === 'PUT' ? { approved_by: 'creator', estimate_id: oe.estimate_id } : undefined });
+        assert.deepStrictEqual([r.status, r.body && r.body.code], [403, 'media.admin.forbidden'], `${method} with X-OV-Subject under the app key: ${JSON.stringify(r.body)}`);
+    }
+    assert.strictEqual((await db.all('SELECT * FROM media_rendition_grants WHERE object_id = ?', [ov])).length, 0, 'nothing approved for the creator');
+    // The same gate for the rest of admin storage: the operator report and holds are the app's, not a creator's.
+    for (const p of ['/ops', '/holds', '/']) {
+        assert.strictEqual((await call('GET', `/api/v1/other/admin/storage${p}`, { key: 'other-key-policy', headers: subj })).status, 403, `${p} with X-OV-Subject`);
+    }
+    const okey = await call('PUT', `/api/v1/other/admin/storage/renditions/${ov}/720p`, { key: 'other-key-policy', body: { approved_by: 'admin:o', estimate_id: oe.estimate_id } });
+    assert.strictEqual(okey.status, 201, `the app key itself approves (${JSON.stringify(okey.body)})`);
+    assert.strictEqual((await call('DELETE', `/api/v1/other/admin/storage/renditions/${ov}/720p`, { key: 'other-key-policy' })).body.withdrawn, true, 'and withdraws');
     assert.strictEqual((await call('PUT', `/api/v1/live/admin/storage/renditions/${v}/1080p`, { body: { approved_by: 'a', estimate_id: est.estimate_id } })).status, 404);
     assert.strictEqual((await db.all('SELECT * FROM media_rendition_grants')).length, 0, 'nothing approved yet');
     config.hls.renditions = false;
     const offPut = await call('PUT', `/api/v1/live/admin/storage/renditions/${v}/720p`, { body: { approved_by: 'admin:1', estimate_id: est.estimate_id } });
     assert.deepStrictEqual([offPut.status, offPut.body.code], [409, 'media.renditions.disabled'], 'no approval while the server switch is off');
     config.hls.renditions = true;
-    console.log('✅ the CPU/storage estimate is shown first; approval needs its estimate_id, the app key and the switch on');
+    console.log('✅ the CPU/storage estimate is shown first; approval needs its estimate_id, the app key or the tenant\'s own service token (token-only Live), no one acting for a creator, and the switch on');
 
     // ── Two approvals at once: one row, one job ──
     const both = await Promise.all([1, 2].map(() => call('PUT', `/api/v1/live/admin/storage/renditions/${v}/720p`, { body: { approved_by: 'admin:1', estimate_id: est.estimate_id } })));
@@ -181,6 +223,38 @@ const http = require('http');
     assert.deepStrictEqual([sr.readiness, sr.actual.segments, sr.actual.storage_bytes], ['ready', 3, 300000]);
     console.log('✅ an approved rung that exists is listed and its segments served, with its actual storage');
 
+    // ── Nothing of an approved rung outlives its approval in a cache: its master, playlist and segments are asked again
+    // each time (the source keeps its long cache), and a B2 copy is passed on by Media, never a presigned redirect ──
+    const cc = async (p) => (await fetch(`${api}${p}`)).headers.get('cache-control');
+    assert.strictEqual(await cc(`/o/${v}/master.m3u8`), 'public, no-cache', 'a master listing a rung is not cached');
+    assert.strictEqual(await cc(`/o/${v}/720p/index.m3u8`), 'public, no-cache', 'nor the rung playlist');
+    assert.strictEqual(await cc(`/o/${v}/720p/000001.m4s`), 'public, no-cache', 'nor a rung segment');
+    assert.strictEqual(await cc(`/o/${v}/720p/init.mp4`), 'public, no-cache', 'nor its init');
+    assert.strictEqual(await cc(`/o/${v}/source/000001.m4s`), 'public, max-age=3600', 'the source segments keep their cache');
+    assert.strictEqual(await cc(`/o/${old}/master.m3u8`), 'public, max-age=300', 'a source-only master keeps its cache');
+    {
+        const { EventEmitter } = require('events');
+        const router = require('../server/placement/router');
+        const realRoute = router.route;
+        const realFetch = global.fetch;
+        const bytes = Buffer.from('rung-bytes-on-b2');
+        const row = { ...(await db.get("SELECT * FROM media_timeline WHERE object_id = ? AND rendition = '720p' AND seq = 1", [v])), local_path: null, byte_length: bytes.length };
+        router.route = async () => ({ provider: 'b2', url: 'https://b2.invalid/presigned', stored: 1, candidates: [{ provider: 'b2', key: row.key }] });
+        global.fetch = async (_url, opts) => {
+            const m = /^bytes=(\d+)-(\d+)$/.exec(opts.headers.range);
+            return new Response(bytes.subarray(Number(m[1]), Number(m[2]) + 1), { status: 206, headers: { 'Content-Range': `bytes ${m[1]}-${m[2]}/${bytes.length}` } });
+        };
+        const req = Object.assign(new EventEmitter(), { headers: {} });
+        const res = { destroyed: false, headersSent: false, writeHead(code, headers) { this.code = code; this.headers = headers; }, end(body) { this.body = body; },
+            set() { return this; }, redirect(code, url) { this.redirected = [code, url]; } };
+        try {
+            await require('../server/objects/routes').sendSegmentRow(req, res, { obj: { id: v }, closed: false }, row, '720p');
+        } finally { router.route = realRoute; global.fetch = realFetch; }
+        assert.ok(!res.redirected, `a rung segment on B2 is not a presigned redirect (${JSON.stringify(res.redirected)})`);
+        assert.deepStrictEqual([res.code, res.headers['Cache-Control'], res.body], [200, 'public, no-cache', bytes], 'it is passed on through Media, uncached');
+    }
+    console.log('✅ an approved rung is never kept by a cache or handed out as a presigned URL, so a withdrawal ends it at the next request');
+
     // ── Withdrawn: unlisted at once, rows and source kept; its queued job is refused when it runs ──
     const w = await call('DELETE', `/api/v1/live/admin/storage/renditions/${v}/720p`);
     assert.deepStrictEqual([w.status, w.body.withdrawn, w.body.renditions[0].readiness, w.body.renditions[0].stored_bytes], [200, true, 'off', 300000]);
@@ -204,6 +278,24 @@ const http = require('http');
     assert.strictEqual(jobs.length, 2, 'the new approval queued a new job');
     assert.notStrictEqual(jobs[1].idempotency_key, jobs[0].idempotency_key);
     assert.strictEqual(jobs[1].status, 'queued');
+    // Withdrawn and approved again while the first job is still queued: the queue joins that job (one encode), and the
+    // status follows it — queued, then its failure — instead of waiting on a job of the new approval that never comes.
+    const jq = await video();
+    const jqe = (await call('GET', `/api/v1/live/admin/storage/renditions/${jq}`)).body.renditions[0];
+    assert.strictEqual((await call('PUT', `/api/v1/live/admin/storage/renditions/${jq}/720p`, { body: { approved_by: 'admin:1', estimate_id: jqe.estimate_id } })).status, 201);
+    const first = (await rendJobs(jq))[0];
+    assert.strictEqual((await call('DELETE', `/api/v1/live/admin/storage/renditions/${jq}/720p`)).status, 200);
+    const again = await call('PUT', `/api/v1/live/admin/storage/renditions/${jq}/720p`, { body: { approved_by: 'admin:2', estimate_id: jqe.estimate_id } });
+    assert.strictEqual(again.status, 201);
+    assert.deepStrictEqual((await rendJobs(jq)).map((j) => j.id), [first.id], 'the queued job is joined, not doubled');
+    assert.strictEqual(again.body.renditions[0].readiness, 'queued', `the re-approval shows the joined job (${again.body.renditions[0].readiness})`);
+    await db.run("UPDATE media_jobs SET status = 'running', started_at = ov_now() WHERE id = ?", [first.id]);
+    assert.strictEqual((await call('GET', `/api/v1/live/admin/storage/renditions/${jq}`)).body.renditions[0].readiness, 'running', 'and while it runs');
+    await db.run("UPDATE media_jobs SET status = 'failed', error_code = 'ffmpeg_failed', finished_at = ov_now() WHERE id = ?", [first.id]);
+    const jf = (await call('GET', `/api/v1/live/admin/storage/renditions/${jq}`)).body.renditions[0];
+    assert.deepStrictEqual([jf.readiness, jf.error_code, jf.approved_by], ['failed', 'ffmpeg_failed', 'admin:2'], 'and its failure is shown');
+    console.log('✅ a re-approval that joins a still queued job shows that job queued, running and failed');
+
     const wPack = await call('POST', '/api/v2/live/jobs', { body: { type: 'object.pack', object_id: v, params: { rendition: '720p' } } });
     assert.deepStrictEqual([wPack.status, wPack.body && wPack.body.code], [409, 'media.rendition.not_approved'], 'withdrawn: its kept rows are not packed either');
 

@@ -20,7 +20,8 @@
  * Refused: MEDIA_HLS_ENABLED or MEDIA_RENDITIONS off, a rung no administrator approved for the object (checked when
  * posted, when run and again right before publishing; objects/rendition-grants.js), a source that is not ready or not media (permanent), an object
  * under a hold (retried), a source with no video stream (permanent), less free disk than the source size plus
- * MEDIA_UPLOAD_MIN_FREE_MB (retried later). Idempotent: a re-run whose bytes match reuses the rows and locations, and
+ * MEDIA_UPLOAD_MIN_FREE_MB (retried later), an encode larger than the source (media.rendition.over_source, permanent:
+ * the approved estimate caps the rung's storage at the source's size). Idempotent: a re-run whose bytes match reuses the rows and locations, and
  * only uploads what is not durable yet; an abort or a failure before the commit removes what it staged.
  *
  * The master playlist (GET /o/:id/master.m3u8) lists a rendition only once its rows exist, and the route / /download
@@ -76,6 +77,22 @@ async function validate({ obj, params }) {
     p.rendition = name;
     await checkApproved(obj.id, name);
     return p;
+}
+
+function fileSize(file) {
+    try { return fs.statSync(file).size; } catch { return 0; }
+}
+
+/**
+ * Refuse to store an encode larger than its source: the estimate an administrator approved caps the rung's storage at
+ * the source's size, so a rung over it is refused for good (re-running would make the same bytes) and nothing is
+ * uploaded; the source plays as before. A source of unknown size was promised no cap.
+ */
+function overSource(src, bytes) {
+    const limit = Number(src.size_bytes) || 0;
+    if (limit > 0 && bytes > limit) {
+        throw new JobError('media.rendition.over_source', `The encode is ${bytes} bytes, more than the ${limit}-byte source the approval capped it at: not stored`, { permanent: true, status: 409 });
+    }
 }
 
 /** A re-encode is far slower than the stream copy derive.budgetMs budgets: 8× it, under the job's own 3 h cap. */
@@ -141,6 +158,9 @@ async function run(job, ctx) {
     const dir = derive.workDir(job.id);
     const publish = async (list) => {
         await checkApproved(src.id, rendition);   // withdrawn during the encode: nothing is uploaded
+        // The approval's estimate promised never more storage than the source (objects/rendition-grants.js), and CRF
+        // has no byte cap: a low-bitrate source can encode larger. Such a rung is not stored at all.
+        overSource(src, segments.producedFiles(list).reduce((a, f) => a + fileSize(path.join(dir, 'out', f.file || f.name)), 0));
         // Withdrawn during the upload: the commit's own check refuses, and the staged bytes are removed.
         const published = await segments.publishRendition({ job, ctx, src, rendition, out: path.join(dir, 'out'), list, label: 'Rendition',
             check: () => checkApproved(src.id, rendition, { lock: true }) });

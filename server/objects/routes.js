@@ -1076,6 +1076,10 @@ const HLS_TYPE = 'application/vnd.apple.mpegurl';
 // A recording's joined rows (docs/recordings.md) name part k's segments and inits `p<k>-<name>`.
 const SEGMENT_NAME = /^(p\d{1,4}-)?(init\.mp4|init-head\.mp4|init-tail\.mp4|init-\d{1,4}\.mp4|\d{6,9}\.m4s)$/;
 const RENDITION_NAME = /^[a-z0-9_-]{1,32}$/;
+// An optional rung (rendition-grants.js) is served only while its approval stands, checked on each request: its
+// playlist, its segments and a master listing it are never kept by a browser or CDN (a withdrawal would otherwise go on
+// playing from a cache), and its remote bytes are passed on through Media, never a presigned URL that outlives the check.
+const RUNG_CACHE = 'public, no-cache';
 const SLICE_FETCH_MS = 15000;   // a ranged read of one packed segment from B2/R2
 const STORAGE_RETRY_S = 30;     // Retry-After of a read whose stored copies could not be served just now
 
@@ -1132,7 +1136,7 @@ const hlsRoute = (fn) => async (req, res, next) => {
     }
 };
 
-publicRouter.get('/:id/master.m3u8', hlsRoute(async (req, res, { obj, query }) => {
+publicRouter.get('/:id/master.m3u8', hlsRoute(async (req, res, { obj, closed, query }) => {
     const timeline = require('./timeline');
     const { rows } = await hls.timelineOf(obj);
     if (!rows.some((r) => Number(r.seq) > 0)) return res.status(404).json({ error: 'No timeline' });
@@ -1141,7 +1145,10 @@ publicRouter.get('/:id/master.m3u8', hlsRoute(async (req, res, { obj, query }) =
     await hls.queueRenditionsOnce(obj);
     // Existing recordings are warmed in the bounded worker queue; playlist delivery never waits for a copy.
     require('../jobs/startup-tier').queueOnce(obj).catch(err => console.warn('[HLS] startup queue:', err.message));
-    res.type(HLS_TYPE).send(timeline.masterPlaylist(await hls.renditionsFor(obj, rows), { query }));
+    const variants = await hls.renditionsFor(obj, rows);
+    // A master that lists an approved rung is asked again on every play (RUNG_CACHE), so a withdrawal unlists it at once.
+    if (variants.length > 1 && !closed) res.set('Cache-Control', RUNG_CACHE);
+    res.type(HLS_TYPE).send(timeline.masterPlaylist(variants, { query }));
 }));
 
 publicRouter.get('/:id/source/index.m3u8', hlsRoute(async (req, res, { obj, query }) => {
@@ -1249,7 +1256,8 @@ async function streamThrough(req, res, { url, provider, headers }) {
 async function sendSegmentRow(req, res, { obj, closed }, row, rendition) {
     const timeline = require('./timeline');
     const mime = Number(row.seq) <= 0 ? 'video/mp4' : 'video/iso.segment';
-    const headers = { 'Content-Type': mime, 'Cache-Control': closed ? 'private, no-store' : 'public, max-age=3600' };
+    const rung = rendition !== timeline.SOURCE;   // an optional rung: its approval is checked on every read (RUNG_CACHE)
+    const headers = { 'Content-Type': mime, 'Cache-Control': closed ? 'private, no-store' : rung ? RUNG_CACHE : 'public, max-age=3600' };
     const packed = !!row.packed_object_id;
     const slice = { offset: Number(row.byte_offset), length: Number(row.byte_length), packed, headers };
     // The router ranks this node's copy and the durable one, and the served read counts as demand for the object and
@@ -1288,7 +1296,8 @@ async function sendSegmentRow(req, res, { obj, closed }, row, rendition) {
         // Stream an unpacked opening row through Media like a packed slice, which carries Media's CORS headers.
         // A clip download's own remux (public/routes.js) reads every cloud copy this way too: a copy that breaks off
         // mid-answer then fails over or is a 404 the remux stops on, where a redirect gave ffmpeg a short segment.
-        if (loc.provider === 'r2' || remuxRead) {
+        // An optional rung's copy too: a redirect's presigned URL would keep playing for its five minutes after a withdrawal.
+        if (loc.provider === 'r2' || remuxRead || rung) {
             const size = Number(row.byte_length)
                 || Number((await require('../vod/vod-storage').headObject(loc.provider, loc.key).catch(() => null) || {}).size);
             if (!(size > 0)) continue;
@@ -1318,7 +1327,7 @@ publicRouter.get('/:id/source/:name', hlsRoute(async (req, res, h) => {
 
 // A produced rendition (F4, rendition.create): its own media playlist and segments, under /o/:id/<rendition>/…. The
 // master playlist's variant URI is `<rendition>/index.m3u8`; a rendition with no rows answers 404 (nothing to play).
-publicRouter.get('/:id/:rendition/index.m3u8', hlsRoute(async (req, res, { obj, query }) => {
+publicRouter.get('/:id/:rendition/index.m3u8', hlsRoute(async (req, res, { obj, closed, query }) => {
     const timeline = require('./timeline');
     const rendition = String(req.params.rendition || '');
     if (!RENDITION_NAME.test(rendition) || rendition === timeline.SOURCE) return res.status(404).json({ error: 'Not found' });
@@ -1326,6 +1335,7 @@ publicRouter.get('/:id/:rendition/index.m3u8', hlsRoute(async (req, res, { obj, 
     if (!await require('./rendition-grants').grantOf(obj.id, rendition)) return res.status(404).json({ error: 'Not found' });
     const rows = await timeline.list(obj.id, rendition);
     if (!rows.some((r) => Number(r.seq) > 0)) return res.status(404).json({ error: 'No timeline' });
+    if (!closed) res.set('Cache-Control', RUNG_CACHE);
     res.type(HLS_TYPE).send(timeline.mediaPlaylist(rows, { query }));
 }));
 
