@@ -31,7 +31,18 @@ const { JobError } = queue;
 const TYPE = 'attachment.playback';
 const COPY_NAME = 'playback.mp4';
 
-function validate({ params }) {
+/**
+ * Queued by the service alone (enqueue below, under queue.SYSTEM_APP): an attachment belongs to a person, not to a
+ * tenant, so a tenant's POST /api/v2/:app/jobs naming one (anyone's id) is refused, and a job of a tenant's that is
+ * already on record does not run.
+ */
+function validate({ appId, params }) {
+    if (appId !== queue.SYSTEM_APP) {
+        throw new JobError('media.job.forbidden', `${TYPE} is queued by the attachment upload itself`, { status: 403, permanent: true });
+    }
+    return checkParams(params);
+}
+function checkParams(params) {
     const id = String((params && params.attachment_id) || '').trim();
     if (!/^att_[0-9A-HJKMNP-TV-Z]{26}$/.test(id)) throw new JobError('media.job.invalid', 'params.attachment_id must be an attachment id', { permanent: true });
     return { attachment_id: id };
@@ -55,6 +66,7 @@ async function failed(id, reason) {
  * attachment still waits for it (one made, failed or deleted in the meantime queues nothing).
  */
 async function enqueue(attachmentId) {
+    if (!config.attachments.playback.enabled) return null;
     const out = await queue.enqueue({ appId: queue.SYSTEM_APP, type: TYPE, params: { attachment_id: attachmentId }, createdBy: 'system:attachments',
         dedupeActive: true,
         unless: async () => {
@@ -67,6 +79,7 @@ async function enqueue(attachmentId) {
 }
 
 const WAITING = 'waiting for room to make the web copy';
+const OFF = 'the web copy is off on this server';
 /**
  * The attachments still waiting for a web copy that no copy job is making (the hourly sweep, server/attachments/
  * routes.js): one whose copy could not be queued when it was uploaded (the lane was full, the insert failed) is
@@ -78,6 +91,7 @@ async function requeueStuck({ limit = 100 } = {}) {
     const rows = await db.all(`SELECT id FROM media_attachments WHERE playback_status = 'processing' AND expires_at > ov_now_iso()
                                ORDER BY created_at LIMIT ?`, [limit]);
     if (!rows.length) return out;
+    const on = config.attachments.playback.enabled;
     const hashOf = (id) => queue.requestHash(TYPE, null, { attachment_id: id });
     const jobs = new Map();
     for (const j of await db.all('SELECT request_hash, status FROM media_jobs WHERE job_type = ? AND app_id = ? AND request_hash = ANY(?)',
@@ -88,6 +102,14 @@ async function requeueStuck({ limit = 100 } = {}) {
         const { id } = rows[i];
         const seen = jobs.get(hashOf(id)) || [];
         if (seen.some((st) => queue.ACTIVE.includes(st))) continue;
+        // Switched off by an operator (MEDIA_ATTACHMENT_PLAYBACK_ENABLED=0) since it was uploaded: no copy is made,
+        // the video is served as it was, and it says so, as an upload with the copy off does (attachments/routes.js).
+        if (!on) {
+            await db.run("UPDATE media_attachments SET playback_status = 'failed', playback_reason = ? WHERE id = ? AND playback_status = 'processing'",
+                [OFF, id]);
+            out.failed++;
+            continue;
+        }
         if (seen.length) {
             await db.run("UPDATE media_attachments SET playback_status = 'failed', playback_reason = ? WHERE id = ? AND playback_status = 'processing'",
                 ['the web copy could not be made', id]);
@@ -110,7 +132,7 @@ async function requeueStuck({ limit = 100 } = {}) {
 }
 
 async function run(job, ctx = {}) {
-    const { attachment_id: id } = validate({ params: job.params });
+    const { attachment_id: id } = validate({ appId: job.app_id, params: job.params });
     const row = await db.get('SELECT * FROM media_attachments WHERE id = ?', [id]);
     if (!row) throw new JobError('media.attachment.not_found', 'the attachment is gone', { permanent: true });
     const dir = path.join(config.attachments.path, id);
@@ -140,6 +162,11 @@ async function run(job, ctx = {}) {
         throw new JobError('media.attachment.too_long', reason, { permanent: true });
     }
 
+    // Switched off since it was queued: no transcode starts (a video playable as it is was settled above).
+    if (!cfg.enabled) {
+        await failed(id, OFF);
+        throw new JobError('media.attachment.copy_off', OFF, { permanent: true });
+    }
     const output = path.join(dir, COPY_NAME);
     const args = playback.copyArgs({ input, output, info,
         maxHeight: Number(cfg.maxHeight) || 1080, maxFps: Number(cfg.maxFps) || 60,

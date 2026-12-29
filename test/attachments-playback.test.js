@@ -179,7 +179,7 @@ const { serviceAuth, ids } = require('openvibe-contracts');
     const copyId = out.body.id;
 
     // The job makes the copy: H.264 + AAC in a faststart MP4, and the attachment says so.
-    const result = await job.run({ id: 'mjob_test', params: { attachment_id: copyId } }, { signal: new AbortController().signal });
+    const result = await job.run({ id: 'mjob_test', app_id: '_media', params: { attachment_id: copyId } }, { signal: new AbortController().signal });
     assert.strictEqual(result.copy, 'playback.mp4');
     assert.ok(result.bytes > 0);
     const copyFile = path.join(config.attachments.path, copyId, 'playback.mp4');
@@ -214,7 +214,7 @@ const { serviceAuth, ids } = require('openvibe-contracts');
     config.attachments.playback.maxSeconds = 1;
     out = await upload(slow, 'long.mp4');
     assert.strictEqual(out.body.status, 'processing');
-    await assert.rejects(job.run({ id: 'mjob_long', params: { attachment_id: out.body.id } }, { signal: new AbortController().signal }),
+    await assert.rejects(job.run({ id: 'mjob_long', app_id: '_media', params: { attachment_id: out.body.id } }, { signal: new AbortController().signal }),
         (err) => err.code === 'media.attachment.too_long' && err.permanent);
     res = await fetch(`${base}/api/v1/attachments/${out.body.id}`, { headers: { Authorization: `Bearer ${personToken()}` } });
     row = await res.json();

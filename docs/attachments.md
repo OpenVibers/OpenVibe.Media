@@ -80,7 +80,9 @@ first hour is sent once more when the hour is up; only then is the id crossed of
   says why). The original is never touched: a failed copy keeps the file as it was uploaded. A copy that
   cannot be queued yet (the playback lane is full) stays `processing` with the reason `waiting for room to
   make the web copy`, and the hourly sweep queues it when there is room. The sweep also queues any waiting
-  video that no copy job is making. A video whose copy job ended without a copy becomes `failed`.
+  video that no copy job is making. A video whose copy job ended without a copy becomes `failed`. Once the
+  copy is switched off, a waiting video is queued no more: it becomes `failed` with the reason `the web
+  copy is off on this server`, and a copy job already queued starts no transcode.
 * `GET /api/v1/attachments/:id` answers the same shape, with the state as it is now.
 * `message_id` and `kept_at` are the message the attachment is kept with and when it was kept (null while
   it is unkept); a keep answers `kept_for`, the messages it is kept with.
@@ -161,4 +163,6 @@ default) is refused as too long: the attachment says so (`status: "failed"`, the
 original.
 
 The job is `attachment.playback` (the `playback` lane, `MEDIA_JOBS_PLAYBACK_CONCURRENCY`), and it is off
-with `MEDIA_ATTACHMENT_PLAYBACK_ENABLED=0`.
+with `MEDIA_ATTACHMENT_PLAYBACK_ENABLED=0`. Only the upload and the sweep queue it, under the service's own
+queue: an attachment is a person's, not a tenant's, so `POST /api/v2/:app/jobs` naming it answers 403
+`media.job.forbidden`, and a tenant's job of that type already on record does not run.

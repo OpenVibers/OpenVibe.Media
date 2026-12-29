@@ -34,10 +34,17 @@ const SETTLE_MS = 3600 * 1000;
 
 // Written again by a delete tried again (one that failed after it was written down): the hour then counts from this
 // try, when the folder really goes, and the purge is due at once.
+// An erased account can hold tens of thousands: written REMEMBER_BATCH at a time, so no insert passes PostgreSQL's
+// 65,535 bind parameters. One that fails throws after the earlier batches went in; the caller deletes nothing and
+// the next try writes them again.
+const REMEMBER_BATCH = 1000;
 async function remember(ids, nowMs = Date.now()) {
     if (!ids.length || !configured()) return;
-    await db.run(`INSERT INTO media_attachment_purges (attachment_id, created_ms, next_ms) VALUES ${ids.map(() => '(?, ?, ?)').join(', ')}
-        ON CONFLICT (attachment_id) DO UPDATE SET created_ms = EXCLUDED.created_ms, next_ms = EXCLUDED.next_ms`, ids.flatMap((id) => [id, nowMs, nowMs]));
+    for (let i = 0; i < ids.length; i += REMEMBER_BATCH) {
+        const part = ids.slice(i, i + REMEMBER_BATCH);
+        await db.run(`INSERT INTO media_attachment_purges (attachment_id, created_ms, next_ms) VALUES ${part.map(() => '(?, ?, ?)').join(', ')}
+            ON CONFLICT (attachment_id) DO UPDATE SET created_ms = EXCLUDED.created_ms, next_ms = EXCLUDED.next_ms`, part.flatMap((id) => [id, nowMs, nowMs]));
+    }
 }
 
 /** Purge the ids' prefixes at Cloudflare; throws on anything but a confirmed success. */
@@ -93,4 +100,4 @@ async function sweepPurges({ fetchImpl = globalThis.fetch, now = Date.now } = {}
     return out;
 }
 
-module.exports = { remember, send, sweepPurges, SETTLE_MS };
+module.exports = { remember, send, sweepPurges, SETTLE_MS, REMEMBER_BATCH };

@@ -2,7 +2,8 @@
 // A video attachment whose web copy could not be queued when it was uploaded (the playback lane was full) waits
 // with that reason, and the hourly sweep queues it once there is room: once, also when the sweep runs twice. A
 // video from before this release that no job is making is queued too; one whose copy job already ended without a
-// copy says the copy could not be made; one made ready in the meantime queues nothing.
+// copy says the copy could not be made; one made ready in the meantime queues nothing. With the web copy switched
+// off nothing is queued or transcoded, and no tenant can queue the copy of anyone's attachment.
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -36,9 +37,13 @@ const { ids } = require('openvibe-contracts');
     const SUBJECT = ids.newId('user');
     const token = jwt.sign({ iss: 'https://openvibe.network', sub: 42, subject_id: SUBJECT, aud: ['openvibe.media'], iat: now, exp: now + 600 },
         privateKey.export({ type: 'pkcs8', format: 'pem' }), { algorithm: 'RS256' });
+    const config = require('../server/config');
+    const derive = require('../server/jobs/derive');
+    await db.upsertApp({ app_id: 'live', api_key: 'live-key-copy-sweep' });
     const app = express();
     app.use(express.json());
     app.use('/api/v1/attachments', routes);
+    app.use('/api/v2/:app/jobs', require('../server/jobs/routes'));
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -100,6 +105,46 @@ const { ids } = require('openvibe-contracts');
         await db.run("UPDATE media_attachments SET playback_status = 'ready' WHERE id = ?", [late]);
         assert.strictEqual(await copies.enqueue(late), null);
         assert.strictEqual((await jobsOf(late)).length, 0, 'an attachment already ready gets no copy job');
+        // A tenant with transform access cannot queue (or run) the web copy of an attachment: attachments are a
+        // person's, and only the upload queues their copy (under the service's own queue).
+        const theirs = await row('processing');
+        const asTenant = await fetch(`${base}/api/v2/live/jobs`, { method: 'POST',
+            headers: { Authorization: 'Bearer live-key-copy-sweep', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ type: copies.TYPE, params: { attachment_id: theirs } }) });
+        const refused = await asTenant.json().catch(() => null);
+        assert.strictEqual(asTenant.status, 403, JSON.stringify(refused));
+        assert.strictEqual(refused.code, 'media.job.forbidden');
+        assert.strictEqual((await db.get('SELECT COUNT(*)::int AS n FROM media_jobs WHERE job_type = ? AND app_id = ?', [copies.TYPE, 'live'])).n, 0,
+            'no tenant job names the attachment');
+        let transcodes = 0;
+        const ffmpeg = derive.ffmpeg;
+        derive.ffmpeg = async () => { transcodes++; return { ok: false, code: 1, stderr: 'stub' }; };
+        fs.mkdirSync(path.join(config.attachments.path, theirs), { recursive: true });
+        fs.writeFileSync(path.join(config.attachments.path, theirs, 'clip.mkv'), mkv);
+        await assert.rejects(copies.run({ id: 'mjob_tenant', app_id: 'live', params: { attachment_id: theirs } }, { signal: new AbortController().signal }),
+            (err) => err.code === 'media.job.forbidden', 'a tenant job already on record does not run');
+        assert.strictEqual(transcodes, 0);
+        assert.strictEqual((await read(theirs)).status, 'processing', 'and changes nothing about the attachment');
+
+        // The operator switches the web copy off (MEDIA_ATTACHMENT_PLAYBACK_ENABLED=0) while videos wait: the sweep
+        // queues none of them, says the copy is off, and a copy job queued before the switch starts no transcode.
+        const waitingOff = await row('processing', { reason: copies.WAITING });
+        config.attachments.playback.enabled = false;
+        try {
+            await routes.sweep();
+            assert.strictEqual((await jobsOf(waitingOff)).length, 0, 'switched off: the sweep queues no copy');
+            const offRow = await read(waitingOff);
+            assert.strictEqual(offRow.status, 'failed');
+            assert.strictEqual(offRow.reason, 'the web copy is off on this server');
+            assert.strictEqual(await copies.enqueue(waitingOff), null, 'nor does anything else queue one');
+            await assert.rejects(copies.run({ id: 'mjob_off', app_id: queue.SYSTEM_APP, params: { attachment_id: theirs } }, { signal: new AbortController().signal }),
+                (err) => err.code === 'media.attachment.copy_off');
+            assert.strictEqual(transcodes, 0, 'a copy job queued before the switch starts no transcode');
+            assert.strictEqual((await read(theirs)).reason, 'the web copy is off on this server');
+        } finally {
+            config.attachments.playback.enabled = true;
+            derive.ffmpeg = ffmpeg;
+        }
         console.log('attachments web copy sweep: a copy that could not be queued waits, then is queued once; an ended one says it failed');
     } finally {
         await new Promise((r) => server.close(r));

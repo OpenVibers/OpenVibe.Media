@@ -150,6 +150,27 @@ const { ids } = require('openvibe-contracts');
         assert.deepStrictEqual(erased.prefixes.slice().sort(), [prefix(e), prefix(f)].sort(), 'an erased account\'s attachments are purged');
         await settle([e, f]);
 
+        // An erased account with more attachments than one insert can name (3 bind parameters each, PostgreSQL takes
+        // at most 65,535): written down in batches, every one of them.
+        const many = Array.from({ length: 21846 }, (_, i) => `att_many${String(i).padStart(5, '0')}`);
+        let most = 0;
+        const runAll = db.run;
+        db.run = async (sql, params) => {
+            if (/^INSERT INTO media_attachment_purges/.test(sql)) most = Math.max(most, (params || []).length);
+            return runAll.call(db, sql, params);
+        };
+        try { await purges.remember(many); } finally { db.run = runAll; }
+        assert.ok(most > 0 && most <= 65535, `no insert passes PostgreSQL's bind parameter limit (largest ${most})`);
+        assert.strictEqual((await db.get("SELECT COUNT(*)::int AS n FROM media_attachment_purges WHERE attachment_id LIKE 'att_many%'")).n, many.length,
+            'every attachment is written down');
+        await db.run("DELETE FROM media_attachment_purges WHERE attachment_id LIKE 'att_many%'");
+
+        // The service migrates at boot and refuses two migrations with one number: the purge table has its own.
+        const migrations = fs.readdirSync(path.join(__dirname, '../migrations')).filter((f) => /^\d{4}_.*\.sql$/.test(f));
+        const mine = migrations.filter((f) => f.endsWith('_attachment_purges.sql'));
+        assert.deepStrictEqual(mine, ['0073_attachment_purges.sql']);
+        assert.deepStrictEqual(migrations.filter((f) => f.startsWith(mine[0].slice(0, 5))), mine, 'no other migration shares its number');
+
         // A purge Cloudflare never confirmed within the year's max-age is dropped: the edge has let it go by itself.
         await db.run('INSERT INTO media_attachment_purges (attachment_id, created_ms, next_ms) VALUES (?, ?, ?)', ['att_old', 1, 1]);
         assert.deepStrictEqual(await purges.sweepPurges(), { sent: 0, failed: 0, expired: 1 });
