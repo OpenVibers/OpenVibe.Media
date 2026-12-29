@@ -45,9 +45,12 @@ const http = require('http');
     const withPreview = pages.renderWatchPage('vod', { ...vod, preview_url: '/p/vod-42-1234567890.mp4' });
     assert.ok(withPreview.includes('<link rel="alternate" href="https://media.test/t/vod-42-1234567890.mp4" type="video/mp4" title="Short preview">'));
     assert.ok(/\/shared\/theme-loader\.js\?v=[0-9a-f]{12}/.test(html), 'this site\'s own pinned Frame files');
-    // The shell loads the theme-loader eagerly (no defer) inside <head>, so it applies the user's
-    // theme before the first paint; the page palette rides in the shell's extra head.
-    assert.ok(/<script src="[^"]*theme-loader\.js\?v=[0-9a-f]{12}"><\/script>/.test(html), 'theme-loader is eager, before the first paint');
+    // The first paint has the person's own colours, or the season's (openvibe-shared 4.576.0): the season's sheet and the small
+    // theme-first.js block it, in this order, first in <head>; the whole theme-loader.js follows without blocking.
+    const head = html.slice(0, html.indexOf('</head>')), at = (re) => { const m = re.exec(head); return m ? m.index : -1; };
+    const season = at(/<link rel="stylesheet" href="[^"]*\/shared\/theme-season\.css\?v=[0-9a-f]{12}">/), first = at(/<script src="[^"]*\/shared\/theme-first\.js\?v=[0-9a-f]{12}"><\/script>/);
+    assert.ok(season > 0 && first > season, 'the season sheet, then theme-first.js, before the first paint');
+    assert.ok(at(/<script defer src="[^"]*theme-loader\.js\?v=[0-9a-f]{12}"><\/script>|<script src="[^"]*theme-loader\.js\?v=[0-9a-f]{12}" defer><\/script>/) > first, 'theme-loader.js after them, deferred');
     assert.ok(/\/shared\/web-runtime\.js\?v=[0-9a-f]{12}/.test(html), 'the shared web runtime from this site\'s own pinned copy');
     assert.ok(/\/shared\/navbar\.js\?v=[0-9a-f]{12}/.test(html) && /\/shared\/footer\.js\?v=[0-9a-f]{12}/.test(html), 'the Frame from this site\'s own pinned copy');
     assert.ok(html.includes('"service":"media"'));
