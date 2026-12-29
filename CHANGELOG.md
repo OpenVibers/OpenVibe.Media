@@ -252,6 +252,25 @@
   picture. A tier move and the rebuild never work on one file at once. Only a real verdict counts as a try: a rebuild
   killed at its time budget or by a restart, or one whose probe timed out, is asked again later, and a recording
   deleted while it is rebuilt is not brought back by the rebuilt copy.
+- **Lower renditions are approved per video, after their cost is shown (2026-12-23, plan 327).** With
+  `MEDIA_RENDITIONS=1`, every video anyone played was queued a 720p re-encode: CPU and storage nobody had approved.
+  Source quality is now the default for every video. An administrator, through the app's key, reads
+  `GET /api/v1/:app/admin/storage/renditions/:objectId` (the CPU seconds and storage bytes the rung would cost, and
+  its readiness) and approves it with `PUT …/:objectId/720p { estimate_id, approved_by }`. A creator acting through
+  the app cannot approve, and neither can a play request or analytics. Without an approval no job is queued or run,
+  the master playlist lists only the source, and the rung's own playlist, init and segment URLs are 404. 720p rows
+  made before this change stay stored but unlisted and unserved until someone approves them. A failed rung leaves the
+  source playing. `DELETE` withdraws an approval: the rung leaves the playlist and its segments stop being served at
+  once, a queued job is refused when it runs, and the source and stored rows stay. The startup tier copies a rung's
+  opening minutes to R2 only while it is approved, so playing a video spends nothing on an unapproved rung either.
+  `object.pack` of a rung is refused the same way (409 `media.rendition.not_approved` when posted, a failed job when
+  it runs), so stored or withdrawn 720p rows cost no chunk upload. Migration `0072_rendition_grants`.
+  Token-only tenants (Live) approve with their own Network service token (`svc:…`, read for `GET`, transform for
+  `PUT`/`DELETE`); a call naming a creator in `X-OV-User-Id` or `X-OV-Subject` is 403 there and on the rest of admin
+  storage. A rung's playlist and segments, and a master playlist listing a rung, are sent `Cache-Control: public,
+  no-cache`, and a rung's B2 copy is passed on by Media rather than redirected to a presigned URL, so a withdrawal ends
+  playback at the next request. A re-approval that joins a still queued job shows that job's progress and failure. An
+  encode larger than its source is not stored (`media.rendition.over_source`), as the estimate promised.
 
 - **An enrichment backfill that puts live and new videos first (2026-12-23, off).** `MEDIA_ENRICH_BACKFILL_MIN`
   (default `0`, never) runs `server/jobs/enrich-backfill.js`: it queues seek sprites (`object.sprite`) for ready videos

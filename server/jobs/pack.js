@@ -22,6 +22,9 @@
  * that is not durable yet ends a run: it is packed by a later run once it is. Honours the abort signal (an upload in
  * flight stops) and a budget of derive.budgetMs(the rendition's bytes); the work directory is always removed.
  * Refused: MEDIA_HLS_ENABLED off, a non-media object or a missing timeline (permanent), an object under a hold (retried).
+ * An optional rung (rendition.create's ladder, '720p') is packed only while an administrator's approval for the object
+ * stands (objects/rendition-grants.js): checked on posting, on running and before each chunk is uploaded, so rows made
+ * before approvals existed, or kept after a withdrawal, cost no chunk upload. A failed lookup throws as it is (retried).
  */
 'use strict';
 
@@ -39,7 +42,14 @@ function disabled() {
     return new JobError('media.hls.disabled', 'Segment-native video is off on this server (MEDIA_HLS_ENABLED)', { permanent: true, status: 409 });
 }
 
-function validate({ obj, params }) {
+/** Refuse an optional rung (not the source) that no administrator approved for the object now. */
+async function checkRung(objectId, rendition) {
+    const rendJob = require('./rendition');
+    if (!Object.prototype.hasOwnProperty.call(rendJob.RENDITIONS, rendition)) return;
+    await rendJob.checkApproved(objectId, rendition);
+}
+
+async function validate({ obj, params }) {
     if (!config.hls.enabled) throw disabled();
     if (!obj) throw new JobError('media.job.invalid', 'object.pack needs object_id', { permanent: true });
     if (!derive.isMediaObject(obj)) throw new JobError('media.job.invalid', 'Only vod/clip objects (or video/audio objects) have a timeline', { permanent: true });
@@ -50,6 +60,7 @@ function validate({ obj, params }) {
         if (!Number.isFinite(s) || s < 10 || s > 300) throw new JobError('media.job.invalid', 'params.target_seconds must be from 10 to 300', { permanent: true });
         p.target_seconds = s;
     }
+    await checkRung(obj.id, String(p.rendition || timeline.SOURCE));
     return p;
 }
 
@@ -125,6 +136,7 @@ async function run(job, ctx) {
     const started = Date.now();
     const src = await derive.loadSource(job);
     const rendition = String(job.params.rendition || timeline.SOURCE);
+    await checkRung(src.id, rendition);
     const rows = await timeline.list(src.id, rendition);
     if (!rows.some((r) => Number(r.seq) > 0)) throw new JobError('media.timeline.missing', `No ${rendition} timeline to pack (run object.cmaf first)`, { permanent: true });
     if (await require('../objects/model').isHeld(src.id)) throw new JobError('media.object.held', 'The object is under a hold: its segments stay as they are', { retryAfterS: 6 * 3600 });
@@ -144,6 +156,7 @@ async function run(job, ctx) {
             // Keep an R2 opening hot when packing; plan never joins two provider tiers.
             const provider = chunk[0].durable_provider;
             aborted(ctx);
+            await checkRung(src.id, rendition);   // withdrawn while packing: no further chunk is uploaded
             if (Date.now() - started > budget) throw new JobError('budget_exceeded', `Packing ran past its ${Math.round(budget / 1000)} s budget; the rest is packed by a retry`, { retryAfterS: 60 });
             // Concatenate, recording where each segment starts in the chunk.
             const tmp = path.join(dir, 'chunk.m4s');
