@@ -63,9 +63,13 @@ const PARTS = { recording: ['prefs', 'player', 'timeline'], clip: ['prefs', 'pla
         assert.ok(pg.html.includes(`data-ovv-preset="${preset}"`), `${preset}: the page asks for its preset`);
         assert.ok(pg.html.includes('/shared/ov-player-core.js'), `${preset}: the page loads the one player`);
         assert.ok(/<video data-ov-player controls /.test(pg.html), `${preset}: without scripts it is a plain <video controls>`);
+        // The page reads its own timeline snapshot with OVSeekPreview.readIndex; the one player loads that reader only
+        // for data.framesUrl (openvibe-shared 4.568.0), so the page asks for it itself.
+        assert.ok(/<script src="[^"]*\/shared\/ov-seek-preview\.js[^"]*" defer>/.test(pg.html), `${preset}: the page loads the snapshot's reader`);
         assert.ok(!/ovtl|OpenVibeTimeline\.create|OVCaptions/.test(pg.html), `${preset}: no hand wiring of the bar or the captions is left`);
     }
     assert.ok(PAGES.recording.html.includes('data-ovv-captions'), 'an item with subtitle tracks says so');
+    assert.ok(!pages.renderWatchPage('vod', { ...row, id: 45 }).includes('ov-seek-preview.js'), 'an item without a snapshot loads no reader');
 
     const video = fs.readFileSync(path.join(__dirname, 'fixtures', 'watch-bar.webm'));
     const held = [];   // while set, the video's bytes never come: the video never says its duration

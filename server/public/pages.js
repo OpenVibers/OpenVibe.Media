@@ -61,8 +61,13 @@ function playerPreset(kind, record) {
     return kind === 'vod' ? 'recording' : 'clip';
 }
 
+/** The media object whose timeline snapshot (/v1/timelines/<id>) feeds the bar, or '' for an item without one. */
+function timelineObjectId(record) {
+    return /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(record.object_id || '')) ? record.object_id : '';
+}
+
 function playerAttrs(kind, record, captionLangs) {
-    const oid = /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(record.object_id || '')) ? record.object_id : '';
+    const oid = timelineObjectId(record);
     const durationMs = Number.isFinite(+record.duration_seconds) && +record.duration_seconds > 0 ? Math.round(+record.duration_seconds * 1000) : 0;
     const captions = Array.isArray(captionLangs) && captionLangs.length ? ' data-ovv-captions' : '';
     return ` data-ovv-preset="${playerPreset(kind, record)}"${oid ? ` data-ovv-frames-url="/v1/timelines/${oid}"` : ''}${durationMs ? ` data-ovv-duration-ms="${durationMs}"` : ''}${captions}`;
@@ -257,10 +262,17 @@ const playerScriptMinified = require('openvibe-shared/minify').minifyJs(PLAYER_S
     .then((code) => { if (code && code.length < playerScriptBody.length) playerScriptBody = code; })
     .catch(() => { /* keep the plain body */ });
 
-function playerScripts() {
+/**
+ * withIndex: the item has a timeline snapshot. The page reads it with the shared OVSeekPreview.readIndex (ranges, gaps,
+ * markers, hover pictures), so it loads ov-seek-preview.js itself: since openvibe-shared 4.568.0 the one player loads
+ * that file only for data.framesUrl, which would make the bar fetch the snapshot a second time.
+ */
+function playerScripts(withIndex) {
     const url = playerCoreUrl();
     if (!url) return '';
-    return `\n  <script src="${url}" defer></script>\n  <script>\n${playerScriptBody}\n</` + 'script>';
+    let reader = '';
+    if (withIndex) { try { reader = `\n  <script src="${ovServe.url('ov-seek-preview.js')}" defer></script>`; } catch { /* the bar shows the time alone */ } }
+    return `${reader}\n  <script src="${url}" defer></script>\n  <script>\n${playerScriptBody}\n</` + 'script>';
 }
 
 /**
@@ -498,7 +510,7 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null, { 
     const body = `
   <h1>${esc(title)}</h1>
   <p class="meta">${metaBits.map(b => `<span>${b}</span>`).join('<span aria-hidden="true">·</span>')}</p>
-  ${player}${playable ? playerScripts() : ''}
+  ${player}${playable ? playerScripts(!!timelineObjectId(record)) : ''}
   <div class="actions">
     ${playable ? `<a class="btn ghost" href="${esc(rawUrl)}" download>Download ${isVod ? 'VOD' : 'clip'}</a>` : ''}
     ${publicVod ? `<a class="btn ghost" href="${esc(`${self}/transcript.txt`)}">Transcript (text)</a>` : ''}
