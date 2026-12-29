@@ -37,7 +37,7 @@ const { spawnSync } = require('child_process');
     const size = (file) => { const r = spawnSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', file], { encoding: 'utf8' }); return r.stdout.trim(); };
 
     (async () => {
-        // The layout alone: at most one frame per 2 s, a full grid, 16:9 tiles.
+        // The layout alone: at most one frame per 2 s (its default floor), a full grid, 16:9 tiles.
         const { spriteLayout } = require('../server/jobs/previews');
         assert.deepStrictEqual(spriteLayout(6, { frames: 100, columns: 10, tile_width: 160 }), { count: 3, interval_seconds: 2, columns: 3, rows: 1, tile_width: 160, tile_height: 90 });
         assert.deepStrictEqual(spriteLayout(43083, { frames: 100, columns: 10, tile_width: 160 }), { count: 100, interval_seconds: 430.83, columns: 10, rows: 10, tile_width: 160, tile_height: 90 });
@@ -109,14 +109,42 @@ const { spawnSync } = require('child_process');
         assert.strictEqual(ws.attempts, 1, 'no retry: it is permanent');
 
         // ── Sprite ──
+        // The hover pictures (no params): never closer than 5 s, so a 20 s recording has 4, on one sheet.
         const s = await runJob('object.sprite', vodObj);
         assert.strictEqual(s.status, 'succeeded', JSON.stringify(s.error));
-        assert.deepStrictEqual(s.result.sprite, { count: 10, interval_seconds: 2, columns: 10, rows: 1, tile_width: 160, tile_height: 90 });
+        assert.deepStrictEqual(s.result.sprite, { count: 4, interval_seconds: 5, columns: 4, rows: 1, tile_width: 160, tile_height: 90 });
+        assert.deepStrictEqual(s.result.sheets, [s.result.object_id], 'one sheet');
         const so = await model.getObject(s.result.object_id);
-        assert.deepStrictEqual([so.kind, so.mime_type, so.visibility], ['asset', 'image/jpeg', 'private']);
-        assert.strictEqual(size((await model.listLocations(so.id))[0].key), '1600,90', 'the image is the layout: 10 × 160 by 1 × 90');
+        assert.deepStrictEqual([so.kind, so.visibility], ['asset', 'private']);
+        assert.ok(['image/jpeg', 'image/webp'].includes(so.mime_type), `the smaller of a JPEG and a WebP: ${so.mime_type}`);
+        assert.strictEqual(size((await model.listLocations(so.id))[0].key), '640,90', 'the image is the layout: 4 × 160 by 1 × 90');
         assert.deepStrictEqual(model.parseJson(so.metadata, {}).sprite, s.result.sprite, 'the layout is in the metadata');
         assert.strictEqual((await model.getVariant(vodObj, 'sprite')).derived_object_id, so.id);
+        assert.deepStrictEqual(require('../server/jobs/previews').sprite.validate({ obj: { kind: 'vod' }, params: {} }),
+            { frames: 240, columns: 10, tile_width: 160, min_gap_s: 5, sheet_rows: 6 }, 'up to 240 pictures, 5 s apart, 60 a sheet');
+        const long = spriteLayout(3 * 3600, { frames: 240, columns: 10, tile_width: 160, min_gap_s: 5, sheet_rows: 6 });
+        assert.deepStrictEqual([long.count, long.interval_seconds, long.rows, long.sheet_rows], [240, 45, 24, 6], 'three hours: 240 pictures, 45 s apart');
+        assert.deepStrictEqual(require('../server/jobs/previews').sheetsOf(long).map((x) => [x.first, x.count, x.rows]), [[0, 60, 6], [60, 60, 6], [120, 60, 6], [180, 60, 6]], 'four sheets of 60');
+        assert.strictEqual(spriteLayout(600, { frames: 240, columns: 10, tile_width: 160, min_gap_s: 5 }).count, 120, 'ten minutes: one every 5 s');
+
+        // Several sheets: each its own asset, sheet 1 the variant and adopted last, the rest named in its metadata.
+        const ms = await runJob('object.sprite', vodObj, { frames: 10, columns: 4, sheet_rows: 1 });
+        assert.strictEqual(ms.status, 'succeeded', JSON.stringify(ms.error));
+        assert.deepStrictEqual([ms.result.sprite.count, ms.result.sprite.rows, ms.result.sprite.sheet_rows], [10, 3, 1]);
+        assert.strictEqual(ms.result.sheets.length, 3, '10 tiles, 4 a sheet: 3 sheets');
+        assert.strictEqual(ms.result.sheets[0], ms.result.object_id);
+        assert.strictEqual((await model.getVariant(vodObj, 'sprite')).derived_object_id, ms.result.object_id);
+        const msMeta = model.parseJson((await model.getObject(ms.result.object_id)).metadata, {});
+        assert.deepStrictEqual(msMeta.sprite_sheets.map((x) => [x.object_id, x.first, x.count]), [[ms.result.sheets[1], 4, 4], [ms.result.sheets[2], 8, 2]]);
+        const dims = [];
+        for (const id of ms.result.sheets) {
+            const loc = (await model.listLocations(id))[0];
+            dims.push(size(loc.key));
+            assert.ok(fs.statSync(loc.key).size < 400 * 1024, 'each sheet under 400 KB');
+            assert.ok(['image/jpeg', 'image/webp'].includes((await model.getObject(id)).mime_type));
+            assert.strictEqual((await model.getObject(id)).visibility, 'private');
+        }
+        assert.deepStrictEqual(dims, ['640,90', '640,90', '640,90'], 'the last sheet holds its 2 tiles in a 4-wide row');
 
         const s2 = await runJob('object.sprite', silent, { frames: 4, columns: 2, tile_width: 96 });
         assert.strictEqual(s2.status, 'succeeded', JSON.stringify(s2.error));
@@ -133,7 +161,7 @@ const { spawnSync } = require('child_process');
         assert.strictEqual(size((await model.listLocations(fr.result.object_id))[0].key), '960,180', 'three 320 × 180 frames in a row');
         assert.deepStrictEqual(model.parseJson((await model.getObject(fr.result.object_id)).metadata, {}).frames, fl, 'the layout is in the metadata');
         assert.strictEqual((await model.getVariant(vodObj, 'frames')).derived_object_id, fr.result.object_id, 'its own variant');
-        assert.strictEqual((await model.getVariant(vodObj, 'sprite')).derived_object_id, so.id, 'the seek sprite is untouched');
+        assert.strictEqual((await model.getVariant(vodObj, 'sprite')).derived_object_id, ms.result.object_id, 'the seek sprite is untouched');
         for (const params of [{ times: [] }, { times: Array.from({ length: 13 }, (_, i) => i) }, { times: [-1] }, { times: ['x'] }, { times: [1], width: 5000 }]) {
             const r = await call('POST', '/api/v2/live/jobs', { body: { type: 'object.frames', object_id: vodObj, params } });
             assert.strictEqual(r.status, 400, 'refused when asked: ' + JSON.stringify(params));
