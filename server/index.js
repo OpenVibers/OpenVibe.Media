@@ -538,6 +538,11 @@ const ready = (async () => {
                 const r = await require('./thumbnails/private-pictures').sweepPurges();
                 if (r.sent || r.failed || r.expired) console.log(`[Pictures] purge retry: ${r.sent} sent, ${r.failed} still failing, ${r.expired} past the edge's max-age`);
             } catch (err) { console.warn('[Pictures] purge retry:', err.message); }
+            // A deleted, expired or erased attachment's /a/<id>/ addresses, the same way (server/attachments/purges.js).
+            try {
+                const r = await require('./attachments/purges').sweepPurges();
+                if (r.sent || r.failed || r.expired) console.log(`[Attachments] purge retry: ${r.sent} sent, ${r.failed} still failing, ${r.expired} past the edge's max-age`);
+            } catch (err) { console.warn('[Attachments] purge retry:', err.message); }
         });
         // On-demand frames of deleted or missing objects: their cached files, variants and retained index are erased.
         // One sweep at a time; an object whose removal failed keeps its folder and is retried by the next sweep.

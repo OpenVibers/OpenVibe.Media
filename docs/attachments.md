@@ -38,6 +38,14 @@ After the window passes, the expiry sweep deletes the row and the bytes with it.
 picture does not break: it keeps its title, its description and its link, and the page drops the picture that
 does not load.
 
+The bytes are served `public, max-age=31536000, immutable` from behind Cloudflare. When an attachment goes (its
+owner's `DELETE`, the expiry sweep, account erasure), its id is written down in `media_attachment_purges` first and
+the prefix `openvibe.media/a/<id>/` is then purged at Cloudflare. If a purge fails, it is sent again every 5 minutes,
+backing off to 6 hours, until Cloudflare confirms it or the year's max-age has run out. A response that was
+already being read when the folder went still finishes and can be stored again, so a purge confirmed within the
+first hour is sent once more when the hour is up; only then is the id crossed off. This runs while
+`MEDIA_CLOUDFLARE_PURGE_TOKEN` and `MEDIA_CLOUDFLARE_ZONE_ID` are set (`server/attachments/purges.js`).
+
 ## The answer
 
 ```json
@@ -69,7 +77,12 @@ does not load.
   applied).
 * `poster` is the first frame (the same bytes as `thumb`).
 * `status` is `ready`, `processing` (the copy is being made) or `failed` (it could not be made; `reason`
-  says why). The original is never touched: a failed copy keeps the file as it was uploaded.
+  says why). The original is never touched: a failed copy keeps the file as it was uploaded. A copy that
+  cannot be queued yet (the playback lane is full) stays `processing` with the reason `waiting for room to
+  make the web copy`, and the hourly sweep queues it when there is room. The sweep also queues any waiting
+  video that no copy job is making. A video whose copy job ended without a copy becomes `failed`. Once the
+  copy is switched off, a waiting video is queued no more: it becomes `failed` with the reason `the web
+  copy is off on this server`, and a copy job already queued starts no transcode.
 * `GET /api/v1/attachments/:id` answers the same shape, with the state as it is now.
 * `message_id` and `kept_at` are the message the attachment is kept with and when it was kept (null while
   it is unkept); a keep answers `kept_for`, the messages it is kept with.
@@ -150,4 +163,6 @@ default) is refused as too long: the attachment says so (`status: "failed"`, the
 original.
 
 The job is `attachment.playback` (the `playback` lane, `MEDIA_JOBS_PLAYBACK_CONCURRENCY`), and it is off
-with `MEDIA_ATTACHMENT_PLAYBACK_ENABLED=0`.
+with `MEDIA_ATTACHMENT_PLAYBACK_ENABLED=0`. Only the upload and the sweep queue it, under the service's own
+queue: an attachment is a person's, not a tenant's, so `POST /api/v2/:app/jobs` naming it answers 403
+`media.job.forbidden`, and a tenant's job of that type already on record does not run.
