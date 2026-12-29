@@ -237,7 +237,8 @@ async function sendRange(name, client, bucket, key, start, end) {
     try {
         const r = await client.send(new S3.GetObjectCommand({ Bucket: bucket, Key: key, Range: `bytes=${start}-${end}` }));
         const status = r.$metadata && r.$metadata.httpStatusCode;
-        try { r.body && r.body.destroy && r.body.destroy(); } catch { /* */ }
+        // The SDK's body is `Body`: `body` was undefined, so each probe left its answer unread on a socket of the pool.
+        try { r.Body && r.Body.destroy && r.Body.destroy(); } catch { /* */ }
         return { status };
     } catch (err) {
         return { status: err?.$metadata?.httpStatusCode || null };
@@ -249,7 +250,7 @@ async function sendIfRange(name, client, bucket, key, etag) {
     loadSdk();
     try {
         const r = await client.send(new S3.GetObjectCommand({ Bucket: bucket, Key: key, Range: 'bytes=0-0', IfRange: etag }));
-        try { r.body && r.body.destroy && r.body.destroy(); } catch { /* */ }
+        try { r.Body && r.Body.destroy && r.Body.destroy(); } catch { /* */ }
         return true;
     } catch { return false; }
 }

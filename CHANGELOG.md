@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **A storage download that stops being read no longer holds up everything else to that storage (2026-12-29).** On
+  12-29 /api/ready said `remote_b2` "timeout" every minute, so B2 read as down and no recording left the disk: B2
+  answers sat unread on sockets of the one connection pool every B2 request shared, and the HeadBucket waited there.
+  The capability probe now destroys its two range answers (it destroyed `r.body`, which the SDK never sets; a day of
+  hourly probes can fill the 50 sockets). Each provider has three pools: `background` (16) for the GETs of moves, copy
+  checks, packing, previews, rebuilds and drills, `probe` (2) for HeadBucket, `main` for uploads, HEADs, deletes,
+  lists and foreground GETs. Every GET body is destroyed once its reader has taken no byte for five minutes
+  (`MEDIA_STORAGE_BODY_IDLE_MS`), an answer that has not started in a minute gives its socket back, and a copy that
+  fails part way destroys its source. The probe gives up after 4 s and says why: `no answer in 4 s`, `waiting for a
+  free connection`, or uploads waiting for one; its `detail` counts each pool's sockets. No read is added: the daily
+  cap and the background share apply as before.
+
 - **Watch pages play in the one shared player (2026-12-28).** `/v/:id` and `/c/:id` call openvibe-shared's
   `OVPlayer.create` (4.565.0) with the preset by kind (`recording`, `clip`, `audio` for an audio-only item) instead of
   wiring player.js, ov-timeline, player-prefs and ov-captions by hand. The seek bar with its hover pictures now sits in
