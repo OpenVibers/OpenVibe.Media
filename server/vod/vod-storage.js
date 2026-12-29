@@ -33,7 +33,9 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { Transform } = require('stream');
+const http = require('http');
+const https = require('https');
+const { Transform, pipeline } = require('stream');
 const config = require('../config');
 const db = require('../db/database');
 
@@ -136,7 +138,18 @@ const DEFAULTS = {
 
 let sweepTimer = null;
 let sweepRunning = false;
-const clients = {};          // providerName → S3Client
+const clients = {};          // `${provider}:${pool}` → S3Client
+const agentsOf = {};         // `${provider}:${pool}` → { httpAgent, httpsAgent }
+// 2026-12-29 04:25: a body read from B2 stopped being read with 21 MB on its socket, and every request to B2 queued in the
+// one SDK pool its client had; the readiness HeadBucket waited there for a free socket ("timeout" every minute), so B2 read
+// as down and no recording left the disk. Each provider now has three pools: `background` for the GETs of background work
+// (moves, copy checks, packing, previews, rebuilds, drills; small, so they never take what the rest needs), `probe` for
+// HeadBucket alone, `main` for uploads, HEADs, deletes, lists and foreground GETs. Every body is read to its end or
+// destroyed once its reader has taken no byte for BODY_IDLE_MS (guardBody).
+const POOL_SOCKETS = { main: 50, background: 16, probe: 2 };
+const BODY_IDLE_MS = Math.max(500, Number(process.env.MEDIA_STORAGE_BODY_IDLE_MS) || 5 * 60 * 1000);
+const BODY_HEADERS_MS = 60 * 1000;   // a GET whose answer has not started in a minute gives its socket back
+const PROBE_MS = 4000;               // under the readiness check's own 5 s, so the answer names why
 const providerHealthy = {};  // providerName → bool (kept for legacy readers; placement/signals is the source of truth for routing)
 
 // The policy is revisioned configuration (server/vod/tier-config.js, openvibe-shared/config): read from
@@ -228,19 +241,59 @@ function providerConfigured(name) {
     return !!(p && p.endpoint && p.bucket && p.accessKeyId && p.secretAccessKey);
 }
 
-function clientFor(name) {
+/** The provider's client for one pool ('main' by default, 'background', 'probe'): each its own sockets. */
+function clientFor(name, pool = 'main') {
     if (!providerConfigured(name)) return null;
-    if (!clients[name]) {
+    const id = `${name}:${POOL_SOCKETS[pool] ? pool : 'main'}`;
+    if (!clients[id]) {
         loadSdk();
         const p = PROVIDER_ENV[name];
-        clients[name] = new S3.S3Client({
+        const opts = { keepAlive: true, maxSockets: POOL_SOCKETS[id.split(':')[1]] };
+        agentsOf[id] = { httpAgent: new http.Agent(opts), httpsAgent: new https.Agent(opts) };
+        clients[id] = new S3.S3Client({
             region: p.region,
             endpoint: p.endpoint,
             forcePathStyle: p.forcePathStyle,
             credentials: { accessKeyId: p.accessKeyId, secretAccessKey: p.secretAccessKey },
+            requestHandler: { ...agentsOf[id] },
         });
     }
-    return clients[name];
+    return clients[id];
+}
+
+/** Sockets of one pool: in use (a request or a body not read to its end), idle, and requests waiting for one. */
+function poolState(name, pool) {
+    const out = { in_use: 0, idle: 0, waiting: 0, max: POOL_SOCKETS[pool] };
+    const a = agentsOf[`${name}:${pool}`];
+    if (!a) return out;
+    const count = (m) => Object.values(m || {}).reduce((n, l) => n + (l ? l.length : 0), 0);
+    for (const agent of [a.httpAgent, a.httpsAgent]) {
+        out.in_use += count(agent.sockets); out.idle += count(agent.freeSockets); out.waiting += count(agent.requests);
+    }
+    return out;
+}
+
+/** Every pool of a provider (the readiness detail). */
+function connections(name) {
+    return Object.fromEntries(Object.keys(POOL_SOCKETS).map((pool) => [pool, poolState(name, pool)]));
+}
+
+/**
+ * A GET body that is read to its end or destroyed: once its reader has taken no byte for `idleMs` (a consumer that
+ * stopped, a transform that waits, a provider that stopped sending) it is destroyed with an error its reader sees,
+ * and its socket is closed instead of held.
+ */
+function guardBody(body, idleMs = BODY_IDLE_MS) {
+    if (!body || typeof body.pipe !== 'function') return body;
+    let last = Date.now();
+    const out = new Transform({ transform(chunk, _enc, cb) { last = Date.now(); cb(null, chunk); } });
+    const watch = setInterval(() => {
+        if (Date.now() - last < idleMs) return;
+        out.destroy(Object.assign(new Error(`storage read stopped: no byte taken in ${Math.round(idleMs / 1000)} s`), { code: 'media.storage_body_idle' }));
+    }, Math.max(100, Math.min(30000, Math.round(idleMs / 4))));
+    if (watch.unref) watch.unref();
+    pipeline(body, out, () => clearInterval(watch));
+    return out;
 }
 
 /** Configured, and not known to be down. The placement/signals circuit breaker is the source of truth now:
@@ -534,11 +587,17 @@ async function uploadFile(provider, key, filePath, contentType = 'video/webm', {
 async function readObject(provider, key, purpose) {
     const reads = require('../placement/b2-reads');
     await reads.requireRoom(provider, purpose);
-    try { return await clientFor(provider).send(new S3.GetObjectCommand({ Bucket: PROVIDER_ENV[provider].bucket, Key: key })); }
-    catch (err) {
+    // A background read has a pool of its own: one that is slow or stopped never holds a socket uploads, HEADs, viewers'
+    // reads or the probe need. Every body, foreground too, is destroyed once nothing reads it (guardBody).
+    const started = new AbortController();
+    const timer = setTimeout(() => started.abort(), BODY_HEADERS_MS);
+    try {
+        const obj = await clientFor(provider, reads.BACKGROUND.has(purpose) ? 'background' : 'main').send(new S3.GetObjectCommand({ Bucket: PROVIDER_ENV[provider].bucket, Key: key }), { abortSignal: started.signal });
+        return { ...obj, Body: guardBody(obj.Body) };
+    } catch (err) {
         if (await reads.noteRefusal(provider, err)) throw reads.waitError();
         throw err;
-    }
+    } finally { clearTimeout(timer); }
 }
 
 async function copyBetweenProviders(srcProvider, dstProvider, key) {
@@ -561,7 +620,7 @@ async function copyBetweenProviders(srcProvider, dstProvider, key) {
             obj.Body.destroy?.();
             throw new Error('Not enough recorder disk reserve to validate a B2 copy');
         }
-        const dir = await fs.promises.mkdtemp(path.join(config.vod.path, '.b2-copy-'));
+        const dir = await fs.promises.mkdtemp(path.join(config.vod.path, '.b2-copy-')).catch((err) => { obj.Body.destroy?.(); throw err; });
         try {
             const temp = path.join(dir, 'source');
             await require('stream/promises').pipeline(metered, fs.createWriteStream(temp));
@@ -583,7 +642,8 @@ async function copyBetweenProviders(srcProvider, dstProvider, key) {
         queueSize: 3,
         leavePartsOnError: false,
     });
-    await upload.done();
+    // A copy the target refused part way destroys the source body, or it would hold its socket unread until the process ends.
+    try { await upload.done(); } catch (err) { metered.destroy?.(); obj.Body.destroy?.(); throw err; }
     const expected = Number(obj.ContentLength || 0);
     const head = await headObject(dstProvider, key);
     if (!head || (expected && head.size !== expected)) {
@@ -1750,7 +1810,7 @@ async function checkProviders() {
     for (const name of REMOTE_PROVIDERS) {
         if (!providerConfigured(name)) { providerHealthy[name] = false; continue; }
         try {
-            await clientFor(name).send(new S3.HeadBucketCommand({ Bucket: PROVIDER_ENV[name].bucket }));
+            await headBucket(name);
             providerHealthy[name] = true;
         } catch (err) {
             // R2 bucket may not exist yet — try to create it
@@ -1933,12 +1993,11 @@ async function bucketStatus() {
         };
         if (configured) {
             try {
-                loadSdk();
-                await clientFor(name).send(new S3.HeadBucketCommand({ Bucket: p.bucket }));
+                await headBucket(name);
                 entry.reachable = true;
                 providerHealthy[name] = true;
             } catch (err) {
-                entry.error = err.name || err.message;
+                entry.error = err.name === 'ProbeStopped' ? err.message : (err.name || err.message);
                 providerHealthy[name] = false;
                 entry.healthy = false;
             }
@@ -1948,18 +2007,47 @@ async function bucketStatus() {
     return out;
 }
 
+/**
+ * One HeadBucket in the provider's probe pool, given up after PROBE_MS: the error then says why in words, whether it
+ * waited for a free connection or the provider did not answer.
+ */
+async function headBucket(name) {
+    loadSdk();
+    const stop = new AbortController();
+    let why = null;
+    const timer = setTimeout(() => {
+        why = poolState(name, 'probe').waiting ? 'waiting for a free connection' : `no answer in ${PROBE_MS / 1000} s`;
+        stop.abort();
+    }, PROBE_MS);
+    try { await clientFor(name, 'probe').send(new S3.HeadBucketCommand({ Bucket: PROVIDER_ENV[name].bucket }), { abortSignal: stop.signal }); }
+    catch (err) { throw why ? Object.assign(new Error(why), { name: 'ProbeStopped' }) : err; }
+    finally { clearTimeout(timer); }
+}
+
 /** Live HeadBucket probe of one configured provider (readiness); throws when unreachable. */
 async function probeProvider(name) {
     if (!providerConfigured(name)) throw new Error(`${name} is not configured`);
-    loadSdk();
     try {
-        await clientFor(name).send(new S3.HeadBucketCommand({ Bucket: PROVIDER_ENV[name].bucket }));
+        await headBucket(name);
         providerHealthy[name] = true;
         return true;
     } catch (err) {
         providerHealthy[name] = false;
-        throw new Error(`${name} HeadBucket failed: ${err.name || 'error'}`);
+        throw new Error(err.name === 'ProbeStopped' ? `${name} HeadBucket: ${err.message}` : `${name} HeadBucket failed: ${err.name || 'error'}`);
     }
+}
+
+/**
+ * The readiness check of a remote tier: the probe, then the pool uploads and HEADs use. A provider that answers while
+ * requests wait for one of those sockets is said to be so, in words; every pool is in the detail.
+ */
+async function readyProbe(name) {
+    await module.exports.probeProvider(name);
+    const pools = connections(name);
+    if (pools.main.waiting) {
+        return { ok: false, error: `${name} answers, but ${pools.main.waiting} request(s) are waiting for a free connection (${pools.main.in_use} of ${pools.main.max} in use)`, detail: pools };
+    }
+    return { ok: true, detail: pools };
 }
 
 /**
@@ -2094,6 +2182,9 @@ module.exports = {
     sweepInfo,
     bucketStatus,
     probeProvider,
+    readyProbe,
+    connections,
+    guardBody,
     getBucketUsage,
     estimateCloudCosts,
     getSettings,

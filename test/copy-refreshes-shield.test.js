@@ -63,7 +63,7 @@ fake(path.join(__dirname, '../server/placement/shield.js'), {
     purge: async (args) => { purges.push([args.provider, args.key, args.size, typeof args.presign]); return { slices: 1, failed: 0 }; },
 });
 fake(path.join(__dirname, '../server/placement/b2-reads.js'), {
-    requireRoom: async () => {}, meter: (_provider, _purpose, body) => body,
+    BACKGROUND: new Set(), requireRoom: async () => {}, meter: (_provider, _purpose, body) => body,
     noteRefusal: async () => false,
 });
 
