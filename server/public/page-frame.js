@@ -149,7 +149,9 @@ function baseCss() {
   /* A filled button uses the strong accent: white on --accent (#3b82f6) is 3.7:1, under AA; on --accent-strong it passes. */
   .btn { display: inline-block; padding: .5rem .95rem; border-radius: 10px; background: var(--accent-strong, #2563eb); color: var(--on-accent-strong, #fff); text-decoration: none; font-weight: 600; font-size: .9rem; }
   .btn.ghost { background: transparent; color: var(--link); border: 1px solid var(--line); }
-  .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin: 0 0 1rem; }
+  button.btn { font: inherit; font-weight: 600; font-size: .9rem; cursor: pointer; }
+  /* Shared's Share button takes its row's colours only when the row names them (ov-small-actions.css). */
+  .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin: 0 0 1rem; --ov-row-paper: var(--bg); --ov-row-ink: var(--link); --ov-row-line: var(--line); }
   .desc { color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
   #ov-footer { flex: none; }
 `;
