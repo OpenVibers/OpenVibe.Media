@@ -140,6 +140,11 @@ async function check(browser, base, preset, pagePath, width, mode) {
         }
     };
     const control = async (sel, what) => {
+        // On a phone the row is one line and the rest is behind More (openvibe-shared 4.574.0): a real press on More first.
+        if (sel !== '.ov-player-more' && await ev(`!!document.querySelector('.ov-player-more-menu ${sel}') && document.querySelector('.ov-player-more-menu').hidden`)) {
+            await control('.ov-player-more', 'More');
+            await h.eventually(async () => assert.ok(await ev(`!document.querySelector('.ov-player-more-menu').hidden`), `${label}: More opens, for ${what}`));
+        }
         const c = await h.eventually(async () => {
             const at = await centre('.ov-player');
             if (!touch) await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x, y: at.y });
@@ -216,7 +221,10 @@ async function check(browser, base, preset, pagePath, width, mode) {
         await key('m');
         await h.eventually(async () => assert.ok(await ev(`!${v}.muted`), `${label}: the m key unmutes`));
         await h.eventually(async () => assert.strictEqual(await ev('OVPlayerPrefs.get("mute")'), false, `${label}: the sound is kept in the person's choices`), { timeout: 3000 });
-        if (touch) assert.strictEqual(await ev(`getComputedStyle(document.querySelector('.ov-player-speed')).display`), 'none', `${label}: no Speed on a phone's bar, as in the shared player`);
+        // A phone's one row (a recording, a clip) has Speed behind More; the audio player's own short row has none there.
+        const row = touch && preset !== 'audio';
+        assert.strictEqual(await ev(`!!document.querySelector('.ov-player-more-menu .ov-player-speed')`), row, `${label}: Speed is behind More on a phone's one row, else in the row`);
+        if (touch && !row) assert.strictEqual(await ev(`getComputedStyle(document.querySelector('.ov-player-speed')).display`), 'none', `${label}: no Speed on a phone's audio row, as in the shared player`);
         else {
             await control('.ov-player-speed', 'Speed');
             await h.eventually(async () => assert.deepStrictEqual(await ev(`[${v}.playbackRate, OVPlayerPrefs.get("rate")]`), [1.25, 1.25], `${label}: Speed changes the speed, and it is kept`));
