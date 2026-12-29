@@ -168,7 +168,7 @@ const { ids } = require('openvibe-contracts');
         // The service migrates at boot and refuses two migrations with one number: the purge table has its own.
         const migrations = fs.readdirSync(path.join(__dirname, '../migrations')).filter((f) => /^\d{4}_.*\.sql$/.test(f));
         const mine = migrations.filter((f) => f.endsWith('_attachment_purges.sql'));
-        assert.deepStrictEqual(mine, ['0073_attachment_purges.sql']);
+        assert.deepStrictEqual(mine, ['0074_attachment_purges.sql']);
         assert.deepStrictEqual(migrations.filter((f) => f.startsWith(mine[0].slice(0, 5))), mine, 'no other migration shares its number');
 
         // A purge Cloudflare never confirmed within the year's max-age is dropped: the edge has let it go by itself.

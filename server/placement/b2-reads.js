@@ -336,4 +336,4 @@ function held() { return [...pending.values()].map((b) => ({ ...b })); }
 
 function _reset() { pending = new Map(); refusedDay = null; }
 
-module.exports = { add, meter, readResponse, flush, spool, spoolDir, held, report, dayOf, PURPOSES, NOT_COUNTED_YET, room, requireRoom, noteRefusal, noteResponse, capRefused, waitError, isDeferred, sendResting, resetsAt, retrySeconds, _reset };
+module.exports = { BACKGROUND, add, meter, readResponse, flush, spool, spoolDir, held, report, dayOf, PURPOSES, NOT_COUNTED_YET, room, requireRoom, noteRefusal, noteResponse, capRefused, waitError, isDeferred, sendResting, resetsAt, retrySeconds, _reset };
