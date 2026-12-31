@@ -180,23 +180,30 @@ const dataServer = http.createServer((req, res) => {
             const x = r.left + r.width * f;
             t.dispatchEvent(new PointerEvent(ty, { clientX: x, clientY: r.top + 10, pointerType: 'mouse', buttons: 1, bubbles: true }));
             return new Promise((resolve) => requestAnimationFrame(() => resolve())); })()`);
+        // The video keeps playing after the scrub, so the landing is read in the page at the scrub's own
+        // 'seeked' (the first one after the pointer is let go: a gap-skip seek before it is not the scrub's),
+        // not by a later poll that a stalled runner can deliver after playback has run on to the end.
         await page.evaluate(`(() => {
-            window.__watchTestSeeked = false;
-            document.querySelector('video[data-ov-player]').addEventListener('seeked', () => {
-                window.__watchTestSeeked = true;
-            }, { once: true });
+            const v = document.querySelector('video[data-ov-player]');
+            window.__watchTestLanded = null;
+            let released = false;
+            window.addEventListener('pointerup', () => { released = true; }, { capture: true, once: true });
+            const onSeeked = () => {
+                if (!released) return;
+                v.removeEventListener('seeked', onSeeked);
+                window.__watchTestLanded = v.currentTime;
+            };
+            v.addEventListener('seeked', onSeeked);
         })()`);
         await scrubTo(0.75, 'pointerdown');
         await scrubTo(0.75, 'pointermove');
         await scrubTo(0.75, 'pointerup');
         const ct = await h.eventually(async () => {
-            const { time, seeking, seeked } = await page.evaluate(`(() => {
-                const v = document.querySelector('video[data-ov-player]');
-                return { time: v.currentTime, seeking: v.seeking, seeked: window.__watchTestSeeked };
-            })()`);
-            assert.ok(seeked && !seeking && time > 2.2 && time < 3.8, `the video finished the snapped seek (${time})`);
-            return time;
+            const landed = await page.evaluate(`window.__watchTestLanded`);
+            assert.ok(landed != null, 'the scrub seek finished');
+            return landed;
         });
+        assert.ok(ct > 2.2 && ct < 3.8, `the video finished the snapped seek (${ct})`);
         // The scrub aimed at 4.5 s but snaps to the restart marker at 2.5 s (the bar's 5 s snap
         // radius on a 6 s clip): the landing proves both the seek and the marker snap.
         assert.ok(ct > 2.2 && ct < 3.8, `the bar scrub seeks the video, snapping to the restart marker (${ct.toFixed(2)}s of 6s)`);
