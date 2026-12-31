@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **New recordings get their hover pictures here while the work machine is away (2026-12-30).** The poster was
+  already made here at finalize; the hover pictures waited in the heavy lane for the machine. While no machine takes a
+  job and the host's headroom says run, this server now makes the hover pictures of new public and unlisted
+  recordings (newest first, up to 8 h long) itself: one at a time, `ionice -c 3 nice -n 19`, one thread, key frames
+  only, at most a quarter of one core on average. It stops at once on defer or when a machine is back, and puts the job
+  back as it was with no half work kept; a job made here is never made again. `MEDIA_STAND_IN_PICTURES` (on),
+  `_MAX_HOURS` (8), `_CPU_SHARE` (0.25). Measured: a 20-hour 28.7 GB recording would cost about 280 CPU-s and 19 GB
+  read (its index at every seek), so it waits for the machine.
+
 - **A work machine that is away is said once (2026-12-30).** On 12-30 the machine that takes Media's heavy jobs was off
   the network from 13:11; fifty jobs filled the heavy lane and every sweep and every new recording asked again, once per
   item. Media now notices it from `media_jobs`: a tenant's heavy lane is full, or a heavy job has been due for 10 min

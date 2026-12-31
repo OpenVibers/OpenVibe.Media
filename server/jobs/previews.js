@@ -218,11 +218,20 @@ function takeFrame(tmp, frame) {
 function dropTry(tmp) { try { fs.unlinkSync(tmp); } catch { /* gone */ } }
 
 /** ffmpeg for a sheet. An older object's (ctx.gentle: a job of the enrichment backfill) runs at nice 15 on one thread
- *  (decoder, filters and encoder), so it never takes a core a recording needs. */
-function ff(ctx, args, opts) {
-    if (!ctx.gentle) return d.ffmpeg(args, opts);
-    return d.ffmpeg(['-filter_threads', '1', '-threads', '1', ...args.slice(0, -1), '-threads', '1', args[args.length - 1]], { ...opts, niceness: 15 });
+ *  (decoder, filters and encoder), so it never takes a core a recording needs. This server's stand-in (ctx.standIn,
+ *  stand-in.js) runs at nice 19 in the idle disk class on one thread, and waits before each run for its CPU share. */
+async function ff(ctx, args, opts) {
+    if (!ctx.gentle && !ctx.standIn) return d.ffmpeg(args, opts);
+    const one = ['-filter_threads', '1', '-threads', '1', ...args.slice(0, -1), '-threads', '1', args[args.length - 1]];
+    if (!ctx.standIn) return d.ffmpeg(one, { ...opts, niceness: 15 });
+    await ctx.standIn.pace(ctx.signal);
+    const t0 = ctx.standIn.now();
+    try { return await d.ffmpeg(one, { ...opts, niceness: 19, idleIo: true }); } finally { ctx.standIn.spent(ctx.standIn.now() - t0); }
 }
+
+/** The stand-in's seeks decode the key frame only (-skip_frame nokey): a third of the CPU of an exact seek on a
+ *  1080p recording, and the frame is at most one key interval early (docs/object-model.md#jobs). */
+const seekArgs = (ctx) => (ctx.standIn ? ['-skip_frame', 'nokey'] : []);
 
 /** A frame that cannot be read (a gap in a recording) is black rather than failing the sheet. */
 async function blackTile(file, layout, ctx) {
@@ -266,6 +275,9 @@ async function encodeSheet({ job, ctx, dir, layout, sheet, k }) {
 async function finishSprite({ src, job, ctx, dir, layout, duration, black = null }) {
     // A frames sheet is its own variant: the seek sprite the player reads is never replaced by a handful of moments.
     const name = layout.times ? 'frames' : 'sprite';
+    // From here the sheets are adopted: a stand-in does not stop in the middle of it (a few seconds), or its first
+    // sheets would stay behind as objects of nobody's sprite.
+    if (ctx.standIn) ctx.standIn.finishing = true;
     // Tiles filled black for missing footage are recorded in the layout (08:48) so
     // storyboard consumers leave those cue intervals empty instead of showing fakes.
     const finalLayout = black && black.size ? { ...layout, black_tiles: [...black].sort((a, b) => a - b) } : layout;
@@ -327,7 +339,7 @@ async function runSeekSprite(job, ctx, src, p) {
         if (d.existing(frame) && decodedSet.has(i) && !black.has(i)) continue;
         const at = sampleAt(layout, duration, i);
         const tmp = freshTry(frame);
-        const r = await ff(ctx, ['-y', '-nostdin', '-v', 'error', ...d.inputArgs(source), '-ss', String(Math.max(0, at).toFixed(3)), '-i', source.input,
+        const r = await ff(ctx, ['-y', '-nostdin', '-v', 'error', ...d.inputArgs(source), ...seekArgs(ctx), '-ss', String(Math.max(0, at).toFixed(3)), '-i', source.input,
             '-frames:v', '1', '-vf', tile, '-q:v', '5', tmp], { signal: ctx.signal, timeoutMs: 5 * 60 * 1000 });
         if (!r.ok || !takeFrame(tmp, frame)) { dropTry(tmp); await blackTile(frame, layout, ctx); markBlack(dir, black, i); clearDecoded(dir, decodedSet, i); }
         else { markDecoded(dir, decodedSet, i); clearBlack(dir, black, i); }
@@ -500,7 +512,7 @@ async function runTimelineSprite(job, ctx, src, p, rows, segs) {
                     // Seek is relative to the segment's own start (ffmpeg shifts the fMP4 segment's tfdt to 0 with the init).
                     const rel = Math.max(0, at - Number(row.start_ms) / 1000);
                     const tmp = freshTry(frame);
-                    const r = await ff(ctx, ['-y', '-nostdin', '-v', 'error', ...(rel > 0 ? ['-ss', rel.toFixed(3)] : []), '-i', file,
+                    const r = await ff(ctx, ['-y', '-nostdin', '-v', 'error', ...seekArgs(ctx), ...(rel > 0 ? ['-ss', rel.toFixed(3)] : []), '-i', file,
                         '-frames:v', '1', '-vf', tile, '-q:v', '5', tmp], { signal: ctx.signal, timeoutMs: 5 * 60 * 1000 });
                     ok = r.ok && takeFrame(tmp, frame);
                     if (!ok) dropTry(tmp);

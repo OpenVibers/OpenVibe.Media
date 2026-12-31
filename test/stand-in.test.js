@@ -1,0 +1,221 @@
+'use strict';
+// While no work machine takes the heavy jobs, this server makes the hover pictures of new recordings itself
+// (server/jobs/stand-in.js). Over the real job table, with a fake clock, a fake headroom and a fake machine state: only
+// the newest public or unlisted recording's own hover pictures, one at a time, only on the host's "run", paced to a
+// quarter of one core; stopped at once when the headroom says defer or a machine comes back, the job put back as it
+// was and no half work kept; a finished one is never the machine's again, and never counted as a machine. Then once
+// with a real short file and ffmpeg: nice 19, the idle disk class, one thread, key frames only.
+//   node --import ./test/helpers/pg-preload.mjs test/stand-in.test.js
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+
+(async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-stand-in-'));
+    const dir = (n) => { const d = path.join(tmp, n); fs.mkdirSync(d, { recursive: true }); return d; };
+    Object.assign(process.env, {
+        VOD_PATH: dir('vods'), CLIPS_PATH: dir('clips'), FILES_PATH: dir('files'), THUMBNAILS_PATH: dir('thumbnails'),
+        OBJECTS_PATH: dir('objects'), MEDIA_PUBLIC_URL: 'https://media.test', MEDIA_INVARIANT_SCAN_HOURS: '0',
+        MEDIA_JOBS_ENABLED: '0', MEDIA_UPLOAD_MIN_FREE_MB: '0',
+    });
+    if (!globalThis.__ovMediaTestDb) await import('./helpers/pg-preload.mjs');
+    const db = require('../server/db/database');
+    const config = require('../server/config');
+    const model = require('../server/objects/model');
+    const queue = require('../server/jobs/queue');
+    require('../server/jobs/types');
+    const machine = require('../server/jobs/work-machine');
+    const d = require('../server/jobs/derive');
+    const standIn = require('../server/jobs/stand-in');
+    const lines = [];
+    const log = console.log, warn = console.warn;
+    console.log = (...a) => { const s = a.join(' '); if (s.includes('stand-in')) lines.push(s); else log(...a); };
+    console.warn = (...a) => { const s = a.join(' '); if (s.includes('stand-in')) lines.push(s); else warn(...a); };
+    try {
+        assert.strictEqual(config.jobs.standIn, true, 'on from the start');
+        assert.deepStrictEqual([config.jobs.standInMaxHours, config.jobs.standInCpuShare], [8, 0.25]);
+        await db.upsertApp({ app_id: 'live', api_key: 'live-key' });
+        const T0 = Date.now();
+        const at = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
+        const file = path.join(process.env.VOD_PATH, 'rec.mp4');
+        fs.writeFileSync(file, 'not read by the fake runs');
+        const mk = async (name, { hoursAgo = 1, visibility = 'public', kind = 'vod', seconds = 600, local = true } = {}) => {
+            const id = await model.createObject({ app_id: 'live', kind, mime_type: 'video/mp4', lifecycle_status: 'ready', visibility,
+                size_bytes: 1000, metadata: { title: name, duration_seconds: seconds }, created_at: at(T0 - hoursAgo * 3600 * 1000) });
+            if (local) await model.upsertLocation(id, { provider: 'local', key: file, state: 'present', size_bytes: 1000, verified: true });
+            return id;
+        };
+        const job = async (type, objectId, createdBy) => (await queue.enqueue({ appId: 'live', type, objectId, params: {}, idempotencyKey: `${type}:${objectId}:${createdBy}`, createdBy })).job.id;
+
+        const pub = await mk('public, 1 h old', { hoursAgo: 1 });
+        const unl = await mk('unlisted, 30 min old', { hoursAgo: 0.5, visibility: 'unlisted' });
+        const pubPics = await job('object.sprite', pub, 'system:enrich-live');
+        const unlPics = await job('object.sprite', unl, 'system:enrich-new');
+        const pubCut = await job('object.cmaf', unl, 'system:timeline');   // a lower size or a cut: never here
+        await job('object.sprite', await mk('private', { hoursAgo: 0.1, visibility: 'private' }), 'system:enrich-new');
+        await job('object.sprite', await mk('20 hours long', { hoursAgo: 0.1, seconds: 20 * 3600 }), 'system:enrich-live');
+        await job('object.sprite', await mk('length unknown', { hoursAgo: 0.1, seconds: 0 }), 'system:enrich-live');
+        await job('object.sprite', await mk('only in B2', { hoursAgo: 0.1, local: false }), 'system:enrich-new');
+        await job('object.sprite', await mk('a clip', { hoursAgo: 0.1, kind: 'clip' }), 'system:enrich-new');
+        await job('object.sprite', await mk('two days old', { hoursAgo: 48 }), 'system:enrich-new');
+        await job('object.sprite', await mk('the old backfill', { hoursAgo: 0.1 }), 'system:enrich-backfill');
+
+        // ── The fakes: a clock, its sleep, the host's answer, the machine's state and a sprite run ──
+        let now = T0;
+        const sleeps = [];
+        let answer = { gate: 'on', batch: 'run', reasons: [] };
+        let idle = false;
+        let machineTook = false;
+        let run = null;
+        // One ffmpeg run of `ms` as previews.js ff() does it: wait for the share, run, count.
+        const ffmpegRun = async (ctx, ms) => { await ctx.standIn.pace(ctx.signal); now += ms; ctx.standIn.spent(ms); };
+        standIn._reset({
+            now: () => now, sleep: async (ms) => { sleeps.push(ms); now += ms; },
+            headroom: async () => answer, idle: () => idle, taken: async () => machineTook,
+            run: (j, ctx) => run(j, ctx),
+        });
+        const finish = async () => { const c = standIn._current(); if (c) await c.done; };
+
+        // ── Nothing while a machine takes jobs, without the host's answer, or while it says defer ──
+        assert.strictEqual(await standIn.tick(), null, 'a machine takes jobs: nothing here');
+        idle = true;
+        answer = { gate: 'off', batch: 'run', reasons: [] };
+        assert.strictEqual(await standIn.tick(), null, 'no headroom answer from the host: nothing here');
+        assert.ok(lines.some((l) => l.includes('no headroom answer from the host')), lines.join('\n'));
+        answer = { gate: 'on', batch: 'defer', reasons: ['load 3.1 over 2.0'] };
+        assert.strictEqual(await standIn.tick(), null, 'the host says defer: nothing here');
+        config.jobs.standIn = false;
+        answer = { gate: 'on', batch: 'run', reasons: [] };
+        assert.strictEqual(await standIn.tick(), null, 'the setting off: nothing here');
+        config.jobs.standIn = true;
+        assert.strictEqual((await standIn.pick()).id, unlPics, 'the newest public or unlisted recording first');
+        console.log('✅ only while no machine takes jobs and the host says run; the newest new recording first');
+
+        // ── It makes one, paced to a quarter of one core, and the machine never makes it again ──
+        let seen = null;
+        run = async (j, ctx) => {
+            seen = { j, standIn: !!ctx.standIn };
+            await ffmpegRun(ctx, 1000);   // 1 s of ffmpeg: the next run waits until 1 s is a quarter of the time
+            await ffmpegRun(ctx, 1000);
+            return { source_id: j.object_id, method: 'sprite', object_id: 'mobj_sheet' };
+        };
+        assert.strictEqual(await standIn.tick(), unlPics);
+        assert.strictEqual(await standIn.tick(), null, 'one at a time');
+        await finish();
+        assert.deepStrictEqual(seen, { j: seen.j, standIn: true });
+        assert.deepStrictEqual(sleeps, [3000], 'after 1 s of ffmpeg the second run waits 3 s: 1 of 4 s');
+        const made = await queue.get(unlPics);
+        assert.deepStrictEqual([made.status, made.decided_by, JSON.parse(made.result).made_here], ['succeeded', 'system:stand-in', true]);
+        assert.strictEqual(await standIn.tick(), null, 'it rests after the job until 2 s of ffmpeg are a quarter of the time');
+        assert.ok(standIn.status().rest_until, 'the rest is in its status');
+        assert.strictEqual(await machine.takenSince(T0 - 60000), false, 'a job made here is never counted as a machine');
+        const heavy = queue.typesInLane('heavy');
+        const claimed = [];
+        for (let r; (r = await queue.claim(heavy, { leaseS: 30 }));) claimed.push(r.id);
+        assert.ok(claimed.includes(pubCut) && !claimed.includes(unlPics), 'the machine takes the rest, never what was made here');
+        await db.run("UPDATE media_jobs SET status = 'queued', lease_until = NULL, lease_token = NULL, started_at = NULL, attempts = 0 WHERE id IN (" + claimed.map(() => '?').join(', ') + ')', claimed);
+        console.log('✅ one made here, a quarter of one core, never made again by the machine');
+
+        // ── Stopped at once when the headroom says defer: put back as it was, no half work kept ──
+        now += 10000;
+        const halfWay = async (j, ctx) => {
+            await ffmpegRun(ctx, 500);
+            fs.writeFileSync(path.join(d.workDir(j.id), 'f0000.jpg'), 'half');
+            await ctx.saveCheckpoint({ sprite_sheets: [] });
+            await new Promise((resolve, reject) => ctx.signal.addEventListener('abort', () => reject(ctx.signal.reason), { once: true }));
+        };
+        run = halfWay;
+        assert.strictEqual(await standIn.tick(), pubPics);
+        await new Promise((r) => setTimeout(r, 50));
+        assert.strictEqual((await queue.get(pubPics)).decided_by, 'system:stand-in');
+        await standIn._current().watch();
+        assert.ok(standIn._current(), 'still running while the host says run and no machine takes a job');
+        answer = { gate: 'on', batch: 'defer', reasons: ['disk busy'] };
+        await standIn._current().watch();
+        await finish();
+        const back = await queue.get(pubPics);
+        assert.deepStrictEqual([back.status, back.started_at, back.decided_by, back.checkpoint, Number(back.attempts), back.run_after],
+            ['queued', null, null, null, 0, null], 'queued again exactly as it was');
+        assert.ok(!fs.existsSync(path.join(process.env.OBJECTS_PATH, '.jobs', pubPics)), 'its half work is gone');
+        assert.strictEqual(await machine.takenSince(T0 - 60000), false, 'a run stopped here is not a machine either');
+        assert.ok(lines.some((l) => l.includes('stand-in stopped (the host has no headroom)')), lines.join('\n'));
+        console.log('✅ stopped at once on defer: queued again as it was, nothing half kept');
+
+        // ── … and when a machine takes jobs again ──
+        answer = { gate: 'on', batch: 'run', reasons: [] };
+        now += 60000;
+        assert.strictEqual(await standIn.tick(), pubPics);
+        await new Promise((r) => setTimeout(r, 50));
+        machineTook = true;
+        await standIn._current().watch();
+        await finish();
+        assert.deepStrictEqual([(await queue.get(pubPics)).status, (await queue.get(pubPics)).started_at], ['queued', null]);
+        assert.ok(lines.some((l) => l.includes('a work machine takes jobs again')));
+        machineTook = false;
+        console.log('✅ stopped at once when a machine comes back');
+
+        // ── A failure here leaves it to the machine ──
+        now += 60000;
+        run = async () => { throw new Error('ffmpeg exited 1'); };
+        assert.strictEqual(await standIn.tick(), pubPics);
+        await finish();
+        assert.deepStrictEqual([(await queue.get(pubPics)).status, (await queue.get(pubPics)).error], ['queued', null]);
+        now += 60000;
+        assert.strictEqual(await standIn.tick(), null, 'not tried here again while the machine is away');
+        idle = false;
+        await standIn.tick();
+        idle = true;
+        assert.strictEqual((await standIn.pick()).id, pubPics, 'after the machine was there it may be tried again');
+
+        // A run a restart interrupted: the machine's claim clears the stand-in's mark.
+        await db.run("UPDATE media_jobs SET decided_by = 'system:stand-in', started_at = ov_now() WHERE id = ?", [pubPics]);
+        assert.strictEqual(await standIn.pick(), null, 'a job once started is the machine\'s');
+        const r = await queue.claim([], { id: pubPics, leaseS: 30 });
+        assert.strictEqual(r.decided_by, null, "the machine's claim is the machine's");
+        await db.run("UPDATE media_jobs SET status = 'succeeded', lease_token = NULL, finished_at = ov_now() WHERE id = ?", [pubPics]);
+        console.log('✅ a failure is left to the machine; an interrupted run is the machine\'s');
+
+        // ── A real short recording: nice 19, idle disk class, one thread, key frames only ──
+        if (spawnSync('ffmpeg', ['-version']).status !== 0) { console.log('stand-in real file: skipped (ffmpeg not found)'); return; }
+        const real = path.join(process.env.VOD_PATH, 'real.mp4');
+        const enc = spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=duration=30:size=320x180:rate=10', '-c:v', 'mpeg4', '-g', '20', '-movflags', '+faststart', real]);
+        assert.strictEqual(enc.status, 0, String(enc.stderr));
+        const recId = await model.createObject({ app_id: 'live', kind: 'vod', mime_type: 'video/mp4', lifecycle_status: 'ready', visibility: 'public',
+            size_bytes: fs.statSync(real).size, metadata: { title: 'thirty seconds', duration_seconds: 30 }, created_at: at(Date.now() - 60000) });
+        await model.upsertLocation(recId, { provider: 'local', key: real, state: 'present', size_bytes: fs.statSync(real).size, verified: true });
+        const spec = require('../server/jobs/previews').sprite;
+        const realJob = (await queue.enqueue({ appId: 'live', type: 'object.sprite', objectId: recId, params: spec.validate({ obj: await model.getObject(recId), params: {} }), createdBy: 'system:enrich-new' })).job.id;
+        const calls = [];
+        const ffmpeg = d.ffmpeg;
+        d.ffmpeg = async (args, opts) => { const t = Date.now(); const out = await ffmpeg(args, opts); calls.push({ args, opts, ms: Date.now() - t }); return out; };
+        standIn._reset({ idle: () => true, headroom: async () => ({ gate: 'on', batch: 'run', reasons: [] }), taken: async () => false });
+        const t1 = Date.now();
+        assert.strictEqual(await standIn.tick(), realJob);
+        await finish();
+        const elapsed = Date.now() - t1;
+        d.ffmpeg = ffmpeg;
+        const done = queue.jobPublic(await queue.get(realJob));
+        assert.strictEqual(done.status, 'succeeded', JSON.stringify(done));
+        assert.strictEqual(done.result.made_here, true);
+        assert.strictEqual(done.result.sprite.count, 6, '30 s, never closer than 5 s');
+        assert.strictEqual((await model.getVariant(recId, 'sprite')).derived_object_id, done.result.object_id, 'the hover pictures are the recording\'s');
+        assert.ok(calls.length >= 7, `six seeks and a sheet: ${calls.length}`);
+        for (const c of calls) {
+            assert.deepStrictEqual([c.opts.niceness, c.opts.idleIo], [19, true], 'nice 19 and the idle disk class');
+            assert.deepStrictEqual(c.args.slice(0, 4), ['-filter_threads', '1', '-threads', '1'], 'one thread');
+        }
+        const seeks = calls.filter((c) => c.args.includes('-ss'));
+        assert.strictEqual(seeks.length, 6);
+        for (const c of seeks) assert.ok(c.args.indexOf('-skip_frame') >= 0 && c.args.indexOf('-skip_frame') < c.args.indexOf('-i'), 'key frames only');
+        const busy = calls.reduce((n, c) => n + c.ms, 0);
+        const last = Math.max(...calls.map((c) => c.ms));
+        assert.ok(busy <= 0.25 * elapsed + last + 50, `a quarter of one core: ${busy} ms of ffmpeg in ${elapsed} ms`);
+        assert.ok(!fs.existsSync(path.join(process.env.OBJECTS_PATH, '.jobs', realJob)), 'its work directory is gone');
+        console.log(`✅ a real short recording: made here at nice 19, idle disk, one thread, key frames (${busy} ms of ffmpeg in ${elapsed} ms)`);
+    } finally {
+        console.log = log; console.warn = warn;
+    }
+    process.exit(0);
+})().catch((err) => { console.error(err); process.exit(1); });

@@ -216,6 +216,13 @@ const config = {
         // completed) instead of on the timed run (enrich-backfill.js queueReady): the hover pictures of every new
         // recording and clip. On by default since 12-28 (a new file is on this disk: no store read); 0 turns it off.
         enrichOnReady: !['0', 'false', 'off'].includes(String(process.env.MEDIA_ENRICH_ON_READY || '').toLowerCase()),
+        // While no work machine takes the heavy jobs (work-machine.js), this server makes the hover pictures of new public
+        // and unlisted recordings itself (server/jobs/stand-in.js): one at a time, nice 19, idle disk class, only on the
+        // host's headroom answer "run", at most STAND_IN_CPU_SHARE of one core on average, and only for recordings up to
+        // STAND_IN_MAX_HOURS long (a longer one waits for the machine). On by default; 0 turns it off.
+        standIn: !['0', 'false', 'off'].includes(String(process.env.MEDIA_STAND_IN_PICTURES || '').toLowerCase()),
+        standInMaxHours: Math.max(0, Math.min(48, Number(process.env.MEDIA_STAND_IN_MAX_HOURS) || 8)),
+        standInCpuShare: Math.max(0.05, Math.min(1, Number(process.env.MEDIA_STAND_IN_CPU_SHARE) || 0.25)),
         retentionDays: intEnv('MEDIA_JOBS_RETENTION_DAYS', 30),     // finished thumbnail jobs are pruned after this
     },
 

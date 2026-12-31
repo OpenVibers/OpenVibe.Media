@@ -28,6 +28,7 @@ const config = require('../config');
 const NO_TAKER_MS = 10 * 60 * 1000;
 const LOOK_AWAY_MS = 3 * 60 * 1000;
 const PRESENT_LOOK_MS = 60 * 1000;
+const STAND_IN = 'system:stand-in';   // decided_by of a job this server took while the machine was away (stand-in.js)
 const WHY = { queue_full: 'the heavy job queue is full', no_taker: 'no machine has taken a job for 10 min' };
 
 const sqlTime = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
@@ -44,19 +45,28 @@ async function readJobs({ now = Date.now() } = {}) {
     [...types, queue.MAX_ACTIVE_PER_TENANT])).map((r) => r.app_id);
     const due = await db.get(`SELECT MIN(COALESCE(run_after, decided_at, created_at)) AS at FROM media_jobs
         WHERE status = 'queued' AND job_type IN (${inTypes}) AND (run_after IS NULL OR run_after <= ?)`, [...types, sqlTime(now)]);
-    const since = sqlTime(now - NO_TAKER_MS);
+    const dueSinceMs = timeMs(due && due.at);
+    return { full, dueSinceMs: Number.isFinite(dueSinceMs) ? dueSinceMs : null, taken: await takenSince(now - NO_TAKER_MS, { now }) };
+}
+
+/** Whether a machine took a heavy job since `sinceMs` (readJobs; stand-in.js asks it while it runs one). A job this
+ *  server's stand-in took (decided_by STAND_IN) is never a machine's. */
+async function takenSince(sinceMs, { now = Date.now() } = {}) {
+    const db = require('../db/database');
+    const types = require('./queue').typesInLane('heavy');
+    const inTypes = types.map(() => '?').join(', ');
+    const since = sqlTime(sinceMs);
     // Taken: a live lease, or a machine's own work in that time whatever the job's state since: a start (claim keeps
     // the first started_at, also when the attempt is requeued, cancelled or finished), a finish, a cancel it stopped
     // while running (cancel_requested), or an attempt it put back (fail's retry, defer; started_at is kept). Not a job
     // cancelled before it ever started, nor one recovery put back from a lease nobody renewed ('interrupted').
-    const taken = await db.get(`SELECT 1 AS x FROM media_jobs WHERE job_type IN (${inTypes}) AND (
+    const taken = await db.get(`SELECT 1 AS x FROM media_jobs WHERE job_type IN (${inTypes}) AND COALESCE(decided_by, '') <> ? AND (
             (status = 'running' AND lease_until > ?) OR started_at >= ?
             OR (status IN ('succeeded', 'failed') AND finished_at >= ?)
             OR (status = 'cancelled' AND started_at IS NOT NULL AND cancel_requested = 1 AND finished_at >= ?)
             OR (status = 'queued' AND started_at IS NOT NULL AND updated_at >= ? AND COALESCE(error_code, '') <> 'interrupted')) LIMIT 1`,
-    [...types, sqlTime(now), since, since, since, since]);
-    const dueSinceMs = timeMs(due && due.at);
-    return { full, dueSinceMs: Number.isFinite(dueSinceMs) ? dueSinceMs : null, taken: !!taken };
+    [...types, STAND_IN, sqlTime(now), since, since, since, since]);
+    return !!taken;
 }
 
 /** How much longer than NO_TAKER_MS this server's own worker may leave a due job on purpose while somebody records
@@ -89,7 +99,7 @@ function decide(reading, { now = Date.now(), graceMs = 0 } = {}) {
 
 let reader = readJobs;
 let clock = () => Date.now();
-let state = { away: false, reason: null, since: null, full: new Set(), lookedAt: null, triedAt: null, failed: false };
+let state = { away: false, reason: null, since: null, full: new Set(), lookedAt: null, triedAt: null, failed: false, idle: false };
 let pending = null;
 // Tenants refused as full while a look reads (noteFull): newer than that reading, so they stay full after it.
 let refusedDuringLook = null;
@@ -126,11 +136,14 @@ async function check({ now = clock(), force = false } = {}) {
             const reading = await reader({ now });
             // The headroom is asked only when it decides the answer (no host command per look while the machine
             // works), and before the refusals made during this look are merged: one made while it answers stands.
-            const held = decide(reading, { now, graceMs: holdMs() }).reason === 'no_taker' && await headroomHolds();
+            // No machine takes a job, whether or not a full lane is the reason said (stand-in.js reads it: idle()).
+            const idle = decide({ ...reading, full: [] }, { now, graceMs: holdMs() }).reason === 'no_taker';
+            const held = idle && await headroomHolds();
             const late = [...refusedDuringLook].filter((a) => !(reading.full || []).includes(a));
             const merged = late.length ? { ...reading, full: [...(reading.full || []), ...late].sort() } : reading;
             state.lookedAt = now;
             state.failed = false;
+            state.idle = idle && !held;
             let next = decide(merged, { now, graceMs: holdMs() });
             if (next.reason === 'no_taker' && held) next = { reason: null, full: next.full };
             const wasAway = state.away;
@@ -138,6 +151,7 @@ async function check({ now = clock(), force = false } = {}) {
             if (wasAway && !state.away) await leaveQueue();
         } catch (err) {
             state.failed = true;
+            state.idle = false;   // an unread state is never "no machine": the stand-in waits
             console.warn('[Jobs] work machine look:', err.message);
         } finally { refusedDuringLook = null; }
         return status();
@@ -172,6 +186,9 @@ function asking(appId) {
 }
 /** Whether no machine takes heavy jobs (the worker's enrichment sweeps wait then). */
 function noTaker() { return state.reason === 'no_taker'; }
+/** Whether no machine has taken a heavy job for NO_TAKER_MS at the last look, also while a full lane is the reason
+ *  said (stand-in.js makes the hover pictures of new recordings itself then). */
+function idle() { return state.idle; }
 
 function status() {
     return {
@@ -195,7 +212,7 @@ function _reset({ read = readJobs, now = () => Date.now() } = {}) {
     clock = now;
     pending = null;
     refusedDuringLook = null;
-    state = { away: false, reason: null, since: null, full: new Set(), lookedAt: null, triedAt: null, failed: false };
+    state = { away: false, reason: null, since: null, full: new Set(), lookedAt: null, triedAt: null, failed: false, idle: false };
 }
 
-module.exports = { check, decide, noteFull, asking, noTaker, status, readyCheck, readJobs, NO_TAKER_MS, LOOK_AWAY_MS, PRESENT_LOOK_MS, _reset };
+module.exports = { check, decide, noteFull, asking, noTaker, idle, status, readyCheck, readJobs, takenSince, STAND_IN, NO_TAKER_MS, LOOK_AWAY_MS, PRESENT_LOOK_MS, _reset };

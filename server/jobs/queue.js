@@ -383,8 +383,10 @@ function needOrder(newSince) {
  * An enrichment job (created_by system:enrich-*, enrich-backfill.js: the hover pictures) waits while any other job of
  * these types is due, so a recording's own work goes first even when it was queued later; of those, one of an older
  * object (system:enrich-backfill) waits behind a live or new one. `byNeed` (the worker's heavy lane): needOrder instead.
+ * `by`: written as decided_by (stand-in.js: system:stand-in), so the work machine's look does not take it for a machine;
+ * any other claim clears that mark (a stand-in's run a restart interrupted is the machine's then).
  */
-async function claim(types, { leaseS = 120, id = null, waitedS = 0, byNeed = false } = {}) {
+async function claim(types, { leaseS = 120, id = null, waitedS = 0, byNeed = false, by = null } = {}) {
     if (!id && !types.length) return null;
     let row = null;
     const need = byNeed && !id ? needOrder(new Date(Date.now() - require('../config').jobs.enrichNewHours * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 19)) : null;
@@ -398,7 +400,8 @@ async function claim(types, { leaseS = 120, id = null, waitedS = 0, byNeed = fal
                         ORDER BY CASE WHEN created_by = 'system:enrich-backfill' THEN 2 WHEN created_by LIKE 'system:enrich-%' THEN 1 ELSE 0 END, id LIMIT 1`, types);
         if (!next) return;
         if (!await update(next.id, 'queued', `status = 'running', attempts = attempts + 1, started_at = COALESCE(started_at, ov_now()),
-                                          lease_until = datetime('now', '+${Math.round(leaseS)} seconds'), run_after = NULL, lease_token = ?`, [newLeaseToken()])) return;
+                                          lease_until = datetime('now', '+${Math.round(leaseS)} seconds'), run_after = NULL, lease_token = ?${by ? ', decided_by = ?' : ", decided_by = NULLIF(decided_by, 'system:stand-in')"}`,
+        by ? [newLeaseToken(), String(by)] : [newLeaseToken()])) return;
         row = await get(next.id);
         await events.recordJob('started', jobEvent(row));
     });
@@ -536,6 +539,17 @@ async function defer(id, { retryInS, ...opts }) {
     return row;
 }
 
+/** A job this server's stand-in took (stand-in.js, claimed `by` it) back to exactly what it was before: queued, due,
+ *  never started, no checkpoint, the attempt not counted, so the machine starts it afresh and no half work is kept. */
+async function putBack(id, opts) {
+    const fence = holder(opts, 'fail', id);
+    const row = await commit(id, 'retrying', async () => await update(id, 'running',
+        `status = 'queued', error = NULL, error_code = NULL, attempts = GREATEST(0, attempts - 1), lease_until = NULL, lease_token = NULL,
+        run_after = NULL, started_at = NULL, decided_by = NULL, decided_at = NULL, checkpoint = NULL`, [], fence));
+    if (!row && !fence.takeover) await refuseStale('fail', id);
+    return row;
+}
+
 /** A running job that stopped because its owner cancelled it. { token } as for fail(). */
 async function markCancelled(id, { result = null, ...opts } = {}) {
     const fence = holder(opts, 'cancel', id);
@@ -633,5 +647,5 @@ module.exports = {
     register, typeSpec, typeNames, typesInLane, requestHash, parseJson, canonical,
     get, getForApp, jobPublic, jobEvent, list, counts,
     enqueue, approve, cancel, withdraw,
-    claim, dueIds, dropMoot, renew, saveCheckpoint, succeed, fail, defer, markCancelled, recoverInterrupted, waitFor, prune, staleStats,
+    claim, dueIds, dropMoot, putBack, renew, saveCheckpoint, succeed, fail, defer, markCancelled, recoverInterrupted, waitFor, prune, staleStats,
 };
