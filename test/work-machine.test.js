@@ -272,7 +272,7 @@ const path = require('path');
         // Started, then put back for a retry: status queued again, started_at kept.
         await ins('mjob_wm_retry', now - 5 * min);
         await queue.fail('mjob_wm_retry', { message: 'busy', retryInS: 30, token: await take('mjob_wm_retry') });
-        await db.run("UPDATE media_jobs SET started_at = ?, updated_at = ? WHERE id = 'mjob_wm_retry'", [at(Date.now() - 60 * 1000), at(Date.now() - 10 * 1000)]);
+        await db.run("UPDATE media_jobs SET started_at = ?, updated_at = ?, worked_at = ? WHERE id = 'mjob_wm_retry'", [at(Date.now() - 60 * 1000), at(Date.now() - 10 * 1000), at(Date.now() - 10 * 1000)]);
         let row = await db.get("SELECT status, lease_until FROM media_jobs WHERE id = 'mjob_wm_retry'");
         assert.deepStrictEqual([row.status, row.lease_until], ['queued', null]);
         assert.strictEqual(await read(), true, 'started 60 s ago and requeued: taken');
@@ -282,15 +282,40 @@ const path = require('path');
         // A second attempt of a job first started long ago, put back now (fail's retry, defer): the attempt counts.
         await db.run("UPDATE media_jobs SET started_at = ? WHERE id = 'mjob_wm_retry'", [at(Date.now() - 30 * min)]);
         assert.strictEqual(await read(), true, 'an attempt put back 10 s ago counts though its first start is old');
-        await db.run("UPDATE media_jobs SET updated_at = ? WHERE id = 'mjob_wm_retry'", [at(Date.now() - 11 * min)]);
+        // Its owner cancels it while it waits for the retry (routes.js → queue.cancel): cancelled, finished now,
+        // cancel_requested 0, started_at its first start. The machine's attempt 10 s ago still counts.
+        await queue.cancel('mjob_wm_retry', { by: 'app:live' });
+        row = await db.get("SELECT status, cancel_requested, started_at, worked_at FROM media_jobs WHERE id = 'mjob_wm_retry'");
+        assert.deepStrictEqual([row.status, Number(row.cancel_requested)], ['cancelled', 0]);
+        assert.ok(row.started_at < at(Date.now() - 11 * min), 'its first start is out of the 10 min');
+        assert.strictEqual(await read(), true, 'an attempt put back 10 s ago and then cancelled by its owner: taken');
+        // The machine's last work 601 s ago, its owner's cancel now: out of the 10 min, not taken.
+        await db.run("UPDATE media_jobs SET worked_at = ?, updated_at = ? WHERE id = 'mjob_wm_retry'", [at(Date.now() - 601 * 1000), at(Date.now() - 601 * 1000)]);
+        assert.strictEqual(await read(), false, 'the last attempt 601 s ago: not taken, though its owner cancelled it now');
+        // The same for a queued attempt: 601 s since it was put back.
+        await ins('mjob_wm_retry2', now - 5 * min);
+        await queue.fail('mjob_wm_retry2', { message: 'busy', retryInS: 30, token: await take('mjob_wm_retry2') });
+        await db.run("UPDATE media_jobs SET started_at = ?, updated_at = ?, worked_at = ? WHERE id = 'mjob_wm_retry2'", [at(Date.now() - 30 * min), at(Date.now() - 601 * 1000), at(Date.now() - 601 * 1000)]);
         assert.strictEqual(await read(), false, 'no start and no attempt in the 10 min: not taken');
+        // The machine's return cleaning a moot job away (queue.dropMoot) after an attempt put back 10 s ago: still taken.
+        await db.run("INSERT INTO media_jobs (id, app_id, object_id, job_type, status, params, created_at, created_by) VALUES ('mjob_wm_moot', 'live', 'mobj_wm_gone', 'object.remux', 'queued', '{}', ?, 'system:test')", [at(now - 5 * min)]);
+        await queue.fail('mjob_wm_moot', { message: 'busy', retryInS: 30, token: await take('mjob_wm_moot') });
+        await db.run("UPDATE media_jobs SET started_at = ? WHERE id = 'mjob_wm_moot'", [at(Date.now() - 30 * min)]);
+        assert.deepStrictEqual(await queue.dropMoot(['object.remux']), { gone: 1, private: 0 });
+        assert.strictEqual((await queue.get('mjob_wm_moot')).status, 'cancelled');
+        assert.strictEqual(await read(), true, 'an attempt put back 10 s ago and then cleaned away: taken');
+        await db.run("UPDATE media_jobs SET worked_at = ? WHERE id = 'mjob_wm_moot'", [at(Date.now() - 601 * 1000)]);
+        assert.strictEqual(await read(), false, 'cleaned away now, its last attempt 601 s ago: not taken');
         // Recovery putting back a lease nobody renewed is no machine's work.
         await ins('mjob_wm_dead', now - 5 * min);
         await take('mjob_wm_dead');
-        await db.run("UPDATE media_jobs SET started_at = ?, lease_until = ? WHERE id = 'mjob_wm_dead'", [at(Date.now() - 30 * min), at(Date.now() - 60 * 1000)]);
+        await db.run("UPDATE media_jobs SET started_at = ?, worked_at = ?, lease_until = ? WHERE id = 'mjob_wm_dead'", [at(Date.now() - 30 * min), at(Date.now() - 30 * min), at(Date.now() - 60 * 1000)]);
         assert.strictEqual(await queue.recoverInterrupted(), 1);
         assert.strictEqual((await db.get("SELECT status FROM media_jobs WHERE id = 'mjob_wm_dead'")).status, 'queued');
         assert.strictEqual(await read(), false, 'a recovered lease is not a start');
+        // Nor is its owner's cancel of that recovered job afterwards.
+        await queue.cancel('mjob_wm_dead', { by: 'app:live' });
+        assert.strictEqual(await read(), false, 'a recovered lease cancelled by its owner is not a start');
         // The worker stopping a running job its owner cancelled: the machine took it.
         await ins('mjob_wm_cancel', now - 5 * min);
         const tok = await take('mjob_wm_cancel');

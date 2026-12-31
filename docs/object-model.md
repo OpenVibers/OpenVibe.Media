@@ -796,8 +796,10 @@ requeued (or failed when out of attempts). Handlers checkpoint progress and resu
 **Work machine away** (server/jobs/work-machine.js). When a tenant's heavy lane is full (50 queued or running, counted as
 the cap counts them), or a heavy job has been due for 10 minutes while no heavy job holds a live lease and none started
 or finished in that time, the work machine is *away*. A start counts whatever the job's state since (put back for a
-retry, deferred, cancelled, finished), and so do an attempt put back and a running job stopped for its owner; a job
-cancelled before it started and a lease recovery put back do not. Said once: one log line per change (`[Jobs] work machine away
+retry, deferred, cancelled, finished), and so do an attempt put back and a running job stopped for its owner, whatever
+the owner or the return's cleanup did with the job since (`media_jobs.worked_at`, migration 0077: set by each claim and
+by the holder's own succeed, fail, retry, defer and stop, never by an owner's decision); a job cancelled before it
+started and a lease recovery put back do not. Said once: one log line per change (`[Jobs] work machine away
 since …: the heavy job queue is full (live)` or `… no machine has taken a job for 10 min`, then `[Jobs] work machine
 back after N min`), and `/api/ready`'s optional `work_machine` check is degraded with "work machine away since …". The
 system's own queueing asks nothing for a full tenant (the enrichment's ready path and catch-up, the lazy HLS cuts and
@@ -810,7 +812,7 @@ callers are never refused from this state: only the enqueue itself answers 429. 
 startup-tier move for a full tenant either.
 **When it comes back**, the heavy lane takes its backlog by need (queue.js `needOrder`, the worker's heavy claim only):
 first what somebody waits for (an API caller's job, or one queued by a play or a download: `system:timeline-backfill`,
-`system:rendition`, `system:startup-tier`, `system:download`), oldest first; then the public recordings and clips made
+`system:rendition`, `system:startup-tier`, `system:download`), oldest first, a new recording's among them; then the public recordings and clips made
 in the last `MEDIA_ENRICH_NEW_HOURS` (24), newest first, their own work (cut, sizes) before their hover pictures; then
 any other system work; then the hover pictures of other live and new objects; the old backfill (`system:enrich-backfill`)
 last. A recording counts from its start, so a stream longer than the window goes with the other work. At the return the

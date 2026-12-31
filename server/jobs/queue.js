@@ -230,6 +230,10 @@ async function refuseStale(action, id) {
 /** Stale writes refused since boot, by action. */
 function staleStats() { return { ...stale }; }
 
+/** The holder's own write marks the machine's work (worked_at, work-machine.js readJobs); recovery taking an expired
+ *  lease over is nobody's work, and an owner's decision (cancel, approve) never touches it. */
+function worked(fence) { return fence && fence.takeover ? '' : ', worked_at = ov_now()'; }
+
 /** The fence a worker-side call passes: its claim's token (required: undefined is refused as stale). */
 function holder(opts, action, id) {
     if (!opts || !Object.prototype.hasOwnProperty.call(opts, 'token')) throw new Error(`queue.${action}(${id}) needs the claim's { token }`);
@@ -370,10 +374,13 @@ const OPENED_BY = ['system:timeline-backfill', 'system:rendition', 'system:start
  */
 function needOrder(newSince) {
     const fresh = "o.kind IN ('vod', 'clip') AND o.visibility = 'public' AND o.deleted_at IS NULL AND o.created_at >= ?";
-    const rank = `CASE WHEN COALESCE(j.created_by, '') NOT LIKE 'system:%' OR j.created_by IN (${OPENED_BY.map(() => '?').join(', ')}) THEN 0
+    const opened = `COALESCE(j.created_by, '') NOT LIKE 'system:%' OR j.created_by IN (${OPENED_BY.map(() => '?').join(', ')})`;
+    const rank = `CASE WHEN ${opened} THEN 0
         WHEN ${fresh} THEN CASE WHEN j.created_by LIKE 'system:enrich-%' THEN 2 ELSE 1 END
         WHEN j.created_by = 'system:enrich-backfill' THEN 5 WHEN j.created_by LIKE 'system:enrich-%' THEN 4 ELSE 3 END`;
-    return { sql: `${rank}, CASE WHEN ${fresh} THEN o.created_at END DESC NULLS LAST, j.id`, params: [...OPENED_BY, newSince, newSince] };
+    // Newest first only within 1 and 2: what somebody opened (0) goes oldest first, whether its object is new or not.
+    return { sql: `${rank}, CASE WHEN ${opened} THEN NULL WHEN ${fresh} THEN o.created_at END DESC NULLS LAST, j.id`,
+        params: [...OPENED_BY, newSince, ...OPENED_BY, newSince] };
 }
 
 /**
@@ -397,7 +404,7 @@ async function claim(types, { leaseS = 120, id = null, waitedS = 0, byNeed = fal
                 : await db.get(`SELECT id FROM media_jobs WHERE ${dueWhere(types, waitedS)}
                         ORDER BY CASE WHEN created_by = 'system:enrich-backfill' THEN 2 WHEN created_by LIKE 'system:enrich-%' THEN 1 ELSE 0 END, id LIMIT 1`, types);
         if (!next) return;
-        if (!await update(next.id, 'queued', `status = 'running', attempts = attempts + 1, started_at = COALESCE(started_at, ov_now()),
+        if (!await update(next.id, 'queued', `status = 'running', attempts = attempts + 1, started_at = COALESCE(started_at, ov_now()), worked_at = ov_now(),
                                           lease_until = datetime('now', '+${Math.round(leaseS)} seconds'), run_after = NULL, lease_token = ?`, [newLeaseToken()])) return;
         row = await get(next.id);
         await events.recordJob('started', jobEvent(row));
@@ -498,7 +505,7 @@ async function saveCheckpoint(id, checkpoint, alsoInTx = null, opts = null) {
 async function succeed(id, result, opts) {
     const fence = holder(opts, 'succeed', id);
     const row = await commit(id, 'succeeded', async () => await update(id, 'running',
-        "status = 'succeeded', result = ?, error = NULL, error_code = NULL, lease_until = NULL, lease_token = NULL, finished_at = ov_now()",
+        "status = 'succeeded', result = ?, error = NULL, error_code = NULL, lease_until = NULL, lease_token = NULL, finished_at = ov_now()" + worked(fence),
         [JSON.stringify(result ?? null)], fence));
     if (!row && !fence.takeover) await refuseStale('succeed', id);
     return row;
@@ -515,11 +522,11 @@ async function fail(id, { message, code = null, retryInS = null, result = null, 
     let row;
     if (retryInS != null) {
         row = await commit(id, 'retrying', async () => await update(id, 'running',
-            `status = 'queued', error = ?, error_code = ?, lease_until = NULL, lease_token = NULL, run_after = datetime('now', '+${Math.max(0, Math.round(retryInS))} seconds')`,
+            `status = 'queued', error = ?, error_code = ?, lease_until = NULL, lease_token = NULL, run_after = datetime('now', '+${Math.max(0, Math.round(retryInS))} seconds')` + worked(fence),
             [msg, code], fence));
     } else {
         row = await commit(id, 'failed', async () => await update(id, 'running',
-            "status = 'failed', error = ?, error_code = ?, result = COALESCE(?, result), lease_until = NULL, lease_token = NULL, finished_at = ov_now()",
+            "status = 'failed', error = ?, error_code = ?, result = COALESCE(?, result), lease_until = NULL, lease_token = NULL, finished_at = ov_now()" + worked(fence),
             [msg, code, result == null ? null : JSON.stringify(result)], fence));
     }
     if (!row && !fence.takeover) await refuseStale('fail', id);
@@ -530,7 +537,7 @@ async function fail(id, { message, code = null, retryInS = null, result = null, 
 async function defer(id, { retryInS, ...opts }) {
     const fence = holder(opts, 'fail', id);
     const row = await commit(id, 'retrying', async () => await update(id, 'running',
-        `status = 'queued', error = NULL, error_code = NULL, attempts = GREATEST(0, attempts - 1), lease_until = NULL, lease_token = NULL, run_after = datetime('now', '+${Math.max(1, Math.round(retryInS))} seconds')`,
+        `status = 'queued', error = NULL, error_code = NULL, attempts = GREATEST(0, attempts - 1), lease_until = NULL, lease_token = NULL, run_after = datetime('now', '+${Math.max(1, Math.round(retryInS))} seconds')` + worked(fence),
         [], fence));
     if (!row && !fence.takeover) await refuseStale('fail', id);
     return row;
@@ -540,7 +547,7 @@ async function defer(id, { retryInS, ...opts }) {
 async function markCancelled(id, { result = null, ...opts } = {}) {
     const fence = holder(opts, 'cancel', id);
     const row = await commit(id, 'cancelled', async () => await update(id, 'running',
-        "status = 'cancelled', error = 'cancelled by its owner', error_code = 'cancelled', result = COALESCE(?, result), lease_until = NULL, lease_token = NULL, finished_at = ov_now()",
+        "status = 'cancelled', error = 'cancelled by its owner', error_code = 'cancelled', result = COALESCE(?, result), lease_until = NULL, lease_token = NULL, finished_at = ov_now()" + worked(fence),
         [result == null ? null : JSON.stringify(result)], fence));
     if (!row && !fence.takeover) await refuseStale('cancel', id);
     return row;
