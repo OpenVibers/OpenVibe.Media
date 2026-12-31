@@ -2,7 +2,8 @@
 // A master playlist fetch asks the startup tier once per object per 10 minutes, whatever the answer was: a recording
 // whose opening segments are already on R2, and one that would move while the hour's cap is reached, are not looked
 // up again (no parent lookup, no timeline read, no count of the hour's jobs) by the next fetch. A decision that threw
-// (the database failed) is not remembered, and a cut that has just written the timeline decides again.
+// (the database failed) is not remembered, and a cut that has just written the timeline decides again. While the
+// tenant's heavy lane is full (server/jobs/work-machine.js) a fetch queues nothing, so no refusal is logged per fetch.
 const assert = require('assert');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -79,6 +80,17 @@ process.env.MEDIA_HLS_STARTUP_SECONDS = '180';
         assert.strictEqual(reads.count, 2, 'the failed count is not remembered as an answer');
         assert.strictEqual(enqueued, 1);
 
+        // Its tenant's heavy lane is full (work-machine.js said so once): a playlist fetch queues nothing and counts nothing.
+        const full = { id: 'memo-full', app_id: 'live', kind: 'vod', lifecycle_status: 'ready' };
+        await timeline.replace(full.id, 'source', [row(0, 0, 'b2'), row(1, 0, 'b2'), row(2, 200000, 'b2')]);
+        const machine = require('../server/jobs/work-machine');
+        machine._reset({ read: async () => ({ full: ['live'], dueSinceMs: null, taken: true }) });
+        machine.noteFull('live');
+        reads.count = 0;
+        assert.strictEqual(await startup.queueOnce(full), null, 'a full lane: nothing queued');
+        assert.deepStrictEqual([enqueued, reads.count], [1, 0], 'no enqueue to refuse, no count of the hour');
+        machine._reset();
+
         // Asked before its first segment was cut: nothing to move yet, remembered. The cut that writes the timeline
         // (the real publishRendition) then decides again, and queues the move of what it wrote.
         assert.strictEqual(await startup.queueOnce(cut), null, 'no segments yet');
@@ -109,7 +121,7 @@ process.env.MEDIA_HLS_STARTUP_SECONDS = '180';
         db.get = get; db.all = all;
         storage.providerAvailable = native.providerAvailable; storage.providerConfigured = native.providerConfigured;
         queue.enqueue = native.enqueue;
-        await db.run('DELETE FROM media_timeline WHERE object_id IN (?, ?, ?, ?)', [placed.id, capped.id, flaky.id, cut.id]);
+        await db.run('DELETE FROM media_timeline WHERE object_id IN (?, ?, ?, ?, ?)', [placed.id, capped.id, flaky.id, cut.id, 'memo-full']);
         await db.close();
     }
 })().catch((e) => { console.error(e); process.exitCode = 1; });

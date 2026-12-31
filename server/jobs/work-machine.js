@@ -17,6 +17,9 @@
  * not), and the sweeps ask nothing per item: asking(appId) is false for a full tenant, and the worker's enrichment
  * sweeps wait while no machine takes a job. /api/ready lists `work_machine` as degraded: "work machine away since …".
  * API callers are never refused from this state: only the system's own sweeps and lazy queueing read it.
+ * Back: the jobs of a deleted item and the hover pictures of a private recording leave the queue (leaveQueue), and the
+ * heavy lane takes the backlog in need order (queue.js needOrder): what somebody opened, then the newest public
+ * recordings, the old backfill last.
  */
 'use strict';
 
@@ -130,7 +133,9 @@ async function check({ now = clock(), force = false } = {}) {
             state.failed = false;
             let next = decide(merged, { now, graceMs: holdMs() });
             if (next.reason === 'no_taker' && held) next = { reason: null, full: next.full };
+            const wasAway = state.away;
             note(next, now, next.reason === 'no_taker' ? reading.dueSinceMs : now);
+            if (wasAway && !state.away) await leaveQueue();
         } catch (err) {
             state.failed = true;
             console.warn('[Jobs] work machine look:', err.message);
@@ -138,6 +143,17 @@ async function check({ now = clock(), force = false } = {}) {
         return status();
     })();
     try { return await pending; } finally { pending = null; }
+}
+
+/** The machine is back: the backlog's jobs that serve nobody any more leave the queue (queue.js dropMoot), said once.
+ *  Its order is the heavy lane's claim (queue.js needOrder). A failure is logged; the next return tries again. */
+async function leaveQueue() {
+    if (require('../drill').enabled) return;   // a restore drill writes nothing
+    try {
+        const queue = require('./queue');
+        const r = await queue.dropMoot(queue.typesInLane('heavy'));
+        if (r.gone + r.private) console.log(`[Jobs] work machine back: ${r.gone + r.private} job(s) left the queue (${r.gone} of a deleted item, ${r.private} hover pictures of a private recording)`);
+    } catch (err) { console.warn('[Jobs] work machine back: the queue could not be cleaned:', err.message); }
 }
 
 /** An enqueue of this tenant's heavy lane was refused as full (queue.js): away at once, without waiting for a look. */

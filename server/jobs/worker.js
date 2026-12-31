@@ -264,7 +264,7 @@ async function tick() {
                 // A stopped worker claims nothing more (11-18: a tick already under way when stop() ran claimed a job
                 // queued after it, so runNow found it taken; at a deploy's stop it left a job leased until expiry).
                 while (started && inLane(lane.name) < max) {
-                    const row = await queue.claim(lane.types, { leaseS: cfg().leaseS, ...waited });
+                    const row = await queue.claim(lane.types, { leaseS: cfg().leaseS, ...waited, byNeed: lane.name === 'heavy' });
                     if (!row) break;
                     execute(row, lane.name).catch((err) => console.warn(`[Jobs] ${row.id}: ${err.message}`));   // runs in its lane; the loop claims the next
                 }

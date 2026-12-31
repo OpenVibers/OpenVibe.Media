@@ -806,7 +806,19 @@ machine takes a job, and the state is looked at again every 3 minutes while away
 `media_jobs`, so it holds wherever the worker runs). This server's own holds are not "away": while somebody records the
 wait is `MEDIA_JOBS_HEAVY_MAX_WAIT_MIN` longer, and while the host's headroom says defer no-taker is not concluded (the look asks the headroom
 first when this server's worker is on, so a cold cache at boot is no false alarm). API
-callers are never refused from this state: only the enqueue itself answers 429.
+callers are never refused from this state: only the enqueue itself answers 429. A master playlist fetch queues no
+startup-tier move for a full tenant either.
+**When it comes back**, the heavy lane takes its backlog by need (queue.js `needOrder`, the worker's heavy claim only):
+first what somebody waits for (an API caller's job, or one queued by a play or a download: `system:timeline-backfill`,
+`system:rendition`, `system:startup-tier`, `system:download`), oldest first; then the public recordings and clips made
+in the last `MEDIA_ENRICH_NEW_HOURS` (24), newest first, their own work (cut, sizes) before their hover pictures; then
+any other system work; then the hover pictures of other live and new objects; the old backfill (`system:enrich-backfill`)
+last. A recording counts from its start, so a stream longer than the window goes with the other work. At the return the
+system's own queued heavy jobs that serve nobody leave the queue (cancelled, with their `media.job.cancelled` event,
+`decided_by` `system:work-machine`, each checked again in its own transaction): those whose object is deleted or gone,
+and the hover pictures of a recording or clip that is private now. A private recording's cut and sizes stay (its owner
+plays it, and a clip may wait for the cut), and a tenant's own jobs are never touched. One line says it:
+`[Jobs] work machine back: N job(s) left the queue (… of a deleted item, … hover pictures of a private recording)`.
 `node scripts/headroom-load.js` measures that gate offline: the same synthetic jobs with the gate off, then just
 inside and just past each host limit (disk, CPU, event loop, alert), then one B2 offload that fails and its retry,
 each with CPU, event-loop delay and cost per successful job. Its own temporary database, folders and loopback fake

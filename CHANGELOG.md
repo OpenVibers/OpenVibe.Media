@@ -9,8 +9,11 @@
   `/api/ready` lists `work_machine` as degraded with "work machine away since …", the system's own queueing asks nothing
   for a full tenant, the enrichment sweeps wait while no machine takes a job, and it looks again every 3 min. This
   server's own holds (a recording's hour, the host's headroom saying defer, asked before "away" is said) are not
-  "away", and a job a machine started and put back for a retry counts as taken. No setting; nothing needs a
-  quick deploy, and Media restarts only when nobody streams.
+  "away", and a job a machine started and put back for a retry counts as taken. When the machine comes back it takes
+  what somebody opened first, then the newest public recordings (their cut and sizes before their hover pictures), the
+  old backfill last; the system's jobs of a deleted item and the hover pictures of a private recording leave the queue,
+  said in one line. A master playlist fetch no longer logs a refused startup-tier move per fetch while the lane is
+  full. No setting; nothing needs a quick deploy, and Media restarts only when nobody streams.
 
 - **Popular recordings are copied to R2 again (2026-12-30).** Since #935 every copy to R2 sent `x-amz-checksum-sha256`
   on each UploadPart, and R2 answered 501 "Header 'x-amz-checksum-sha256' with value '…' not implemented" (358 times
