@@ -249,6 +249,11 @@ const express = require('express');
         assert.strictEqual((await call('GET', `/v/${o3}`, { as: STRANGER, headers: bytes })).status, 200, 'before the sweep, part 3 plays to anyone');
         await group('stream:4517', [o1, o2, o3]);
         assert.deepStrictEqual(await seen(o3), ['public', 'public'], 'the same grouping sent again does not reach a part already joined');
+        // legacy-first-before-sweep: the part that joined before, put first, does not open the recording object, so the
+        // sweep below still finds it above its recording.
+        await group('stream:4517', [o3, o1, o2]);
+        assert.strictEqual((await model.getObject(oRec)).visibility, 'private', 'a public part that joined before, put first, does not open the recording');
+        assert.deepStrictEqual(await seen(o1), ['private', 'private'], 'and the parts beside it stay private');
         const swept = await partCaps.sweep({ log: { warn() {} } });
         assert.deepStrictEqual(swept, { skipped: false, checked: 2, capped: 2, failed: 0 }, 'only the two parts that joined above their recording');
         assert.deepStrictEqual(await seen(o3), ['private', 'private'], 'the part gets the recording\'s row and share row');
@@ -264,6 +269,8 @@ const express = require('express');
         assert.deepStrictEqual([await seen(o1), await seen(o3)], [['public', 'public'], ['public', 'public']]);
         await partCaps.sweep();
         assert.deepStrictEqual(await seen(o3), ['public', 'public']);
+        await group('stream:4517', [o3, o1, o2]);
+        assert.strictEqual((await model.getObject(oRec)).visibility, 'public', 'the owner\'s Everyone holds across a regroup');
         console.log('✅ a part that joined a private recording before this release is brought down once at boot');
         console.log('recording part joins: all passed');
     } finally {

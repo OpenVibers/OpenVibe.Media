@@ -92,7 +92,8 @@ replay, the transcript merge.
 - A part that joins later (`setParts`, Live's timeline) gets the recording's visibility the same way, so one added
   after Private does not start out public. A part that is already more private keeps its choice. A part that joined
   before this rule and is more visible than its recording's object is brought down to it once at boot
-  (`vod/recording-part-caps.js`; `media_settings` key `recordings.part_caps_swept`).
+  (`vod/recording-part-caps.js`; `media_settings` key `recordings.part_caps_swept`). A regroup never widens the
+  recording's object, whichever part is put first: only the owner opens it, from a part's `PUT /vods/:id` or share sheet.
 
 **When a recording forms.** A part is created with the app's group key (Live: `stream:<id>`; any app may send its own).
 - **The first part** is the recording, with no new row: one id, nothing new to show.

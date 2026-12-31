@@ -320,8 +320,13 @@ async function setParts(appId, key, parts, { title = null, state = null, timelin
                 owner_app: appId, owner_user_id: first.user_id ?? null, mime_type: 'application/vnd.apple.mpegurl', metadata });
             await db.run('INSERT INTO media_recordings (object_id, app_id, group_key, state) VALUES (?, ?, ?, ?)', [id, appId, String(key), state === 'closed' ? 'closed' : 'open']);
         } else {
+            // A regroup never widens who may see the recording: the owner opens it through syncPart (PUT /vods/:id, the
+            // share sheet), which sets every part and the object. A part put first that joined before #1021 may still be
+            // public in a private recording (recording-part-caps.js brings it down); it only ever lowers the object.
             const obj = await model.getObject(id);
-            await model.updateObject(id, { metadata: { ...model.parseJson(obj.metadata, {}), ...metadata }, visibility: first.visibility || obj.visibility });
+            const was = RANK[obj.visibility] != null ? obj.visibility : 'private';
+            const visibility = RANK[first.visibility] != null && RANK[first.visibility] < RANK[was] ? first.visibility : was;
+            await model.updateObject(id, { metadata: { ...model.parseJson(obj.metadata, {}), ...metadata }, visibility });
             await db.run("UPDATE media_recordings SET state = COALESCE(?, state), updated_at = ov_now() WHERE object_id = ?", [state === 'closed' || state === 'open' ? state : null, id]);
         }
         await db.run('DELETE FROM media_recording_parts WHERE recording_object_id = ?', [id]);
