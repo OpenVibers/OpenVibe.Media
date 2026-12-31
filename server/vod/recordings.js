@@ -368,19 +368,31 @@ async function syncPart(vodId, { visibility, title, syncAudience = null } = {}) 
             const others = await db.all(`SELECT p.vod_id, v.visibility, v.is_public FROM media_recording_parts p JOIN vods v ON v.id = p.vod_id
                 WHERE p.recording_object_id = ? AND p.vod_id <> ?`, [p.recording_object_id, Number(vodId)]);
             const hidden = [];
+            const moved = [];
             for (const o of others) {
                 await db.setVodVisibility(o.vod_id, vis);   // the row and its object together
                 if (syncAudience) await syncAudience('vod', o.vod_id, vis);
+                if ((o.visibility || (Number(o.is_public) ? 'public' : 'private')) !== vis) moved.push(o.vod_id);
                 if (vis === 'private' && (o.visibility || (Number(o.is_public) ? 'public' : 'private')) !== 'private') hidden.push(o.vod_id);
             }
             // The clips cut in recording time over it are never more visible than it, as at their cut
             // (recording-clip-caps.js): lowered with the parts, in this transaction. Never raised.
             const hiddenClips = [];
+            const lowered = [];
             const caps = require('./recording-clip-caps');
             const clips = await db.all(`SELECT id FROM clips WHERE recording_object_id = ? AND ${caps.SHOWN} <> 'private' ORDER BY id`, [p.recording_object_id]);
             for (const c of clips) {
                 const done = await caps.capInTx(c.id, { syncAudience });
+                if (done) lowered.push(done.id);
                 if (done && done.to === 'private') hiddenClips.push(done.id);
+            }
+            // The other parts and the lowered clips are in line in Search once this commits (search-documents.js).
+            if (moved.length || lowered.length) {
+                raw.afterCommit(async () => {
+                    const search = require('../public/search-documents');
+                    await search.syncNow('vod', moved);
+                    await search.syncNow('clip', lowered);
+                });
             }
             // Made private: the parts' and clips' pictures get new names (thumbnails/private-pictures.js), once this commits.
             if (hidden.length || hiddenClips.length) {
