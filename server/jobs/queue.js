@@ -230,6 +230,10 @@ async function refuseStale(action, id) {
 /** Stale writes refused since boot, by action. */
 function staleStats() { return { ...stale }; }
 
+/** The holder's own write marks the machine's work (worked_at, work-machine.js readJobs); recovery taking an expired
+ *  lease over is nobody's work, and an owner's decision (cancel, approve) never touches it. */
+function worked(fence) { return fence && fence.takeover ? '' : ', worked_at = ov_now()'; }
+
 /** The fence a worker-side call passes: its claim's token (required: undefined is refused as stale). */
 function holder(opts, action, id) {
     if (!opts || !Object.prototype.hasOwnProperty.call(opts, 'token')) throw new Error(`queue.${action}(${id}) needs the claim's { token }`);
@@ -286,6 +290,8 @@ async function enqueue({ appId, type, objectId = null, params = {}, status = 'qu
             const active = (await db.get(`SELECT COUNT(*) AS n FROM media_jobs WHERE app_id = ? AND status IN ('queued', 'running')
                                           AND job_type IN (${lane.map(() => '?').join(', ')}) AND COALESCE(created_by, '') NOT LIKE 'system:enrich-%'`, [appId, ...lane])).n;
             if (active >= MAX_ACTIVE_PER_TENANT) {
+                // A full heavy lane is said once (work-machine.js), not by every caller per item.
+                if (spec.lane === 'heavy') require('./work-machine').noteFull(appId);
                 throw new JobError('media.job.too_many', `At most ${MAX_ACTIVE_PER_TENANT} ${spec.lane} jobs may be queued or running per tenant`, { status: 429, retryAfterS: 60 });
             }
         }
@@ -349,9 +355,32 @@ async function cancel(id, { by = null, reason = null } = {}) {
 // ── Worker side ──────────────────────────────────────────────
 
 /** The WHERE of a queued, due job of these types (one ? per type) that claim() may take; `waitedS` as claim(). */
-function dueWhere(types, waitedS = 0) {
-    return `status = 'queued' AND job_type IN (${types.map(() => '?').join(', ')})
-                        AND (run_after IS NULL OR run_after <= datetime('now'))${waitedS > 0 ? ` AND COALESCE(decided_at, created_at) <= datetime('now', '-${Math.round(waitedS)} seconds')` : ''}`;
+function dueWhere(types, waitedS = 0, p = '') {
+    return `${p}status = 'queued' AND ${p}job_type IN (${types.map(() => '?').join(', ')})
+                        AND (${p}run_after IS NULL OR ${p}run_after <= datetime('now'))${waitedS > 0 ? ` AND COALESCE(${p}decided_at, ${p}created_at) <= datetime('now', '-${Math.round(waitedS)} seconds')` : ''}`;
+}
+
+// Jobs queued because somebody opened the item (a play or a download of an older video), not by a sweep.
+const OPENED_BY = ['system:timeline-backfill', 'system:rendition', 'system:startup-tier', 'system:download'];
+/**
+ * The heavy lane's order (claim byNeed, worker.js), for the backlog a work machine finds when it comes back:
+ *   0  somebody waits for it: an API caller's job, or one queued by a play or a download (OPENED_BY), oldest first
+ *   1  a public recording or clip made in the last MEDIA_ENRICH_NEW_HOURS: its own work (cut, sizes), newest first
+ *   2  the same recordings' hover pictures (system:enrich-*), newest first
+ *   3  any other system work, oldest first
+ *   4  the hover pictures of other live and new objects, oldest first
+ *   5  the hover pictures of older objects (system:enrich-backfill), oldest first
+ * A recording counts from its start (created_at), so a stream longer than the window goes with the other work (3).
+ */
+function needOrder(newSince) {
+    const fresh = "o.kind IN ('vod', 'clip') AND o.visibility = 'public' AND o.deleted_at IS NULL AND o.created_at >= ?";
+    const opened = `COALESCE(j.created_by, '') NOT LIKE 'system:%' OR j.created_by IN (${OPENED_BY.map(() => '?').join(', ')})`;
+    const rank = `CASE WHEN ${opened} THEN 0
+        WHEN ${fresh} THEN CASE WHEN j.created_by LIKE 'system:enrich-%' THEN 2 ELSE 1 END
+        WHEN j.created_by = 'system:enrich-backfill' THEN 5 WHEN j.created_by LIKE 'system:enrich-%' THEN 4 ELSE 3 END`;
+    // Newest first only within 1 and 2: what somebody opened (0) goes oldest first, whether its object is new or not.
+    return { sql: `${rank}, CASE WHEN ${opened} THEN NULL WHEN ${fresh} THEN o.created_at END DESC NULLS LAST, j.id`,
+        params: [...OPENED_BY, newSince, ...OPENED_BY, newSince] };
 }
 
 /**
@@ -360,24 +389,61 @@ function dueWhere(types, waitedS = 0) {
  * queued at least that long ago (an approved proposal is queued when it was approved, decided_at, not when proposed).
  * An enrichment job (created_by system:enrich-*, enrich-backfill.js: the hover pictures) waits while any other job of
  * these types is due, so a recording's own work goes first even when it was queued later; of those, one of an older
- * object (system:enrich-backfill) waits behind a live or new one.
+ * object (system:enrich-backfill) waits behind a live or new one. `byNeed` (the worker's heavy lane): needOrder instead.
  */
-async function claim(types, { leaseS = 120, id = null, waitedS = 0 } = {}) {
+async function claim(types, { leaseS = 120, id = null, waitedS = 0, byNeed = false } = {}) {
     if (!id && !types.length) return null;
     let row = null;
+    const need = byNeed && !id ? needOrder(new Date(Date.now() - require('../config').jobs.enrichNewHours * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 19)) : null;
     await db.getDb().tx(async () => {
         const next = id
             ? await db.get("SELECT id FROM media_jobs WHERE id = ? AND status = 'queued'", [id])
-            : await db.get(`SELECT id FROM media_jobs WHERE ${dueWhere(types, waitedS)}
+            : need
+                ? await db.get(`SELECT j.id FROM media_jobs j LEFT JOIN media_objects o ON o.id = j.object_id WHERE ${dueWhere(types, waitedS, 'j.')}
+                        ORDER BY ${need.sql} LIMIT 1`, [...types, ...need.params])
+                : await db.get(`SELECT id FROM media_jobs WHERE ${dueWhere(types, waitedS)}
                         ORDER BY CASE WHEN created_by = 'system:enrich-backfill' THEN 2 WHEN created_by LIKE 'system:enrich-%' THEN 1 ELSE 0 END, id LIMIT 1`, types);
         if (!next) return;
-        if (!await update(next.id, 'queued', `status = 'running', attempts = attempts + 1, started_at = COALESCE(started_at, ov_now()),
+        if (!await update(next.id, 'queued', `status = 'running', attempts = attempts + 1, started_at = COALESCE(started_at, ov_now()), worked_at = ov_now(),
                                           lease_until = datetime('now', '+${Math.round(leaseS)} seconds'), run_after = NULL, lease_token = ?`, [newLeaseToken()])) return;
         row = await get(next.id);
         await events.recordJob('started', jobEvent(row));
     });
     if (row) { events.kick(); bus.emit('change', row); }
     return row;
+}
+
+// A queued system job whose object is gone, or (only the hover pictures) whose recording or clip is private now.
+const MOOT_SQL = `(o.id IS NULL OR o.deleted_at IS NOT NULL OR o.lifecycle_status = 'deleted'
+    OR (j.created_by LIKE 'system:enrich-%' AND o.kind IN ('vod', 'clip') AND o.visibility = 'private'))`;
+/**
+ * The work machine is back (work-machine.js): the system's own queued jobs of these types that no longer serve anybody
+ * leave the queue (cancelled, with their event): those whose object is gone (no row, deleted), and the hover pictures
+ * of a recording or clip made private (nobody else sees them; the enrichment queues one job per object, so a recording
+ * made public again gets them by request). A cut or a size of a private recording stays: its owner plays it, and a
+ * clip may wait for that cut. A tenant's own jobs are never touched. Each is checked again in its cancel's transaction.
+ * → { gone, private } (how many left).
+ */
+async function dropMoot(types, { by = 'system:work-machine' } = {}) {
+    const out = { gone: 0, private: 0 };
+    if (!types.length) return out;
+    const rows = await db.all(`SELECT j.id FROM media_jobs j LEFT JOIN media_objects o ON o.id = j.object_id
+        WHERE j.status = 'queued' AND j.object_id IS NOT NULL AND j.job_type IN (${types.map(() => '?').join(', ')})
+          AND j.created_by LIKE 'system:%' AND ${MOOT_SQL} ORDER BY j.id`, types);
+    for (const { id } of rows) {
+        let why = null;
+        const left = await commit(id, 'cancelled', async () => {
+            // Changed while it waited (the object restored or made public again): it stays.
+            const now = await db.get(`SELECT CASE WHEN o.id IS NULL OR o.deleted_at IS NOT NULL OR o.lifecycle_status = 'deleted' THEN 'gone' ELSE 'private' END AS why
+                FROM media_jobs j LEFT JOIN media_objects o ON o.id = j.object_id WHERE j.id = ? AND j.status = 'queued' AND ${MOOT_SQL} FOR UPDATE OF j`, [id]);
+            if (!now) return false;
+            why = now.why;
+            return await update(id, 'queued', `status = 'cancelled', finished_at = ov_now(), decided_by = ?, decided_at = ov_now(),
+                error = ?, error_code = 'cancelled'`, [by, why === 'gone' ? 'its object is gone' : 'its recording is private']);
+        });
+        if (left) out[why]++;
+    }
+    return out;
 }
 
 /**
@@ -439,7 +505,7 @@ async function saveCheckpoint(id, checkpoint, alsoInTx = null, opts = null) {
 async function succeed(id, result, opts) {
     const fence = holder(opts, 'succeed', id);
     const row = await commit(id, 'succeeded', async () => await update(id, 'running',
-        "status = 'succeeded', result = ?, error = NULL, error_code = NULL, lease_until = NULL, lease_token = NULL, finished_at = ov_now()",
+        "status = 'succeeded', result = ?, error = NULL, error_code = NULL, lease_until = NULL, lease_token = NULL, finished_at = ov_now()" + worked(fence),
         [JSON.stringify(result ?? null)], fence));
     if (!row && !fence.takeover) await refuseStale('succeed', id);
     return row;
@@ -456,11 +522,11 @@ async function fail(id, { message, code = null, retryInS = null, result = null, 
     let row;
     if (retryInS != null) {
         row = await commit(id, 'retrying', async () => await update(id, 'running',
-            `status = 'queued', error = ?, error_code = ?, lease_until = NULL, lease_token = NULL, run_after = datetime('now', '+${Math.max(0, Math.round(retryInS))} seconds')`,
+            `status = 'queued', error = ?, error_code = ?, lease_until = NULL, lease_token = NULL, run_after = datetime('now', '+${Math.max(0, Math.round(retryInS))} seconds')` + worked(fence),
             [msg, code], fence));
     } else {
         row = await commit(id, 'failed', async () => await update(id, 'running',
-            "status = 'failed', error = ?, error_code = ?, result = COALESCE(?, result), lease_until = NULL, lease_token = NULL, finished_at = ov_now()",
+            "status = 'failed', error = ?, error_code = ?, result = COALESCE(?, result), lease_until = NULL, lease_token = NULL, finished_at = ov_now()" + worked(fence),
             [msg, code, result == null ? null : JSON.stringify(result)], fence));
     }
     if (!row && !fence.takeover) await refuseStale('fail', id);
@@ -471,7 +537,7 @@ async function fail(id, { message, code = null, retryInS = null, result = null, 
 async function defer(id, { retryInS, ...opts }) {
     const fence = holder(opts, 'fail', id);
     const row = await commit(id, 'retrying', async () => await update(id, 'running',
-        `status = 'queued', error = NULL, error_code = NULL, attempts = GREATEST(0, attempts - 1), lease_until = NULL, lease_token = NULL, run_after = datetime('now', '+${Math.max(1, Math.round(retryInS))} seconds')`,
+        `status = 'queued', error = NULL, error_code = NULL, attempts = GREATEST(0, attempts - 1), lease_until = NULL, lease_token = NULL, run_after = datetime('now', '+${Math.max(1, Math.round(retryInS))} seconds')` + worked(fence),
         [], fence));
     if (!row && !fence.takeover) await refuseStale('fail', id);
     return row;
@@ -481,7 +547,7 @@ async function defer(id, { retryInS, ...opts }) {
 async function markCancelled(id, { result = null, ...opts } = {}) {
     const fence = holder(opts, 'cancel', id);
     const row = await commit(id, 'cancelled', async () => await update(id, 'running',
-        "status = 'cancelled', error = 'cancelled by its owner', error_code = 'cancelled', result = COALESCE(?, result), lease_until = NULL, lease_token = NULL, finished_at = ov_now()",
+        "status = 'cancelled', error = 'cancelled by its owner', error_code = 'cancelled', result = COALESCE(?, result), lease_until = NULL, lease_token = NULL, finished_at = ov_now()" + worked(fence),
         [result == null ? null : JSON.stringify(result)], fence));
     if (!row && !fence.takeover) await refuseStale('cancel', id);
     return row;
@@ -574,5 +640,5 @@ module.exports = {
     register, typeSpec, typeNames, typesInLane, requestHash, parseJson, canonical,
     get, getForApp, jobPublic, jobEvent, list, counts,
     enqueue, approve, cancel, withdraw,
-    claim, dueIds, renew, saveCheckpoint, succeed, fail, defer, markCancelled, recoverInterrupted, waitFor, prune, staleStats,
+    claim, dueIds, dropMoot, renew, saveCheckpoint, succeed, fail, defer, markCancelled, recoverInterrupted, waitFor, prune, staleStats,
 };

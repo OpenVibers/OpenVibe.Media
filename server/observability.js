@@ -265,6 +265,9 @@ function createMediaReadiness({ release, db: supplied, config, auth, recorder, e
             return { ok, ...(ok ? {} : { error: 'Timeline cache over budget or disk below free-space floor' }), detail: s };
         } });
     }
+    // Whether a work machine takes the heavy jobs (jobs/work-machine.js): degraded "work machine away since …". Not in a
+    // drill: it runs no job.
+    if (!drill) checks.push({ name: 'work_machine', required: false, description: 'a machine takes the heavy jobs (lower sizes, HLS, hover pictures)', check: () => require('./jobs/work-machine').readyCheck() });
     checks.push({ name: 'network_jwks', required: false, description: 'user sign-in and service tokens (app keys work without it)', check: () => auth.jwksLoaded() || 'Network public key not loaded yet' });
     for (const name of require('./vod/vod-storage').REMOTE_PROVIDERS) {
         if (drill) continue;

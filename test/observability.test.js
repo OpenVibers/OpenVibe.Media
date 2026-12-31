@@ -82,7 +82,7 @@ const { spawn } = require('child_process');
         assert.strictEqual(body.uploads_in_progress, 1, 'an upload whose bytes are moving is a protected session');
         uploadSessions.end('obj-ready');
         const names = Object.keys(body.checks).sort();
-        assert.deepStrictEqual(names, ['db', 'events_outbox', 'network_jwks', 'object_copies', 'remote_b2', 'remote_r2', 'storage_clips', 'storage_files', 'storage_objects', 'storage_pastes', 'storage_thumbnails', 'storage_vods', 'timeline_cache', 'valkey']);
+        assert.deepStrictEqual(names, ['db', 'events_outbox', 'network_jwks', 'object_copies', 'remote_b2', 'remote_r2', 'storage_clips', 'storage_files', 'storage_objects', 'storage_pastes', 'storage_thumbnails', 'storage_vods', 'timeline_cache', 'valkey', 'work_machine']);
         // r2 is not configured: listed as skipped with the reason, never a pretend pass (WS-Q task 7), and an optional
         // skip leaves the verified service ready.
         assert.deepStrictEqual([body.checks.remote_r2.status, body.checks.remote_r2.reason], ['skipped', 'not configured']);

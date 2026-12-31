@@ -30,7 +30,8 @@
  * report (storage.orphans.scan, report only) runs every MEDIA_ORPHAN_SCAN_DAYS under queue.SYSTEM_APP;
  * storage.move.cleanup (alerts on placement moves that failed three times) every MEDIA_MOVE_CLEANUP_MINUTES.
  * Stored VODs with no usable picture get a thumbnail.regenerate a few at a time every
- * MEDIA_THUMBNAIL_BACKFILL_MIN (server/jobs/thumbnail.js sweepMissing; 0 = never).
+ * MEDIA_THUMBNAIL_BACKFILL_MIN (server/jobs/thumbnail.js sweepMissing; 0 = never). Each tick may look whether a work
+ * machine takes the heavy jobs (work-machine.js: every minute, every 3 min while away); the enrichment sweeps wait while none does.
  */
 'use strict';
 
@@ -182,6 +183,8 @@ async function scheduleInvariantScans(nowMs = Date.now()) {
  *  catch-up (sweepReady): a new video whose queueing found its room full or failed is queued once room opens, not
  *  left without hover pictures. Both run from the first tick after boot. A failure is logged and tried next time. */
 async function enrichSweeps(now = Date.now()) {
+    // While no machine takes heavy jobs they ask nothing: the work machine's look (work-machine.js) says when it is back.
+    if (require('./work-machine').noTaker()) return;
     const enrich = require('./enrich-backfill');
     const enrichMs = cfg().enrichBackfillMin * 60 * 1000;
     if (enrichMs > 0 && now - lastEnrichBackfillAt > enrichMs) {
@@ -233,6 +236,7 @@ async function tick() {
                 try { await loopWatch.during('preview backfill', () => require('./preview').sweepMissing({ now, limit: cfg().previewBackfillBatch })); }
                 catch (err) { console.warn('[Jobs] preview backfill:', err.message); }
             }
+            try { await require('./work-machine').check({ now }); } catch (err) { console.warn('[Jobs] work machine look:', err.message); }
             await enrichSweeps(now);
             if (now - lastSweepAt > 3600 * 1000) {
                 lastSweepAt = now;
@@ -260,7 +264,7 @@ async function tick() {
                 // A stopped worker claims nothing more (11-18: a tick already under way when stop() ran claimed a job
                 // queued after it, so runNow found it taken; at a deploy's stop it left a job leased until expiry).
                 while (started && inLane(lane.name) < max) {
-                    const row = await queue.claim(lane.types, { leaseS: cfg().leaseS, ...waited });
+                    const row = await queue.claim(lane.types, { leaseS: cfg().leaseS, ...waited, byNeed: lane.name === 'heavy' });
                     if (!row) break;
                     execute(row, lane.name).catch((err) => console.warn(`[Jobs] ${row.id}: ${err.message}`));   // runs in its lane; the loop claims the next
                 }

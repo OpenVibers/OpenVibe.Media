@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **A work machine that is away is said once (2026-12-30).** On 12-30 the machine that takes Media's heavy jobs was off
+  the network from 13:11; fifty jobs filled the heavy lane and every sweep and every new recording asked again, once per
+  item. Media now notices it from `media_jobs`: a tenant's heavy lane is full, or a heavy job has been due for 10 min
+  and no machine took one. One log line per change (`[Jobs] work machine away since …`, `… back after N min`),
+  `/api/ready` lists `work_machine` as degraded with "work machine away since …", the system's own queueing asks nothing
+  for a full tenant, the enrichment sweeps wait while no machine takes a job, and it looks again every 3 min. This
+  server's own holds (a recording's hour, the host's headroom saying defer, asked before "away" is said) are not
+  "away", and a job a machine started and put back for a retry counts as taken, also once its owner cancels it
+  (migration 0077 adds `media_jobs.worked_at`, written only by the machine's own claims and results). When the machine comes back it takes
+  what somebody opened first (oldest first), then the newest public recordings (their cut and sizes before their hover pictures), the
+  old backfill last; the system's jobs of a deleted item and the hover pictures of a private recording leave the queue,
+  said in one line. A master playlist fetch no longer logs a refused startup-tier move per fetch while the lane is
+  full. No setting; one expand migration; nothing needs a quick deploy, and Media restarts only when nobody streams.
+
 - **Popular recordings are copied to R2 again (2026-12-30).** Since #935 every copy to R2 sent `x-amz-checksum-sha256`
   on each UploadPart, and R2 answered 501 "Header 'x-amz-checksum-sha256' with value '…' not implemented" (358 times
   on 12-28, 0 promoted). R2 lists SHA-256 as a composite checksum only, and UploadPart's only checksum header is

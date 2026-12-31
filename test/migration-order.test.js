@@ -12,14 +12,14 @@ const { createDb } = require('openvibe-sdk/db');
 
 const ROOT = path.join(__dirname, '..');
 const MIGRATIONS = path.join(ROOT, 'migrations');
-// The migration this release adds (the vod row's "bytes being replaced" mark the health repair sets).
-const ADDED = /_vod_bytes_replacing\.sql$/;
+// The migration this release adds (media_jobs.worked_at: when a machine last did a job's work, work-machine.js).
+const ADDED = /_media_jobs_worked_at\.sql$/;
 const quiet = { log() {}, info() {}, warn() {}, error() {}, debug() {} };
 
 (async () => {
     const files = fs.readdirSync(MIGRATIONS).filter((f) => f.endsWith('.sql')).sort();
     const added = files.filter((f) => ADDED.test(f));
-    assert.strictEqual(added.length, 1, `one migration adds vods.bytes_replacing_since (found ${added.join(', ') || 'none'})`);
+    assert.strictEqual(added.length, 1, `one migration adds media_jobs.worked_at (found ${added.join(', ') || 'none'})`);
 
     const ids = files.map((f) => (/^(\d{4,})_/.exec(f) || [])[1]).filter(Boolean);
     assert.deepStrictEqual(ids.filter((id, i) => ids.indexOf(id) !== i), [], 'no two migrations share a number');
@@ -31,6 +31,13 @@ const quiet = { log() {}, info() {}, warn() {}, error() {}, debug() {} };
     try {
         await db.migrate({ dir: before, log: quiet });
         const newest = (await db.many('SELECT max(id) AS id FROM ov_migrations'))[0].id;
+        // Jobs the running release left (born before the column): one a machine put back after an attempt, one recovery
+        // put back from a dead lease, one finished. Only the first carries a machine's work in updated_at.
+        const job = (id, status, startedAt, updatedAt, code) => db.many(`INSERT INTO media_jobs (id, app_id, job_type, status, params, started_at, updated_at, error_code)
+            VALUES ($1, 'live', 'object.remux', $2, '{}', $3, $4, $5) RETURNING id`, [id, status, startedAt, updatedAt, code]);
+        await job('mjob_retried', 'queued', '2026-12-30 13:00:00', '2026-12-30 13:20:00', 'busy');
+        await job('mjob_recovered', 'queued', '2026-12-30 13:00:00', '2026-12-30 13:20:00', 'interrupted');
+        await job('mjob_done', 'succeeded', '2026-12-30 13:00:00', '2026-12-30 13:20:00', null);
 
         // The deploy: this checkout's migrations on that database.
         const out = await db.migrate({ dir: MIGRATIONS, log: quiet });
@@ -38,8 +45,11 @@ const quiet = { log() {}, info() {}, warn() {}, error() {}, debug() {} };
             `the deploy applies only ${added[0]}`);
         assert.ok(added[0].slice(0, 4) > newest, `${added[0]} is numbered after main's newest migration ${newest}`);
         const col = await db.many(`SELECT 1 FROM information_schema.columns
-            WHERE table_schema = current_schema() AND table_name = 'vods' AND column_name = 'bytes_replacing_since'`);
-        assert.strictEqual(col.length, 1, 'vods.bytes_replacing_since exists after the deploy');
+            WHERE table_schema = current_schema() AND table_name = 'media_jobs' AND column_name = 'worked_at'`);
+        assert.strictEqual(col.length, 1, 'media_jobs.worked_at exists after the deploy');
+        const worked = await db.many('SELECT id, worked_at FROM media_jobs ORDER BY id');
+        assert.deepStrictEqual(worked.map((r) => [r.id, r.worked_at]), [['mjob_done', null], ['mjob_recovered', null], ['mjob_retried', '2026-12-30 13:20:00']],
+            'an attempt put back before the deploy keeps its time; a recovered lease and a finished job get none');
         console.log(`migration order: a database at ${newest} migrates onto ${added[0]}`);
     } finally {
         await db.close().catch(() => {});

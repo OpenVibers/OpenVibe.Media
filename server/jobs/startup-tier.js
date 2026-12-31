@@ -98,6 +98,8 @@ async function decide(obj, now) {
     if (![...groups.values()].some(({row,provider}) => row.durable_provider !== provider || row.durability !== 'durable')) return null;
     const hash = crypto.createHash('sha256').update(String(config.hls.startupSeconds));
     for (const [key, {row,provider}] of groups) hash.update(`${key}:${row.sha256}:${provider}\n`);
+    // Its tenant's heavy lane is full (work-machine.js says so once): no enqueue, and no refusal logged per playlist fetch.
+    if (!require('./work-machine').asking(obj.app_id)) return null;
     const recentJobs = await db.get("SELECT COUNT(*) AS n FROM media_jobs WHERE job_type = 'object.startup-tier' AND created_at >= ov_now_iso('-1 hour')");
     while (queuedAt.length && queuedAt[0] <= now - 3600000) queuedAt.shift();
     if (Math.max(Number(recentJobs.n),queuedAt.length) + pending >= config.hls.backfillPerHour) return null;

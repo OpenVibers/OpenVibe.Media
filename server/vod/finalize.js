@@ -530,13 +530,14 @@ async function _doFinalize(vodId, opts) {
     try {
         if (ready && ready.object_id) await require('../objects/timeline-queue').queueCmaf(vod.app_id, ready.object_id);
     } catch (err) {
-        console.warn(`[VOD] Timeline queue failed for vod ${vodId}:`, err.message);
+        // A full heavy lane is said once (jobs/work-machine.js), not per recording.
+        if (!require('../jobs/queue').isFull(err)) console.warn(`[VOD] Timeline queue failed for vod ${vodId}:`, err.message);
     }
     // Its enrichment (the seek sprite) is queued now, not on the timed run (MEDIA_ENRICH_ON_READY; never fails the finalize).
     try {
         if (ready && ready.object_id) await require('../jobs/enrich-backfill').queueReady(ready.object_id);
     } catch (err) {
-        console.warn(`[VOD] Enrichment queue failed for vod ${vodId}:`, err.message);
+        if (!require('../jobs/queue').isFull(err)) console.warn(`[VOD] Enrichment queue failed for vod ${vodId}:`, err.message);
     }
     // The recording is finished (and, when it is public and not a sandbox's, indexable): tell the
     // engines about its watch page and the sitemap (server/indexnow-notify.js).

@@ -793,6 +793,34 @@ recording runs unless `MEDIA_JOBS_HEAVY_WHILE_RECORDING=1`, but a job that has w
 (`MEDIA_JOBS_FINALIZE_CONCURRENCY`, 1; runs while recording, as the recorder's own finalize does). A running job holds a lease
 (`MEDIA_JOBS_LEASE_S`) renewed by a heartbeat; at start, jobs the previous process left `running` are
 requeued (or failed when out of attempts). Handlers checkpoint progress and resume from it.
+**Work machine away** (server/jobs/work-machine.js). When a tenant's heavy lane is full (50 queued or running, counted as
+the cap counts them), or a heavy job has been due for 10 minutes while no heavy job holds a live lease and none started
+or finished in that time, the work machine is *away*. A start counts whatever the job's state since (put back for a
+retry, deferred, cancelled, finished), and so do an attempt put back and a running job stopped for its owner, whatever
+the owner or the return's cleanup did with the job since (`media_jobs.worked_at`, migration 0077: set by each claim and
+by the holder's own succeed, fail, retry, defer and stop, never by an owner's decision); a job cancelled before it
+started and a lease recovery put back do not. Said once: one log line per change (`[Jobs] work machine away
+since …: the heavy job queue is full (live)` or `… no machine has taken a job for 10 min`, then `[Jobs] work machine
+back after N min`), and `/api/ready`'s optional `work_machine` check is degraded with "work machine away since …". The
+system's own queueing asks nothing for a full tenant (the enrichment's ready path and catch-up, the lazy HLS cuts and
+renditions; a recording's or clip's refused queueing is no longer logged per item), the enrichment sweeps wait while no
+machine takes a job, and the state is looked at again every 3 minutes while away (every minute otherwise; read from
+`media_jobs`, so it holds wherever the worker runs). This server's own holds are not "away": while somebody records the
+wait is `MEDIA_JOBS_HEAVY_MAX_WAIT_MIN` longer, and while the host's headroom says defer no-taker is not concluded (the look asks the headroom
+first when this server's worker is on, so a cold cache at boot is no false alarm). API
+callers are never refused from this state: only the enqueue itself answers 429. A master playlist fetch queues no
+startup-tier move for a full tenant either.
+**When it comes back**, the heavy lane takes its backlog by need (queue.js `needOrder`, the worker's heavy claim only):
+first what somebody waits for (an API caller's job, or one queued by a play or a download: `system:timeline-backfill`,
+`system:rendition`, `system:startup-tier`, `system:download`), oldest first, a new recording's among them; then the public recordings and clips made
+in the last `MEDIA_ENRICH_NEW_HOURS` (24), newest first, their own work (cut, sizes) before their hover pictures; then
+any other system work; then the hover pictures of other live and new objects; the old backfill (`system:enrich-backfill`)
+last. A recording counts from its start, so a stream longer than the window goes with the other work. At the return the
+system's own queued heavy jobs that serve nobody leave the queue (cancelled, with their `media.job.cancelled` event,
+`decided_by` `system:work-machine`, each checked again in its own transaction): those whose object is deleted or gone,
+and the hover pictures of a recording or clip that is private now. A private recording's cut and sizes stay (its owner
+plays it, and a clip may wait for the cut), and a tenant's own jobs are never touched. One line says it:
+`[Jobs] work machine back: N job(s) left the queue (… of a deleted item, … hover pictures of a private recording)`.
 `node scripts/headroom-load.js` measures that gate offline: the same synthetic jobs with the gate off, then just
 inside and just past each host limit (disk, CPU, event loop, alert), then one B2 offload that fails and its retry,
 each with CPU, event-loop delay and cost per successful job. Its own temporary database, folders and loopback fake
