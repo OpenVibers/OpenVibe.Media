@@ -185,13 +185,16 @@ function jobEvent(row) {
  */
 async function commit(id, transition, change) {
     let row = null;
+    let said = null;
     await db.getDb().tx(async () => {
         if (!await change()) return;
         row = await get(id);
-        if (transition) await events.recordJob(transition, jobEvent(row));
+        // A function: the transition the change chose under its lock (requeueOrCancel).
+        said = typeof transition === 'function' ? transition() : transition;
+        if (said) await events.recordJob(said, jobEvent(row));
     });
     if (row) {
-        if (transition) events.kick();
+        if (said) events.kick();
         bus.emit('change', row);
         if (FINISHED.includes(row.status)) bus.emit(`finished:${row.id}`, row);
     }
@@ -341,7 +344,10 @@ async function cancel(id, { by = null, reason = null } = {}) {
     if (!row) return null;
     if (FINISHED.includes(row.status)) return { job: row, finished: true };
     if (row.status === 'running') {
-        await db.run('UPDATE media_jobs SET cancel_requested = 1, decided_by = COALESCE(decided_by, ?), updated_at = ov_now() WHERE id = ?', [by, id]);
+        // Only while it still runs: a holder that sent it back to the queue meanwhile (a retry, a stand-in's put-back)
+        // left a queued job, and a flag on that would cancel nothing; it is cancelled from its new state instead.
+        const asked = (await db.run("UPDATE media_jobs SET cancel_requested = 1, decided_by = COALESCE(decided_by, ?), updated_at = ov_now() WHERE id = ? AND status = 'running'", [by, id])).changes > 0;
+        if (!asked) return await cancel(id, { by, reason });
         try { require('./worker').abort(id); } catch { /* the heartbeat sees the flag */ }
         return { job: await get(id), pending: true };
     }
@@ -390,14 +396,19 @@ function needOrder(newSince) {
  * An enrichment job (created_by system:enrich-*, enrich-backfill.js: the hover pictures) waits while any other job of
  * these types is due, so a recording's own work goes first even when it was queued later; of those, one of an older
  * object (system:enrich-backfill) waits behind a live or new one. `byNeed` (the worker's heavy lane): needOrder instead.
+ * `by`: written as decided_by (stand-in.js: system:stand-in), so the work machine's look does not take it for a machine;
+ * any other claim clears that mark (a stand-in's run a restart interrupted is the machine's then). `fresh` (with `id`,
+ * stand-in.js): only a job never started, not cancelled and due, checked under the row's lock in the claim's own
+ * transaction, so one a machine started and put back for a retry after the caller read the queue stays the machine's.
  */
-async function claim(types, { leaseS = 120, id = null, waitedS = 0, byNeed = false } = {}) {
+async function claim(types, { leaseS = 120, id = null, waitedS = 0, byNeed = false, by = null, fresh = false } = {}) {
     if (!id && !types.length) return null;
     let row = null;
     const need = byNeed && !id ? needOrder(new Date(Date.now() - require('../config').jobs.enrichNewHours * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 19)) : null;
     await db.getDb().tx(async () => {
         const next = id
-            ? await db.get("SELECT id FROM media_jobs WHERE id = ? AND status = 'queued'", [id])
+            ? await db.get(`SELECT id FROM media_jobs WHERE id = ? AND status = 'queued'${fresh
+                ? " AND started_at IS NULL AND cancel_requested = 0 AND (run_after IS NULL OR run_after <= datetime('now')) FOR UPDATE" : ''}`, [id])
             : need
                 ? await db.get(`SELECT j.id FROM media_jobs j LEFT JOIN media_objects o ON o.id = j.object_id WHERE ${dueWhere(types, waitedS, 'j.')}
                         ORDER BY ${need.sql} LIMIT 1`, [...types, ...need.params])
@@ -405,7 +416,8 @@ async function claim(types, { leaseS = 120, id = null, waitedS = 0, byNeed = fal
                         ORDER BY CASE WHEN created_by = 'system:enrich-backfill' THEN 2 WHEN created_by LIKE 'system:enrich-%' THEN 1 ELSE 0 END, id LIMIT 1`, types);
         if (!next) return;
         if (!await update(next.id, 'queued', `status = 'running', attempts = attempts + 1, started_at = COALESCE(started_at, ov_now()), worked_at = ov_now(),
-                                          lease_until = datetime('now', '+${Math.round(leaseS)} seconds'), run_after = NULL, lease_token = ?`, [newLeaseToken()])) return;
+                                          lease_until = datetime('now', '+${Math.round(leaseS)} seconds'), run_after = NULL, lease_token = ?${by ? ', decided_by = ?' : ", decided_by = NULLIF(decided_by, 'system:stand-in')"}`,
+        by ? [newLeaseToken(), String(by)] : [newLeaseToken()])) return;
         row = await get(next.id);
         await events.recordJob('started', jobEvent(row));
     });
@@ -521,9 +533,9 @@ async function fail(id, { message, code = null, retryInS = null, result = null, 
     const msg = String(message || 'failed').slice(0, 1000);
     let row;
     if (retryInS != null) {
-        row = await commit(id, 'retrying', async () => await update(id, 'running',
+        row = await requeueOrCancel(id, fence,
             `status = 'queued', error = ?, error_code = ?, lease_until = NULL, lease_token = NULL, run_after = datetime('now', '+${Math.max(0, Math.round(retryInS))} seconds')` + worked(fence),
-            [msg, code], fence));
+            [msg, code]);
     } else {
         row = await commit(id, 'failed', async () => await update(id, 'running',
             "status = 'failed', error = ?, error_code = ?, result = COALESCE(?, result), lease_until = NULL, lease_token = NULL, finished_at = ov_now()" + worked(fence),
@@ -536,18 +548,53 @@ async function fail(id, { message, code = null, retryInS = null, result = null, 
 /** Budget waiting is not a failed attempt. Keep the checkpoint, refund only this claim's attempt and lease-fence it. */
 async function defer(id, { retryInS, ...opts }) {
     const fence = holder(opts, 'fail', id);
-    const row = await commit(id, 'retrying', async () => await update(id, 'running',
+    const row = await requeueOrCancel(id, fence,
         `status = 'queued', error = NULL, error_code = NULL, attempts = GREATEST(0, attempts - 1), lease_until = NULL, lease_token = NULL, run_after = datetime('now', '+${Math.max(1, Math.round(retryInS))} seconds')` + worked(fence),
-        [], fence));
+        []);
     if (!row && !fence.takeover) await refuseStale('fail', id);
     return row;
+}
+
+/** A job this server's stand-in took (stand-in.js, claimed `by` it) back to exactly what it was before: queued, due,
+ *  never started, no checkpoint, the attempt not counted, so the machine starts it afresh and no half work is kept.
+ *  `keepCheckpoint`: a checkpoint that names objects already adopted (sprite sheets) stays, so the next run reuses
+ *  them instead of leaving them behind as objects of nobody's sprite. */
+async function putBack(id, { keepCheckpoint = false, cancelResult = null, ...opts } = {}) {
+    const fence = holder(opts, 'fail', id);
+    const row = await requeueOrCancel(id, fence,
+        `status = 'queued', error = NULL, error_code = NULL, attempts = GREATEST(0, attempts - 1), lease_until = NULL, lease_token = NULL,
+        run_after = NULL, started_at = NULL, worked_at = NULL, decided_by = NULL, decided_at = NULL${keepCheckpoint ? '' : ', checkpoint = NULL'}`, [], { cancelResult });
+    if (!row && !fence.takeover) await refuseStale('fail', id);
+    return row;
+}
+
+const CANCELLED_SETS = "status = 'cancelled', error = 'cancelled by its owner', error_code = 'cancelled', result = COALESCE(?, result), lease_until = NULL, lease_token = NULL, finished_at = ov_now()";
+
+/**
+ * A holder sends its running job back to the queue (fail's retry, defer, putBack): under the row's lock, fenced on the
+ * claim's token, it reads whether its owner asked to cancel it, and if so the job ends cancelled (media.job.cancelled)
+ * instead of queued (media.job.retrying). A cancel between the holder's last read and this write is never queued again;
+ * cancel() asks a running job only while it still runs, so the two cannot pass each other. → the row, or null (stale).
+ */
+async function requeueOrCancel(id, fence, requeueSets, params, { cancelResult = null } = {}) {
+    let transition = null;
+    return await commit(id, () => transition, async () => {
+        const now = await db.get(`SELECT cancel_requested FROM media_jobs WHERE id = ? AND status = 'running' AND lease_token IS NOT DISTINCT FROM ?${fence.expired
+            ? " AND (lease_until IS NULL OR lease_until < datetime('now'))" : ''} FOR UPDATE`, [id, fence.token == null ? null : String(fence.token)]);
+        if (!now) return false;
+        if (Number(now.cancel_requested)) {
+            transition = 'cancelled';
+            return await update(id, 'running', CANCELLED_SETS + worked(fence), [cancelResult == null ? null : JSON.stringify(cancelResult)], fence);
+        }
+        transition = 'retrying';
+        return await update(id, 'running', requeueSets, params, fence);
+    });
 }
 
 /** A running job that stopped because its owner cancelled it. { token } as for fail(). */
 async function markCancelled(id, { result = null, ...opts } = {}) {
     const fence = holder(opts, 'cancel', id);
-    const row = await commit(id, 'cancelled', async () => await update(id, 'running',
-        "status = 'cancelled', error = 'cancelled by its owner', error_code = 'cancelled', result = COALESCE(?, result), lease_until = NULL, lease_token = NULL, finished_at = ov_now()" + worked(fence),
+    const row = await commit(id, 'cancelled', async () => await update(id, 'running', CANCELLED_SETS + worked(fence),
         [result == null ? null : JSON.stringify(result)], fence));
     if (!row && !fence.takeover) await refuseStale('cancel', id);
     return row;
@@ -640,5 +687,5 @@ module.exports = {
     register, typeSpec, typeNames, typesInLane, requestHash, parseJson, canonical,
     get, getForApp, jobPublic, jobEvent, list, counts,
     enqueue, approve, cancel, withdraw,
-    claim, dueIds, dropMoot, renew, saveCheckpoint, succeed, fail, defer, markCancelled, recoverInterrupted, waitFor, prune, staleStats,
+    claim, dueIds, dropMoot, putBack, renew, saveCheckpoint, succeed, fail, defer, markCancelled, recoverInterrupted, waitFor, prune, staleStats,
 };

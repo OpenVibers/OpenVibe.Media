@@ -821,6 +821,37 @@ system's own queued heavy jobs that serve nobody leave the queue (cancelled, wit
 and the hover pictures of a recording or clip that is private now. A private recording's cut and sizes stay (its owner
 plays it, and a clip may wait for the cut), and a tenant's own jobs are never touched. One line says it:
 `[Jobs] work machine back: N job(s) left the queue (… of a deleted item, … hover pictures of a private recording)`.
+**Meanwhile, here** (server/jobs/stand-in.js, `MEDIA_STAND_IN_PICTURES`, on). The poster needs no machine (finalize makes
+it on this server). While the last look found no machine taking a job (also when a full lane is the reason said) and the
+host's headroom answers `run` (no answer, `MEDIA_HEADROOM_CMD` empty: nothing is made here), this server's worker takes
+the queued hover pictures (`object.sprite` of `system:enrich-live` / `system:enrich-new`) of a ready public or unlisted
+recording that ended in the last `MEDIA_ENRICH_NEW_HOURS`, with its file on this disk (the bytes, checked at the pick
+and again at the run: nothing is read remotely here, and a stale local row is left to the machine) and a known length up to
+`MEDIA_STAND_IN_MAX_HOURS` (8), never started, newest first; not a clip, an upload, a cut, a lower size or the old
+backfill. One at a time, claimed with `decided_by` `system:stand-in` (never counted as a machine by the look, and a job
+it holds still counts as waiting for one, so its own claim never reads as the machine's return), only while the job is
+still never started, uncancelled and due under the claim's row lock (one a machine started meanwhile stays the machine's); each
+ffmpeg is `ionice -c 3 nice -n 19`, on one thread, and decodes the key frame only (`-skip_frame nokey`); before each
+run it waits until its ffmpeg time is at most `MEDIA_STAND_IN_CPU_SHARE` (0.25) of the time since the job began, and
+it rests after the job until the same holds (one thread uses at most its run time of one core). Every 5 s it asks
+the headroom again and whether a machine took a heavy job: on defer or a machine it stops at once, and the job is put
+back exactly as it was (queued, never started, no checkpoint, no attempt counted) with its work directory removed;
+only the last seconds, while the sheets are adopted, run to their end (stopped then by the service's stop, a lost
+lease or a cancel, the checkpoint naming the sheets already adopted stays, and the next run reuses them). Each look
+also checks the recording again: made private, deleted or taken back, it stops and goes back the same way (the
+machine's return drops it). The type's own deadline holds as in the worker (3 h for `object.sprite`): a run that hangs
+ends and is left to the machine. An owner's cancel is a cancel even when it comes while the run fails or stops: the
+put-back reads it under the job's row lock and ends the job cancelled (so do the worker's retry and defer), and a cancel
+of a running job asks only while it still runs. The service's stop also ends a look under way: it takes nothing, and a
+claim it already made goes back before anything starts, keeping any checkpoint the job already had (sheets an earlier stop left adopted). Pick
+reads the queue in pages, so newer too-long or unknown-length recordings never hide an older one it may take.
+`MEDIA_STAND_IN_MAX_HOURS=0` makes nothing here. A job made here succeeds (`result.made_here`),
+so the machine never makes it again; one that fails here is put back the same way and left to the machine.
+What it costs, measured (ffmpeg 6.1, one thread): a key-frame seek on a 1080p 3.2 Mbit/s recording is 0.12 CPU-s
+(0.33 for an exact seek); a recording's index is read and parsed at every seek, 3.9 MB and about 0.05 CPU-s per hour
+of recording. The 28.7 GB recording of a 20-hour stream (240 pictures) would cost about 280 CPU-s and 19 GB read
+(the 77 MB index 240 times, mostly from the page cache), at least 19 min at a quarter core; it waits for the
+machine. An 8-hour one: about 130 CPU-s and 8 GB read; a 1-hour one about 40 CPU-s and 1.6 GB.
 `node scripts/headroom-load.js` measures that gate offline: the same synthetic jobs with the gate off, then just
 inside and just past each host limit (disk, CPU, event loop, alert), then one B2 offload that fails and its retry,
 each with CPU, event-loop delay and cost per successful job. Its own temporary database, folders and loopback fake
@@ -1136,6 +1167,7 @@ deleted object's R2 copy stays (so its purge waits) until the gate is on again.
 | `MEDIA_DURATION_RECONCILE_APPLY` / `_BATCH` | off / 25 | scheduled runs repair (`1`) or only report; VODs per scheduled run |
 | `MEDIA_JOBS_HEAVY_WHILE_RECORDING` | off | `1` lets split/remux run while a recording is being written |
 | `MEDIA_JOBS_HEAVY_MAX_WAIT_MIN` | 60 | while a recording runs, a heavy job waits at most this long, then runs alone (`0` = until no recording runs) |
+| `MEDIA_STAND_IN_PICTURES` / `_MAX_HOURS` / `_CPU_SHARE` | on / 8 / 0.25 | while no work machine takes the heavy jobs and the host's headroom says run, this server makes the hover pictures of new public and unlisted recordings up to `_MAX_HOURS` long itself, one at a time, nice 19, idle disk class, key frames only, at most `_CPU_SHARE` of one core on average; stopped at once on defer or a machine's return, the job put back as it was ([Meanwhile, here](#jobs)). `0` turns it off; `_MAX_HOURS` 0-48, `_CPU_SHARE` 0.05-1 |
 | `MEDIA_HEADROOM_CMD` / `_CACHE_S` | empty / 60 | a command (e.g. `ovhost headroom --json`) asked at most once per `_CACHE_S` before batch work: while its `batch` answer is `defer` (or it gives none) the heavy lane claims nothing, the tiering sweep promotes nothing, and the VOD sweep's routine B2 offloads, its R2 promotions and the rebuild for seeking before a move wait (its disk-pressure drain never does, and uploads a fragmented file as it is); the answer is asked again before each move and promotion, so a defer that comes mid-pass holds the rest; its `storage` answer `offload` moves finished recordings to B2 after `criticalMinAgeHours` (2 h) instead of a day, whatever their views. Light, finalize, clips and playback never wait. Empty = never asked |
 | `MEDIA_JOBS_LEASE_S` | 120 | running-job lease (renewed by the heartbeat) |
 | `MEDIA_INVARIANT_SCAN_HOURS` | 24 | the size-invariant validator's schedule per tenant (`0` = on demand only) |

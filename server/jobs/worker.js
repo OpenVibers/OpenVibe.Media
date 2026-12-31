@@ -31,7 +31,8 @@
  * storage.move.cleanup (alerts on placement moves that failed three times) every MEDIA_MOVE_CLEANUP_MINUTES.
  * Stored VODs with no usable picture get a thumbnail.regenerate a few at a time every
  * MEDIA_THUMBNAIL_BACKFILL_MIN (server/jobs/thumbnail.js sweepMissing; 0 = never). Each tick may look whether a work
- * machine takes the heavy jobs (work-machine.js: every minute, every 3 min while away); the enrichment sweeps wait while none does.
+ * machine takes the heavy jobs (work-machine.js: every minute, every 3 min while away); the enrichment sweeps wait while none does,
+ * and the hover pictures of new recordings are made here meanwhile (stand-in.js, MEDIA_STAND_IN_PICTURES).
  */
 'use strict';
 
@@ -237,6 +238,8 @@ async function tick() {
                 catch (err) { console.warn('[Jobs] preview backfill:', err.message); }
             }
             try { await require('./work-machine').check({ now }); } catch (err) { console.warn('[Jobs] work machine look:', err.message); }
+            // While no machine takes a job, the hover pictures of new recordings are made here, gently (stand-in.js).
+            if (started) { try { await require('./stand-in').tick({ now }); } catch (err) { console.warn('[Jobs] stand-in:', err.message); } }
             await enrichSweeps(now);
             if (now - lastSweepAt > 3600 * 1000) {
                 lastSweepAt = now;
@@ -314,10 +317,11 @@ function stop() {
     if (timer) clearInterval(timer);
     timer = null;
     for (const r of running.values()) r.ac.abort(new Error('the service is stopping'));
+    require('./stand-in').stop();
 }
 
 async function status() {
-    return { enabled: cfg().enabled, started, running: [...running.entries()].map(([id, r]) => ({ id, lane: r.lane })), counts: await queue.counts(), stale_refused: queue.staleStats(), headroom: headroom.last() };
+    return { enabled: cfg().enabled, started, running: [...running.entries()].map(([id, r]) => ({ id, lane: r.lane })), counts: await queue.counts(), stale_refused: queue.staleStats(), headroom: headroom.last(), stand_in: require('./stand-in').status() };
 }
 
 module.exports = { start, stop, kick, tick, abort, runNow, execute, status, scheduleInvariantScans, enrichSweeps, isStarted: () => started, _running: running };

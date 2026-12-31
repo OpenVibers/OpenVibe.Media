@@ -81,8 +81,9 @@ function existing(p) {
  * Projected vods/clips resolve the way playback does; native objects through their locations.
  *
  * All provider choice is the placement router (server/placement/router.js); no hard-coded order.
+ * `localOnly` (stand-in.js: this server reads nothing remote): only a file that is there on this disk, else null.
  */
-async function resolveSource(obj) {
+async function resolveSource(obj, { localOnly = false } = {}) {
     const vodStorage = require('../vod/vod-storage');
     const router = require('../placement/router');
     const ref = model.parseLegacyRef(obj.legacy_ref);
@@ -93,10 +94,16 @@ async function resolveSource(obj) {
             ? existing(vodStorage.localPathForVod(row)) || existing(row.file_path)
             : existing(row.file_path) || existing(path.join(path.resolve(config.vod.clipsPath), path.basename(row.file_path)));
         if (local) return { input: local, name: row.file_path };
+        if (localOnly) return null;
         const src = await vodStorage.resolveMediaSource(row, { deferResting: true });
         return src ? { input: src.value, name: row.file_path, remote: src.kind === 'url' } : null;
     }
     const locs = await model.listLocations(obj.id);
+    if (localOnly) {
+        // No provider to choose: the local rows as the router takes them (present, with a key), and only a file that is there.
+        for (const loc of locs) if (loc && loc.provider === 'local' && loc.state === 'present' && existing(loc.key)) return { input: loc.key, name: obj.canonical_key || loc.key };
+        return null;
+    }
     const decision = await router.route({ locations: locs, purpose: 'derive', expiresIn: 6 * 3600 });
     // The router ranks the copies (local first, then R2/B2) and presigns the chosen remote one;
     // walk its chain so a stale local row or a failed presign still finds a readable source.
@@ -145,11 +152,15 @@ function sha256File(p) {
 
 /** ffmpeg with a deadline and the job's abort signal. Resolves { ok, code, stderr }. */
 /** `niceness` (0-19) lowers the process's CPU priority, for a re-encode that may still be running when a stream starts:
- *  the heavy lane only waits for recordings before it starts a job. */
-function ffmpeg(args, { signal, timeoutMs, niceness = 0, captureStdout = false } = {}) {
+ *  the heavy lane only waits for recordings before it starts a job. `idleIo`: the idle disk class (ionice -c 3, where
+ *  there is one), so its reads wait for every other reader (stand-in.js). */
+function ffmpeg(args, { signal, timeoutMs, niceness = 0, captureStdout = false, idleIo = false } = {}) {
     return new Promise((resolve) => {
         let proc;
-        try { proc = spawn('ffmpeg', args, { stdio: ['ignore', captureStdout ? 'pipe' : 'ignore', 'pipe'] }); } catch (err) { return resolve({ ok: false, code: -1, stderr: err.message }); }
+        // idleIo: `ionice -c 3 nice -n N ffmpeg …`, so the priorities hold from ffmpeg's first thread on.
+        const chain = idleIo ? [...(bin('ionice') ? [bin('ionice'), '-c', '3'] : []), ...(niceness > 0 && bin('nice') ? [bin('nice'), '-n', String(niceness)] : [])] : [];
+        const argv = [...chain, 'ffmpeg', ...args];
+        try { proc = spawn(argv[0], argv.slice(1), { stdio: ['ignore', captureStdout ? 'pipe' : 'ignore', 'pipe'] }); } catch (err) { return resolve({ ok: false, code: -1, stderr: err.message }); }
         if (niceness > 0 && proc.pid) { try { require('os').setPriority(proc.pid, niceness); } catch { /* best effort */ } }
         let stderr = '';
         let stdout = '';
@@ -164,6 +175,19 @@ function ffmpeg(args, { signal, timeoutMs, niceness = 0, captureStdout = false }
         proc.on('error', (err) => finish({ ok: false, code: -1, stderr: err.message, ...(captureStdout ? { stdout } : {}) }));
         proc.on('close', (code) => finish({ ok: code === 0, code, stderr, ...(captureStdout ? { stdout } : {}) }));
     });
+}
+
+const bins = new Map();
+/** Where a program (ionice, nice) is on PATH, looked up once, or null. */
+function bin(name) {
+    if (bins.has(name)) return bins.get(name);
+    let found = null;
+    for (const dir of String(process.env.PATH || '').split(path.delimiter)) {
+        if (!dir) continue;
+        try { fs.accessSync(path.join(dir, name), fs.constants.X_OK); found = path.join(dir, name); break; } catch { /* not here */ }
+    }
+    bins.set(name, found);
+    return found;
 }
 
 function inputArgs(src) {
