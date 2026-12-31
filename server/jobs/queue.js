@@ -566,8 +566,11 @@ async function prune({ days = 30, types = ['thumbnail.regenerate', 'object.hash'
                    AND finished_at < datetime('now', ?)`, [...types, `-${Math.max(1, days)} days`])).changes;
 }
 
+/** Whether an enqueue was refused because the tenant's lane is full: every next one is refused the same way for now. */
+const isFull = (err) => !!err && err.code === 'media.job.too_many';
+
 module.exports = {
-    STATUSES, FINISHED, ACTIVE, MAX_ACTIVE_PER_TENANT, SYSTEM_APP, JobError, bus,
+    STATUSES, FINISHED, ACTIVE, MAX_ACTIVE_PER_TENANT, SYSTEM_APP, JobError, bus, isFull,
     register, typeSpec, typeNames, typesInLane, requestHash, parseJson, canonical,
     get, getForApp, jobPublic, jobEvent, list, counts,
     enqueue, approve, cancel, withdraw,

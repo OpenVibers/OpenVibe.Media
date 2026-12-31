@@ -268,7 +268,7 @@ async function materialize({ job, ctx, clip, vod }) {
     let committed = false;
     try {
         const maxSeg = srcRows.reduce((m, r) => Math.max(m, Number(r.byte_length) || 0), 0);
-        segments.checkDisk(4 * maxSeg + 32 * 1024 * 1024);
+        await segments.checkDisk(4 * maxSeg + 32 * 1024 * 1024);
         const edgeSegments = new Map();   // clip seq -> placed media row fields
         const edgeInits = new Map();      // init name -> placed init row fields
         for (const [i, piece] of plan.pieces.entries()) {
