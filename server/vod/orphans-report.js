@@ -245,7 +245,16 @@ async function localReferences() {
     for (const a of await db.all('SELECT file_path FROM assets WHERE file_path IS NOT NULL')) add(a.file_path);
     const sessions = new Set((await db.all("SELECT id FROM media_uploads WHERE status IN ('active', 'completing')")).map(r => r.id));
     const jobs = new Set((await db.all("SELECT id FROM media_jobs WHERE status IN ('queued', 'running')")).map(r => r.id));
-    return { wanted, deleted, segmentBases, sessions, jobs };
+    // Work directories moved aside for removal (jobs/derive.js cleanupWork): when each last changed. A removal under way
+    // removes files in it all the time; one unchanged for an hour failed and is reported, as its .jobs/<id> was before.
+    const gone = new Map();
+    const goneRoot = path.resolve(config.objects.path, '.jobs-gone');
+    let goneNames = [];
+    try { goneNames = fs.readdirSync(goneRoot); } catch { /* none */ }
+    for (const name of goneNames) {
+        try { const st = fs.statSync(path.join(goneRoot, name)); gone.set(name, Math.max(st.mtimeMs, st.ctimeMs)); } catch { /* gone */ }
+    }
+    return { wanted, deleted, segmentBases, sessions, jobs, gone };
 }
 
 /** Is this local file named by the database (or one of the expected kinds)? 'wanted' | 'live_thumbnail' | 'in_flight' | null. */
@@ -257,6 +266,7 @@ function classifyLocal(f, refs, now) {
     const [top, sub] = f.path.split(path.sep);
     if (f.root === 'objects' && top === '.parts' && refs.sessions.has(sub)) return 'wanted';
     if (f.root === 'objects' && top === '.jobs' && refs.jobs.has(sub)) return 'wanted';
+    if (f.root === 'objects' && top === '.jobs-gone' && refs.gone && now - (refs.gone.get(sub) ?? 0) < IN_FLIGHT_MS) return 'in_flight';   // a finished job's work files, being removed (jobs/derive.js)
     if (f.root === 'thumbnails' && /^stream-.+\.jpg$/.test(base)) return 'live_thumbnail';
     const transient = (f.root === 'objects' && top === '.tmp') || base.endsWith('.download') || (f.root === 'objects' && top === '.parts');
     if (transient && now - f.mtimeMs < IN_FLIGHT_MS) return 'in_flight';
@@ -285,6 +295,11 @@ async function localHint(f, refs) {
         if (top === '.jobs') {
             const j = await db.get('SELECT status FROM media_jobs WHERE id = ?', [sub]);
             return j ? `work files of job ${sub} (${j.status})` : `work files of job ${sub}, which does not exist`;
+        }
+        if (top === '.jobs-gone') {
+            const jobId = String(sub).replace(/-[0-9a-f]{8}$/, '');
+            const j = await db.get('SELECT status FROM media_jobs WHERE id = ?', [jobId]);
+            return `work files of job ${jobId}${j ? ` (${j.status})` : ', which does not exist'}, moved aside for removal an hour ago or more and still here: the removal failed`;
         }
         if (top === '.tmp') return 'an upload that never finished (temp file)';
         const o = await db.get('SELECT id, lifecycle_status FROM media_objects WHERE id = ?', [base]);

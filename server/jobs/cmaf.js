@@ -144,7 +144,7 @@ async function run(job, ctx) {
             console.log(`[Cmaf] ${job.id}: ${read.changes.length} frame sizes, ${periods.length} period(s): ${periods.map((p) => `${p.width}x${p.height}`).join(', ')}`);
         }
     }
-    segments.checkDisk(Number(src.size_bytes) || 0);
+    await segments.checkDisk(Number(src.size_bytes) || 0);
     const rendition = timeline.SOURCE;
     const dir = derive.workDir(job.id);
     try {

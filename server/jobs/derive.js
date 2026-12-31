@@ -224,7 +224,7 @@ async function loadSource(job) {
 
 async function checkRoom(obj, needBytes) {
     const reserve = config.objects.uploadMinFreeMb * MB;
-    const free = freeBytes(config.objects.path);
+    const free = await freeAfterRemovals(needBytes + reserve);
     if (free < needBytes + reserve) {
         throw new JobError('insufficient_disk', `Not enough free disk: need ${Math.ceil((needBytes + reserve) / MB)} MB, ${Math.floor(free / MB)} MB free`, { retryAfterS: 1800 });
     }
@@ -240,8 +240,66 @@ function workDir(jobId) {
     return d;
 }
 
+// A job's work directory can hold a whole recording: the cut of a 20-hour stream is tens of thousands of segments, 28.7 GB.
+// rmSync freed it on the event loop, and Media stood still for seconds (2026-12-30, as unlinkSync of a DVR remux had on
+// 10-13). The directory is moved aside at once (one rename: the job's path is free for a retry, .jobs is clean) into
+// OBJECTS_PATH/.jobs-gone and removed there off the loop; a removal a restart cut short is finished by sweepWork.
+const goneRoot = () => path.join(config.objects.path, '.jobs-gone');
+const removing = new Map();   // dir → the promise of its removal
+const SETTLE_MS = 60 * 1000;   // how long a room check waits for removals under way (a frame request waits too)
+const SLICE = 64;   // entries removed at a time: fs.promises.rm starts every entry's call in one turn (~150 ms for 36,000)
+
+/** Remove a tree a slice of entries at a time, off the event loop. → the bytes removed (counted only with `count`). */
+async function removeTree(dir, { count = false } = {}) {
+    let entries;
+    try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { await fs.promises.rm(dir, { force: true }).catch(() => {}); return 0; }
+    let bytes = 0;
+    for (let i = 0; i < entries.length; i += SLICE) {
+        const sizes = await Promise.all(entries.slice(i, i + SLICE).map(async (e) => {
+            const f = path.join(dir, e.name);
+            if (e.isDirectory()) return removeTree(f, { count });
+            const size = count ? await fs.promises.stat(f).then((st) => st.size, () => 0) : 0;
+            await fs.promises.unlink(f).catch(() => {});
+            return size;
+        }));
+        for (const n of sizes) bytes += n;
+    }
+    await fs.promises.rmdir(dir).catch(() => {});
+    return bytes;
+}
+
+function removeAside(dir) {
+    const p = removeTree(dir).catch(() => 0).finally(() => { if (removing.get(dir) === p) removing.delete(dir); });
+    removing.set(dir, p);
+    return p;
+}
+
+/**
+ * The free bytes on OBJECTS_PATH for a job that needs `wantBytes`. rmSync gave a finished job's bytes back before the
+ * next job started; a removal off the loop is still under way when the worker claims the next one at once. So when the
+ * room is short and removals are under way, they are waited for (at most SETTLE_MS) and the disk is measured again.
+ */
+async function freeAfterRemovals(wantBytes) {
+    const free = freeBytes(config.objects.path);
+    if (free >= wantBytes || !removing.size) return free;
+    let timer;
+    await Promise.race([
+        Promise.all([...removing.values()]),
+        new Promise((resolve) => { timer = setTimeout(resolve, SETTLE_MS); if (timer.unref) timer.unref(); }),
+    ]);
+    clearTimeout(timer);
+    return freeBytes(config.objects.path);
+}
+
+/** Remove a job's work directory without holding the event loop. → a promise of the removal; never throws. */
 function cleanupWork(jobId) {
-    try { fs.rmSync(path.join(config.objects.path, '.jobs', jobId), { recursive: true, force: true }); } catch { /* best effort */ }
+    const dir = path.join(config.objects.path, '.jobs', jobId);
+    const aside = path.join(goneRoot(), `${jobId}-${crypto.randomBytes(4).toString('hex')}`);
+    try {
+        fs.mkdirSync(goneRoot(), { recursive: true });
+        fs.renameSync(dir, aside);
+    } catch (err) { return err.code === 'ENOENT' ? Promise.resolve() : removeAside(dir); }   // none; or it cannot move: removed in place
+    return removeAside(aside);
 }
 
 /**
@@ -253,26 +311,28 @@ function cleanupWork(jobId) {
  */
 async function sweepWork({ minAgeMs = 3600 * 1000, now = Date.now() } = {}) {
     const root = path.join(config.objects.path, '.jobs');
+    // Moved aside by cleanupWork and not removed yet when the process stopped: nothing uses these.
+    for (const name of await fs.promises.readdir(goneRoot()).catch(() => [])) {
+        const dir = path.join(goneRoot(), name);
+        if (removing.has(dir)) continue;
+        await removeAside(dir);
+        // Its files are a finished job's and nothing uses them: one that is still here could not be removed.
+        if (await fs.promises.access(dir).then(() => true, () => false)) console.warn(`[Jobs] could not remove ${dir} (a finished job's work files); the storage orphan report lists it`);
+    }
     let names = [];
-    try { names = fs.readdirSync(root); } catch { return { removed: [], bytes: 0 }; }
-    const sizeOf = (p) => {
-        let total = 0;
-        const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const f = path.join(d, e.name); if (e.isDirectory()) walk(f); else { try { total += fs.statSync(f).size; } catch { /* gone */ } } } };
-        try { walk(p); } catch { /* gone */ }
-        return total;
-    };
+    try { names = await fs.promises.readdir(root); } catch { return { removed: [], bytes: 0 }; }
     const removed = [];
     let bytes = 0;
     for (const name of names) {
         if (!/^mjob_[0-9A-HJKMNP-TV-Z]{26}$/.test(name)) continue;
         const dir = path.join(root, name);
         let st;
-        try { st = fs.statSync(dir); } catch { continue; }
+        try { st = await fs.promises.stat(dir); } catch { continue; }
         if (!st.isDirectory() || now - st.mtimeMs < minAgeMs) continue;
         const job = await db.get('SELECT status FROM media_jobs WHERE id = ?', [name]);
         if (job && !['succeeded', 'failed', 'cancelled'].includes(job.status)) continue;
-        const size = sizeOf(dir);
-        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { continue; }
+        const size = await removeTree(dir, { count: true });
+        if (await fs.promises.access(dir).then(() => true, () => false)) continue;   // not removed (written to meanwhile)
         removed.push(name);
         bytes += size;
     }
@@ -425,7 +485,7 @@ module.exports = {
     remux: { lane: 'heavy', maxAttempts: 3, timeoutMs: 3 * 3600 * 1000, needsObject: true, validate: validateRemux, run: runRemux },
     resolveSource, fileVersion, isMediaObject, isSoundRender, extFor, MAX_PARTS,
     // for the preview jobs (previews.js)
-    loadSource, adopt, ffmpeg, inputArgs, probeDuration, workDir, cleanupWork, sweepWork, existing, checkRoom,
+    loadSource, adopt, ffmpeg, inputArgs, probeDuration, workDir, cleanupWork, sweepWork, existing, checkRoom, freeAfterRemovals,
     // and object.cmaf (cmaf.js)
     budgetMs, probeStreams, sha256File,
 };

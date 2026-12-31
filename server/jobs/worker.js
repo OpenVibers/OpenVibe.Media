@@ -38,6 +38,7 @@ const config = require('../config');
 const db = require('../db/database');
 const queue = require('./queue');
 const headroom = require('./headroom');
+const loopWatch = require('../loop-watch');
 
 const cfg = () => config.jobs;
 const running = new Map();        // job id -> { ac, lane }
@@ -50,7 +51,7 @@ let lastSweepAt = 0;
 /** The work directories of finished or vanished jobs (derive.sweepWork), at start and hourly. */
 async function sweepWorkDirs() {
     try {
-        const r = await require('./derive').sweepWork();
+        const r = await loopWatch.during('work directory sweep', () => require('./derive').sweepWork());
         if (r.removed.length) console.log(`[Jobs] removed ${r.removed.length} leftover work director${r.removed.length === 1 ? 'y' : 'ies'} (${(r.bytes / 1e9).toFixed(2)} GB) of finished or vanished jobs`);
     } catch (err) { console.warn('[Jobs] work directory sweep:', err.message); }
 }
@@ -119,7 +120,7 @@ async function execute(row, laneName) {
     };
     try {
         if (!spec) throw new queue.JobError('media.job.unknown_type', `No handler for ${row.job_type}`, { permanent: true });
-        const result = await spec.run(queue.jobPublic(row), ctx);
+        const result = await loopWatch.during(`${row.job_type} ${row.id}`, () => spec.run(queue.jobPublic(row), ctx));
         await queue.succeed(row.id, result, { token });
     } catch (err) {
         const fresh = await queue.get(row.id);
@@ -185,12 +186,12 @@ async function enrichSweeps(now = Date.now()) {
     const enrichMs = cfg().enrichBackfillMin * 60 * 1000;
     if (enrichMs > 0 && now - lastEnrichBackfillAt > enrichMs) {
         lastEnrichBackfillAt = now;
-        try { await enrich.sweep({ now }); }
+        try { await loopWatch.during('enrichment backfill', () => enrich.sweep({ now })); }
         catch (err) { console.warn('[Jobs] enrichment backfill:', err.message); }
     }
     if (cfg().enrichOnReady && now - lastEnrichReadyAt > enrich.READY_SWEEP_MS) {
         lastEnrichReadyAt = now;
-        try { await enrich.sweepReady({ now }); }
+        try { await loopWatch.during('enrichment catch-up', () => enrich.sweepReady({ now })); }
         catch (err) { console.warn('[Jobs] enrichment catch-up:', err.message); }
     }
 }
@@ -218,7 +219,7 @@ async function tick() {
             const backfillMs = cfg().thumbnailBackfillMin * 60 * 1000;
             if (backfillMs > 0 && now - lastThumbBackfillAt > backfillMs) {
                 lastThumbBackfillAt = now;
-                try { await require('./thumbnail').sweepMissing({ now, limit: cfg().thumbnailBackfillBatch }); }
+                try { await loopWatch.during('thumbnail backfill', () => require('./thumbnail').sweepMissing({ now, limit: cfg().thumbnailBackfillBatch })); }
                 catch (err) { console.warn('[Jobs] thumbnail backfill:', err.message); }
                 if (cfg().thumbnailDarkRedo) {
                     try { await require('./thumbnail').sweepDarkRedo({ now }); }
@@ -229,7 +230,7 @@ async function tick() {
             const previewMs = cfg().previewBackfillMin * 60 * 1000;
             if (previewMs > 0 && now - lastPreviewBackfillAt > previewMs) {
                 lastPreviewBackfillAt = now;
-                try { await require('./preview').sweepMissing({ now, limit: cfg().previewBackfillBatch }); }
+                try { await loopWatch.during('preview backfill', () => require('./preview').sweepMissing({ now, limit: cfg().previewBackfillBatch })); }
                 catch (err) { console.warn('[Jobs] preview backfill:', err.message); }
             }
             await enrichSweeps(now);

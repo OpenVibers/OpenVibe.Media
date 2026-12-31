@@ -11,6 +11,22 @@
   (it cost about 197 MiB before). A refused recording waits 6 h, three same refusals in a row stop the round, and
   `/api/ready` marks `fast_copies` degraded ("fast copies: refused by the store").
 
+- **Media answers at once, also while a long recording is finished (2026-12-30).** On 12-30 /api/ready went unanswered
+  three times after a 20-hour recording (28.7 GB) was finished; `SELECT 1` took 5,136 ms on an idle database. A finished
+  job's work directory (a 20-hour cut is tens of thousands of segments) was removed with `rmSync`, and the hourly sweep
+  walked and removed leftovers with `readdirSync`/`statSync`/`rmSync`: on a filled copy that held the event loop 920 ms
+  for 36,000 small files, more for real segment sizes on a busy disk. The directory is now renamed aside at once and
+  removed off the loop 64 entries at a time; the sweep is async too. The preview, thumbnail and enrichment backfills
+  stop at the first "queue is full" and take that item first next run, and the lazy HLS queue asks a full tenant
+  nothing until the refusal's retry-after has passed (it was one refusal per item, a burst in one minute). /api/ready's
+  details carry `event_loop`: the longest pause of the last minute and the work that ran; a pause of a second or more
+  is logged with the jobs and sweeps it fell in. A job's room check (`checkRoom`, and `segments.checkDisk` for
+  object.cmaf, rendition.create and the clip cut) that comes up short while such a removal is under way waits for it
+  (at most a minute) and measures again, as rmSync had freed the bytes before the next job started. An aside directory
+  that cannot be removed is warned about by the sweep and listed by the storage orphan report an hour after it last
+  changed. The loop's pauses are trimmed to the last minute as they are recorded, not only when /api/ready is read.
+  Nothing needs a quick deploy.
+
 - **A storage download that stops being read no longer holds up everything else to that storage (2026-12-29).** On
   12-29 /api/ready said `remote_b2` "timeout" every minute, so B2 read as down and no recording left the disk: B2
   answers sat unread on sockets of the one connection pool every B2 request shared, and the HeadBucket waited there.

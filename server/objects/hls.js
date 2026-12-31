@@ -79,9 +79,15 @@ const QUEUE_MAX = 1000;
 const _queuedCmaf = new Map();
 const _queuedRenditions = new Map();
 
+// A tenant whose lane refused a lazy queue as full refuses the next ones the same way (12-30: a burst of "[HLS] Queue
+// failed … At most 50 heavy jobs" in one minute, one per object read): none is asked for that tenant until the refusal's
+// retry-after has passed, and the refused object is asked again after that.
+const _fullUntil = new Map();   // app id → ms
+
 /** Run `queue()` for an object at most once per QUEUE_TTL_MS in this process. Never throws. */
-async function throttleOnce(map, objectId, queue) {
+async function throttleOnce(map, appId, objectId, queue) {
     const now = Date.now();
+    if ((_fullUntil.get(appId) || 0) > now) return;
     const last = map.get(objectId);
     if (last != null && now - last < QUEUE_TTL_MS) return;
     if (map.size >= QUEUE_MAX) {
@@ -89,12 +95,17 @@ async function throttleOnce(map, objectId, queue) {
         while (map.size >= QUEUE_MAX) map.delete(map.keys().next().value);
     }
     map.set(objectId, now);
-    try { await queue(); } catch (err) { console.warn(`[HLS] Queue failed for ${objectId}:`, err.message); }
+    try { await queue(); } catch (err) {
+        if (!require('../jobs/queue').isFull(err)) { console.warn(`[HLS] Queue failed for ${objectId}:`, err.message); return; }
+        map.delete(objectId);
+        if (!((_fullUntil.get(appId) || 0) > Date.now())) console.warn(`[HLS] ${appId}'s job queue is full: lazy cuts wait ${err.retryAfterS || 60} s`);
+        _fullUntil.set(appId, Date.now() + (Number(err.retryAfterS) || 60) * 1000);
+    }
 }
 
 /** Queue object.cmaf for an object at most once per QUEUE_TTL_MS in this process. Never throws. */
 async function queueCmafOnce(appId, objectId) {
-    await throttleOnce(_queuedCmaf, objectId, () => require('./timeline-queue').queueCmaf(appId, objectId, { lazy: true }));
+    await throttleOnce(_queuedCmaf, appId, objectId, () => require('./timeline-queue').queueCmaf(appId, objectId, { lazy: true }));
 }
 
 /**
@@ -104,7 +115,7 @@ async function queueCmafOnce(appId, objectId) {
  */
 async function queueRenditionsOnce(obj) {
     if (!config.hls.enabled || !config.hls.renditions) return;
-    await throttleOnce(_queuedRenditions, obj.id, () => require('./timeline-queue').queueRendition(obj.app_id, obj.id));
+    await throttleOnce(_queuedRenditions, obj.app_id, obj.id, () => require('./timeline-queue').queueRendition(obj.app_id, obj.id));
 }
 
 /**

@@ -296,7 +296,7 @@ async function sweepKind(appId, kind, { now, batch, minAgeMs }) {
     };
     // Every candidate's last attempt in one read (it was one read per item, every sweep: server/jobs/attempts.js).
     const lasts = await latestAttempts(appId, TYPE, kind, rows.filter(wanted).map((row) => row.id));
-    let missing = 0, queued = 0, examined = 0, lastId = 0;
+    let missing = 0, queued = 0, examined = 0, lastId = 0, full = false;
     for (const row of rows) {
         examined++;
         lastId = Number(row.id);
@@ -311,12 +311,15 @@ async function sweepKind(appId, kind, { now, batch, minAgeMs }) {
             if (out && out.created && queued < batch) queued++;
             if (queued >= batch) break;
         } catch (err) {
+            // The tenant's lane is full: every next item would be refused the same way (12-30: one refusal per item, in
+            // one minute). The walk stops and takes this item first next run.
+            if (require('./queue').isFull(err)) { full = true; lastId = Number(row.id) + 1; break; }
             console.warn(`[Previews] backfill could not queue ${kind} ${row.id}: ${err.message}`);
         }
     }
-    const done = examined === rows.length && rows.length < CANDIDATE_WINDOW;
+    const done = !full && examined === rows.length && rows.length < CANDIDATE_WINDOW;
     await db.setSetting(cursorKey(appId, kind), done ? 0 : lastId, 'number');
-    return { missing, queued };
+    return { missing, queued, full };
 }
 
 /** → { missing, queued } across every tenant (or one app). */
@@ -330,6 +333,7 @@ async function sweepMissing({ now = Date.now(), limit = null, appId = null, minA
         for (const kind of ['vod', 'clip']) {
             const r = await sweepKind(app, kind, { now, batch, minAgeMs });
             missing += r.missing; queued += r.queued;
+            if (r.full) { console.log(`[Previews] backfill: ${app}'s job queue is full; it goes on from there next run`); break; }
         }
     }
     if (queued) console.log(`[Previews] backfill: queued ${queued} preview job(s); ${missing} item(s) have no preview`);
