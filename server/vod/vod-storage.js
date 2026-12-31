@@ -461,8 +461,15 @@ function checkedR2Upload(upload, head, sent) {
 const PROBE_KEY = '_ov-probe/r2-upload-shape';
 const PROBE_PART = 5 * 1024 * 1024;
 let probeOkAt = 0;
+let probeInFlight = null;
+// Copies at once (an admin's move beside a sweep, the VOD sweep beside the objects' one) wait on one probe: each
+// sending its own to the same key let one remove it before the other's HEAD, and that copy failed though R2 took it.
 async function probeR2Upload() {
     if (Date.now() - probeOkAt < 60 * 60e3) return;
+    if (!probeInFlight) probeInFlight = sendR2Probe().finally(() => { probeInFlight = null; });
+    return await probeInFlight;
+}
+async function sendR2Probe() {
     const client = clientFor('r2');
     const hashed = hashingBody(Readable.from([Buffer.alloc(PROBE_PART + 1, 0x6f)]), PROBE_PART);
     const upload = s3Upload(client, 'r2', PROBE_KEY, hashed.body, 'application/octet-stream', { partSize: PROBE_PART });
@@ -678,7 +685,12 @@ async function copyBetweenProviders(srcProvider, dstProvider, key) {
     const hashed = dstProvider === 'r2' ? hashingBody(metered) : null;
     const upload = s3Upload(dst, dstProvider, key, hashed ? hashed.body : metered, obj.ContentType || 'video/webm');
     // A copy the target refused part way destroys the source body, or it would hold its socket unread until the process ends.
-    try { await upload.done(); } catch (err) { metered.destroy?.(); obj.Body.destroy?.(); throw err; }
+    // R2 refusing the copy itself voids the probe's pass, so the next copy asks R2 before it reads a B2 byte.
+    try { await upload.done(); } catch (err) {
+        metered.destroy?.(); obj.Body.destroy?.();
+        if (dstProvider === 'r2' && r2Proof.storeRefusal(err)) probeOkAt = 0;
+        throw err;
+    }
     const expected = Number(obj.ContentLength || 0);
     const head = await headObject(dstProvider, key);
     if (!head || (expected && head.size !== expected)) {
