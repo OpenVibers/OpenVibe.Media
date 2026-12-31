@@ -12,6 +12,11 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 
+// A run that never stops leaves a promise nobody settles: the event loop drains and node would exit 0 before the last
+// check. That is a failure, never a pass.
+let completed = false;
+process.on('exit', (code) => { if (!completed && code === 0) { console.error('stand-in test: ended before its last check (a run that never stopped?)'); process.exitCode = 1; } });
+
 (async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-stand-in-'));
     const dir = (n) => { const d = path.join(tmp, n); fs.mkdirSync(d, { recursive: true }); return d; };
@@ -177,8 +182,89 @@ const { spawnSync } = require('child_process');
         await db.run("UPDATE media_jobs SET status = 'succeeded', lease_token = NULL, finished_at = ov_now() WHERE id = ?", [pubPics]);
         console.log('✅ a failure is left to the machine; an interrupted run is the machine\'s');
 
+        // ── A page of too long or unknown ones never hides an older one it may take ──
+        const older = await job('object.sprite', await mk('ten minutes, 3 h old', { hoursAgo: 3 }), 'system:enrich-new');
+        for (let i = 0; i < 50; i++) await job('object.sprite', await mk(`length unknown ${i}`, { hoursAgo: 0.2, seconds: 0 }), 'system:enrich-new');
+        assert.strictEqual((await standIn.pick()).id, older, 'past fifty newer ones of unknown length');
+        console.log('✅ fifty newer ones it may not take do not hide an older one');
+
+        // ── Stopped while its sheets are adopted: the adopted sheets stay the job's, and the next run reuses them ──
+        now += 60000;
+        const sheets = { sprite_sheets: [{ object_id: 'mobj_sheet_two', first: 60, count: 60 }] };
+        run = async (j, ctx) => {
+            ctx.standIn.finishing = true;
+            await ctx.saveCheckpoint(sheets);
+            await new Promise((resolve, reject) => ctx.signal.addEventListener('abort', () => reject(ctx.signal.reason), { once: true }));
+        };
+        assert.strictEqual(await standIn.tick(), older);
+        await new Promise((r) => setTimeout(r, 50));
+        standIn.stop();
+        await finish();
+        const kept = await queue.get(older);
+        assert.deepStrictEqual([kept.status, kept.started_at, JSON.parse(kept.checkpoint)], ['queued', null, sheets], 'queued again with the sheets it adopted');
+        let resumed = null;
+        run = async (j, ctx) => { resumed = ctx.checkpoint; return { source_id: j.object_id, method: 'sprite', object_id: 'mobj_sheet_one' }; };
+        now += 60000;
+        assert.strictEqual(await standIn.tick(), older);
+        await finish();
+        assert.deepStrictEqual(resumed, sheets, 'the next run starts from the sheets already adopted');
+        console.log('✅ stopped while adopting: the adopted sheets are kept and reused');
+
+        // ── An owner's cancel that comes while the run fails is a cancel, never queued again ──
+        now += 60000;
+        const toCancel = await job('object.sprite', await mk('cancelled by its owner', { hoursAgo: 0.1 }), 'system:enrich-new');
+        let go;
+        const gate = new Promise((r) => { go = r; });
+        run = async () => { await gate; throw new Error('ffmpeg exited 1'); };
+        assert.strictEqual(await standIn.tick(), toCancel);
+        await new Promise((r) => setTimeout(r, 50));
+        assert.ok((await queue.cancel(toCancel, { by: 'usr_owner' })).pending);
+        go();
+        await finish();
+        assert.strictEqual((await queue.get(toCancel)).status, 'cancelled', "the owner's cancel stands");
+        console.log("✅ an owner's cancel that comes while it fails stands");
+
+        // ── A run that hangs ends at the type's own deadline and is left to the machine ──
+        now += 60000;
+        const hangs = await job('object.sprite', await mk('a read that never answers', { hoursAgo: 0.09 }), 'system:enrich-new');
+        const untilAborted = async (j, ctx) => { await new Promise((resolve, reject) => ctx.signal.addEventListener('abort', () => reject(ctx.signal.reason), { once: true })); };
+        run = untilAborted;
+        assert.strictEqual(await standIn.tick(), hangs);
+        await new Promise((r) => setTimeout(r, 50));
+        await standIn._current().watch();
+        assert.ok(standIn._current(), 'still running inside its deadline');
+        now += queue.typeSpec('object.sprite').timeoutMs;
+        await standIn._current().watch();
+        await finish();
+        assert.deepStrictEqual([(await queue.get(hangs)).status, (await queue.get(hangs)).started_at], ['queued', null]);
+        assert.notStrictEqual((await standIn.pick() || {}).id, hangs, 'left to the machine');
+        assert.ok(lines.some((l) => l.includes('left to the work machine: timed out')), lines.join('\n'));
+        console.log("✅ a hung run ends at the type's deadline and is left to the machine");
+
+        // ── Made private or deleted while it runs: it stops and the job goes back ──
+        for (const [i, change] of [["visibility = 'private'"], ['deleted_at = ov_now()']].entries()) {
+            now += 60000;
+            const rec = await mk(`changed while it runs ${i}`, { hoursAgo: 0.08 - i * 0.01 });
+            const pics = await job('object.sprite', rec, 'system:enrich-new');
+            run = untilAborted;
+            assert.strictEqual(await standIn.tick(), pics);
+            await new Promise((r) => setTimeout(r, 50));
+            await db.run(`UPDATE media_objects SET ${change} WHERE id = ?`, [rec]);
+            await standIn._current().watch();
+            await finish();
+            assert.deepStrictEqual([(await queue.get(pics)).status, (await queue.get(pics)).started_at], ['queued', null], change);
+        }
+        assert.ok(lines.some((l) => l.includes('stand-in stopped (its recording is private or gone)')), lines.join('\n'));
+        console.log('✅ made private or deleted while it runs: stopped and put back');
+
+        // ── The documented limits: 0 hours is 0 (nothing made here), a share under 0.05 is 0.05 ──
+        const limits = spawnSync(process.execPath, ['-e', "const c = require('./server/config').jobs; process.stdout.write(JSON.stringify([c.standInMaxHours, c.standInCpuShare]))"],
+            { cwd: path.join(__dirname, '..'), env: { ...process.env, MEDIA_STAND_IN_MAX_HOURS: '0', MEDIA_STAND_IN_CPU_SHARE: '0' }, encoding: 'utf8' });
+        assert.deepStrictEqual(JSON.parse(limits.stdout), [0, 0.05], String(limits.stderr));
+        console.log('✅ MEDIA_STAND_IN_MAX_HOURS=0 is 0 and a share of 0 is the floor');
+
         // ── A real short recording: nice 19, idle disk class, one thread, key frames only ──
-        if (spawnSync('ffmpeg', ['-version']).status !== 0) { console.log('stand-in real file: skipped (ffmpeg not found)'); return; }
+        if (spawnSync('ffmpeg', ['-version']).status !== 0) { console.log('stand-in real file: skipped (ffmpeg not found)'); completed = true; return; }
         const real = path.join(process.env.VOD_PATH, 'real.mp4');
         const enc = spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=duration=30:size=320x180:rate=10', '-c:v', 'mpeg4', '-g', '20', '-movflags', '+faststart', real]);
         assert.strictEqual(enc.status, 0, String(enc.stderr));
@@ -217,5 +303,6 @@ const { spawnSync } = require('child_process');
     } finally {
         console.log = log; console.warn = warn;
     }
+    completed = true;
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

@@ -547,12 +547,14 @@ async function defer(id, { retryInS, ...opts }) {
 }
 
 /** A job this server's stand-in took (stand-in.js, claimed `by` it) back to exactly what it was before: queued, due,
- *  never started, no checkpoint, the attempt not counted, so the machine starts it afresh and no half work is kept. */
-async function putBack(id, opts) {
+ *  never started, no checkpoint, the attempt not counted, so the machine starts it afresh and no half work is kept.
+ *  `keepCheckpoint`: a checkpoint that names objects already adopted (sprite sheets) stays, so the next run reuses
+ *  them instead of leaving them behind as objects of nobody's sprite. */
+async function putBack(id, { keepCheckpoint = false, ...opts } = {}) {
     const fence = holder(opts, 'fail', id);
     const row = await commit(id, 'retrying', async () => await update(id, 'running',
         `status = 'queued', error = NULL, error_code = NULL, attempts = GREATEST(0, attempts - 1), lease_until = NULL, lease_token = NULL,
-        run_after = NULL, started_at = NULL, worked_at = NULL, decided_by = NULL, decided_at = NULL, checkpoint = NULL`, [], fence));
+        run_after = NULL, started_at = NULL, worked_at = NULL, decided_by = NULL, decided_at = NULL${keepCheckpoint ? '' : ', checkpoint = NULL'}`, [], fence));
     if (!row && !fence.takeover) await refuseStale('fail', id);
     return row;
 }

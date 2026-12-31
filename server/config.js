@@ -14,6 +14,13 @@ function intEnv(name, fallback) {
     return Number.isFinite(v) ? v : fallback;
 }
 
+/** A decimal setting clamped to [min, max]; empty or not a number: the fallback (0 is a number, not "unset"). */
+function numEnv(name, fallback, min, max) {
+    const raw = String(process.env[name] ?? '').trim();
+    const v = raw === '' ? NaN : Number(raw);
+    return Math.max(min, Math.min(max, Number.isFinite(v) ? v : fallback));
+}
+
 const config = {
     port: intEnv('PORT', 4100),
     host: process.env.HOST || '0.0.0.0',
@@ -221,8 +228,10 @@ const config = {
         // host's headroom answer "run", at most STAND_IN_CPU_SHARE of one core on average, and only for recordings up to
         // STAND_IN_MAX_HOURS long (a longer one waits for the machine). On by default; 0 turns it off.
         standIn: !['0', 'false', 'off'].includes(String(process.env.MEDIA_STAND_IN_PICTURES || '').toLowerCase()),
-        standInMaxHours: Math.max(0, Math.min(48, Number(process.env.MEDIA_STAND_IN_MAX_HOURS) || 8)),
-        standInCpuShare: Math.max(0.05, Math.min(1, Number(process.env.MEDIA_STAND_IN_CPU_SHARE) || 0.25)),
+        // A number in the documented range is taken as it is (0 hours: nothing is made here; a share under 0.05 is 0.05);
+        // only an empty or non-numeric value is the default.
+        standInMaxHours: numEnv('MEDIA_STAND_IN_MAX_HOURS', 8, 0, 48),
+        standInCpuShare: numEnv('MEDIA_STAND_IN_CPU_SHARE', 0.25, 0.05, 1),
         retentionDays: intEnv('MEDIA_JOBS_RETENTION_DAYS', 30),     // finished thumbnail jobs are pruned after this
     },
 

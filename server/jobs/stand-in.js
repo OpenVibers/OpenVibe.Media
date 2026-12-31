@@ -16,8 +16,12 @@
  * Stopped at once (checked every WATCH_MS) when the headroom says defer or a machine takes a heavy job again: the job
  * goes back exactly as it was (queue.js putBack: never started, no checkpoint, no attempt counted) and its work
  * directory is removed, so no half picture is kept and the machine makes it from the start. Only the last seconds,
- * while the finished sheets are adopted, are not stopped. A job made here succeeds like any other (result made_here),
- * so the machine never makes it again; one that fails here is put back the same way and left to the machine.
+ * while the finished sheets are adopted, are not stopped (the service's stop, a lost lease or a cancel still stop them:
+ * the checkpoint naming the sheets already adopted then stays, so the next run reuses them). Each look also checks the
+ * recording again (made private, deleted or taken back: it goes back the same way) and the type's own deadline (a run
+ * that hangs ends and is left to the machine); an owner's cancel that comes while a run fails or stops is a cancel.
+ * A job made here succeeds like any other (result made_here), so the machine never makes it again; one that fails here
+ * is put back the same way and left to the machine.
  */
 'use strict';
 
@@ -58,25 +62,42 @@ function say(why, line) {
     if (line) console.log(`[Jobs] stand-in: ${line}`);
 }
 
-/** The next job it would take at `now`, or null. Reads only. */
+const PAGE = 50;
+
+/** The next job it would take at `now`, or null. Reads only. Read in pages, newest first: the length, the lane and a
+ *  failure here are judged in code, so a page of too long, unknown or failed ones never hides an older one it may take. */
 async function pick({ now = deps.now() } = {}) {
     const db = require('../db/database');
     const enrich = require('./enrich-backfill');
-    const rows = await db.all(`SELECT j.id, j.object_id, o.created_at, o.metadata FROM media_jobs j JOIN media_objects o ON o.id = j.object_id
-        WHERE j.status = 'queued' AND j.job_type = 'object.sprite' AND j.created_by IN (?, ?) AND j.started_at IS NULL
-          AND j.cancel_requested = 0 AND (j.run_after IS NULL OR j.run_after <= ?)
-          AND o.kind = 'vod' AND o.visibility IN ('public', 'unlisted') AND o.deleted_at IS NULL AND o.lifecycle_status = 'ready'
-          AND o.created_at >= ?
-          AND EXISTS (SELECT 1 FROM media_locations l WHERE l.object_id = o.id AND l.provider = 'local' AND l.state = 'present')
-        ORDER BY o.created_at DESC, j.id LIMIT 50`, [...CREATORS, sqlTime(now), sqlTime(now - (cfg().enrichNewHours + 48) * 3600 * 1000)]);
-    for (const r of rows) {
-        if (leftToMachine.has(r.object_id)) continue;
-        if (enrich.laneOf(r, { now }) === 'backfill') continue;   // ended more than MEDIA_ENRICH_NEW_HOURS ago
-        const seconds = Number(require('../objects/model').parseJson(r.metadata, {}).duration_seconds) || 0;
-        if (seconds > 0 && seconds <= cfg().standInMaxHours * 3600) return r;   // unknown or too long: the machine's
+    for (let offset = 0; ; offset += PAGE) {
+        const rows = await db.all(`SELECT j.id, j.object_id, o.created_at, o.metadata FROM media_jobs j JOIN media_objects o ON o.id = j.object_id
+            WHERE j.status = 'queued' AND j.job_type = 'object.sprite' AND j.created_by IN (?, ?) AND j.started_at IS NULL
+              AND j.cancel_requested = 0 AND (j.run_after IS NULL OR j.run_after <= ?)
+              AND o.kind = 'vod' AND o.visibility IN ('public', 'unlisted') AND o.deleted_at IS NULL AND o.lifecycle_status = 'ready'
+              AND o.created_at >= ?
+              AND EXISTS (SELECT 1 FROM media_locations l WHERE l.object_id = o.id AND l.provider = 'local' AND l.state = 'present')
+            ORDER BY o.created_at DESC, j.id LIMIT ${PAGE} OFFSET ${offset}`, [...CREATORS, sqlTime(now), sqlTime(now - (cfg().enrichNewHours + 48) * 3600 * 1000)]);
+        for (const r of rows) {
+            if (leftToMachine.has(r.object_id)) continue;
+            if (enrich.laneOf(r, { now }) === 'backfill') continue;   // ended more than MEDIA_ENRICH_NEW_HOURS ago
+            const seconds = Number(require('../objects/model').parseJson(r.metadata, {}).duration_seconds) || 0;
+            if (seconds > 0 && seconds <= cfg().standInMaxHours * 3600) return r;   // unknown or too long: the machine's
+        }
+        if (rows.length < PAGE) return null;
     }
-    return null;
 }
+
+/** Whether the recording may still get its hover pictures here: there, ready, public or unlisted (as pick()). */
+async function stillWanted(objectId) {
+    const o = await require('../db/database').get('SELECT visibility, deleted_at, lifecycle_status FROM media_objects WHERE id = ?', [objectId]);
+    return !!(o && !o.deleted_at && o.lifecycle_status === 'ready' && ['public', 'unlisted'].includes(o.visibility));
+}
+
+// A checkpoint that names objects already adopted (sprite sheets, or the sprite itself): it is kept when the job goes back.
+const adopted = (cp) => !!(cp && (cp.object_id || (Array.isArray(cp.sprite_sheets) && cp.sprite_sheets.length)));
+const CANCELLED = 'cancelled by its owner';
+const LEASE_LOST = 'lease lost';
+const TIMED_OUT = 'timed out';
 
 /** One look (the worker's tick): take the next job when everything allows it. → the job id taken, or null. */
 async function tick({ now = deps.now() } = {}) {
@@ -99,6 +120,9 @@ function start(row) {
     const token = row.lease_token;
     const startedAt = deps.now();
     const share = cfg().standInCpuShare;
+    // The type's own deadline, as the worker's (worker.js execute): a run that hangs (a read that never answers) ends.
+    const spec = queue.typeSpec(row.job_type) || {};
+    const limitMs = typeof spec.timeoutMs === 'function' ? spec.timeoutMs(row) : (spec.timeoutMs || 3 * 3600 * 1000);
     const st = {
         now: () => deps.now(), busyMs: 0, finishing: false,
         spent(ms) { st.busyMs += Math.max(0, ms); },
@@ -117,17 +141,20 @@ function start(row) {
     };
     const watch = async () => {
         if (stopped || ended) return;
+        if (deps.now() - startedAt >= limitMs) return abort(TIMED_OUT, true);
         const r = await queue.renew(row.id, { leaseS: cfg().leaseS, token });
         if (ended) return;
-        if (!r.held) return abort('lease lost', true);
-        if (r.cancelRequested) return abort('cancelled by its owner', true);
+        if (!r.held) return abort(LEASE_LOST, true);
+        if (r.cancelRequested) return abort(CANCELLED, true);
+        // Changed while it runs: made private, deleted or taken back. It goes back (the machine's return drops it).
+        if (!await stillWanted(row.object_id)) return abort('its recording is private or gone');
         if ((await deps.headroom()).batch !== 'run') return abort('the host has no headroom');
         if (!deps.idle() || await deps.taken(startedAt)) abort('a work machine takes jobs again');
     };
     const timer = setInterval(() => { watch().catch(() => { /* next look */ }); }, WATCH_MS);
     if (timer.unref) timer.unref();
     const ctx = {
-        signal: ac.signal, checkpoint: null, attempt: row.attempts, standIn: st, cancelled: () => stopped === 'cancelled by its owner',
+        signal: ac.signal, checkpoint: queue.parseJson(row.checkpoint, null), attempt: row.attempts, standIn: st, cancelled: () => stopped === CANCELLED,
         saveCheckpoint: async (cp, alsoInTx) => { await queue.saveCheckpoint(row.id, cp, alsoInTx, { token }); ctx.checkpoint = cp; },
     };
     const done = (async () => {
@@ -138,12 +165,17 @@ function start(row) {
             console.log(`[Jobs] stand-in: made the hover pictures of ${row.object_id} here (${(st.busyMs / 1000).toFixed(1)} s of ffmpeg in ${Math.round((deps.now() - startedAt) / 1000)} s)`);
         } catch (err) {
             try { require('./derive').cleanupWork(row.id); } catch { /* nothing there */ }
+            // An owner's cancel the last look did not see yet (it came while the run failed or stopped) is still a cancel,
+            // as in the worker (worker.js execute): never queued again.
+            let cancelled = stopped === CANCELLED;
+            if (!cancelled && stopped !== LEASE_LOST) { try { const fresh = await queue.get(row.id); cancelled = !!(fresh && fresh.cancel_requested); } catch { /* put back */ } }
             try {
-                if (stopped === 'cancelled by its owner') await queue.markCancelled(row.id, { token });
-                else if (stopped !== 'lease lost') await queue.putBack(row.id, { token });
+                if (cancelled) await queue.markCancelled(row.id, { result: ctx.checkpoint ? { checkpoint: ctx.checkpoint } : null, token });
+                else if (stopped !== LEASE_LOST) await queue.putBack(row.id, { token, keepCheckpoint: adopted(ctx.checkpoint) });
             } catch (e) { console.warn(`[Jobs] stand-in: ${row.id} could not be put back: ${e.message}`); }
-            if (stopped) console.log(`[Jobs] stand-in stopped (${stopped}): ${row.id} is queued again as it was`);
-            else { leftToMachine.add(row.object_id); console.warn(`[Jobs] stand-in: ${row.object_id} is left to the work machine: ${(err && err.message) || err}`); }
+            if (cancelled) console.log(`[Jobs] stand-in stopped (${CANCELLED}): ${row.id} is cancelled`);
+            else if (stopped && stopped !== TIMED_OUT) console.log(`[Jobs] stand-in stopped (${stopped}): ${row.id} is queued again as it was`);
+            else { leftToMachine.add(row.object_id); console.warn(`[Jobs] stand-in: ${row.object_id} is left to the work machine: ${(stopped === TIMED_OUT ? `timed out after ${Math.round(limitMs / 1000)} s` : (err && err.message)) || err}`); }
         } finally {
             ended = true;
             clearInterval(timer);

@@ -833,7 +833,13 @@ run it waits until its ffmpeg time is at most `MEDIA_STAND_IN_CPU_SHARE` (0.25) 
 it rests after the job until the same holds (one thread uses at most its run time of one core). Every 5 s it asks
 the headroom again and whether a machine took a heavy job: on defer or a machine it stops at once, and the job is put
 back exactly as it was (queued, never started, no checkpoint, no attempt counted) with its work directory removed;
-only the last seconds, while the sheets are adopted, run to their end. A job made here succeeds (`result.made_here`),
+only the last seconds, while the sheets are adopted, run to their end (stopped then by the service's stop, a lost
+lease or a cancel, the checkpoint naming the sheets already adopted stays, and the next run reuses them). Each look
+also checks the recording again: made private, deleted or taken back, it stops and goes back the same way (the
+machine's return drops it). The type's own deadline holds as in the worker (3 h for `object.sprite`): a run that hangs
+ends and is left to the machine. An owner's cancel is a cancel even when it comes while the run fails or stops. Pick
+reads the queue in pages, so newer too-long or unknown-length recordings never hide an older one it may take.
+`MEDIA_STAND_IN_MAX_HOURS=0` makes nothing here. A job made here succeeds (`result.made_here`),
 so the machine never makes it again; one that fails here is put back the same way and left to the machine.
 What it costs, measured (ffmpeg 6.1, one thread): a key-frame seek on a 1080p 3.2 Mbit/s recording is 0.12 CPU-s
 (0.33 for an exact seek); a recording's index is read and parsed at every seek, 3.9 MB and about 0.05 CPU-s per hour
