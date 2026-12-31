@@ -46,14 +46,15 @@ async function defaultHead(provider, key) {
 /**
  * A remote copy that records its upload SHA-256 receipt is judged by it here and in scheduled
  * verification alike: null = no receipt recorded, 'unknown' = the
- * HEAD carried no SHA-256 (no verdict either way), 'match', or 'mismatch' (other bytes at the key: corrupt).
+ * HEAD carried nothing to compare (no verdict either way), 'match', or 'mismatch' (other bytes at the key: corrupt).
  */
-// Where each remote's HEAD (vod-storage headObject) names the SHA-256 its upload receipt is held to.
-const RECEIPT_FIELD = { b2: 'metadataSha256', r2: 'checksumSha256' };
+// Where each remote's HEAD (vod-storage headObject) names what its upload receipt is held to: B2's SHA-256 metadata,
+// R2's ETag for an md5 receipt or its stored SHA-256 for one recorded before (r2-proof.js).
+const SEEN_RECEIPT = { b2: (h) => h?.metadataSha256, r2: (h, recorded) => require('../vod/r2-proof').seenReceipt(h, recorded) };
 function providerChecksumVerdict(loc, h) {
-    const field = RECEIPT_FIELD[loc.provider];
-    if (!field || !loc.provider_checksum) return null;
-    const seen = h?.[field];
+    const seenOf = SEEN_RECEIPT[loc.provider];
+    if (!seenOf || !loc.provider_checksum) return null;
+    const seen = seenOf(h, loc.provider_checksum);
     if (!seen) return 'unknown';
     return seen === loc.provider_checksum ? 'match' : 'mismatch';
 }
@@ -180,7 +181,8 @@ async function reconcile({ verify = false, hash = false, head = defaultHead, has
         } else if (providerChecksumVerdict(loc, h) === 'mismatch') {
             state = 'corrupt';
             found = ['hash_mismatch', { object_id: obj.id, provider: loc.provider, expected: loc.provider_checksum,
-                actual: h[RECEIPT_FIELD[loc.provider]], kind: `${loc.provider}_store_sha256` }];
+                actual: SEEN_RECEIPT[loc.provider](h, loc.provider_checksum),
+                kind: `${loc.provider}_store_${loc.provider === 'r2' && require('../vod/r2-proof').isMd5Receipt(loc.provider_checksum) ? 'md5' : 'sha256'}` }];
         }
         if (!await writeRemote(loc, state, Number(h.size))) continue;
         if (found) issue(...found);

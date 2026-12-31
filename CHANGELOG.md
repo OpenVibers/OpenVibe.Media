@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Popular recordings are copied to R2 again (2026-12-30).** Since #935 every copy to R2 sent `x-amz-checksum-sha256`
+  on each UploadPart, and R2 answered 501 "Header 'x-amz-checksum-sha256' with value '…' not implemented" (358 times
+  on 12-28, 0 promoted). R2 lists SHA-256 as a composite checksum only, and UploadPart's only checksum header is
+  Content-MD5. Copies now send what they sent before #935, and are proved by R2's ETag against the MD5s Media
+  computes over the bytes it sends, every part's too, plus the size. The receipt names its kind (`md5:…` or
+  `md5:…-N`). Before reading from B2, a copy sends R2 a 5 MiB two-part probe, so a refused try now costs 0 B2 bytes
+  (it cost about 197 MiB before). A refused recording waits 6 h, three same refusals in a row stop the round, and
+  `/api/ready` marks `fast_copies` degraded ("fast copies: refused by the store"). A probe whose proof fails (a size
+  short, a part's ETag) counts as a refusal like the 501, and so does any copy whose proof fails after R2 took it (a
+  wrong ETag, or a HEAD that shows the copy short or not at all): it
+  voids the probe's pass, from B2 or from a local file alike. Recordings waiting out a refusal no longer fill the
+  sweep's limit, so the other popular ones are still tried.
+
 - **Media answers at once, also while a long recording is finished (2026-12-30).** On 12-30 /api/ready went unanswered
   three times after a 20-hour recording (28.7 GB) was finished; `SELECT 1` took 5,136 ms on an idle database. A finished
   job's work directory (a 20-hour cut is tens of thousands of segments) was removed with `rmSync`, and the hourly sweep

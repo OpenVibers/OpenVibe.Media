@@ -272,6 +272,11 @@ function createMediaReadiness({ release, db: supplied, config, auth, recorder, e
         if (!remote.configured(name)) { checks.push({ name: `remote_${name}`, required: false, check: () => skip('not configured') }); continue; }
         checks.push({ name: `remote_${name}`, required: false, cacheMs: 60 * 1000, timeoutMs: 5000, check: () => remote.probe(name) });
     }
+    // Popular recordings copied to R2: degraded ("fast copies: refused by the store") once a promotion round stopped on
+    // R2 refusing the copies themselves, until a copy or a probe passes (vod-storage fastCopiesReady).
+    if (!drill && remote.fastCopies && remote.configured('r2')) {
+        checks.push({ name: 'fast_copies', required: false, description: 'popular recordings copied to R2', check: () => remote.fastCopies() });
+    }
     checks.push({
         name: 'events_outbox', required: false, description: 'durable outcome events to OpenVibe.Events',
         check: async () => {

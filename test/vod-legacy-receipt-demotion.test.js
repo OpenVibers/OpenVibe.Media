@@ -4,13 +4,14 @@
 // size in R2 keep the R2 copy. And the demotion sweep tries the VODs it tried least recently first, so ten it cannot
 // demote never keep the rest in R2 (it takes ten a pass).
 // A fake S3 (B2 and R2 buckets) is spoken to by the real AWS SDK through the storage engine. Like R2 it keeps the
-// SHA-256 a PUT sent and shows it on a HEAD with checksum mode; a copy seeded as legacy has none.
+// SHA-256 a PUT sent and shows it on a HEAD with checksum mode (a copy seeded as legacy has none), and its ETags are MD5s.
 const assert = require('assert');
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
+const r2Like = require('./helpers/r2-like');
 
 (async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-legacy-demotion-'));
@@ -45,9 +46,10 @@ const path = require('path');
             if (!key) { res.writeHead(200); return res.end(); }
             log.push(`${req.method} ${bucket}`);
             const obj = store.get(key);
+            if (bucket === 'r2-bucket' && r2Like.multipart(req, res, { url: u, bucket, key, body: Buffer.concat(chunks) }, (k, b) => store.set(k, { body: b, checksum: null }))) return;
             if (req.method === 'HEAD' || req.method === 'GET') {
                 if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
-                const headers = { 'Content-Length': obj.body.length, ETag: '"e"', 'Content-Type': 'video/webm' };
+                const headers = { 'Content-Length': obj.body.length, ETag: r2Like.etag(obj.body), 'Content-Type': 'video/webm' };
                 if (obj.meta) headers['x-amz-meta-sha256'] = obj.meta;
                 if (obj.checksum && req.headers['x-amz-checksum-mode'] === 'ENABLED') {
                     headers['x-amz-checksum-sha256'] = obj.checksum;
@@ -63,7 +65,7 @@ const path = require('path');
                 const sent = req.headers['x-amz-checksum-sha256'] || /x-amz-checksum-sha256:([A-Za-z0-9+/=]+)/.exec(Buffer.concat(chunks).toString('latin1'))?.[1] || null;
                 if (sent && sent !== b64(body)) { res.writeHead(400, { 'Content-Type': 'application/xml' }); return res.end('<Error><Code>BadDigest</Code></Error>'); }
                 store.set(key, { body, checksum: sent ? b64(body) : null });
-                res.writeHead(200, { ETag: '"e"', ...(sent ? { 'x-amz-checksum-sha256': b64(body) } : {}) });
+                res.writeHead(200, { ETag: r2Like.etag(body), ...(sent ? { 'x-amz-checksum-sha256': b64(body) } : {}) });
                 return res.end();
             }
             if (req.method === 'DELETE') { store.delete(key); res.writeHead(204); return res.end(); }
@@ -142,7 +144,8 @@ const path = require('path');
         const key = await addVod(3, 'b2');
         const up = await storage.promoteToR2(3, { trigger: 'admin', reason: 'test: a B2 copy from before receipts' });
         assert.strictEqual(up.ok, true, JSON.stringify(up));
-        assert.deepStrictEqual(await rows(3), [['b2', null, null], ['r2', b64(bytes), hex(bytes)]], 'the R2 receipt is recorded');
+        assert.deepStrictEqual(await rows(3), [['b2', null, null], ['r2', `md5:${crypto.createHash('md5').update(bytes).digest('hex')}`, hex(bytes)]],
+            'the R2 receipt (its MD5 ETag) is recorded');
         const res = await storage.demoteFromR2(3, { trigger: 'admin', reason: 'test: idle' });
         assert.strictEqual(res.ok, true, JSON.stringify(res));
         assert.strictEqual(await providerOf(3), 'b2');
