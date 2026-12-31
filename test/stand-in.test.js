@@ -396,6 +396,41 @@ process.on('exit', (code) => { if (!completed && code === 0) { console.error('st
         }
         console.log('✅ the service stops during a look: nothing is claimed or started after it');
 
+        // ── stop-during-resume-claim: the job already holds adopted sheets and the service stops at its claim ──
+        // Before: the pre-start put-back cleared the checkpoint, so the next run made sheet 2 again.
+        {
+            await clean();
+            const sheets = { sprite_sheets: [{ object_id: 'mobj_sheet_two', first: 60, count: 60 }] };
+            const resumeJob = await job('object.sprite', await mk('stopped at the claim of a resumed job', { hoursAgo: 0.01 }), 'system:enrich-new');
+            await queue.saveCheckpoint(resumeJob, sheets);
+            let starts2 = 0;
+            standIn._reset({ now: () => Date.now(), sleep: async () => {}, idle: () => true, taken: async () => false, headroom: async () => answer,
+                run: async (j, ctx) => { starts2++; await untilAborted(j, ctx); } });
+            const realClaim3 = queue.claim;
+            queue.claim = async (types, opts) => { const r = await realClaim3(types, opts); standIn.stop(); return r; };
+            let took2;
+            try { took2 = await standIn.tick(); } finally { queue.claim = realClaim3; }
+            const back = await queue.get(resumeJob);
+            assert.deepStrictEqual([took2, starts2, back.status, back.started_at, Number(back.attempts), JSON.parse(back.checkpoint)], [null, 0, 'queued', null, 0, sheets],
+                'stopped at the claim: no start, the sheets it already held are kept');
+            // The service runs again: the next run receives the same sheets.
+            standIn._reset({ now: () => Date.now(), sleep: async () => {}, idle: () => true, taken: async () => false, headroom: async () => answer,
+                run: async (j, ctx) => { starts2++; got = ctx.checkpoint; await untilAborted(j, ctx); } });
+            let got = null;
+            assert.strictEqual(await standIn.tick(), resumeJob);
+            await new Promise((r) => setImmediate(r));
+            assert.deepStrictEqual(got, sheets, 'the next run starts from the sheets already adopted');
+            standIn._current().abort('the test ends', true);
+            await finish();
+            // Control: a job that had no checkpoint stays without one.
+            await clean();
+            const plain = await job('object.sprite', await mk('stopped at the claim, nothing adopted', { hoursAgo: 0.01 }), 'system:enrich-new');
+            queue.claim = async (types, opts) => { const r = await realClaim3(types, opts); standIn.stop(); return r; };
+            try { await standIn.tick(); } finally { queue.claim = realClaim3; }
+            assert.strictEqual((await queue.get(plain)).checkpoint, null, 'no checkpoint before, none after');
+        }
+        console.log('✅ stopped at the claim of a resumed job: the adopted sheets are kept');
+
         // ── stale-local: a local row whose file is gone, with a readable R2 copy: never a remote read here ──
         // Before: the pick went by the location row only, and the run took the router's next candidate, a presigned R2 link.
         await clean();

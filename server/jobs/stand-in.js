@@ -19,7 +19,7 @@
  * directory is removed, so no half picture is kept and the machine makes it from the start. Only the last seconds,
  * while the finished sheets are adopted, are not stopped (the service's stop, a lost lease or a cancel still stop them:
  * the checkpoint naming the sheets already adopted then stays, so the next run reuses them). The service's stop also
- * ends a look still under way: it takes nothing, and a claim it made goes back before anything starts. Each look also checks the
+ * ends a look still under way: it takes nothing, and a claim it made goes back before anything starts, keeping the checkpoint the job already had. Each look also checks the
  * recording again (made private, deleted or taken back: it goes back the same way) and the type's own deadline (a run
  * that hangs ends and is left to the machine); an owner's cancel that comes while a run fails or stops is a cancel.
  * A job made here succeeds like any other (result made_here), so the machine never makes it again; one that fails here
@@ -111,7 +111,8 @@ async function tick({ now = deps.now() } = {}) {
     if (!cfg().standIn || current || require('../drill').enabled || now < restUntil) return null;
     if (!deps.idle()) { leftToMachine.clear(); say(null); return null; }
     // Stopped while this look waits (the service stops between the worker's check and here): it takes nothing, and a
-    // claim it already made goes back as it was before anything starts.
+    // claim it already made goes back as it was before anything starts (nothing ran yet, so a checkpoint the job
+    // already had, the sheets an earlier stop left adopted, is not this claim's to clear).
     const mine = epoch;
     const h = await deps.headroom();
     if (mine !== epoch) return null;
@@ -122,7 +123,7 @@ async function tick({ now = deps.now() } = {}) {
     const job = await queue.claim([], { id: row.id, leaseS: cfg().leaseS, by: STAND_IN(), fresh: true });
     if (!job) return null;
     if (mine !== epoch || current) {
-        try { await queue.putBack(job.id, { token: job.lease_token }); } catch (e) { console.warn(`[Jobs] stand-in: ${job.id} could not be put back: ${e.message}`); }
+        try { await queue.putBack(job.id, { token: job.lease_token, keepCheckpoint: true }); } catch (e) { console.warn(`[Jobs] stand-in: ${job.id} could not be put back: ${e.message}`); }
         return null;
     }
     say('working', 'the work machine is away: the hover pictures of new recordings are made here meanwhile');

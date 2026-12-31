@@ -843,7 +843,7 @@ machine's return drops it). The type's own deadline holds as in the worker (3 h 
 ends and is left to the machine. An owner's cancel is a cancel even when it comes while the run fails or stops: the
 put-back reads it under the job's row lock and ends the job cancelled (so do the worker's retry and defer), and a cancel
 of a running job asks only while it still runs. The service's stop also ends a look under way: it takes nothing, and a
-claim it already made goes back before anything starts. Pick
+claim it already made goes back before anything starts, keeping any checkpoint the job already had (sheets an earlier stop left adopted). Pick
 reads the queue in pages, so newer too-long or unknown-length recordings never hide an older one it may take.
 `MEDIA_STAND_IN_MAX_HOURS=0` makes nothing here. A job made here succeeds (`result.made_here`),
 so the machine never makes it again; one that fails here is put back the same way and left to the machine.
