@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Live's stream cards can tell a black recording too (2026-12-31).** `GET /vods/latest-thumbs` now carries
+  `picture_dark` beside `audio_only` for each stream's newest public recording, said exactly as the VOD answer says it:
+  true only while the row is marked and its picture is still the judged black frame. Rows made before migration `0054`
+  and pictures written since read false; a failed lookup is still a 500. The field is new, so older readers ignore it.
+
 - **New recordings get their hover pictures here while the work machine is away (2026-12-30).** The poster was
   already made here at finalize; the hover pictures waited in the heavy lane for the machine. While no machine takes a
   job and the host's headroom says run, this server now makes the hover pictures of new public and unlisted

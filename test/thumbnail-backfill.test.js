@@ -71,7 +71,7 @@ const { spawnSync } = require('child_process');
     const newestSlotVod = await insert({ title: 'slot newest audio', thumb: '/t/vod-present-1.jpg', audio: true, managed_stream_id: 77 });
     assert.ok(olderSlotVod < newestSlotVod);
     const thumb = (await db.latestVodThumbsByManagedStreams('live', [77]))[77];
-    assert.deepStrictEqual(thumb, { vod_id: newestSlotVod, thumbnail_url: '/t/vod-present-1.jpg', audio_only: true },
+    assert.deepStrictEqual(thumb, { vod_id: newestSlotVod, thumbnail_url: '/t/vod-present-1.jpg', audio_only: true, picture_dark: false },
         'latest-thumbs picks the newest row and carries audio_only for the card');
 
     assert.strictEqual(jobs.hasPicture({ thumbnail_url: '/t/vod-present-1.jpg' }), true, 'present file is a picture');

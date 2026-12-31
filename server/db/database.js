@@ -354,22 +354,25 @@ async function listVods(appId, filters = {}) {
  * Latest finished public VOD (id + thumbnail + whether it is audio-only) per managed stream — one batch
  * query. The pick is deterministic (newest created_at, then newest id); two rows of one stream can share
  * a created_at, and the old join on created_at alone let either answer. `audio_only` lets the card say
- * "no picture to show" instead of naming a 1×1 fallback for a broadcast with no camera.
+ * "no picture to show" instead of naming a 1×1 fallback for a broadcast with no camera. `picture_dark`: the video
+ * is black all the way and its picture is that judged black frame, said as the VOD answer says it
+ * (thumbnail-service pictureDark): a row made before the mark existed (NULL) or a picture written since reads false.
  */
 async function latestVodThumbsByManagedStreams(appId, managedStreamIds) {
     const ids = (managedStreamIds || []).map(n => parseInt(n, 10)).filter(Number.isFinite);
     if (!ids.length) return {};
     const ph = ids.map(() => '?').join(',');
     const rows = await all(`
-        SELECT DISTINCT ON (v.managed_stream_id) v.managed_stream_id, v.id, v.thumbnail_url, v.audio_only
+        SELECT DISTINCT ON (v.managed_stream_id) v.managed_stream_id, v.id, v.thumbnail_url, v.audio_only, v.picture_dark
         FROM vods v
         WHERE v.app_id = ? AND v.managed_stream_id IN (${ph})
           AND v.is_public = 1 AND COALESCE(v.is_recording, 0) = 0 AND COALESCE(v.clips_only, 0) = 0
         ORDER BY v.managed_stream_id, v.created_at DESC NULLS LAST, v.id DESC`,
         [appId, ...ids]);
+    const { pictureDark } = require('../thumbnails/thumbnail-service');
     const out = {};
     for (const r of rows) {
-        out[r.managed_stream_id] = { vod_id: r.id, thumbnail_url: r.thumbnail_url, audio_only: !!r.audio_only };
+        out[r.managed_stream_id] = { vod_id: r.id, thumbnail_url: r.thumbnail_url, audio_only: !!r.audio_only, picture_dark: pictureDark(r) };
     }
     return out;
 }

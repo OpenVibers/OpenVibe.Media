@@ -387,8 +387,9 @@ router.get('/', tenantAuth({ verb: 'list', allowUser: true }), async (req, res) 
 });
 
 // ── Latest VOD thumbnail per managed stream (batch) ──────────
-// GET /latest-thumbs?managed_stream_ids=1,2,3 → { "<msid>": { vod_id, thumbnail_url, audio_only } }
+// GET /latest-thumbs?managed_stream_ids=1,2,3 → { "<msid>": { vod_id, thumbnail_url, audio_only, picture_dark } }
 // audio_only: the recording has no frame to show (a camera-less broadcast); its picture is the avatar card.
+// picture_dark: the video is black all the way and the picture is that black frame (as the VOD answer says it).
 router.get('/latest-thumbs', tenantAuth({ verb: 'list', allowUser: true }), async (req, res) => {
     try {
         const ids = String(req.query.managed_stream_ids || '').split(',').filter(Boolean);
