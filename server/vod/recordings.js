@@ -343,6 +343,10 @@ async function close(appId, key) {
  * every part) changes first, in its own transaction, so a failure with the parts never leaves it behind; then the
  * other parts, each row with its object and (given `syncAudience`, sharing.js) its share row, the audience /v/<id>
  * obeys. The parts made private get new picture names once that commits.
+ *
+ * Any VOD, part of a recording or not: the clips cut from it (and from each other part) in its own time are never more
+ * visible than it, lowered last in their own transaction (vod-clip-caps.js), so a failure there throws and the app's
+ * retry of the same change lowers them then.
  */
 async function syncPart(vodId, { visibility, title, syncAudience = null } = {}) {
     const raw = db.getDb();
@@ -363,10 +367,12 @@ async function syncPart(vodId, { visibility, title, syncAudience = null } = {}) 
             await model.updateObject(p.recording_object_id, { metadata: { ...model.parseJson(obj.metadata, {}), title: baseTitle(title) } });
         }
     });
+    const vods = [Number(vodId)];
     if (visibility !== undefined) {
         await locked(async (p, vis) => {
             const others = await db.all(`SELECT p.vod_id, v.visibility, v.is_public FROM media_recording_parts p JOIN vods v ON v.id = p.vod_id
                 WHERE p.recording_object_id = ? AND p.vod_id <> ?`, [p.recording_object_id, Number(vodId)]);
+            vods.push(...others.map((o) => Number(o.vod_id)));
             const hidden = [];
             for (const o of others) {
                 await db.setVodVisibility(o.vod_id, vis);   // the row and its object together
@@ -388,6 +394,22 @@ async function syncPart(vodId, { visibility, title, syncAudience = null } = {}) 
                     const pictures = require('../thumbnails/private-pictures');
                     for (const id of hidden) await pictures.rename('vod', id).catch((err) => console.warn('[Recordings] pictures not renamed:', err.message));
                     for (const id of hiddenClips) await pictures.rename('clip', id).catch((err) => console.warn('[Recordings] clip pictures not renamed:', err.message));
+                });
+            }
+        });
+        await raw.tx(async () => {
+            // The recording first, as every change to it locks it (above, recording-clip-caps.js): then its VODs, then clips.
+            const p = await db.get('SELECT recording_object_id FROM media_recording_parts WHERE vod_id = ?', [Number(vodId)]);
+            if (p) await db.get('SELECT object_id FROM media_recordings WHERE object_id = ? FOR UPDATE', [p.recording_object_id]);
+            const hidden = [];
+            for (const id of vods) {
+                for (const c of await require('./vod-clip-caps').capInTx(id, { syncAudience })) if (c.to === 'private') hidden.push(c.id);
+            }
+            if (!outer) await require('../events').recordObjectChanges();
+            if (hidden.length) {
+                raw.afterCommit(async () => {
+                    const pictures = require('../thumbnails/private-pictures');
+                    for (const id of hidden) await pictures.rename('clip', id).catch((err) => console.warn('[Recordings] clip pictures not renamed:', err.message));
                 });
             }
         });

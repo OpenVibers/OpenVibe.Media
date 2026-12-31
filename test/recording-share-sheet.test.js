@@ -133,6 +133,11 @@ const express = require('express');
         assert.strictEqual(put.status, 200, put.text);
         const rec = put.body.id;
         const shareOf = async (id) => (await sharing.shareOf('vod', id)).audience;
+        // A viewer's clip of part 2 cut in that part's own time, not in recording time (server/vod/vod-clip-caps.js).
+        const ownTime = (await db.createClip({ app_id: 'live', vod_id: p2, stream_id: 4410, user_id: 9, title: 'garden moment',
+            start_time: 1, end_time: 3, duration_seconds: 2, visibility: 'public', status: 'ready' })).lastInsertRowid;
+        await sharing.register('clip', ownTime, 'public');
+        const clipNow = async () => [(await db.getClipById(ownTime)).visibility, (await sharing.shareOf('clip', ownTime)).audience];
         const columnOf = async (id) => (await db.getVodById(id)).visibility;
 
         assert.strictEqual((await call('GET', `/o/${rec}/master.m3u8`)).status, 200, 'the joined video plays while public');
@@ -149,7 +154,8 @@ const express = require('express');
         assert.strictEqual(await shareOf(p2), 'private', 'and its share row');
         assert.strictEqual((await call('GET', `/v/${p2}`, { as: STRANGER, headers: bytes })).status, 404, 'a stranger gets no part 2');
         assert.strictEqual((await call('GET', `/v/${p2}`, { headers: bytes })).status, 404, 'nor does anyone signed out');
-        console.log('✅ Private on the sheet: the joined video and every part follow');
+        assert.deepStrictEqual(await clipNow(), ['private', 'private'], 'a clip cut on part 2 in its own time follows the sheet');
+        console.log('✅ Private on the sheet: the joined video, every part and their clips follow');
 
         // ── A late call carrying the older choice never brings the video back ──
         await recordings.syncPart(p1, { visibility: 'public', syncAudience: sharing.syncAudience });
@@ -176,6 +182,7 @@ const express = require('express');
         assert.strictEqual((await call('GET', `/o/${rec}/master.m3u8`)).status, 200, 'the joined video plays');
         assert.deepStrictEqual([await columnOf(p2), await shareOf(p2)], ['public', 'public']);
         assert.strictEqual((await call('GET', `/v/${p2}`, { as: STRANGER, headers: bytes })).status, 200);
+        assert.deepStrictEqual(await clipNow(), ['private', 'private'], 'Everyone again never opens the clip');
 
         // ── Specific people on the sheet: private for everyone else, every part too ──
         r = await call('PUT', `/api/v1/vod/${p1}/share`, { as: OWNER, body: { audience: 'people', members: [] } });
