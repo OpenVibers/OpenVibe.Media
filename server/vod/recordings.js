@@ -215,6 +215,46 @@ async function windowRows(obj, startMs, endMs, { derive = true, fresh = false } 
     return timeline.clipRows(timeline.joinRows(plan.rows, { lengths: plan.lengths }), startMs, endMs);
 }
 
+const RANK = { private: 0, unlisted: 1, public: 2 };
+/** A row's visibility as its readers see it: one of the three words, else is_public's (database.js, syncPart). */
+const shownOf = (v) => (v && RANK[v.visibility] != null ? v.visibility : (v && Number(v.is_public) ? 'public' : 'private'));
+
+/**
+ * A part that joins a recording (setParts, attachTimelineVod) gets the recording's visibility, so one added after its
+ * owner chose Private or Specific people does not start out public. Inside setParts' transaction, under the
+ * recording's lock (syncPart takes the same one). The recording's visibility is the lowest of its object and of the
+ * parts that stay (one left private before #886 counts); a recording formed now has its first part's. Each joining
+ * part more visible than that gets it: its row, its object and its share row, as syncPart sets the other parts. Never
+ * raised. A joining part is read again with its share row and row locked, in the share sheet's order (share row,
+ * then row), so a choice saved on it meanwhile is the one compared, and `byId` is refreshed for the checks and the
+ * recording object after this. Answers the lowered parts ([{ id, to }]).
+ */
+async function joinAtRecordingVisibility(rec, prior, list, byId) {
+    const ids = list.map((p) => p.vod_id);
+    const staying = rec ? new Set((await partsOf(rec.object_id)).map((p) => Number(p.vod_id))) : new Set();
+    const joining = ids.filter((id) => !staying.has(id)).sort((x, y) => x - y);
+    if (!joining.length) return [];
+    await db.all("SELECT resource_id FROM shares WHERE service = 'media' AND kind = 'vod' AND resource_id = ANY(?) ORDER BY resource_id FOR UPDATE",
+        [joining.map(String)]);
+    await db.all('SELECT id FROM vods WHERE id = ANY(?) ORDER BY id FOR UPDATE', [joining]);
+    for (const f of await db.all('SELECT id, visibility, is_public FROM vods WHERE id = ANY(?)', [ids])) {
+        const v = byId.get(Number(f.id));
+        if (v) Object.assign(v, { visibility: shownOf(f), is_public: f.is_public });
+    }
+    let base = rec ? (prior && RANK[prior.visibility] != null ? prior.visibility : 'private') : byId.get(ids[0]).visibility;
+    for (const id of staying) if (byId.has(id) && RANK[byId.get(id).visibility] < RANK[base]) base = byId.get(id).visibility;
+    const lowered = [];
+    for (const id of joining) {
+        const v = byId.get(id);
+        if (RANK[v.visibility] <= RANK[base]) continue;
+        await require('../sharing').syncShareAudience(db.getDb(), 'vod', id, base);
+        await db.setVodVisibility(id, base);   // the row and its object together
+        Object.assign(v, { visibility: base, is_public: base === 'public' ? 1 : 0 });
+        lowered.push({ id, to: base });
+    }
+    return lowered;
+}
+
 /** The title a recording shows: the first part's, without a " (Part 1)" the app may have added. */
 const baseTitle = (t) => String(t || 'Recording').replace(/\s*\(part \d+\)\s*$/i, '').slice(0, 200) || 'Recording';
 
@@ -247,6 +287,7 @@ async function setParts(appId, key, parts, { title = null, state = null, timelin
         // Older Live writers may send fewer than two parts. A verified recording
         // is not deleted, shortened or reassigned by those grouping messages.
         if (tracked && !timeline) return prior.id;
+        const lowered = list.length >= (timeline ? 1 : 2) ? await joinAtRecordingVisibility(rec, prior, list, byId) : [];
         if (timeline) {
             const first = byId.get(list[0]?.vod_id);
             if (!first || appId !== 'live' || String(key) !== 'stream:' + first.stream_id || first.user_id == null
@@ -287,6 +328,18 @@ async function setParts(appId, key, parts, { title = null, state = null, timelin
         for (const [i, p] of list.entries()) {
             await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, ?, ?, ?, ?)',
                 [id, i + 1, p.vod_id, p.gap_before_ms, p.stream_offset_ms]);
+        }
+        if (lowered.length) {
+            const events = require('../events');
+            await events.recordObjectChanges();
+            events.kick();
+            const hidden = lowered.filter((x) => x.to === 'private').map((x) => x.id);
+            if (hidden.length) {
+                raw.afterCommit(async () => {
+                    const pictures = require('../thumbnails/private-pictures');
+                    for (const v of hidden) await pictures.rename('vod', v).catch((err) => console.warn('[Recordings] pictures not renamed:', err.message));
+                });
+            }
         }
         return id;
     });
