@@ -246,7 +246,7 @@ async function localReferences() {
     const sessions = new Set((await db.all("SELECT id FROM media_uploads WHERE status IN ('active', 'completing')")).map(r => r.id));
     const jobs = new Set((await db.all("SELECT id FROM media_jobs WHERE status IN ('queued', 'running')")).map(r => r.id));
     // Work directories moved aside for removal (jobs/derive.js cleanupWork): when each last changed. A removal under way
-    // unlinks in it all the time; one unchanged for an hour failed and is reported, as its .jobs/<id> was before.
+    // removes files in it all the time; one unchanged for an hour failed and is reported, as its .jobs/<id> was before.
     const gone = new Map();
     const goneRoot = path.resolve(config.objects.path, '.jobs-gone');
     let goneNames = [];

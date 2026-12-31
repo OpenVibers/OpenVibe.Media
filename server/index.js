@@ -254,7 +254,8 @@ const ready = (async () => {
 
     // Readiness: required = database + writable storage; optional (degraded) = Network key, remote tiers, events outbox.
     {
-        require('./loop-watch').start();   // the event loop's longest pause of the last minute, in /api/ready's details
+        // The event loop's longest pause of the last minute, in /api/ready's details. Not in a drill: it starts no timer.
+        if (!drill.enabled) require('./loop-watch').start();
         const vodStorageForReady = require('./vod/vod-storage');
         observability.mountReady(app, instrumented.registry, {
             release: release.release, db, config, auth,
