@@ -70,8 +70,10 @@ function decide(reading, { now = Date.now(), graceMs = 0 } = {}) {
 
 let reader = readJobs;
 let clock = () => Date.now();
-let state = { away: false, reason: null, since: null, full: new Set(), lookedAt: null };
+let state = { away: false, reason: null, since: null, full: new Set(), lookedAt: null, triedAt: null, failed: false };
 let pending = null;
+// Tenants refused as full while a look reads (noteFull): newer than that reading, so they stay full after it.
+let refusedDuringLook = null;
 
 function note(next, now, sinceMs = now) {
     if (next.reason === state.reason && (!next.reason || [...next.full].join() === [...state.full].join())) {
@@ -90,18 +92,29 @@ function note(next, now, sinceMs = now) {
 }
 
 /** Look now when one is due (every LOOK_AWAY_MS while away, PRESENT_LOOK_MS otherwise); → status(). A failed read
- *  keeps the last state. `force` looks whatever the time. */
+ *  keeps the last state for the sweeps (the ready check is skipped then) and is tried again at the next due look, not
+ *  per call. A tenant refused as full while a look reads stays full after it: the refusal is newer. `force` looks
+ *  whatever the time. */
 async function check({ now = clock(), force = false } = {}) {
     const every = state.away ? LOOK_AWAY_MS : PRESENT_LOOK_MS;
-    if (!force && state.lookedAt != null && now >= state.lookedAt && now - state.lookedAt < every) return status();
+    // A failed look waits its turn too: otherwise every asking() (one per item) read again and logged the failure.
+    if (!force && state.triedAt != null && now >= state.triedAt && now - state.triedAt < every) return status();
     if (pending) return await pending;
     pending = (async () => {
+        state.triedAt = now;
+        refusedDuringLook = new Set();
         try {
             const reading = await reader({ now });
+            const late = [...refusedDuringLook].filter((a) => !(reading.full || []).includes(a));
+            const merged = late.length ? { ...reading, full: [...(reading.full || []), ...late].sort() } : reading;
             state.lookedAt = now;
-            const next = decide(reading, { now, graceMs: holdMs() });
+            state.failed = false;
+            const next = decide(merged, { now, graceMs: holdMs() });
             note(next, now, next.reason === 'no_taker' ? reading.dueSinceMs : now);
-        } catch (err) { console.warn('[Jobs] work machine look:', err.message); }
+        } catch (err) {
+            state.failed = true;
+            console.warn('[Jobs] work machine look:', err.message);
+        } finally { refusedDuringLook = null; }
         return status();
     })();
     try { return await pending; } finally { pending = null; }
@@ -109,7 +122,9 @@ async function check({ now = clock(), force = false } = {}) {
 
 /** An enqueue of this tenant's heavy lane was refused as full (queue.js): away at once, without waiting for a look. */
 function noteFull(appId, { now = clock() } = {}) {
-    if (!appId || state.full.has(appId)) return;
+    if (!appId) return;
+    if (refusedDuringLook) refusedDuringLook.add(appId);
+    if (state.full.has(appId)) return;
     note({ reason: 'queue_full', full: [...state.full, appId].sort() }, now);
 }
 
@@ -126,6 +141,7 @@ function status() {
     return {
         away: state.away, reason: state.reason, since: state.since == null ? null : new Date(state.since).toISOString(),
         full: [...state.full], looked_at: state.lookedAt == null ? null : new Date(state.lookedAt).toISOString(),
+        read_failed: state.failed,
     };
 }
 
@@ -133,6 +149,7 @@ function status() {
 async function readyCheck({ now = clock() } = {}) {
     const s = await check({ now });
     if (s.looked_at == null) return { skipped: 'media_jobs could not be read yet' };   // never a pretend pass
+    if (s.read_failed) return { skipped: 'media_jobs could not be read at the last look', detail: s };   // nor a stale one
     if (!s.away) return { ok: true, detail: s };
     return { ok: false, error: `work machine away since ${s.since}: ${WHY[s.reason]}${s.full.length ? ` (${s.full.join(', ')})` : ''}`, detail: s };
 }
@@ -141,7 +158,8 @@ function _reset({ read = readJobs, now = () => Date.now() } = {}) {
     reader = read;
     clock = now;
     pending = null;
-    state = { away: false, reason: null, since: null, full: new Set(), lookedAt: null };
+    refusedDuringLook = null;
+    state = { away: false, reason: null, since: null, full: new Set(), lookedAt: null, triedAt: null, failed: false };
 }
 
 module.exports = { check, decide, noteFull, asking, noTaker, status, readyCheck, readJobs, NO_TAKER_MS, LOOK_AWAY_MS, PRESENT_LOOK_MS, _reset };

@@ -127,6 +127,53 @@ const path = require('path');
         assert.ok(lines[5] && /work machine look: database gone/.test(lines[5]));
         assert.deepStrictEqual(await machine.readyCheck({ now: tick(T0 + min) }), { skipped: 'media_jobs could not be read yet' }, 'never read: skipped, not ok');
 
+        // A look read before a refusal (the lane had 49; the 50th was queued and the next refused while it read): the
+        // refusal is newer and stands, no "back" is said, the tenant is still not asked.
+        let release = null;
+        machine._reset({ read: () => new Promise((r) => { release = () => r({ full: [], dueSinceMs: null, taken: true }); }), now: () => fakeNow });
+        const inFlight = machine.check({ now: tick(T0) });
+        machine.noteFull('live', { now: tick(T0 + 1000) });
+        release();
+        s = await inFlight;
+        assert.deepStrictEqual([s.away, s.reason, s.full, machine.asking('live')], [true, 'queue_full', ['live'], false], 'a refusal during the look is not undone by its older reading');
+        assert.strictEqual(lines.filter((l) => /work machine back/.test(l)).length, 2, 'no "back" while the lane is full');
+        // The same with the tenant already known full: its refusal during the look keeps it full.
+        reading = { full: ['live'], dueSinceMs: null, taken: true };
+        machine._reset({ read: async () => reading, now: () => fakeNow });
+        await machine.check({ now: tick(T0) });
+        machine._reset({ read: () => new Promise((r) => { release = () => r({ full: [], dueSinceMs: null, taken: true }); }), now: () => fakeNow });
+        machine.noteFull('live', { now: tick(T0) });
+        const again = machine.check({ now: tick(T0 + 4 * min), force: true });
+        machine.noteFull('live', { now: tick(T0 + 4 * min) });
+        release();
+        assert.deepStrictEqual((await again).full, ['live']);
+        // The next look that reads room clears it.
+        machine._reset({ read: async () => ({ full: [], dueSinceMs: null, taken: true }), now: () => fakeNow });
+        assert.strictEqual((await machine.check({ now: tick(T0) })).away, false);
+
+        // A good look, then media_jobs cannot be read: /api/ready is skipped, never "ok" from the old reading.
+        let failing = false;
+        let tries = 0;
+        machine._reset({ read: async () => { tries++; if (failing) throw new Error('database gone'); return { full: ['live'], dueSinceMs: null, taken: true }; }, now: () => fakeNow });
+        await machine.check({ now: tick(T0) });
+        failing = true;
+        const ready2 = await machine.readyCheck({ now: tick(T0 + 4 * min) });
+        assert.strictEqual(ready2.skipped, 'media_jobs could not be read at the last look', 'a failed read is not a pass');
+        assert.strictEqual(ready2.ok, undefined);
+        // ...and the sweeps' per-item asking() does not read (and log) once per item: one try per look interval.
+        const triesBefore = tries;
+        const linesBefore = lines.length;
+        for (let i = 0; i < 20; i++) { machine.asking('live'); await new Promise((r) => setImmediate(r)); }
+        assert.strictEqual(tries, triesBefore, 'no read per item after a failed look');
+        assert.strictEqual(lines.length, linesBefore, 'no line per item');
+        tick(T0 + 7 * min);
+        for (let i = 0; i < 20; i++) { machine.asking('live'); await new Promise((r) => setImmediate(r)); }
+        assert.strictEqual(tries, triesBefore + 1, 'one try once the look is due');
+        assert.strictEqual(lines.length, linesBefore + 1, 'one line for it');
+        assert.strictEqual(machine.asking('live'), false, 'what was known still holds for the sweeps');
+        failing = false;
+        assert.strictEqual((await machine.readyCheck({ now: tick(T0 + 10 * min) })).ok, false, 'read again: away, reported');
+
         // decide() itself, pure.
         assert.deepStrictEqual(machine.decide({ full: [], dueSinceMs: T0, taken: false }, { now: T0 + 30 * min, graceMs: 30 * min }), { reason: null, full: [] }, 'a recording\'s hour of waiting is added');
         assert.deepStrictEqual(machine.decide({ full: [], dueSinceMs: T0, taken: true }, { now: T0 + 60 * min }), { reason: null, full: [] }, 'a job was taken lately');
