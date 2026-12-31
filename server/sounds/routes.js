@@ -571,6 +571,43 @@ router.get('/:snd', read, limits('media.sound.read'), async (req, res) => {
     } catch (err) { sendError(res, err); }
 });
 
+// The explorer reads the GET ?made_from=me projection in process, not with a tenant credential.
+async function madeFrom(appId, maker, before, limit, explorer = false) {
+    // /me spans the signed-in subject's objects, never app-local numeric ids. Each
+    // quoted object must still be in the tenant of the sound that quotes it.
+    const mine = explorer ? { sql: 'o.owner_subject = ?', params: [maker.owner] } : quotesMine({ appId }, maker);
+    const scope = explorer ? '' : 's2.app_id = ? AND ';
+    const rows = await db.all(`SELECT s.id, s.app_id, s.title, s.visibility, s.status, s.owner_subject, s.owner_user_id, s.withdrawn_by, s.created_at, i.object_id, i.from_ms, i.to_ms
+          FROM media_sounds s JOIN media_sound_inputs i ON i.sound_id = s.id JOIN media_objects o ON o.id = i.object_id
+         WHERE s.id IN (SELECT i2.sound_id FROM media_sound_inputs i2 JOIN media_objects o ON o.id = i2.object_id JOIN media_sounds s2 ON s2.id = i2.sound_id
+                         WHERE ${scope}o.app_id = s2.app_id AND s2.status != 'deleted' AND ${mine.sql}${before ? ' AND s2.id < ?' : ''}
+                         GROUP BY i2.sound_id ORDER BY i2.sound_id DESC LIMIT ?)
+           AND o.app_id = s.app_id AND ${mine.sql}
+         ORDER BY s.id DESC, i.object_id, i.from_ms`, [...(explorer ? [] : [appId]), ...mine.params, ...(before ? [before] : []), limit, ...mine.params]);
+    const sounds = new Map();
+    for (const r of rows) {
+        if (!sounds.has(r.id)) {
+            // A sound made for an app's user is owned by their Network subject (storedMakerOf): theirs by user id too.
+            const yours = ownedBy({ subject: maker.owner, userId: maker.userId }, r);
+            sounds.set(r.id, { id: r.id, ...(explorer ? { app_id: r.app_id } : {}), title: r.visibility === 'private' && !yours ? null : r.title,
+                visibility: r.visibility, status: r.status, yours,
+                withdrawn_by_you: r.status === 'withdrawn' && r.withdrawn_by === maker.owner, moments: [], created_at: r.created_at });
+        }
+        const m = sounds.get(r.id).moments;
+        if (!m.some((x) => x.object_id === r.object_id && x.from_ms === Number(r.from_ms) && x.to_ms === Number(r.to_ms))) {
+            m.push({ object_id: r.object_id, from_ms: Number(r.from_ms), to_ms: Number(r.to_ms) });
+        }
+    }
+    const list = [...sounds.values()];
+    return { sounds: list, next_before: list.length === limit ? list[list.length - 1].id : null };
+}
+
+async function explorerSounds(subject, cursor) {
+    if (!ids.isSubjectId('user', subject)) throw new Error('A user subject is required');
+    const before = typeof cursor === 'string' && SOUND_ID.test(cursor) ? cursor : null;
+    return madeFrom(null, { owner: subject, userId: null }, before, 50, true);
+}
+
 router.get('/', read, limits('media.sound.read'), async (req, res) => {
     try {
         const maker = makerOf(req);
@@ -578,30 +615,8 @@ router.get('/', read, limits('media.sound.read'), async (req, res) => {
         if (req.query.made_from !== 'me') return problem(res, 400, 'media.sound.invalid', 'Ask for ?made_from=me');
         const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 50));
         const before = SOUND_ID.test(String(req.query.before || '')) ? String(req.query.before) : null;
-        const mine = quotesMine(req, maker);
-        const rows = await db.all(`SELECT s.id, s.title, s.visibility, s.status, s.owner_subject, s.owner_user_id, s.withdrawn_by, s.created_at, i.object_id, i.from_ms, i.to_ms
-              FROM media_sounds s JOIN media_sound_inputs i ON i.sound_id = s.id JOIN media_objects o ON o.id = i.object_id
-             WHERE s.id IN (SELECT i2.sound_id FROM media_sound_inputs i2 JOIN media_objects o ON o.id = i2.object_id JOIN media_sounds s2 ON s2.id = i2.sound_id
-                             WHERE s2.app_id = ? AND s2.status != 'deleted' AND ${mine.sql}${before ? ' AND s2.id < ?' : ''}
-                             GROUP BY i2.sound_id ORDER BY i2.sound_id DESC LIMIT ?)
-               AND ${mine.sql}
-             ORDER BY s.id DESC, i.object_id, i.from_ms`, [req.appId, ...mine.params, ...(before ? [before] : []), limit, ...mine.params]);
-        const sounds = new Map();
-        for (const r of rows) {
-            if (!sounds.has(r.id)) {
-                // A sound made for an app's user is owned by their Network subject (storedMakerOf): theirs by user id too.
-                const yours = ownedBy({ subject: maker.owner, userId: maker.userId }, r);
-                sounds.set(r.id, { id: r.id, title: r.visibility === 'private' && !yours ? null : r.title,
-                    visibility: r.visibility, status: r.status, yours,
-                    withdrawn_by_you: r.status === 'withdrawn' && r.withdrawn_by === maker.owner, moments: [], created_at: r.created_at });
-            }
-            const m = sounds.get(r.id).moments;
-            if (!m.some((x) => x.object_id === r.object_id && x.from_ms === Number(r.from_ms) && x.to_ms === Number(r.to_ms))) {
-                m.push({ object_id: r.object_id, from_ms: Number(r.from_ms), to_ms: Number(r.to_ms) });
-            }
-        }
-        const list = [...sounds.values()];
-        res.set('Cache-Control', 'private, no-store').json({ sounds: list, next_before: list.length === limit ? list[list.length - 1].id : null });
+        const page = await madeFrom(req.appId, maker, before, limit);
+        res.set('Cache-Control', 'private, no-store').json(page);
     } catch (err) { sendError(res, err); }
 });
 
@@ -679,6 +694,29 @@ router.get('/:snd/versions', read, limits('media.sound.read'), async (req, res) 
     } catch (err) { sendError(res, err); }
 });
 
+async function withdraw(appId, maker, id, reason) {
+    const mine = quotesMine({ appId }, maker);
+    // Only the owner of a moment in it (in any version) may take a sound back; to anyone else it is missing.
+    const quoted = SOUND_ID.test(id) ? await db.get(`SELECT s.* FROM media_sounds s WHERE s.id = ? AND s.app_id = ? AND EXISTS (
+            SELECT 1 FROM media_sound_inputs i JOIN media_objects o ON o.id = i.object_id WHERE i.sound_id = s.id AND ${mine.sql})`, [id, appId, ...mine.params]) : null;
+    if (!quoted) return null;
+    // Taken back for good: nothing restores it (the source trigger only revives 'deleted' by a source), and a first
+    // withdrawal is never overwritten. A sound its maker deleted stays deleted.
+    // As DELETE: one transaction, and a repeat leaves a twin's new render alone.
+    await db.getDb().tx(async () => {
+        const changed = await db.run(`UPDATE media_sounds SET status = 'withdrawn', withdrawn_by = ?, withdrawn_reason = ?, updated_at = ov_now()
+                       WHERE id = ? AND status != 'withdrawn' AND NOT (status = 'deleted' AND deleted_by = 'owner')`, [maker.owner, reason, id]);
+        await dropRenders(quoted, { shared: changed.changes > 0 });
+    });
+    const now = await db.get('SELECT status FROM media_sounds WHERE id = ?', [id]);
+    return { id, status: now.status };
+}
+
+async function explorerWithdraw(subject, appId, id) {
+    if (!ids.isSubjectId('user', subject)) throw new Error('A user subject is required');
+    return withdraw(appId, { owner: subject, userId: null }, id, 'other');
+}
+
 const WITHDRAW_REASONS = new Set(['not_consented', 'out_of_context', 'other']);
 router.post('/:snd/withdraw', transform, limits('media.sound.withdraw', QUEUE), async (req, res) => {
     try {
@@ -687,21 +725,9 @@ router.post('/:snd/withdraw', transform, limits('media.sound.withdraw', QUEUE), 
         const reason = req.body && req.body.reason != null ? String(req.body.reason) : 'other';
         if (!WITHDRAW_REASONS.has(reason)) return problem(res, 400, 'media.sound.invalid', `reason is one of ${[...WITHDRAW_REASONS].join(', ')}`);
         const id = String(req.params.snd || '');
-        const mine = quotesMine(req, maker);
-        // Only the owner of a moment in it (in any version) may take a sound back; to anyone else it is missing.
-        const quoted = SOUND_ID.test(id) ? await db.get(`SELECT s.* FROM media_sounds s WHERE s.id = ? AND s.app_id = ? AND EXISTS (
-                SELECT 1 FROM media_sound_inputs i JOIN media_objects o ON o.id = i.object_id WHERE i.sound_id = s.id AND ${mine.sql})`, [id, req.appId, ...mine.params]) : null;
-        if (!quoted) return problem(res, 404, 'media.sound.not_found', 'No such sound');
-        // Taken back for good: nothing restores it (the source trigger only revives 'deleted' by a source), and a first
-        // withdrawal is never overwritten. A sound its maker deleted stays deleted.
-        // As DELETE: one transaction, and a repeat leaves a twin's new render alone.
-        await db.getDb().tx(async () => {
-            const changed = await db.run(`UPDATE media_sounds SET status = 'withdrawn', withdrawn_by = ?, withdrawn_reason = ?, updated_at = ov_now()
-                           WHERE id = ? AND status != 'withdrawn' AND NOT (status = 'deleted' AND deleted_by = 'owner')`, [maker.owner, reason, id]);
-            await dropRenders(quoted, { shared: changed.changes > 0 });
-        });
-        const now = await db.get('SELECT status FROM media_sounds WHERE id = ?', [id]);
-        res.set('Cache-Control', 'private, no-store').json({ sound: { id, status: now.status } });
+        const sound = await withdraw(req.appId, maker, id, reason);
+        if (!sound) return problem(res, 404, 'media.sound.not_found', 'No such sound');
+        res.set('Cache-Control', 'private, no-store').json({ sound });
     } catch (err) { sendError(res, err); }
 });
 
@@ -869,3 +895,5 @@ module.exports.renderLineage = renderLineage;
 module.exports.renderServable = renderServable;
 module.exports.personOf = personOf;
 module.exports.ownedBy = ownedBy;
+module.exports.explorerSounds = explorerSounds;
+module.exports.explorerWithdraw = explorerWithdraw;

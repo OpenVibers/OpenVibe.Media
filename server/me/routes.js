@@ -9,8 +9,9 @@
  *   GET  /api/v2/me/usage         their objects and bytes per tenant and namespace (no tenant's quota)
  *   GET  /me, /me/objects/:id     the same as pages (complete without JavaScript; /me/app.js enhances /me)
  *
- * Read-only: visibility, delete and restore stay with the apps. The object API takes them only from a
- * tenant credential (tenantAuth answers a user JWT 403), so the explorer does not act for a person.
+ * Objects stay read-only: visibility, delete and restore stay with the apps. The object API takes them only from a
+ * tenant credential (tenantAuth answers a user JWT 403), so the explorer never acts as an app.
+ * POST /me/sounds/:snd/withdraw lets the owner of a quoted moment take back that sound only.
  *
  * Operator views, for Network staff (contracts staff map, ADR-022): staff.site.view reads,
  * staff.site.configure recomputes (POST, same-origin only when the credential is the cookie):
@@ -240,13 +241,34 @@ function createMeRoutes({ auth, opsProjects } = {}) {
         const f = explorer.parseFilters(req.query);
         const filters = f.error ? explorer.parseFilters({}).filters : f.filters;
         try {
+            const sounds = await require('../sounds/routes').explorerSounds(req.person.subject, req.query.sounds_before)
+                .catch(() => null); // Unavailable is not an empty list. Keep the rest of the explorer usable.
             html(res, f.error ? 400 : 200, pages.renderExplorer({
+                sounds: sounds && sounds.sounds, nextSound: sounds && sounds.next_before,
                 person: req.person, filters, list: await explorer.list(req.person.subject, filters), usage: await explorer.usage(req.person.subject),
                 canOps: can(req.person, 'staff.site.view'),
             }));
         } catch (err) {
             console.error('[Me] page error:', err.message);
             html(res, 500, pages.renderSignIn({ heading: 'Your media', reason: 'Something went wrong loading your media.' }));
+        }
+    });
+
+    site.post('/sounds/:snd/withdraw', limits('media.sound.withdraw', { minute: 10, hour: 200 }), async (req, res) => {
+        if (!req.person) return signedOut(req, res, 'Your media', '/me');
+        if (!sameOrigin(req)) return problem(res, 403, 'media.request.cross_origin', 'Take a sound back from Your media');
+        const { app, subject, confirm } = req.body || {};
+        // The submitted subject only guards against an account switch since the form was drawn.
+        if (subject !== req.person.subject) return problem(res, 409, 'media.me.changed', 'Your account changed. Reload Your media.');
+        if (confirm !== '1' || typeof app !== 'string' || !/^[A-Za-z0-9_.-]{1,80}$/.test(app)) {
+            return problem(res, 400, 'media.me.invalid', 'Confirm which sound to take back');
+        }
+        try {
+            const sound = await require('../sounds/routes').explorerWithdraw(req.person.subject, app, req.params.snd);
+            if (!sound) return problem(res, 404, 'media.sound.not_found', 'No such sound');
+            res.redirect(303, '/me#made-from-me');
+        } catch {
+            html(res, 500, pages.renderFailed({ person: req.person, heading: 'Take back a sound', again: '/me#made-from-me' }));
         }
     });
 
