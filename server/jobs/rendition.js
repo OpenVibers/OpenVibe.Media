@@ -148,7 +148,7 @@ async function run(job, ctx) {
     }
     const periods = planned && planned.map((p) => (p.height <= targetHeight ? p
         : { ...p, width: Math.max(2, Math.round(p.width * targetHeight / p.height / 2) * 2), height: targetHeight }));
-    segments.checkDisk(Number(src.size_bytes) || 0);
+    await segments.checkDisk(Number(src.size_bytes) || 0);
     const srcRows = await timeline.segments(src.id, timeline.SOURCE);
     const segSec = segmentSeconds(job, srcRows);
     // Force keyframes at the source timeline's segment boundaries (docs/media-fabric.md §3), so a switch to this

@@ -224,7 +224,7 @@ async function loadSource(job) {
 
 async function checkRoom(obj, needBytes) {
     const reserve = config.objects.uploadMinFreeMb * MB;
-    const free = freeBytes(config.objects.path);
+    const free = await freeAfterRemovals(needBytes + reserve);
     if (free < needBytes + reserve) {
         throw new JobError('insufficient_disk', `Not enough free disk: need ${Math.ceil((needBytes + reserve) / MB)} MB, ${Math.floor(free / MB)} MB free`, { retryAfterS: 1800 });
     }
@@ -245,7 +245,8 @@ function workDir(jobId) {
 // 10-13). The directory is moved aside at once (one rename: the job's path is free for a retry, .jobs is clean) into
 // OBJECTS_PATH/.jobs-gone and removed there off the loop; a removal a restart cut short is finished by sweepWork.
 const goneRoot = () => path.join(config.objects.path, '.jobs-gone');
-const removing = new Set();
+const removing = new Map();   // dir → the promise of its removal
+const SETTLE_MS = 60 * 1000;   // how long a room check waits for removals under way (a frame request waits too)
 const SLICE = 64;   // entries removed at a time: fs.promises.rm starts every entry's call in one turn (~150 ms for 36,000)
 
 /** Remove a tree a slice of entries at a time, off the event loop. → the bytes removed (counted only with `count`). */
@@ -268,8 +269,26 @@ async function removeTree(dir, { count = false } = {}) {
 }
 
 function removeAside(dir) {
-    removing.add(dir);
-    return removeTree(dir).catch(() => 0).finally(() => removing.delete(dir));
+    const p = removeTree(dir).catch(() => 0).finally(() => { if (removing.get(dir) === p) removing.delete(dir); });
+    removing.set(dir, p);
+    return p;
+}
+
+/**
+ * The free bytes on OBJECTS_PATH for a job that needs `wantBytes`. rmSync gave a finished job's bytes back before the
+ * next job started; a removal off the loop is still under way when the worker claims the next one at once. So when the
+ * room is short and removals are under way, they are waited for (at most SETTLE_MS) and the disk is measured again.
+ */
+async function freeAfterRemovals(wantBytes) {
+    const free = freeBytes(config.objects.path);
+    if (free >= wantBytes || !removing.size) return free;
+    let timer;
+    await Promise.race([
+        Promise.all([...removing.values()]),
+        new Promise((resolve) => { timer = setTimeout(resolve, SETTLE_MS); if (timer.unref) timer.unref(); }),
+    ]);
+    clearTimeout(timer);
+    return freeBytes(config.objects.path);
 }
 
 /** Remove a job's work directory without holding the event loop. → a promise of the removal; never throws. */
@@ -295,7 +314,10 @@ async function sweepWork({ minAgeMs = 3600 * 1000, now = Date.now() } = {}) {
     // Moved aside by cleanupWork and not removed yet when the process stopped: nothing uses these.
     for (const name of await fs.promises.readdir(goneRoot()).catch(() => [])) {
         const dir = path.join(goneRoot(), name);
-        if (!removing.has(dir)) await removeAside(dir);
+        if (removing.has(dir)) continue;
+        await removeAside(dir);
+        // Its files are a finished job's and nothing uses them: one that is still here could not be removed.
+        if (await fs.promises.access(dir).then(() => true, () => false)) console.warn(`[Jobs] could not remove ${dir} (a finished job's work files); the storage orphan report lists it`);
     }
     let names = [];
     try { names = await fs.promises.readdir(root); } catch { return { removed: [], bytes: 0 }; }
@@ -463,7 +485,7 @@ module.exports = {
     remux: { lane: 'heavy', maxAttempts: 3, timeoutMs: 3 * 3600 * 1000, needsObject: true, validate: validateRemux, run: runRemux },
     resolveSource, fileVersion, isMediaObject, isSoundRender, extFor, MAX_PARTS,
     // for the preview jobs (previews.js)
-    loadSource, adopt, ffmpeg, inputArgs, probeDuration, workDir, cleanupWork, sweepWork, existing, checkRoom,
+    loadSource, adopt, ffmpeg, inputArgs, probeDuration, workDir, cleanupWork, sweepWork, existing, checkRoom, freeAfterRemovals,
     // and object.cmaf (cmaf.js)
     budgetMs, probeStreams, sha256File,
 };

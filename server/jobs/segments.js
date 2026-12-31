@@ -70,10 +70,10 @@ function producedFiles(list) {
     return files.concat(media);
 }
 
-function checkDisk(needBytes) {
+async function checkDisk(needBytes) {
     const reserve = require('../config').objects.uploadMinFreeMb * 1024 * 1024;
-    let free = Infinity;
-    try { const st = fs.statfsSync(require('../config').objects.path); free = Number(st.bavail) * Number(st.bsize); } catch { /* unknown */ }
+    // The bytes of a work directory still under removal (derive.cleanupWork) count once it is gone: waited for when short.
+    const free = await require('./derive').freeAfterRemovals(needBytes + reserve);
     if (free < needBytes + reserve) {
         throw new JobError('insufficient_disk', `Not enough free disk: need ${Math.ceil((needBytes + reserve) / 1048576)} MB, ${Math.floor(free / 1048576)} MB free`, { retryAfterS: 1800 });
     }

@@ -36,6 +36,8 @@ function beat() {
 }
 
 function record(ms, names, at = Date.now()) {
+    // Dropped here as well as in status(): /api/ready is read at a deploy, and the list must not grow between two.
+    while (pauses.length && at - pauses[0].at >= WINDOW_MS) pauses.shift();
     pauses.push({ at, ms, during: names });
     if (ms >= LOG_MS) console.warn(`[Loop] the event loop stood still ${ms} ms, during: ${names.length ? names.join(', ') : 'no named work'}`);
 }
