@@ -259,7 +259,8 @@ const ready = (async () => {
             release: release.release, db, config, auth,
             recorder: require('./vod/recorder'),
             events: require('./events'),
-            remote: { configured: (n) => vodStorageForReady.providerConfigured(n), probe: async (n) => await vodStorageForReady.readyProbe(n) },
+            remote: { configured: (n) => vodStorageForReady.providerConfigured(n), probe: async (n) => await vodStorageForReady.readyProbe(n),
+                fastCopies: () => vodStorageForReady.fastCopiesReady() },
             drill: drill.enabled,
         });
     }

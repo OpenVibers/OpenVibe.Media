@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Popular recordings are copied to R2 again (2026-12-30).** Since #935 every copy to R2 sent `x-amz-checksum-sha256`
+  on each UploadPart, and R2 answered 501 "Header 'x-amz-checksum-sha256' with value '…' not implemented" (358 times
+  on 12-28, 0 promoted). R2 lists SHA-256 as a composite checksum only, and UploadPart's only checksum header is
+  Content-MD5. Copies now send what they sent before #935, and are proved by R2's ETag against the MD5s Media
+  computes over the bytes it sends, every part's too, plus the size. The receipt names its kind (`md5:…` or
+  `md5:…-N`). Before reading from B2, a copy sends R2 a 5 MiB two-part probe, so a refused try now costs 0 B2 bytes
+  (it cost about 197 MiB before). A refused recording waits 6 h, three same refusals in a row stop the round, and
+  `/api/ready` marks `fast_copies` degraded ("fast copies: refused by the store").
+
 - **A storage download that stops being read no longer holds up everything else to that storage (2026-12-29).** On
   12-29 /api/ready said `remote_b2` "timeout" every minute, so B2 read as down and no recording left the disk: B2
   answers sat unread on sockets of the one connection pool every B2 request shared, and the HeadBucket waited there.

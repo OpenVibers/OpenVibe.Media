@@ -12,6 +12,7 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
+const r2Like = require('./helpers/r2-like');
 
 (async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-objtier-'));
@@ -44,10 +45,11 @@ const crypto = require('crypto');
             if (!store) { res.writeHead(404); return res.end(); }
             if (!key && req.method === 'HEAD') { res.writeHead(200); return res.end(); }
             const obj = store.get(key);
+            if (r2Like.multipart(req, res, { url: u, bucket, key, body: Buffer.concat(chunks) }, (k, b) => store.set(k, b))) return;
             if (req.method === 'HEAD' || req.method === 'GET') {
                 if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
                 if (bucket === 'r2-bucket' && req.method === 'GET') r2Gets++;
-                res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'application/octet-stream',
+                res.writeHead(200, { 'Content-Length': obj.length, ETag: r2Like.etag(obj), 'Content-Type': 'application/octet-stream',
                     ...(bucket === 'r2-bucket' ? { 'x-amz-checksum-sha256': crypto.createHash('sha256').update(obj).digest('base64') } : {}) });
                 return res.end(req.method === 'GET' ? obj : undefined);
             }
@@ -57,7 +59,7 @@ const crypto = require('crypto');
                 if (req.headers['x-amz-decoded-content-length'] || /aws-chunked/.test(req.headers['content-encoding'] || '')) body = decodeAwsChunked(body);
                 if (fault.corruptPut === bucket) { body = Buffer.from(body); body[0] ^= 0xff; }     // same size, other bytes
                 store.set(key, body);
-                res.writeHead(200, { ETag: '"e"',
+                res.writeHead(200, { ETag: r2Like.etag(body),
                     ...(bucket === 'r2-bucket' ? { 'x-amz-checksum-sha256': crypto.createHash('sha256').update(body).digest('base64') } : {}) });
                 return res.end();
             }
@@ -324,7 +326,8 @@ const crypto = require('crypto');
         assert.strictEqual((await popularity.stats({ ids: [web.id] })).get(web.id).unique_viewers, 1, '/o/:id counts its viewers (not the opted-out one)');
         assert.strictEqual((await tiering.promote(web.id, { trigger: 'manual', reason: 'test' })).outcome, 'done');
         assert.strictEqual(r2Gets, 0, 'promotion verifies R2 by HEAD without a full R2 read');
-        assert.strictEqual((await r2Row(web.id)).provider_checksum, crypto.createHash('sha256').update(web.bytes).digest('base64'));
+        assert.strictEqual((await r2Row(web.id)).provider_checksum, `md5:${crypto.createHash('md5').update(web.bytes).digest('hex')}`,
+            'the receipt is R2\'s ETag, the MD5 of the bytes sent (R2 takes no SHA-256 on a part)');
         g = await get(`${base}/o/${web.id}`, { 'X-Forwarded-For': '192.0.2.46' });
         assert.strictEqual(g.status, 302);
         const loc = new URL(g.headers.location);
@@ -339,7 +342,7 @@ const crypto = require('crypto');
         let m = await tiering.promote(bad.id, { reason: 'test' });
         fault.corruptPut = null;
         assert.deepStrictEqual([m.ok, m.outcome], [false, 'failed']);
-        assert.ok(/SHA-256|checksum/i.test(m.error), m.error);
+        assert.ok(/MD5|ETag/i.test(m.error), m.error);
         assert.ok(!buckets['r2-bucket'].has(`objects/live/${bad.id}`) && !await r2Row(bad.id), 'an R2 copy that does not verify is removed and never recorded');
         assert.ok((await last(bad.id)).error);
         fault.refusePut = 'r2-bucket';
@@ -358,7 +361,7 @@ const crypto = require('crypto');
         assert.ok(buckets['r2-bucket'].get(`objects/live/${fromB2.id}`).equals(fromB2.bytes), 'a B2 canonical copy is copied to R2 under its key');
         assert.strictEqual((await last(fromB2.id)).from_provider, 'b2');
         assert.strictEqual((await tiering.promote(fromB2.id, { reason: 'again' })).outcome, 'already');
-        console.log('✅ promotion checks R2 upload SHA-256 with HEAD, without a second download; failed checks keep the copy unrecorded and back off');
+        console.log('✅ promotion checks the R2 upload\'s MD5 ETag with HEAD, without a second download; failed checks keep the copy unrecorded and back off');
 
         // multipart-receipt-moves: a VOD of 64 MiB + 1 goes to R2 in two parts, so R2's HEAD SHA-256 is the composite of the
         // part hashes ("…-2"), never the whole-file SHA-256 B2 records. The validated upload's receipt (the whole-file

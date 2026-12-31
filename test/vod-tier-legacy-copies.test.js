@@ -11,6 +11,7 @@ const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
+const r2Like = require('./helpers/r2-like');
 
 (async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-legacy-tier-'));
@@ -44,9 +45,12 @@ const path = require('path');
             if (!key && req.method === 'HEAD') { res.writeHead(200); return res.end(); }
             calls.push(`${req.method} ${bucket}`);
             const obj = store.get(key);
+            const raw = Buffer.concat(chunks);
+            const decoded = req.headers['x-amz-decoded-content-length'] || /aws-chunked/.test(req.headers['content-encoding'] || '') ? decodeAwsChunked(raw) : raw;
+            if (r2Like.multipart(req, res, { url: u, bucket, key, body: decoded }, (k, b) => store.set(k, { body: b, checksum: bucket === 'r2-bucket' }))) return;
             if (req.method === 'HEAD' || req.method === 'GET') {
                 if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
-                res.writeHead(200, { 'Content-Length': obj.body.length, ETag: '"e"', 'Content-Type': 'video/webm',
+                res.writeHead(200, { 'Content-Length': obj.body.length, ETag: r2Like.etag(obj.body), 'Content-Type': 'video/webm',
                     ...(obj.checksum ? { 'x-amz-checksum-sha256': sha(obj.body).digest('base64') } : {}) });
                 return res.end(req.method === 'GET' ? obj.body : undefined);
             }
@@ -55,7 +59,7 @@ const path = require('path');
                 if (req.headers['x-amz-decoded-content-length'] || /aws-chunked/.test(req.headers['content-encoding'] || '')) body = decodeAwsChunked(body);
                 const checksum = bucket === 'r2-bucket';
                 store.set(key, { body, checksum });
-                res.writeHead(200, { ETag: '"e"', ...(checksum ? { 'x-amz-checksum-sha256': sha(body).digest('base64') } : {}) });
+                res.writeHead(200, { ETag: r2Like.etag(body), ...(checksum ? { 'x-amz-checksum-sha256': sha(body).digest('base64') } : {}) });
                 return res.end();
             }
             if (req.method === 'DELETE') { store.delete(key); res.writeHead(204); return res.end(); }
@@ -113,8 +117,8 @@ const path = require('path');
         assert.strictEqual(res.ok, true, JSON.stringify(res));
         assert.strictEqual(await providerOf(1), 'r2', 'playback now comes from R2, not from B2');
         assert.ok(buckets['r2-bucket'].get(key)?.body.equals(body1), 'R2 holds the B2 bytes');
-        assert.deepStrictEqual(await rows(1), [['b2', null, null], ['r2', sha(body1).digest('base64'), sha(body1).digest('hex')]],
-            'the R2 receipt is recorded with the bytes it covers from now on');
+        assert.deepStrictEqual(await rows(1), [['b2', null, null], ['r2', `md5:${crypto.createHash('md5').update(body1).digest('hex')}`, sha(body1).digest('hex')]],
+            'the R2 receipt (R2\'s MD5 ETag) is recorded with the bytes it covers from now on');
     });
 
     // legacy-b2-new-r2-demotes: the VOD promoted above (B2 still without SHA-256, R2 with a receipt) goes idle: B2 has
