@@ -24,6 +24,10 @@
  *                               per dollar becomes the 7 days' measured origin dollars against what the R2 copy would
  *                               cost, both over a month (an object with no measured origin reads scores 0). It only
  *                               orders the candidates; who may move is still the thresholds above. Off, the default
+ *   promoteRequireOriginSavings with promoteScoreByOriginCost on, refuse a promotion whose value per dollar is
+ *                               below 1: the origin dollars the copy would save do not cover what it costs. The
+ *                               sweep records it as a refusal (once a day); it spends no slot. Off, the default;
+ *                               with promoteScoreByOriginCost off it does nothing
  *   promoteMinSizeMb / MaxSizeMb  size bounds: small objects are cheap to serve locally; the upper bound caps
  *                               the bytes one promotion reads back from R2 to verify its sha256
  *   maxPromotionsPerSweep       moves (and would-be moves) per sweep
@@ -45,6 +49,7 @@ const DEFAULTS = {
     promoteMinOriginMisses7d: 0,
     promoteMinOriginUsd7d: 0,
     promoteScoreByOriginCost: false,
+    promoteRequireOriginSavings: false,
     promoteMinSizeMb: 16,
     promoteMaxSizeMb: 4096,
     maxPromotionsPerSweep: 3,
@@ -68,6 +73,7 @@ const SCHEMA = {
         promoteMinOriginMisses7d: { type: 'integer', minimum: 0, maximum: 1e9 },
         promoteMinOriginUsd7d: { type: 'number', minimum: 0, maximum: 1e6 },
         promoteScoreByOriginCost: { type: 'boolean' },
+        promoteRequireOriginSavings: { type: 'boolean' },
         promoteMinSizeMb: { type: 'number', minimum: 0, maximum: 1048576 },
         promoteMaxSizeMb: { type: 'number', minimum: 1, maximum: 1048576 },
         maxPromotionsPerSweep: { type: 'integer', minimum: 0, maximum: 100 },
@@ -147,6 +153,14 @@ function originRule(v) {
     return parts.join(' and ');
 }
 
+/** The origin-savings refusal in words, or '' while promoteRequireOriginSavings is off. */
+function savingsRule(v) {
+    if (v.promoteRequireOriginSavings !== true) return '';
+    return v.promoteScoreByOriginCost === true
+        ? '; a candidate whose value per dollar is below 1 is refused: the measured origin cost the copy would save does not cover what the R2 copy costs (promoteRequireOriginSavings)'
+        : '; promoteRequireOriginSavings is set but does nothing while promoteScoreByOriginCost is off';
+}
+
 /** The rules the sweep applies, in words. */
 function describe(v = settings()) {
     return {
@@ -159,7 +173,8 @@ function describe(v = settings()) {
             + `checked (size and sha256) before it becomes the playback source; at most maxPromotionsPerSweep (${v.maxPromotionsPerSweep}) per sweep, `
             + (v.promoteScoreByOriginCost === true
                 ? 'highest value per dollar first, where value per dollar is the measured origin cost over the 7 days against what the R2 copy would cost, both over a month (promoteScoreByOriginCost; no measured origin reads scores 0)'
-                : 'highest value per dollar first, where value per dollar is the reads estimated from the viewers (or the last hour of Valkey reads) per dollar the R2 copy would cost'),
+                : 'highest value per dollar first, where value per dollar is the reads estimated from the viewers (or the last hour of Valkey reads) per dollar the R2 copy would cost')
+            + savingsRule(v),
         demote: `an R2 copy of a native object that is no longer ready (deleted, failed, archived), or whose object has had no viewer for demoteIdleDays (${v.demoteIdleDays} days) `
             + `and has been in R2 at least that long; removed only after the canonical copy is confirmed good (hashed again), so the last good copy is never the one removed, `
             + `and never under a hold; at most maxDemotionsPerSweep (${v.maxDemotionsPerSweep}) per sweep`,

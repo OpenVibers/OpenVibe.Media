@@ -362,6 +362,8 @@ async function promote(objectId, ctx = {}) {
     if (r2Now && r2Now.state === 'present' && r2Now.verified_at) return await log('already', `${why}; the R2 copy is already present`);
     const refusal = await promoteRefusal(obj, { locs, held });
     if (refusal) return await log('refused', `${why}; refused: ${refusal}`, { error: refusal });
+    // The copy would cost more than the origin reads it saves (promoteRequireOriginSavings): a dry run is refused too.
+    if (ctx.savings) return await log('refused', `${why}; refused: ${ctx.savings}`, { error: ctx.savings, blocked: 'savings' });
     if (!gate.eligible) return await log('refused', `${why}; refused: ${gate.reason} (provider class gate)`, { error: gate.reason, blocked: 'provider' });
     if (ctx.overBudget) return await log('refused', `${why}; refused: ${ctx.overBudget}`, { error: ctx.overBudget, blocked: 'budget' });
     const vs = vodStorage();
@@ -627,6 +629,24 @@ async function withOriginDemand(settings, rows, now) {
     });
 }
 
+/**
+ * Why a promotion candidate's measured origin savings do not pay for its R2 copy, or null (plan new 118). Only with
+ * promoteRequireOriginSavings and promoteScoreByOriginCost both on: the value per dollar is then the origin dollars
+ * the copy would save per dollar it costs, and below 1 the copy costs more than it saves. A row scored without the
+ * measured origin figures (no origin_7d, another value_basis) or with a score that is not a number is refused as
+ * well: no measurement is never read as enough savings.
+ */
+function savingsRefusal(c, s) {
+    if (s.promoteRequireOriginSavings !== true || !originScoreOn(s)) return null;
+    const score = Number(c.value_per_dollar);
+    if (!c.origin_7d || c.value_basis !== 'origin_7d' || !Number.isFinite(score)) {
+        return 'no measured origin savings on record to weigh against the R2 copy (promoteRequireOriginSavings)';
+    }
+    if (score >= 1) return null;
+    const monthly = (Number(c.origin_7d.usd) || 0) * MONTH_DAYS / popularity.WINDOW_DAYS;
+    return `value per dollar ${fmtScore(score)} < 1: the measured origin cost the copy would save (${fmtUsd(monthly)} a month) does not cover what the R2 copy costs (promoteRequireOriginSavings)`;
+}
+
 /** promoteMinDaysViewed as a whole number of days (1 when unset: no sustained-demand rule beyond the others). */
 function minDaysViewed(settings) {
     return Math.max(1, parseInt(settings.promoteMinDaysViewed, 10) || 1);
@@ -773,7 +793,7 @@ async function candidates({ appId = null, limit = 20, now = Date.now(), settings
             object_id: c.id, app_id: c.app_id, kind: c.kind, class: c.class, value_per_dollar: c.value_per_dollar, value_basis: c.value_basis || valueBasis(c),
             size_bytes: c.size_bytes, unique_viewers_7d: c.unique_viewers_7d, days_viewed_7d: c.days_viewed_7d, last_viewed_day: c.last_viewed_day, origin_7d: origin,
             ...(origin ? {} : { origin_7d_error: 'unreadable' }),
-            blocked_by: await promoteRefusal(c, { locs: await model().listLocations(c.id), held: await model().isHeld(c.id) }),
+            blocked_by: await promoteRefusal(c, { locs: await model().listLocations(c.id), held: await model().isHeld(c.id) }) || savingsRefusal(c, settings),
         };
     }));
 }
@@ -836,7 +856,7 @@ async function sweepCandidates(settings, now) {
 }
 
 /**
- * One pass over native objects. → { gate, demand_source, demand_fallback?, constraints: { promote_gate, refused: { provider, budget },
+ * One pass over native objects. → { gate, demand_source, demand_fallback?, constraints: { promote_gate, refused: { provider, budget, savings },
  * hot_usd_per_month: { <class>: { spend, projected, ceiling } } }, oversize_blocked: { count, bytes, max_bytes, demand_source, capped, error? }, promoted, demoted, would_promote, would_demote, already, refused, held (of
  * the refusals, those a hold made), failed,
  * repeats, skipped_backoff, candidates: { promote, demote }, rotated, errors, headroom? (MEDIA_HEADROOM_CMD on), deferred_promotions? }
@@ -881,7 +901,7 @@ async function runSweep({ trigger = 'sweep', now = Date.now() } = {}) {
         const spendBytes = await hotBytes();
         const projectedBytes = { ...spendBytes };
         const closed = new Set();
-        out.constraints = { promote_gate: providers.placementGate('r2', 'online-hot'), refused: { provider: 0, budget: 0 }, hot_usd_per_month: {} };
+        out.constraints = { promote_gate: providers.placementGate('r2', 'online-hot'), refused: { provider: 0, budget: 0, savings: 0 }, hot_usd_per_month: {} };
         const room = (action, cls) => (spent[action][cls] || 0) < storagePolicy.budgetFor(cls)[action === 'promote' ? 'maxPromotionsPerSweep' : 'maxDemotionsPerSweep'];
         const subtractBytes = (have, freed) => (have > freed ? have - freed : 0n);
         for (const { row, reason, class: cls, value_per_dollar: score, demand } of demote_) {
@@ -930,7 +950,7 @@ async function runSweep({ trigger = 'sweep', now = Date.now() } = {}) {
                     ? `class ${cls} R2 storage would reach ${fmtUsd(usdForBytes(projectedBytes[cls] + copyBytes, price))}/month (${fmtUsd(usd)} now + ${fmtUsd(cost)} for this copy) > maxHotUsdPerMonth ${fmtUsd(ceiling)} (media.storage_policy); the class promotes nothing more this sweep`
                     : null;
             const r = await promote(c.id, { trigger, reason: promoteReason(c, settings, (spent.promote[cls] || 0) + 1), settings, now, residency, valuePerDollar: c.value_per_dollar, valueBasis: c.value_basis || valueBasis(c),
-                demand: c.demand, budget, overBudget, origin: c.origin_7d, pop: picked.source === 'pg' ? { unique_viewers: c.unique_viewers_7d, last_viewed_day: c.last_viewed_day, days_viewed: c.days_viewed_7d } : c.pop });
+                demand: c.demand, budget, overBudget, savings: savingsRefusal(c, settings), origin: c.origin_7d, pop: picked.source === 'pg' ? { unique_viewers: c.unique_viewers_7d, last_viewed_day: c.last_viewed_day, days_viewed: c.days_viewed_7d } : c.pop });
             tally(out, { ...r, action: 'promote' });
             blocked(r);
             if (r.blocked === 'budget') closed.add(cls);
@@ -1182,7 +1202,7 @@ async function report({ appId = null, limit = 20 } = {}) {
 
 module.exports = {
     FAILED_BACKOFF_H, OUTCOMES, RECEIPTS, hotSpend, hotUsdPerMonth,
-    runSweep, promote, demote, candidates, promotionCandidates, demotionCandidates,
+    runSweep, promote, demote, candidates, promotionCandidates, demotionCandidates, savingsRefusal,
     canonicalUnverified, confirmCanonical, r2KeyFor,
     counts24h, receipts24h, listDecisions, decisionPublic, report, oversizeBlockedCount, lastSweep, oversizeBlocked, oversizeWork,
 };
