@@ -120,11 +120,56 @@ const path = require('path');
         assert.strictEqual(lines.length, 5);
         config.jobs.headroomCmd = '';
 
+        // cold-defer: this server's worker is on and the host's headroom answers defer, but nothing has asked it yet (the
+        // first tick, before the heavy lane asks): the look asks it before it says no_taker. Held, never "away".
+        config.jobs.enabled = true;
+        config.jobs.headroomCmd = 'ovhost headroom --json';
+        let hostRuns = 0;
+        const hostSays = (action) => headroom._setRunner(async () => { hostRuns++; return { code: action === 'defer' ? 1 : 0, stdout: JSON.stringify({ decision: { batch: { action, reasons: ['cpu'] }, storage: { action: 'keep' } } }) }; });
+        hostSays('defer');
+        assert.strictEqual(headroom.last(), null, 'a cold headroom cache');
+        reading = { full: [], dueSinceMs: T0, taken: false };
+        machine._reset({ read: async () => reading, now: () => fakeNow });
+        const coldLines = lines.length;
+        s = await machine.check({ now: tick(T0 + 11 * min) });
+        assert.deepStrictEqual([s.away, s.reason, machine.noTaker()], [false, null, false], 'cold cache, host says defer: held, not away');
+        assert.strictEqual(hostRuns, 1, 'the look asked the host once');
+        assert.strictEqual((await machine.readyCheck({ now: tick(T0 + 11 * min) })).ok, true, 'ready is not degraded by the hold');
+        assert.strictEqual(lines.length, coldLines, 'no away line');
+        // Two looks at once while the host answers, and a refusal meanwhile: one host run, and the refusal stands.
+        let answer = null;
+        headroom._setRunner(() => { hostRuns++; return new Promise((r) => { answer = () => r({ code: 1, stdout: JSON.stringify({ decision: { batch: { action: 'defer' } } }) }); }); });
+        hostRuns = 0;
+        machine._reset({ read: async () => reading, now: () => fakeNow });
+        const both = [machine.check({ now: tick(T0 + 11 * min), force: true }), machine.check({ now: tick(T0 + 11 * min), force: true })];
+        for (let i = 0; i < 5 && !answer; i++) await new Promise((r) => setImmediate(r));
+        machine.noteFull('live', { now: tick(T0 + 11 * min) });
+        answer();
+        for (const r of await Promise.all(both)) assert.deepStrictEqual([r.reason, r.full], ['queue_full', ['live']], 'a refusal while the host answers is not undone');
+        assert.deepStrictEqual([hostRuns, machine.asking('live')], [1, false]);
+        // The opposite run: the host says run, so nothing holds the lane here and the due job is a machine away.
+        hostSays('run');
+        machine._reset({ read: async () => reading, now: () => fakeNow });
+        const runLines = lines.length;
+        s = await machine.check({ now: tick(T0 + 11 * min) });
+        assert.deepStrictEqual([s.away, s.reason], [true, 'no_taker'], 'the host says run: away');
+        assert.strictEqual(lines.length, runLines + 1);
+        // While the machine works the host is not asked by the look.
+        hostSays('defer');
+        hostRuns = 0;
+        machine._reset({ read: async () => ({ full: [], dueSinceMs: T0, taken: true }), now: () => fakeNow });
+        await machine.check({ now: tick(T0 + 11 * min) });
+        assert.strictEqual(hostRuns, 0, 'no host command while a job was taken');
+        config.jobs.enabled = false;
+        config.jobs.headroomCmd = '';
+        headroom._setRunner(null);
+        tick(T0 + 11 * min);
+
         // A failed reading keeps what was known and says why.
         machine._reset({ read: async () => { throw new Error('database gone'); }, now: () => fakeNow });
         s = await machine.check({ now: tick(T0) });
         assert.strictEqual(s.away, false);
-        assert.ok(lines[5] && /work machine look: database gone/.test(lines[5]));
+        assert.ok(/work machine look: database gone/.test(lines[lines.length - 1]), lines.join('\n'));
         assert.deepStrictEqual(await machine.readyCheck({ now: tick(T0 + min) }), { skipped: 'media_jobs could not be read yet' }, 'never read: skipped, not ok');
 
         // A look read before a refusal (the lane had 49; the 50th was queued and the next refused while it read): the
@@ -210,6 +255,51 @@ const path = require('path');
         machine._reset();
         await assert.rejects(queue.enqueue({ appId: 'live', type: 'object.remux', objectId: null, params: {}, createdBy: 'system:test' }), (err) => queue.isFull(err));
         assert.deepStrictEqual([machine.status().reason, machine.asking('live')], ['queue_full', false]);
+
+        // recent-retry: one heavy job due 11 min; another was started 60 s ago and put back 10 s ago (retryInS 30), so
+        // it holds no lease and is not running. A machine is taking jobs: its recent start counts, whatever the status.
+        await db.run('DELETE FROM media_jobs');
+        const ins = (id, createdMs) => db.run('INSERT INTO media_jobs (id, app_id, job_type, status, params, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            [id, 'live', 'object.remux', 'queued', '{}', at(createdMs), 'system:test']);
+        const take = async (id) => (await queue.claim(['object.remux'], { id, leaseS: 120 })).lease_token;
+        await ins('mjob_wm_due', now - 11 * min);
+        const read = async () => (await machine.readJobs({ now: Date.now() })).taken;
+        assert.strictEqual(await read(), false, 'a due job and nothing else: not taken');
+        // A job cancelled before it ever started is no machine's work.
+        await ins('mjob_wm_never', now - 5 * min);
+        await queue.cancel('mjob_wm_never', { by: 'test' });
+        assert.strictEqual(await read(), false, 'a never-started cancellation is not a start');
+        // Started, then put back for a retry: status queued again, started_at kept.
+        await ins('mjob_wm_retry', now - 5 * min);
+        await queue.fail('mjob_wm_retry', { message: 'busy', retryInS: 30, token: await take('mjob_wm_retry') });
+        await db.run("UPDATE media_jobs SET started_at = ?, updated_at = ? WHERE id = 'mjob_wm_retry'", [at(Date.now() - 60 * 1000), at(Date.now() - 10 * 1000)]);
+        let row = await db.get("SELECT status, lease_until FROM media_jobs WHERE id = 'mjob_wm_retry'");
+        assert.deepStrictEqual([row.status, row.lease_until], ['queued', null]);
+        assert.strictEqual(await read(), true, 'started 60 s ago and requeued: taken');
+        machine._reset();
+        s = await machine.check({ now: Date.now(), force: true });
+        assert.deepStrictEqual([s.away, s.reason], [false, null], 'no no_taker: the enrichment goes on');
+        // A second attempt of a job first started long ago, put back now (fail's retry, defer): the attempt counts.
+        await db.run("UPDATE media_jobs SET started_at = ? WHERE id = 'mjob_wm_retry'", [at(Date.now() - 30 * min)]);
+        assert.strictEqual(await read(), true, 'an attempt put back 10 s ago counts though its first start is old');
+        await db.run("UPDATE media_jobs SET updated_at = ? WHERE id = 'mjob_wm_retry'", [at(Date.now() - 11 * min)]);
+        assert.strictEqual(await read(), false, 'no start and no attempt in the 10 min: not taken');
+        // Recovery putting back a lease nobody renewed is no machine's work.
+        await ins('mjob_wm_dead', now - 5 * min);
+        await take('mjob_wm_dead');
+        await db.run("UPDATE media_jobs SET started_at = ?, lease_until = ? WHERE id = 'mjob_wm_dead'", [at(Date.now() - 30 * min), at(Date.now() - 60 * 1000)]);
+        assert.strictEqual(await queue.recoverInterrupted(), 1);
+        assert.strictEqual((await db.get("SELECT status FROM media_jobs WHERE id = 'mjob_wm_dead'")).status, 'queued');
+        assert.strictEqual(await read(), false, 'a recovered lease is not a start');
+        // The worker stopping a running job its owner cancelled: the machine took it.
+        await ins('mjob_wm_cancel', now - 5 * min);
+        const tok = await take('mjob_wm_cancel');
+        await db.run("UPDATE media_jobs SET started_at = ? WHERE id = 'mjob_wm_cancel'", [at(Date.now() - 30 * min)]);
+        await queue.cancel('mjob_wm_cancel', { by: 'test' });
+        await queue.markCancelled('mjob_wm_cancel', { token: tok });
+        row = await db.get("SELECT status, cancel_requested FROM media_jobs WHERE id = 'mjob_wm_cancel'");
+        assert.deepStrictEqual([row.status, Number(row.cancel_requested)], ['cancelled', 1]);
+        assert.strictEqual(await read(), true, 'a running job stopped for its owner in the 10 min: taken');
         console.log = log; console.warn = warn;
         console.log('work-machine: ok');
         process.exit(0);

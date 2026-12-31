@@ -9,10 +9,10 @@
  * Away, read from media_jobs (so it holds wherever the worker runs):
  *   queue_full  a tenant's heavy lane holds MAX_ACTIVE_PER_TENANT queued or running jobs (the enrichment's own jobs
  *               excluded, as enqueue counts them), or an enqueue was just refused for it (noteFull)
- *   no_taker    a heavy job has been due for NO_TAKER_MS, no heavy job holds a live lease and none started or finished
- *               in that time. This server's own worker holds the lane on purpose while somebody records (at most
+ *   no_taker    a heavy job has been due for NO_TAKER_MS, no heavy job holds a live lease and none started, finished,
+ *               was stopped while running or was put back after an attempt in that time (readJobs). This server's own worker holds the lane on purpose while somebody records (at most
  *               MEDIA_JOBS_HEAVY_MAX_WAIT_MIN, added to the wait) and while the host's headroom says defer (never
- *               counted then: that is the headroom's own report)
+ *               counted then: that is the headroom's own report; asked before no_taker is said, headroomHolds)
  * One log line per change. While away the state is looked at again every LOOK_AWAY_MS (every PRESENT_LOOK_MS while
  * not), and the sweeps ask nothing per item: asking(appId) is false for a full tenant, and the worker's enrichment
  * sweeps wait while no machine takes a job. /api/ready lists `work_machine` as degraded: "work machine away since …".
@@ -42,21 +42,37 @@ async function readJobs({ now = Date.now() } = {}) {
     const due = await db.get(`SELECT MIN(COALESCE(run_after, decided_at, created_at)) AS at FROM media_jobs
         WHERE status = 'queued' AND job_type IN (${inTypes}) AND (run_after IS NULL OR run_after <= ?)`, [...types, sqlTime(now)]);
     const since = sqlTime(now - NO_TAKER_MS);
+    // Taken: a live lease, or a machine's own work in that time whatever the job's state since: a start (claim keeps
+    // the first started_at, also when the attempt is requeued, cancelled or finished), a finish, a cancel it stopped
+    // while running (cancel_requested), or an attempt it put back (fail's retry, defer; started_at is kept). Not a job
+    // cancelled before it ever started, nor one recovery put back from a lease nobody renewed ('interrupted').
     const taken = await db.get(`SELECT 1 AS x FROM media_jobs WHERE job_type IN (${inTypes}) AND (
-            (status = 'running' AND lease_until > ?) OR (status = 'running' AND started_at >= ?)
-            OR (status IN ('succeeded', 'failed') AND finished_at >= ?)) LIMIT 1`, [...types, sqlTime(now), since, since]);
+            (status = 'running' AND lease_until > ?) OR started_at >= ?
+            OR (status IN ('succeeded', 'failed') AND finished_at >= ?)
+            OR (status = 'cancelled' AND started_at IS NOT NULL AND cancel_requested = 1 AND finished_at >= ?)
+            OR (status = 'queued' AND started_at IS NOT NULL AND updated_at >= ? AND COALESCE(error_code, '') <> 'interrupted')) LIMIT 1`,
+    [...types, sqlTime(now), since, since, since, since]);
     const dueSinceMs = timeMs(due && due.at);
     return { full, dueSinceMs: Number.isFinite(dueSinceMs) ? dueSinceMs : null, taken: !!taken };
 }
 
-/** How much longer than NO_TAKER_MS this server's own worker may leave a due job on purpose (Infinity: as long as it
- *  holds). Pure but for the recorder and the headroom's last answer. */
+/** How much longer than NO_TAKER_MS this server's own worker may leave a due job on purpose while somebody records
+ *  (Infinity: as long as it holds). Pure but for the recorder. The headroom's hold is headroomHolds(). */
 function holdMs() {
-    if (((require('./headroom').last() || {}).batch) === 'defer') return Infinity;
     let recording = false;
     try { recording = require('../vod/recorder').activeCount() > 0; } catch { /* no recorder */ }
     if (!recording || config.jobs.heavyWhileRecording) return 0;
     return config.jobs.heavyMaxWaitMin > 0 ? config.jobs.heavyMaxWaitMin * 60 * 1000 : Infinity;
+}
+
+/** Whether the host's headroom holds this server's heavy lane now (never "away" then: that is the headroom's own
+ *  report). With this server's worker on it asks (headroom.js: cached, shared, off unless MEDIA_HEADROOM_CMD), so a
+ *  cold cache at the first look is not read as "no hold": the worker asks only after this look, in the same tick.
+ *  With it off nothing here holds the lane; an answer something else asked for is still taken as given. */
+async function headroomHolds() {
+    const headroom = require('./headroom');
+    if (config.jobs.enabled) return (await headroom.ask()).batch === 'defer';
+    return ((headroom.last() || {}).batch) === 'defer';
 }
 
 /** A reading → { reason: 'queue_full' | 'no_taker' | null, full: [app ids] }. Pure. */
@@ -105,11 +121,15 @@ async function check({ now = clock(), force = false } = {}) {
         refusedDuringLook = new Set();
         try {
             const reading = await reader({ now });
+            // The headroom is asked only when it decides the answer (no host command per look while the machine
+            // works), and before the refusals made during this look are merged: one made while it answers stands.
+            const held = decide(reading, { now, graceMs: holdMs() }).reason === 'no_taker' && await headroomHolds();
             const late = [...refusedDuringLook].filter((a) => !(reading.full || []).includes(a));
             const merged = late.length ? { ...reading, full: [...(reading.full || []), ...late].sort() } : reading;
             state.lookedAt = now;
             state.failed = false;
-            const next = decide(merged, { now, graceMs: holdMs() });
+            let next = decide(merged, { now, graceMs: holdMs() });
+            if (next.reason === 'no_taker' && held) next = { reason: null, full: next.full };
             note(next, now, next.reason === 'no_taker' ? reading.dueSinceMs : now);
         } catch (err) {
             state.failed = true;

@@ -119,15 +119,30 @@ const SEGMENTS = 36000;
 
         await measure('enrichment backfill', () => require('../server/jobs/enrich-backfill').sweep({ batch: 4 }));
         await measure('enrichment catch-up', () => require('../server/jobs/enrich-backfill').sweepReady({ batch: 4 }));
-        assert.strictEqual(asked.filter((t) => t === 'object.sprite').length, 2, 'the enrichment runs ask once each');
+        // full-lane: the backfill's refusal marks the tenant's heavy lane full (work-machine.js noteFull), shared by
+        // every sweep and lazy queue in this process: the catch-up after it asks nothing for that tenant.
+        const machine = require('../server/jobs/work-machine');
+        assert.strictEqual(asked.filter((t) => t === 'object.sprite').length, 1, 'the enrichment asks once, the catch-up after it not at all');
+        assert.deepStrictEqual([machine.status().reason, machine.status().full], ['queue_full', ['live']]);
 
         const hls = require('../server/objects/hls');
         const model = require('../server/objects/model');
         const played = await measure('HLS of the 20-hour recording', async () => hls.discoveryForObject(await model.getObject(big)));
         assert.ok(played && played.hls_url, 'the 20-hour recording plays');
         await measure('lazy HLS of 200 recordings', async () => { for (let g = 100; g < 300; g++) await hls.discovery(`med_${String(g).padStart(26, '0')}`); });
-        assert.strictEqual(asked.filter((t) => t === 'object.cmaf').length, 1, 'the lazy cuts ask once while the heavy lane is full');
+        assert.strictEqual(asked.filter((t) => t === 'object.cmaf').length, 0, 'the lazy cuts ask nothing: the lane is known full');
+        // The control, from a fresh state (nothing known yet): the first lazy cut asks and is refused, the rest do not.
+        machine._reset();
+        await measure('lazy HLS of 200 recordings, nothing known', async () => { for (let g = 300; g < 500; g++) await hls.discovery(`med_${String(g).padStart(26, '0')}`); });
+        assert.strictEqual(asked.filter((t) => t === 'object.cmaf').length, 1, 'from a fresh state the lazy cuts ask once while the heavy lane is full');
         assert.strictEqual(warned.filter((w) => /\[HLS\] Queue failed/.test(w)).length, 0, 'no refusal per object in the log');
+        // The tenant recovers (its heavy lane has room again): the next look says so and a lazy read queues again.
+        await db.run("UPDATE media_jobs SET status = 'cancelled', finished_at = ov_now() WHERE job_type = 'object.cmaf' AND created_by = 'system:test'");
+        assert.strictEqual((await machine.check({ force: true })).away, false, 'back once the lane has room');
+        const again = `med_${String(500).padStart(26, '0')}`;
+        await hls.discovery(again);
+        assert.strictEqual(asked.filter((t) => t === 'object.cmaf').length, 2, 'the recovered tenant is asked again');
+        assert.ok(await db.get("SELECT 1 AS x FROM media_jobs WHERE object_id = ? AND job_type = 'object.cmaf' AND status = 'queued'", [again]), 'and its cut is queued');
 
         await measure('removing a finished cut', async () => {
             const removal = derive.cleanupWork(path.basename(cut));

@@ -8,7 +8,8 @@
   and no machine took one. One log line per change (`[Jobs] work machine away since …`, `… back after N min`),
   `/api/ready` lists `work_machine` as degraded with "work machine away since …", the system's own queueing asks nothing
   for a full tenant, the enrichment sweeps wait while no machine takes a job, and it looks again every 3 min. This
-  server's own holds (a recording's hour, the host's headroom saying defer) are not "away". No setting; nothing needs a
+  server's own holds (a recording's hour, the host's headroom saying defer, asked before "away" is said) are not
+  "away", and a job a machine started and put back for a retry counts as taken. No setting; nothing needs a
   quick deploy, and Media restarts only when nobody streams.
 
 - **Popular recordings are copied to R2 again (2026-12-30).** Since #935 every copy to R2 sent `x-amz-checksum-sha256`
