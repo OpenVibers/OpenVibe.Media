@@ -4,7 +4,9 @@
  *
  *   record({ objectId, provider, bytes })  GET /o/:id served the object's bytes from `provider` (local, b2), not from
  *                                          an R2 hot copy: one hot-cache miss and the bytes asked of that origin, in
- *                                          this UTC hour. Buffered in memory, never throws, never waits
+ *                                          this UTC hour. An image variant (?w=) is a read too: Media's disk sent it
+ *                                          ('local', its bytes), or the read that drew it from a remote copy names that
+ *                                          provider and the bytes fetched. Buffered in memory, never throws, never waits
  *   flush()                                write the buffer (one upsert per object, hour and provider); one write at
  *                                          a time, a failed one keeps its counts for the next; at shutdown too
  *   stats({ ids, days, now })              per object over the last `days` UTC days (today included): Map(object_id →

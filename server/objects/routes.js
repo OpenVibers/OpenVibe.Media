@@ -1429,6 +1429,13 @@ publicRouter.get('/:id', async (req, res) => {
             contentType: mime, contentDisposition: headers['Content-Disposition'], expiresIn: 300,
             exclude: shieldFailed ? [shieldFailed] : [],
         });
+        // A read a copy other than R2 serves is a hot-cache miss (objects/origin-reads.js: per object and hour, no
+        // reader data); the tiering's origin-cost rule reads these. Native, non-sandbox GETs only, as the viewers above.
+        const originReads = require('./origin-reads');
+        const missed = (provider, bytes) => {
+            if (!obj.legacy_ref && !sandbox && req.method === 'GET') originReads.record({ objectId: obj.id, provider, bytes });
+        };
+        const asked = () => originReads.bytesAsked(req.headers.range, obj.size_bytes);
         // Walk the router's ranked copies: stream a local one, redirect to a presigned remote one.
         // A stale `present` local row whose file is gone falls through to the next copy.
         // The router's candidates carry their keys: a copy it resolved without a media_locations row (the object's
@@ -1443,17 +1450,15 @@ publicRouter.get('/:id', async (req, res) => {
                 }
             } catch { v = null; }
             if (v) {
+                // An image variant is a read too, and no R2 copy served it: a miss, or image demand is undercounted. Drawn
+                // from a remote copy just now (v.origin, set only for the read that fetched it): that provider and the
+                // bytes it sent; otherwise Media's own disk sent the variant's bytes ('local', $0).
+                if (v.origin) missed(v.origin.provider, v.origin.bytes);
+                else missed('local', v.size);
                 res.writeHead(200, { ...headers, 'Content-Type': v.type, 'Content-Length': v.size, 'Content-Disposition': contentDisposition(filename, { inline: true }) });
                 return pipeFile(res, v.file);
             }
         }
-        // A read a copy other than R2 serves is a hot-cache miss (objects/origin-reads.js: per object and hour, no
-        // reader data); the tiering's origin-cost rule reads these. Native, non-sandbox GETs only, as the viewers above.
-        const originReads = require('./origin-reads');
-        const missed = (provider, bytes) => {
-            if (!obj.legacy_ref && !sandbox && req.method === 'GET') originReads.record({ objectId: obj.id, provider, bytes });
-        };
-        const asked = () => originReads.bytesAsked(req.headers.range, obj.size_bytes);
         for (const loc of decision.candidates || []) {
             const provider = loc.provider;
             if (provider === 'local') {
