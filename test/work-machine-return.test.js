@@ -62,6 +62,15 @@ const path = require('path');
         const worker = fs.readFileSync(path.join(__dirname, '../server/jobs/worker.js'), 'utf8');
         assert.match(worker, /queue\.claim\(lane\.types, \{[^}]*byNeed: lane\.name === 'heavy' \}\)/, "the worker's heavy lane claims by need");
         await db.run("UPDATE media_jobs SET status = 'succeeded', finished_at = ov_now() WHERE app_id = 'live'");
+        // What somebody opened goes oldest first whether its object is new or not: a play of a 40-day-old recording
+        // queued before a download of the 1-hour-old one, and an API caller's job on the new one after both.
+        const openedOld = await job('rendition.create', old, 'system:rendition');
+        const freshCut = await job('object.cmaf', b, 'system:timeline');
+        const openedNew = await job('rendition.create', b, 'system:download');
+        const askedNew = await job('object.waveform', b, 'app:live');
+        assert.deepStrictEqual(await claimAll({ byNeed: true }), [openedOld, openedNew, askedNew, freshCut],
+            'opened jobs oldest first (a new public recording does not jump ahead), then the new recording\'s own work');
+        await db.run("UPDATE media_jobs SET status = 'succeeded', finished_at = ov_now() WHERE app_id = 'live'");
         console.log('✅ the backlog goes in need order: opened, newest public, other work, old backfill');
 
         // ── On the return: jobs that serve nobody leave the queue ──

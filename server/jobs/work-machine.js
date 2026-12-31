@@ -10,7 +10,8 @@
  *   queue_full  a tenant's heavy lane holds MAX_ACTIVE_PER_TENANT queued or running jobs (the enrichment's own jobs
  *               excluded, as enqueue counts them), or an enqueue was just refused for it (noteFull)
  *   no_taker    a heavy job has been due for NO_TAKER_MS, no heavy job holds a live lease and none started, finished,
- *               was stopped while running or was put back after an attempt in that time (readJobs). This server's own worker holds the lane on purpose while somebody records (at most
+ *               was stopped while running or was put back after an attempt in that time, whatever its owner did with it
+ *               since (readJobs: media_jobs.worked_at). This server's own worker holds the lane on purpose while somebody records (at most
  *               MEDIA_JOBS_HEAVY_MAX_WAIT_MIN, added to the wait) and while the host's headroom says defer (never
  *               counted then: that is the headroom's own report; asked before no_taker is said, headroomHolds)
  * One log line per change. While away the state is looked at again every LOOK_AWAY_MS (every PRESENT_LOOK_MS while
@@ -56,16 +57,19 @@ async function takenSince(sinceMs, { now = Date.now() } = {}) {
     const types = require('./queue').typesInLane('heavy');
     const inTypes = types.map(() => '?').join(', ');
     const since = sqlTime(sinceMs);
-    // Taken: a live lease, or a machine's own work in that time whatever the job's state since: a start (claim keeps
-    // the first started_at, also when the attempt is requeued, cancelled or finished), a finish, a cancel it stopped
-    // while running (cancel_requested), or an attempt it put back (fail's retry, defer; started_at is kept). Not a job
-    // cancelled before it ever started, nor one recovery put back from a lease nobody renewed ('interrupted').
+    // Taken: a live lease, or a machine's own work in that time whatever the job's state since. worked_at (0077) is
+    // that work, kept apart from the owner's writes: each claim, and the holder's succeed, fail, retry, defer and the
+    // stop of an owner's cancel, so an attempt put back and then cancelled or cleaned away by its owner still counts.
+    // Not a job cancelled before it ever started, nor recovery taking over a lease nobody renewed. The other clauses
+    // read rows a release before worked_at wrote (and a machine still running one): a start (claim keeps the first
+    // started_at), a finish, a cancel it stopped while running (cancel_requested), an attempt it put back (fail's
+    // retry, defer; not recovery's 'interrupted').
     const taken = await db.get(`SELECT 1 AS x FROM media_jobs WHERE job_type IN (${inTypes}) AND COALESCE(decided_by, '') <> ? AND (
-            (status = 'running' AND lease_until > ?) OR started_at >= ?
+            (status = 'running' AND lease_until > ?) OR worked_at >= ? OR started_at >= ?
             OR (status IN ('succeeded', 'failed') AND finished_at >= ?)
             OR (status = 'cancelled' AND started_at IS NOT NULL AND cancel_requested = 1 AND finished_at >= ?)
             OR (status = 'queued' AND started_at IS NOT NULL AND updated_at >= ? AND COALESCE(error_code, '') <> 'interrupted')) LIMIT 1`,
-    [...types, STAND_IN, sqlTime(now), since, since, since, since]);
+    [...types, STAND_IN, sqlTime(now), since, since, since, since, since]);
     return !!taken;
 }
 

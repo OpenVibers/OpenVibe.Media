@@ -115,7 +115,7 @@ const { spawnSync } = require('child_process');
         const claimed = [];
         for (let r; (r = await queue.claim(heavy, { leaseS: 30 }));) claimed.push(r.id);
         assert.ok(claimed.includes(pubCut) && !claimed.includes(unlPics), 'the machine takes the rest, never what was made here');
-        await db.run("UPDATE media_jobs SET status = 'queued', lease_until = NULL, lease_token = NULL, started_at = NULL, attempts = 0 WHERE id IN (" + claimed.map(() => '?').join(', ') + ')', claimed);
+        await db.run("UPDATE media_jobs SET status = 'queued', lease_until = NULL, lease_token = NULL, started_at = NULL, worked_at = NULL, attempts = 0 WHERE id IN (" + claimed.map(() => '?').join(', ') + ')', claimed);
         console.log('✅ one made here, a quarter of one core, never made again by the machine');
 
         // ── Stopped at once when the headroom says defer: put back as it was, no half work kept ──
@@ -136,8 +136,8 @@ const { spawnSync } = require('child_process');
         await standIn._current().watch();
         await finish();
         const back = await queue.get(pubPics);
-        assert.deepStrictEqual([back.status, back.started_at, back.decided_by, back.checkpoint, Number(back.attempts), back.run_after],
-            ['queued', null, null, null, 0, null], 'queued again exactly as it was');
+        assert.deepStrictEqual([back.status, back.started_at, back.worked_at, back.decided_by, back.checkpoint, Number(back.attempts), back.run_after],
+            ['queued', null, null, null, null, 0, null], 'queued again exactly as it was');
         assert.ok(!fs.existsSync(path.join(process.env.OBJECTS_PATH, '.jobs', pubPics)), 'its half work is gone');
         assert.strictEqual(await machine.takenSince(T0 - 60000), false, 'a run stopped here is not a machine either');
         assert.ok(lines.some((l) => l.includes('stand-in stopped (the host has no headroom)')), lines.join('\n'));
