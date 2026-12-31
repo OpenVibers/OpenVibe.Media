@@ -90,7 +90,9 @@ replay, the transcript merge.
 - Who may see a part is who may see the whole video. A change on one part, from `PUT /vods/:id` or the share sheet,
   goes to the recording's object and to every other part: its row, its object and its share row (`syncPart`).
 - A part that joins later (`setParts`, Live's timeline) gets the recording's visibility the same way, so one added
-  after Private does not start out public. A part that is already more private keeps its choice.
+  after Private does not start out public. A part that is already more private keeps its choice. A part that joined
+  before this rule and is more visible than its recording's object is brought down to it once at boot
+  (`vod/recording-part-caps.js`; `media_settings` key `recordings.part_caps_swept`).
 
 **When a recording forms.** A part is created with the app's group key (Live: `stream:<id>`; any app may send its own).
 - **The first part** is the recording, with no new row: one id, nothing new to show.

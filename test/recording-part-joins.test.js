@@ -224,6 +224,47 @@ const express = require('express');
         assert.deepStrictEqual(await seen(t2), ['private', 'private']);
         assert.strictEqual((await call('GET', `/v/${t2}`, { as: STRANGER, headers: bytes })).status, 404);
         console.log('✅ the timeline path: the part joins private');
+
+        // ── Joined before this release: the part kept its public visibility in a private or unlisted recording ──
+        // (the previous release's setParts added the part row and nothing else). Once at boot (vod/recording-part-caps.js)
+        // it gets the recording's visibility; a part made private alone before #886 and the parts beside it are untouched.
+        const partCaps = require('../server/vod/recording-part-caps');
+        const joinedBefore = async (key, list, extra) => {
+            const recId = (await recordings.byKey('live', key, { hls: false })).id;
+            await raw.prepare('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, ?, ?, 0, NULL)')
+                .run(recId, list.length + 1, extra);
+            return recId;
+        };
+        const o1 = await part(4517), o2 = await part(4517);
+        await group('stream:4517', [o1, o2]);
+        await sheet(o1, 'private');
+        const o3 = await part(4517);
+        const oRec = await joinedBefore('stream:4517', [o1, o2], o3);
+        const l1 = await part(4518), l2 = await part(4518);
+        await group('stream:4518', [l1, l2]);
+        await sheet(l1, 'link');
+        const l3 = await part(4518);
+        await joinedBefore('stream:4518', [l1, l2], l3);
+        assert.deepStrictEqual(await seen(o3), ['public', 'public']);
+        assert.strictEqual((await call('GET', `/v/${o3}`, { as: STRANGER, headers: bytes })).status, 200, 'before the sweep, part 3 plays to anyone');
+        await group('stream:4517', [o1, o2, o3]);
+        assert.deepStrictEqual(await seen(o3), ['public', 'public'], 'the same grouping sent again does not reach a part already joined');
+        const swept = await partCaps.sweep({ log: { warn() {} } });
+        assert.deepStrictEqual(swept, { skipped: false, checked: 2, capped: 2, failed: 0 }, 'only the two parts that joined above their recording');
+        assert.deepStrictEqual(await seen(o3), ['private', 'private'], 'the part gets the recording\'s row and share row');
+        assert.strictEqual((await model.getObject((await db.getVodById(o3)).object_id)).visibility, 'private', 'and its object');
+        assert.strictEqual((await call('GET', `/v/${o3}`, { as: STRANGER, headers: bytes })).status, 404, 'a stranger gets no part 3');
+        assert.strictEqual((await call('GET', `/v/${o3}`, { headers: bytes })).status, 404, 'nor does anyone signed out');
+        assert.deepStrictEqual(await seen(l3), ['unlisted', 'link'], 'an unlisted recording: its part is unlisted');
+        assert.strictEqual((await model.getObject(oRec)).visibility, 'private');
+        assert.deepStrictEqual([await seen(b1), await seen(b2)], [['public', 'public'], ['private', 'private']], 'a part private alone before #886 leaves the others');
+        assert.deepStrictEqual(await partCaps.sweep(), { skipped: true, checked: 0, capped: 0, failed: 0 }, 'once');
+        // Opened again by its owner, the whole recording is public, and a later boot leaves it so.
+        await sheet(o3, 'public');
+        assert.deepStrictEqual([await seen(o1), await seen(o3)], [['public', 'public'], ['public', 'public']]);
+        await partCaps.sweep();
+        assert.deepStrictEqual(await seen(o3), ['public', 'public']);
+        console.log('✅ a part that joined a private recording before this release is brought down once at boot');
         console.log('recording part joins: all passed');
     } finally {
         await new Promise((r) => server.close(r));
