@@ -10,6 +10,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const http = require('http');
+const r2Like = require('./helpers/r2-like');
 const crypto = require('crypto');
 
 (async () => {
@@ -40,6 +41,8 @@ const crypto = require('crypto');
             const key = rest.join('/');
             const store = buckets[bucket];
             if (!store) { res.writeHead(404); return res.end(); }
+            const raw = Buffer.concat(chunks);
+            if (r2Like.multipart(req, res, { url: u, bucket, key, body: req.headers['x-amz-decoded-content-length'] || /aws-chunked/.test(req.headers['content-encoding'] || '') ? decodeAwsChunked(raw) : raw }, (k, v) => store.set(k, v))) return;
             if (!key && req.method === 'HEAD') { res.writeHead(200); return res.end(); }
             if (req.method === 'HEAD' && onHead) {
                 const hook = onHead;
@@ -51,7 +54,7 @@ const crypto = require('crypto');
                 const obj = store.get(key);
                 if (req.method === 'HEAD' || req.method === 'GET') {
                     if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
-                    res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/webm' });
+                    res.writeHead(200, { 'Content-Length': obj.length, ETag: r2Like.etag(obj), 'Content-Type': 'video/webm' });
                     return res.end(req.method === 'GET' ? obj : undefined);
                 }
                 if (req.method === 'PUT') {
@@ -59,7 +62,7 @@ const crypto = require('crypto');
                     let body = Buffer.concat(chunks);
                     if (req.headers['x-amz-decoded-content-length'] || /aws-chunked/.test(req.headers['content-encoding'] || '')) body = decodeAwsChunked(body);
                     store.set(key, body);
-                    res.writeHead(200, { ETag: '"e"' });
+                    res.writeHead(200, { ETag: r2Like.etag(body) });
                     return res.end();
                 }
                 if (req.method === 'DELETE') { store.delete(key); res.writeHead(204); return res.end(); }

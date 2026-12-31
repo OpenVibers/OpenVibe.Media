@@ -35,7 +35,7 @@ const path = require('path');
 const crypto = require('crypto');
 const http = require('http');
 const https = require('https');
-const { Transform, pipeline } = require('stream');
+const { Readable, Transform, pipeline } = require('stream');
 const config = require('../config');
 const db = require('../db/database');
 
@@ -73,6 +73,14 @@ const PROVIDER_ENV = {
 // Every remote the S3 engine knows: a membership set, never a read order (reads rank through the placement router).
 const REMOTE_PROVIDERS = Object.freeze(Object.keys(PROVIDER_ENV));
 const KEY_PREFIX = 'vods/';
+const r2Proof = require('./r2-proof');
+const PART_SIZE = 64 * 1024 * 1024;
+// R2 refusing the upload itself (r2-proof.storeRefusal): each refused recording waits hours, the same refusal three
+// times in a row stops the promotion round, and /api/ready says so (fast_copies) until a copy or a probe passes.
+const R2_REFUSAL_BACKOFF_MS = 6 * 3600e3;
+const R2_REFUSALS_TO_STOP = 3;
+const promotionRefusedAt = new Map();     // vodId → epoch ms of its last refused promotion
+const fastCopies = { refused: null };     // { since, refusal } once a round stopped on refusals
 
 // ── Settings (media_settings, JSON values under storage_tier.*) ──
 const DEFAULTS = {
@@ -394,18 +402,29 @@ async function headObject(provider, key) {
     }
 }
 
-/** Hash exactly the bytes sent to R2, including a stream copied from B2. */
-function hashingBody(source) {
+/** Hash exactly the bytes sent to R2, including a stream copied from B2: their whole-file SHA-256 (bound to B2's copy)
+ *  and the MD5 of every partSize window, the parts lib-storage cuts (its chunker slices at exactly partSize). */
+function hashingBody(source, partSize = PART_SIZE) {
     const hash = crypto.createHash('sha256');
-    let size = 0;
+    const partMd5s = [];
+    let size = 0, inPart = 0, md5 = crypto.createHash('md5');
     const body = new Transform({ transform(chunk, _encoding, done) {
         hash.update(chunk);
         size += chunk.length;
+        for (let at = 0; at < chunk.length;) {
+            const take = Math.min(partSize - inPart, chunk.length - at);
+            md5.update(chunk.subarray(at, at + take));
+            at += take; inPart += take;
+            if (inPart === partSize) { partMd5s.push(md5.digest('hex')); md5 = crypto.createHash('md5'); inPart = 0; }
+        }
         done(null, chunk);
     } });
     source.on('error', (err) => body.destroy(err));
     source.pipe(body);
-    return { body, finish: () => ({ sha256: hash.digest('hex'), size }) };
+    return { body, finish: () => {
+        if (inPart || !partMd5s.length) partMd5s.push(md5.digest('hex'));
+        return { sha256: hash.digest('hex'), size, partMd5s };
+    } };
 }
 
 /** Multipart SHA-256 is a composite of the validated part hashes, not the whole-file hash. */
@@ -418,14 +437,66 @@ function expectedR2Checksum(upload, sha256) {
     return `${digest.digest('base64')}-${parts.length}`;
 }
 
-function checkedR2Upload(upload, head, sha256, size) {
-    if (!head || head.size !== size) throw new Error('R2 copy size did not match the uploaded bytes');
-    // A store whose HEAD names no SHA-256 confirms only the size, as before receipts: no receipt is recorded for it
-    // (the callers then check the bytes as they did then). A SHA-256 it does name must be the bytes sent.
-    if (!head.checksumSha256) return { size, sha256, providerChecksum: null };
-    const expected = expectedR2Checksum(upload, sha256);
-    if (!head.checksumSha256 || head.checksumSha256 !== expected) throw new Error('R2 HEAD SHA-256 did not match the uploaded bytes');
-    return { size, sha256, providerChecksum: expected };
+/**
+ * The R2 copy's proof (r2-proof.js): its size, and its ETag against our MD5s of the bytes sent, every part's too.
+ * A store whose HEAD names no ETag confirms only the size, as before receipts: no receipt is recorded for it (the
+ * callers then check the bytes as they did then). An ETag it does name must be the bytes sent.
+ */
+function checkedR2Upload(upload, head, sent) {
+    if (!head || head.size !== sent.size) throw new Error('R2 copy size did not match the uploaded bytes');
+    if (!head.etag) return { size: sent.size, sha256: sent.sha256, providerChecksum: null, proof: 'size' };
+    const expected = r2Proof.expectedMd5Receipt(sent.partMd5s, upload?.uploadedParts || []);
+    if (!expected || r2Proof.seenReceipt(head, expected) !== expected) {
+        throw r2Proof.proofError('R2 ETag did not match the MD5 of the uploaded bytes');
+    }
+    return { size: sent.size, sha256: sent.sha256, providerChecksum: expected, proof: r2Proof.proofKind(expected) };
+}
+
+/**
+ * Before a copy reads a byte from B2 (each read counts against its daily allowance): does R2 take an upload of the
+ * shape the copy will send, and does its proof hold? A two-part upload of 5 MiB + 1 byte from memory through the
+ * same Upload, checked and removed. A pass holds an hour; a refusal throws before the B2 read and the next copy
+ * asks again. The probe's bytes come from memory, so any proof of them that fails (the size, the parts, the ETag,
+ * no object at all after a completed upload) is R2 refusing it: a proof error (r2-proof.storeRefusal), which backs
+ * the recording off and counts toward stopping the round. Only the upload's own transport errors stay ordinary.
+ * R2 refusing any copy to it (voidProbePass) voids the pass, so the next copy asks again before it reads B2.
+ */
+const PROBE_KEY = '_ov-probe/r2-upload-shape';
+const PROBE_PART = 5 * 1024 * 1024;
+let probeOkAt = 0;
+let probeInFlight = null;
+// Copies at once (an admin's move beside a sweep, the VOD sweep beside the objects' one) wait on one probe: each
+// sending its own to the same key let one remove it before the other's HEAD, and that copy failed though R2 took it.
+async function probeR2Upload() {
+    if (Date.now() - probeOkAt < 60 * 60e3) return;
+    if (!probeInFlight) probeInFlight = sendR2Probe().finally(() => { probeInFlight = null; });
+    return await probeInFlight;
+}
+async function sendR2Probe() {
+    const client = clientFor('r2');
+    const hashed = hashingBody(Readable.from([Buffer.alloc(PROBE_PART + 1, 0x6f)]), PROBE_PART);
+    const upload = s3Upload(client, 'r2', PROBE_KEY, hashed.body, 'application/octet-stream', { partSize: PROBE_PART });
+    try {
+        await upload.done();
+        const head = await headObject('r2', PROBE_KEY);
+        try { checkedR2Upload(upload, head, hashed.finish()); } catch (err) { throw Object.assign(err, { code: 'media.r2_proof' }); }
+    } catch (err) { probeOkAt = 0; err.r2Probe = true; throw err; }
+    try { await client.send(new S3.DeleteObjectCommand({ Bucket: PROVIDER_ENV.r2.bucket, Key: PROBE_KEY })); } catch { /* the next probe overwrites it */ }
+    probeOkAt = Date.now();
+    fastCopies.refused = null;
+}
+
+/** R2 refused a copy (its 501, or the copy's proof did not hold): the probe's pass is void. Returns err to rethrow. */
+function voidProbePass(provider, err) {
+    if (provider === 'r2' && r2Proof.storeRefusal(err)) probeOkAt = 0;
+    return err;
+}
+
+function s3Upload(client, provider, key, body, contentType, { partSize = PART_SIZE, abortController } = {}) {
+    // No ChecksumAlgorithm: R2 refuses x-amz-checksum-sha256 on UploadPart (r2-proof.js). The SDK's default part
+    // checksum is what every copy sent before #935, and the MD5 proof is ours.
+    return new LibStorage.Upload({ client, params: { Bucket: PROVIDER_ENV[provider].bucket, Key: key, Body: body, ContentType: contentType },
+        partSize, queueSize: 3, leavePartsOnError: false, ...(abortController ? { abortController } : {}) });
 }
 
 /** The receipts recorded for a VOD's B2 and R2 copies at `key`, or nulls: b2 (B2's SHA-256), r2 (R2's store
@@ -447,11 +518,12 @@ async function tierReceipts(vodId, key) {
  */
 function r2MatchesB2(r2Head, b2Head, recorded = {}) {
     if (!r2Head || !b2Head) return false;
-    if ((recorded.b2 && !b2Head.metadataSha256) || (recorded.r2 && !r2Head.checksumSha256)) return false;
+    const seen = r2Proof.seenReceipt(r2Head, recorded.r2);
+    if ((recorded.b2 && !b2Head.metadataSha256) || (recorded.r2 && !seen)) return false;
     // An R2 receipt recorded since (a promotion from a B2 copy stored before receipts) must still be what R2 shows:
     // other bytes of the same size there are newer than B2's, and the size check alone would let a demotion drop them.
-    if (!b2Head.metadataSha256 && recorded.r2 && r2Head.checksumSha256 !== recorded.r2) return false;
-    if (!b2Head.metadataSha256 || !r2Head.checksumSha256) return Number(r2Head.size) === Number(b2Head.size);
+    if (!b2Head.metadataSha256 && recorded.r2 && seen !== recorded.r2) return false;
+    if (!b2Head.metadataSha256 || !seen) return Number(r2Head.size) === Number(b2Head.size);
     return r2HoldsB2Bytes(r2Head, b2Head, recorded);
 }
 
@@ -466,12 +538,14 @@ function r2MatchesB2(r2Head, b2Head, recorded = {}) {
  * hold newer bytes than B2 and removing it would lose them. Pure: decides on HEADs and recorded receipts only.
  */
 function r2HoldsB2Bytes(r2Head, b2Head, recorded = {}) {
-    if (!r2Head || !b2Head?.metadataSha256 || !r2Head.checksumSha256 || Number(r2Head.size) !== Number(b2Head.size)) return false;
-    if (/-\d+$/.test(r2Head.checksumSha256)) {
-        return !!recorded.r2 && r2Head.checksumSha256 === recorded.r2 && b2Head.metadataSha256 === recorded.b2
+    const seen = r2Proof.seenReceipt(r2Head, recorded.r2);
+    if (!r2Head || !b2Head?.metadataSha256 || !seen || Number(r2Head.size) !== Number(b2Head.size)) return false;
+    // An MD5 ETag receipt, like a composite, proves the bytes only as recorded with the SHA-256 they were checked against.
+    if (/-\d+$/.test(seen) || r2Proof.isMd5Receipt(seen)) {
+        return !!recorded.r2 && seen === recorded.r2 && b2Head.metadataSha256 === recorded.b2
             && recorded.r2Sha === recorded.b2;
     }
-    return Buffer.from(r2Head.checksumSha256, 'base64').toString('hex') === b2Head.metadataSha256;
+    return Buffer.from(seen, 'base64').toString('hex') === b2Head.metadataSha256;
 }
 
 /** An R2 upload's receipt (uploadFile / copyBetweenProviders) for the bytes the B2 HEAD names: the R2 checksum to
@@ -533,20 +607,7 @@ async function uploadFile(provider, key, filePath, contentType = 'video/webm', {
     const deadline = setTimeout(() => abort.abort(new Error(`upload deadline exceeded (${Math.round(uploadTimeoutMs(size) / 60000)} min for ${(size / 1048576).toFixed(0)} MB)`)), uploadTimeoutMs(size));
     const hashed = provider === 'r2' ? hashingBody(fs.createReadStream(filePath)) : null;
     const native = provider === 'b2' && b2NativeUploads();
-    const upload = native ? null : new LibStorage.Upload({
-        client,
-        params: {
-            Bucket: PROVIDER_ENV[provider].bucket,
-            Key: key,
-            Body: hashed ? hashed.body : fs.createReadStream(filePath),
-            ContentType: contentType,
-            ...(hashed ? { ChecksumAlgorithm: 'SHA256' } : {}),
-        },
-        partSize: 64 * 1024 * 1024,
-        queueSize: 3,
-        leavePartsOnError: false,
-        abortController: abort,
-    });
+    const upload = native ? null : s3Upload(client, provider, key, hashed ? hashed.body : fs.createReadStream(filePath), contentType, { abortController: abort });
     let b2Sent = null;
     try {
         if (native) {
@@ -557,7 +618,7 @@ async function uploadFile(provider, key, filePath, contentType = 'video/webm', {
         } else await upload.done();
     } catch (err) {
         if (abort.signal.aborted) throw (abort.signal.reason instanceof Error ? abort.signal.reason : new Error('upload aborted'));
-        throw err;
+        throw voidProbePass(provider, err);
     } finally {
         clearTimeout(deadline);
         if (signal) signal.removeEventListener('abort', onAbort);
@@ -566,13 +627,15 @@ async function uploadFile(provider, key, filePath, contentType = 'video/webm', {
     const localSize = fs.statSync(filePath).size;
     const head = await headObject(provider, key);
     if (!head || head.size !== localSize) {
-        throw new Error(`Upload verification failed for ${provider}:${key} (local ${localSize}, remote ${head ? head.size : 'missing'})`);
+        const message = `Upload verification failed for ${provider}:${key} (local ${localSize}, remote ${head ? head.size : 'missing'})`;
+        // R2 took the upload and does not show it whole: it refused the copy like a wrong ETag does, so the probe asks again.
+        throw provider === 'r2' ? voidProbePass(provider, r2Proof.proofError(message)) : new Error(message);
     }
     let checked = { size: localSize };
     if (hashed) {
         const sent = hashed.finish();
         if (sent.size !== localSize) throw new Error('R2 upload source changed while it was read');
-        checked = checkedR2Upload(upload, head, sent.sha256, sent.size);
+        try { checked = checkedR2Upload(upload, head, sent); } catch (err) { throw voidProbePass(provider, err); }
     }
     if (b2Sent) checked = checkedB2Upload(head, b2Sent);
     const deletedSize = recentlyDeleted.get(`${provider}:${key}`);
@@ -609,6 +672,9 @@ async function copyBetweenProviders(srcProvider, dstProvider, key) {
     // the shield's slices, as uploadFile does, or the edge serves the old bytes for up to a day.
     const shield = require('../placement/shield');
     const before = shield.enabled(dstProvider) ? await headObject(dstProvider, key).catch(() => null) : null;
+    // A refusal costs no B2 byte: R2 is asked first (until 12-30 each refused try had read about 197 MiB from B2: the
+    // three 64 MiB parts lib-storage reads before the first UploadPart answer, and what was in flight).
+    if (dstProvider === 'r2') await probeR2Upload();
     const obj = await readObject(srcProvider, key, 'move');
     const metered = require('../placement/b2-reads').meter(srcProvider, 'move', obj.Body);
     if (dstProvider === 'b2' && b2NativeUploads()) {
@@ -629,28 +695,24 @@ async function copyBetweenProviders(srcProvider, dstProvider, key) {
         } finally { await fs.promises.rm(dir, { recursive: true, force: true }); }
     }
     const hashed = dstProvider === 'r2' ? hashingBody(metered) : null;
-    const upload = new LibStorage.Upload({
-        client: dst,
-        params: {
-            Bucket: PROVIDER_ENV[dstProvider].bucket,
-            Key: key,
-            Body: hashed ? hashed.body : metered,
-            ContentType: obj.ContentType || 'video/webm',
-            ...(hashed ? { ChecksumAlgorithm: 'SHA256' } : {}),
-        },
-        partSize: 64 * 1024 * 1024,
-        queueSize: 3,
-        leavePartsOnError: false,
-    });
+    const upload = s3Upload(dst, dstProvider, key, hashed ? hashed.body : metered, obj.ContentType || 'video/webm');
     // A copy the target refused part way destroys the source body, or it would hold its socket unread until the process ends.
-    try { await upload.done(); } catch (err) { metered.destroy?.(); obj.Body.destroy?.(); throw err; }
+    // R2 refusing the copy itself, or its proof failing below, voids the probe's pass, so the next copy asks R2 before
+    // it reads a B2 byte.
+    try { await upload.done(); } catch (err) {
+        metered.destroy?.(); obj.Body.destroy?.();
+        throw voidProbePass(dstProvider, err);
+    }
     const expected = Number(obj.ContentLength || 0);
     const head = await headObject(dstProvider, key);
     if (!head || (expected && head.size !== expected)) {
-        throw new Error(`Copy verification failed for ${key} at ${dstProvider}`);
+        const message = `Copy verification failed for ${key} at ${dstProvider}`;
+        // As for an upload: R2 not showing the copy whole voids the probe's pass (its wrong ETag does).
+        throw dstProvider === 'r2' ? voidProbePass(dstProvider, r2Proof.proofError(message)) : new Error(message);
     }
     const sent = hashed ? hashed.finish() : null;
-    const checked = sent ? checkedR2Upload(upload, head, sent.sha256, sent.size) : { size: head.size };
+    let checked = { size: head.size };
+    if (sent) { try { checked = checkedR2Upload(upload, head, sent); } catch (err) { throw voidProbePass(dstProvider, err); } }
     if (before) {
         const r = await shield.purge({ provider: dstProvider, key, size: Math.max(head.size, before.size || 0), presign: presignGet });
         if (r.failed) console.warn(`[VodStorage] shield refresh ${dstProvider}:${key}: ${r.failed} of ${r.slices} slices not refreshed`);
@@ -1137,8 +1199,10 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
         }
         // The R2 receipt to record, with the whole-file SHA-256 it covers; undefined = leave the recorded one as it is.
         let r2Receipt, r2Sha;
+        let proof = 'already there';
         if (r2MatchesB2(r2Head, b2Head, recorded)) {
-            if (b2Sha && r2Head.checksumSha256) { r2Receipt = r2Head.checksumSha256; r2Sha = b2Sha; }
+            const seen = r2Proof.seenReceipt(r2Head, recorded.r2);
+            if (b2Sha && seen) { r2Receipt = seen; r2Sha = b2Sha; }
         } else {
             // uploadFile / copyBetweenProviders HEAD the copy against the receipt of the bytes they sent.
             const sent = fs.existsSync(local) ? await uploadFile('r2', key, local) : await copyBetweenProviders('b2', 'r2', key);
@@ -1150,6 +1214,7 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
                 if (sent.providerChecksum && !r2Receipt) throw new Error('R2 checksum does not match the B2 copy');
             } else r2Receipt = sent?.providerChecksum || null;
             r2Sha = sent?.sha256 || null;
+            proof = `${sent?.proof || 'size'} + size ${size}`;
         }
 
         await _moved(vodId, REMOTE_PROVIDERS, async () => await db.run("UPDATE vods SET storage_provider = 'r2', storage_key = ? WHERE id = ?", [key, vodId]));
@@ -1164,12 +1229,14 @@ async function _promoteToR2(vodId, { layout = false } = {}) {
             if (freed) await _localRemoved(vodId);
         }
 
-        console.log(`[VodStorage] VOD ${vodId} promoted to R2: ${key}`);
-        return { ok: true, bytes: freed };
+        console.log(`[VodStorage] VOD ${vodId} promoted to R2: ${key} (proof: ${proof})`);
+        fastCopies.refused = null;
+        return { ok: true, bytes: freed, proof };
     } catch (err) {
         if (require('../placement/b2-reads').isDeferred(err)) return { ok: false, deferred: true, retry_at: err.retryAt };
-        console.error(`[VodStorage] R2 promotion of VOD ${vodId} failed:`, err.message);
-        return { ok: false, error: err.message };
+        console.error(`[VodStorage] R2 promotion of VOD ${vodId} failed${err.r2Probe ? ' at the probe, before any B2 read' : ''}:`, err.message);
+        const refused = r2Proof.storeRefusal(err);
+        return { ok: false, error: err.message, ...(refused ? { refused } : {}) };
     }
 }
 
@@ -1518,7 +1585,7 @@ async function runSweep() {
         if (!providerConfigured('b2')) return { skipped: true, reason: 'B2 not configured' };
         if (providerHealthy.b2 === false) return { skipped: true, reason: 'B2 unhealthy' };
 
-        let migrated = 0, bytesFreed = 0, promoted = 0, demoted = 0, deferredPromotions = 0;
+        let migrated = 0, bytesFreed = 0, promoted = 0, demoted = 0, deferredPromotions = 0, promotionsBackedOff = 0, promotionsStopped;
         const errors = [];
 
         sweepState.startedAt = Date.now();
@@ -1710,7 +1777,11 @@ async function runSweep() {
 
         // 2) R2 promotion for popular VODs
         if (settings.r2Enabled && providerAvailable('r2')) {
-            const popular = await db.all(`
+            // The LIMIT takes the recordings still waiting out a refusal on top of the r2MaxPerSweep that may be tried,
+            // and they are set aside here: counted within it, five waiting ones (the default limit) kept every other
+            // popular recording from being tried until their back-off ended.
+            const waiting = refusedWaiting();
+            const found = await db.all(`
                 SELECT id, view_count, last_accessed_at, storage_provider FROM vods
                 WHERE COALESCE(storage_provider, 'local') IN ('local', 'b2')
                   AND COALESCE(is_recording, 0) = 0
@@ -1720,7 +1791,13 @@ async function runSweep() {
                   AND last_accessed_at >= datetime('now', ?)
                 ORDER BY last_accessed_at DESC, id DESC
                 LIMIT ?
-            `, [settings.r2MinViews, `-${settings.r2RecentAccessDays} days`, settings.r2MaxPerSweep]);
+            `, [settings.r2MinViews, `-${settings.r2RecentAccessDays} days`, settings.r2MaxPerSweep + waiting.size]);
+            const popular = [];
+            for (const vod of found) {
+                if (waiting.has(vod.id)) promotionsBackedOff++;
+                else if (popular.length < settings.r2MaxPerSweep) popular.push(vod);
+            }
+            let refusedInARow = 0, lastRefusal = null;
             for (let i = 0; i < popular.length; i++) {
                 const vod = popular[i];
                 // A promotion is batch work (an upload to B2 and R2, a rebuild for seeking first): it waits while the host
@@ -1732,6 +1809,16 @@ async function runSweep() {
                 if (result.ok && !result.already) { promoted++; bytesFreed += result.bytes || 0; }
                 else if (result.held) skippedHeld++;
                 else if (!result.ok && !result.deferred) errors.push({ id: vod.id, error: result.error });
+                if (!result.refused) { refusedInARow = 0; lastRefusal = null; if (result.ok) promotionRefusedAt.delete(vod.id); continue; }
+                promotionRefusedAt.set(vod.id, Date.now());
+                refusedInARow = result.refused === lastRefusal ? refusedInARow + 1 : 1;
+                lastRefusal = result.refused;
+                if (refusedInARow >= R2_REFUSALS_TO_STOP) {
+                    fastCopies.refused = { since: fastCopies.refused?.since || new Date().toISOString(), refusal: result.refused };
+                    promotionsStopped = `R2 refused ${refusedInARow} copies in a row: ${result.refused}`;
+                    console.error(`[VodStorage] R2 promotions stopped for this round: ${promotionsStopped}; each refused recording waits ${R2_REFUSAL_BACKOFF_MS / 3600e3} h`);
+                    break;
+                }
             }
 
             // 3) R2 demotion for stale VODs, and at once for private ones: R2's price buys free downloads for everybody.
@@ -1773,6 +1860,8 @@ async function runSweep() {
             offloadMode,
             deferredOffloads,
             deferredPromotions,
+            promotionsBackedOff,
+            promotionsStopped,
             headroom: headroom.gate === 'on' ? { batch: headroom.batch, storage: headroom.storage, reasons: headroom.reasons } : undefined,
             diskPct: diskAfter.usePct,
             freeGb: Number((diskAfter.available / GB).toFixed(1)),
@@ -2037,6 +2126,20 @@ async function probeProvider(name) {
     }
 }
 
+/** The ids of the VODs whose last promotion R2 refused within R2_REFUSAL_BACKOFF_MS; the ones past it are forgotten. */
+function refusedWaiting() {
+    const now = Date.now();
+    for (const [id, at] of promotionRefusedAt) if (now - at >= R2_REFUSAL_BACKOFF_MS) promotionRefusedAt.delete(id);
+    return new Set(promotionRefusedAt.keys());
+}
+
+/** /api/ready's fast_copies: degraded once a round stopped on R2 refusing the copies, until a copy or a probe passes. */
+function fastCopiesReady() {
+    const detail = { refused_recordings_waiting: refusedWaiting().size };
+    if (fastCopies.refused) return { ok: false, error: 'fast copies: refused by the store', detail: { ...detail, ...fastCopies.refused } };
+    return { ok: true, detail };
+}
+
 /**
  * The readiness check of a remote tier: the probe, then the pool uploads and HEADs use. A provider that answers while
  * requests wait for one of those sockets is said to be so, in words; every pool is in the detail.
@@ -2183,6 +2286,7 @@ module.exports = {
     bucketStatus,
     probeProvider,
     readyProbe,
+    fastCopiesReady,
     connections,
     guardBody,
     getBucketUsage,

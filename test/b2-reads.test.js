@@ -10,6 +10,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const http = require('http');
+const r2Like = require('./helpers/r2-like');
 
 (async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-b2reads-'));
@@ -25,6 +26,7 @@ const http = require('http');
             const key = rest.join('/');
             const store = buckets[bucket];
             if (!store) { res.writeHead(404); return res.end(); }
+            if (r2Like.multipart(req, res, { url: new URL(req.url, 'http://x'), bucket, key, body: Buffer.concat(chunks) }, (k, b) => store.set(k, b))) return;
             if (!key && req.method === 'HEAD') { res.writeHead(200); return res.end(); }
             const obj = store.get(key);
             if (req.method === 'HEAD' || req.method === 'GET') {
@@ -33,14 +35,14 @@ const http = require('http');
                     if (refused) { res.writeHead(403, { 'Content-Type': 'application/xml' }); return res.end('<Error><Code>AccessDenied</Code><Message>cap exceeded</Message></Error>'); }
                 }
                 if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
-                res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/webm' });
+                res.writeHead(200, { 'Content-Length': obj.length, ETag: r2Like.etag(obj), 'Content-Type': 'video/webm' });
                 if (req.method === 'HEAD') return res.end();
                 // A slow read: half now, the rest when the test lets it go.
                 if (key.includes('-slow-')) { res.write(obj.subarray(0, obj.length / 2)); return slowGate.then(() => res.end(obj.subarray(obj.length / 2))); }
                 if (key.includes('-cut-')) { res.write(obj.subarray(0, obj.length / 2)); return setTimeout(() => res.destroy(), 100); }
                 return res.end(obj);
             }
-            if (req.method === 'PUT') { store.set(key, Buffer.concat(chunks)); res.writeHead(200, { ETag: '"e"' }); return res.end(); }
+            if (req.method === 'PUT') { const put = Buffer.concat(chunks); store.set(key, put); res.writeHead(200, { ETag: r2Like.etag(put) }); return res.end(); }
             if (req.method === 'DELETE') { store.delete(key); res.writeHead(204); return res.end(); }
             res.writeHead(405); res.end();
         });

@@ -9,6 +9,7 @@ const assert = require('assert');
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
+const r2Like = require('./helpers/r2-like');
 const os = require('os');
 const path = require('path');
 const value = require('../server/placement/value');
@@ -68,16 +69,18 @@ const costTiers = require('../server/placement/cost-tiers');
             const key = rest.join('/');
             if (b !== 'r2-bucket') { res.writeHead(404); return res.end(); }
             const obj = bucket.get(key);
+            const raw = Buffer.concat(chunks);
+            if (r2Like.multipart(req, res, { url: u, bucket: b, key, body: req.headers['x-amz-decoded-content-length'] || /aws-chunked/.test(req.headers['content-encoding'] || '') ? decodeAwsChunked(raw) : raw }, (k, v) => bucket.set(k, v))) return;
             if (req.method === 'HEAD' || req.method === 'GET') {
                 if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
-                res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'application/octet-stream' });
+                res.writeHead(200, { 'Content-Length': obj.length, ETag: r2Like.etag(obj), 'Content-Type': 'application/octet-stream' });
                 return res.end(req.method === 'GET' ? obj : undefined);
             }
             if (req.method === 'PUT') {
                 let body = Buffer.concat(chunks);
                 if (req.headers['x-amz-decoded-content-length'] || /aws-chunked/.test(req.headers['content-encoding'] || '')) body = decodeAwsChunked(body);
                 bucket.set(key, body);
-                res.writeHead(200, { ETag: '"e"' });
+                res.writeHead(200, { ETag: r2Like.etag(body) });
                 return res.end();
             }
             if (req.method === 'DELETE') { bucket.delete(key); res.writeHead(204); return res.end(); }
