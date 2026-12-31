@@ -9,7 +9,10 @@
   computes over the bytes it sends, every part's too, plus the size. The receipt names its kind (`md5:…` or
   `md5:…-N`). Before reading from B2, a copy sends R2 a 5 MiB two-part probe, so a refused try now costs 0 B2 bytes
   (it cost about 197 MiB before). A refused recording waits 6 h, three same refusals in a row stop the round, and
-  `/api/ready` marks `fast_copies` degraded ("fast copies: refused by the store").
+  `/api/ready` marks `fast_copies` degraded ("fast copies: refused by the store"). A probe whose proof fails (a size
+  short, a part's ETag) counts as a refusal like the 501, and so does any copy whose proof fails after R2 took it: it
+  voids the probe's pass, from B2 or from a local file alike. Recordings waiting out a refusal no longer fill the
+  sweep's limit, so the other popular ones are still tried.
 
 - **Media answers at once, also while a long recording is finished (2026-12-30).** On 12-30 /api/ready went unanswered
   three times after a 20-hour recording (28.7 GB) was finished; `SELECT 1` took 5,136 ms on an idle database. A finished

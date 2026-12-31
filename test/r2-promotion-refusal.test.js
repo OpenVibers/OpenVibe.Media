@@ -24,7 +24,10 @@ const path = require('path');
     const b2Keys = new Set();
     const r2 = new Map();                                  // key → { size, etag }
     const uploads = new Map();                             // uploadId → { key, parts: Map(n → { md5, size }) }
-    const fake = { refuse: ['x-amz-checksum-crc32'], breakPart: null, b2Bytes: 0, b2Gets: 0 };
+    const PROBE = '_ov-probe/r2-upload-shape';
+    // probeShort: R2's HEAD of the probe names one byte fewer than were sent; badPartKey: R2 answers part 2 of an upload
+    // to this key (the probe's, or a recording's) with an ETag that is not the MD5 of the part.
+    const fake = { refuse: ['x-amz-checksum-crc32'], breakPart: null, b2Bytes: 0, b2Gets: 0, probeShort: false, badPartKey: null };
     const refusal = (res, name, value) => {
         res.writeHead(501, { 'Content-Type': 'application/xml' });
         res.end(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>NotImplemented</Code><Message>Header '${name}' with value '${value}' not implemented</Message></Error>`);
@@ -68,7 +71,7 @@ const path = require('path');
             if (req.method === 'HEAD') {
                 const obj = r2.get(key);
                 if (!obj) { res.writeHead(404); return res.end(); }
-                res.writeHead(200, { 'Content-Length': obj.size, ETag: `"${obj.etag}"`, 'Content-Type': 'video/mp4' });
+                res.writeHead(200, { 'Content-Length': obj.size - (fake.probeShort && key === PROBE ? 1 : 0), ETag: `"${obj.etag}"`, 'Content-Type': 'video/mp4' });
                 return res.end();
             }
             if (req.method === 'DELETE') { if (uploadId) uploads.delete(uploadId); else r2.delete(key); res.writeHead(204); return res.end(); }
@@ -81,7 +84,8 @@ const path = require('path');
             if (req.method === 'PUT' && uploadId) {
                 const digest = md5.digest('hex');
                 uploads.get(uploadId).parts.set(partNumber, { md5: digest, size: n });
-                res.writeHead(200, { ETag: `"${digest}"` });
+                const badPart = fake.badPartKey === key && partNumber === 2;
+                res.writeHead(200, { ETag: `"${badPart ? '0'.repeat(32) : digest}"` });
                 return res.end();
             }
             if (req.method === 'POST' && uploadId) {
@@ -132,7 +136,7 @@ const path = require('path');
 
     const failed = [];
     const check = async (name, fn) => {
-        try { await fn(); console.log(`ok ${name}`); } catch (err) { failed.push(name); console.error(`not ok ${name}:`, err.stack); }
+        try { await fn(); console.log(`ok ${name}`); } catch (err) { failed.push(`${name} (${String(err.message).split("\n")[0].slice(0, 1000)})`); console.error(`not ok ${name}:`, err.stack); }
     };
 
     await check('refusing store: no B2 byte, back-off, the round stops on the third, degraded', async () => {
@@ -157,6 +161,75 @@ const path = require('path');
         assert.strictEqual(second.promotionsStopped, undefined, 'two refusals do not stop a round');
         assert.deepStrictEqual([fake.b2Gets, fake.b2Bytes], [0, 0]);
         for (let id = 7290; id <= 7294; id++) assert.strictEqual(await providerOf(id), 'b2');
+    });
+
+    // R2 takes the probe's upload but its proof does not hold: its HEAD names a size one byte short, or a part's ETag is
+    // not the MD5 of the part sent. The probe's bytes come from memory, so that is R2 refusing it, like the 501: the
+    // recording waits, three in a row stop the round, fast_copies is degraded; nothing is read from B2.
+    const realNow = Date.now;
+    let skew = 0;
+    Date.now = () => realNow() + skew;
+    await check('a probe whose proof fails (size one byte short, a part ETag) is a refusal: back-off, stop, degraded', async () => {
+        fake.refuse = ['x-amz-checksum-sha256'];
+        skew += 7 * 3600e3;                                // the 501s above are past their back-off
+        fake.probeShort = true;
+        try {
+            const first = await storage.runSweep();
+            assert.strictEqual(first.promoted, 0, JSON.stringify(first));
+            assert.strictEqual(first.promotionsBackedOff, 0, 'every earlier refusal is past its back-off');
+            assert.strictEqual((first.errors || []).length, 3, `three tries, then the round stops: ${JSON.stringify(first.errors)}`);
+            assert.strictEqual(first.promotionsStopped, 'R2 refused 3 copies in a row: R2 copy size did not match the uploaded bytes');
+            const ready = storage.fastCopiesReady();
+            assert.deepStrictEqual([ready.ok, ready.detail.refusal, ready.detail.refused_recordings_waiting],
+                [false, 'R2 copy size did not match the uploaded bytes', 3]);
+            const second = await storage.runSweep();
+            assert.deepStrictEqual([second.promotionsBackedOff, (second.errors || []).length], [3, 2], 'the short ones wait; the other two are tried');
+            assert.strictEqual(storage.fastCopiesReady().detail.refused_recordings_waiting, 5);
+            fake.probeShort = false;
+            fake.badPartKey = PROBE;
+            const part = await storage.promoteToR2(7290, { trigger: 'admin', reason: 'test' });
+            assert.strictEqual(part.ok, false);
+            assert.strictEqual(part.refused, 'R2 part ETag is not the MD5 of the bytes sent', JSON.stringify(part));
+            assert.deepStrictEqual([fake.b2Gets, fake.b2Bytes], [0, 0], 'a probe refused reads nothing from B2');
+            for (let id = 7290; id <= 7294; id++) assert.strictEqual(await providerOf(id), 'b2');
+        } finally { fake.probeShort = false; fake.badPartKey = null; }
+    });
+
+    await check('waiting recordings do not fill the sweep\'s limit: an eligible one beyond them is tried', async () => {
+        // Five recordings wait out a refusal (the default limit is five): R2 refuses three, then the other two.
+        skew += 7 * 3600e3;
+        fake.refuse = ['x-amz-checksum-crc32'];
+        const refusedFirst = await storage.runSweep();
+        const refusedThen = await storage.runSweep();
+        assert.deepStrictEqual([(refusedFirst.errors || []).length, refusedThen.promotionsBackedOff, (refusedThen.errors || []).length], [3, 3, 2]);
+        assert.strictEqual(storage.fastCopiesReady().detail.refused_recordings_waiting, 5);
+        fake.refuse = ['x-amz-checksum-sha256'];
+        // Then a sixth, accessed half an hour before the oldest of them (so the sweep's order puts it last), is eligible;
+        // R2 takes copies again. (datetime('now') follows the moved clock: the time is taken from the oldest row.)
+        const id = 7289;
+        const oldest = String((await db.get('SELECT last_accessed_at FROM vods WHERE id = 7290')).last_accessed_at);
+        const earlier = new Date(Date.parse(`${oldest.replace(' ', 'T').replace(/Z$/, '')}Z`) - 30 * 60e3).toISOString().slice(0, 19).replace('T', ' ');
+        b2Keys.add(keyOf(id));
+        await db.run(`INSERT INTO vods (id, app_id, title, file_path, file_size, is_public, visibility, duration_seconds, storage_provider, storage_key, view_count, last_accessed_at, created_at) OVERRIDING SYSTEM VALUE
+                VALUES (?, 'live', 't', ?, ?, 1, 'public', 60, 'b2', ?, 50, ?, datetime('now', '-10 days'))`,
+        [id, path.join(process.env.VOD_PATH, path.basename(keyOf(id))), size, keyOf(id), earlier]);
+        const order = await db.all(`SELECT id FROM vods WHERE id BETWEEN 7289 AND 7294 ORDER BY last_accessed_at DESC, id DESC`);
+        assert.deepStrictEqual(order.map((r) => r.id), [7294, 7293, 7292, 7291, 7290, 7289], 'the sixth comes after the five waiting ones');
+        await model.sync('vod', id);
+        try {
+            assert.strictEqual(storage.getSettings().r2MaxPerSweep, 5);
+            const sweep = await storage.runSweep();
+            assert.strictEqual(sweep.promotionsBackedOff, 5, JSON.stringify(sweep));
+            assert.strictEqual(sweep.promoted, 1, `the sixth is promoted: ${JSON.stringify(sweep.errors)}`);
+            assert.strictEqual(await providerOf(id), 'r2');
+            assert.strictEqual(storage.fastCopiesReady().ok, true, 'a copy that went clears the degraded state');
+            const down = await storage.demoteFromR2(id, { trigger: 'admin', reason: 'test' });
+            assert.strictEqual(down.ok, true, JSON.stringify(down));
+        } finally {
+            await db.run('DELETE FROM vods WHERE id = ?', [id]);
+            b2Keys.delete(keyOf(id));
+            fake.b2Bytes = 0; fake.b2Gets = 0;
+        }
     });
 
     await check('accepting store (R2 as it is): copied, proved by the MD5 composite and the size, recorded', async () => {
@@ -199,6 +272,24 @@ const path = require('path');
         assert.ok(!(await r2Row(7293))?.provider_checksum, 'no receipt');
         assert.strictEqual(storage.fastCopiesReady().ok, true);
         fake.breakPart = null;
+    });
+
+    await check('a recording\'s copy whose part ETag is not its MD5 is refused and voids the probe pass', async () => {
+        fake.refuse = ['x-amz-checksum-sha256'];
+        fake.badPartKey = keyOf(7292);
+        try {
+            const result = await storage.promoteToR2(7292, { trigger: 'admin', reason: 'test' });
+            assert.strictEqual(result.ok, false);
+            assert.strictEqual(result.refused, 'R2 part ETag is not the MD5 of the bytes sent', JSON.stringify(result));
+            assert.strictEqual(await providerOf(7292), 'b2');
+            assert.ok(!(await r2Row(7292))?.provider_checksum, 'no receipt');
+        } finally { fake.badPartKey = null; }
+        // R2 now refuses what the copies send: the next copy asks it first, and reads no byte of its recording from B2.
+        fake.refuse = ['x-amz-checksum-crc32'];
+        const read = fake.b2Bytes;
+        const next = await storage.promoteToR2(7291, { trigger: 'admin', reason: 'test' });
+        assert.ok(next.refused, JSON.stringify(next));
+        assert.strictEqual(fake.b2Bytes, read, 'the next copy asked R2 first and read nothing from B2');
     });
 
     s3.close();

@@ -745,7 +745,10 @@ source, the reason and the outcome; `/admin/storage/tiers/policy` shows the poli
 A copy from B2 to R2 first sends R2 a 5 MiB two-part probe from memory (an hour's pass), so a store that refuses
 the upload costs no B2 read; a refused recording waits 6 h, the same refusal three times in a row stops the round
 (`promotionsStopped` in the sweep's result), and `/api/ready` lists `fast_copies` as degraded ("fast copies:
-refused by the store") until a copy or a probe goes through (`test/r2-promotion-refusal.test.js`).
+refused by the store") until a copy or a probe goes through (`test/r2-promotion-refusal.test.js`). A probe whose
+proof fails (its size, a part's ETag) is such a refusal; any copy R2 refuses or whose proof fails after it, from B2
+or a local file, voids the pass (`test/r2-probe-shared.test.js`). Waiting recordings do not count toward
+`r2MaxPerSweep`.
 
 **Native v2 objects** (roadmap WS-G task 11; [docs](docs/object-model.md#tiering-of-native-objects)) keep
 their canonical copy and, when popular, get a verified copy in R2 that `/o/:id` plays from. Popularity is

@@ -6,7 +6,8 @@
 // copies wait on one probe: one probe upload, both copies go.
 // A probe pass holds an hour. R2 refusing a copy within that hour used to leave the pass standing, so every copy in
 // it read the recording from B2 (each read counts against B2's daily allowance) before R2 refused it again. Now a
-// refused copy voids the pass: the next copy asks R2 first and reads no B2 byte.
+// refused copy voids the pass: the next copy asks R2 first and reads no B2 byte. So does a copy whose proof fails after
+// R2 took it (an ETag that is not the bytes' MD5), from B2 or from a local file.
 // The fake R2 answers with R2's MD5 ETags; a probe completed while another probe upload is open waits for it, and the
 // second HEAD of the probe key waits until the first probe was removed (the order a slow store gives).
 const assert = require('assert');
@@ -23,9 +24,12 @@ const path = require('path');
     const md5 = (b) => crypto.createHash('md5').update(b).digest('hex');
     const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
     const bodies = { 'vods/a.mp4': crypto.randomBytes(4096), 'vods/b.mp4': crypto.randomBytes(5000),
-        'vods/c.mp4': crypto.randomBytes(6000), 'vods/d.mp4': crypto.randomBytes(7000) };
+        'vods/c.mp4': crypto.randomBytes(6000), 'vods/d.mp4': crypto.randomBytes(7000),
+        'vods/e.mp4': crypto.randomBytes(3000), 'vods/f.mp4': crypto.randomBytes(3100), 'vods/g.mp4': crypto.randomBytes(3200),
+        'vods/h.mp4': crypto.randomBytes(3300), 'vods/i.mp4': crypto.randomBytes(3400), 'vods/j.mp4': crypto.randomBytes(3500) };
     const b2Read = {};                                     // key → bytes B2 sent for it
     let refuse = null;                                     // a header R2 answers 501 NotImplemented to
+    let wrongEtag = false;                                 // R2's HEADs name an ETag that is not the bytes' MD5
 
     const r2 = new Map();                                  // key → { size, etag }
     const uploads = new Map();                             // uploadId → { key, parts: Map(n → Buffer) }
@@ -58,7 +62,7 @@ const path = require('path');
             const answerHead = () => {
                 const obj = r2.get(key);
                 if (!obj) { res.writeHead(404); return res.end(); }
-                res.writeHead(200, { 'Content-Length': obj.size, ETag: `"${obj.etag}"`, 'Content-Type': 'application/octet-stream' });
+                res.writeHead(200, { 'Content-Length': obj.size, ETag: `"${wrongEtag ? '0'.repeat(32) : obj.etag}"`, 'Content-Type': 'application/octet-stream' });
                 res.end();
             };
             if (req.method === 'HEAD') {
@@ -139,6 +143,37 @@ const path = require('path');
     assert.strictEqual(next.r2Probe, true, `the next copy asks R2 first: ${next.message}`);
     assert.strictEqual(b2Read['vods/d.mp4'] || 0, 0, 'and reads no B2 byte');
     console.log('ok a refused copy voids the probe pass: the next refused copy reads no B2 byte');
+
+    // R2 takes the upload, but its proof fails after it (the HEAD's ETag is not the MD5 of the bytes sent): that is R2
+    // refusing the copy too (classified refused by the promotion), so it voids the pass like a 501 during the upload.
+    // Each path that copies to R2 is asked: the copy from B2 and the upload of a local file.
+    const fromB2 = () => (key) => storage.copyBetweenProviders('b2', 'r2', key);
+    const localFile = path.join(process.env.VOD_PATH, 'h.mp4');
+    fs.writeFileSync(localFile, bodies['vods/h.mp4']);
+    const local = () => (key) => storage.uploadFile('r2', key, localFile, 'video/mp4');
+    const cases = [
+        { name: 'a copy from B2 whose proof fails after the upload', copy: fromB2(), key: 'vods/e.mp4', next: 'vods/f.mp4', fail: () => { wrongEtag = true; } },
+        { name: 'an upload of a local file whose proof fails after it', copy: local(), key: 'vods/h.mp4', next: 'vods/g.mp4', fail: () => { wrongEtag = true; } },
+        { name: 'an upload of a local file that R2 answers 501', copy: local(), key: 'vods/h.mp4', next: 'vods/i.mp4', fail: () => { refuse = 'x-amz-checksum-crc32'; } },
+    ];
+    let warm = 'vods/a.mp4';
+    for (const c of cases) {
+        refuse = null; wrongEtag = false;
+        const creates = seen.probeCreates;
+        await storage.copyBetweenProviders('b2', 'r2', warm);           // a passing probe (the pass was void), then a copy
+        assert.strictEqual(seen.probeCreates, creates + 1, `${c.name}: a pass stands before it`);
+        warm = warm === 'vods/a.mp4' ? 'vods/b.mp4' : 'vods/a.mp4';
+        c.fail();
+        const failedCopy = await c.copy(c.key).then(() => null, (err) => err);
+        assert.ok(failedCopy, `${c.name}: R2 refused it`);
+        assert.ok(require('../server/vod/r2-proof').storeRefusal(failedCopy), `${c.name}: a refusal, not a transport error: ${failedCopy.message}`);
+        assert.ok(!failedCopy.r2Probe, `${c.name}: under the standing pass, no probe asked`);
+        const after = await storage.copyBetweenProviders('b2', 'r2', c.next).then(() => null, (err) => err);
+        assert.ok(after, `${c.name}: the next copy is refused`);
+        assert.strictEqual(after.r2Probe, true, `${c.name}: the next copy asks R2 first: ${after.message}`);
+        assert.strictEqual(b2Read[c.next] || 0, 0, `${c.name}: and reads no B2 byte`);
+        console.log(`ok ${c.name} voids the probe pass: the next copy reads no B2 byte`);
+    }
 
     s3.close();
     fs.rmSync(tmp, { recursive: true, force: true });

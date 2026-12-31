@@ -35,16 +35,20 @@ function seenReceipt(head, recorded) {
     return head.checksumSha256 || null;
 }
 
+/** The proof of an upload did not hold (storeRefusal reads it as R2 refusing the copy, not as a transport error). */
+const proofError = (message, extra = {}) => Object.assign(new Error(message), { code: 'media.r2_proof', ...extra });
+
 /**
  * The md5 receipt the upload must produce: partMd5s are our MD5s (hex) of each part's bytes as sent, uploadedParts
  * what R2 answered per part (lib-storage's uploadedParts, sorted; empty for a single PUT). A part whose ETag is not
- * our MD5 of it was not stored as sent: that throws.
+ * our MD5 of it was not stored as sent: that throws a proof error, named the same for every part and recording (the
+ * part is in err.part) so three of them in a row stop a promotion round like any other refusal.
  */
 function expectedMd5Receipt(partMd5s, uploadedParts = []) {
     if (!uploadedParts.length) return partMd5s.length === 1 ? MD5_PREFIX + partMd5s[0] : null;
-    if (uploadedParts.length !== partMd5s.length) throw new Error(`R2 stored ${uploadedParts.length} parts, ${partMd5s.length} were sent`);
+    if (uploadedParts.length !== partMd5s.length) throw proofError('R2 stored another number of parts than were sent', { stored: uploadedParts.length, sent: partMd5s.length });
     uploadedParts.forEach((part, i) => {
-        if (etagHex(part.ETag) !== partMd5s[i]) throw new Error(`R2 part ${i + 1} ETag is not the MD5 of the bytes sent`);
+        if (etagHex(part.ETag) !== partMd5s[i]) throw proofError('R2 part ETag is not the MD5 of the bytes sent', { part: i + 1 });
     });
     const composite = crypto.createHash('md5');
     for (const hex of partMd5s) composite.update(Buffer.from(hex, 'hex'));
@@ -63,4 +67,4 @@ function storeRefusal(err) {
     return String(err.message || err.name || 'refused').replace(/(with value )'[^']*'/gi, "$1'…'").slice(0, 200);
 }
 
-module.exports = { MD5_PREFIX, isMd5Receipt, etagHex, proofKind, seenReceipt, expectedMd5Receipt, storeRefusal };
+module.exports = { MD5_PREFIX, isMd5Receipt, etagHex, proofKind, seenReceipt, expectedMd5Receipt, proofError, storeRefusal };
