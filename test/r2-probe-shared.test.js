@@ -30,6 +30,7 @@ const path = require('path');
     const b2Read = {};                                     // key → bytes B2 sent for it
     let refuse = null;                                     // a header R2 answers 501 NotImplemented to
     let wrongEtag = false;                                 // R2's HEADs name an ETag that is not the bytes' MD5
+    let headFault = null;                                  // 'short' | 'missing': R2's HEAD of a copy (never of the probe) shows one byte fewer, or no object
 
     const r2 = new Map();                                  // key → { size, etag }
     const uploads = new Map();                             // uploadId → { key, parts: Map(n → Buffer) }
@@ -61,8 +62,8 @@ const path = require('path');
             const uploadId = u.searchParams.get('uploadId');
             const answerHead = () => {
                 const obj = r2.get(key);
-                if (!obj) { res.writeHead(404); return res.end(); }
-                res.writeHead(200, { 'Content-Length': obj.size, ETag: `"${wrongEtag ? '0'.repeat(32) : obj.etag}"`, 'Content-Type': 'application/octet-stream' });
+                if (!obj || (headFault === 'missing' && key !== PROBE)) { res.writeHead(404); return res.end(); }
+                res.writeHead(200, { 'Content-Length': obj.size - (headFault === 'short' && key !== PROBE ? 1 : 0), ETag: `"${wrongEtag ? '0'.repeat(32) : obj.etag}"`, 'Content-Type': 'application/octet-stream' });
                 res.end();
             };
             if (req.method === 'HEAD') {
@@ -154,20 +155,37 @@ const path = require('path');
     const cases = [
         { name: 'a copy from B2 whose proof fails after the upload', copy: fromB2(), key: 'vods/e.mp4', next: 'vods/f.mp4', fail: () => { wrongEtag = true; } },
         { name: 'an upload of a local file whose proof fails after it', copy: local(), key: 'vods/h.mp4', next: 'vods/g.mp4', fail: () => { wrongEtag = true; } },
+        { name: 'a copy from B2 that R2 shows one byte short', copy: fromB2(), key: 'vods/e.mp4', next: 'vods/f.mp4', fail: () => { headFault = 'short'; }, heals: true },
+        { name: 'a copy from B2 that R2 shows no object for', copy: fromB2(), key: 'vods/e.mp4', next: 'vods/f.mp4', fail: () => { headFault = 'missing'; }, heals: true },
+        { name: 'an upload of a local file that R2 shows one byte short', copy: local(), key: 'vods/h.mp4', next: 'vods/g.mp4', fail: () => { headFault = 'short'; }, heals: true },
+        { name: 'an upload of a local file that R2 shows no object for', copy: local(), key: 'vods/h.mp4', next: 'vods/g.mp4', fail: () => { headFault = 'missing'; }, heals: true },
         { name: 'an upload of a local file that R2 answers 501', copy: local(), key: 'vods/h.mp4', next: 'vods/i.mp4', fail: () => { refuse = 'x-amz-checksum-crc32'; } },
     ];
     let warm = 'vods/a.mp4';
+    let standing = false;                                  // the last case ended with a copy that went: its pass stands
     for (const c of cases) {
-        refuse = null; wrongEtag = false;
+        refuse = null; wrongEtag = false; headFault = null;
         const creates = seen.probeCreates;
         await storage.copyBetweenProviders('b2', 'r2', warm);           // a passing probe (the pass was void), then a copy
-        assert.strictEqual(seen.probeCreates, creates + 1, `${c.name}: a pass stands before it`);
+        assert.strictEqual(seen.probeCreates, creates + (standing ? 0 : 1), `${c.name}: a pass stands before it`);
+        standing = false;
         warm = warm === 'vods/a.mp4' ? 'vods/b.mp4' : 'vods/a.mp4';
         c.fail();
         const failedCopy = await c.copy(c.key).then(() => null, (err) => err);
         assert.ok(failedCopy, `${c.name}: R2 refused it`);
         assert.ok(require('../server/vod/r2-proof').storeRefusal(failedCopy), `${c.name}: a refusal, not a transport error: ${failedCopy.message}`);
         assert.ok(!failedCopy.r2Probe, `${c.name}: under the standing pass, no probe asked`);
+        if (c.heals) {
+            // The fault leaves R2 with the copy; the probe is not the one that failed, so only its pass says whether it asks again.
+            headFault = null;
+            const probes = seen.probeCreates;
+            const healed = await storage.copyBetweenProviders('b2', 'r2', c.next).then(() => null, (err) => err);
+            assert.strictEqual(healed, null, `${c.name}: the next copy goes: ${healed?.message}`);
+            assert.strictEqual(seen.probeCreates, probes + 1, `${c.name}: the next copy asked R2 first`);
+            console.log(`ok ${c.name} voids the probe pass: the next copy asks R2 first`);
+            standing = true;
+            continue;
+        }
         const after = await storage.copyBetweenProviders('b2', 'r2', c.next).then(() => null, (err) => err);
         assert.ok(after, `${c.name}: the next copy is refused`);
         assert.strictEqual(after.r2Probe, true, `${c.name}: the next copy asks R2 first: ${after.message}`);

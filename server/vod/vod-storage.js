@@ -627,7 +627,9 @@ async function uploadFile(provider, key, filePath, contentType = 'video/webm', {
     const localSize = fs.statSync(filePath).size;
     const head = await headObject(provider, key);
     if (!head || head.size !== localSize) {
-        throw new Error(`Upload verification failed for ${provider}:${key} (local ${localSize}, remote ${head ? head.size : 'missing'})`);
+        const message = `Upload verification failed for ${provider}:${key} (local ${localSize}, remote ${head ? head.size : 'missing'})`;
+        // R2 took the upload and does not show it whole: it refused the copy like a wrong ETag does, so the probe asks again.
+        throw provider === 'r2' ? voidProbePass(provider, r2Proof.proofError(message)) : new Error(message);
     }
     let checked = { size: localSize };
     if (hashed) {
@@ -704,7 +706,9 @@ async function copyBetweenProviders(srcProvider, dstProvider, key) {
     const expected = Number(obj.ContentLength || 0);
     const head = await headObject(dstProvider, key);
     if (!head || (expected && head.size !== expected)) {
-        throw new Error(`Copy verification failed for ${key} at ${dstProvider}`);
+        const message = `Copy verification failed for ${key} at ${dstProvider}`;
+        // As for an upload: R2 not showing the copy whole voids the probe's pass (its wrong ETag does).
+        throw dstProvider === 'r2' ? voidProbePass(dstProvider, r2Proof.proofError(message)) : new Error(message);
     }
     const sent = hashed ? hashed.finish() : null;
     let checked = { size: head.size };

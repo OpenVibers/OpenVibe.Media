@@ -10,7 +10,8 @@
   `md5:…-N`). Before reading from B2, a copy sends R2 a 5 MiB two-part probe, so a refused try now costs 0 B2 bytes
   (it cost about 197 MiB before). A refused recording waits 6 h, three same refusals in a row stop the round, and
   `/api/ready` marks `fast_copies` degraded ("fast copies: refused by the store"). A probe whose proof fails (a size
-  short, a part's ETag) counts as a refusal like the 501, and so does any copy whose proof fails after R2 took it: it
+  short, a part's ETag) counts as a refusal like the 501, and so does any copy whose proof fails after R2 took it (a
+  wrong ETag, or a HEAD that shows the copy short or not at all): it
   voids the probe's pass, from B2 or from a local file alike. Recordings waiting out a refusal no longer fill the
   sweep's limit, so the other popular ones are still tried.
 

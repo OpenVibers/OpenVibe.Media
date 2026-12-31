@@ -13,6 +13,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const http = require('http');
+const r2Like = require('./helpers/r2-like');
 const { execFileSync } = require('child_process');
 
 const have = (bin) => { try { execFileSync(bin, ['-version'], { stdio: 'ignore' }); return true; } catch { return false; } };
@@ -37,11 +38,23 @@ const s3 = http.createServer((req, res) => {
         const key = rest.join('/');
         const store = buckets[name];
         if (!store) { res.writeHead(404); return res.end(); }
+        const unchunk = (buf) => {
+            if (!(req.headers['x-amz-decoded-content-length'] || /aws-chunked/.test(req.headers['content-encoding'] || ''))) return buf;
+            const out = []; let i = 0;
+            for (;;) {
+                const nl = buf.indexOf('\r\n', i);
+                const size = parseInt(buf.subarray(i, nl).toString().split(';')[0], 16);
+                if (!size) break;
+                out.push(buf.subarray(nl + 2, nl + 2 + size)); i = nl + 2 + size + 2;
+            }
+            return Buffer.concat(out);
+        };
+        if (r2Like.multipart(req, res, { url: new URL(req.url, 'http://x'), bucket: name, key, body: unchunk(Buffer.concat(chunks)) }, (k, v) => store.set(k, v))) return;
         if (!key && req.method === 'HEAD') { res.writeHead(200); return res.end(); }
         const obj = store.get(key);
         if (req.method === 'HEAD' || req.method === 'GET') {
             if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
-            res.writeHead(200, { 'Content-Length': obj.length, ETag: '"e"', 'Content-Type': 'video/mp4' });
+            res.writeHead(200, { 'Content-Length': obj.length, ETag: r2Like.etag(obj), 'Content-Type': 'video/mp4' });
             return res.end(req.method === 'GET' ? obj : undefined);
         }
         if (req.method === 'PUT') {
@@ -57,7 +70,7 @@ const s3 = http.createServer((req, res) => {
                 body = Buffer.concat(out);
             }
             store.set(key, body);
-            res.writeHead(200, { ETag: '"e"' });
+            res.writeHead(200, { ETag: r2Like.etag(body) });
             return res.end();
         }
         if (req.method === 'DELETE') { store.delete(key); res.writeHead(204); return res.end(); }
