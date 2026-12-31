@@ -28,7 +28,22 @@ async function load() { return await cutoffs().load(); }
 const secrets = () => String(process.env.MEDIA_INBOUND_EVENTS_SECRET || '').split(',').map((s) => s.trim()).filter((s) => s.length >= 32);
 const stats = { received: 0, revoked: 0, refused: 0 };
 
-function isRevoked(claims) { try { return cutoffs().isRevoked(claims); } catch { return false; } }
+// A cutoff store that cannot be opened or read refuses the token: a person who signed out everywhere must not get back
+// in because the database was away. The first failure of a run is logged, not every request.
+let unreadable = false;
+function isRevoked(claims) {
+    let revoked;
+    try {
+        revoked = cutoffs().isRevoked(claims);
+    } catch (e) {
+        if (!unreadable) console.error('[Revocations] the cutoff store cannot be read, refusing user tokens:', e.message);
+        unreadable = true;
+        return true;
+    }
+    if (unreadable) console.log('[Revocations] the cutoff store reads again');
+    unreadable = false;
+    return revoked;
+}
 
 function handler() {
     const { parseDelivery } = require('openvibe-sdk/events');
