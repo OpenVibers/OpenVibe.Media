@@ -286,6 +286,8 @@ async function enqueue({ appId, type, objectId = null, params = {}, status = 'qu
             const active = (await db.get(`SELECT COUNT(*) AS n FROM media_jobs WHERE app_id = ? AND status IN ('queued', 'running')
                                           AND job_type IN (${lane.map(() => '?').join(', ')}) AND COALESCE(created_by, '') NOT LIKE 'system:enrich-%'`, [appId, ...lane])).n;
             if (active >= MAX_ACTIVE_PER_TENANT) {
+                // A full heavy lane is said once (work-machine.js), not by every caller per item.
+                if (spec.lane === 'heavy') require('./work-machine').noteFull(appId);
                 throw new JobError('media.job.too_many', `At most ${MAX_ACTIVE_PER_TENANT} ${spec.lane} jobs may be queued or running per tenant`, { status: 429, retryAfterS: 60 });
             }
         }

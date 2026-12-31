@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **A work machine that is away is said once (2026-12-30).** On 12-30 the machine that takes Media's heavy jobs was off
+  the network from 13:11; fifty jobs filled the heavy lane and every sweep and every new recording asked again, once per
+  item. Media now notices it from `media_jobs`: a tenant's heavy lane is full, or a heavy job has been due for 10 min
+  and no machine took one. One log line per change (`[Jobs] work machine away since …`, `… back after N min`),
+  `/api/ready` lists `work_machine` as degraded with "work machine away since …", the system's own queueing asks nothing
+  for a full tenant, the enrichment sweeps wait while no machine takes a job, and it looks again every 3 min. This
+  server's own holds (a recording's hour, the host's headroom saying defer) are not "away". No setting; nothing needs a
+  quick deploy, and Media restarts only when nobody streams.
+
 - **Media answers at once, also while a long recording is finished (2026-12-30).** On 12-30 /api/ready went unanswered
   three times after a 20-hour recording (28.7 GB) was finished; `SELECT 1` took 5,136 ms on an idle database. A finished
   job's work directory (a 20-hour cut is tens of thousands of segments) was removed with `rmSync`, and the hourly sweep

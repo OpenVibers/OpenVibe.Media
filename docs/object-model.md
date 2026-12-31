@@ -793,6 +793,17 @@ recording runs unless `MEDIA_JOBS_HEAVY_WHILE_RECORDING=1`, but a job that has w
 (`MEDIA_JOBS_FINALIZE_CONCURRENCY`, 1; runs while recording, as the recorder's own finalize does). A running job holds a lease
 (`MEDIA_JOBS_LEASE_S`) renewed by a heartbeat; at start, jobs the previous process left `running` are
 requeued (or failed when out of attempts). Handlers checkpoint progress and resume from it.
+**Work machine away** (server/jobs/work-machine.js). When a tenant's heavy lane is full (50 queued or running, counted as
+the cap counts them), or a heavy job has been due for 10 minutes while no heavy job holds a live lease and none started
+or finished in that time, the work machine is *away*. Said once: one log line per change (`[Jobs] work machine away
+since …: the heavy job queue is full (live)` or `… no machine has taken a job for 10 min`, then `[Jobs] work machine
+back after N min`), and `/api/ready`'s optional `work_machine` check is degraded with "work machine away since …". The
+system's own queueing asks nothing for a full tenant (the enrichment's ready path and catch-up, the lazy HLS cuts and
+renditions; a recording's or clip's refused queueing is no longer logged per item), the enrichment sweeps wait while no
+machine takes a job, and the state is looked at again every 3 minutes while away (every minute otherwise; read from
+`media_jobs`, so it holds wherever the worker runs). This server's own holds are not "away": while somebody records the
+wait is `MEDIA_JOBS_HEAVY_MAX_WAIT_MIN` longer, and while the host's headroom says defer no-taker is not concluded. API
+callers are never refused from this state: only the enqueue itself answers 429.
 `node scripts/headroom-load.js` measures that gate offline: the same synthetic jobs with the gate off, then just
 inside and just past each host limit (disk, CPU, event loop, alert), then one B2 offload that fails and its retry,
 each with CPU, event-loop delay and cost per successful job. Its own temporary database, folders and loopback fake

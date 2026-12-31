@@ -1,0 +1,147 @@
+/**
+ * OpenVibe.Media — is a work machine taking the heavy jobs? (docs/object-model.md#jobs)
+ *
+ * On 2026-12-30 the machine that runs the heavy lane (lower sizes, HLS, hover pictures, enrichment) was off the network
+ * from 13:11 for the rest of the day. Fifty jobs filled a tenant's heavy lane (queue.js MAX_ACTIVE_PER_TENANT), and from
+ * then on every sweep asked again for the same recordings, once per item, and every new recording's queueing was
+ * refused and logged. This module says it once instead.
+ *
+ * Away, read from media_jobs (so it holds wherever the worker runs):
+ *   queue_full  a tenant's heavy lane holds MAX_ACTIVE_PER_TENANT queued or running jobs (the enrichment's own jobs
+ *               excluded, as enqueue counts them), or an enqueue was just refused for it (noteFull)
+ *   no_taker    a heavy job has been due for NO_TAKER_MS, no heavy job holds a live lease and none started or finished
+ *               in that time. This server's own worker holds the lane on purpose while somebody records (at most
+ *               MEDIA_JOBS_HEAVY_MAX_WAIT_MIN, added to the wait) and while the host's headroom says defer (never
+ *               counted then: that is the headroom's own report)
+ * One log line per change. While away the state is looked at again every LOOK_AWAY_MS (every PRESENT_LOOK_MS while
+ * not), and the sweeps ask nothing per item: asking(appId) is false for a full tenant, and the worker's enrichment
+ * sweeps wait while no machine takes a job. /api/ready lists `work_machine` as degraded: "work machine away since …".
+ * API callers are never refused from this state: only the system's own sweeps and lazy queueing read it.
+ */
+'use strict';
+
+const config = require('../config');
+
+const NO_TAKER_MS = 10 * 60 * 1000;
+const LOOK_AWAY_MS = 3 * 60 * 1000;
+const PRESENT_LOOK_MS = 60 * 1000;
+const WHY = { queue_full: 'the heavy job queue is full', no_taker: 'no machine has taken a job for 10 min' };
+
+const sqlTime = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
+const timeMs = (t) => (t ? Date.parse(String(t).replace(' ', 'T') + (/Z$/.test(String(t)) ? '' : 'Z')) : NaN);
+
+/** The default reading of media_jobs at `now`: { full: [app ids], dueSinceMs: ms | null, taken: bool }. */
+async function readJobs({ now = Date.now() } = {}) {
+    const db = require('../db/database');
+    const queue = require('./queue');
+    const types = queue.typesInLane('heavy');
+    const inTypes = types.map(() => '?').join(', ');
+    const full = (await db.all(`SELECT app_id FROM media_jobs WHERE status IN ('queued', 'running') AND job_type IN (${inTypes})
+        AND COALESCE(created_by, '') NOT LIKE 'system:enrich-%' GROUP BY app_id HAVING COUNT(*) >= ? ORDER BY app_id`,
+    [...types, queue.MAX_ACTIVE_PER_TENANT])).map((r) => r.app_id);
+    const due = await db.get(`SELECT MIN(COALESCE(run_after, decided_at, created_at)) AS at FROM media_jobs
+        WHERE status = 'queued' AND job_type IN (${inTypes}) AND (run_after IS NULL OR run_after <= ?)`, [...types, sqlTime(now)]);
+    const since = sqlTime(now - NO_TAKER_MS);
+    const taken = await db.get(`SELECT 1 AS x FROM media_jobs WHERE job_type IN (${inTypes}) AND (
+            (status = 'running' AND lease_until > ?) OR (status = 'running' AND started_at >= ?)
+            OR (status IN ('succeeded', 'failed') AND finished_at >= ?)) LIMIT 1`, [...types, sqlTime(now), since, since]);
+    const dueSinceMs = timeMs(due && due.at);
+    return { full, dueSinceMs: Number.isFinite(dueSinceMs) ? dueSinceMs : null, taken: !!taken };
+}
+
+/** How much longer than NO_TAKER_MS this server's own worker may leave a due job on purpose (Infinity: as long as it
+ *  holds). Pure but for the recorder and the headroom's last answer. */
+function holdMs() {
+    if (((require('./headroom').last() || {}).batch) === 'defer') return Infinity;
+    let recording = false;
+    try { recording = require('../vod/recorder').activeCount() > 0; } catch { /* no recorder */ }
+    if (!recording || config.jobs.heavyWhileRecording) return 0;
+    return config.jobs.heavyMaxWaitMin > 0 ? config.jobs.heavyMaxWaitMin * 60 * 1000 : Infinity;
+}
+
+/** A reading → { reason: 'queue_full' | 'no_taker' | null, full: [app ids] }. Pure. */
+function decide(reading, { now = Date.now(), graceMs = 0 } = {}) {
+    const full = Array.isArray(reading && reading.full) ? reading.full : [];
+    if (full.length) return { reason: 'queue_full', full };
+    const due = reading && reading.dueSinceMs;
+    if (due != null && !reading.taken && now - due >= NO_TAKER_MS + graceMs) return { reason: 'no_taker', full };
+    return { reason: null, full };
+}
+
+let reader = readJobs;
+let clock = () => Date.now();
+let state = { away: false, reason: null, since: null, full: new Set(), lookedAt: null };
+let pending = null;
+
+function note(next, now, sinceMs = now) {
+    if (next.reason === state.reason && (!next.reason || [...next.full].join() === [...state.full].join())) {
+        state.full = new Set(next.full);
+        return;
+    }
+    if (!next.reason) {
+        console.log(`[Jobs] work machine back after ${Math.max(0, Math.round((now - state.since) / 60000))} min (away since ${new Date(state.since).toISOString()})`);
+        state = { ...state, away: false, reason: null, since: null, full: new Set() };
+        return;
+    }
+    const since = state.away ? state.since : Math.min(now, sinceMs);
+    const who = next.full.length ? ` (${next.full.join(', ')})` : '';
+    console.warn(`[Jobs] work machine away since ${new Date(since).toISOString()}: ${WHY[next.reason]}${who}; the sweeps stop asking per item and look again every ${LOOK_AWAY_MS / 60000} min`);
+    state = { ...state, away: true, reason: next.reason, since, full: new Set(next.full) };
+}
+
+/** Look now when one is due (every LOOK_AWAY_MS while away, PRESENT_LOOK_MS otherwise); → status(). A failed read
+ *  keeps the last state. `force` looks whatever the time. */
+async function check({ now = clock(), force = false } = {}) {
+    const every = state.away ? LOOK_AWAY_MS : PRESENT_LOOK_MS;
+    if (!force && state.lookedAt != null && now >= state.lookedAt && now - state.lookedAt < every) return status();
+    if (pending) return await pending;
+    pending = (async () => {
+        try {
+            const reading = await reader({ now });
+            state.lookedAt = now;
+            const next = decide(reading, { now, graceMs: holdMs() });
+            note(next, now, next.reason === 'no_taker' ? reading.dueSinceMs : now);
+        } catch (err) { console.warn('[Jobs] work machine look:', err.message); }
+        return status();
+    })();
+    try { return await pending; } finally { pending = null; }
+}
+
+/** An enqueue of this tenant's heavy lane was refused as full (queue.js): away at once, without waiting for a look. */
+function noteFull(appId, { now = clock() } = {}) {
+    if (!appId || state.full.has(appId)) return;
+    note({ reason: 'queue_full', full: [...state.full, appId].sort() }, now);
+}
+
+/** Whether the system's own sweeps and lazy queueing may ask for this tenant now (false while its lane is full). While
+ *  away it also starts the next look when one is due, so the state clears where no worker ticks (MEDIA_JOBS_ENABLED=0). */
+function asking(appId) {
+    if (state.away) check().catch(() => {});
+    return !state.full.has(appId);
+}
+/** Whether no machine takes heavy jobs (the worker's enrichment sweeps wait then). */
+function noTaker() { return state.reason === 'no_taker'; }
+
+function status() {
+    return {
+        away: state.away, reason: state.reason, since: state.since == null ? null : new Date(state.since).toISOString(),
+        full: [...state.full], looked_at: state.lookedAt == null ? null : new Date(state.lookedAt).toISOString(),
+    };
+}
+
+/** The /api/ready check (optional): ok, or "work machine away since …" (degraded). */
+async function readyCheck({ now = clock() } = {}) {
+    const s = await check({ now });
+    if (s.looked_at == null) return { skipped: 'media_jobs could not be read yet' };   // never a pretend pass
+    if (!s.away) return { ok: true, detail: s };
+    return { ok: false, error: `work machine away since ${s.since}: ${WHY[s.reason]}${s.full.length ? ` (${s.full.join(', ')})` : ''}`, detail: s };
+}
+
+function _reset({ read = readJobs, now = () => Date.now() } = {}) {
+    reader = read;
+    clock = now;
+    pending = null;
+    state = { away: false, reason: null, since: null, full: new Set(), lookedAt: null };
+}
+
+module.exports = { check, decide, noteFull, asking, noTaker, status, readyCheck, readJobs, NO_TAKER_MS, LOOK_AWAY_MS, PRESENT_LOOK_MS, _reset };

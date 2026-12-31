@@ -44,6 +44,7 @@ const TYPE = 'object.sprite';
 const LANES = ['live', 'new', 'backfill'];
 const keyFor = (objectId) => `enrich.${STEP}:${objectId}`;
 const BACKFILL_CREATOR = 'system:enrich-backfill';
+const machine = () => require('./work-machine');
 // A video shorter than this gets no hover pictures when it is ready (at 5 s apart, fewer than 4 of them).
 const READY_MIN_SECONDS = 20;
 
@@ -178,7 +179,7 @@ async function sweep({ now = Date.now(), batch = config.jobs.enrichBackfillBatch
         const items = await plan({ limit: room, now, backfill: gate.take, localOnly: gate.localOnly });
         const full = new Set();   // tenants whose lane refused one: the next ones would be refused the same way
         for (const { row, ...item } of items) {
-            if (full.has(item.app_id)) continue;
+            if (full.has(item.app_id) || !machine().asking(item.app_id)) continue;
             try {
                 const r = await queue.enqueue({
                     appId: item.app_id, type: TYPE, objectId: item.id, params: spec.validate({ obj: row, params: {} }),
@@ -187,7 +188,7 @@ async function sweep({ now = Date.now(), batch = config.jobs.enrichBackfillBatch
                 if (r.created) queued.push({ ...item, job_id: r.job.id });
             } catch (err) {
                 // A full lane refuses the next ones the same way: they wait for the next run.
-                if (queue.isFull(err)) { full.add(item.app_id); console.log(`[Enrich] backfill: ${item.app_id}'s job queue is full; its next ones wait for the next run`); continue; }
+                if (queue.isFull(err)) { full.add(item.app_id); continue; }   // said once by work-machine.js
                 console.warn(`[Enrich] backfill could not queue ${item.id}: ${err.message}`);
             }
         }
@@ -236,7 +237,8 @@ async function queueReady(objectId, { now = Date.now(), batch = config.jobs.enri
         const [row] = await candidates(1, objectId);
         if (!row) return null;
         const lane = readyLane(row, now);
-        if (!lane) return null;
+        // Its tenant's heavy lane is full (work-machine.js): sweepReady takes it once there is room.
+        if (!lane || !machine().asking(row.app_id)) return null;
         const r = await enqueueReady(row, lane);
         return r.created ? { job_id: r.job.id, lane } : null;
     });
@@ -270,12 +272,12 @@ async function sweepReady({ now = Date.now(), batch = config.jobs.enrichBackfill
         const full = new Set();
         for (const { row, lane } of ranked) {
             if (queued.length >= room) break;
-            if (full.has(row.app_id)) continue;
+            if (full.has(row.app_id) || !machine().asking(row.app_id)) continue;
             try {
                 const r = await enqueueReady(row, lane);
                 if (r.created) queued.push({ id: row.id, app_id: row.app_id, lane, job_id: r.job.id });
             } catch (err) {
-                if (require('./queue').isFull(err)) { full.add(row.app_id); console.log(`[Enrich] ready catch-up: ${row.app_id}'s job queue is full; its next ones wait for the next run`); continue; }
+                if (require('./queue').isFull(err)) { full.add(row.app_id); continue; }   // said once by work-machine.js
                 console.warn(`[Enrich] ready catch-up could not queue ${row.id}: ${err.message}`);
             }
         }
