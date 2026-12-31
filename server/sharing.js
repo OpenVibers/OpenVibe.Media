@@ -47,6 +47,19 @@ function ownerOf(kind, row, object) {
     return { type: 'service', id: SERVICE };
 }
 
+/**
+ * A row's share audience set to its column's word (public, link, private), when it has a share row. The handle's
+ * syncAudience, and recordings.setParts for a part that joins without one (docs/recordings.md).
+ */
+async function syncShareAudience(db, kind, id, visibility) {
+    const next = TO_SDK[visibility] || 'private';
+    await db.tx(async (t) => {
+        const row = await t.maybe(`SELECT audience FROM shares WHERE service = $1 AND kind = $2 AND resource_id = $3 FOR UPDATE`, [SERVICE, kind, String(id)]);
+        if (!row || row.audience === next) return;
+        await t.exec('UPDATE shares SET audience = $1, revision = revision + 1 WHERE service = $2 AND kind = $3 AND resource_id = $4', [next, SERVICE, kind, String(id)]);
+    });
+}
+
 function tableOf(kind) { return kind === 'vod' ? 'vods' : 'clips'; }
 function columnOf(kind) { return kind === 'vod' ? 'vods' : 'clips'; }
 
@@ -231,12 +244,7 @@ function createSharing({ db = dbModule.getDb(), config = require('./config'), ev
      * disagree). A `people` row moved by the owning app becomes that app's new column audience.
      */
     async function syncAudience(kind, id, visibility) {
-        const next = TO_SDK[visibility] || 'private';
-        await db.tx(async (t) => {
-            const row = await t.maybe(`SELECT audience FROM shares WHERE service = $1 AND kind = $2 AND resource_id = $3 FOR UPDATE`, [SERVICE, kind, String(id)]);
-            if (!row || row.audience === next) return;
-            await t.exec('UPDATE shares SET audience = $1, revision = revision + 1 WHERE service = $2 AND kind = $3 AND resource_id = $4', [next, SERVICE, kind, String(id)]);
-        });
+        await syncShareAudience(db, kind, id, visibility);
     }
 
         return {
@@ -322,4 +330,4 @@ function describeRef(db) {
     };
 }
 
-module.exports = { createSharing, describeRef, shareViewer, viewerClaims, attachViewer, refOf, AUDIENCES, TO_SDK, FROM_SDK, SERVICE, KINDS };
+module.exports = { createSharing, syncShareAudience, describeRef, shareViewer, viewerClaims, attachViewer, refOf, AUDIENCES, TO_SDK, FROM_SDK, SERVICE, KINDS };
