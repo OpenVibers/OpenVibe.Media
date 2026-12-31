@@ -44,8 +44,12 @@ async function readJobs({ now = Date.now() } = {}) {
     const full = (await db.all(`SELECT app_id FROM media_jobs WHERE status IN ('queued', 'running') AND job_type IN (${inTypes})
         AND COALESCE(created_by, '') NOT LIKE 'system:enrich-%' GROUP BY app_id HAVING COUNT(*) >= ? ORDER BY app_id`,
     [...types, queue.MAX_ACTIVE_PER_TENANT])).map((r) => r.app_id);
-    const due = await db.get(`SELECT MIN(COALESCE(run_after, decided_at, created_at)) AS at FROM media_jobs
-        WHERE status = 'queued' AND job_type IN (${inTypes}) AND (run_after IS NULL OR run_after <= ?)`, [...types, sqlTime(now)]);
+    // A job this server's stand-in holds (stand-in.js, decided_by STAND_IN, its lease live) still waits for a machine:
+    // its claim takes it out of the queue, and without it the only due job, or the oldest, would read as "back" and stop
+    // the stand-in's own run (claim clears run_after, so it counts from when it was queued).
+    const due = await db.get(`SELECT MIN(CASE WHEN status = 'queued' THEN COALESCE(run_after, decided_at, created_at) ELSE COALESCE(decided_at, created_at) END) AS at
+        FROM media_jobs WHERE job_type IN (${inTypes}) AND ((status = 'queued' AND (run_after IS NULL OR run_after <= ?))
+          OR (status = 'running' AND decided_by = ? AND lease_until > ?))`, [...types, sqlTime(now), STAND_IN, sqlTime(now)]);
     const dueSinceMs = timeMs(due && due.at);
     return { full, dueSinceMs: Number.isFinite(dueSinceMs) ? dueSinceMs : null, taken: await takenSince(now - NO_TAKER_MS, { now }) };
 }

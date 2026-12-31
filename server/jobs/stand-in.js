@@ -108,7 +108,7 @@ async function tick({ now = deps.now() } = {}) {
     if (h.batch !== 'run') { say('defer', `waits for headroom: ${(h.reasons || []).join('; ') || 'defer'}`); return null; }
     const row = await pick({ now });
     if (!row) return null;
-    const job = await queue.claim([], { id: row.id, leaseS: cfg().leaseS, by: STAND_IN() });
+    const job = await queue.claim([], { id: row.id, leaseS: cfg().leaseS, by: STAND_IN(), fresh: true });
     if (!job) return null;
     say('working', 'the work machine is away: the hover pictures of new recordings are made here meanwhile');
     start(job);

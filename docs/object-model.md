@@ -827,7 +827,9 @@ host's headroom answers `run` (no answer, `MEDIA_HEADROOM_CMD` empty: nothing is
 the queued hover pictures (`object.sprite` of `system:enrich-live` / `system:enrich-new`) of a ready public or unlisted
 recording that ended in the last `MEDIA_ENRICH_NEW_HOURS`, with a copy on this disk and a known length up to
 `MEDIA_STAND_IN_MAX_HOURS` (8), never started, newest first; not a clip, an upload, a cut, a lower size or the old
-backfill. One at a time, claimed with `decided_by` `system:stand-in` (never counted as a machine by the look); each
+backfill. One at a time, claimed with `decided_by` `system:stand-in` (never counted as a machine by the look, and a job
+it holds still counts as waiting for one, so its own claim never reads as the machine's return), only while the job is
+still never started, uncancelled and due under the claim's row lock (one a machine started meanwhile stays the machine's); each
 ffmpeg is `ionice -c 3 nice -n 19`, on one thread, and decodes the key frame only (`-skip_frame nokey`); before each
 run it waits until its ffmpeg time is at most `MEDIA_STAND_IN_CPU_SHARE` (0.25) of the time since the job began, and
 it rests after the job until the same holds (one thread uses at most its run time of one core). Every 5 s it asks

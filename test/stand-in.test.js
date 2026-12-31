@@ -257,6 +257,54 @@ process.on('exit', (code) => { if (!completed && code === 0) { console.error('st
         assert.ok(lines.some((l) => l.includes('stand-in stopped (its recording is private or gone)')), lines.join('\n'));
         console.log('✅ made private or deleted while it runs: stopped and put back');
 
+        // ── Its own claim is not a machine's return: the real look, with the only due job held here ──
+        // Before: the claim took the only due job out of the queue, the next look found nothing due and said "work
+        // machine back" (no machine anywhere), and the run here was stopped as "a work machine takes jobs again".
+        // A clean queue: the sections above end, and their pretend machine's work is an hour old.
+        await db.run("UPDATE media_jobs SET status = 'cancelled', cancel_requested = 0, lease_until = NULL, lease_token = NULL, worked_at = NULL, started_at = NULL, finished_at = ?",
+            [at(Date.now() - 3600 * 1000)]);
+        const only = await job('object.sprite', await mk('the only due job', { hoursAgo: 0.05 }), 'system:enrich-new');
+        // Queued 11 min ago; the clock is the database's own (a lease is compared with it).
+        await db.run('UPDATE media_jobs SET created_at = ? WHERE id = ?', [at(Date.now() - machine.NO_TAKER_MS - 60000), only]);
+        let clock = Date.now();
+        machine._reset({ now: () => clock });
+        await machine.check({ force: true });
+        assert.deepStrictEqual([machine.status().away, machine.idle()], [true, true], 'one job due for 11 min, no machine: away');
+        standIn._reset({ now: () => clock, sleep: async (ms) => { clock += ms; }, headroom: async () => answer, run: untilAborted });
+        assert.strictEqual(await standIn.tick(), only);
+        await new Promise((r) => setTimeout(r, 50));
+        clock = Date.now();
+        await machine.check({ force: true });
+        assert.deepStrictEqual([machine.status().away, machine.idle()], [true, true], 'the job held here still waits for a machine');
+        await standIn._current().watch();
+        assert.ok(standIn._current(), 'its own claim does not stop its run');
+        assert.ok(!lines.some((l) => l.includes(`stopped (a work machine takes jobs again): ${only}`)), lines.join('\n'));
+        standIn._current().abort('the test ends', true);
+        await finish();
+        machine._reset();
+        console.log('✅ its own claim of the only due job is not a machine coming back');
+
+        // ── Changed between its pick and its claim: a machine started it and put it back for a retry ──
+        // Before: the claim by id asked only for 'queued', so the stand-in took a job the machine had started, hid that
+        // attempt behind its own mark, and its put-back erased the attempt and the machine's retry wait.
+        await db.run("UPDATE media_jobs SET status = 'cancelled', lease_until = NULL, lease_token = NULL WHERE status IN ('queued', 'running')");
+        const raced = await job('object.sprite', await mk('a machine took it meanwhile', { hoursAgo: 0.01 }), 'system:enrich-new');
+        standIn._reset({ now: () => Date.now(), sleep: async () => {}, headroom: async () => answer, idle: () => true, taken: async () => false, run: untilAborted });
+        const realClaim = queue.claim;
+        queue.claim = async (types, opts) => {
+            const m = await realClaim([], { id: opts.id, leaseS: 30 });   // the machine, between pick() and the claim
+            await queue.fail(m.id, { message: 'the machine could not read it', retryInS: 600, token: m.lease_token });
+            return realClaim(types, opts);
+        };
+        let tookRaced;
+        try { tookRaced = await standIn.tick(); } finally { queue.claim = realClaim; }
+        if (standIn._current()) { standIn._current().abort('the test ends', true); await finish(); }
+        assert.strictEqual(tookRaced, null, 'a job a machine started is never taken here');
+        const machines = await queue.get(raced);
+        assert.deepStrictEqual([machines.status, !!machines.started_at, !!machines.run_after, machines.decided_by, Number(machines.attempts)],
+            ['queued', true, true, null, 1], "the machine's attempt and its retry wait stay");
+        console.log('✅ a job a machine started between the pick and the claim is left to it');
+
         // ── The documented limits: 0 hours is 0 (nothing made here), a share under 0.05 is 0.05 ──
         const limits = spawnSync(process.execPath, ['-e', "const c = require('./server/config').jobs; process.stdout.write(JSON.stringify([c.standInMaxHours, c.standInCpuShare]))"],
             { cwd: path.join(__dirname, '..'), env: { ...process.env, MEDIA_STAND_IN_MAX_HOURS: '0', MEDIA_STAND_IN_CPU_SHARE: '0' }, encoding: 'utf8' });

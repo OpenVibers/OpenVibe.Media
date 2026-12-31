@@ -391,15 +391,18 @@ function needOrder(newSince) {
  * these types is due, so a recording's own work goes first even when it was queued later; of those, one of an older
  * object (system:enrich-backfill) waits behind a live or new one. `byNeed` (the worker's heavy lane): needOrder instead.
  * `by`: written as decided_by (stand-in.js: system:stand-in), so the work machine's look does not take it for a machine;
- * any other claim clears that mark (a stand-in's run a restart interrupted is the machine's then).
+ * any other claim clears that mark (a stand-in's run a restart interrupted is the machine's then). `fresh` (with `id`,
+ * stand-in.js): only a job never started, not cancelled and due, checked under the row's lock in the claim's own
+ * transaction, so one a machine started and put back for a retry after the caller read the queue stays the machine's.
  */
-async function claim(types, { leaseS = 120, id = null, waitedS = 0, byNeed = false, by = null } = {}) {
+async function claim(types, { leaseS = 120, id = null, waitedS = 0, byNeed = false, by = null, fresh = false } = {}) {
     if (!id && !types.length) return null;
     let row = null;
     const need = byNeed && !id ? needOrder(new Date(Date.now() - require('../config').jobs.enrichNewHours * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 19)) : null;
     await db.getDb().tx(async () => {
         const next = id
-            ? await db.get("SELECT id FROM media_jobs WHERE id = ? AND status = 'queued'", [id])
+            ? await db.get(`SELECT id FROM media_jobs WHERE id = ? AND status = 'queued'${fresh
+                ? " AND started_at IS NULL AND cancel_requested = 0 AND (run_after IS NULL OR run_after <= datetime('now')) FOR UPDATE" : ''}`, [id])
             : need
                 ? await db.get(`SELECT j.id FROM media_jobs j LEFT JOIN media_objects o ON o.id = j.object_id WHERE ${dueWhere(types, waitedS, 'j.')}
                         ORDER BY ${need.sql} LIMIT 1`, [...types, ...need.params])
