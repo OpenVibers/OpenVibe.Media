@@ -10,7 +10,9 @@
   back as it was with no half work kept; a job made here is never made again. `MEDIA_STAND_IN_PICTURES` (on),
   `_MAX_HOURS` (8; 0 = none here), `_CPU_SHARE` (0.25). It looks at the recording again while it runs (made private
   or deleted: put back), ends a hung run at the type's 3 h deadline, keeps sheets it already adopted when it is stopped
-  while adopting, honours an owner's cancel that comes while a run fails, and reads the queue in pages. Measured: a 20-hour 28.7 GB recording would cost about 280 CPU-s and 19 GB
+  while adopting, honours an owner's cancel that comes while a run fails or is put back (decided under the job's row lock, also for the
+  worker's own retries), takes nothing once the service stops, reads only a file that is really on this disk (a stale
+  local row is left to the machine), and reads the queue in pages. Measured: a 20-hour 28.7 GB recording would cost about 280 CPU-s and 19 GB
   read (its index at every seek), so it waits for the machine.
 
 - **A work machine that is away is said once (2026-12-30).** On 12-30 the machine that takes Media's heavy jobs was off

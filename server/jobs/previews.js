@@ -229,6 +229,9 @@ async function ff(ctx, args, opts) {
     try { return await d.ffmpeg(one, { ...opts, niceness: 19, idleIo: true }); } finally { ctx.standIn.spent(ctx.standIn.now() - t0); }
 }
 
+/** The stand-in's bytes are not on this disk (any more): not a failure of the job, it is left to the work machine. */
+const notLocal = () => new JobError('not_local', 'The source bytes are not on this disk; the work machine reads them', { permanent: false });
+
 /** The stand-in's seeks decode the key frame only (-skip_frame nokey): a third of the CPU of an exact seek on a
  *  1080p recording, and the frame is at most one key interval early (docs/object-model.md#jobs). */
 const seekArgs = (ctx) => (ctx.standIn ? ['-skip_frame', 'nokey'] : []);
@@ -311,7 +314,9 @@ async function finishSprite({ src, job, ctx, dir, layout, duration, black = null
 
 /** The old path: one fast seek per frame over the source itself. A source with no timeline uses it. */
 async function runSeekSprite(job, ctx, src, p) {
-    const source = await d.resolveSource(src);
+    // The stand-in (ctx.standIn, stand-in.js) reads only this disk: a file gone since its pick is left to the machine.
+    const source = await d.resolveSource(src, { localOnly: !!ctx.standIn });
+    if (!source && ctx.standIn) throw notLocal();
     if (!source) throw new JobError('media_unavailable', 'The source bytes are unavailable (no local file and no cloud copy)', { permanent: true });
     if (source.remote) {
         // ffmpeg reads a presigned link: its bytes are not counted (b2-reads.js not_counted_yet), so an older object's
@@ -378,6 +383,8 @@ async function rowBuffer(row, ctx) {
         if (b && b.length === length && crypto.createHash('sha256').update(b).digest('hex') === row.sha256) return b;
     }
     if (row.durable_provider && row.durability === 'durable' && row.key) {
+        // The stand-in reads nothing remote: a segment only in the store is the machine's work (stand-in.js).
+        if (ctx && ctx.standIn) throw notLocal();
         const vodStorage = require('../vod/vod-storage');
         const reads = require('../placement/b2-reads');
         await reads.requireRoom(row.durable_provider, 'preview');
@@ -410,11 +417,11 @@ async function rowBuffer(row, ctx) {
  * probe), never the timeline end unless neither is known. A truncated or in-progress cut must not shrink the sheet
  * or its seek metadata; sample times past the timeline end already fall back to black tiles.
  */
-async function spriteDuration(src, segs) {
+async function spriteDuration(src, segs, ctx = null) {
     const md = require('../objects/model').parseJson(src.metadata, {});
     const known = Number(md.duration_seconds) || 0;
     if (known > 0) return known;
-    const source = await d.resolveSource(src).catch(() => null);
+    const source = await d.resolveSource(src, { localOnly: !!(ctx && ctx.standIn) }).catch(() => null);
     if (source) {
         const meta = await streamsOf(source.input).catch(() => ({ duration: 0 }));
         if (Number(meta.duration) > 0) return Number(meta.duration);
@@ -448,7 +455,7 @@ async function runTimelineSprite(job, ctx, src, p, rows, segs) {
     const maxInit = rows.filter((r) => Number(r.seq) <= 0).reduce((m, r) => Math.max(m, Number(r.byte_length) || 0), 0);
     const maxSeg = segs.reduce((m, r) => Math.max(m, Number(r.byte_length) || 0), 0);
     await d.checkRoom(src, 2 * (maxSeg + maxInit) + 4 * MB);
-    const duration = await spriteDuration(src, segs);
+    const duration = await spriteDuration(src, segs, ctx);
     if (!(duration > 0)) throw new JobError('no_duration', 'The timeline has no duration to spread frames over', { permanent: true });
     const layout = p.times ? framesLayout(duration, p) : spriteLayout(duration, p);
     const dir = d.workDir(job.id);

@@ -3,8 +3,9 @@
  * itself (docs/object-model.md#jobs). The poster needs no machine: finalize makes it here (vod/finalize.js).
  *
  * What it takes: the queued hover pictures (object.sprite of the ready path: system:enrich-live | system:enrich-new,
- * enrich-backfill.js) of a ready public or unlisted recording that ended in the last MEDIA_ENRICH_NEW_HOURS (24), with a
- * copy on this disk and a known length up to MEDIA_STAND_IN_MAX_HOURS (8), never started, newest first. Not the lower
+ * enrich-backfill.js) of a ready public or unlisted recording that ended in the last MEDIA_ENRICH_NEW_HOURS (24), with its
+ * file on this disk (the bytes themselves, at the pick and again at the run: nothing is read remotely here; gone since,
+ * it is the machine's) and a known length up to MEDIA_STAND_IN_MAX_HOURS (8), never started, newest first. Not the lower
  * sizes, cuts or timelines, not the old backfill, not a clip or an upload.
  * When: the work machine's last look found no machine taking a job (work-machine.js idle()), and the host's headroom
  * answers run (headroom.js, MEDIA_HEADROOM_CMD: without the host's answer nothing is made here).
@@ -17,7 +18,8 @@
  * goes back exactly as it was (queue.js putBack: never started, no checkpoint, no attempt counted) and its work
  * directory is removed, so no half picture is kept and the machine makes it from the start. Only the last seconds,
  * while the finished sheets are adopted, are not stopped (the service's stop, a lost lease or a cancel still stop them:
- * the checkpoint naming the sheets already adopted then stays, so the next run reuses them). Each look also checks the
+ * the checkpoint naming the sheets already adopted then stays, so the next run reuses them). The service's stop also
+ * ends a look still under way: it takes nothing, and a claim it made goes back before anything starts. Each look also checks the
  * recording again (made private, deleted or taken back: it goes back the same way) and the type's own deadline (a run
  * that hangs ends and is left to the machine); an owner's cancel that comes while a run fails or stops is a cancel.
  * A job made here succeeds like any other (result made_here), so the machine never makes it again; one that fails here
@@ -52,6 +54,7 @@ const defaults = () => ({
 });
 let deps = defaults();
 let current = null;          // { id, done, watch, abort }
+let epoch = 0;               // stop() moves it on: a look still under way then takes nothing (tick)
 let restUntil = 0;
 let lastWhy = null;
 const leftToMachine = new Set();   // objects that failed here in this away period
@@ -70,7 +73,7 @@ async function pick({ now = deps.now() } = {}) {
     const db = require('../db/database');
     const enrich = require('./enrich-backfill');
     for (let offset = 0; ; offset += PAGE) {
-        const rows = await db.all(`SELECT j.id, j.object_id, o.created_at, o.metadata FROM media_jobs j JOIN media_objects o ON o.id = j.object_id
+        const rows = await db.all(`SELECT j.id, j.object_id, o.created_at, o.metadata, o.legacy_ref, o.canonical_key FROM media_jobs j JOIN media_objects o ON o.id = j.object_id
             WHERE j.status = 'queued' AND j.job_type = 'object.sprite' AND j.created_by IN (?, ?) AND j.started_at IS NULL
               AND j.cancel_requested = 0 AND (j.run_after IS NULL OR j.run_after <= ?)
               AND o.kind = 'vod' AND o.visibility IN ('public', 'unlisted') AND o.deleted_at IS NULL AND o.lifecycle_status = 'ready'
@@ -81,7 +84,11 @@ async function pick({ now = deps.now() } = {}) {
             if (leftToMachine.has(r.object_id)) continue;
             if (enrich.laneOf(r, { now }) === 'backfill') continue;   // ended more than MEDIA_ENRICH_NEW_HOURS ago
             const seconds = Number(require('../objects/model').parseJson(r.metadata, {}).duration_seconds) || 0;
-            if (seconds > 0 && seconds <= cfg().standInMaxHours * 3600) return r;   // unknown or too long: the machine's
+            if (!(seconds > 0 && seconds <= cfg().standInMaxHours * 3600)) continue;   // unknown or too long: the machine's
+            // The bytes themselves on this disk, as the run reads them (derive.js resolveSource localOnly): a location row
+            // that says local while the file is gone (a stale row, a VOD offloaded under it) is the machine's, never a
+            // remote read here.
+            if (await require('./derive').resolveSource({ id: r.object_id, legacy_ref: r.legacy_ref, canonical_key: r.canonical_key }, { localOnly: true }).catch(() => null)) return r;
         }
         if (rows.length < PAGE) return null;
     }
@@ -103,13 +110,21 @@ const TIMED_OUT = 'timed out';
 async function tick({ now = deps.now() } = {}) {
     if (!cfg().standIn || current || require('../drill').enabled || now < restUntil) return null;
     if (!deps.idle()) { leftToMachine.clear(); say(null); return null; }
+    // Stopped while this look waits (the service stops between the worker's check and here): it takes nothing, and a
+    // claim it already made goes back as it was before anything starts.
+    const mine = epoch;
     const h = await deps.headroom();
+    if (mine !== epoch) return null;
     if (h.gate !== 'on') { say('no_answer', 'makes nothing while the work machine is away: no headroom answer from the host (MEDIA_HEADROOM_CMD)'); return null; }
     if (h.batch !== 'run') { say('defer', `waits for headroom: ${(h.reasons || []).join('; ') || 'defer'}`); return null; }
     const row = await pick({ now });
-    if (!row) return null;
+    if (!row || mine !== epoch || current) return null;
     const job = await queue.claim([], { id: row.id, leaseS: cfg().leaseS, by: STAND_IN(), fresh: true });
     if (!job) return null;
+    if (mine !== epoch || current) {
+        try { await queue.putBack(job.id, { token: job.lease_token }); } catch (e) { console.warn(`[Jobs] stand-in: ${job.id} could not be put back: ${e.message}`); }
+        return null;
+    }
     say('working', 'the work machine is away: the hover pictures of new recordings are made here meanwhile');
     start(job);
     return job.id;
@@ -165,13 +180,17 @@ function start(row) {
             console.log(`[Jobs] stand-in: made the hover pictures of ${row.object_id} here (${(st.busyMs / 1000).toFixed(1)} s of ffmpeg in ${Math.round((deps.now() - startedAt) / 1000)} s)`);
         } catch (err) {
             try { require('./derive').cleanupWork(row.id); } catch { /* nothing there */ }
-            // An owner's cancel the last look did not see yet (it came while the run failed or stopped) is still a cancel,
-            // as in the worker (worker.js execute): never queued again.
+            // An owner's cancel the last look did not see yet (it came while the run failed or stopped, up to the put-back
+            // itself) is still a cancel: putBack reads it under the row's lock and ends the job cancelled (queue.js
+            // requeueOrCancel), never queued again.
             let cancelled = stopped === CANCELLED;
-            if (!cancelled && stopped !== LEASE_LOST) { try { const fresh = await queue.get(row.id); cancelled = !!(fresh && fresh.cancel_requested); } catch { /* put back */ } }
+            const cp = ctx.checkpoint ? { checkpoint: ctx.checkpoint } : null;
             try {
-                if (cancelled) await queue.markCancelled(row.id, { result: ctx.checkpoint ? { checkpoint: ctx.checkpoint } : null, token });
-                else if (stopped !== LEASE_LOST) await queue.putBack(row.id, { token, keepCheckpoint: adopted(ctx.checkpoint) });
+                if (cancelled) await queue.markCancelled(row.id, { result: cp, token });
+                else if (stopped !== LEASE_LOST) {
+                    const back = await queue.putBack(row.id, { token, keepCheckpoint: adopted(ctx.checkpoint), cancelResult: cp });
+                    cancelled = !!(back && back.status === 'cancelled');
+                }
             } catch (e) { console.warn(`[Jobs] stand-in: ${row.id} could not be put back: ${e.message}`); }
             if (cancelled) console.log(`[Jobs] stand-in stopped (${CANCELLED}): ${row.id} is cancelled`);
             else if (stopped && stopped !== TIMED_OUT) console.log(`[Jobs] stand-in stopped (${stopped}): ${row.id} is queued again as it was`);
@@ -187,7 +206,7 @@ function start(row) {
 }
 
 /** The service stops: the running job is stopped (put back, or recovered at the next boot). */
-function stop() { if (current) current.abort('the service is stopping', true); }
+function stop() { epoch++; if (current) current.abort('the service is stopping', true); }
 
 function status() { return { enabled: cfg().standIn, running: current ? current.id : null, rest_until: restUntil > deps.now() ? new Date(restUntil).toISOString() : null }; }
 

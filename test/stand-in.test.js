@@ -305,6 +305,130 @@ process.on('exit', (code) => { if (!completed && code === 0) { console.error('st
             ['queued', true, true, null, 1], "the machine's attempt and its retry wait stay");
         console.log('✅ a job a machine started between the pick and the claim is left to it');
 
+        // ── cancel-before-putBack: the owner cancels after the run failed and after it read no cancel, before the put-back ──
+        // Before: the put-back did not look again, so the job went back to the queue (retrying) with cancel_requested = 1.
+        const evs = require('../server/events');
+        const realRecord = evs.recordJob;
+        const said = [];
+        evs.recordJob = async (t, j) => { said.push([j.id, t]); return realRecord(t, j); };
+        const freshStandIn = () => standIn._reset({ now: () => Date.now(), sleep: async () => {}, headroom: async () => answer, idle: () => true, taken: async () => false, run: (j, ctx) => run(j, ctx) });
+        const clean = () => db.run("UPDATE media_jobs SET status = 'cancelled', lease_until = NULL, lease_token = NULL WHERE status IN ('queued', 'running')");
+        const realPutBack = queue.putBack;
+        try {
+            for (const [i, ownerCancels] of [true, false].entries()) {
+                await clean();
+                const late = await job('object.sprite', await mk(`cancelled at the put-back ${i}`, { hoursAgo: 0.01 }), 'system:enrich-new');
+                freshStandIn();
+                run = async () => { throw new Error('ffmpeg exited 1'); };
+                queue.putBack = async (id, opts) => {
+                    if (ownerCancels) assert.ok((await queue.cancel(id, { by: 'usr_owner' })).pending, 'still running when the owner cancels');
+                    return realPutBack(id, opts);
+                };
+                assert.strictEqual(await standIn.tick(), late);
+                await finish();
+                queue.putBack = realPutBack;
+                const row = await queue.get(late);
+                const mine = said.filter(([id]) => id === late).map(([, t]) => t);
+                if (ownerCancels) {
+                    assert.deepStrictEqual([row.status, row.error_code], ['cancelled', 'cancelled'], 'a cancel at the put-back is a cancel');
+                    assert.deepStrictEqual(mine.slice(-1), ['cancelled'], `its event: ${mine}`);
+                } else {
+                    assert.deepStrictEqual([row.status, Number(row.cancel_requested), row.started_at], ['queued', 0, null], 'no cancel: put back as it was');
+                    assert.deepStrictEqual(mine.slice(-1), ['retrying']);
+                }
+            }
+            // The owner's cancel read the job running, and the holder put it back before the flag was written: the flag
+            // would sit on a queued job. Before: { pending } and a queued job with cancel_requested = 1.
+            await clean();
+            const passed = await job('object.sprite', await mk('put back under the cancel', { hoursAgo: 0.01 }), 'system:enrich-new');
+            const held = await queue.claim([], { id: passed, leaseS: 30, by: 'system:stand-in', fresh: true });
+            const realRun = db.run;
+            let once = true;
+            db.run = async (sql, params) => {
+                if (once && /SET cancel_requested = 1/.test(sql)) { once = false; await realPutBack(passed, { token: held.lease_token }); }
+                return realRun(sql, params);
+            };
+            let answered;
+            try { answered = await queue.cancel(passed, { by: 'usr_owner' }); } finally { db.run = realRun; }
+            assert.ok(!once, 'the race was played');
+            const after = await queue.get(passed);
+            assert.deepStrictEqual([after.status, answered.pending || false], ['cancelled', false], "the owner's cancel stands after a put-back");
+            // The worker's twin: its retry decides the same way under the row lock.
+            await clean();
+            const twin = await job('object.sprite', await mk('worker retry under the cancel', { hoursAgo: 0.01 }), 'system:enrich-new');
+            const wHeld = await queue.claim([], { id: twin, leaseS: 30 });
+            assert.ok((await queue.cancel(twin, { by: 'usr_owner' })).pending);
+            await queue.fail(twin, { message: 'ffmpeg exited 1', retryInS: 60, token: wHeld.lease_token });
+            assert.strictEqual((await queue.get(twin)).status, 'cancelled', "the worker's retry after a cancel is a cancel");
+        } finally { queue.putBack = realPutBack; evs.recordJob = realRecord; }
+        console.log("✅ an owner's cancel up to the put-back itself stands; no cancel: put back as it was");
+
+        // ── stop-during-headroom: the service stops while a look waits for the host's answer, or for its claim ──
+        // Before: the look went on, claimed and started a run after the stop.
+        for (const where of ['headroom', 'claim', null]) {
+            await clean();
+            const pics = await job('object.sprite', await mk(`stopped during the ${where || 'nothing'}`, { hoursAgo: 0.01 }), 'system:enrich-new');
+            let starts = 0;
+            let release;
+            const answered = new Promise((r) => { release = r; });
+            standIn._reset({ now: () => Date.now(), sleep: async () => {}, idle: () => true, taken: async () => false,
+                headroom: async () => { if (where === 'headroom') await answered; return answer; },
+                run: async (j, ctx) => { starts++; await untilAborted(j, ctx); } });
+            const realClaim2 = queue.claim;
+            if (where === 'claim') queue.claim = async (types, opts) => { const r = await realClaim2(types, opts); standIn.stop(); return r; };
+            let took;
+            try {
+                const look = standIn.tick();
+                if (where === 'headroom') { standIn.stop(); release(); }
+                took = await look;
+            } finally { queue.claim = realClaim2; }
+            const row = await queue.get(pics);
+            if (where) {
+                assert.deepStrictEqual([took, starts, standIn._current()], [null, 0, null], `stopped during the ${where}: nothing starts`);
+                assert.deepStrictEqual([row.status, row.started_at, row.decided_by, Number(row.attempts)], ['queued', null, null, 0], `stopped during the ${where}: the job as it was`);
+            } else {
+                assert.strictEqual(took, pics);
+                await new Promise((r) => setImmediate(r));
+                assert.strictEqual(starts, 1, 'no stop: one start');
+                standIn._current().abort('the test ends', true);
+                await finish();
+            }
+        }
+        console.log('✅ the service stops during a look: nothing is claimed or started after it');
+
+        // ── stale-local: a local row whose file is gone, with a readable R2 copy: never a remote read here ──
+        // Before: the pick went by the location row only, and the run took the router's next candidate, a presigned R2 link.
+        await clean();
+        const vodStorage = require('../server/vod/vod-storage');
+        const router = require('../server/placement/router');
+        const realPresign = vodStorage.presignGet, realRoute = router.route;
+        const presigned = [];
+        vodStorage.presignGet = async (provider, key) => { presigned.push(`${provider}:${key}`); return path.join(tmp, 'no-such-remote.mp4'); };
+        router.route = async ({ locations }) => ({ candidates: [...locations.filter((l) => l.provider === 'local'), { provider: 'r2', key: 'vods/stale.mp4', state: 'present' }] });
+        try {
+            const goneFile = path.join(process.env.VOD_PATH, 'gone.mp4');
+            const stale = await model.createObject({ app_id: 'live', kind: 'vod', mime_type: 'video/mp4', lifecycle_status: 'ready', visibility: 'public',
+                size_bytes: 1000, metadata: { title: 'stale local row', duration_seconds: 30 }, created_at: at(T0 - 0.01 * 3600 * 1000) });
+            await model.upsertLocation(stale, { provider: 'local', key: goneFile, state: 'present', size_bytes: 1000, verified: true });
+            await model.upsertLocation(stale, { provider: 'r2', key: 'vods/stale.mp4', state: 'present', size_bytes: 1000, verified: true });
+            const stalePics = (await queue.enqueue({ appId: 'live', type: 'object.sprite', objectId: stale, params: require('../server/jobs/previews').sprite.validate({ obj: await model.getObject(stale), params: {} }), createdBy: 'system:enrich-new' })).job.id;
+            standIn._reset({ now: () => Date.now(), sleep: async () => {}, headroom: async () => answer, idle: () => true, taken: async () => false, run: untilAborted });
+            assert.strictEqual(await standIn.pick(), null, 'a local row without its file: not taken here');
+            // The file is there at the pick and gone at the run (offloaded meanwhile): the run reads nothing remote.
+            fs.writeFileSync(goneFile, 'there at the pick');
+            assert.strictEqual((await standIn.pick()).id, stalePics, 'a real local file: taken here');
+            standIn._reset({ now: () => Date.now(), sleep: async () => {}, headroom: async () => answer, idle: () => true, taken: async () => false,
+                run: (j, ctx) => { fs.unlinkSync(goneFile); return require('../server/jobs/previews').sprite.run(j, ctx); } });
+            assert.strictEqual(await standIn.tick(), stalePics);
+            await finish();
+            assert.deepStrictEqual(presigned, [], 'no remote link made here');
+            const row = await queue.get(stalePics);
+            assert.deepStrictEqual([row.status, row.started_at], ['queued', null], 'put back for the machine');
+            assert.notStrictEqual((await standIn.pick() || {}).id, stalePics, 'left to the machine');
+            assert.ok(lines.some((l) => l.includes(`${stale} is left to the work machine: The source bytes are not on this disk`)), lines.join('\n'));
+        } finally { vodStorage.presignGet = realPresign; router.route = realRoute; }
+        console.log('✅ a stale local row with an R2 copy: nothing remote is read here, the job is the machine\'s');
+
         // ── The documented limits: 0 hours is 0 (nothing made here), a share under 0.05 is 0.05 ──
         const limits = spawnSync(process.execPath, ['-e', "const c = require('./server/config').jobs; process.stdout.write(JSON.stringify([c.standInMaxHours, c.standInCpuShare]))"],
             { cwd: path.join(__dirname, '..'), env: { ...process.env, MEDIA_STAND_IN_MAX_HOURS: '0', MEDIA_STAND_IN_CPU_SHARE: '0' }, encoding: 'utf8' });

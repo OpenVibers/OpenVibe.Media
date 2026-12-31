@@ -81,8 +81,9 @@ function existing(p) {
  * Projected vods/clips resolve the way playback does; native objects through their locations.
  *
  * All provider choice is the placement router (server/placement/router.js); no hard-coded order.
+ * `localOnly` (stand-in.js: this server reads nothing remote): only a file that is there on this disk, else null.
  */
-async function resolveSource(obj) {
+async function resolveSource(obj, { localOnly = false } = {}) {
     const vodStorage = require('../vod/vod-storage');
     const router = require('../placement/router');
     const ref = model.parseLegacyRef(obj.legacy_ref);
@@ -93,10 +94,16 @@ async function resolveSource(obj) {
             ? existing(vodStorage.localPathForVod(row)) || existing(row.file_path)
             : existing(row.file_path) || existing(path.join(path.resolve(config.vod.clipsPath), path.basename(row.file_path)));
         if (local) return { input: local, name: row.file_path };
+        if (localOnly) return null;
         const src = await vodStorage.resolveMediaSource(row, { deferResting: true });
         return src ? { input: src.value, name: row.file_path, remote: src.kind === 'url' } : null;
     }
     const locs = await model.listLocations(obj.id);
+    if (localOnly) {
+        // No provider to choose: the local rows as the router takes them (present, with a key), and only a file that is there.
+        for (const loc of locs) if (loc && loc.provider === 'local' && loc.state === 'present' && existing(loc.key)) return { input: loc.key, name: obj.canonical_key || loc.key };
+        return null;
+    }
     const decision = await router.route({ locations: locs, purpose: 'derive', expiresIn: 6 * 3600 });
     // The router ranks the copies (local first, then R2/B2) and presigns the chosen remote one;
     // walk its chain so a stale local row or a failed presign still finds a readable source.

@@ -825,7 +825,8 @@ plays it, and a clip may wait for the cut), and a tenant's own jobs are never to
 it on this server). While the last look found no machine taking a job (also when a full lane is the reason said) and the
 host's headroom answers `run` (no answer, `MEDIA_HEADROOM_CMD` empty: nothing is made here), this server's worker takes
 the queued hover pictures (`object.sprite` of `system:enrich-live` / `system:enrich-new`) of a ready public or unlisted
-recording that ended in the last `MEDIA_ENRICH_NEW_HOURS`, with a copy on this disk and a known length up to
+recording that ended in the last `MEDIA_ENRICH_NEW_HOURS`, with its file on this disk (the bytes, checked at the pick
+and again at the run: nothing is read remotely here, and a stale local row is left to the machine) and a known length up to
 `MEDIA_STAND_IN_MAX_HOURS` (8), never started, newest first; not a clip, an upload, a cut, a lower size or the old
 backfill. One at a time, claimed with `decided_by` `system:stand-in` (never counted as a machine by the look, and a job
 it holds still counts as waiting for one, so its own claim never reads as the machine's return), only while the job is
@@ -839,7 +840,10 @@ only the last seconds, while the sheets are adopted, run to their end (stopped t
 lease or a cancel, the checkpoint naming the sheets already adopted stays, and the next run reuses them). Each look
 also checks the recording again: made private, deleted or taken back, it stops and goes back the same way (the
 machine's return drops it). The type's own deadline holds as in the worker (3 h for `object.sprite`): a run that hangs
-ends and is left to the machine. An owner's cancel is a cancel even when it comes while the run fails or stops. Pick
+ends and is left to the machine. An owner's cancel is a cancel even when it comes while the run fails or stops: the
+put-back reads it under the job's row lock and ends the job cancelled (so do the worker's retry and defer), and a cancel
+of a running job asks only while it still runs. The service's stop also ends a look under way: it takes nothing, and a
+claim it already made goes back before anything starts. Pick
 reads the queue in pages, so newer too-long or unknown-length recordings never hide an older one it may take.
 `MEDIA_STAND_IN_MAX_HOURS=0` makes nothing here. A job made here succeeds (`result.made_here`),
 so the machine never makes it again; one that fails here is put back the same way and left to the machine.
