@@ -845,7 +845,8 @@ router.put('/:id', tenantAuth({ verb: 'write' }), async (req, res) => {
             await require('../indexnow-notify').pingWatch('clip', await db.getClipById(clip.id));
         }
         // Search has its new words, or its tombstone, now (search-documents.js), not at the next 10-minute sync.
-        if (visibility !== undefined || title !== undefined || description !== undefined) await require('../public/search-documents').syncNow('clip', clip.id);
+        // A clip the app marks machine-made is never indexed (pages.isAiClip): it leaves at once too.
+        if (visibility !== undefined || title !== undefined || description !== undefined || autoGen !== undefined) await require('../public/search-documents').syncNow('clip', clip.id);
         res.json(require('../views/real').privateAnswer(res, { clip: await clipPublic(await db.getClipById(clip.id, req.appId), { readiness: true, counts: true, realFor: require('../views/real').tenantRealFor(req) }) }));
     } catch (err) {
         res.status(500).json({ error: 'Failed to update clip' });

@@ -2,7 +2,8 @@
 /**
  * A VOD or clip made private or unlisted, renamed, or deleted through the API is in line in OpenVibe.Search when the
  * answer comes back (search-documents.syncNow), not at the next 10-minute sync: PUT and DELETE /vods/:id and
- * /clips/:id, a VOD delete that takes its clips with it, and the other parts of a recording that follow part 1. Two
+ * /clips/:id, a VOD delete that takes its clips with it, the other parts of a recording that follow part 1, admin
+ * storage's bulk delete, a deleted account's videos and clips, and a clip the app marks machine-made. Two
  * syncs of one page at once take turns and decide from the row as it is then, so a send that started before the
  * change never lands after its tombstone. A Search sync that fails never fails the change.
  */
@@ -39,8 +40,14 @@ const http = require('http');
     await clip.run(11, 1, 'Clip 11');
     await clip.run(12, 1, 'Clip 12');
     await clip.run(13, 3, 'Clip 13 of video 3');
-    for (const id of [1, 2, 3, 4, 5, 6, 7, 9]) await model.sync('vod', id);
-    for (const id of [11, 12, 13]) await model.sync('clip', id);
+    // 20: deleted through admin storage's bulk delete; 21 and clip 22: a deleted account's; clip 23: the app marks it machine-made.
+    for (const id of [20, 21]) await vod.run(id, `Video ${id}`, 1, 'public');
+    await clip.run(22, 21, 'Clip 22 of an erased account');
+    await clip.run(23, 7, 'Clip 23');
+    for (const id of [1, 2, 3, 4, 5, 6, 7, 9, 20, 21]) await model.sync('vod', id);
+    for (const id of [11, 12, 13, 22, 23]) await model.sync('clip', id);
+    const erasedSubject = 'usr_01JZ0000000000000000000000';
+    await raw.prepare(`UPDATE media_objects SET owner_subject = ? WHERE id IN (SELECT object_id FROM vods WHERE id = 21 UNION SELECT object_id FROM clips WHERE id = 22)`).run(erasedSubject);
     // Videos 5 and 6 are the two parts of one recording.
     const recObject = (await db.get('SELECT object_id FROM vods WHERE id = 9')).object_id;
     await raw.prepare("INSERT INTO media_recordings (object_id, app_id, group_key, state) VALUES (?, 'games', 'stream:77', 'closed')").run(recObject);
@@ -53,6 +60,7 @@ const http = require('http');
     app.use(express.json());
     app.use('/api/v1/:app/vods', require('../server/vod/routes'));
     app.use('/api/v1/:app/clips', require('../server/vod/clips-routes'));
+    app.use('/api/v1/:app/admin/storage', require('../server/admin/routes'));
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -73,8 +81,8 @@ const http = require('http');
 
     try {
         await search.sync();
-        for (const id of [1, 2, 3, 4, 5, 6, 7]) assert.strictEqual((await last('vod', id)).event_type, 'media.index_document.upserted', `video ${id} is in Search`);
-        for (const id of [11, 12, 13]) assert.strictEqual((await last('clip', id)).event_type, 'media.index_document.upserted', `clip ${id} is in Search`);
+        for (const id of [1, 2, 3, 4, 5, 6, 7, 20, 21]) assert.strictEqual((await last('vod', id)).event_type, 'media.index_document.upserted', `video ${id} is in Search`);
+        for (const id of [11, 12, 13, 22, 23]) assert.strictEqual((await last('clip', id)).event_type, 'media.index_document.upserted', `clip ${id} is in Search`);
 
         // ── PUT: private and unlisted go out of Search at once; public and a new title come back at once ──
         let r = await call('PUT', '/api/v1/games/vods/1', { visibility: 'private' });
@@ -113,6 +121,21 @@ const http = require('http');
         await gone('vod', 3, 'video deleted with its clips');
         await gone('clip', 13, 'a clip deleted with its video');
         console.log('✅ DELETE: the video, the clip, and the clips deleted with a video leave Search at once');
+
+        // ── The other ways a video or clip goes: admin storage's bulk delete, a deleted account, a clip made machine-made ──
+        r = await call('DELETE', '/api/v1/games/admin/storage/vods/bulk', { ids: [20] });
+        assert.strictEqual(r.status, 200, r.text);
+        assert.strictEqual(JSON.parse(r.text).deleted, 1, r.text);
+        await gone('vod', 20, 'video deleted by the bulk delete');
+        const erased = await require('../server/account-data').erase(raw, [erasedSubject], { resolve: async () => new Map() });
+        assert.strictEqual(erased.erased.vods, 1, JSON.stringify(erased));
+        assert.strictEqual(erased.erased.clips, 1, JSON.stringify(erased));
+        await gone('vod', 21, 'a deleted account\'s video');
+        await gone('clip', 22, 'a deleted account\'s clip');
+        r = await call('PUT', '/api/v1/games/clips/23', { auto_generated: true });
+        assert.strictEqual(r.status, 200, r.text);
+        await gone('clip', 23, 'a clip the app marked machine-made (never indexed)');
+        console.log('✅ the bulk delete, a deleted account and a machine-made clip leave Search at once');
 
         // ── A recording: part 2 follows part 1 out of Search ──
         r = await call('PUT', '/api/v1/games/vods/5', { visibility: 'private' });
