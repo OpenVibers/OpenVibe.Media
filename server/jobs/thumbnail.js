@@ -514,6 +514,7 @@ async function sweepMissing({ now = Date.now(), limit = null, appId = null, minA
     for (const { app_id: app } of apps) {
         const v = await sweepKind(app, 'vod', { now, batch, minAgeMs });
         missing += v.missing; queued += v.queued;
+        if (v.full) continue;   // the clips share the tenant's full lane
         const c = await sweepKind(app, 'clip', { now, batch, minAgeMs });
         missing += c.missing; queued += c.queued;
     }
@@ -560,7 +561,7 @@ async function sweepKind(app, kind, { now, batch, minAgeMs }) {
     const looks = rows.map(look);
     // Every candidate's last attempt in one read (it was one read per item, every sweep: server/jobs/attempts.js).
     const lasts = await latestAttempts(app, TYPE, kind, rows.filter((row, i) => looks[i]).map((row) => row.id));
-    let missing = 0, queued = 0, examined = 0, lastId = 0;
+    let missing = 0, queued = 0, examined = 0, lastId = 0, full = false;
     for (const [i, row] of rows.entries()) {
         examined++;
         lastId = Number(row.id);
@@ -586,14 +587,17 @@ async function sweepKind(app, kind, { now, batch, minAgeMs }) {
             if (out && out.created && queued < batch) queued++;
             if (queued >= batch) break;
         } catch (err) {
+            // The tenant's lane is full: the next items would be refused the same way. Stop; this item comes first next run.
+            if (require('./queue').isFull(err)) { full = true; lastId = Number(row.id) + 1; break; }
             console.warn(`[Thumbnails] backfill could not queue ${kind} ${row.id}: ${err.message}`);
         }
     }
     // A stopped batch resumes at the row after the one it stopped on; a finished walk wraps to the top.
-    const done = examined === rows.length && rows.length < CANDIDATE_WINDOW;
+    const done = !full && examined === rows.length && rows.length < CANDIDATE_WINDOW;
     await db.setSetting(cursorKeyFor, done ? 0 : lastId, 'number');
     if (queued) console.log(`[Thumbnails] backfill: queued ${queued} ${kind} thumbnail job(s); ${missing} on ${app} have no usable picture`);
-    return { missing, queued };
+    if (full) console.log(`[Thumbnails] backfill: ${app}'s job queue is full; it goes on from there next run`);
+    return { missing, queued, full };
 }
 
 // ── The one-time redo of black pictures (12-24) ─────────────

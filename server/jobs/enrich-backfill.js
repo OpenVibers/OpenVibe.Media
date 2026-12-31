@@ -176,7 +176,9 @@ async function sweep({ now = Date.now(), batch = config.jobs.enrichBackfillBatch
         const queue = require('./queue');
         const spec = require('./previews').sprite;
         const items = await plan({ limit: room, now, backfill: gate.take, localOnly: gate.localOnly });
+        const full = new Set();   // tenants whose lane refused one: the next ones would be refused the same way
         for (const { row, ...item } of items) {
+            if (full.has(item.app_id)) continue;
             try {
                 const r = await queue.enqueue({
                     appId: item.app_id, type: TYPE, objectId: item.id, params: spec.validate({ obj: row, params: {} }),
@@ -184,6 +186,8 @@ async function sweep({ now = Date.now(), batch = config.jobs.enrichBackfillBatch
                 });
                 if (r.created) queued.push({ ...item, job_id: r.job.id });
             } catch (err) {
+                // A full lane refuses the next ones the same way: they wait for the next run.
+                if (queue.isFull(err)) { full.add(item.app_id); console.log(`[Enrich] backfill: ${item.app_id}'s job queue is full; its next ones wait for the next run`); continue; }
                 console.warn(`[Enrich] backfill could not queue ${item.id}: ${err.message}`);
             }
         }
@@ -263,12 +267,15 @@ async function sweepReady({ now = Date.now(), batch = config.jobs.enrichBackfill
             .map((row, i) => ({ row, i, lane: readyLane(row, now) }))
             .filter((r) => r.lane)
             .sort((a, b) => LANES.indexOf(a.lane) - LANES.indexOf(b.lane) || a.i - b.i);
+        const full = new Set();
         for (const { row, lane } of ranked) {
             if (queued.length >= room) break;
+            if (full.has(row.app_id)) continue;
             try {
                 const r = await enqueueReady(row, lane);
                 if (r.created) queued.push({ id: row.id, app_id: row.app_id, lane, job_id: r.job.id });
             } catch (err) {
+                if (require('./queue').isFull(err)) { full.add(row.app_id); console.log(`[Enrich] ready catch-up: ${row.app_id}'s job queue is full; its next ones wait for the next run`); continue; }
                 console.warn(`[Enrich] ready catch-up could not queue ${row.id}: ${err.message}`);
             }
         }

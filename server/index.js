@@ -254,6 +254,7 @@ const ready = (async () => {
 
     // Readiness: required = database + writable storage; optional (degraded) = Network key, remote tiers, events outbox.
     {
+        require('./loop-watch').start();   // the event loop's longest pause of the last minute, in /api/ready's details
         const vodStorageForReady = require('./vod/vod-storage');
         observability.mountReady(app, instrumented.registry, {
             release: release.release, db, config, auth,
@@ -561,7 +562,7 @@ const ready = (async () => {
             // A projected object (a deleted clip's/VOD's) whose durable timeline delete failed keeps its rows; retry them.
             try { const r = await require('./objects/timeline').sweepPendingRemovals(); if (r.objects) console.log(`[Objects] Timeline retry: ${r.removed} row(s) of ${r.objects} gone object(s) removed, ${r.pending} still pending`); } catch (err) { console.warn('[Objects] timeline retry:', err.message); }
             try {
-                const r = await require('./objects/timeline-cache').sweep();
+                const r = await require('./loop-watch').during('timeline cache sweep', () => require('./objects/timeline-cache').sweep());
                 if (r.removed) console.log(`[Objects] Timeline cache: evicted ${r.removed} local file(s)${r.draining ? ' for the disk drain (durable copies serve them)' : ''}`);
                 if (r.orphans) console.log(`[Objects] Timeline cache: removed ${r.orphans} file(s) no row names (a cut that died before its commit)`);
             } catch (err) { console.warn('[Objects] timeline cache:', err.message); }
@@ -675,6 +676,7 @@ const ready = (async () => {
             () => healthJob.stop(),
             () => require('./objects/verify-job').stop(),
             () => require('./jobs/worker').stop(),
+            () => require('./loop-watch').stop(),
             () => require('./objects/owner-subject-job').stop(),
             () => (billing ? billing.stop() : undefined),
             () => auth.stopJwksRefresh(),

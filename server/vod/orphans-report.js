@@ -257,6 +257,7 @@ function classifyLocal(f, refs, now) {
     const [top, sub] = f.path.split(path.sep);
     if (f.root === 'objects' && top === '.parts' && refs.sessions.has(sub)) return 'wanted';
     if (f.root === 'objects' && top === '.jobs' && refs.jobs.has(sub)) return 'wanted';
+    if (f.root === 'objects' && top === '.jobs-gone') return 'in_flight';   // a finished job's work files, being removed (jobs/derive.js)
     if (f.root === 'thumbnails' && /^stream-.+\.jpg$/.test(base)) return 'live_thumbnail';
     const transient = (f.root === 'objects' && top === '.tmp') || base.endsWith('.download') || (f.root === 'objects' && top === '.parts');
     if (transient && now - f.mtimeMs < IN_FLIGHT_MS) return 'in_flight';

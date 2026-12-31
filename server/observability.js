@@ -312,6 +312,8 @@ function createMediaReadiness({ release, db: supplied, config, auth, recorder, e
             // are not), so it cannot tell which recordings the database still holds: unknown, not zero.
             recordings_untracked_in_progress: drill ? null : await countOrUnknown(() => protectedSessions.untrackedRecordings({ db, recorder, chunkSessions })),
             uploads_in_progress: uploadSessions.countActive(),
+            // The longest stop of the event loop in the last minute and what ran then (server/loop-watch.js).
+            event_loop: require('./loop-watch').status(),
         }),
     });
 }
