@@ -645,6 +645,11 @@ const ready = (async () => {
         require('./vod/recording-clip-caps').sweep({ sharing: app.locals.sharing, log: console })
             .then((r) => { if (!r.skipped) console.log(`[Clips] recording clips: ${r.capped} of ${r.checked} capped at their recording's visibility${r.failed ? `, ${r.failed} left for the next boot` : ''}`); })
             .catch((err) => console.warn('[Clips] recording clip sweep stopped (tried again at the next boot):', err.message));
+        // Parts that joined a Private or Unlisted recording before #1021 kept their public visibility: once, each is
+        // brought down to its recording's (vod/recording-part-caps.js); a failure leaves it for the next boot.
+        require('./vod/recording-part-caps').sweep({ log: console })
+            .then((r) => { if (!r.skipped) console.log(`[Recordings] parts: ${r.capped} part(s) of ${r.checked} recording(s) capped at their recording's visibility${r.failed ? `, ${r.failed} left for the next boot` : ''}`); })
+            .catch((err) => console.warn('[Recordings] part sweep stopped (tried again at the next boot):', err.message));
     });
 
     // A drill whose port is taken stops instead of running unready.
