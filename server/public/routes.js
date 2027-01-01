@@ -256,7 +256,10 @@ function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly 
 async function serveMediaRecord(kind, record, req, res) {
     const vodStorage = require('../vod/vod-storage');
 
-    const visibility = recordVisibility(record);
+    // A developer project's sandbox tenant is never public (ADR-014): its rows read as private whatever their column
+    // or a share row says, so only the owning app or a signed URL gets past the gate below, as on /f/:key.
+    const sandbox = await db.isSandboxTenant(record.app_id);
+    const visibility = sandbox ? 'private' : recordVisibility(record);
     const sharing = req.app && req.app.locals ? req.app.locals.sharing : null;
     // The share row is the audience authority for an item that has one; a legacy row keeps the column.
     let audience = visibility === 'private' ? 'private' : visibility === 'unlisted' ? 'link' : 'public';
@@ -264,7 +267,7 @@ async function serveMediaRecord(kind, record, req, res) {
     // A share read that failed leaves the column's audience for entry (as before), but is not evidence that the
     // item is public: the page then sends nothing out on its behalf (pages.relatedQueryAllowed).
     let shareRead = true;
-    if (sharing) {
+    if (sharing && !sandbox) {
         try {
             const share = await sharing.shareOf(kind, record.id);
             if (share && ['public', 'link', 'people', 'private'].includes(share.audience)) audience = share.audience;
@@ -307,7 +310,7 @@ async function serveMediaRecord(kind, record, req, res) {
     if (kind === 'clip' && !record.file_path && record.storage_provider === 'timeline') {
         // A closed clip (private, or a sandbox tenant's) plays through a signed playlist: only a reader
         // holding a signed link can open it, and the canonical page cannot show it to them.
-        const closed = visibility === 'private' || await db.isSandboxTenant(record.app_id);
+        const closed = visibility === 'private';
         // A browser NAVIGATING to a shared virtual clip gets the canonical watch page (OpenVibe.Video for
         // Live's items, the owning app's page otherwise): a virtual clip has no bytes for a watch page of
         // its own — its player and download link name ?raw=1 bytes it does not have — and that page plays it.
@@ -468,7 +471,7 @@ async function dvrSource(req, res) {
     if (drill.refuseBytes(res)) return null;
     if (!/^\d+$/.test(req.params.id)) { notFoundBytes(res); return null; }
     const vod = await db.getVodById(parseInt(req.params.id, 10));
-    if (!vod || vod.clips_only || !vod.is_recording || recordVisibility(vod) === 'private') { notFoundBytes(res); return null; }
+    if (!vod || vod.clips_only || !vod.is_recording || recordVisibility(vod) === 'private' || await db.isSandboxTenant(vod.app_id)) { notFoundBytes(res); return null; }
     const vodStorage = require('../vod/vod-storage');
     const filePath = [vodStorage.localPathForVod(vod), vod.file_path].find((p) => p && p.endsWith('.mp4') && fs.existsSync(p));
     if (!filePath) { notFoundBytes(res); return null; }
