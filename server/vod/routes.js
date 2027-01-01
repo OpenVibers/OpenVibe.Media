@@ -231,6 +231,20 @@ router.post('/:id/ingest/rtp/stop', tenantAuth({ verb: 'write' }), async (req, r
 });
 
 // ── Chunked upload (browser MediaRecorder; user JWT ok) ──────
+/**
+ * Why a chunk with no open session may not be written, or null. A finalize of it is running, or the recording is
+ * finished: appending would change a published file and its length. A recording that waits for its finalize retry
+ * (jobs/vod-finalize.js needsFinalize) still takes a late chunk; that retry waits for it. `row` undefined: finalize
+ * only; null: the row is gone.
+ */
+function _chunkRefusal(vodId, row) {
+    if (require('./finalize').isFinalizing(vodId)) return 'VOD is being finalized';
+    if (row === undefined) return null;
+    if (!row) return 'VOD not found';
+    if (row.file_path && !row.is_recording && !require('../jobs/vod-finalize').needsFinalize(row)) return 'VOD is already finished';
+    return null;
+}
+
 router.post('/:id/chunks', tenantAuth({ verb: 'write', allowUser: true }), chunkUpload.single('chunk'), async (req, res) => {
     try {
         const vod = await _getVodForWrite(req, res);
@@ -239,6 +253,18 @@ router.post('/:id/chunks', tenantAuth({ verb: 'write', allowUser: true }), chunk
         const segmentId = Math.max(1, parseInt(req.body?.segmentId || req.query.segmentId || '1', 10) || 1);
 
         let rec = activeChunkUploads.get(vod.id);
+        if (!rec) {
+            // No session here: a new recording, a resume after a restart, or a retried chunk that came after Stop.
+            // Read the row again after checking for a finalize, so a finalize that ended meanwhile is seen.
+            const busy = _chunkRefusal(vod.id);
+            const now = busy ? null : await db.getVodById(vod.id, req.appId);
+            rec = activeChunkUploads.get(vod.id);
+            const why = busy || (!rec && _chunkRefusal(vod.id, now));
+            if (why) {
+                tools.cleanupTempFile(req.file.path);
+                return res.status(409).json({ error: why, code: 'media.vod.not_recording' });
+            }
+        }
         if (!rec && vod.file_path && fs.existsSync(vod.file_path)) {
             // Server restarted mid-upload — resume against the existing file.
             rec = {
