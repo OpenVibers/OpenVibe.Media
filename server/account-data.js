@@ -324,6 +324,7 @@ async function eraseObjectRow(db, o, erased) {
             const vod = await db.prepare('SELECT * FROM vods WHERE object_id = ?').get(o.id);
             if (!vod) return true;
             await db.prepare('DELETE FROM vods WHERE id = ?').run(vod.id);
+            await require('./public/search-documents').syncNow('vod', vod.id);   // out of Search now, not at the next sync
             if (vod.file_path) {
                 require('./vod/vod-storage').deleteVodObjects(vod).catch((e) => console.warn(`[AccountData] VOD ${vod.id} remote cleanup:`, e.message));
                 for (const p of [vod.file_path, vod.master_file_path]) { try { if (p && fs.existsSync(p)) fs.unlinkSync(p); } catch { /* gone */ } }
@@ -333,6 +334,7 @@ async function eraseObjectRow(db, o, erased) {
             const clip = await db.prepare('SELECT * FROM clips WHERE object_id = ?').get(o.id);
             if (!clip) return true;
             await db.prepare('DELETE FROM clips WHERE id = ?').run(clip.id);
+            await require('./public/search-documents').syncNow('clip', clip.id);
             try { if (clip.file_path && fs.existsSync(clip.file_path)) fs.unlinkSync(clip.file_path); } catch { /* gone */ }
             if (clip.storage_provider && clip.storage_provider !== 'local' && clip.storage_key) {
                 require('./vod/vod-storage').deleteVodObjects(clip).catch((e) => console.warn(`[AccountData] clip ${clip.id} remote cleanup:`, e.message));

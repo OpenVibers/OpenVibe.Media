@@ -585,6 +585,8 @@ router.put('/:id', tenantAuth({ verb: 'write' }), async (req, res) => {
         }
         // Made private: its thumbnail and previews get new names and the old addresses leave Cloudflare's cache.
         if (visibility !== undefined && (vod.visibility || (vod.is_public ? 'public' : 'private')) !== 'private') await require('../thumbnails/private-pictures').rename('vod', vod.id).catch((err) => console.warn('[VOD] pictures not renamed:', err.message));
+        // Search has its new words, or its tombstone, now (search-documents.js), not at the next 10-minute sync.
+        if (visibility !== undefined || title !== undefined || description !== undefined) await require('../public/search-documents').syncNow('vod', vod.id);
         // Made public (or already public): its watch page and the sitemap are indexable now.
         if (visibility !== undefined) await require('../indexnow-notify').pingWatch('vod', await db.getVodById(vod.id));
         res.json(require('../views/real').privateAnswer(res, { vod: await vodPublic(await db.getVodById(vod.id, req.appId), { readiness: true, counts: true, realFor: require('../views/real').tenantRealFor(req) }) }));
@@ -682,6 +684,10 @@ router.delete('/:id', tenantAuth({ verb: 'delete' }), async (req, res) => {
             if (done.changed) return res.status(409).json({ error: 'A clip was cut from this VOD just now: look again before deleting', code: 'media.delete.related_changed' });
             stopIngest();
             const bytes = _removeVodBytes(vod);
+            // Out of Search now: the VOD and each clip deleted with it.
+            const search = require('../public/search-documents');
+            await search.syncNow('vod', vod.id);
+            await search.syncNow('clip', done.related.clips.filter((c) => c.result === 'deleted').map((c) => c.id));
             const deletion = await deletionOutcome(bytes.stored, bytes.master);
             const left = done.notDone ? `; ${done.notDone} chosen item${done.notDone === 1 ? '' : 's'} kept (see related)` : '';
             return res.json({ message: `${deletionMessage(deletion)}${left}`, deletion, related: done.related });
@@ -692,6 +698,7 @@ router.delete('/:id', tenantAuth({ verb: 'delete' }), async (req, res) => {
         stopIngest();
         const { stored, master } = _removeVodBytes(vod);
         await db.run('DELETE FROM vods WHERE id = ?', [vod.id]);   // its object is marked deleted by the row-delete trigger, same statement
+        await require('../public/search-documents').syncNow('vod', vod.id);   // out of Search now
         const deletion = await deletionOutcome(stored, master);
         res.json({ message: deletionMessage(deletion), deletion });
     } catch (err) {
