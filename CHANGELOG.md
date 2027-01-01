@@ -9,8 +9,13 @@
   `recordings.syncPart`) now lowers each clip whose `vod_id` is that VOD, or another part of its recording, to the VOD's
   visibility: the row, its object (`media.object.visibility_changed`) and its share row, then new picture names for one
   made private (`server/vod/vod-clip-caps.js`). It never raises: made public again, the clips stay as they are. A
-  lowering that fails answers 500 and changes no clip, so the app's retry of the same change lowers them. Clips of VODs
-  made private before this release are left as they are.
+  lowering that fails answers 500 and changes no clip, so the app's retry of the same change lowers them. On the share
+  sheet the VOD's own clips are lowered in the sheet's transaction, so a failure there fails the save and saving again
+  lowers them (the same audience saved again after a logged failure changed nothing). A part that joins a private
+  recording (`setParts`, the boot sweep in `recording-part-caps.js`) takes its own clips along too. A clip made while its
+  VOD is made private is capped under the VOD's lock and registered with its share row in the same transaction
+  (`clips-routes.js`), so it is never born public nor registered public under a private VOD. Clips of VODs made private
+  before this release are left as they are.
 
 - **Live's stream cards can tell a black recording too (2026-12-31).** `GET /vods/latest-thumbs` now carries
   `picture_dark` beside `audio_only` for each stream's newest public recording, said exactly as the VOD answer says it:

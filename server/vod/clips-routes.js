@@ -32,10 +32,36 @@ router.use(tenantCors);
 
 /** The sharing handle the app mounted (server/sharing.js), or null in a bare test app. */
 const sharingOf = (req) => (req.app && req.app.locals ? req.app.locals.sharing : null);
-/** Register a fresh clip with the sharing system at its visibility's audience. */
+/**
+ * Register a fresh clip with the sharing system at its visibility's audience. In its own savepoint: inside the create's
+ * transaction (_createCapped) a share row that fails is left out, as before, and the clip is still made.
+ */
 async function registerClip(req, id, visibility) {
     const sharing = sharingOf(req);
-    if (sharing) await sharing.register('clip', id, visibility).catch((err) => console.warn('[Clips] share row not registered:', err.message));
+    if (sharing) await db.getDb().tx(async () => await sharing.register('clip', id, visibility)).catch((err) => console.warn('[Clips] share row not registered:', err.message));
+}
+
+/**
+ * Insert a clip never more visible than its VOD (and, given `recordingId`, its recording) is now, and register its
+ * share row, in one transaction: the recording and the VOD are locked, in the order recordings.syncPart takes them, and
+ * read again right before the insert. A VOD made private while the clip was being prepared (a slow source, a probe)
+ * caps it here; one made private after sees the clip and its share row together once this commits (vod-clip-caps.js
+ * locks the VOD first), so a share row is never registered at an audience the VOD has taken back. A VOD gone meanwhile
+ * counts as private. → { result, visibility }.
+ */
+async function _createCapped(req, fields, { vodId = null, recordingId = null } = {}) {
+    return await db.getDb().tx(async () => {
+        let visibility = fields.visibility;
+        if (recordingId) await db.get('SELECT object_id FROM media_recordings WHERE object_id = ? FOR UPDATE', [recordingId]);
+        if (vodId) {
+            const vod = await db.get('SELECT visibility, is_public FROM vods WHERE id = ? AND app_id = ? FOR UPDATE', [vodId, fields.app_id]);
+            visibility = capVisibility(visibility, vod ? _sourceVisibility(vod) : 'private');
+        }
+        if (recordingId) visibility = capVisibility(visibility, await require('./recordings').visibilityOf(recordingId));
+        const result = await db.createClip({ ...fields, visibility, is_public: visibility === 'public' ? 1 : 0 });
+        await registerClip(req, result.lastInsertRowid, visibility);
+        return { result, visibility };
+    });
 }
 
 // ── Direct clip upload (browser MediaRecorder blob → multipart `video`) ──
@@ -303,7 +329,7 @@ router.post('/', tenantAuth({ verb: 'write', allowUser: true }), clipUpload.sing
         // one of its users is a person's clip whatever it claims. The flag and the description used
         // to be dropped here, so every auto-clip was stored as if a person had made it.
         const byApp = req.authType === 'app';
-        const result = await db.createClip({
+        const { result } = await _createCapped(req, {
             app_id: req.appId,
             vod_id: vodId,
             stream_id: vod.stream_id || (body.stream_id != null ? parseInt(body.stream_id, 10) || null : null),
@@ -320,10 +346,9 @@ router.post('/', tenantAuth({ verb: 'write', allowUser: true }), clipUpload.sing
             visibility,
             status: 'processing',
             audio_only: !!vod.audio_only,
-        });   // the row and its object (uploading) in one transaction
+        }, { vodId });   // the row, its object (uploading) and its share row in one transaction, capped under the VOD's lock
         const clipId = result.lastInsertRowid;
         const appId = req.appId;
-        await registerClip(req, clipId, visibility);
         if (win) {
             await clipJobs.makeVirtual(clipId, win);
             return res.status(201).json(require('../views/real').privateAnswer(res, { ...await clipPublic(await db.getClipById(clipId, appId), { readiness: true, realFor: require('../views/real').tenantRealFor(req) }) }));
@@ -390,7 +415,7 @@ async function _createRecordingClip(req, res, vod, startTime, endTime, body) {
         return res.status(200).json({ id: duplicate.id, status: duplicate.status, deduplicated: true, ...(job && { job_id: job.id }) });
     }
     const last = rows[rows.length - 1];
-    const result = await db.createClip({
+    const { result } = await _createCapped(req, {
         app_id: req.appId, vod_id: first.id, recording_object_id: rec.id,
         stream_id: first.stream_id || (body.stream_id != null ? parseInt(body.stream_id, 10) || null : null),
         user_id: userId, channel_user_id: body.channel_user_id != null ? body.channel_user_id : (first.user_id ?? null),
@@ -399,9 +424,8 @@ async function _createRecordingClip(req, res, vod, startTime, endTime, body) {
         auto_generated: byApp && flag(body.auto_generated) === 1,
         file_path: '', start_time: startTime, end_time: endTime, duration_seconds: endTime - startTime,
         is_public: visibility === 'public' ? 1 : 0, visibility, status: 'processing', audio_only: !!first.audio_only,
-    });
+    }, { vodId: first.id, recordingId: rec.id });
     const clipId = result.lastInsertRowid;
-    await registerClip(req, clipId, visibility);
     if (recover) {
         let job;
         try { job = await _queueRecovery(req, clipId, recover, userId ?? null); } catch (err) { await _dropJobless(clipId); throw err; }
@@ -551,7 +575,7 @@ async function _createUploadedClip(req, res) {
             }
             visibility = capVisibility(visibility, _sourceVisibility(vod));
         }
-        const result = await db.createClip({
+        const { result } = await _createCapped(req, {
             app_id: req.appId,
             vod_id: vodId,
             stream_id: body.stream_id != null ? parseInt(body.stream_id, 10) || null : null,
@@ -566,9 +590,8 @@ async function _createUploadedClip(req, res) {
             visibility,
             status: 'ready',
             audio_only: audioOnly,
-        });   // the row and its object (ready, local copy present) in one transaction
+        }, { vodId });   // the row, its object (ready, local copy present) and its share row, capped under the VOD's lock
         const clipId = result.lastInsertRowid;
-        await registerClip(req, clipId, visibility);
 
         require('../thumbnails/thumbnail-service').generateClipThumbnail(clipId, clipPath)
             .then(() => require('../jobs/preview').queuePreview(req.appId, 'clip', clipId))

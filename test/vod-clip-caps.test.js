@@ -129,6 +129,71 @@ const express = require('express');
     await expect(pub, 'public', 'a late call for an older choice');
     console.log('✅ two changes at once both answer; a late call never puts back an older choice');
 
+    // ── A clip being made while its VOD is made private: the clip is born private, with its share row ──
+    // The cut path reads the VOD, then resolves a source (a presigned B2/R2 address, a slow upstream) before it writes
+    // the row. The VOD is made private in between: the insert reads it again under its lock and caps the clip.
+    {
+        const racy = await vodAt('public');
+        const realSource = vodStorage.resolveMediaSource;
+        let reached, release;
+        const atSource = new Promise((r) => { reached = r; });
+        const gate = new Promise((r) => { release = r; });
+        vodStorage.resolveMediaSource = async () => { reached(); await gate; return { kind: 'url', value: 'https://b2.test/x.mp4' }; };
+        const creating = call('POST', '/clips', { vod_id: racy, start_s: 0, end_s: 5, visibility: 'public' });
+        await atSource;
+        assert.strictEqual((await call('PUT', `/vods/${racy}`, { visibility: 'private' })).status, 200);
+        release();
+        const made = await creating;
+        vodStorage.resolveMediaSource = realSource;
+        assert.strictEqual(made.status, 202, JSON.stringify(made.body));
+        await expect(made.body.id, 'private', 'a clip cut while its VOD was made private');
+    }
+    console.log('✅ a clip cut while its VOD is made private is private');
+
+    // The share row is written with the clip, under the VOD's lock: a VOD made private as soon as the database lets it
+    // (at once when nothing holds the VOD, right after the clip commits when its create does) leaves no share row at
+    // an audience the VOD took back. Before, the row was lowered and then registered public, and /c/<id> played.
+    {
+        const racy = await vodAt('public');
+        const realRegister = sharing.register;
+        let privating = null;
+        app.locals.sharing = {
+            ...sharing,
+            register: async (...a) => {
+                if (!privating) {
+                    privating = call('PUT', `/vods/${racy}`, { visibility: 'private' });
+                    if (!db.getDb().inTransaction()) await privating;
+                }
+                return await realRegister(...a);
+            },
+        };
+        const f = new FormData();
+        f.append('vod_id', String(racy)); f.append('visibility', 'public'); f.append('user_id', '9');
+        f.append('video', new Blob([Buffer.alloc(4000, 7)], { type: 'video/webm' }), 'clip.webm');
+        const made = await call('POST', '/clips', f);
+        assert.ok(privating, 'the share row was registered');
+        assert.strictEqual((await privating).status, 200);
+        app.locals.sharing = sharing;
+        assert.strictEqual(made.status, 201, JSON.stringify(made.body));
+        await expect(made.body.id, 'private', 'an uploaded clip whose VOD was made private while it was registered');
+    }
+    console.log('✅ a clip registered while its VOD is made private keeps no public share row');
+
+    // A share row that cannot be registered still leaves the clip made, as before (the create's own transaction).
+    {
+        const v = await vodAt('public');
+        app.locals.sharing = { ...sharing, register: async () => { throw new Error('shares down'); } };
+        const f = new FormData();
+        f.append('vod_id', String(v)); f.append('visibility', 'public'); f.append('user_id', '9');
+        f.append('video', new Blob([Buffer.alloc(4000, 7)], { type: 'video/webm' }), 'clip.webm');
+        const made = await call('POST', '/clips', f);
+        app.locals.sharing = sharing;
+        assert.strictEqual(made.status, 201, JSON.stringify(made.body));
+        assert.strictEqual((await db.getClipById(made.body.id, 'live')).visibility, 'public');
+        assert.ok(!await db.get("SELECT 1 AS one FROM shares WHERE kind = 'clip' AND resource_id = ?", [String(made.body.id)]), 'no share row, and no clip lost');
+    }
+    console.log('✅ a share row that fails leaves the clip made');
+
     server.close();
     fs.rmSync(tmp, { recursive: true, force: true });
     console.log('✅ All VOD clip cap tests passed');

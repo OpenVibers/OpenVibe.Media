@@ -128,7 +128,19 @@ function createSharing({ db = dbModule.getDb(), config = require('./config'), ev
             await tx.exec(`UPDATE ${table} SET visibility = $1, is_public = $2 WHERE id = $3`, [visibility, visibility === 'public' ? 1 : 0, row.id]);
         }
         const changed = row.visibility !== visibility;
+        // A VOD's own clips are never more visible than it (vod-clip-caps.js), lowered in this transaction: a lowering
+        // that fails fails the save, and the owner's next save of the same audience runs it again. After commit (below)
+        // a failure was only logged, and the same audience saved again is no change, so its clips stayed public.
+        let hiddenClips = [];
+        if (ref.kind === 'vod') {
+            const lowered = await require('./vod/vod-clip-caps').capInTx(row.id, { syncAudience });
+            if (lowered.length) await events.recordObjectChanges();
+            hiddenClips = lowered.filter((c) => c.to === 'private').map((c) => c.id);
+        }
         tx.afterCommit(async () => {
+            for (const id of hiddenClips) {
+                try { await require('./thumbnails/private-pictures').rename('clip', id); } catch (err) { log.warn('[Sharing] clip pictures not renamed:', err.message); }
+            }
             // A part of a recording (docs/recordings.md): the whole video follows, its recording object and every
             // other part with its share row, as PUT /vods/:id does. On every save, so a part left behind is caught up.
             if (ref.kind === 'vod') {
