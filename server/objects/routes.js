@@ -1544,6 +1544,7 @@ module.exports.contentHandlers = [...[contentAuth, tenantCors, limits('media.obj
 // minute is 50 MB/s) and its session already bounds them; this stops only a runaway loop.
 module.exports.partHandlers = [...[mpWrite, tenantCors, limits('media.object.part', { minute: 600, hour: 20000 }), putPart].map(wrapHandler), failed];
 module.exports.publicRouter = publicRouter;
+module.exports.storageBusy = storageBusy;      // the same "try again" answer on the v1 VOD/clip route
 module.exports.sendSegmentRow = sendSegmentRow; // socket-free verification of durable ranged fallback
 module.exports.INLINE = INLINE;
 module.exports.isSvg = isSvg;

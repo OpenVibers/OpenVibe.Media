@@ -387,8 +387,10 @@ async function serveMediaRecord(kind, record, req, res) {
     }
 
     // Offloaded (B2/R2) — redirect to a presigned object-store URL. Range
-    // requests are handled natively by the object store.
-    if (!filePath && vodStorage.isRemote(record)) {
+    // requests are handled natively by the object store. A row restored to local disk keeps its B2 canonical copy
+    // (vod-storage moveToHot): when the disk copy is gone, its object's locations are asked too (placement/router.js
+    // reads them through object_id), so a retained cloud copy is served or "try again", not a missing recording.
+    if (!filePath && (vodStorage.isRemote(record) || record.object_id)) {
         const router = require('../placement/router');
         // The shield could not fetch this read (nginx handed it back): another copy, and no shield for this one.
         const shieldFailed = require('../placement/shield').failedOf(req);
@@ -427,6 +429,9 @@ async function serveMediaRecord(kind, record, req, res) {
         }
         if (plan?.kind === 'file') filePath = plan.path;
         if (plan?.kind === 'resting') return require('../placement/b2-reads').sendResting(res);
+        // A cloud copy is stored but could not be served just now: 503 + Retry-After, so a site's proxy or a player
+        // tries again instead of showing a missing recording. Reached only after the privacy checks above.
+        if (!filePath && plan?.kind === 'unavailable') return require('../objects/routes').storageBusy(res, plan, 'Media file unavailable');
     }
 
     if (!filePath) return res.status(404).json({ error: 'Media file unavailable' });
