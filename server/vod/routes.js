@@ -234,13 +234,12 @@ router.post('/:id/ingest/rtp/stop', tenantAuth({ verb: 'write' }), async (req, r
 /**
  * Why a chunk with no open session may not be written, or null. A finalize of it is running, or the recording is
  * finished: appending would change a published file and its length. A recording that waits for its finalize retry
- * (jobs/vod-finalize.js needsFinalize) still takes a late chunk; that retry waits for it. `row` undefined: finalize
- * only; null: the row is gone.
+ * (jobs/vod-finalize.js needsFinalize) still takes a late chunk; that retry waits for it. No `row`: finalize
+ * only (the caller answers a row that is gone as a missing VOD).
  */
 function _chunkRefusal(vodId, row) {
     if (require('./finalize').isFinalizing(vodId)) return 'VOD is being finalized';
-    if (row === undefined) return null;
-    if (!row) return 'VOD not found';
+    if (!row) return null;
     if (row.file_path && !row.is_recording && !require('../jobs/vod-finalize').needsFinalize(row)) return 'VOD is already finished';
     return null;
 }
@@ -256,10 +255,17 @@ router.post('/:id/chunks', tenantAuth({ verb: 'write', allowUser: true }), chunk
         if (!rec) {
             // No session here: a new recording, a resume after a restart, or a retried chunk that came after Stop.
             // Read the row again after checking for a finalize, so a finalize that ended meanwhile is seen.
+            // A finalize that began during the read (and may have ended) wrote after it: what the read says is stale.
             const busy = _chunkRefusal(vod.id);
-            const now = busy ? null : await db.getVodById(vod.id, req.appId);
+            const watch = require('./finalize').watchFinalize(vod.id);
+            let now = null;
+            try { if (!busy) now = await db.getVodById(vod.id, req.appId); } finally { watch.stop(); }
             rec = activeChunkUploads.get(vod.id);
-            const why = busy || (!rec && _chunkRefusal(vod.id, now));
+            const why = busy || (!rec && (watch.ran ? 'VOD is being finalized' : _chunkRefusal(vod.id, now)));
+            if (!why && !rec && !now) {
+                tools.cleanupTempFile(req.file.path);
+                return res.status(404).json({ error: 'VOD not found' });
+            }
             if (why) {
                 tools.cleanupTempFile(req.file.path);
                 return res.status(409).json({ error: why, code: 'media.vod.not_recording' });

@@ -36,6 +36,24 @@ function isFinalizing(vodId) {
     return _finalizing.has(Number(vodId));
 }
 
+// Callers waiting on a read of a VOD that must know whether a finalize of it began meanwhile (vodId → Set of marks).
+const _watchers = new Map();
+
+/**
+ * Watch for a finalize of the VOD that begins from now on: `ran` turns true when one starts, even if it has ended by the
+ * time the caller looks. `stop()` when done. (A row read before the finalize wrote it still says recording.)
+ */
+function watchFinalize(vodId) {
+    vodId = Number(vodId);
+    const mark = { ran: false, stop: () => {
+        const set = _watchers.get(vodId);
+        if (set && set.delete(mark) && !set.size) _watchers.delete(vodId);
+    } };
+    if (!_watchers.has(vodId)) _watchers.set(vodId, new Set());
+    _watchers.get(vodId).add(mark);
+    return mark;
+}
+
 // Public shape of a vod row for API responses + events. { readiness: true } (API responses) adds the
 // object's readiness levels (server/objects/readiness.js); event payloads leave them out.
 // `hls` selects the playlist fields: undefined = discover
@@ -229,6 +247,7 @@ async function finalizeVod(vodId, opts = {}) {
     // Reserve before any await so an in-process parallel legacy finalize
     // cannot pass the same ownership check and enter remux with us.
     _finalizing.add(vodId);
+    for (const mark of _watchers.get(vodId) || []) mark.ran = true;
     try {
         // Canonical live parts can be unknown in this process after a restart.
         // Legacy finalization must not stop, remux or publish an owned source.
@@ -546,4 +565,4 @@ async function _doFinalize(vodId, opts) {
     return ready;
 }
 
-module.exports = { finalizeVod, isFinalizing, vodPublic, rebuildWebmFromMaster, _absUrl, FINALIZE_ISSUES };
+module.exports = { finalizeVod, isFinalizing, watchFinalize, vodPublic, rebuildWebmFromMaster, _absUrl, FINALIZE_ISSUES };

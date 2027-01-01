@@ -5,7 +5,10 @@
 // duration_seconds with the wall-clock time since the row was made. It is refused now when:
 //   1. the VOD is ready (same segment, a new segment, and one whose file is in B2, which made a new file and set
 //      is_recording = 1 again);
-//   2. a finalize of it is running (a chunk and Stop at once).
+//   2. a finalize of it is running (a chunk and Stop at once);
+//   4. a finalize began while the route read the row, and ended before the read answered: the row it read still said
+//      recording, and the chunk was appended to the published file.
+// 5. A VOD deleted while the route read it answers 404, as a missing VOD does everywhere else (it was a 409).
 // Still allowed: a resume after a restart (the row is recording), and a late chunk to a recording that waits for its
 // finalize retry (test/vod-finalize-merge-keep.test.js, case 3).
 const assert = require('assert');
@@ -32,10 +35,14 @@ const express = require('express');
     await db.upsertApp({ app_id: 'live', api_key: 'live-key-chunk-after-finish' });
     decodeCheck.scan = async () => ({ ok: true });
     thumbService.generateVodThumbnail = async () => null;
+    // The measured length. finalize refuses one longer than 1.5 × the wall clock + 30 s once a second has passed
+    // (media-tools chooseDuration), so a length over 30 s makes a slow run needs_review.
+    const LEN = 20;
     tools.remuxForLiveSeeking = async () => null;
     let probeGate = null;   // a promise the measurement waits for (holds a finalize open)
-    tools.remuxForSeekingDetailed = async () => ({ ok: true, seconds: 60, error: null });
-    tools.probeDuration = async () => { if (probeGate) await probeGate; return { ok: true, seconds: 60, format: {}, streams: [], error: null }; };
+    let probed = null;      // called when a measurement starts
+    tools.remuxForSeekingDetailed = async () => ({ ok: true, seconds: LEN, error: null });
+    tools.probeDuration = async () => { if (probed) probed(); if (probeGate) await probeGate; return { ok: true, seconds: LEN, format: {}, streams: [], error: null }; };
 
     const app = express();
     app.use(express.json());
@@ -71,7 +78,7 @@ const express = require('express');
         let r = await call('POST', `/api/v1/live/vods/${id}/complete`);
         assert.strictEqual(r.status, 200, JSON.stringify(r.body));
         const ready = await vod(id);
-        assert.deepStrictEqual([ready.is_recording, ready.health_status, ready.duration_seconds], [0, 'ok', 60]);
+        assert.deepStrictEqual([ready.is_recording, ready.health_status, ready.duration_seconds], [0, 'ok', LEN]);
         const bytes = fs.readFileSync(ready.file_path);
 
         const t0 = realNow();
@@ -84,7 +91,7 @@ const express = require('express');
         let after = await vod(id);
         assert.ok(fs.readFileSync(ready.file_path).equals(bytes), 'the published file is unchanged');
         assert.deepStrictEqual([after.is_recording, after.duration_seconds, Number(after.file_size), after.file_path],
-            [0, 60, Number(ready.file_size), ready.file_path], 'the row is unchanged');
+            [0, LEN, Number(ready.file_size), ready.file_path], 'the row is unchanged');
         assert.strictEqual(tools.getPendingSegmentFiles(ready.file_path).length, 0, 'no segment file was made');
         assert.ok(!routes.activeChunkUploads.has(Number(id)), 'no chunk session was opened');
         assert.ok(!fs.readdirSync(process.env.VOD_PATH).some((f) => f.startsWith('chunk-')), 'the refused chunks were removed');
@@ -95,7 +102,7 @@ const express = require('express');
         r = await call('POST', `/api/v1/live/vods/${id}/chunks`, chunk(1, 7));
         assert.strictEqual(r.status, 409, `a chunk to a ready VOD in B2 is refused (${r.status} ${JSON.stringify(r.body)})`);
         after = await vod(id);
-        assert.deepStrictEqual([after.is_recording, after.file_path, after.duration_seconds], [0, ready.file_path, 60]);
+        assert.deepStrictEqual([after.is_recording, after.file_path, after.duration_seconds], [0, ready.file_path, LEN]);
         assert.ok(!fs.existsSync(ready.file_path), 'no new file was made');
         console.log('✅ a chunk after the recording is ready: refused, the file and its length unchanged');
 
@@ -104,8 +111,10 @@ const express = require('express');
         const file2 = (await vod(id2)).file_path;
         let release;
         probeGate = new Promise((res) => { release = res; });
+        const measuring = new Promise((res) => { probed = res; });
         const completing = call('POST', `/api/v1/live/vods/${id2}/complete`);
-        for (let i = 0; i < 200 && !require('../server/vod/finalize').isFinalizing(id2); i++) await new Promise((res) => setTimeout(res, 10));
+        await measuring;
+        probed = null;
         assert.ok(require('../server/vod/finalize').isFinalizing(id2), 'the finalize is running');
         const size2 = fs.statSync(file2).size;
         r = await call('POST', `/api/v1/live/vods/${id2}/chunks`, chunk(1, 6));
@@ -115,7 +124,7 @@ const express = require('express');
         probeGate = null;
         r = await completing;
         assert.strictEqual(r.status, 200, JSON.stringify(r.body));
-        assert.deepStrictEqual([(await vod(id2)).health_status, (await vod(id2)).duration_seconds], ['ok', 60]);
+        assert.deepStrictEqual([(await vod(id2)).health_status, (await vod(id2)).duration_seconds], ['ok', LEN]);
         console.log('✅ a chunk while the finalize runs: refused, the recording is measured as it was');
 
         // ── 3. Still allowed: a resume after a restart (no session in this process, the row is recording) ──
@@ -127,6 +136,58 @@ const express = require('express');
         assert.strictEqual(r.body.status, 'appended');
         assert.strictEqual(fs.statSync((await vod(id3)).file_path).size, size3 + 1000);
         console.log('✅ a recording resumed after a restart still takes its chunks');
+
+        // The route's own read of the row, held: `hold(n)` stops the n-th db.getVodById from now on after it has read
+        // the row, until `go()`. What it read is the row as it was then (a slow database answer).
+        const realGet = db.getVodById;
+        const hold = (n) => {
+            let calls = 0, go, read;
+            const gate = new Promise((res) => { go = res; });
+            const readDone = new Promise((res) => { read = res; });
+            db.getVodById = async (...a) => {
+                const row = await realGet.apply(db, a);
+                if (++calls === n) { db.getVodById = realGet; read(); await gate; }
+                return row;
+            };
+            return { readDone, go };
+        };
+
+        // ── 4. A finalize that starts and ends while the route reads the row: the row it read says recording ──
+        const id4 = await record('Finalized while read');
+        routes.activeChunkUploads.delete(Number(id4));   // a restart: no session in this process
+        const h4 = hold(2);                              // 1: the write check, 2: the route's read after the finalize check
+        const late = call('POST', `/api/v1/live/vods/${id4}/chunks`, chunk(1, 4, 1000));
+        await h4.readDone;
+        r = await call('POST', `/api/v1/live/vods/${id4}/complete`);
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+        const done4 = await vod(id4);
+        assert.deepStrictEqual([done4.is_recording, done4.health_status, done4.duration_seconds], [0, 'ok', LEN]);
+        const bytes4 = fs.readFileSync(done4.file_path);
+        h4.go();
+        r = await late;
+        assert.strictEqual(r.status, 409, `a chunk whose read saw the row before a finalize ended is refused (${r.status} ${JSON.stringify(r.body)})`);
+        assert.strictEqual(r.body.code, 'media.vod.not_recording');
+        after = await vod(id4);
+        assert.ok(fs.readFileSync(done4.file_path).equals(bytes4), 'the published file is unchanged');
+        assert.deepStrictEqual([after.is_recording, after.duration_seconds], [0, LEN], 'the length is unchanged');
+        assert.ok(!routes.activeChunkUploads.has(Number(id4)), 'no chunk session was opened on the finished recording');
+        assert.ok(!fs.readdirSync(process.env.VOD_PATH).some((f) => f.startsWith('chunk-')), 'the refused chunk was removed');
+        console.log('✅ a finalize that ran while the chunk was checked: refused, the file and its length unchanged');
+
+        // ── 5. The VOD deleted while the route reads it: answered as a missing VOD (404), as every other route does ──
+        const id5 = await record('Deleted while read');
+        routes.activeChunkUploads.delete(Number(id5));
+        const h5 = hold(1);                              // after the write check found it, before the route's read
+        const gone = call('POST', `/api/v1/live/vods/${id5}/chunks`, chunk(1, 3, 1000));
+        await h5.readDone;
+        await db.run('DELETE FROM vods WHERE id = ?', [id5]);
+        h5.go();
+        r = await gone;
+        assert.strictEqual(r.status, 404, `a chunk to a VOD deleted meanwhile is 404 (${r.status} ${JSON.stringify(r.body)})`);
+        assert.deepStrictEqual(r.body, { error: 'VOD not found' });
+        assert.ok(!routes.activeChunkUploads.has(Number(id5)));
+        assert.ok(!fs.readdirSync(process.env.VOD_PATH).some((f) => f.startsWith('chunk-')), 'the chunk was removed');
+        console.log('✅ a VOD deleted while the chunk was checked: 404, nothing written');
     } finally {
         Date.now = realNow;
         server.close();
