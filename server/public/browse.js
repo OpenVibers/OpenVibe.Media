@@ -100,8 +100,11 @@ function thumbCard(name, mtimeMs) {
 
 // ── Data per tab ─────────────────────────────────────────────
 // A recording's later parts (docs/recordings.md) are not videos of their own here: its first part stands for it.
-const V_WHERE = "is_public = 1 AND COALESCE(is_recording,0) = 0 AND COALESCE(clips_only,0) = 0 AND NOT EXISTS (SELECT 1 FROM media_recording_parts rp WHERE rp.vod_id = vods.id AND rp.seq > 1)";
-const C_WHERE = "COALESCE(is_public,1) = 1";
+// A developer project's sandbox tenant is never public (ADR-014): its recordings and clips are not listed, whatever their
+// column says, as /v and /c answer them like a missing id.
+const NOT_SANDBOX = (table) => `NOT EXISTS (SELECT 1 FROM apps sandbox_app WHERE sandbox_app.app_id = ${table}.app_id AND sandbox_app.env = 'sandbox')`;
+const V_WHERE = `is_public = 1 AND COALESCE(is_recording,0) = 0 AND COALESCE(clips_only,0) = 0 AND NOT EXISTS (SELECT 1 FROM media_recording_parts rp WHERE rp.vod_id = vods.id AND rp.seq > 1) AND ${NOT_SANDBOX('vods')}`;
+const C_WHERE = `COALESCE(is_public,1) = 1 AND ${NOT_SANDBOX('clips')}`;
 // Developer-project tenants' files (ADR-014) are theirs to share; the gallery lists first-party files only.
 const F_WHERE = "app_id NOT IN (SELECT app_id FROM apps WHERE project_id IS NOT NULL)";
 
@@ -109,8 +112,8 @@ const F_WHERE = "app_id NOT IN (SELECT app_id FROM apps WHERE project_id IS NOT 
 // is what /t/<name> serves, so listing a private or unlisted recording's thumbnail would publish a frame
 // of it (and its id) to anyone reading the index.
 const THUMB_PUBLIC = {
-    vod: "is_public = 1 AND COALESCE(visibility, 'public') = 'public' AND COALESCE(clips_only, 0) = 0",
-    clip: "COALESCE(is_public, 1) = 1 AND COALESCE(visibility, 'public') = 'public'",
+    vod: `is_public = 1 AND COALESCE(visibility, 'public') = 'public' AND COALESCE(clips_only, 0) = 0 AND ${NOT_SANDBOX('vods')}`,
+    clip: `COALESCE(is_public, 1) = 1 AND COALESCE(visibility, 'public') = 'public' AND ${NOT_SANDBOX('clips')}`,
 };
 // Only the revision a committed row names: a file whose cover write rolled back (or a superseded one not yet removed)
 // lies in the directory under the item's prefix, but no row names it.

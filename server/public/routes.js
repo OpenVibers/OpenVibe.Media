@@ -799,7 +799,7 @@ async function transcriptTraining(out) {
 /**
  * The recordings among `ids` whose words may go out now. The dev-data answers are kept 30 s, so the audience is read
  * here, after the kept answer and right before it is sent: a recording made private, turned into a clips-only source
- * or shared with Specific people since then is not in the set. `allowed` names the share audiences that may read
+ * or shared with Specific people since then is not in the set, and neither is a developer project's sandbox recording. `allowed` names the share audiences that may read
  * (the share row wins over the column, as on the watch page; a column-private row stays closed). The share rows are
  * read first and the vods row last, so a revoke on the row that lands while the share store answers is still seen.
  * A lookup that fails throws: the caller answers 503, never the kept words. → Set of ids.
@@ -809,11 +809,14 @@ async function transcriptReadableIds(req, ids, allowed) {
     if (!list.length) return new Set();
     const sharing = req.app && req.app.locals ? req.app.locals.sharing : null;
     const audiences = sharing ? await sharing.audiencesOf('vod', list) : null;
-    const rows = await db.all(`SELECT id, visibility, is_public, clips_only FROM vods WHERE id IN (${list.map(() => '?').join(',')})`, list);
+    const rows = await db.all(`SELECT id, app_id, visibility, is_public, clips_only FROM vods WHERE id IN (${list.map(() => '?').join(',')})`, list);
     const open = new Set();
     for (const row of rows) {
         const column = recordVisibility(row);
         if (row.clips_only || column === 'private') continue;
+        // A developer project's sandbox recording is never public (ADR-014), whatever its column or share row says: its
+        // words look missing here as its bytes do on /v/:id.
+        if (await db.isSandboxTenant(row.app_id)) continue;
         const audience = audiences ? audiences.get(Number(row.id)) : (column === 'unlisted' ? 'link' : 'public');
         if (allowed.includes(audience)) open.add(Number(row.id));
     }
