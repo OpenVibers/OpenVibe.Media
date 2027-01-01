@@ -867,6 +867,9 @@ router.put('/:id', tenantAuth({ verb: 'write' }), async (req, res) => {
             // Made public (or already public): its watch page and the sitemap are indexable now.
             await require('../indexnow-notify').pingWatch('clip', await db.getClipById(clip.id));
         }
+        // Search has its new words, or its tombstone, now (search-documents.js), not at the next 10-minute sync.
+        // A clip the app marks machine-made is never indexed (pages.isAiClip): it leaves at once too.
+        if (visibility !== undefined || title !== undefined || description !== undefined || autoGen !== undefined) await require('../public/search-documents').syncNow('clip', clip.id);
         res.json(require('../views/real').privateAnswer(res, { clip: await clipPublic(await db.getClipById(clip.id, req.appId), { readiness: true, counts: true, realFor: require('../views/real').tenantRealFor(req) }) }));
     } catch (err) {
         res.status(500).json({ error: 'Failed to update clip' });
@@ -910,6 +913,7 @@ router.delete('/:id', tenantAuth({ verb: 'delete' }), async (req, res) => {
 
         await removeClipBytes(clip);
         await db.run('DELETE FROM clips WHERE id = ?', [clip.id]);   // its object is marked deleted by the row-delete trigger, same statement
+        await require('../public/search-documents').syncNow('clip', clip.id);   // out of Search now
         res.json({ message: 'Clip deleted' });
     } catch (err) {
         res.status(500).json({ error: 'Failed to delete clip' });

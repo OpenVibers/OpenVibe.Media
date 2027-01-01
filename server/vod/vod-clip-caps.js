@@ -11,8 +11,8 @@
  * their owners can open them again on purpose.
  *
  * Inside the caller's transaction: the VOD's row is locked first and read again, so two changes at once are applied one
- * after the other and a late call never lowers a clip under a choice the VOD no longer has. Returns the lowered clips
- * as [{ id, from, to }].
+ * after the other and a late call never lowers a clip under a choice the VOD no longer has. The lowered clips are in
+ * line in Search once that commits (search-documents.syncNow). Returns the lowered clips as [{ id, from, to }].
  */
 const db = require('../db/database');
 const { SHOWN } = require('./recording-clip-caps');
@@ -33,6 +33,12 @@ async function capInTx(vodId, { syncAudience = null } = {}) {
         await db.setClipVisibility(clip.id, to);   // the row and its object
         if (syncAudience) await syncAudience('clip', clip.id, to);
         lowered.push({ id: clip.id, from, to });
+    }
+    // The lowered clips are in line in Search once this commits (search-documents.js), as the clips a recording lowers
+    // (recordings.syncPart): a clip made private or unlisted leaves it then, not at the next 10-minute sync.
+    if (lowered.length) {
+        const ids = lowered.map((c) => c.id);
+        db.getDb().afterCommit(async () => await require('../public/search-documents').syncNow('clip', ids));
     }
     return lowered;
 }

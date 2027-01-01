@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Search hears about a private, renamed or deleted video or clip at once (2026-12-31).** `PUT` and `DELETE
+  /api/v1/:app/vods/:id` and `/clips/:id` now queue the page's new Search document, or its
+  `media.index_document.deleted` tombstone, before they answer, instead of at the next 10-minute sync. The same holds
+  for the clips a VOD delete takes with it, for the other parts of a recording that follow a change to one part, for
+  the videos admin storage's bulk delete removes, for a deleted account's videos and clips, and for a clip the app
+  marks machine-made (never indexed). The share sheet's own Search sync never ran (it called a missing database helper) and works now too. Two syncs of one
+  page take turns under a lock and decide from the row as it is then, so an older document never follows a tombstone.
+  A Search sync that fails leaves the change done; the next sync catches up.
+
 - **A VOD made private or unlisted takes its clips along (2026-12-31).** Until now only clips cut in recording time
   followed a recording's later change (#960). A clip of a one-part VOD stayed public after its owner made the VOD
   private, through Live's unpublish, its bulk actions, its agent-stream narrowing or the share sheet. Its watch page and
@@ -14,8 +23,9 @@
   lowers them (the same audience saved again after a logged failure changed nothing). A part that joins a private
   recording (`setParts`, the boot sweep in `recording-part-caps.js`) takes its own clips along too. A clip made while its
   VOD is made private is capped under the VOD's lock and registered with its share row in the same transaction
-  (`clips-routes.js`), so it is never born public nor registered public under a private VOD. Clips of VODs made private
-  before this release are left as they are.
+  (`clips-routes.js`), so it is never born public nor registered public under a private VOD. Each clip lowered this way
+  leaves Search as soon as the change commits, as the clips a recording lowers do (`search-documents.syncNow`). Clips
+  of VODs made private before this release are left as they are.
 
 - **Live's stream cards can tell a black recording too (2026-12-31).** `GET /vods/latest-thumbs` now carries
   `picture_dark` beside `audio_only` for each stream's newest public recording, said exactly as the VOD answer says it:

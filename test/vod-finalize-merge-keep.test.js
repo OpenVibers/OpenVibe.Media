@@ -212,7 +212,10 @@ const hasFfmpeg = spawnSync('ffmpeg', ['-version']).status === 0 && spawnSync('f
     }
 
     await db.close();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    // The temporary folder goes best-effort, as in the other tests that remove theirs: on a busy CI runner an entry
+    // landed in vods/ while it was being removed (ENOTEMPTY) and failed this file after every assertion had passed.
+    // Anything left behind is the runner's own /tmp.
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (err) { console.warn(`temporary folder not removed: ${err.code || err.message}`); }
     console.log('\n✅ All finalize merge-keep tests passed');
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });
