@@ -3,6 +3,7 @@
 // confirmCanonical). A B2 canonical copy is checked by HEAD: its size, and its SHA-256 upload receipt (B2's sha256
 // file info) against the object's sha256. Same-size other bytes in B2 must not pass, or the good R2 copy is deleted
 // and only the wrong bytes are left. A copy stored before receipts (no receipt shown or recorded) keeps the size check.
+// The check rests on the canonical row it was made against: a receipt recorded during the check restarts it.
 const assert = require('assert');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -18,14 +19,20 @@ const path = require('path');
     // A small S3 stand-in: B2 answers HEAD with the sha256 file info recorded for the key (x-amz-meta-sha256).
     const buckets = { 'b2-bucket': new Map(), 'r2-bucket': new Map() };
     const b2Receipt = new Map();
+    const b2HeadHook = new Map();                         // key → async fn run before a B2 HEAD of it is answered
     const s3 = http.createServer((req, res) => {
         req.resume();
-        req.on('end', () => {
+        req.on('end', async () => {
             const u = new URL(req.url, 'http://x');
             const [, bucket, ...rest] = decodeURIComponent(u.pathname).split('/');
             const key = rest.join('/');
             const store = buckets[bucket];
             if (!store) { res.writeHead(404); return res.end(); }
+            if (req.method === 'HEAD' && bucket === 'b2-bucket' && b2HeadHook.has(key)) {
+                const hook = b2HeadHook.get(key);
+                b2HeadHook.delete(key);
+                await hook();
+            }
             const obj = store.get(key);
             if (req.method === 'HEAD' || req.method === 'GET') {
                 if (!obj) { res.writeHead(404, { 'Content-Type': 'application/xml' }); return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); }
@@ -75,10 +82,14 @@ const path = require('path');
         buckets['r2-bucket'].set(key, bytes);
         await model.upsertLocation(id, { provider: 'r2', bucket: 'r2-bucket', key, storage_class: 'cache', state: 'present',
             size_bytes: bytes.length, checksum: sum, verified: true });
-        return { id, key };
+        return { id, key, sum };
     };
     const r2Kept = async (o) => buckets['r2-bucket'].has(o.key)
         && !!await db.get("SELECT 1 AS x FROM media_locations WHERE object_id = ? AND provider = 'r2'", [o.id]);
+    const r2Gone = async (o) => !buckets['r2-bucket'].has(o.key)
+        && !await db.get("SELECT 1 AS x FROM media_locations WHERE object_id = ? AND provider = 'r2'", [o.id]);
+    const recordReceipt = (o) => db.run("UPDATE media_locations SET provider_checksum = ? WHERE object_id = ? AND provider = 'b2'", [o.sum, o.id]);
+    const reads = require('../server/placement/b2-reads');
     const flip = (b) => { const c = Buffer.from(b); c[0] ^= 0xff; return c; };         // same size, other bytes
 
     // B2 holds stale bytes of the same size, and its receipt says so: the R2 copy is the last good one and stays.
@@ -99,21 +110,66 @@ const path = require('path');
     const staleNoR2 = await addObject({ b2Bytes: flip, shown: 'own' });
     buckets['r2-bucket'].delete(staleNoR2.key);
     await db.run("DELETE FROM media_locations WHERE object_id = ? AND provider = 'r2'", [staleNoR2.id]);
-    const canon = (await model.listLocations(staleNoR2.id)).find((l) => l.provider === 'b2');
-    const check = await tiering.confirmCanonical(await model.getObject(staleNoR2.id), canon);
-    assert.strictEqual(check.ok, false, 'a promotion would not start from stale B2 bytes');
+    r = await tiering.promote(staleNoR2.id, { reason: 'test' });
+    assert.strictEqual(r.outcome, 'refused', JSON.stringify(r));
+    assert.ok(/SHA-256 receipt does not match/.test(r.error), r.error);
+    assert.ok(await r2Gone(staleNoR2), 'nothing is copied to R2 from stale B2 bytes');
+
+    // receipt-during-check: the demotion reads the rows first, then waits on the B2 read cap, then HEADs. A receipt
+    // recorded during that wait (after the rows were read, before the HEAD) is on record: the HEAD names none, so the
+    // same-size flipped bytes in B2 prove nothing and the good R2 copy and its row stay.
+    const capRefused = reads.capRefused;
+    const duringWait = async (hook, fn) => {
+        reads.capRefused = async () => { await hook(); return false; };
+        try { return await fn(); } finally { reads.capRefused = capRefused; }
+    };
+    const inWait = await addObject({ b2Bytes: flip });
+    r = await duringWait(() => recordReceipt(inWait), () => tiering.demote(inWait.id, { reason: 'test' }));
+    assert.strictEqual(r.outcome, 'refused', JSON.stringify(r));
+    assert.ok(/HEAD names none/.test(r.error), r.error);
+    assert.ok(await r2Kept(inWait), 'a receipt recorded during the wait keeps the R2 copy and its row');
+
+    // The same write while the B2 HEAD is in flight: the row changed under the check, which is made again.
+    const inHead = await addObject({ b2Bytes: flip });
+    b2HeadHook.set(inHead.key, () => recordReceipt(inHead));
+    r = await tiering.demote(inHead.id, { reason: 'test' });
+    assert.strictEqual(r.outcome, 'refused', JSON.stringify(r));
+    assert.ok(/HEAD names none/.test(r.error), r.error);
+    assert.ok(await r2Kept(inHead), 'a receipt recorded during the HEAD keeps the R2 copy and its row');
+
+    // And after the check passed, before the deletion: the row is compared again under its lock, and the check restarts.
+    const afterCheck = await addObject({ b2Bytes: flip });
+    const isHeld = model.isHeld;
+    let heldCalls = 0;
+    model.isHeld = async (id) => {
+        if (id === afterCheck.id && ++heldCalls === 2) await recordReceipt(afterCheck);   // 1: the frame; 2: after the check
+        return await isHeld(id);
+    };
+    try { r = await tiering.demote(afterCheck.id, { reason: 'test' }); } finally { model.isHeld = isHeld; }
+    assert.strictEqual(heldCalls, 2);
+    assert.strictEqual(r.outcome, 'refused', JSON.stringify(r));
+    assert.ok(/HEAD names none/.test(r.error), r.error);
+    assert.ok(await r2Kept(afterCheck), 'a receipt recorded after the check keeps the R2 copy and its row');
+
+    // An unchanged receipt-free original through the same wait is still demoted: the R2 bytes and the row both go.
+    const untouched = await addObject();
+    let waited = 0;
+    r = await duringWait(async () => { waited++; }, () => tiering.demote(untouched.id, { reason: 'test' }));
+    assert.strictEqual(waited, 1);
+    assert.strictEqual(r.outcome, 'done', JSON.stringify(r));
+    assert.ok(await r2Gone(untouched), 'the R2 copy and its row are both removed');
 
     // A B2 copy whose receipt names the object's bytes checks out: the R2 copy is removed as before.
     const good = await addObject({ shown: 'own', recorded: 'object' });
     r = await tiering.demote(good.id, { reason: 'test' });
     assert.strictEqual(r.outcome, 'done', JSON.stringify(r));
-    assert.ok(!await r2Kept(good));
+    assert.ok(await r2Gone(good), 'the R2 copy and its row are both removed');
 
     // A B2 copy stored before receipts (none shown, none recorded) keeps the size check it always had.
     const old = await addObject();
     r = await tiering.demote(old.id, { reason: 'test' });
     assert.strictEqual(r.outcome, 'done', JSON.stringify(r));
-    assert.ok(!await r2Kept(old));
+    assert.ok(await r2Gone(old), 'the R2 copy and its row are both removed');
 
     console.log('object-tiering-b2-receipt: ok');
     s3.close();

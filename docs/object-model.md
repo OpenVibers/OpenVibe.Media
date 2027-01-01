@@ -1097,8 +1097,12 @@ checksum), which makes it the playback source. A copy that does not verify is de
 **Demotion** (`tiering.demote`): refused under a hold; then the gate (`dry_run`); then the canonical copy
 must check out now (hashed again, or HEAD and receipt for B2, as above). A copy that does not (missing,
 changed, same-size other bytes) keeps the R2
-copy, which may be the last good one (`refused`). The R2 object is deleted, a HEAD must confirm it is gone
-(`failed` otherwise, and the location stays), and the location row is removed.
+copy, which may be the last good one (`refused`). The check rests on the canonical row it was made against
+(its key, state and recorded receipt): a row that changed while it was checked (a receipt recorded during the
+B2 read-cap wait or the HEAD) is checked again, at most three times, then `refused`. The object row and the
+canonical location row are then held locked and compared once more while the R2 object is deleted, a HEAD
+confirms it is gone (`failed` otherwise, and the location stays) and the location row is removed; a change that
+got in before the lock restarts the check, and a write that comes during it waits until the demotion is over.
 
 **Decisions.** Every outcome goes to `media_object_tier_decisions` (`done`, `already`, `refused`,
 `failed`, `dry_run`) with the inputs it saw (`unique_viewers_7d`, `last_viewed_day`, size, kind,
