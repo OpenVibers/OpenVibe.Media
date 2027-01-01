@@ -31,7 +31,9 @@
  *                                     owner_subject yet, when Network maps that id to the subject (ownership).
  *                                     Media under a retention hold (ADR-006) is kept and counted, and listed in
  *                                     the deletion's record: once the hold is released, eraseReleased (the hourly
- *                                     objects sweep) erases it, if it is still the person's.
+ *                                     objects sweep) erases it, if it is still the person's. The owner-subject job
+ *                                     never writes a deleted account's subject, so what was kept without one stays
+ *                                     without it.
  *                                     Media then confirms with counts (POST /internal/account-deletions/:id/confirmations).
  */
 const fs = require('fs');
@@ -248,6 +250,36 @@ async function erase(db, subjects, { resolve } = {}) {
 }
 
 /**
+ * Take a deleted person's Network id off the media their deletion kept under a hold and listed with its tenant's user
+ * id (heldItem, a SOURCE_SYSTEMS tenant): that is the id the owner-subject job writes, and the item is still found by
+ * the user id when the hold is released (stillTheirs). The job writes no deleted account's subject
+ * (server/objects/owner-subject.js), yet one can land after the deletion's record: written by the previous release's
+ * job, by a job batch that committed after the deletion took it back, or left by a stop between the record and the
+ * take-back. So apply runs this for its deletion, and every owner-subject pass and the hourly sweep for all of them.
+ * A record without a held list (the release before) names no user id to find an object by again, so it is left alone.
+ * → the number of objects whose id was taken back
+ */
+async function unnameHeld(db, { deletionId = null } = {}) {
+    const { SOURCE_SYSTEMS } = require('./objects/owner-subject');
+    const recs = deletionId
+        ? await db.prepare("SELECT id, subject, outcome FROM account_data_events WHERE id = ? AND kind = 'deletion'").all(deletionId)
+        : await db.prepare("SELECT id, subject, outcome FROM account_data_events WHERE kind = 'deletion' AND outcome LIKE '%\"held\"%'").all();
+    let taken = 0;
+    for (const rec of recs) {
+        const o = JSON.parse(rec.outcome || '{}');
+        if (!Array.isArray(o.held)) continue;
+        const subjects = Array.isArray(o.subjects) && o.subjects.length ? o.subjects : [rec.subject];
+        for (const item of o.held) {
+            if (!item || item.user == null || item.app == null || !Object.prototype.hasOwnProperty.call(SOURCE_SYSTEMS, String(item.app))) continue;
+            taken += (await db.prepare(`UPDATE media_objects SET owner_subject = NULL, updated_at = ov_now()
+                WHERE id = ? AND lifecycle_status != 'deleted' AND owner_subject IN ${inList(subjects)} AND COALESCE(owner_app, app_id) = ? AND owner_user_id = ?`)
+                .run(String(item.id), ...subjects, String(item.app), String(item.user))).changes;
+        }
+    }
+    return taken;
+}
+
+/**
  * What a deletion lists of a media object it kept under a hold: its id, and the owner it was found by when that is not
  * one of the deletion's subjects: an app-local owner (app:<app>:user:<id>, a sound's render made before the release
  * resolved Network subjects; never rewritten), or the tenant's own user id while the object has no owner_subject yet.
@@ -341,6 +373,9 @@ async function eraseObjectRow(db, o, erased) {
  */
 async function eraseReleased(db = require('./db/database').getDb(), { resolve = networkResolve } = {}) {
     const out = { erased: 0, still_held: 0 };
+    // Also while the owner-subject job is off: an id the previous release's job wrote is taken back (unnameHeld).
+    const taken = await unnameHeld(db);
+    if (taken) console.log(`[AccountData] took a deleted account's Network id back off ${taken} held object(s)`);
     const recs = await db.prepare("SELECT id, subject, outcome FROM account_data_events WHERE kind = 'deletion' AND outcome LIKE '%held_media%' ORDER BY applied_at").all();
     for (const rec of recs) {
         const o = JSON.parse(rec.outcome || '{}');
@@ -421,6 +456,11 @@ async function apply(ev, { db = require('./db/database').getDb(), send = network
             throw Error('Dedicated recorder erasure is pending');
         }
         await db.prepare('INSERT INTO account_data_events (id, kind, subject, outcome) VALUES (?, ?, ?, ?)').run(p.deletion_id, 'deletion', p.subject, JSON.stringify({ ...counts, subjects }));
+        // From this record on the owner-subject job writes none of these subjects. A kept object it named while the
+        // deletion ran (Network asked before the record existed) loses that id again: it is still found by its
+        // tenant's user id (heldItem), so eraseReleased takes it once the hold is released. A stop before this line is
+        // caught up by the next owner-subject pass or hourly sweep (unnameHeld).
+        await unnameHeld(db, { deletionId: p.deletion_id });
         console.log(`[AccountData] deletion ${p.deletion_id}: ${JSON.stringify({ erased: counts.erased, retained: counts.retained })}`);
         rec = await db.prepare('SELECT * FROM account_data_events WHERE id = ?').get(p.deletion_id);
         result = 'erased';
@@ -433,4 +473,4 @@ async function apply(ev, { db = require('./db/database').getDb(), send = network
     return result;
 }
 
-module.exports = { apply, exportPart, erase, eraseReleased, ownersOf, TOPICS };
+module.exports = { apply, exportPart, erase, eraseReleased, unnameHeld, ownersOf, TOPICS };

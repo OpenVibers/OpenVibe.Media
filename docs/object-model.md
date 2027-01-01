@@ -169,6 +169,15 @@ Rules for both job and historical backfill:
 
 - A non-null `owner_subject` is never overwritten. Every write is guarded by `owner_subject IS NULL`
   and by the owner it was resolved for.
+- A deleted account's subject is never written. That is any subject an `account_data_events` deletion
+  names, in `subject` or `outcome.subjects`. So media a deletion kept under a hold keeps no Network id
+  for the erased person, and is still found by its user id when the hold is released. The check is in
+  the same `UPDATE`, so a deletion recorded while Network was answering still wins. A deletion also
+  takes back an id the job wrote on a kept object while the deletion was running, and each job pass and
+  the hourly objects sweep take back one that landed after the deletion's record (the previous release's
+  job, a job batch that committed after the take-back, a stop between the record and the take-back). That
+  covers each kept object the deletion listed with its Live user id. A pass reports these objects as
+  `erased`.
 - Only the tenants whose user-id space is known are resolved (`SOURCE_SYSTEMS` in
   `server/objects/owner-subject.js`: `live` -> `live`). Others are reported and left alone.
 - A re-projection keeps the subject, unless it changes the owner (`owner_app`/`owner_user_id`). Then
