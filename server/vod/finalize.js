@@ -36,6 +36,24 @@ function isFinalizing(vodId) {
     return _finalizing.has(Number(vodId));
 }
 
+// Callers waiting on a read of a VOD that must know whether a finalize of it began meanwhile (vodId → Set of marks).
+const _watchers = new Map();
+
+/**
+ * Watch for a finalize of the VOD that begins from now on: `ran` turns true when one starts, even if it has ended by the
+ * time the caller looks. `stop()` when done. (A row read before the finalize wrote it still says recording.)
+ */
+function watchFinalize(vodId) {
+    vodId = Number(vodId);
+    const mark = { ran: false, stop: () => {
+        const set = _watchers.get(vodId);
+        if (set && set.delete(mark) && !set.size) _watchers.delete(vodId);
+    } };
+    if (!_watchers.has(vodId)) _watchers.set(vodId, new Set());
+    _watchers.get(vodId).add(mark);
+    return mark;
+}
+
 // Public shape of a vod row for API responses + events. { readiness: true } (API responses) adds the
 // object's readiness levels (server/objects/readiness.js); event payloads leave them out.
 // `hls` selects the playlist fields: undefined = discover
@@ -229,6 +247,7 @@ async function finalizeVod(vodId, opts = {}) {
     // Reserve before any await so an in-process parallel legacy finalize
     // cannot pass the same ownership check and enter remux with us.
     _finalizing.add(vodId);
+    for (const mark of _watchers.get(vodId) || []) mark.ran = true;
     try {
         // Canonical live parts can be unknown in this process after a restart.
         // Legacy finalization must not stop, remux or publish an owned source.
@@ -321,9 +340,25 @@ async function _doFinalize(vodId, opts) {
         // No media was ever written (ingest started but produced nothing, or the
         // process died before ffmpeg opened the file). Nothing to review — delete
         // the row so a 0:00 ghost never reaches listings.
-        console.warn(`[VOD] vod ${vodId}: no recording file — deleting empty row`);
-        await _commitVodOutcome(vod, 'vod.failed', async () => await db.run('DELETE FROM vods WHERE id = ?', [vodId]), () => vod);
-        return null;
+        // What was read above may be old: a first chunk that had already passed its checks commits its file after it
+        // (another connection, another process). The row is locked and read again before it goes; one that has a
+        // file now is a recording, not an empty row.
+        let now = null;
+        await _commitVodOutcome(vod, 'vod.failed', async () => {
+            const row = await db.get('SELECT file_path, storage_provider FROM vods WHERE id = ? FOR UPDATE', [vodId]);
+            if (row && (row.file_path !== vod.file_path || row.storage_provider !== vod.storage_provider
+                || (row.file_path && fs.existsSync(row.file_path)))) {
+                now = row;
+                throw new Error('the row has a recording file now');
+            }
+            console.warn(`[VOD] vod ${vodId}: no recording file — deleting empty row`);
+            await db.run('DELETE FROM vods WHERE id = ?', [vodId]);
+        }, () => vod);
+        if (!now) return null;
+        // A session open here writes to it still: its own Stop finalizes it. Otherwise finalize what is there now (once).
+        if (require('./chunk-sessions').sessions.has(vodId) || opts.reread) return await db.getVodById(vodId);
+        console.warn(`[VOD] vod ${vodId}: a recording file was written while it was finalized — finalizing that`);
+        return await _doFinalize(vodId, { ...opts, reread: true });
     }
 
     const issues = [];
@@ -546,4 +581,4 @@ async function _doFinalize(vodId, opts) {
     return ready;
 }
 
-module.exports = { finalizeVod, isFinalizing, vodPublic, rebuildWebmFromMaster, _absUrl, FINALIZE_ISSUES };
+module.exports = { finalizeVod, isFinalizing, watchFinalize, vodPublic, rebuildWebmFromMaster, _absUrl, FINALIZE_ISSUES };
