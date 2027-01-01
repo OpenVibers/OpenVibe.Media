@@ -12,6 +12,11 @@
 // 6. A VOD deleted after the route's own read found it (no session: a resume) answers 404 too, and nothing is written:
 //    the read said recording, so the chunk reopened a session, grew the file and updated no row (200 appended). The row
 //    is locked through the write now and read again under the lock. The same held read with the row kept still appends.
+// 7. same-ms-openers: two first chunks of a new VOD in the same millisecond both open it. They named the same new file;
+//    the one that found the other's session deleted "its own" file, which was the other's, and appended its bytes to
+//    nothing (20,000 bytes left of 40,000). Each opener has its own file name now and removes only a file it made.
+// 8. A file already at the name an opener would take (a recorder of the same VOD in the same millisecond) is neither
+//    overwritten by a first chunk nor deleted when the opener's transaction fails.
 // Still allowed: a resume after a restart (the row is recording), and a late chunk to a recording that waits for its
 // finalize retry (test/vod-finalize-merge-keep.test.js, case 3).
 const assert = require('assert');
@@ -229,6 +234,60 @@ const express = require('express');
         assert.deepStrictEqual([r.status, r.body.status, r.body.chunkIndex], [200, 'appended', 2]);
         assert.strictEqual(fs.statSync(file7).size, size7 + 1500);
         console.log('✅ a VOD deleted after the chunk read it: 404, nothing written; kept, the resume appends');
+
+        // ── 7. same-ms-openers: two first chunks of a new VOD, both past the read before either locks the row ──
+        const made8 = await call('POST', '/api/v1/live/vods', { title: 'Same ms', user_id: 5, visibility: 'public' });
+        const id8 = made8.body.id;
+        const T8 = realNow() + 5 * 3600 * 1000;
+        Date.now = () => T8;                             // both open in the same millisecond
+        const hA = hold(2);                              // A: the write check, then the route's read (held)
+        const a = call('POST', `/api/v1/live/vods/${id8}/chunks`, chunk(1, 0x0a));
+        await hA.readDone;
+        const hB = hold(2);                              // B: the same, while A waits
+        const b = call('POST', `/api/v1/live/vods/${id8}/chunks`, chunk(1, 0x0b));
+        await hB.readDone;
+        hA.go(); hB.go();                                // neither has a session yet; A takes the row first
+        const [ra, rb] = [await a, await b];
+        Date.now = realNow;
+        assert.deepStrictEqual([ra.status, rb.status], [200, 200], `${JSON.stringify(ra.body)} ${JSON.stringify(rb.body)}`);
+        const first8 = ra.body.status === 'created' ? 0x0a : 0x0b;
+        assert.deepStrictEqual([ra.body.status, rb.body.status].sort(), ['appended', 'created']);
+        const row8 = await vod(id8);
+        const bytes8 = fs.readFileSync(row8.file_path);
+        assert.strictEqual(bytes8.length, 40000, `both chunks are in the file (${bytes8.length} bytes)`);
+        assert.ok(bytes8.equals(Buffer.concat([Buffer.alloc(20000, first8), Buffer.alloc(20000, first8 === 0x0a ? 0x0b : 0x0a)])), 'the opener first, then the other');
+        assert.strictEqual(Number(row8.file_size), 40000, 'the row has both');
+        assert.strictEqual(routes.activeChunkUploads.get(Number(id8)).filePath, row8.file_path, 'one session, on the row\'s file');
+        assert.strictEqual(fs.readdirSync(process.env.VOD_PATH).filter((f) => f.startsWith(`vod-live-${id8}-`)).length, 1, 'one file, no leftover');
+        assert.ok(!fs.readdirSync(process.env.VOD_PATH).some((f) => f.startsWith('chunk-')), 'the uploads were removed');
+        console.log('✅ two first chunks in the same millisecond: both kept, in order, one file');
+
+        // ── 8. A file already at the opener's name: a failed opener leaves it, a first chunk does not overwrite it ──
+        const made9 = await call('POST', '/api/v1/live/vods', { title: 'Name taken', user_id: 5, visibility: 'public' });
+        const id9 = made9.body.id;
+        const T9 = realNow() + 6 * 3600 * 1000;
+        const taken = path.resolve(process.env.VOD_PATH, `vod-live-${id9}-${T9}.webm`);
+        const other = Buffer.alloc(3000, 0x33);
+        fs.writeFileSync(taken, other);
+        Date.now = () => T9;
+        const realDbGet = db.get;
+        db.get = async (sql, ...rest) => {
+            if (/FOR UPDATE/.test(sql)) throw new Error('database gone');
+            return await realDbGet.call(db, sql, ...rest);
+        };
+        try { r = await call('POST', `/api/v1/live/vods/${id9}/chunks`, chunk(1, 0x44)); } finally { db.get = realDbGet; }
+        assert.strictEqual(r.status, 500, JSON.stringify(r.body));
+        assert.ok(fs.existsSync(taken) && fs.readFileSync(taken).equals(other), 'a failed opener did not delete a file it did not make');
+        assert.ok(!routes.activeChunkUploads.has(Number(id9)), 'no session is left');
+        r = await call('POST', `/api/v1/live/vods/${id9}/chunks`, chunk(1, 0x44));
+        Date.now = realNow;
+        assert.deepStrictEqual([r.status, r.body.status], [200, 'created'], JSON.stringify(r.body));
+        const row9 = await vod(id9);
+        assert.ok(fs.readFileSync(taken).equals(other), 'the first chunk did not overwrite a file it did not make');
+        assert.notStrictEqual(row9.file_path, taken);
+        assert.ok(/^vod-live-\d+-\d{13}\.webm$/.test(path.basename(row9.file_path)), `the name keeps its shape (${path.basename(row9.file_path)})`);
+        assert.ok(fs.readFileSync(row9.file_path).equals(Buffer.alloc(20000, 0x44)));
+        console.log('✅ a name already taken: kept on a failed opener, not overwritten by a first chunk');
     } finally {
         Date.now = realNow;
         server.close();

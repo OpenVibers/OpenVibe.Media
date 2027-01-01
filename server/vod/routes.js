@@ -244,6 +244,21 @@ function _chunkRefusal(vodId, row) {
     return null;
 }
 
+// The millisecond stamp a new chunked recording's file is named by, never one this process gave before: two first
+// chunks of a VOD in the same millisecond would otherwise name the same file (vod-<app>-<id>-<ms><ext>, the shape
+// recording-cleanup.js and orphans-report.js read).
+let _lastFileStamp = 0;
+/** Copy `src` to a new VOD file that did not exist before (never over another's); its path. */
+function _newVodFile(src, appId, vodId, ext) {
+    for (let tries = 0; ; tries++) {
+        _lastFileStamp = Math.max(Date.now(), _lastFileStamp + 1);
+        const p = path.resolve(config.vod.path, `vod-${appId}-${vodId}-${_lastFileStamp}${ext}`);
+        try { fs.copyFileSync(src, p, fs.constants.COPYFILE_EXCL); return p; } catch (err) {
+            if (err.code !== 'EEXIST' || tries >= 100) throw err;   // taken (a recorder of it, another process): the next
+        }
+    }
+}
+
 router.post('/:id/chunks', tenantAuth({ verb: 'write', allowUser: true }), chunkUpload.single('chunk'), async (req, res) => {
     try {
         const vod = await _getVodForWrite(req, res);
@@ -277,16 +292,19 @@ router.post('/:id/chunks', tenantAuth({ verb: 'write', allowUser: true }), chunk
             // them; one that came after the read above leaves no row here (404, nothing written). What is written
             // goes by this locked row, not the one read before.
             const ext = VOD_MIME_TO_EXT[baseMediaType(req.file.mimetype)] || '.webm';
-            const newPath = path.resolve(config.vod.path, `vod-${req.appId}-${vod.id}-${Date.now()}${ext}`);
             // The session is opened before the commit, so a chunk waiting for the row finds it; a failed write
-            // takes it back, and the bytes with it. A retried transaction writes once.
+            // takes it back, and the bytes with it. A retried transaction writes once. Only a file this request made
+            // is removed: a chunk that finds another's session leaves that one's file alone.
             let resumed = null;   // { path, before }: the file appended to, and its length before
+            let made = null;      // the new file this attempt made
             let opened = null;
             const undo = () => {
                 if (opened && activeChunkUploads.get(vod.id) === opened) activeChunkUploads.delete(vod.id);
                 opened = null;
                 if (resumed) { try { fs.truncateSync(resumed.path, resumed.before); } catch { /* */ } }
                 resumed = null;
+                if (made) tools.cleanupTempFile(made);
+                made = null;
             };
             let out;
             try {
@@ -314,20 +332,17 @@ router.post('/:id/chunks', tenantAuth({ verb: 'write', allowUser: true }), chunk
                         return { wrote: true, chunkIndex: 1, status: 'appended' };
                     }
                     // First chunk — establish the VOD file (contains the WebM header).
-                    fs.copyFileSync(req.file.path, newPath);
-                    opened = { filePath: newPath, startTime: Date.now(), chunkCount: 1, currentSegmentId: segmentId, currentSegmentPath: newPath };
+                    made = _newVodFile(req.file.path, req.appId, vod.id, ext);
+                    opened = { filePath: made, startTime: Date.now(), chunkCount: 1, currentSegmentId: segmentId, currentSegmentPath: made };
                     activeChunkUploads.set(vod.id, opened);
-                    await db.run('UPDATE vods SET file_path = ?, file_size = ?, is_recording = 1 WHERE id = ?', [newPath, fs.statSync(newPath).size, vod.id]);
+                    await db.run('UPDATE vods SET file_path = ?, file_size = ?, is_recording = 1 WHERE id = ?', [made, fs.statSync(made).size, vod.id]);
                     return { wrote: true, chunkIndex: 0, status: 'created' };
                 });
             } catch (err) {
-                const first = !resumed;
                 undo();
-                if (first) tools.cleanupTempFile(newPath);
                 throw err;
             }
             if (!out.rec) tools.cleanupTempFile(req.file.path);
-            if (!out.wrote) tools.cleanupTempFile(newPath);   // an earlier attempt of a retried transaction may have made it
             if (out.gone) return res.status(404).json({ error: 'VOD not found' });
             if (out.why) return res.status(409).json({ error: out.why, code: 'media.vod.not_recording' });
             if (out.wrote) {
