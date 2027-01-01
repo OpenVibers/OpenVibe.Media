@@ -133,8 +133,9 @@ function _extractFrame(file, seekSeconds, width) {
 
 // Only a public recording has a live frame. A private or unlisted one answers exactly like an idle slot (not_live,
 // the offline card), as the DVR route and the dev-data slot lookup do. A row without a visibility (older rows) goes by
-// is_public alone.
-const PUBLIC_SQL = "is_public = 1 AND COALESCE(NULLIF(visibility, ''), 'public') = 'public'";
+// is_public alone. A developer project's sandbox recording is never public (ADR-014), whatever its column says.
+const PUBLIC_SQL = "is_public = 1 AND COALESCE(NULLIF(visibility, ''), 'public') = 'public'"
+    + " AND NOT EXISTS (SELECT 1 FROM apps sandbox_app WHERE sandbox_app.app_id = vods.app_id AND sandbox_app.env = 'sandbox')";
 const NOT_LIVE = Object.freeze({ ok: false, reason: 'not_live' });
 
 /** True while the recording is still in progress and public. A failed query throws (never read as "public"). */

@@ -152,7 +152,7 @@ const { ids } = require('openvibe-contracts');
         assert.strictEqual((await row(o.unknown)).owner_subject, s99);
         // Nothing left to fill: a run asks Network nothing (games 12 is the only pending owner and has no source system).
         net.calls.length = 0;
-        assert.deepStrictEqual(await job.runOnce(), { owners: 1, filled: 0, skipped: 0, unresolvable: 0, unsupported: 1, via: null });
+        assert.deepStrictEqual(await job.runOnce(), { owners: 1, filled: 0, skipped: 0, erased: 0, unresolvable: 0, unsupported: 1, via: null });
         assert.strictEqual(net.calls.length, 0);
         // Network down: the run fails quietly and the next one retries.
         net.down = true;
@@ -174,6 +174,87 @@ const { ids } = require('openvibe-contracts');
         assert.strictEqual((await row(clipObj)).owner_subject, s12);
         // The v2 object's public shape carries it (what Live's lineage resolver reads: owner.subject).
         assert.strictEqual((await model.objectPublic(await row(clipObj))).owner.subject, s12);
+
+        // ── A deleted account's media kept under a hold is never named by the job ──
+        const accountData = require('../server/account-data');
+        const delRec = async (id, subject, outcome) => await db.run('INSERT INTO account_data_events (id, kind, subject, outcome) VALUES (?, ?, ?, ?)', [id, 'deletion', subject, outcome]);
+        const delEv = (deletionId, subject) => ({ event_id: ids.newId('user').replace('usr_', 'evt_'), event_type: 'network.account.deleted', version: 1, source: 'network',
+            visibility: 'internal', timestamp: new Date().toISOString(), payload: { deletion_id: deletionId, subject, requested_at: new Date().toISOString(), deleted_at: new Date().toISOString() } });
+        const delId = () => ids.newId('user').replace('usr_', 'del_');
+        // Network still maps the Live ids of deleted accounts (identity_legacy_map outlives the account).
+        const s70 = subjectOf(70), s71 = subjectOf(71), s72 = subjectOf(72), s73 = subjectOf(73);
+        const kept70 = await obj({ owner_user_id: 70, kind: 'vod' });
+        const kept71 = await obj({ owner_user_id: 71, kind: 'clip' });
+        const kept72 = await obj({ owner_user_id: 72 });
+        const live73 = await obj({ owner_user_id: 73 });
+        await delRec(delId(), s70, JSON.stringify({ erased: {}, retained: { held_media: 1 }, held: [{ id: kept70, app: 'live', user: '70' }], subjects: [s70] }));
+        await delRec(delId(), ids.newId('user'), JSON.stringify({ retained: { held_media: 1 }, subjects: [ids.newId('user'), s71] }));   // 71 was merged into the deleted account
+        await delRec(delId(), s72, null);   // the release before wrote only counts, or nothing
+        let r = await job.runOnce();
+        assert.ok(r, job.status().last_error);
+        assert.deepStrictEqual([r.filled, r.erased], [1, 3], JSON.stringify(r));
+        assert.deepStrictEqual([(await row(kept70)).owner_subject, (await row(kept71)).owner_subject, (await row(kept72)).owner_subject], [null, null, null],
+            'a deleted account, an account merged into one, and a deletion recorded by the release before: none is named');
+        assert.strictEqual((await row(live73)).owner_subject, s73, 'a person who still has an account is named as before');
+        // Deleted after Network answered and before the write: the check in the write itself wins.
+        const s74 = subjectOf(74);
+        const raced = await obj({ owner_user_id: 74 });
+        const slow = ownerSubject.createResolver({ networkUrl: NET });
+        const answer = slow.resolve;
+        slow.resolve = async (system, list) => { const m = await answer(system, list); await delRec(delId(), s74, JSON.stringify({ subjects: [s74] })); return m; };
+        r = await ownerSubject.reconcileOnce(db.getDb(), { resolver: slow });
+        assert.strictEqual(r.erased, 4, JSON.stringify(r));
+        assert.strictEqual((await row(raced)).owner_subject, null, 'a deletion recorded while Network answered still wins');
+        // The job runs while the deletion itself does: it names the held recording after the deletion listed it and
+        // before its record is written. The deletion takes that id back, the job does not write it again, and the
+        // recording is still erased once its hold is released.
+        const s75 = subjectOf(75);
+        const held75 = await obj({ owner_user_id: 75, kind: 'vod' });
+        const hold75 = await model.placeHold({ object_id: held75, kind: 'dmca', reason: 'takedown', created_by: 'staff' });
+        const isHeld = model.isHeld;
+        model.isHeld = async (id) => {
+            if (id === held75) await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ? AND owner_subject IS NULL', [s75, held75]);
+            return await isHeld(id);
+        };
+        const d75 = delId();
+        const sent75 = [];
+        const said75 = console.log; console.log = () => {};
+        try {
+            assert.strictEqual(await accountData.apply(delEv(d75, s75), { send: async (_p, body) => { sent75.push(body); return { ok: true, status: 200 }; },
+                resolve: async (system, list) => new Map(list.map((id) => [id, id === '75' ? s75 : null])) }), 'erased');
+        } finally { model.isHeld = isHeld; console.log = said75; }
+        assert.deepStrictEqual(sent75[0].retained, { held_media: 1 });
+        assert.strictEqual((await row(held75)).owner_subject, null, 'the id the job wrote while the deletion ran is taken back');
+        await job.runOnce();
+        assert.strictEqual((await row(held75)).owner_subject, null, 'and the job does not write it again');
+        await model.releaseHold(hold75.id, 'staff');
+        console.log = () => {};
+        const swept = await accountData.eraseReleased(db.getDb());
+        console.log = said75;
+        assert.ok(swept.erased >= 1, JSON.stringify(swept));
+        assert.strictEqual((await row(held75)).lifecycle_status, 'deleted', 'erased once its hold is released, found by its Live user id');
+        // The id lands after the deletion's record: the previous release's job (no check) running beside this one or
+        // before it, a job batch that committed after apply took it back, or a stop between the record and the take-back.
+        // The hourly sweep and the next job pass take it off again; the recording is still erased after its hold.
+        const s76 = subjectOf(76);
+        const held76 = await obj({ owner_user_id: 76, kind: 'vod' });
+        const hold76 = await model.placeHold({ object_id: held76, kind: 'dmca', reason: 'takedown', created_by: 'staff' });
+        console.log = () => {};
+        try {
+            assert.strictEqual(await accountData.apply(delEv(delId(), s76), { send: async () => ({ ok: true, status: 200 }),
+                resolve: async (system, list) => new Map(list.map((id) => [id, id === '76' ? s76 : null])) }), 'erased');
+            const nameAsBefore = async () => await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ? AND owner_subject IS NULL', [s76, held76]);
+            await nameAsBefore();
+            assert.deepStrictEqual(await accountData.eraseReleased(db.getDb()), { erased: 0, still_held: 1 });
+            assert.strictEqual((await row(held76)).owner_subject, null, 'the hourly sweep takes back an id written after the deletion');
+            await nameAsBefore();
+            await job.runOnce();
+            assert.strictEqual((await row(held76)).owner_subject, null, 'the next job pass takes back an id written after the deletion');
+            await model.releaseHold(hold76.id, 'staff');
+            assert.ok((await accountData.eraseReleased(db.getDb())).erased >= 1);
+        } finally { console.log = said75; }
+        assert.strictEqual((await row(held76)).lifecycle_status, 'deleted', 'still erased once its hold is released');
+        console.log('✅ deleted accounts: held media keeps no Network id (recorded deletion, merged account, old record, a deletion mid-run)');
 
         // MEDIA_OWNER_SUBJECT_SYNC=0 keeps the job off.
         config.ownerSubject.enabled = false;

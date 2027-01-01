@@ -11,7 +11,7 @@
  *                           fails is sent again. A missing file keeps its column; nothing fails the change.
  *   sweepPurges()           the purges Cloudflare has not confirmed, sent again with backoff until it does, or until
  *                           the old answer's max-age (7 days) has run out at the edge.
- *   gate(req, kind, id, n)  /t/ of an item's picture: a private item's answers only its owning app (key), the owner
+ *   gate(req, kind, id, n)  /t/ of an item's picture: a private (or developer sandbox) item's answers only its owning app (key), the owner
  *                           or a staff member signed in to Media, a member of its share list, or a signed picture URL.
  *   pictureUrl(kind, row, url, { hls })  a private row's picture URL, signed, for the item's own API answer (never an
  *                           event payload: `hls: false`), so the owner's pages keep their pictures.
@@ -171,7 +171,9 @@ async function purge(names, fetchImpl) {
 /** { private, allowed } for /t/<name> of an item; a lookup that failed throws (the route answers 503, never the file). */
 async function gate(req, kind, id, name) {
     const row = await db.get(`SELECT id, app_id, user_id, visibility, is_public FROM ${tableOf(kind)} WHERE id = ?`, [Number(id)]);
-    if (!row || !isPrivate(row)) return { private: false, allowed: true };
+    // A developer project's sandbox item is never public (ADR-014), whatever its column says: its pictures are closed
+    // like a private item's, as its bytes are on /v and /c.
+    if (!row || (!isPrivate(row) && !(await db.isSandboxTenant(row.app_id)))) return { private: false, allowed: true };
     return { private: true, allowed: await mayReadClosed(req, kind, row, name) };
 }
 
@@ -203,8 +205,11 @@ async function mayReadClosed(req, kind, row, name = null) {
     return false;
 }
 
+// A developer project's sandbox tenant id (db.projectTenantId): its pictures are closed like a private item's (gate).
+// Only ever signs more: a sandbox item's own answer and its signed watch page keep their pictures.
+const SANDBOX_TENANT = /^prj_[0-9A-Za-z]+-sandbox$/;
 function pictureUrl(kind, row, url, { hls } = {}) {
-    if (!url || !row || hls === false || !isPrivate(row)) return url;
+    if (!url || !row || hls === false || (!isPrivate(row) && !SANDBOX_TENANT.test(String(row.app_id || '')))) return url;
     const name = ownName(kind, row.id, url);
     return name ? `${url}${String(url).includes('?') ? '&' : '?'}${signing.signedPictureQuery(name)}` : url;
 }
