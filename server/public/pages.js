@@ -404,11 +404,15 @@ function unavailableText(kind, reason) {
  */
 /** opts.train: false when the uploader said no to AI training (robots meta noai, noimageai; server/ai-training.js). */
 /** opts.audience: the audience the route enforced (the share row's, else the column's); null when it was not read. */
-function renderWatchPage(kind, record, readiness = null, captionLangs = null, { train = true, audience = null } = {}) {
+/** opts.signedQuery: `exp=…&sig=…` the route verified for this row; put on the player and download link only. */
+function renderWatchPage(kind, record, readiness = null, captionLangs = null, { train = true, audience = null, signedQuery = null } = {}) {
     const isVod = kind === 'vod';
     const id = record.id;
     const self = `${config.publicUrl}/${isVod ? 'v' : 'c'}/${id}`;
     const rawUrl = `${self}?raw=1`;
+    // The player and the download link only: a page opened through the row's signed link reads its bytes with the same
+    // signature (routes.js, signedQuery). The metadata below (og:video, contentUrl) never carries it.
+    const playUrl = signedQuery ? `${rawUrl}&${signedQuery}` : rawUrl;
     const title = snip(record.title || (isVod ? `VOD #${id}` : `Clip #${id}`), 120);
     const ai = isAiClip(kind, record);
     // An AI clip is attributed to no person: the automation cut it from someone's stream.
@@ -480,8 +484,8 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null, { 
     // timeout). The poster is the first frame, and pressing play still fetches the bytes; the page itself must load.
     const player = playable
         ? `<div class="player"${playerAttrs(kind, record, captionLangs)}>
-    <video data-ov-player controls playsinline preload="none"${thumb ? ` poster="${esc(thumb)}"` : ''} src="${esc(rawUrl)}">${descriptionTrack}${captionTracks}
-      Your browser cannot play this video. <a href="${esc(rawUrl)}">Download it</a> instead.
+    <video data-ov-player controls playsinline preload="none"${thumb ? ` poster="${esc(thumb)}"` : ''} src="${esc(playUrl)}">${descriptionTrack}${captionTracks}
+      Your browser cannot play this video. <a href="${esc(playUrl)}">Download it</a> instead.
     </video>
   </div>`
         : `<div class="player unavailable" role="status" data-readiness="${esc(readiness.reason || 'unavailable')}">
@@ -512,7 +516,7 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null, { 
   <p class="meta">${metaBits.map(b => `<span>${b}</span>`).join('<span aria-hidden="true">·</span>')}</p>
   ${player}${playable ? playerScripts(!!timelineObjectId(record)) : ''}
   <div class="actions">
-    ${playable ? `<a class="btn ghost" href="${esc(rawUrl)}" download>Download ${isVod ? 'VOD' : 'clip'}</a>` : ''}
+    ${playable ? `<a class="btn ghost" href="${esc(playUrl)}" download>Download ${isVod ? 'VOD' : 'clip'}</a>` : ''}
     ${publicVod ? `<a class="btn ghost" href="${esc(`${self}/transcript.txt`)}">Transcript (text)</a>` : ''}
     ${isVod ? `<a class="btn ghost" href="${esc(`${self}/transcript.json`)}">Transcript (JSON)</a>` : ''}
     ${preview ? `<a class="btn ghost" href="${esc(preview)}">Short preview</a>` : ''}

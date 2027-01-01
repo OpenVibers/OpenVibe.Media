@@ -52,6 +52,14 @@ const { spawnSync } = require('child_process');
         await raw.prepare(`UPDATE ${kind === 'vod' ? 'vods' : 'clips'} SET thumbnail_url = ? WHERE id = ?`).run(`/t/${kind}-${id}-1700000000000.jpg`, id);
     }
     await raw.prepare('UPDATE vods SET managed_stream_id = 77 WHERE id IN (1, 2)').run();
+    // The sandbox recording and clip are playable objects (ready, a verified copy), so their signed watch pages offer a
+    // player and a download link (readiness.js).
+    for (const [table, id, kind, oid] of [['vods', 1, 'vod', 'med_01JSANDBOXWATCHVOD0000000'], ['clips', 10, 'clip', 'med_01JSANDBOXWATCHC1P0000000']]) {
+        await db.run(`INSERT INTO media_objects (id, app_id, namespace, kind, lifecycle_status, visibility, mime_type, size_bytes, canonical_provider, canonical_key, created_at)
+                      VALUES (?, ?, 'media', ?, 'ready', 'private', 'video/webm', 64, 'local', ?, ov_now())`, [oid, sandbox.app_id, kind, `${kind}-${id}.webm`]);
+        await db.run(`INSERT INTO media_locations (object_id, provider, state, key, size_bytes, verified_at) VALUES (?, 'local', 'present', ?, 64, ov_now())`, [oid, `${kind}-${id}.webm`]);
+        await raw.prepare(`UPDATE ${table} SET object_id = ? WHERE id = ?`).run(oid, id);
+    }
 
     // A recording in progress, for the DVR routes (a fragmented MP4 the way the recorder writes it).
     const ffmpeg = spawnSync('ffmpeg', ['-version']).status === 0;
@@ -111,6 +119,30 @@ const { spawnSync } = require('child_process');
         assert.match(String(r.headers.get('cache-control')), /private/, 'never into a shared cache');
         const signedClip = new URL(signing.signedMediaUrl('clip', 10).url);
         assert.strictEqual((await get(`/c/10${signedClip.search}`, video)).status, 200, 'a signed URL reads the sandbox clip');
+        // The signed watch page's Play and Download controls read the same recording while the link is valid: they carry
+        // the link's own signature; the page's public metadata (og:video) keeps the bare URL; unsigned bytes stay missing.
+        const unescape = (u) => u.replace(/&amp;/g, '&');
+        for (const [route, id, link] of [['v', 1, signed], ['c', 10, signedClip]]) {
+            const page = await get(`/${route}/${id}${link.search}`, nav);
+            assert.strictEqual(page.status, 200, `signed ${route}/${id} page`);
+            const src = (page.text.match(/<video data-ov-player[^>]* src="([^"]+)"/) || [])[1];
+            const href = (page.text.match(/<a class="btn ghost" href="([^"]+)" download>/) || [])[1];
+            assert.ok(src && href, `signed ${route}/${id} page offers Play and Download`);
+            for (const u of [src, href]) {
+                const target = new URL(unescape(u));
+                assert.strictEqual(target.searchParams.get('sig'), link.searchParams.get('sig'), `${route}/${id} control carries the link's signature`);
+                const bytes = await get(`${target.pathname}${target.search}`, video);
+                assert.strictEqual(bytes.status, 200, `${route}/${id} control ${target.pathname}${target.search} reads the bytes`);
+                assert.strictEqual(bytes.headers.get('access-control-allow-origin'), null, 'not readable from another origin');
+            }
+            const og = (page.text.match(/<meta property="og:video(?::url)?" content="([^"]+)"/) || [])[1];
+            assert.ok(og && !/sig=/.test(og), `${route}/${id} og:video names the bare URL`);
+            assert.ok(!/"contentUrl":"[^"]*sig=/.test(page.text), `${route}/${id} structured data carries no signature`);
+            assert.strictEqual((await get(`/${route}/${id}?raw=1`, video)).status, 404, `unsigned ${route}/${id}?raw=1 stays missing`);
+            // A signature for another row is not carried onto this page's controls.
+            const other = new URL(signing.signedMediaUrl(route === 'v' ? 'vod' : 'clip', 999).url);
+            assert.strictEqual((await get(`/${route}/${id}${other.search}`, nav)).status, 404, `another row's signature does not open ${route}/${id}`);
+        }
         console.log('✅ /v /c: sandbox rows look missing; a signed URL reads them');
 
         // The transcript answers: a sandbox recording's title and words look missing; production's are served.

@@ -295,6 +295,15 @@ async function serveMediaRecord(kind, record, req, res) {
         // recordings exist (and, through the basename form of /v, which file names are real).
         return notFound(req, res);
     }
+    // A reader let through a closed gate (private, a sandbox tenant's row, Specific people) by this row's own signed
+    // link keeps that signature on the page's player and download link: they come back here with ?raw=1 and would
+    // otherwise be refused while the link is still valid. The page's public metadata (og:video, structured data)
+    // keeps the bare URL, and the signature is only the one this request already carried and proved for this row.
+    let signedQuery = null;
+    if ((audience === 'private' || audience === 'people') && req.query && typeof req.query.exp === 'string' && typeof req.query.sig === 'string'
+        && require('../objects/signing').verifyMedia(kind, record.id, req.query.exp, req.query.sig)) {
+        signedQuery = `exp=${encodeURIComponent(String(req.query.exp))}&sig=${encodeURIComponent(String(req.query.sig))}`;
+    }
 
     // The uploader (for a clip, also the owner of its source VOD) turned off "Use my public posts for AI training"
     // (server/ai-training.js): noai, noimageai. The page may wait for the check; bytes take only the answer already
@@ -352,7 +361,7 @@ async function serveMediaRecord(kind, record, req, res) {
         res.set('Cache-Control', cache.htmlHeaders(visibility === 'public' && audience === 'public' && shareRead ? { maxAge: 60, swr: 0 } : { private: true }));
         const captionLangs = await require('./captions').languagesForRecord(kind, record, req).catch(() => []);
         if (!train) require('openvibe-shared/agent-layer').noTraining(res);
-        return res.type('html').send(pages.renderWatchPage(kind, record, await require('../objects/readiness').forRow(record), captionLangs, { train, audience: shareRead ? audience : null }));
+        return res.type('html').send(pages.renderWatchPage(kind, record, await require('../objects/readiness').forRow(record), captionLangs, { train, audience: shareRead ? audience : null, signedQuery }));
     }
     if (drill.refuseBytes(res)) return;
 
