@@ -100,6 +100,44 @@ const http = require('http');
         assert.strictEqual(again.status, 302, `the retry is served once the store is back: ${again.status} ${again.body}`);
         assert.ok(String(again.headers.location).startsWith('https://b2.test/b2/vods/vod-live-71.mp4'), again.headers.location);
 
+        // restored-local-gone: a tier move verified 71's B2 copy, then the VOD was restored to local disk (the row says
+        // 'local', the B2 canonical copy is kept). When the disk copy is gone, the retained B2 copy is still stored:
+        // "try again" while the store refuses, a redirect once it answers, never the 404 of a missing recording.
+        const model = require('../server/objects/model');
+        await model.afterTierMove(71, ['b2']);
+        const localFile = vodStorage.localPathForVod(await db.get('SELECT * FROM vods WHERE id = 71'));
+        fs.writeFileSync(localFile, Buffer.alloc(4096, 1));
+        assert.strictEqual((await vodStorage.moveToHot(71)).ok, true, 'restored to local');
+        const restored = await db.get('SELECT * FROM vods WHERE id = 71');
+        assert.strictEqual(restored.storage_provider, 'local');
+        const b2Loc = async () => (await model.listLocations(restored.object_id)).find((l) => l.provider === 'b2');
+        assert.strictEqual((await b2Loc())?.state, 'present', 'the restore keeps the B2 copy');
+        assert.strictEqual((await get(signedPath('vod', 71))).status, 200, 'the local copy is served from disk');
+
+        fs.unlinkSync(localFile);
+        store = 'down';
+        presigns = 0;
+        busy(await get(signedPath('vod', 71)), 'restored /v read, disk copy gone, store down');
+        assert.ok(presigns >= 1, `the retained B2 copy was really asked for: ${presigns}`);
+        store = 'up';
+        const back = await get(signedPath('vod', 71));
+        assert.strictEqual(back.status, 302, `the retained B2 copy is served: ${back.status} ${back.body}`);
+        assert.ok(String(back.headers.location).startsWith('https://b2.test/b2/vods/vod-live-71.mp4'), back.headers.location);
+        // Still private first: without a signature it is the 404 of a missing id, and no store is asked.
+        presigns = 0;
+        assert.strictEqual((await get('/v/71')).status, 404);
+        assert.strictEqual(presigns, 0, 'an unsigned read of the restored VOD never reaches the store');
+
+        // The local copy returns: served from disk again.
+        fs.writeFileSync(localFile, Buffer.alloc(4096, 1));
+        assert.strictEqual((await get(signedPath('vod', 71))).status, 200, 'the returned local copy is served');
+        // The last copy missing (disk gone, B2 recorded gone): not found, no hint to retry.
+        fs.unlinkSync(localFile);
+        await model.setLocationState((await b2Loc()).id, { state: 'missing' });
+        const lost = await get(signedPath('vod', 71));
+        assert.deepStrictEqual([lost.status, JSON.parse(lost.body).error], [404, 'Media file unavailable'], `no copy left is a 404: ${lost.body}`);
+        assert.strictEqual(lost.headers['retry-after'], undefined);
+
         console.log('vod-read-retry: ok');
     } finally {
         server.close();
