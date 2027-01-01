@@ -26,7 +26,8 @@ const RANK_SQL = (e) => `CASE ${e} WHEN 'public' THEN 2 WHEN 'unlisted' THEN 1 E
 /**
  * One recording, read again under its lock (as recordings.syncPart takes it), then the parts' share rows and rows in
  * the share sheet's order (recordings.setParts). Returns the lowered parts ([{ id, to }]); [] when none, or when the
- * recording or its object is gone.
+ * recording or its object is gone. A lowered part's own clips follow it (vod-clip-caps.js), answered after it as
+ * { id, to, kind: 'clip' }.
  */
 async function capRecording(objectId) {
     const events = require('../events');
@@ -49,6 +50,9 @@ async function capRecording(objectId) {
             await require('../sharing').syncShareAudience(raw, 'vod', v.id, to);
             await db.setVodVisibility(v.id, to);   // the row and its object together
             out.push({ id: Number(v.id), to });
+            // Its own clips follow it down, as a PUT of it would lower them (vod-clip-caps.js): row, object, share row.
+            const syncAudience = async (kind, id, vis) => await require('../sharing').syncShareAudience(raw, kind, id, vis);
+            for (const c of await require('./vod-clip-caps').capInTx(v.id, { syncAudience })) out.push({ id: c.id, to: c.to, kind: 'clip' });
         }
         if (out.length) await events.recordObjectChanges();
         return out;
@@ -73,10 +77,10 @@ async function sweep({ log = console } = {}) {
             log.warn(`[Recordings] recording ${id}: parts not capped (tried again at the next boot):`, err.message);
             continue;
         }
-        capped += done.length;
+        capped += done.filter((p) => !p.kind).length;
         for (const p of done) {
             if (p.to !== 'private') continue;
-            await require('../thumbnails/private-pictures').rename('vod', p.id).catch((err) => log.warn(`[Recordings] part ${p.id} pictures not renamed:`, err.message));
+            await require('../thumbnails/private-pictures').rename(p.kind || 'vod', p.id).catch((err) => log.warn(`[Recordings] ${p.kind || 'part'} ${p.id} pictures not renamed:`, err.message));
         }
     }
     if (!failed) await db.setSetting(KEY, new Date().toISOString());

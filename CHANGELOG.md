@@ -11,6 +11,22 @@
   page take turns under a lock and decide from the row as it is then, so an older document never follows a tombstone.
   A Search sync that fails leaves the change done; the next sync catches up.
 
+- **A VOD made private or unlisted takes its clips along (2026-12-31).** Until now only clips cut in recording time
+  followed a recording's later change (#960). A clip of a one-part VOD stayed public after its owner made the VOD
+  private, through Live's unpublish, its bulk actions, its agent-stream narrowing or the share sheet. Its watch page and
+  bytes kept playing that footage. Every change that names a VOD's visibility (`PUT /vods/:id`, the share sheet, through
+  `recordings.syncPart`) now lowers each clip whose `vod_id` is that VOD, or another part of its recording, to the VOD's
+  visibility: the row, its object (`media.object.visibility_changed`) and its share row, then new picture names for one
+  made private (`server/vod/vod-clip-caps.js`). It never raises: made public again, the clips stay as they are. A
+  lowering that fails answers 500 and changes no clip, so the app's retry of the same change lowers them. On the share
+  sheet the VOD's own clips are lowered in the sheet's transaction, so a failure there fails the save and saving again
+  lowers them (the same audience saved again after a logged failure changed nothing). A part that joins a private
+  recording (`setParts`, the boot sweep in `recording-part-caps.js`) takes its own clips along too. A clip made while its
+  VOD is made private is capped under the VOD's lock and registered with its share row in the same transaction
+  (`clips-routes.js`), so it is never born public nor registered public under a private VOD. Each clip lowered this way
+  leaves Search as soon as the change commits, as the clips a recording lowers do (`search-documents.syncNow`). Clips
+  of VODs made private before this release are left as they are.
+
 - **Live's stream cards can tell a black recording too (2026-12-31).** `GET /vods/latest-thumbs` now carries
   `picture_dark` beside `audio_only` for each stream's newest public recording, said exactly as the VOD answer says it:
   true only while the row is marked and its picture is still the judged black frame. Rows made before migration `0054`

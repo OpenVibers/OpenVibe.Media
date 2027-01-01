@@ -254,12 +254,19 @@ const express = require('express');
         await group('stream:4517', [o3, o1, o2]);
         assert.strictEqual((await model.getObject(oRec)).visibility, 'private', 'a public part that joined before, put first, does not open the recording');
         assert.deepStrictEqual(await seen(o1), ['private', 'private'], 'and the parts beside it stay private');
+        // A viewer's clip of part 3, public with it: it follows the part down (vod-clip-caps.js).
+        const o3clip = (await db.createClip({ app_id: 'live', vod_id: o3, stream_id: 4517, user_id: 9, title: 'part 3 moment',
+            start_time: 1, end_time: 3, duration_seconds: 2, visibility: 'public', status: 'ready' })).lastInsertRowid;
+        await sharing.register('clip', o3clip, 'public');
         const swept = await partCaps.sweep({ log: { warn() {} } });
         assert.deepStrictEqual(swept, { skipped: false, checked: 2, capped: 2, failed: 0 }, 'only the two parts that joined above their recording');
         assert.deepStrictEqual(await seen(o3), ['private', 'private'], 'the part gets the recording\'s row and share row');
         assert.strictEqual((await model.getObject((await db.getVodById(o3)).object_id)).visibility, 'private', 'and its object');
         assert.strictEqual((await call('GET', `/v/${o3}`, { as: STRANGER, headers: bytes })).status, 404, 'a stranger gets no part 3');
         assert.strictEqual((await call('GET', `/v/${o3}`, { headers: bytes })).status, 404, 'nor does anyone signed out');
+        assert.deepStrictEqual([(await db.getClipById(o3clip)).visibility, (await sharing.shareOf('clip', o3clip)).audience], ['private', 'private'],
+            'part 3\'s clip follows it, with its share row');
+        assert.strictEqual((await model.getObject((await db.getClipById(o3clip)).object_id)).visibility, 'private', 'and its object');
         assert.deepStrictEqual(await seen(l3), ['unlisted', 'link'], 'an unlisted recording: its part is unlisted');
         assert.strictEqual((await model.getObject(oRec)).visibility, 'private');
         assert.deepStrictEqual([await seen(b1), await seen(b2)], [['public', 'public'], ['private', 'private']], 'a part private alone before #886 leaves the others');

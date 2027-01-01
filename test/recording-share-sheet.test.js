@@ -133,6 +133,11 @@ const express = require('express');
         assert.strictEqual(put.status, 200, put.text);
         const rec = put.body.id;
         const shareOf = async (id) => (await sharing.shareOf('vod', id)).audience;
+        // A viewer's clip of part 2 cut in that part's own time, not in recording time (server/vod/vod-clip-caps.js).
+        const ownTime = (await db.createClip({ app_id: 'live', vod_id: p2, stream_id: 4410, user_id: 9, title: 'garden moment',
+            start_time: 1, end_time: 3, duration_seconds: 2, visibility: 'public', status: 'ready' })).lastInsertRowid;
+        await sharing.register('clip', ownTime, 'public');
+        const clipNow = async () => [(await db.getClipById(ownTime)).visibility, (await sharing.shareOf('clip', ownTime)).audience];
         const columnOf = async (id) => (await db.getVodById(id)).visibility;
 
         assert.strictEqual((await call('GET', `/o/${rec}/master.m3u8`)).status, 200, 'the joined video plays while public');
@@ -149,7 +154,8 @@ const express = require('express');
         assert.strictEqual(await shareOf(p2), 'private', 'and its share row');
         assert.strictEqual((await call('GET', `/v/${p2}`, { as: STRANGER, headers: bytes })).status, 404, 'a stranger gets no part 2');
         assert.strictEqual((await call('GET', `/v/${p2}`, { headers: bytes })).status, 404, 'nor does anyone signed out');
-        console.log('✅ Private on the sheet: the joined video and every part follow');
+        assert.deepStrictEqual(await clipNow(), ['private', 'private'], 'a clip cut on part 2 in its own time follows the sheet');
+        console.log('✅ Private on the sheet: the joined video, every part and their clips follow');
 
         // ── A late call carrying the older choice never brings the video back ──
         await recordings.syncPart(p1, { visibility: 'public', syncAudience: sharing.syncAudience });
@@ -176,6 +182,7 @@ const express = require('express');
         assert.strictEqual((await call('GET', `/o/${rec}/master.m3u8`)).status, 200, 'the joined video plays');
         assert.deepStrictEqual([await columnOf(p2), await shareOf(p2)], ['public', 'public']);
         assert.strictEqual((await call('GET', `/v/${p2}`, { as: STRANGER, headers: bytes })).status, 200);
+        assert.deepStrictEqual(await clipNow(), ['private', 'private'], 'Everyone again never opens the clip');
 
         // ── Specific people on the sheet: private for everyone else, every part too ──
         r = await call('PUT', `/api/v1/vod/${p1}/share`, { as: OWNER, body: { audience: 'people', members: [] } });
@@ -194,6 +201,57 @@ const express = require('express');
         assert.strictEqual((await call('GET', `/v/${p2}`, { as: STRANGER, headers: bytes })).status, 404, 'so part 2 is missing to a stranger');
         assert.strictEqual((await call('GET', `/o/${rec}/master.m3u8`)).status, 404);
         console.log('✅ PUT /vods/:id keeps the other parts\' share rows in step');
+
+        // ── A VOD of one part made private on its sheet while its clip can't be lowered: the save fails, not read as done ──
+        // The sheet saved the audience and lowered the clips after commit, where a failure was only logged; the same
+        // audience saved again is no change (the sheet does nothing), so the clip stayed public for good.
+        {
+            const made = await call('POST', '/api/v1/live/vods', { body: { title: 'SOLO', user_id: 5, stream_id: 4420 } });
+            assert.strictEqual(made.status, 201, made.text);
+            const solo = made.body.id;
+            await raw.prepare('UPDATE media_objects SET owner_subject = ? WHERE id = ?').run(OWNER, (await db.getVodById(solo)).object_id);
+            await raw.prepare("DELETE FROM shares WHERE service = 'media' AND kind = 'vod' AND resource_id = ?").run(String(solo));
+            await sharing.register('vod', solo, 'public');
+            const clip = (await db.createClip({ app_id: 'live', vod_id: solo, stream_id: 4420, user_id: 9, title: 'solo moment',
+                start_time: 1, end_time: 3, duration_seconds: 2, visibility: 'public', status: 'ready' })).lastInsertRowid;
+            await sharing.register('clip', clip, 'public');
+            const soloNow = async () => [(await db.getVodById(solo)).visibility, (await db.getClipById(clip)).visibility, (await sharing.shareOf('clip', clip)).audience];
+            const caps = require('../server/vod/vod-clip-caps');
+            const realCap = caps.capInTx;
+            caps.capInTx = async () => { caps.capInTx = realCap; throw new Error('clip row locked'); };
+            r = await call('PUT', `/api/v1/vod/${solo}/share`, { as: OWNER, body: { audience: 'private' } });
+            caps.capInTx = realCap;
+            assert.ok(r.status >= 500, `a lowering that failed is not a saved sheet: ${r.status} ${r.text}`);
+            assert.deepStrictEqual(await soloNow(), ['public', 'public', 'public'], 'nothing half done');
+            r = await call('PUT', `/api/v1/vod/${solo}/share`, { as: OWNER, body: { audience: 'private' } });
+            assert.strictEqual(r.status, 200, r.text);
+            assert.deepStrictEqual(await soloNow(), ['private', 'private', 'private'], 'the owner\'s retry lowers the clip');
+            assert.strictEqual((await call('GET', `/c/${clip}`)).status, 404, 'and its watch page is missing signed out');
+        }
+        console.log('✅ a sheet whose clip lowering fails answers an error, and saving again lowers the clip');
+
+        // ── A public VOD that joins the private recording is made private there (#1021), and its own clips with it ──
+        {
+            const made = await call('POST', '/api/v1/live/vods', { body: { title: 'GARDEN (Part 3)', user_id: 5, stream_id: 4410 } });
+            assert.strictEqual(made.status, 201, made.text);
+            const p3 = made.body.id;
+            const f = new FormData();
+            f.append('chunk', new Blob([Buffer.alloc(40000, 1)], { type: 'video/webm' }), 'a.webm');
+            await call('POST', `/api/v1/live/vods/${p3}/chunks`, { body: f });
+            await finalizeVod(p3);
+            const clip = (await db.createClip({ app_id: 'live', vod_id: p3, stream_id: 4410, user_id: 9, title: 'late moment',
+                start_time: 1, end_time: 3, duration_seconds: 2, visibility: 'public', status: 'ready' })).lastInsertRowid;
+            await sharing.register('clip', clip, 'public');
+            assert.strictEqual(await columnOf(p1), 'private', 'the recording is private now');
+            r = await call('PUT', '/api/v1/live/recordings/stream:4410', { body: { parts: [p1, p2, p3] } });
+            assert.strictEqual(r.status, 200, r.text);
+            assert.strictEqual(await columnOf(p3), 'private', 'the part joins private');
+            assert.deepStrictEqual([(await db.getClipById(clip)).visibility, (await sharing.shareOf('clip', clip)).audience], ['private', 'private'],
+                'a clip of the joining part follows it');
+            assert.strictEqual((await model.getObject((await db.getClipById(clip)).object_id)).visibility, 'private', 'and its object');
+            assert.strictEqual((await call('GET', `/c/${clip}`)).status, 404, 'its watch page is missing signed out');
+        }
+        console.log('✅ a part that joins a private recording takes its clips along');
         console.log('recording share sheet: all passed');
     } finally {
         await new Promise((r) => server.close(r));

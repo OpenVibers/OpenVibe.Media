@@ -37,15 +37,18 @@ const http = require('http');
         VALUES (?, 'games', ?, ?, '/c.webm', 1, 'public', 0, 'ready', '2026-12-20 11:00:00') RETURNING id`);
     for (const id of [1, 2, 3, 4, 5, 6, 7]) await vod.run(id, `Video ${id}`, 1, 'public');
     await vod.run(9, 'Recording holder', 0, 'private');
-    await clip.run(11, 1, 'Clip 11');
-    await clip.run(12, 1, 'Clip 12');
+    // Clips 11 and 12 belong to video 4, which no route makes private: their own PUTs are what takes them out. Clip 14
+    // is video 1's own, which leaves Search with its video (vod-clip-caps.js).
+    await clip.run(11, 4, 'Clip 11');
+    await clip.run(12, 4, 'Clip 12');
+    await clip.run(14, 1, 'Clip 14 of video 1');
     await clip.run(13, 3, 'Clip 13 of video 3');
     // 20: deleted through admin storage's bulk delete; 21 and clip 22: a deleted account's; clip 23: the app marks it machine-made.
     for (const id of [20, 21]) await vod.run(id, `Video ${id}`, 1, 'public');
     await clip.run(22, 21, 'Clip 22 of an erased account');
     await clip.run(23, 7, 'Clip 23');
     for (const id of [1, 2, 3, 4, 5, 6, 7, 9, 20, 21]) await model.sync('vod', id);
-    for (const id of [11, 12, 13, 22, 23]) await model.sync('clip', id);
+    for (const id of [11, 12, 13, 14, 22, 23]) await model.sync('clip', id);
     const erasedSubject = 'usr_01JZ0000000000000000000000';
     await raw.prepare(`UPDATE media_objects SET owner_subject = ? WHERE id IN (SELECT object_id FROM vods WHERE id = 21 UNION SELECT object_id FROM clips WHERE id = 22)`).run(erasedSubject);
     // Videos 5 and 6 are the two parts of one recording.
@@ -82,12 +85,14 @@ const http = require('http');
     try {
         await search.sync();
         for (const id of [1, 2, 3, 4, 5, 6, 7, 20, 21]) assert.strictEqual((await last('vod', id)).event_type, 'media.index_document.upserted', `video ${id} is in Search`);
-        for (const id of [11, 12, 13, 22, 23]) assert.strictEqual((await last('clip', id)).event_type, 'media.index_document.upserted', `clip ${id} is in Search`);
+        for (const id of [11, 12, 13, 14, 22, 23]) assert.strictEqual((await last('clip', id)).event_type, 'media.index_document.upserted', `clip ${id} is in Search`);
 
         // ── PUT: private and unlisted go out of Search at once; public and a new title come back at once ──
         let r = await call('PUT', '/api/v1/games/vods/1', { visibility: 'private' });
         assert.strictEqual(r.status, 200, r.text);
         await gone('vod', 1, 'video made private');
+        assert.strictEqual((await db.getClipById(14)).visibility, 'private', 'its clip follows it');
+        await gone('clip', 14, 'a clip of a video made private, lowered with it');
         r = await call('PUT', '/api/v1/games/vods/7', { visibility: 'unlisted' });
         assert.strictEqual(r.status, 200, r.text);
         await gone('vod', 7, 'video made unlisted');
