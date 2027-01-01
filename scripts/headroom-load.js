@@ -215,7 +215,7 @@ async function runLoad(opts, s3) {
             const m = await measured(async () => await storage.moveToCold(row.id));
             const v = await vod(), play = await storage.resolvePlayback(v);
             const p = { name, offload_ok: !!m.result.ok, error: m.result.ok ? null : String(m.result.error || '').slice(0, 200), provider: v.storage_provider,
-                local_copy: fs.existsSync(file), plays_from: play ? (play.kind === 'file' ? 'local' : play.provider) : null,
+                local_copy: fs.existsSync(file), plays_from: play?.kind === 'file' ? 'local' : play?.kind === 'redirect' ? play.provider : null,
                 cpu_ms: m.cpu_ms, wall_ms: m.wall_ms, loop_ms: m.loop_ms, loop_busy: m.loop_busy, ...perOk(m, m.result.ok ? 1 : 0) };
             phases.push(p);
             return p;

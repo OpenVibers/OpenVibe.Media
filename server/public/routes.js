@@ -427,6 +427,9 @@ async function serveMediaRecord(kind, record, req, res) {
         }
         if (plan?.kind === 'file') filePath = plan.path;
         if (plan?.kind === 'resting') return require('../placement/b2-reads').sendResting(res);
+        // A cloud copy is stored but could not be served just now: 503 + Retry-After, so a site's proxy or a player
+        // tries again instead of showing a missing recording. Reached only after the privacy checks above.
+        if (!filePath && plan?.kind === 'unavailable') return require('../objects/routes').storageBusy(res, plan, 'Media file unavailable');
     }
 
     if (!filePath) return res.status(404).json({ error: 'Media file unavailable' });
