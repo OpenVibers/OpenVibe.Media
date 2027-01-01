@@ -9,6 +9,9 @@
 //   4. a finalize began while the route read the row, and ended before the read answered: the row it read still said
 //      recording, and the chunk was appended to the published file.
 // 5. A VOD deleted while the route read it answers 404, as a missing VOD does everywhere else (it was a 409).
+// 6. A VOD deleted after the route's own read found it (no session: a resume) answers 404 too, and nothing is written:
+//    the read said recording, so the chunk reopened a session, grew the file and updated no row (200 appended). The row
+//    is locked through the write now and read again under the lock. The same held read with the row kept still appends.
 // Still allowed: a resume after a restart (the row is recording), and a late chunk to a recording that waits for its
 // finalize retry (test/vod-finalize-merge-keep.test.js, case 3).
 const assert = require('assert');
@@ -188,6 +191,44 @@ const express = require('express');
         assert.ok(!routes.activeChunkUploads.has(Number(id5)));
         assert.ok(!fs.readdirSync(process.env.VOD_PATH).some((f) => f.startsWith('chunk-')), 'the chunk was removed');
         console.log('✅ a VOD deleted while the chunk was checked: 404, nothing written');
+
+        // ── 6. The VOD deleted after the route's own read found it (delete-during-resume-read) ──
+        const id6 = await record('Deleted after the read');
+        routes.activeChunkUploads.delete(Number(id6));   // a restart: no session in this process
+        const file6 = (await vod(id6)).file_path;
+        const bytes6 = fs.readFileSync(file6);
+        const h6 = hold(2);                              // 1: the write check, 2: the route's read (it finds the row)
+        const stale = call('POST', `/api/v1/live/vods/${id6}/chunks`, chunk(1, 2, 1000));
+        await h6.readDone;
+        await db.run('DELETE FROM vods WHERE id = ?', [id6]);
+        h6.go();
+        r = await stale;
+        assert.strictEqual(r.status, 404, `a chunk whose read found the row before it was deleted is 404 (${r.status} ${JSON.stringify(r.body)})`);
+        assert.deepStrictEqual(r.body, { error: 'VOD not found' });
+        assert.ok(fs.readFileSync(file6).equals(bytes6), 'the file did not grow');
+        assert.ok(!routes.activeChunkUploads.has(Number(id6)), 'no chunk session was opened');
+        assert.ok(!fs.readdirSync(process.env.VOD_PATH).some((f) => f.startsWith('chunk-')), 'the chunk was removed');
+        assert.strictEqual(fs.readdirSync(process.env.VOD_PATH).filter((f) => f.startsWith(`vod-live-${id6}-`)).length, 1, 'no new file was made');
+
+        // The same held read with the row kept: the resume appends (200, +1000 bytes).
+        const id7 = await record('Kept after the read');
+        routes.activeChunkUploads.delete(Number(id7));
+        const file7 = (await vod(id7)).file_path;
+        const size7 = fs.statSync(file7).size;
+        const h7 = hold(2);
+        const kept = call('POST', `/api/v1/live/vods/${id7}/chunks`, chunk(1, 1, 1000));
+        await h7.readDone;
+        h7.go();
+        r = await kept;
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+        assert.deepStrictEqual([r.body.status, r.body.chunkIndex], ['appended', 1]);
+        assert.strictEqual(fs.statSync(file7).size, size7 + 1000);
+        assert.strictEqual(Number((await vod(id7)).file_size), size7 + 1000, 'the row has the new length');
+        assert.ok(routes.activeChunkUploads.has(Number(id7)), 'the session is open again');
+        r = await call('POST', `/api/v1/live/vods/${id7}/chunks`, chunk(1, 1, 500));
+        assert.deepStrictEqual([r.status, r.body.status, r.body.chunkIndex], [200, 'appended', 2]);
+        assert.strictEqual(fs.statSync(file7).size, size7 + 1500);
+        console.log('✅ a VOD deleted after the chunk read it: 404, nothing written; kept, the resume appends');
     } finally {
         Date.now = realNow;
         server.close();

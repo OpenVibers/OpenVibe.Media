@@ -271,35 +271,71 @@ router.post('/:id/chunks', tenantAuth({ verb: 'write', allowUser: true }), chunk
                 return res.status(409).json({ error: why, code: 'media.vod.not_recording' });
             }
         }
-        if (!rec && vod.file_path && fs.existsSync(vod.file_path)) {
-            // Server restarted mid-upload — resume against the existing file.
-            rec = {
-                filePath: vod.file_path,
-                startTime: new Date(String(vod.created_at).replace(' ', 'T') + 'Z').getTime(),
-                chunkCount: 0,
-                currentSegmentId: segmentId,
-                currentSegmentPath: vod.file_path,
-            };
-            activeChunkUploads.set(vod.id, rec);
-        }
-
         if (!rec) {
-            // First chunk — establish the VOD file (contains the WebM header).
+            // This chunk opens the session: a resume against the existing file (the server restarted mid-upload) or
+            // the first chunk. The row is locked from here through the write and its update, so a delete waits for
+            // them; one that came after the read above leaves no row here (404, nothing written). What is written
+            // goes by this locked row, not the one read before.
             const ext = VOD_MIME_TO_EXT[baseMediaType(req.file.mimetype)] || '.webm';
-            const filename = `vod-${req.appId}-${vod.id}-${Date.now()}${ext}`;
-            const filePath = path.resolve(config.vod.path, filename);
-            fs.copyFileSync(req.file.path, filePath);
-            tools.cleanupTempFile(req.file.path);
-
-            await objects.withObject('vod', vod.id, async () => await db.run('UPDATE vods SET file_path = ?, file_size = ?, is_recording = 1 WHERE id = ?',
-                [filePath, fs.statSync(filePath).size, vod.id]));
-
-            rec = { filePath, startTime: Date.now(), chunkCount: 1, currentSegmentId: segmentId, currentSegmentPath: filePath };
-            chunkSessions.markChunk(rec);
-            activeChunkUploads.set(vod.id, rec);
-
-            console.log(`[VOD] Chunked recording started: vod ${vod.id} (${req.appId})`);
-            return res.json({ vodId: vod.id, chunkIndex: 0, status: 'created' });
+            const newPath = path.resolve(config.vod.path, `vod-${req.appId}-${vod.id}-${Date.now()}${ext}`);
+            // The session is opened before the commit, so a chunk waiting for the row finds it; a failed write
+            // takes it back, and the bytes with it. A retried transaction writes once.
+            let resumed = null;   // { path, before }: the file appended to, and its length before
+            let opened = null;
+            const undo = () => {
+                if (opened && activeChunkUploads.get(vod.id) === opened) activeChunkUploads.delete(vod.id);
+                opened = null;
+                if (resumed) { try { fs.truncateSync(resumed.path, resumed.before); } catch { /* */ } }
+                resumed = null;
+            };
+            let out;
+            try {
+                out = await objects.withObject('vod', (o) => (o.wrote ? vod.id : null), async () => {
+                    undo();
+                    const row = await db.get('SELECT * FROM vods WHERE id = ? AND app_id = ? FOR UPDATE', [vod.id, req.appId]);
+                    if (!row) return { gone: true };
+                    const why = _chunkRefusal(vod.id, row);
+                    if (why) return { why };
+                    const open = activeChunkUploads.get(vod.id);
+                    if (open) return { rec: open };   // another chunk opened it while this one waited for the row
+                    if (row.file_path && fs.existsSync(row.file_path)) {
+                        resumed = { path: row.file_path, before: fs.statSync(row.file_path).size };
+                        fs.appendFileSync(row.file_path, fs.readFileSync(req.file.path));
+                        opened = {
+                            filePath: row.file_path,
+                            startTime: new Date(String(row.created_at).replace(' ', 'T') + 'Z').getTime(),
+                            chunkCount: 1,
+                            currentSegmentId: segmentId,
+                            currentSegmentPath: row.file_path,
+                        };
+                        activeChunkUploads.set(vod.id, opened);
+                        const elapsed = Math.round((Date.now() - opened.startTime) / 1000);
+                        await db.run('UPDATE vods SET file_size = ?, duration_seconds = ? WHERE id = ?', [tools.getFileSizeSafe(row.file_path), elapsed, vod.id]);
+                        return { wrote: true, chunkIndex: 1, status: 'appended' };
+                    }
+                    // First chunk — establish the VOD file (contains the WebM header).
+                    fs.copyFileSync(req.file.path, newPath);
+                    opened = { filePath: newPath, startTime: Date.now(), chunkCount: 1, currentSegmentId: segmentId, currentSegmentPath: newPath };
+                    activeChunkUploads.set(vod.id, opened);
+                    await db.run('UPDATE vods SET file_path = ?, file_size = ?, is_recording = 1 WHERE id = ?', [newPath, fs.statSync(newPath).size, vod.id]);
+                    return { wrote: true, chunkIndex: 0, status: 'created' };
+                });
+            } catch (err) {
+                const first = !resumed;
+                undo();
+                if (first) tools.cleanupTempFile(newPath);
+                throw err;
+            }
+            if (!out.rec) tools.cleanupTempFile(req.file.path);
+            if (!out.wrote) tools.cleanupTempFile(newPath);   // an earlier attempt of a retried transaction may have made it
+            if (out.gone) return res.status(404).json({ error: 'VOD not found' });
+            if (out.why) return res.status(409).json({ error: out.why, code: 'media.vod.not_recording' });
+            if (out.wrote) {
+                chunkSessions.markChunk(opened);
+                if (out.status === 'created') console.log(`[VOD] Chunked recording started: vod ${vod.id} (${req.appId})`);
+                return res.json({ vodId: vod.id, chunkIndex: out.chunkIndex, status: out.status });
+            }
+            rec = out.rec;
         }
 
         if (rec.currentSegmentId !== segmentId) {
