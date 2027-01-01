@@ -405,7 +405,8 @@ function unavailableText(kind, reason) {
 /** opts.train: false when the uploader said no to AI training (robots meta noai, noimageai; server/ai-training.js). */
 /** opts.audience: the audience the route enforced (the share row's, else the column's); null when it was not read. */
 /** opts.signedQuery: `exp=…&sig=…` the route verified for this row; put on the player and download link only. */
-/** opts.sandbox: the row is a developer project's sandbox tenant's (ADR-014); its transcript answers look missing. */
+/** opts.sandbox: the row is a developer project's sandbox tenant's (ADR-014): the page is read as a private item's whatever
+ *  the column says (no Markdown twin, noindex, no structured data or summary, no transcript links), as the route reads it. */
 function renderWatchPage(kind, record, readiness = null, captionLangs = null, { train = true, audience = null, signedQuery = null, sandbox = false } = {}) {
     const isVod = kind === 'vod';
     const id = record.id;
@@ -414,6 +415,9 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null, { 
     // The player and the download link only: a page opened through the row's signed link reads its bytes with the same
     // signature (routes.js, signedQuery). The metadata below (og:video, contentUrl) never carries it.
     const playUrl = signedQuery ? `${rawUrl}&${signedQuery}` : rawUrl;
+    // The visibility the route enforced for the row's own page: a sandbox row is private (routes.js), so nothing below
+    // advertises it as public (index, a Markdown twin, a VideoObject) or links an answer that looks missing to a reader.
+    const visibility = sandbox ? 'private' : (record.visibility || (record.is_public ? 'public' : 'private'));
     const title = snip(record.title || (isVod ? `VOD #${id}` : `Clip #${id}`), 120);
     const ai = isAiClip(kind, record);
     // An AI clip is attributed to no person: the automation cut it from someone's stream.
@@ -428,12 +432,12 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null, { 
     const canonical = ownedByLive ? sourcePage(kind, record) : self;
     const playable = !readiness || !!readiness.playable;
     const publicVod = isVod && !record.clips_only
-        && (record.visibility || (record.is_public ? 'public' : 'private')) === 'public'
+        && visibility === 'public'
         && (!audience || audience === 'public');
     const preview = publicVod && playable && record.preview_url
         ? abs(require('../thumbnails/preview-service').normalizePreviewUrl(record.preview_url)) : null;
     // The owning app has the canonical page; unlisted items, AI clips and pages without a player never index.
-    const robots = playable && watchIndexable(kind, record) ? 'index, follow' : 'noindex, follow';
+    const robots = playable && !sandbox && watchIndexable(kind, record) ? 'index, follow' : 'noindex, follow';
     const sourceVod = ai && record.vod_id ? sourceVodHref(record) : null;
     const mime = VIDEO_MIME[path.extname(record.file_path || '').toLowerCase()] || 'video/mp4';
     const uploadDate = isoDate(record.created_at);
@@ -477,7 +481,7 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null, { 
     // by the page handler (captionLangs); absent param (crawl renders) or no track -> no element,
     // the M25 inert state. The shared player adopts these and its menu switches language.
     const captionTracks = Array.isArray(captionLangs)
-        ? captionLangs.map((e) => `\n      <track kind="subtitles" srclang="${esc(e.lang)}" label="${esc(e.label || e.lang)}" src="${esc(`${self}/captions.vtt?lang=${encodeURIComponent(e.lang)}`)}"${e.isDefault ? ' default' : ''}>`).join('')
+        ? captionLangs.map((e) => `\n      <track kind="subtitles" srclang="${esc(e.lang)}" label="${esc(e.label || e.lang)}" src="${esc(`${self}/captions.vtt?lang=${encodeURIComponent(e.lang)}${signedQuery ? `&${signedQuery}` : ''}`)}"${e.isDefault ? ' default' : ''}>`).join('')
         : '';
     const [stateTitle, stateText] = playable ? [null, null] : unavailableText(kind, readiness.reason);
     // No preload: a long recording is a fragmented MP4 whose moov has no duration, so Chrome keeps range-reading the
@@ -545,7 +549,7 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null, { 
   .h2 { font-size: 1rem; margin: 1.2rem 0 .3rem; color: var(--text); }`;
 
     // Structured data and the AI summary describe public items only; unlisted and private pages carry none.
-    const described = playable && (record.visibility || (record.is_public ? 'public' : 'private')) === 'public' && (ai || !!ownerUrl);
+    const described = playable && visibility === 'public' && (ai || !!ownerUrl);
     return pageFrame.page({
         ...(train === false ? { train: false } : {}),
         seo: {
@@ -569,10 +573,10 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null, { 
             ].filter(([, v]) => v != null),
             updated: uploadDate || undefined,
         } : undefined,
-        history: { type: isVod ? 'vod' : 'clip', title, image_url: thumb || null, private: (record.visibility || (record.is_public ? 'public' : 'private')) === 'private', mature: !!record.mature },
+        history: { type: isVod ? 'vod' : 'clip', title, image_url: thumb || null, private: visibility === 'private', mature: !!record.mature },
         footer: { variant: 'compact' },
         // A public or unlisted item has a Markdown twin; a private one is a person's own and has none.
-        agentLayer: (record.visibility || (record.is_public ? 'public' : 'private')) !== 'private',
+        agentLayer: visibility !== 'private',
     });
 }
 

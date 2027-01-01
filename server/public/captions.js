@@ -67,6 +67,12 @@ const sameSubject = (a, b) => !!a && !!b && a.type === b.type && a.id === b.id;
 /** The effective share audience, computed as serveMediaRecord computes it (share row wins
  *  over the column; people/private then ask the share list). */
 async function effectiveAudience(kind, record, req) {
+    // A developer project's sandbox tenant is never public (ADR-014): the watch route reads its row as private and asks
+    // no share row, so only the owning app, its own user or a signed URL for the row reads it (owner-access.js). The
+    // captions ask the same, no more: no share list, no claims owner. A lookup that fails throws (fail closed).
+    if (await db.isSandboxTenant(record.app_id)) {
+        return { audience: 'private', onList: false, ownerAccess: ownerAccessOf(record, req, kind), sandbox: true };
+    }
     const visibility = recordVisibility(record);
     let audience = visibility === 'private' ? 'private' : visibility === 'unlisted' ? 'link' : 'public';
     let onList = false;
@@ -157,14 +163,20 @@ async function gateStillServes(kind, record, req) {
     if (record.app_id != null && fresh.app_id != null && String(fresh.app_id) !== String(record.app_id)) return false;
     const gate = await effectiveAudience(kind, fresh, req);
     if (!mayServeTrack(gate, req)) return false;
-    if (await objectBlocksAnon(fresh, gate.ownerAccess, gate.audience)) return false;
+    if (await objectBlocksAnon(fresh, gate.ownerAccess, gate.audience, sandboxOwner(gate))) return false;
     return gate;
 }
 
 function mayServeTrack(gate, req) {
+    if (gate.sandbox) return gate.ownerAccess;   // the watch route's sandbox gate: owning app, own user, signed URL
     if (gate.audience === 'public' || gate.audience === 'link') return true;
     if (gate.audience === 'people') return gate.onList || gate.ownerAccess;
     return gate.ownerAccess || gate.onList || verifiedUserOf(req);   // private: owner or a canView-listed viewer (the claims owner), else a verified person -- then AI accepts or refuses the forwarded session
+}
+
+/** The sandbox bar's one exemption: the row is its sandbox tenant's and the watch route's own owner test passed. */
+function sandboxOwner(gate) {
+    return !!(gate && gate.sandbox && gate.ownerAccess);
 }
 
 /** Is a non-owner read barred by the CURRENT Media object right now (Reviews 6-7)?
@@ -173,13 +185,14 @@ function mayServeTrack(gate, req) {
  *  category, or a deleted object all bar. Bytes-pipeline lifecycle faults short of deletion
  *  still do not close captions the watch route serves. Fails closed. */
 const BARRED_CATEGORIES = new Set(['sex_acts', 'minor_sexual']);
-async function objectBlocksAnon(record, ownerAccess, audience) {
+async function objectBlocksAnon(record, ownerAccess, audience, sandboxOwnerAccess = false) {
     if (!record || !record.object_id) return false;
     try {
         const obj = await db.get('SELECT app_id, visibility, lifecycle_status, review_status, review_category, deleted_at FROM media_objects WHERE id = ?', [record.object_id]);
-        // Hard bars first (06:26): a missing, deleted, moderated or sandbox object bars
-        // EVERYONE, owner included -- the owner exemption below only ever waives the
-        // private-object visibility bar. No authoritative object: nothing may be
+        // Hard bars first (06:26): a missing, deleted or moderated object bars EVERYONE,
+        // owner included -- the owner exemption below only ever waives the private-object
+        // visibility bar. A sandbox object bars everyone but the reader the watch route lets
+        // in to its own sandbox row (owning app, own user, signed URL: sandboxOwnerAccess). No authoritative object: nothing may be
         // served from cache or AI under its id.
         if (!obj) return true;
         if (obj.deleted_at || obj.lifecycle_status === 'deleted') return true;
@@ -189,7 +202,7 @@ async function objectBlocksAnon(record, ownerAccess, audience) {
         if (obj.review_status === 'quarantined' || obj.review_status === 'hidden') return true;
         if (obj.review_status && obj.review_status !== 'clear' && obj.review_status !== 'pending') return true;
         if (BARRED_CATEGORIES.has(obj.review_category)) return true;
-        if (await db.isSandboxTenant(obj.app_id)) return true;
+        if (await db.isSandboxTenant(obj.app_id) && !(sandboxOwnerAccess && String(obj.app_id) === String(record.app_id))) return true;
         if (ownerAccess) return false;
         if (obj.review_status && obj.review_status !== 'clear') return true;
         // A private OBJECT bars only public/link audiences (03:48): a people share is
@@ -381,7 +394,7 @@ async function readLanguages(kind, record, req) {
     if (!objectId) return { langs: [] };
     const gate = await effectiveAudience(kind, record, req);
     if (!mayServeTrack(gate, req)) return { langs: [] };
-    if (await objectBlocksAnon(record, gate.ownerAccess, gate.audience)) return { langs: [] };
+    if (await objectBlocksAnon(record, gate.ownerAccess, gate.audience, sandboxOwner(gate))) return { langs: [] };
     const mayUseCache = gate.audience === 'public' && anonymousEligible(req);
     const key = objectId;
     if (mayUseCache) {
@@ -435,7 +448,7 @@ async function handle(kind, req, res) {
     if (!mayServeTrack(gate, req)) return notFound(res);
     // The current object authorizes before either cache read (Review 6): a moderation move
     // that leaves the legacy row and share untouched still closes the captions.
-    if (await objectBlocksAnon(record, gate.ownerAccess, gate.audience)) return notFound(res);
+    if (await objectBlocksAnon(record, gate.ownerAccess, gate.audience, sandboxOwner(gate))) return notFound(res);
     // The uploader's words: a track sent below says noai, noimageai when they (or, for a clip, its source's owner) said
     // no to AI training (server/ai-training.js; the kept answer only, as the bytes). Set on the 200 only.
     const aiTraining = require('../ai-training');
