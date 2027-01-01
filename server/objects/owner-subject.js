@@ -18,6 +18,10 @@
  *   - a non-null owner_subject is never overwritten. Every UPDATE is guarded by owner_subject IS NULL
  *     and by the owner it was resolved for (owner_app, owner_user_id), so a concurrent change wins;
  *   - an id Network does not know stays NULL and is reported; nothing is guessed;
+ *   - a subject whose account was deleted (an account_data_events deletion names it) is never written: the media
+ *     such a deletion kept under a hold stays without the erased person's id and is still found by its tenant's
+ *     user id when the hold is released (server/account-data.js eraseReleased). The check is in the UPDATE itself,
+ *     so a deletion recorded after Network answered still wins;
  *   - only the tenants in SOURCE_SYSTEMS are resolved, because the system names the user-id space.
  *
  * Network is asked with a service token only (capability identity.subject.resolve, audience
@@ -194,25 +198,37 @@ async function planChanges(db, subjects, { batch = DEFAULT_BATCH } = {}) {
 
 // ── Writes ───────────────────────────────────────────────────
 
+// A deletion's record (server/account-data.js) names the account in `subject` and, with the accounts merged into it,
+// in outcome.subjects. A record written before `subjects` existed has only `subject`.
+const ERASED_SUBJECT = `EXISTS (SELECT 1 FROM account_data_events d WHERE d.kind = 'deletion'
+    AND (d.subject = ? OR (CASE WHEN d.outcome LIKE '{%' THEN d.outcome::jsonb -> 'subjects' END) @> to_jsonb(?::text)))`;
+
 /**
  * Fill owner_subject on the planned rows, one transaction per `batch` rows. A row is written only if
- * it still has no subject and the same owner. -> { applied: [change], skipped: [change], batches }
+ * it still has no subject, the same owner, and the subject is not a deleted account's.
+ * -> { applied: [change], skipped: [change], erased: [change], batches }
  */
 async function applyChanges(db, changes, { batch = DEFAULT_BATCH, onBatch = null } = {}) {
     const set = db.prepare(`
         UPDATE media_objects SET owner_subject = ?, updated_at = ov_now()
-        WHERE id = ? AND owner_subject IS NULL AND COALESCE(owner_app, app_id) = ? AND owner_user_id = ?`);
-    const applied = [], skipped = [];
+        WHERE id = ? AND owner_subject IS NULL AND COALESCE(owner_app, app_id) = ? AND owner_user_id = ?
+          AND NOT ${ERASED_SUBJECT}`);
+    const deleted = db.prepare(`SELECT ${ERASED_SUBJECT} AS erased`);
+    const applied = [], skipped = [], erased = [];
     let batches = 0;
     for (let i = 0; i < changes.length; i += batch) {
         const slice = changes.slice(i, i + batch);
         await db.tx(async () => {
-            for (const c of slice) ((await set.run(c.owner_subject, c.id, c.owner_app, c.owner_user_id)).changes ? applied : skipped).push(c);
+            for (const c of slice) {
+                if ((await set.run(c.owner_subject, c.id, c.owner_app, c.owner_user_id, c.owner_subject, c.owner_subject)).changes) applied.push(c);
+                else if ((await deleted.get(c.owner_subject, c.owner_subject)).erased) erased.push(c);
+                else skipped.push(c);
+            }
         });
         batches++;
-        if (onBatch) onBatch({ batch: batches, rows: slice.length, applied: applied.length, skipped: skipped.length });
+        if (onBatch) onBatch({ batch: batches, rows: slice.length, applied: applied.length, skipped: skipped.length, erased: erased.length });
     }
-    return { applied, skipped, batches };
+    return { applied, skipped, erased, batches };
 }
 
 /**
@@ -245,11 +261,11 @@ async function rollbackChanges(db, entries, { apply = false, batch = DEFAULT_BAT
 
 /**
  * One reconcile pass (the service's job): resolve every owner still lacking a subject and fill their
- * objects. -> { owners, filled, skipped, unresolvable, unsupported, via }
+ * objects. -> { owners, filled, skipped, erased (left unnamed: a deleted account's), unresolvable, unsupported, via }
  */
 async function reconcileOnce(db, { resolver, batch = DEFAULT_BATCH } = {}) {
     const owners = await pendingOwners(db);
-    const out = { owners: owners.length, filled: 0, skipped: 0, unresolvable: 0, unsupported: 0, via: null };
+    const out = { owners: owners.length, filled: 0, skipped: 0, erased: 0, unresolvable: 0, unsupported: 0, via: null };
     if (!owners.length) return out;
     const callsBefore = resolver.state ? resolver.state.calls : 0;
     const r = await resolveOwners(owners, { resolver });
@@ -260,6 +276,7 @@ async function reconcileOnce(db, { resolver, batch = DEFAULT_BATCH } = {}) {
     const applied = await applyChanges(db, await planChanges(db, r.subjects, { batch }), { batch });
     out.filled = applied.applied.length;
     out.skipped = applied.skipped.length;
+    out.erased = applied.erased.length;
     return out;
 }
 

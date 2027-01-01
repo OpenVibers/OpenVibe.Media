@@ -31,7 +31,9 @@
  *                                     owner_subject yet, when Network maps that id to the subject (ownership).
  *                                     Media under a retention hold (ADR-006) is kept and counted, and listed in
  *                                     the deletion's record: once the hold is released, eraseReleased (the hourly
- *                                     objects sweep) erases it, if it is still the person's.
+ *                                     objects sweep) erases it, if it is still the person's. The owner-subject job
+ *                                     never writes a deleted account's subject, so what was kept without one stays
+ *                                     without it.
  *                                     Media then confirms with counts (POST /internal/account-deletions/:id/confirmations).
  */
 const fs = require('fs');
@@ -207,10 +209,12 @@ async function erase(db, subjects, { resolve } = {}) {
     const mine = ownedObjects(who);
     const objs = await db.prepare(`SELECT * FROM media_objects WHERE ${mine.where} AND lifecycle_status != 'deleted' ORDER BY (kind = 'thumbnail'), created_at`).all(...mine.params);
     const held = [];
+    const unnamed = [];   // kept, and without a Network id when listed: the owner-subject job must not name them (apply)
     for (const o of objs) {
         if (await eraseObject(db, o, erased)) continue;
         bump(retained, 'held_media');
         held.push(heldItem(o, subjects));
+        if (o.owner_subject == null) unnamed.push(o.id);
     }
     // Chat ownership bindings and legacy Chat creator attribution go with the erased person: Releases/ownership
     // transfers in Chat also clear through the internal route, this is the defense-in-depth Media-side erase. One
@@ -244,7 +248,7 @@ async function erase(db, subjects, { resolve } = {}) {
         }
     }
     try { require('./events').kick(); } catch { /* the relay polls anyway */ }
-    return { erased, retained, held };
+    return { erased, retained, held, unnamed };
 }
 
 /**
@@ -411,7 +415,7 @@ async function apply(ev, { db = require('./db/database').getDb(), send = network
         const subjects = [p.subject, ...(Array.isArray(p.aliases) ? p.aliases.filter((s) => SUBJECT_RE.test(String(s))) : [])];
         const sources = require('./broadcasts/private-source');
         const initiallyRevoked = new Set(await sources.revokeSubjectParts(db, subjects));
-        const counts = await erase(db, subjects, { resolve });
+        const { unnamed, ...counts } = await erase(db, subjects, { resolve });
         // Freeze any dedicated admission that won a race before the
         // generic tombstone. No legacy handler can confirm its private
         // bytes gone. Revoke before retrying any late canonical tombstone.
@@ -421,6 +425,13 @@ async function apply(ev, { db = require('./db/database').getDb(), send = network
             throw Error('Dedicated recorder erasure is pending');
         }
         await db.prepare('INSERT INTO account_data_events (id, kind, subject, outcome) VALUES (?, ?, ?, ?)').run(p.deletion_id, 'deletion', p.subject, JSON.stringify({ ...counts, subjects }));
+        // From this record on the owner-subject job writes none of these subjects. A kept object it named while the
+        // deletion ran (Network asked before the record existed) loses that id again: it is still found by its
+        // tenant's user id (heldItem), so eraseReleased takes it once the hold is released.
+        if (unnamed.length) {
+            await db.prepare(`UPDATE media_objects SET owner_subject = NULL, updated_at = ov_now() WHERE id IN ${inList(unnamed)} AND owner_subject IN ${inList(subjects)}`)
+                .run(...unnamed, ...subjects);
+        }
         console.log(`[AccountData] deletion ${p.deletion_id}: ${JSON.stringify({ erased: counts.erased, retained: counts.retained })}`);
         rec = await db.prepare('SELECT * FROM account_data_events WHERE id = ?').get(p.deletion_id);
         result = 'erased';
