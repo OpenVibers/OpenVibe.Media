@@ -262,6 +262,8 @@ function _newVodFile(src, appId, vodId, ext) {
 // Chunk writers of one VOD take turns, each through its commit or its undo (vodId → the last one's turn). An opener
 // shows its session before it commits (finalize and the idle checks see the upload); a chunk that appended to it
 // then would lose its bytes to the opener's undo, which truncates the file to its length before the opener wrote.
+// Stop (/complete, /finalize) takes a turn too, so it never takes an opener's session or reads the row before the
+// opener's commit or undo.
 const _chunkTurns = new Map();
 /** Run `fn` when every earlier chunk writer of the VOD in this process has finished. */
 async function _chunkTurn(vodId, fn) {
@@ -438,11 +440,17 @@ async function _finalizeHandler(req, res) {
             return res.status(202).json({ id: vod.id, status: 'finalizing' });
         }
 
-        const chunkRec = activeChunkUploads.get(vod.id);
-        activeChunkUploads.delete(vod.id);
-        const result = await finalizeVod(vod.id, {
-            startTimeMs: chunkRec?.startTime,
-            segmentPath: chunkRec && chunkRec.currentSegmentPath !== chunkRec.filePath ? chunkRec.currentSegmentPath : null,
+        // A chunk writer's turn (_chunkTurn): Stop takes the session and the finalize reads the row only after every
+        // chunk of this VOD that came before it has committed or undone. A first chunk shows its session before it
+        // commits; a finalize that read the row then saw no file, deleted the row the chunk committed a moment later
+        // (answered 200) and left its file behind.
+        const result = await _chunkTurn(vod.id, async () => {
+            const chunkRec = activeChunkUploads.get(vod.id);
+            activeChunkUploads.delete(vod.id);
+            return await finalizeVod(vod.id, {
+                startTimeMs: chunkRec?.startTime,
+                segmentPath: chunkRec && chunkRec.currentSegmentPath !== chunkRec.filePath ? chunkRec.currentSegmentPath : null,
+            });
         });
         if (!result) return res.status(409).json({ error: 'Nothing to finalize (finalization already in progress or VOD discarded)' });
         res.json(require('../views/real').privateAnswer(res, { vod: await vodPublic(result, { readiness: true, counts: true, realFor: require('../views/real').tenantRealFor(req) }) }));

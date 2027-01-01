@@ -22,6 +22,14 @@
 //    too, and B answered 200 with a length the file did not have (41,500 recorded, 40,000 on disk). Chunk writers of
 //    a VOD take turns through their commit or undo now: B writes after A, as a resume (A undone) or onto A's
 //    committed session.
+// 10. stop-during-first-commit: Stop that came while a first chunk had shown its session and not yet committed took
+//    that session, and its finalize read the row before the commit (PostgreSQL: another connection sees no file yet).
+//    The chunk committed and answered 200; the finalize then deleted the row as empty (409) and left the file behind.
+//    Stop takes its turn with the chunk writers now, so it reads the row after the commit: 200, the recording kept. A
+//    VOD that never got a chunk is still discarded.
+// 11. The same stale read in a finalize that is not Stop (the vod.finalize job, another process's writer): the row is
+//    locked and read again before the empty-row delete. One that has a file now is finalized (or, with a session open
+//    here, left to it); it is not deleted.
 // Still allowed: a resume after a restart (the row is recording), and a late chunk to a recording that waits for its
 // finalize retry (test/vod-finalize-merge-keep.test.js, case 3).
 const assert = require('assert');
@@ -357,6 +365,119 @@ const express = require('express');
         await waiter(true);
         await waiter(false);
         console.log('✅ a chunk while a resume is open: kept through the resume\'s undo (40,500) and after its commit (41,500)');
+
+        // ── 10. stop-during-first-commit: Stop while a first chunk has shown its session and not yet committed ──
+        // PGlite runs one transaction at a time, so a read during the chunk's transaction would wait for its commit.
+        // PostgreSQL does not wait: another connection reads the row as it was before the chunk. Stop's reads while the
+        // chunk is uncommitted are answered with that row here (and the legacy-protection read with nothing).
+        {
+            const made10 = await call('POST', '/api/v1/live/vods', { title: 'Stop during the first commit', user_id: 5, visibility: 'public' });
+            const vid = made10.body.id;
+            const before = await vod(vid);
+            assert.strictEqual(before.file_path, null);
+            const realDbGet = db.get;
+            let stale = false, gets = 0, stopAt1, stopGo1, stopGo2, aHeld, aGo;
+            const stopCall1 = new Promise((r) => { stopAt1 = r; });
+            const stopGate1 = new Promise((r) => { stopGo1 = r; });
+            const stopGate2 = new Promise((r) => { stopGo2 = r; });
+            const aAtUpdate = new Promise((r) => { aHeld = r; });
+            const aGate = new Promise((r) => { aGo = r; });
+            let staleReads = 0;
+            db.getVodById = async (...a) => {
+                if (Number(a[0]) !== Number(vid)) return await realGet.apply(db, a);
+                if (++gets === 1) { stopAt1(); await stopGate1; return { ...before }; }   // Stop's own read, held
+                if (!stale) return await realGet.apply(db, a);
+                if (++staleReads === 1) await stopGate2;                              // a finalize read of the old row
+                return { ...before };
+            };
+            db.get = async (sql, ...rest) => {
+                if (stale && /media_broadcast_parts/.test(sql)) return undefined;
+                return await realDbGet.call(db, sql, ...rest);
+            };
+            db.run = async function (sql, ...rest) {
+                if (/^UPDATE vods SET file_path = \?, file_size = \?, is_recording = 1 WHERE id = \?$/.test(sql) && Number(rest[0][2]) === Number(vid)) {
+                    aHeld(); await aGate;
+                }
+                return await realRun.call(this, sql, ...rest);
+            };
+            objects.withObject = async function (kind, ids, ...rest) {
+                try { return await realWithObject.call(this, kind, ids, ...rest); } finally {
+                    if (kind === 'vod' && typeof ids === 'function') stale = false;       // the chunk's transaction ended
+                }
+            };
+            let ra, rs;
+            try {
+                const stop = call('POST', `/api/v1/live/vods/${vid}/complete`);
+                await stopCall1;                                                      // Stop is past its auth
+                const a = call('POST', `/api/v1/live/vods/${vid}/chunks`, chunk(1, 0x0c));
+                await aAtUpdate;                                                      // the session is shown, not committed
+                assert.ok(routes.activeChunkUploads.has(Number(vid)), 'the first chunk shows its session before it commits');
+                stale = true;
+                stopGo1();
+                await new Promise((r) => setImmediate(r));                            // Stop runs to its next wait (no timer)
+                aGo();
+                ra = await a;
+                stopGo2();
+                rs = await stop;
+            } finally {
+                db.getVodById = realGet; db.get = realDbGet; db.run = realRun; objects.withObject = realWithObject;
+                stopGo1(); stopGo2(); aGo();
+            }
+            assert.deepStrictEqual([ra.status, ra.body && ra.body.status], [200, 'created'], JSON.stringify(ra.body));
+            assert.strictEqual(rs.status, 200, `Stop just after the first commit finalizes the recording (${rs.status} ${JSON.stringify(rs.body)})`);
+            const row = await vod(vid);
+            assert.ok(row, 'the acknowledged recording is kept');
+            assert.ok(row.file_path && fs.existsSync(row.file_path), 'its file is the row\'s');
+            assert.ok(fs.readFileSync(row.file_path).equals(Buffer.alloc(20000, 0x0c)), 'the chunk is in it');
+            assert.deepStrictEqual([row.is_recording, row.health_status], [0, 'ok']);
+            assert.ok(!routes.activeChunkUploads.has(Number(vid)), 'the session was closed by Stop');
+
+            // Genuinely empty: no chunk ever came. Stop discards it, as before.
+            const empty = await call('POST', '/api/v1/live/vods', { title: 'Never a chunk', user_id: 5, visibility: 'public' });
+            r = await call('POST', `/api/v1/live/vods/${empty.body.id}/complete`);
+            assert.strictEqual(r.status, 409, JSON.stringify(r.body));
+            assert.ok(!(await vod(empty.body.id)), 'the empty row is deleted');
+        }
+        console.log('✅ Stop during a first chunk\'s commit: the recording is kept and finalized; an empty VOD is discarded');
+
+        // ── 11. A finalize's read older than a first chunk committed elsewhere: rechecked under the row lock ──
+        {
+            const finalize = require('../server/vod/finalize');
+            const lateWriter = async (withSession) => {
+                const made = await call('POST', '/api/v1/live/vods', { title: 'Written after the read', user_id: 5, visibility: 'public' });
+                const vid = made.body.id;
+                const before = await vod(vid);
+                const file = path.resolve(process.env.VOD_PATH, `vod-live-${vid}-${realNow()}.webm`);
+                let first = true;
+                db.getVodById = async (...a) => {
+                    if (Number(a[0]) !== Number(vid) || !first) return await realGet.apply(db, a);
+                    first = false;
+                    // The finalize read the row; then another writer committed the first chunk (no session here).
+                    fs.writeFileSync(file, Buffer.alloc(20000, 0x0d));
+                    await realRun.call(db, 'UPDATE vods SET file_path = ?, file_size = ?, is_recording = 1 WHERE id = ?', [file, 20000, vid]);
+                    if (withSession) routes.activeChunkUploads.set(Number(vid), { filePath: file, startTime: realNow(), chunkCount: 1, currentSegmentId: 1, currentSegmentPath: file });
+                    return { ...before };
+                };
+                let out;
+                try { out = await finalize.finalizeVod(vid, { fromJob: true }); } finally { db.getVodById = realGet; }
+                const row = await vod(vid);
+                assert.ok(row, 'the row with a file is not deleted');
+                assert.strictEqual(row.file_path, file);
+                assert.ok(fs.existsSync(file), 'its file is kept');
+                return { out, row, vid };
+            };
+            let w = await lateWriter(false);
+            assert.ok(w.out, 'the finalize answers the recording');
+            assert.deepStrictEqual([w.row.is_recording, w.row.health_status], [0, 'ok'], 'it is finalized from the file now there');
+            w = await lateWriter(true);
+            assert.strictEqual(w.row.is_recording, 1, 'a session open here is left to write it (its Stop finalizes)');
+            routes.activeChunkUploads.delete(Number(w.vid));
+
+            const empty = await call('POST', '/api/v1/live/vods', { title: 'Still empty', user_id: 5, visibility: 'public' });
+            assert.strictEqual(await finalize.finalizeVod(empty.body.id, { fromJob: true }), null);
+            assert.ok(!(await vod(empty.body.id)), 'an empty row is still deleted');
+        }
+        console.log('✅ a first chunk committed after a finalize read the row: rechecked under lock, kept');
     } finally {
         Date.now = realNow;
         server.close();

@@ -340,9 +340,25 @@ async function _doFinalize(vodId, opts) {
         // No media was ever written (ingest started but produced nothing, or the
         // process died before ffmpeg opened the file). Nothing to review — delete
         // the row so a 0:00 ghost never reaches listings.
-        console.warn(`[VOD] vod ${vodId}: no recording file — deleting empty row`);
-        await _commitVodOutcome(vod, 'vod.failed', async () => await db.run('DELETE FROM vods WHERE id = ?', [vodId]), () => vod);
-        return null;
+        // What was read above may be old: a first chunk that had already passed its checks commits its file after it
+        // (another connection, another process). The row is locked and read again before it goes; one that has a
+        // file now is a recording, not an empty row.
+        let now = null;
+        await _commitVodOutcome(vod, 'vod.failed', async () => {
+            const row = await db.get('SELECT file_path, storage_provider FROM vods WHERE id = ? FOR UPDATE', [vodId]);
+            if (row && (row.file_path !== vod.file_path || row.storage_provider !== vod.storage_provider
+                || (row.file_path && fs.existsSync(row.file_path)))) {
+                now = row;
+                throw new Error('the row has a recording file now');
+            }
+            console.warn(`[VOD] vod ${vodId}: no recording file — deleting empty row`);
+            await db.run('DELETE FROM vods WHERE id = ?', [vodId]);
+        }, () => vod);
+        if (!now) return null;
+        // A session open here writes to it still: its own Stop finalizes it. Otherwise finalize what is there now (once).
+        if (require('./chunk-sessions').sessions.has(vodId) || opts.reread) return await db.getVodById(vodId);
+        console.warn(`[VOD] vod ${vodId}: a recording file was written while it was finalized — finalizing that`);
+        return await _doFinalize(vodId, { ...opts, reread: true });
     }
 
     const issues = [];
