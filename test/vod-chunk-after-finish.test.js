@@ -17,6 +17,11 @@
 //    nothing (20,000 bytes left of 40,000). Each opener has its own file name now and removes only a file it made.
 // 8. A file already at the name an opener would take (a recorder of the same VOD in the same millisecond) is neither
 //    overwritten by a first chunk nor deleted when the opener's transaction fails.
+// 9. resume-rollback-with-waiter: a chunk B that came while a resuming chunk A had shown its session and not yet
+//    committed appended to A's session; A's update failed and its undo cut the file back to before A, taking B's bytes
+//    too, and B answered 200 with a length the file did not have (41,500 recorded, 40,000 on disk). Chunk writers of
+//    a VOD take turns through their commit or undo now: B writes after A, as a resume (A undone) or onto A's
+//    committed session.
 // Still allowed: a resume after a restart (the row is recording), and a late chunk to a recording that waits for its
 // finalize retry (test/vod-finalize-merge-keep.test.js, case 3).
 const assert = require('assert');
@@ -288,6 +293,70 @@ const express = require('express');
         assert.ok(/^vod-live-\d+-\d{13}\.webm$/.test(path.basename(row9.file_path)), `the name keeps its shape (${path.basename(row9.file_path)})`);
         assert.ok(fs.readFileSync(row9.file_path).equals(Buffer.alloc(20000, 0x44)));
         console.log('✅ a name already taken: kept on a failed opener, not overwritten by a first chunk');
+
+        // ── 9. resume-rollback-with-waiter: B's chunk comes while A's resume is open and not committed ──
+        const objects = require('../server/objects/model');
+        const realRun = db.run, realWithObject = objects.withObject, realAppend = fs.appendFileSync;
+        const waiter = async (fail) => {
+            const vid = await record(fail ? 'Resume undone, one waiting' : 'Resume committed, one waiting');
+            routes.activeChunkUploads.delete(Number(vid));   // a restart: no session in this process
+            const file = (await vod(vid)).file_path;
+            const base = fs.readFileSync(file);
+            assert.strictEqual(base.length, 40000);
+            const hB = hold(2);                              // B: the write check, then the route's read (held)
+            const b = call('POST', `/api/v1/live/vods/${vid}/chunks`, chunk(1, 0x0b, 500));
+            await hB.readDone;
+            // A's resume: held in its row update, after it appended and showed its session; failed once when `fail`.
+            let aHeld, aGo, aUpdates = 0;
+            const aAtUpdate = new Promise((r) => { aHeld = r; });
+            const aGate = new Promise((r) => { aGo = r; });
+            db.run = async function (sql, ...rest) {
+                if (/^UPDATE vods SET file_size = \?, duration_seconds = \? WHERE id = \?$/.test(sql) && ++aUpdates === 1) {
+                    aHeld(); await aGate;
+                    if (fail) throw new Error('database gone');
+                }
+                return await realRun.call(this, sql, ...rest);
+            };
+            // B's own row update (the append path), held until A has answered.
+            let bGo, bAppended = 0;
+            const bGate = new Promise((r) => { bGo = r; });
+            objects.withObject = async function (kind, ids, ...rest) {
+                if (kind === 'vod' && typeof ids !== 'function' && Number(ids) === Number(vid)) await bGate;
+                return await realWithObject.call(this, kind, ids, ...rest);
+            };
+            fs.appendFileSync = function (target, data, ...rest) {
+                if (target === file && data.length === 500 && aUpdates === 1) bAppended++;
+                return realAppend.call(this, target, data, ...rest);
+            };
+            try {
+                const a = call('POST', `/api/v1/live/vods/${vid}/chunks`, chunk(1, 0x0a, 1000));
+                await aAtUpdate;
+                assert.ok(routes.activeChunkUploads.has(Number(vid)), 'A shows its session before it commits');
+                hB.go();
+                await new Promise((r) => setImmediate(r));   // B runs to its next wait (no timer)
+                assert.strictEqual(bAppended, 0, 'B did not write while A could still be undone');
+                aGo();
+                const ra = await a;
+                assert.strictEqual(ra.status, fail ? 500 : 200, JSON.stringify(ra.body));
+                bGo();
+                const rb = await b;
+                assert.deepStrictEqual([rb.status, rb.body && rb.body.status], [200, 'appended'], JSON.stringify(rb.body));
+            } finally {
+                db.run = realRun; objects.withObject = realWithObject; fs.appendFileSync = realAppend;
+                aGo(); bGo();
+            }
+            const want = fail ? Buffer.concat([base, Buffer.alloc(500, 0x0b)])
+                : Buffer.concat([base, Buffer.alloc(1000, 0x0a), Buffer.alloc(500, 0x0b)]);
+            const got = fs.readFileSync(file);
+            assert.strictEqual(got.length, want.length, `the file has ${got.length} bytes`);
+            assert.ok(got.equals(want), fail ? 'B\'s chunk is kept after A\'s undo' : 'A\'s chunk, then B\'s');
+            assert.strictEqual(Number((await vod(vid)).file_size), want.length, 'the row has the file\'s length');
+            assert.strictEqual(routes.activeChunkUploads.get(Number(vid)).filePath, file, 'one session, on the row\'s file');
+            assert.ok(!fs.readdirSync(process.env.VOD_PATH).some((f) => f.startsWith('chunk-')), 'the uploads were removed');
+        };
+        await waiter(true);
+        await waiter(false);
+        console.log('✅ a chunk while a resume is open: kept through the resume\'s undo (40,500) and after its commit (41,500)');
     } finally {
         Date.now = realNow;
         server.close();

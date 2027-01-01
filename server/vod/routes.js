@@ -259,6 +259,23 @@ function _newVodFile(src, appId, vodId, ext) {
     }
 }
 
+// Chunk writers of one VOD take turns, each through its commit or its undo (vodId → the last one's turn). An opener
+// shows its session before it commits (finalize and the idle checks see the upload); a chunk that appended to it
+// then would lose its bytes to the opener's undo, which truncates the file to its length before the opener wrote.
+const _chunkTurns = new Map();
+/** Run `fn` when every earlier chunk writer of the VOD in this process has finished. */
+async function _chunkTurn(vodId, fn) {
+    const before = _chunkTurns.get(vodId) || Promise.resolve();
+    let done;
+    const turn = before.then(() => new Promise((r) => { done = r; }));
+    _chunkTurns.set(vodId, turn);
+    await before;
+    try { return await fn(); } finally {
+        done();
+        if (_chunkTurns.get(vodId) === turn) _chunkTurns.delete(vodId);
+    }
+}
+
 router.post('/:id/chunks', tenantAuth({ verb: 'write', allowUser: true }), chunkUpload.single('chunk'), async (req, res) => {
     try {
         const vod = await _getVodForWrite(req, res);
@@ -286,14 +303,29 @@ router.post('/:id/chunks', tenantAuth({ verb: 'write', allowUser: true }), chunk
                 return res.status(409).json({ error: why, code: 'media.vod.not_recording' });
             }
         }
+        // From here one chunk writer of this VOD at a time. The session is read again: one found above may be an
+        // opener's that has been undone since, and one opened since is committed now.
+        return await _chunkTurn(vod.id, async () => await _writeChunk(req, res, vod, segmentId));
+    } catch (err) {
+        console.error('[VOD] Chunk upload error:', err.message);
+        if (req.file) tools.cleanupTempFile(req.file.path);
+        res.status(500).json({ error: 'Failed to save chunk' });
+    }
+});
+
+/** Write one chunk of `vod` (its turn, see _chunkTurn): open the session, or append to the open one. */
+async function _writeChunk(req, res, vod, segmentId) {
+    try {
+        let rec = activeChunkUploads.get(vod.id);
         if (!rec) {
             // This chunk opens the session: a resume against the existing file (the server restarted mid-upload) or
             // the first chunk. The row is locked from here through the write and its update, so a delete waits for
             // them; one that came after the read above leaves no row here (404, nothing written). What is written
             // goes by this locked row, not the one read before.
             const ext = VOD_MIME_TO_EXT[baseMediaType(req.file.mimetype)] || '.webm';
-            // The session is opened before the commit, so a chunk waiting for the row finds it; a failed write
-            // takes it back, and the bytes with it. A retried transaction writes once. Only a file this request made
+            // The session is opened before the commit (finalize and the idle checks see the upload); no other chunk
+            // of this VOD writes until this one has committed or undone (_chunkTurn). A failed write takes the
+            // session back, and the bytes with it. A retried transaction writes once. Only a file this request made
             // is removed: a chunk that finds another's session leaves that one's file alone.
             let resumed = null;   // { path, before }: the file appended to, and its length before
             let made = null;      // the new file this attempt made
@@ -393,7 +425,7 @@ router.post('/:id/chunks', tenantAuth({ verb: 'write', allowUser: true }), chunk
         if (req.file) tools.cleanupTempFile(req.file.path);
         res.status(500).json({ error: 'Failed to save chunk' });
     }
-});
+}
 
 async function _finalizeHandler(req, res) {
     try {
