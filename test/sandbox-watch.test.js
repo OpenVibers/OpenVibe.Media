@@ -145,6 +145,19 @@ const { spawnSync } = require('child_process');
         }
         console.log('✅ /v /c: sandbox rows look missing; a signed URL reads them');
 
+        // no-dead-transcript: a sandbox recording's transcript answers look missing (below), so its signed watch page
+        // offers no transcript action at all; a production recording's page links the JSON and that link opens.
+        const transcriptLinks = (html) => [...html.matchAll(/<a class="btn ghost" href="([^"]+\/transcript\.(?:json|txt))"/g)].map((m) => m[1]);
+        const sandboxPage = await get(`/v/1${signed.search}`, nav);
+        assert.strictEqual(sandboxPage.status, 200, 'signed sandbox VOD page');
+        assert.deepStrictEqual(transcriptLinks(sandboxPage.text), [], 'the signed sandbox VOD page offers no transcript link');
+        const productionPage = await get('/v/2', nav);
+        assert.strictEqual(productionPage.status, 200, 'production VOD page');
+        const json = transcriptLinks(productionPage.text).find((u) => u.endsWith('/transcript.json'));
+        assert.ok(json, 'the production VOD page links its JSON transcript');
+        assert.strictEqual((await get(new URL(unescape(json)).pathname)).status, 200, 'and that link opens');
+        console.log('✅ no-dead-transcript: no transcript link on a sandbox page; production\'s opens');
+
         // The transcript answers: a sandbox recording's title and words look missing; production's are served.
         for (const p of ['/transcript.json', '/transcript.txt']) {
             assert.strictEqual((await get(`/v/2${p}`)).status, 200, `production ${p} serves`);

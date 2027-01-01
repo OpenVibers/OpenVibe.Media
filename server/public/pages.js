@@ -405,7 +405,8 @@ function unavailableText(kind, reason) {
 /** opts.train: false when the uploader said no to AI training (robots meta noai, noimageai; server/ai-training.js). */
 /** opts.audience: the audience the route enforced (the share row's, else the column's); null when it was not read. */
 /** opts.signedQuery: `exp=…&sig=…` the route verified for this row; put on the player and download link only. */
-function renderWatchPage(kind, record, readiness = null, captionLangs = null, { train = true, audience = null, signedQuery = null } = {}) {
+/** opts.sandbox: the row is a developer project's sandbox tenant's (ADR-014); its transcript answers look missing. */
+function renderWatchPage(kind, record, readiness = null, captionLangs = null, { train = true, audience = null, signedQuery = null, sandbox = false } = {}) {
     const isVod = kind === 'vod';
     const id = record.id;
     const self = `${config.publicUrl}/${isVod ? 'v' : 'c'}/${id}`;
@@ -518,7 +519,7 @@ function renderWatchPage(kind, record, readiness = null, captionLangs = null, { 
   <div class="actions">
     ${playable ? `<a class="btn ghost" href="${esc(playUrl)}" download>Download ${isVod ? 'VOD' : 'clip'}</a>` : ''}
     ${publicVod ? `<a class="btn ghost" href="${esc(`${self}/transcript.txt`)}">Transcript (text)</a>` : ''}
-    ${isVod ? `<a class="btn ghost" href="${esc(`${self}/transcript.json`)}">Transcript (JSON)</a>` : ''}
+    ${isVod && !sandbox ? `<a class="btn ghost" href="${esc(`${self}/transcript.json`)}">Transcript (JSON)</a>` : ''}
     ${preview ? `<a class="btn ghost" href="${esc(preview)}">Short preview</a>` : ''}
     <button type="button" class="btn ghost" data-ov-share-sheet data-kind="${isVod ? 'vod' : 'clip'}" data-id="${id}"
       data-title="${esc(title)}" data-url="${self}" data-text="${esc(description)}"${thumb ? ` data-image="${esc(thumb)}"` : ''}>Share</button>

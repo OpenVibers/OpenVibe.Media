@@ -361,7 +361,7 @@ async function serveMediaRecord(kind, record, req, res) {
         res.set('Cache-Control', cache.htmlHeaders(visibility === 'public' && audience === 'public' && shareRead ? { maxAge: 60, swr: 0 } : { private: true }));
         const captionLangs = await require('./captions').languagesForRecord(kind, record, req).catch(() => []);
         if (!train) require('openvibe-shared/agent-layer').noTraining(res);
-        return res.type('html').send(pages.renderWatchPage(kind, record, await require('../objects/readiness').forRow(record), captionLangs, { train, audience: shareRead ? audience : null, signedQuery }));
+        return res.type('html').send(pages.renderWatchPage(kind, record, await require('../objects/readiness').forRow(record), captionLangs, { train, audience: shareRead ? audience : null, signedQuery, sandbox }));
     }
     if (drill.refuseBytes(res)) return;
 
