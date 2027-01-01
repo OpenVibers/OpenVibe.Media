@@ -35,7 +35,8 @@
  *                           or that a hold or delete overtook, is removed again (it was never recorded)
  *   demote(id, ctx)         remove the R2 copy, after the canonical copy is confirmed good (hashed again, or HEAD
  *                           and receipt for B2) against the row it was read from, which stays locked, and is
- *                           compared again, while the R2 copy and its row are removed
+ *                           compared again (and the object's holds read again), while the R2 copy and its row
+ *                           are removed
  *   candidates({ appId })   what the policy would promote now, and what would refuse it (database only)
  *   report({ appId })       the operator views' part (database only), with the objects over promoteMaxSizeMb
  *                           that have the demand to promote counted apart (oversizeBlocked)
@@ -500,6 +501,7 @@ async function demote(objectId, ctx = {}) {
     // the canonical row it was made against (its key, state and recorded receipt): a row that changed since it was read
     // (a receipt recorded during the B2 read-cap wait or the HEAD) is checked again, and the row is held locked, and
     // compared once more, while the R2 copy and its row are removed. A change that wins the lock restarts the check.
+    // Holds are read again under the same lock: one that committed before it refuses, one placed after it waits.
     let checked = { obj, loc: canon };
     for (let attempt = 1; ; attempt++) {
         const settled = await settledCanonical(checked);
@@ -511,9 +513,16 @@ async function demote(objectId, ctx = {}) {
         }
         if (!settings.active) return await log('dry_run', `gate off (active = false): would demote: ${why}`);
         const out = await db.getDb().tx(async () => {
-            // The object row, then its canonical location row: a write to either waits until the R2 copy is gone or kept.
-            await db.get('SELECT id FROM media_objects WHERE id = ? FOR UPDATE', [obj.id]);
+            // The object row and the rows its holds are read from (a clip's source VOD), then its canonical location
+            // row: a write to the canonical row, and a hold placed on any of them (model.placeHold locks the row it
+            // holds), waits until the R2 copy is gone or kept.
+            await db.all(`SELECT id FROM media_objects WHERE id = @id
+                    OR id IN (SELECT r.to_object_id FROM media_relationships r WHERE r.from_object_id = @id AND r.relation = 'clip_of')
+                    OR id IN (SELECT v.object_id FROM clips c JOIN vods v ON v.id = c.vod_id WHERE c.object_id = @id)
+                ORDER BY id FOR UPDATE`, { id: obj.id });
             await db.get('SELECT id FROM media_locations WHERE id = ? FOR UPDATE', [checked.loc.id]);
+            // A hold that committed after the check above and before these locks still freezes placement.
+            if ((await db.get(`SELECT ${db.heldSql('@id')} AS held`, { id: obj.id })).held) return { held: true };
             const now = await canonicalNow(obj.id);
             if (canonicalFingerprint(now) !== canonicalFingerprint(checked)) return { changed: now };
             await events().recordPlacement('media.replica.draining', obj.app_id, subjectOf(obj), {
@@ -535,6 +544,9 @@ async function demote(objectId, ctx = {}) {
             });
             return { done: true };
         });
+        if (out.held) {
+            return await log('refused', `${why}; refused: the object was put under a hold before the R2 copy was removed (the R2 copy is kept)`, { error: 'held', held: true });
+        }
         if (out.failed) {
             events().kick();
             return await log('failed', `${why}; the R2 copy could not be removed`, { error: out.failed.message });

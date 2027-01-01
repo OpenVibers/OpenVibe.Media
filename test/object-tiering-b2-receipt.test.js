@@ -3,7 +3,8 @@
 // confirmCanonical). A B2 canonical copy is checked by HEAD: its size, and its SHA-256 upload receipt (B2's sha256
 // file info) against the object's sha256. Same-size other bytes in B2 must not pass, or the good R2 copy is deleted
 // and only the wrong bytes are left. A copy stored before receipts (no receipt shown or recorded) keeps the size check.
-// The check rests on the canonical row it was made against: a receipt recorded during the check restarts it.
+// The check rests on the canonical row it was made against: a receipt recorded during the check restarts it, and a
+// hold placed at any point before the rows are locked for the removal refuses it.
 const assert = require('assert');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -150,6 +151,34 @@ const path = require('path');
     assert.strictEqual(r.outcome, 'refused', JSON.stringify(r));
     assert.ok(/HEAD names none/.test(r.error), r.error);
     assert.ok(await r2Kept(afterCheck), 'a receipt recorded after the check keeps the R2 copy and its row');
+
+    // hold-before-lock: a good copy (its receipt names the object's bytes) passes the check, and a hold commits after
+    // the last hold check and before the demotion locks the rows. The hold freezes placement: refused, R2 kept.
+    const holdLate = await addObject({ shown: 'own', recorded: 'object' });
+    heldCalls = 0;
+    model.isHeld = async (id) => {
+        if (id !== holdLate.id) return await isHeld(id);
+        if (++heldCalls === 2) {                                                   // 1: the frame; 2: after the check
+            await model.placeHold({ object_id: holdLate.id, kind: 'creator_pin', reason: 'test: hold before the lock' });
+            return false;                                                          // read just before the hold committed
+        }
+        return await isHeld(id);
+    };
+    try { r = await tiering.demote(holdLate.id, { reason: 'test' }); } finally { model.isHeld = isHeld; }
+    assert.strictEqual(heldCalls, 2);
+    assert.strictEqual(r.outcome, 'refused', JSON.stringify(r));
+    assert.strictEqual(r.error, 'held');
+    assert.strictEqual(r.held, true);
+    assert.ok(await r2Kept(holdLate), 'a hold committed before the lock keeps the R2 copy and its row');
+    assert.ok(await db.get("SELECT 1 AS x FROM media_object_tier_decisions WHERE object_id = ? AND action = 'demote' AND outcome = 'refused' AND error = 'held'", [holdLate.id]));
+
+    // The same good copy under a hold placed while the B2 HEAD is in flight: refused by the check after it, R2 kept.
+    const holdInHead = await addObject({ shown: 'own', recorded: 'object' });
+    b2HeadHook.set(holdInHead.key, () => model.placeHold({ object_id: holdInHead.id, kind: 'creator_pin', reason: 'test: hold during the HEAD' }));
+    r = await tiering.demote(holdInHead.id, { reason: 'test' });
+    assert.strictEqual(r.outcome, 'refused', JSON.stringify(r));
+    assert.strictEqual(r.error, 'held');
+    assert.ok(await r2Kept(holdInHead), 'a hold placed during the HEAD keeps the R2 copy and its row');
 
     // An unchanged receipt-free original through the same wait is still demoted: the R2 bytes and the row both go.
     const untouched = await addObject();
