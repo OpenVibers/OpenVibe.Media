@@ -233,6 +233,27 @@ const { ids } = require('openvibe-contracts');
         console.log = said75;
         assert.ok(swept.erased >= 1, JSON.stringify(swept));
         assert.strictEqual((await row(held75)).lifecycle_status, 'deleted', 'erased once its hold is released, found by its Live user id');
+        // The id lands after the deletion's record: the previous release's job (no check) running beside this one or
+        // before it, a job batch that committed after apply took it back, or a stop between the record and the take-back.
+        // The hourly sweep and the next job pass take it off again; the recording is still erased after its hold.
+        const s76 = subjectOf(76);
+        const held76 = await obj({ owner_user_id: 76, kind: 'vod' });
+        const hold76 = await model.placeHold({ object_id: held76, kind: 'dmca', reason: 'takedown', created_by: 'staff' });
+        console.log = () => {};
+        try {
+            assert.strictEqual(await accountData.apply(delEv(delId(), s76), { send: async () => ({ ok: true, status: 200 }),
+                resolve: async (system, list) => new Map(list.map((id) => [id, id === '76' ? s76 : null])) }), 'erased');
+            const nameAsBefore = async () => await db.run('UPDATE media_objects SET owner_subject = ? WHERE id = ? AND owner_subject IS NULL', [s76, held76]);
+            await nameAsBefore();
+            assert.deepStrictEqual(await accountData.eraseReleased(db.getDb()), { erased: 0, still_held: 1 });
+            assert.strictEqual((await row(held76)).owner_subject, null, 'the hourly sweep takes back an id written after the deletion');
+            await nameAsBefore();
+            await job.runOnce();
+            assert.strictEqual((await row(held76)).owner_subject, null, 'the next job pass takes back an id written after the deletion');
+            await model.releaseHold(hold76.id, 'staff');
+            assert.ok((await accountData.eraseReleased(db.getDb())).erased >= 1);
+        } finally { console.log = said75; }
+        assert.strictEqual((await row(held76)).lifecycle_status, 'deleted', 'still erased once its hold is released');
         console.log('✅ deleted accounts: held media keeps no Network id (recorded deletion, merged account, old record, a deletion mid-run)');
 
         // MEDIA_OWNER_SUBJECT_SYNC=0 keeps the job off.

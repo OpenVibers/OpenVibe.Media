@@ -21,7 +21,9 @@
  *   - a subject whose account was deleted (an account_data_events deletion names it) is never written: the media
  *     such a deletion kept under a hold stays without the erased person's id and is still found by its tenant's
  *     user id when the hold is released (server/account-data.js eraseReleased). The check is in the UPDATE itself,
- *     so a deletion recorded after Network answered still wins;
+ *     so a deletion recorded after Network answered still wins. An id that lands after the record anyway (the
+ *     previous release's job, a batch that committed after the deletion took it back) is taken off again by each
+ *     pass and the hourly sweep (account-data.js unnameHeld);
  *   - only the tenants in SOURCE_SYSTEMS are resolved, because the system names the user-id space.
  *
  * Network is asked with a service token only (capability identity.subject.resolve, audience
@@ -264,6 +266,9 @@ async function rollbackChanges(db, entries, { apply = false, batch = DEFAULT_BAT
  * objects. -> { owners, filled, skipped, erased (left unnamed: a deleted account's), unresolvable, unsupported, via }
  */
 async function reconcileOnce(db, { resolver, batch = DEFAULT_BATCH } = {}) {
+    // An id that landed on a deletion's held media after its record (the previous release's job, a batch that committed
+    // after the deletion took it back) comes off first; this pass then leaves it unnamed like the others.
+    await require('../account-data').unnameHeld(db);
     const owners = await pendingOwners(db);
     const out = { owners: owners.length, filled: 0, skipped: 0, erased: 0, unresolvable: 0, unsupported: 0, via: null };
     if (!owners.length) return out;
