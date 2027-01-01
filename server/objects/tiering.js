@@ -128,7 +128,8 @@ function canonicalUnverified(obj, locs) {
 
 /**
  * Check the canonical copy now: a local file must exist with the object's size and sha256; a B2 copy must
- * answer a HEAD with the object's size. → { ok, why, source: { file } | { b2key } }
+ * answer a HEAD with the object's size and, when it has one, a SHA-256 receipt equal to the object's sha256
+ * (a copy stored before receipts: its size). → { ok, why, source: { file } | { b2key } }
  */
 async function confirmCanonical(obj, loc) {
     if (!loc) return { ok: false, why: 'no canonical copy on record' };
@@ -148,6 +149,15 @@ async function confirmCanonical(obj, loc) {
         if (!head) return { ok: false, why: 'the canonical B2 copy is missing' };
         if (head.error) return { ok: false, why: `the canonical B2 copy could not be checked: ${head.error}` };
         if (head.size !== size) return { ok: false, why: `the canonical B2 copy is ${head.size} bytes, not ${size}` };
+        // B2's SHA-256 upload receipt (its sha256 file info) must name the object's bytes: same-size other bytes are
+        // not the object, and a demotion would delete the good R2 copy for them. A copy that records a receipt must
+        // still show it (a HEAD without one proves nothing). One stored before receipts shows and records none: size.
+        if (head.metadataSha256 && head.metadataSha256 !== obj.content_hash) {
+            return { ok: false, why: "the canonical B2 copy's SHA-256 receipt does not match the sha256 on record" };
+        }
+        if (!head.metadataSha256 && loc.provider_checksum) {
+            return { ok: false, why: 'the canonical B2 copy records a SHA-256 receipt but its HEAD names none' };
+        }
         return { ok: true, source: { b2key: loc.key } };
     }
     return { ok: false, why: `a canonical copy in ${loc.provider} cannot be checked here` };

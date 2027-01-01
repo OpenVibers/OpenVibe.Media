@@ -1087,13 +1087,16 @@ R2 copies are what its ceiling counts, so a ceiling on `game-asset` refuses that
 canonical copy is not verified on record (present, checked, not contradicted, and the object has a
 sha256: the `object.hash` job supplies it for older objects); then the gate (`dry_run`); then R2 must be
 available. The canonical copy is checked again (a local file is hashed and must match the sha256; a B2
-copy must answer a HEAD with the right size), uploaded (or copied from B2), and the R2 copy is HEADed and
+copy must answer a HEAD with the right size and, when it shows a SHA-256 upload receipt, one equal to the
+object's sha256; a copy that records a receipt must still show it, and only one stored before receipts is
+checked by size alone), uploaded (or copied from B2), and the R2 copy is HEADed and
 read back: its size and sha256 must match. Only then is the R2 location recorded `present` (with the
 checksum), which makes it the playback source. A copy that does not verify is deleted and never recorded
 (`failed`); a hold or a delete that arrived during the copy wins (`refused`, the copy removed).
 
 **Demotion** (`tiering.demote`): refused under a hold; then the gate (`dry_run`); then the canonical copy
-must check out now (hashed again, or HEAD for B2). A copy that does not (missing, changed) keeps the R2
+must check out now (hashed again, or HEAD and receipt for B2, as above). A copy that does not (missing,
+changed, same-size other bytes) keeps the R2
 copy, which may be the last good one (`refused`). The R2 object is deleted, a HEAD must confirm it is gone
 (`failed` otherwise, and the location stays), and the location row is removed.
 
