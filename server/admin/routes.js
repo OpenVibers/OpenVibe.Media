@@ -287,6 +287,7 @@ router.delete('/vods/bulk', async (req, res) => {
 
                 await db.run('DELETE FROM vods WHERE id = ?', [vod.id]);
                 await db.run("DELETE FROM content_views WHERE content_type = 'vod' AND content_id = ?", [vod.id]);
+                await require('../public/search-documents').syncNow('vod', vod.id);   // out of Search now, as DELETE /vods/:id
                 result.ok = true;
                 deleted++;
             } catch (err) {
