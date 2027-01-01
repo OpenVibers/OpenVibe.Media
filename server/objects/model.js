@@ -653,6 +653,9 @@ async function announceHold(action, hold, by) {
 async function placeHold({ object_id, kind, reason = '', created_by = null, placed_by = null, note = null }) {
     if (!HOLD_KINDS.includes(kind)) throw new Error(`hold kind must be one of ${HOLD_KINDS.join(', ')}`);
     return await db.getDb().tx(async () => {
+        // The held object's row first: a tier move that holds it locked (tiering.demote) reads holds under that lock,
+        // so the hold waits until the move is over instead of committing under it unseen.
+        await db.get('SELECT id FROM media_objects WHERE id = ? FOR UPDATE', [object_id]);
         const r = await db.run('INSERT INTO media_holds (object_id, kind, reason, created_by, note) VALUES (?, ?, ?, ?, ?) RETURNING id',
             [object_id, kind, String(reason || '').slice(0, 1000), placed_by ?? created_by, note == null || note === '' ? null : String(note).slice(0, 2000)]);
         const hold = await db.get('SELECT * FROM media_holds WHERE id = ?', [r.lastInsertRowid]);
