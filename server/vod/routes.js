@@ -429,6 +429,11 @@ async function _writeChunk(req, res, vod, segmentId) {
     }
 }
 
+// VODs whose Stop (/complete, /finalize) is queued or running in this process, from before it takes its turn until
+// that turn ends.
+const _stopping = new Set();
+const NOTHING_TO_FINALIZE = 'Nothing to finalize (finalization already in progress or VOD discarded)';
+
 async function _finalizeHandler(req, res) {
     try {
         const vod = await _getVodForWrite(req, res);
@@ -444,15 +449,27 @@ async function _finalizeHandler(req, res) {
         // chunk of this VOD that came before it has committed or undone. A first chunk shows its session before it
         // commits; a finalize that read the row then saw no file, deleted the row the chunk committed a moment later
         // (answered 200) and left its file behind.
-        const result = await _chunkTurn(vod.id, async () => {
-            const chunkRec = activeChunkUploads.get(vod.id);
-            activeChunkUploads.delete(vod.id);
-            return await finalizeVod(vod.id, {
-                startTimeMs: chunkRec?.startTime,
-                segmentPath: chunkRec && chunkRec.currentSegmentPath !== chunkRec.filePath ? chunkRec.currentSegmentPath : null,
+        // One Stop of a VOD at a time, reserved before it queues: a second Stop queued behind the first's turn would
+        // run its own finalize once the first's had cleared its busy flag, and announce the recording twice. It is
+        // refused now, as it was when the busy flag alone answered it; so is a Stop while another finalize runs.
+        if (_stopping.has(vod.id) || require('./finalize').isFinalizing(vod.id)) {
+            return res.status(409).json({ error: NOTHING_TO_FINALIZE });
+        }
+        _stopping.add(vod.id);
+        let result;
+        try {
+            result = await _chunkTurn(vod.id, async () => {
+                const chunkRec = activeChunkUploads.get(vod.id);
+                activeChunkUploads.delete(vod.id);
+                return await finalizeVod(vod.id, {
+                    startTimeMs: chunkRec?.startTime,
+                    segmentPath: chunkRec && chunkRec.currentSegmentPath !== chunkRec.filePath ? chunkRec.currentSegmentPath : null,
+                });
             });
-        });
-        if (!result) return res.status(409).json({ error: 'Nothing to finalize (finalization already in progress or VOD discarded)' });
+        } finally {
+            _stopping.delete(vod.id);
+        }
+        if (!result) return res.status(409).json({ error: NOTHING_TO_FINALIZE });
         res.json(require('../views/real').privateAnswer(res, { vod: await vodPublic(result, { readiness: true, counts: true, realFor: require('../views/real').tenantRealFor(req) }) }));
     } catch (err) {
         console.error('[VOD] Finalize error:', err.message);

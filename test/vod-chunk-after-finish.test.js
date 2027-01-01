@@ -30,6 +30,9 @@
 // 11. The same stale read in a finalize that is not Stop (the vod.finalize job, another process's writer): the row is
 //    locked and read again before the empty-row delete. One that has a file now is finalized (or, with a session open
 //    here, left to it); it is not deleted.
+// 12. overlapping-stops: a second Stop while the first one's finalize ran waited for the first's turn (10), ran its own
+//    finalize after the busy flag cleared and announced the recording ready twice (200/200; before 10 it was 409).
+//    Stop reserves the VOD before it queues its turn now: another Stop until that turn ends is 409, one finalize.
 // Still allowed: a resume after a restart (the row is recording), and a late chunk to a recording that waits for its
 // finalize retry (test/vod-finalize-merge-keep.test.js, case 3).
 const assert = require('assert');
@@ -478,6 +481,87 @@ const express = require('express');
             assert.ok(!(await vod(empty.body.id)), 'an empty row is still deleted');
         }
         console.log('✅ a first chunk committed after a finalize read the row: rechecked under lock, kept');
+
+        // ── 12. overlapping-stops: a second Stop while the first one's finalize runs or waits for its turn ──
+        {
+            const recorder = require('../server/vod/recorder');
+            const indexnow = require('../server/indexnow-notify');
+            const realIsRecording = recorder.isRecording, realPing = indexnow.pingWatch;
+            let finalized = 0, watchId = null, reached = null;
+            // One ready path = one pingWatch('vod') of the VOD (finalize.js, after vod.ready).
+            indexnow.pingWatch = async (kind, row) => { if (kind === 'vod' && row && Number(row.id) === Number(watchId)) finalized++; };
+            // The Stop handler asks the recorder just before it reserves its turn: a Stop has reached the handler.
+            recorder.isRecording = (id) => { if (reached && Number(id) === Number(watchId)) { const r = reached; reached = null; r(); } return realIsRecording.call(recorder, id); };
+            const toHandler = async (p) => {
+                const at = new Promise((r) => { reached = r; });
+                const answer = call('POST', p);
+                await at;
+                await new Promise((r) => setImmediate(r));   // it runs to its next wait (no timer)
+                return { answer };   // not the answer itself: an async function's await would wait for it
+            };
+            try {
+                // While the first Stop's finalize is held at the probe: 0, 1 or 2 more Stops.
+                for (const extra of [0, 1, 2]) {
+                    const vid = await record(`Stops + ${extra}`);
+                    watchId = vid; finalized = 0;
+                    let release;
+                    probeGate = new Promise((res) => { release = res; });
+                    const measuring = new Promise((res) => { probed = res; });
+                    const first = call('POST', `/api/v1/live/vods/${vid}/complete`);
+                    await measuring;
+                    probed = null;
+                    const dups = [];
+                    try {
+                        for (let i = 0; i < extra; i++) dups.push((await toHandler(`/api/v1/live/vods/${vid}/${i % 2 ? 'finalize' : 'complete'}`)).answer);
+                    } finally { release(); probeGate = null; }
+                    const r1 = await first;
+                    assert.strictEqual(r1.status, 200, JSON.stringify(r1.body));
+                    for (const d of await Promise.all(dups)) {
+                        assert.strictEqual(d.status, 409, `a Stop during another Stop is refused (${d.status} ${JSON.stringify(d.body)})`);
+                    }
+                    assert.strictEqual(finalized, 1, `${extra} more Stop(s): one finalize, not ${finalized}`);
+                    const row = await vod(vid);
+                    assert.deepStrictEqual([row.is_recording, row.health_status, row.duration_seconds], [0, 'ok', LEN]);
+                }
+
+                // Stop behind a chunk still in its turn: it waits for the chunk and finalizes; a second Stop is refused.
+                const vid = await record('Stop behind a chunk');
+                watchId = vid; finalized = 0;
+                let held, go;
+                const atUpdate = new Promise((r) => { held = r; });
+                const gate = new Promise((r) => { go = r; });
+                // Held before its update's transaction opens (PGlite runs one at a time; Stop's reads must not wait on it).
+                let hold = true;
+                objects.withObject = async function (kind, ids, ...rest) {
+                    if (hold && kind === 'vod' && Number(ids) === Number(vid)) { hold = false; held(); await gate; }
+                    return await realWithObject.call(this, kind, ids, ...rest);
+                };
+                let rc, rs, rd;
+                try {
+                    const c = call('POST', `/api/v1/live/vods/${vid}/chunks`, chunk(1, 0x0e));
+                    await atUpdate;                                                   // the chunk's turn is open
+                    const stop = (await toHandler(`/api/v1/live/vods/${vid}/complete`)).answer;
+                    const dup = (await toHandler(`/api/v1/live/vods/${vid}/complete`)).answer;
+                    go();
+                    [rc, rs, rd] = await Promise.all([c, stop, dup]);
+                } finally { objects.withObject = realWithObject; go(); }
+                assert.deepStrictEqual([rc.status, rc.body && rc.body.status], [200, 'appended'], JSON.stringify(rc.body));
+                assert.strictEqual(rs.status, 200, `Stop behind a chunk finalizes (${rs.status} ${JSON.stringify(rs.body)})`);
+                assert.strictEqual(rd.status, 409, `the second Stop is refused (${rd.status} ${JSON.stringify(rd.body)})`);
+                assert.strictEqual(finalized, 1, `one finalize, not ${finalized}`);
+                const row = await vod(vid);
+                assert.strictEqual(fs.statSync(row.file_path).size, 60000, 'the chunk before Stop is in the recording');
+                assert.deepStrictEqual([row.is_recording, row.health_status], [0, 'ok']);
+
+                // The reservation ends with its Stop: a later Stop is not refused as overlapping.
+                finalized = 0;
+                const again = await call('POST', `/api/v1/live/vods/${vid}/complete`);
+                assert.notStrictEqual(again.status, 409, `a Stop after the first ended is not refused as busy (${again.status})`);
+            } finally {
+                recorder.isRecording = realIsRecording; indexnow.pingWatch = realPing; probeGate = null; probed = null;
+            }
+        }
+        console.log('✅ overlapping Stops: one finalize each (0/1/2 more refused 409); Stop behind a chunk still finalizes');
     } finally {
         Date.now = realNow;
         server.close();
