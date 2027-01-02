@@ -9,6 +9,7 @@ const assert = require('assert');
     require.cache[dbPath] = {
         id: dbPath, filename: dbPath, loaded: true,
         exports: {
+            isSandboxTenant: async () => false,
             get: async (sql, params) => ({ id: params[0], app_id: 'live', title: 'VOD', created_at: '2026-12-20', duration_seconds: 10,
                 visibility: 'public', is_recording: 0, managed_stream_id: 1, user_id: 7, ai_overview: null, ai_transcript: 'STALE',
                 ai_analyzed_at: null, is_public: 1, clips_only: 0 }),
