@@ -94,6 +94,14 @@ const CSS = `
   .filters .go { display: flex; gap: .5rem; flex-direction: row; }
   .pager { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: .4rem 0 1rem; }
   .empty { color: var(--muted); }
+  .moment-sounds { list-style: none; padding: 0; margin: 0; }
+  .moment-sounds > li { display: flex; flex-wrap: wrap; gap: .35rem 1rem; align-items: center; justify-content: space-between; padding: .75rem 0; border-bottom: 1px solid var(--line); }
+  .moment-sounds .sound-name { flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
+  .moment-sounds form { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; max-width: 100%; margin: 0; }
+  .moment-sounds label { display: inline-flex; align-items: center; gap: .4rem; min-height: 44px; cursor: pointer; }
+  .moment-sounds label input { flex: none; accent-color: var(--acc); }
+  .moment-sounds button, #made-from-me .pager a { min-width: 44px; min-height: 44px; box-sizing: border-box; }
+  #made-from-me .pager a { display: inline-flex; align-items: center; }
   dl.facts { display: grid; grid-template-columns: max-content 1fr; gap: .3rem 1rem; margin: 0 0 1rem; font-size: .9rem; }
   dl.facts dt { color: var(--muted); }
   dl.facts dd { margin: 0; overflow-wrap: anywhere; }
@@ -270,7 +278,32 @@ function objectsTable(items) {
   </table>`;
 }
 
-function renderExplorer({ person, list, usage, filters, canOps = false }) {
+/** The sound list contains only the moment metadata the service returned for this person. */
+function madeFromMe(person, sounds, nextSound) {
+    const rows = sounds == null ? '<p class="empty">Could not load sounds. Reload to try again.</p>'
+        : !sounds.length ? '<p class="empty">No sounds made from your moments.</p>'
+        : `<ul class="moment-sounds">${sounds.map(sound => {
+            const name = sound.title || (sound.visibility === 'private' ? 'Private sound' : 'Untitled sound');
+            const count = Array.isArray(sound.moments) ? sound.moments.length : 0;
+            const action = sound.status === 'withdrawn' ? '<span class="tag">Taken back</span>'
+                : sound.status === 'active' ? `<form method="post" action="/me/sounds/${encodeURIComponent(sound.id)}/withdraw">
+                    <input type="hidden" name="app" value="${esc(sound.app_id)}">
+                    <input type="hidden" name="subject" value="${esc(person.subject)}">
+                    <label><input type="checkbox" name="confirm" value="1" required> I understand this is permanent.</label>
+                    <button type="submit" class="btn" aria-label="Take back ${esc(name)}">Take back</button>
+                  </form>` : '<span class="tag">Unavailable</span>';
+            return `<li><div class="sound-name"><strong>${esc(name)}</strong>
+              <span class="sub">${esc(sound.app_id)} · ${num(count)} of your moment${count === 1 ? '' : 's'}</span></div>${action}</li>`;
+        }).join('')}</ul>`;
+    return `<section id="made-from-me" aria-labelledby="made-from-h">
+      <h2 id="made-from-h">Made from my moments</h2>
+      <p class="hint">Sounds that use media you own. Taking a sound back is permanent and stops it playing.</p>
+      ${rows}
+      ${nextSound ? `<nav class="pager" aria-label="Pages of sounds"><a class="btn ghost" rel="next" href="/me?sounds_before=${encodeURIComponent(nextSound)}#made-from-me">Next sounds</a></nav>` : ''}
+    </section>`;
+}
+
+function renderExplorer({ person, list, usage, filters, canOps = false, sounds = null, nextSound = null }) {
     const who = personLabel(person);
     const tenants = usage.tenants.map(t => ({ app_id: t.app_id, name: t.name }));
     if (filters.app && !tenants.some(t => t.app_id === filters.app)) tenants.push({ app_id: filters.app, name: filters.app });
@@ -280,7 +313,7 @@ function renderExplorer({ person, list, usage, filters, canOps = false }) {
     const body = `
   <h1>Your media</h1>
   <p class="meta"><span>Signed in as <strong${nameAttr({ subject: person.subject, username: person.username })}>${esc(who)}</strong></span><span aria-hidden="true">·</span><span>objects you own, in every app that stores media here</span>${canOps ? '<span aria-hidden="true">·</span><a href="/me/ops">Operator views</a>' : ''}</p>
-  <p class="note" id="me-readonly"><strong>Read-only.</strong> Change an object's visibility, delete it or restore it in the app that stored it (its app below): Media's object API takes those changes from the app, not from your sign-in.</p>
+  <p class="note" id="me-readonly">Objects: <strong>Read-only.</strong> Change an object's visibility, delete it or restore it in the app that stored it (its app below): Media's object API takes those changes from the app, not from your sign-in.</p>
   <section aria-labelledby="usage-h">
     <h2 id="usage-h">Usage</h2>
     <p class="hint">${esc(usage.note)} Uploading counts the declared sizes; deleted objects are kept for the retention period before their bytes are purged.</p>
@@ -296,7 +329,8 @@ function renderExplorer({ person, list, usage, filters, canOps = false }) {
       ${filters.cursor ? `<a class="btn ghost" href="${esc(firstHref)}">Newest</a>` : ''}
       <a class="btn ghost" id="me-next" rel="next" href="${esc(nextHref || firstHref)}"${nextHref ? '' : ' hidden'}>Next page</a>
     </nav>
-  </section>`;
+  </section>
+  ${madeFromMe(person, sounds, nextSound)}`;
     return doc({ title: 'Your media', description: 'The media you own on OpenVibe.Media: uploads, copies, derivatives, visibility and usage.', body, script: true });
 }
 
