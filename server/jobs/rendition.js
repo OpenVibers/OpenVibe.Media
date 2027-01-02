@@ -127,7 +127,7 @@ async function run(job, ctx) {
             bytes: rows.reduce((a, r) => a + Number(r.byte_length), 0), master_path: `/o/${src.id}/master.m3u8`,
         };
     }
-    const source = await derive.resolveSource(src);
+    const source = await derive.resolveSource(src, { readPurpose: 'rebuild' });
     if (!source) throw new JobError('media_unavailable', 'The source bytes are unavailable (no local file and no cloud copy)', { permanent: true });
     const info = await require('../vod/media-tools').probeVodInfo(source.input);
     const video = (info.streams || []).find((s) => s.codec_type === 'video');

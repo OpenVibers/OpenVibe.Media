@@ -83,7 +83,7 @@ function existing(p) {
  * All provider choice is the placement router (server/placement/router.js); no hard-coded order.
  * `localOnly` (stand-in.js: this server reads nothing remote): only a file that is there on this disk, else null.
  */
-async function resolveSource(obj, { localOnly = false } = {}) {
+async function resolveSource(obj, { localOnly = false, readPurpose = null } = {}) {
     const vodStorage = require('../vod/vod-storage');
     const router = require('../placement/router');
     const ref = model.parseLegacyRef(obj.legacy_ref);
@@ -95,8 +95,8 @@ async function resolveSource(obj, { localOnly = false } = {}) {
             : existing(row.file_path) || existing(path.join(path.resolve(config.vod.clipsPath), path.basename(row.file_path)));
         if (local) return { input: local, name: row.file_path };
         if (localOnly) return null;
-        const src = await vodStorage.resolveMediaSource(row, { deferResting: true });
-        return src ? { input: src.value, name: row.file_path, remote: src.kind === 'url' } : null;
+        const src = await vodStorage.resolveMediaSource(row, { deferResting: true, readPurpose });
+        return src ? { input: src.value, name: row.file_path, remote: src.kind === 'url', ...(src.kind === 'url' ? { provider: src.provider, readSize: row.file_size } : {}) } : null;
     }
     const locs = await model.listLocations(obj.id);
     if (localOnly) {
@@ -114,7 +114,10 @@ async function resolveSource(obj, { localOnly = false } = {}) {
             continue;
         }
         const url = await vodStorage.presignGet(provider, loc.key, 6 * 3600).catch(() => null);
-        if (url) return { input: url, name: loc.key, remote: true };
+        if (url) {
+            if (readPurpose) require('../placement/b2-reads').estimateJobRead(provider, readPurpose, obj.size_bytes);
+            return { input: url, name: loc.key, remote: true, provider, readSize: obj.size_bytes };
+        }
     }
     // A known B2 copy is still there. Only after trying the other candidates do we wait for
     // the next UTC allowance; the worker refunds this claim rather than failing permanently.
@@ -412,7 +415,7 @@ function validateSplit({ obj, params }) {
 
 async function runSplit(job, ctx) {
     const src = await loadSource(job);
-    const source = await resolveSource(src);
+    const source = await resolveSource(src, { readPurpose: 'rebuild' });
     if (!source) throw new JobError('media_unavailable', 'The source bytes are unavailable (no local file and no cloud copy)', { permanent: true });
     const md = model.parseJson(src.metadata, {});
     const duration = Number(md.duration_seconds) || await probeDuration(source.input);
@@ -480,7 +483,7 @@ async function runRemux(job, ctx) {
         cleanupWork(job.id);
         return { source_id: src.id, method: 'remux', ...ctx.checkpoint, source_unchanged: true };
     }
-    const source = await resolveSource(src);
+    const source = await resolveSource(src, { readPurpose: 'rebuild' });
     if (!source) throw new JobError('media_unavailable', 'The source bytes are unavailable (no local file and no cloud copy)', { permanent: true });
     await checkRoom(src, Number(src.size_bytes) || 0);
     const ext = extFor(src, source.name);

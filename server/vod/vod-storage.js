@@ -897,7 +897,7 @@ async function resolvePlayback(vod, { session = null, range = null, exclude = []
  * A source ffmpeg/ffprobe can consume: local path, or a presigned https URL. It carries the selected copy's
  * provider and key so callers fingerprint the copy that was actually chosen (not the row's primary key).
  */
-async function resolveMediaSource(vod, { deferResting = false } = {}) {
+async function resolveMediaSource(vod, { deferResting = false, readPurpose = null } = {}) {
     // The provider choice is the placement router's, whether the copy is on disk or in the cloud:
     // `resolvePlayback` asks it (clip cutting, thumbnails and derive all resolve a source this way).
     // A source for processing is a derive read, never viewer demand (purpose `derive`).
@@ -908,7 +908,12 @@ async function resolveMediaSource(vod, { deferResting = false } = {}) {
         // Durable derive workers must distinguish temporarily resting storage from a gone source.
         // Synchronous callers retain their existing nullable source contract.
         if (deferResting && plan?.kind === 'resting') throw require('../placement/b2-reads').waitError();
-        if (plan?.kind === 'redirect') return { kind: 'url', value: plan.url, provider: plan.provider || providerOf(vod), key: plan.key || keyForVod(vod) };
+        if (plan?.kind === 'redirect') {
+            const provider = plan.provider || providerOf(vod);
+            // Only processing jobs opt in; lookups and unselected candidates do not count.
+            if (readPurpose) require('../placement/b2-reads').estimateJobRead(provider, readPurpose, vod.file_size);
+            return { kind: 'url', value: plan.url, provider, key: plan.key || keyForVod(vod) };
+        }
     }
     return null;
 }
