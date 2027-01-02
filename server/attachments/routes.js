@@ -318,6 +318,7 @@ const getRow = (id) => db.get('SELECT * FROM media_attachments WHERE id = ?', [i
 const deleteRow = async (id) => {
     await db.run('DELETE FROM media_attachment_keeps WHERE attachment_id = ?', [id]);
     await db.run('DELETE FROM media_attachments WHERE id = ?', [id]);
+    await require('../previews/service').forget(id);
 };
 /** The messages an attachment is kept with, oldest first. */
 const keepsOf = (id) => db.all('SELECT message_id, kept_at FROM media_attachment_keeps WHERE attachment_id = ? ORDER BY kept_at, message_id', [id]).catch(() => []);

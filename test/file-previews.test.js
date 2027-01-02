@@ -11,7 +11,7 @@ const http = require('http');
 const crypto = require('crypto');
 const express = require('express');
 const jwt = require('jsonwebtoken');
-const { ids } = require('openvibe-contracts');
+const { ids, serviceAuth } = require('openvibe-contracts');
 
 (async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-previews-'));
@@ -99,6 +99,35 @@ const { ids } = require('openvibe-contracts');
         assert.strictEqual((await get(`med_${ids.ulid()}`)).status, 404);
         assert.strictEqual((await get('not-an-id')).status, 404);
         assert.strictEqual((await get(pub, { headers: { Authorization: 'Bearer nonsense' } })).status, 401);
+
+        // ── A service token naming a person: the owner only in a namespace it was granted, else an anon ──
+        const svc = (sub, ns, cap = ['media.object.read']) => serviceAuth.signServiceToken({ iss: 'https://openvibe.network', sub, actor_type: 'service',
+            aud: ['openvibe.media'], cap, ns, iat: now, exp: now + 300, jti: `tok_${crypto.randomBytes(6).toString('hex')}` }, privateKey.export({ type: 'pkcs8', format: 'pem' }));
+        const asSvc = (tok, subject) => ({ headers: { Authorization: `Bearer ${tok}`, ...(subject ? { 'X-OV-Subject': subject } : {}) } });
+        const foreign = svc('svc:community', ['community']);
+        assert.strictEqual((await get(priv, asSvc(foreign, OWNER))).status, 404, 'another tenant\'s service may not name the owner of a private object');
+        r = await get(pub, asSvc(foreign, OWNER));
+        assert.ok(r.status === 200 && !('findings' in r.body), 'nor see the findings of a public one');
+        assert.match(r.headers.get('cache-control'), /^public/, 'it reads as an anon');
+        r = await get(att, asSvc(foreign, OWNER));
+        assert.ok(r.status === 200 && !('findings' in r.body), 'nor the findings of an attachment it did not bring in');
+        assert.strictEqual((await get(priv, asSvc(svc('svc:community', ['community'], []), OWNER))).status, 403, 'media.object.read is required');
+        const own = svc('svc:blog', ['blog']);
+        r = await get(priv, asSvc(own, OWNER));
+        assert.ok(r.status === 200 && Array.isArray(r.body.findings), 'the object\'s own namespace grant names its owner');
+        assert.strictEqual(r.headers.get('cache-control'), 'private, no-store');
+        assert.strictEqual((await get(priv, asSvc(own, OTHER))).status, 404, 'and only its owner');
+        const broughtIn = `att_${ids.ulid()}`;
+        fs.mkdirSync(path.join(process.env.ATTACHMENTS_PATH, broughtIn));
+        fs.writeFileSync(path.join(process.env.ATTACHMENTS_PATH, broughtIn, 'list.csv'), csv);
+        await db.run(`INSERT INTO media_attachments (id, subject, principal, name, stored_name, kind, mime, size_bytes, sha256, expires_at)
+            VALUES (?, ?, 'svc:community', 'list.csv', 'list.csv', 'file', 'text/csv', ?, ?, ?)`, [broughtIn, OWNER, csv.length, sha(csv), new Date(Date.now() + 3600e3).toISOString()]);
+        r = await get(broughtIn, asSvc(foreign, OWNER));
+        assert.ok(r.status === 200 && Array.isArray(r.body.findings), 'a service sees the findings of an attachment it brought in');
+        r = await fetch(base, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${foreign}`, 'X-OV-Subject': OWNER }, body: JSON.stringify({ ids: [att, priv, pub] }) });
+        const viaSvc = (await r.json()).previews;
+        assert.deepStrictEqual(viaSvc.map((p) => p.id), [att, pub], 'POST leaves the private object out for a foreign service');
+        assert.ok(viaSvc.every((p) => !('findings' in p)));
 
         // ── POST {ids}: only what this reader may open, in the order asked, findings for the owner only ──
         const batch = async (list, as) => {
@@ -188,6 +217,67 @@ const { ids } = require('openvibe-contracts');
         open(); service._wait(9000); await service._settled();
         r = await get(many[5]);
         assert.deepStrictEqual([r.body.kind, r.body.pending, most], ['table', undefined, 2], 'the reading went on without its asker');
+
+        // ── A model that could not read its file is tried again after a while, not kept for good ──
+        reads = 0;
+        service._setReader(async (bytes, opts) => { reads++; return require('openvibe-shared/files').readSafe(bytes, opts); });
+        r = await get(slow);
+        assert.ok(r.body.problem && reads === 0, 'a fresh "could not read" is answered from what is kept');
+        service._retry(0);
+        r = await get(slow);
+        assert.ok(r.body.problem, 'an old "could not read" is still answered meanwhile');
+        await service._settled();
+        r = await get(slow);
+        assert.deepStrictEqual([r.body.kind, r.body.problem, reads], ['table', null, 1], 'and the file, read again, is shown');
+        service._retry(10 * 60 * 1000);
+
+        // ── A preview goes with its file: delete, purge, expiry, account deletion, and a reading that ends after it ──
+        const keptOf = async (id) => Number((await db.get('SELECT COUNT(*) AS n FROM media_file_previews WHERE object_id = ?', [id])).n);
+        const gone = await object('private');
+        await get(gone, { as: OWNER });
+        assert.strictEqual(await keptOf(gone), 1);
+        await model.softDelete(await model.getObject(gone));
+        assert.strictEqual(await keptOf(gone), 0, 'a deleted object keeps no preview');
+
+        const purged = await object('private');
+        await get(purged, { as: OWNER });
+        await db.run("UPDATE media_objects SET lifecycle_status = 'deleted', deleted_at = ov_now() WHERE id = ?", [purged]);   // deleted without softDelete
+        assert.strictEqual(await keptOf(purged), 1);
+        assert.strictEqual(await model.purgeOne(await model.getObject(purged)), true);
+        assert.strictEqual(await keptOf(purged), 0, 'a purged object keeps no preview');
+
+        let letGo;
+        const gate2 = new Promise((res) => { letGo = res; });
+        let inRead;
+        const reading2 = new Promise((res) => { inRead = res; });
+        service._setReader(async (bytes, opts) => { inRead(); await gate2; return require('openvibe-shared/files').readSafe(bytes, opts); });
+        const late = await object('private');
+        const asked = get(late, { as: OWNER });
+        await reading2;
+        await model.softDelete(await model.getObject(late));
+        letGo();
+        await asked;
+        await service._settled();
+        assert.strictEqual(await keptOf(late), 0, 'a reading that ends after the delete writes nothing');
+        service._setReader(null);
+
+        const expiring = `att_${ids.ulid()}`;
+        fs.mkdirSync(path.join(process.env.ATTACHMENTS_PATH, expiring));
+        fs.writeFileSync(path.join(process.env.ATTACHMENTS_PATH, expiring, 'list.csv'), csv);
+        await db.run(`INSERT INTO media_attachments (id, subject, principal, name, stored_name, kind, mime, size_bytes, sha256, expires_at)
+            VALUES (?, ?, ?, 'list.csv', 'list.csv', 'file', 'text/csv', ?, ?, ?)`, [expiring, OTHER, OTHER, csv.length, sha(csv), new Date(Date.now() + 3600e3).toISOString()]);
+        await get(expiring);
+        assert.strictEqual(await keptOf(expiring), 1);
+        await db.run('UPDATE media_attachments SET expires_at = ? WHERE id = ?', [new Date(Date.now() - 1000).toISOString(), expiring]);
+        await require('../server/attachments/routes').cleanupExpired();
+        assert.strictEqual(await keptOf(expiring), 0, 'an expired attachment keeps no preview');
+
+        await get(att);
+        const mine = await object('public');
+        await get(mine);
+        assert.ok(await keptOf(att) === 1 && await keptOf(mine) === 1);
+        await require('../server/account-data').erase(db.getDb(), [OWNER]);
+        assert.deepStrictEqual([await keptOf(att), await keptOf(mine), await keptOf(pub)], [0, 0, 0], 'an erased account keeps no preview of its files');
 
         console.log('file-previews: ok');
     } finally {

@@ -180,6 +180,7 @@ async function erase(db, subjects, { resolve } = {}) {
     await attachmentPurges.remember(attachments.map((a) => a.id));
     for (const a of attachments) {
         await db.prepare('DELETE FROM media_attachments WHERE id = ?').run(a.id);
+        await db.prepare('DELETE FROM media_file_previews WHERE object_id = ?').run(a.id);   // its preview's excerpts
         try { fs.rmSync(path.join(path.resolve(config.attachments.path), a.id), { recursive: true, force: true }); } catch { /* gone */ }
         bump(erased, 'attachments');
     }
@@ -316,7 +317,11 @@ async function eraseObject(db, o, erased) {
     const done = await eraseObjectRow(db, o, erased);
     // Its timeline markers (highlights, chapters) go with it: an erased object's row stays (soft-deleted), and so would
     // updated_by, the owner who set them.
-    if (done) await db.prepare('DELETE FROM media_timeline_markers WHERE object_id = ?').run(o.id);
+    // Its preview (excerpts of the text, findings) goes too, whichever way the row went.
+    if (done) {
+        await db.prepare('DELETE FROM media_timeline_markers WHERE object_id = ?').run(o.id);
+        await db.prepare('DELETE FROM media_file_previews WHERE object_id = ?').run(o.id);
+    }
     return done;
 }
 
