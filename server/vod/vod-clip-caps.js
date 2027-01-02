@@ -16,6 +16,7 @@
  */
 const db = require('../db/database');
 const { SHOWN } = require('./recording-clip-caps');
+const KEY = 'clips.vod_caps_swept';
 
 async function capInTx(vodId, { syncAudience = null } = {}) {
     const { capVisibility, sourceVisibility } = require('./clips-routes');
@@ -43,4 +44,40 @@ async function capInTx(vodId, { syncAudience = null } = {}) {
     return lowered;
 }
 
-module.exports = { capInTx };
+// Reconcile clips created before this rule was introduced, once. The candidate read is only a hint:
+// capInTx checks the current source again, uses the existing visibility rule and never raises a clip.
+async function sweep({ sharing = null, log = console } = {}) {
+    if (await db.getSetting(KEY)) return { skipped: true, checked: 0, capped: 0, failed: 0 };
+    const rows = await db.all(`SELECT DISTINCT vod_id AS id FROM clips WHERE vod_id IS NOT NULL AND ${SHOWN} <> 'private'
+        AND EXISTS (SELECT 1 FROM vods WHERE vods.id = clips.vod_id AND vods.app_id = clips.app_id AND ${SHOWN} <> 'public')
+        ORDER BY vod_id`);
+    const raw = db.getDb(), events = require('../events');
+    const syncAudience = sharing ? sharing.syncAudience : (kind, id, vis) => require('../sharing').syncShareAudience(raw, kind, id, vis);
+    let capped = 0, failed = 0;
+    for (const { id } of rows) {
+        let done;
+        try {
+            done = await raw.tx(async () => {
+                const lowered = await capInTx(id, { syncAudience });
+                if (lowered.length) await events.recordObjectChanges();
+                return lowered;
+            });
+        } catch (err) {
+            failed++;
+            log.warn('[Clips] VOD clip reconciliation failed (tried again at the next boot):', err.message);
+            continue;
+        }
+        if (!done.length) continue;
+        capped += done.length;
+        events.kick();
+        for (const clip of done) {
+            if (clip.to !== 'private') continue;
+            await require('../thumbnails/private-pictures').rename('clip', clip.id)
+                .catch((err) => log.warn('[Clips] reconciled clip pictures not renamed:', err.message));
+        }
+    }
+    if (!failed) await db.setSetting(KEY, new Date().toISOString());
+    return { skipped: false, checked: rows.length, capped, failed };
+}
+
+module.exports = { capInTx, sweep };
