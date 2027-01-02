@@ -224,6 +224,12 @@ async function erase(db, subjects, { resolve } = {}) {
     } catch (e) {
         if ((e?.cause?.code || e?.code) !== '42P01') throw e;
     }
+    // The added lifetime view membership also goes with a signed-in viewer; aggregate counts name nobody.
+    try {
+        await require('./views/unified').eraseViewerMembership(subjects);
+    } catch (e) {
+        if ((e?.cause?.code || e?.code) !== '42P01') throw e;
+    }
     // Other people's sounds over the person's media no longer name the person as the source's owner (those sounds were
     // marked deleted with their source, trigger 0055).
     await db.prepare(`UPDATE media_sound_inputs SET source_owner_subject = NULL WHERE source_owner_subject IN ${inList(subjects)}`).run(...subjects);

@@ -23,7 +23,8 @@
  * `seconds` is cumulative for the session and item: a retry, a seek or a heartbeat sends the same or a larger number
  * and never counts twice.
  *
- * Privacy: the item's counters keep no identifier. The actor table keeps a keyed hash of the person's canonical
+ * Privacy: the item's counters keep no identifier. Lifetime membership keeps only an item-scoped digest of an
+ * already keyed actor and the three qualification bits; the actor table keeps a keyed hash of the person's canonical
  * subject or the anonymous session id; an IP address is used for the rate limit and, hashed under a salt that changes
  * every UTC day and is never stored, for the per-address cap (content_view_addr_days, deleted after 2 days); a user
  * agent only to tell a bot. Neither is stored, logged or put in an event.
@@ -522,16 +523,24 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
                 }
             }
         }
-        const newPerson = real && !(prior && prior.people_ms != null);
+        // Detailed windows still forget a viewer after prune. Their three lifetime qualifications do not.
+        const firstPersonInWindow = real && !(prior && prior.people_ms != null);
         // A post engages at once (the poster is a chatter, however briefly they stayed); anything else
         // engages by staying (watched >= the kind's threshold), once per person.
-        const engaged = how === 'chat'
+        const firstEngagedInWindow = how === 'chat'
             ? !(prior && prior.engaged_ms != null)
             : (plays || how === 'open') && seconds >= 1 && !(prior && prior.engaged_ms != null) && watched >= thresholdFor(how, event.of_seconds);
         // Distinct chatters that day: a post counts once per actor per day (chat_ms is the previous post's day).
         const chattedToday = how === 'chat' && !(prior && prior.chat_ms != null && dayOf(Number(prior.chat_ms)) === day);
-        const completed = how === 'watch' && Number.isFinite(event.of_seconds) && event.of_seconds > 0 && watched >= event.of_seconds * 0.9
+        const firstCompletedInWindow = how === 'watch' && Number.isFinite(event.of_seconds) && event.of_seconds > 0 && watched >= event.of_seconds * 0.9
             && !(prior && prior.completed_ms != null);
+        // Read under the existing item/actor transaction lock, before the actor write's membership trigger.
+        const remembered = (firstPersonInWindow || firstEngagedInWindow || firstCompletedInWindow) ? await db.get(
+            'SELECT people, engaged, completed FROM content_view_lifetime_membership WHERE service = ? AND kind = ? AND item_id = ? AND member_key = ov_view_member_key(?, ?, ?, ?)',
+            [ref.service, ref.kind, ref.id, ref.service, ref.kind, ref.id, actor]) : null;
+        const newPerson = firstPersonInWindow && !remembered?.people;
+        const engaged = firstEngagedInWindow && !remembered?.engaged;
+        const completed = firstCompletedInWindow && !remembered?.completed;
         const spent = how === 'impression' || how === 'chat' ? 0 : Math.max(0, watched - prevWatched);
 
         // The watch-time curve (Task 10): a real viewer's furthest 5 % bucket of the item's length, from watch events
@@ -577,8 +586,8 @@ async function recordOne(event, actor, now = Date.now(), { person = false, ip = 
                             WHEN ${table}.furthest_bucket IS NULL OR excluded.furthest_bucket > ${table}.furthest_bucket
                                 THEN excluded.furthest_bucket
                             ELSE ${table}.furthest_bucket END`,
-            [ref.service, ref.kind, ref.id, actor, now, real ? now : null, pub ? now : null, newPerson ? now : null,
-                completed ? now : null, how !== 'live' || renewSeen ? now : null, watched, engaged ? now : null, renewSeen, bucket,
+            [ref.service, ref.kind, ref.id, actor, now, real ? now : null, pub ? now : null, firstPersonInWindow ? now : null,
+                firstCompletedInWindow ? now : null, how !== 'live' || renewSeen ? now : null, watched, firstEngagedInWindow ? now : null, renewSeen, bucket,
                 how === 'chat' ? now : null, how === 'live' ? seconds : 0, renewSeen, how === 'chat', renewSeen, liveStart, how === 'live']);
         }
 
@@ -1212,7 +1221,22 @@ async function addLegacyView(type, id) {
     } catch { /* a page view that is not stored is not an error */ }
 }
 
-/** Forget the 30-minute windows (kept small; the totals and the engagement stay). */
+/** Forget item-scoped signed-in membership on account erasure, but not anonymous aggregate totals.
+ * No reusable cross-item lookup key is stored; derive from each already-known item only for this erasure. */
+async function eraseViewerMembership(subjects) {
+    const list = [...new Set((subjects || []).map(String).filter(Boolean))];
+    if (!list.length || !await db.get('SELECT 1 FROM content_view_lifetime_membership LIMIT 1')) return 0;
+    let removed = 0;
+    for (const subject of list) {
+        const actor = await actorHash('person', subject);
+        const result = await db.run(`DELETE FROM content_view_lifetime_membership
+            WHERE member_key = ov_view_member_key(service, kind, item_id, ?)`, [actor]);
+        removed += Number(result?.changes || 0);
+    }
+    return removed;
+}
+
+/** Forget the detailed windows (kept small; the lifetime qualifications and aggregate totals stay). */
 async function prune(days = 30) {
     try { await db.run('DELETE FROM content_view_addr_days WHERE day < ?', [dayOf(Date.now() - 2 * 86_400_000)]); } catch { /* */ }
     try { await db.run('DELETE FROM content_view_bot_days WHERE day < ?', [dayOf(Date.now() - 120 * 86_400_000)]); } catch { /* */ }
@@ -1226,7 +1250,7 @@ async function prune(days = 30) {
 }
 
 module.exports = {
-    record, normalizeEvent, normalizeRef, countsFor, countsMany, countsOfRow, realOfRow, creatorOfStored, aggregate, retention, addLegacyView, prune,
+    record, normalizeEvent, normalizeRef, countsFor, countsMany, countsOfRow, realOfRow, creatorOfStored, aggregate, retention, addLegacyView, prune, eraseViewerMembership,
     setChatOwner, setChatOwners, eraseChatOwners, trustedChatOwner, chatOwnerReadsActive, activateChatOwnerReads,
     thresholdFor, keyOf, botName, MAX_BATCH, WINDOW_MS, LIVE_WINDOW_MS, PUBLIC_GAP_MS, REAL_SECONDS, ADDR_PEOPLE,
     _internals: { actorHash, overBudget, _hits },
