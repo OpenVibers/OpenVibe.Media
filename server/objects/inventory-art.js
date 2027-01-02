@@ -38,7 +38,10 @@ async function remoteInventoryVariant(obj, spec, decision, variants) {
     const choices = (decision.candidates || []).filter(loc => REMOTE_PROVIDERS.includes(loc.provider));
     if (!choices.length) return null;
 
-    return variants.getRemoteSvg(obj.id, sha256, spec, async () => {
+    // The provider whose bytes this call drew, set only when this call's own read ran: a cached variant, or one a
+    // concurrent read was already drawing, fetched nothing here (its origin read is counted once, by that read).
+    let origin = null;
+    const v = await variants.getRemoteSvg(obj.id, sha256, spec, async () => {
         const signal = AbortSignal.timeout(REMOTE_READ_MS);
         for (const loc of choices) {
             try {
@@ -47,11 +50,12 @@ async function remoteInventoryVariant(obj, spec, decision, variants) {
                     ? decision.url : await presignGet(loc.provider, loc.key, 300, { contentType: obj.mime_type });
                 if (!url || signal.aborted) continue;
                 const bytes = await readSvg(url, size, sha256, signal);
-                if (bytes) return bytes;
+                if (bytes) { origin = { provider: loc.provider, bytes: size }; return bytes; }
             } catch { /* no URL, key or upstream error body in logs */ }
         }
         return null;
     });
+    return v && origin && !v.hit ? { ...v, origin } : v;
 }
 
 module.exports = { remoteInventoryVariant };
