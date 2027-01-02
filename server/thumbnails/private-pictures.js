@@ -9,6 +9,7 @@
  *                           names the old files), then the old name unlinked. The old addresses are purged at
  *                           Cloudflare (when configured), written down first in media_picture_purges so a purge that
  *                           fails is sent again. A missing file keeps its column; nothing fails the change.
+ *   closeObject(id)         a native object made private: /o/<id> (and its seek-bar index) purged the same way.
  *   sweepPurges()           the purges Cloudflare has not confirmed, sent again with backoff until it does, or until
  *                           the old answer's max-age (7 days) has run out at the edge.
  *   gate(req, kind, id, n)  /t/ of an item's picture: a private (or developer sandbox) item's answers only its owning app (key), the owner
@@ -160,9 +161,11 @@ async function purge(names, fetchImpl) {
     };
     const pictures = names.filter((n) => !OBJECT_ID.test(n));
     const objects = names.filter((n) => OBJECT_ID.test(n));
+    // An object's own bytes at /o/<id> too (public answers are `max-age=3600`), with its sizes and HLS under it by prefix.
     const files = [...pictures.flatMap((n) => [`${base}/t/${n}`, `${base}/p/${n}`]),
-        ...objects.flatMap((id) => TIMELINE_MOUNTS.map((m) => `${base}${m}/${id}`))];
-    const prefixes = [...pictures.map((n) => `${host}/t/${n}`), ...objects.flatMap((id) => TIMELINE_MOUNTS.map((m) => `${host}${m}/${id}/`))];
+        ...objects.flatMap((id) => [...TIMELINE_MOUNTS.map((m) => `${base}${m}/${id}`), `${base}/o/${id}`])];
+    const prefixes = [...pictures.map((n) => `${host}/t/${n}`),
+        ...objects.flatMap((id) => [...TIMELINE_MOUNTS.map((m) => `${host}${m}/${id}/`), `${host}/o/${id}`])];
     for (let i = 0; i < files.length; i += 30) await call({ files: files.slice(i, i + 30) });
     for (let i = 0; i < prefixes.length; i += 30) await call({ prefixes: prefixes.slice(i, i + 30) });
     return { ok: true, files: files.length };
@@ -214,4 +217,14 @@ function pictureUrl(kind, row, url, { hls } = {}) {
     return name ? `${url}${String(url).includes('?') ? '&' : '?'}${signing.signedPictureQuery(name)}` : url;
 }
 
-module.exports = { rename, gate, mayReadClosed, pictureUrl, ownName, purge, sweepPurges, COLUMNS };
+/**
+ * A native object made private (PUT /api/v2/:app/objects/:id/visibility): its public answers leave Cloudflare's cache,
+ * written down first so a purge that fails is sent again by sweepPurges(). Never throws; off when not configured.
+ */
+async function closeObject(id, { fetchImpl = globalThis.fetch, now = Date.now } = {}) {
+    if (!OBJECT_ID.test(String(id || ''))) return null;
+    await remember([String(id)], now());
+    return await settle([String(id)], fetchImpl, now, `object ${id}`);
+}
+
+module.exports = { rename, closeObject, gate, mayReadClosed, pictureUrl, ownName, purge, sweepPurges, COLUMNS };

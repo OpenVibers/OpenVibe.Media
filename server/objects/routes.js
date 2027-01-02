@@ -15,6 +15,8 @@
  * GET    /                    cursor list (?namespace&kind&visibility&status&owner&user_id&include_deleted&limit&cursor)
  * DELETE /:id                 soft delete (bytes kept MEDIA_DELETE_RETENTION_DAYS); 409 when held
  * POST   /:id/restore         undo a soft delete inside the retention period
+ * PUT    /:id/visibility      { visibility }: open or close a native object (only the service it belongs to; a review's
+ *                              closing stands; an image opened is reviewed first; closed: purged from Cloudflare's cache)
  * POST   /:id/rotate          turn a ready JPEG/PNG/WebP picture 90/180/270 degrees (owner only; audited;
  *                              Idempotency-Key or If-Match: turn_tag makes a retry answer once)
  * GET    /:id/download        302 to the public location, or a signed short-lived URL for private objects
@@ -888,6 +890,70 @@ router.post('/:id/restore', remove, limits('media.object.restore', { minute: 60,
     if (!back) return problem(res, 410, 'media.object.purged', 'The retention period has passed and the bytes are gone');
     await namespaces.reconcileChain(req.appRow, obj.namespace);
     res.json(await model.objectPublic(back));
+});
+
+/**
+ * Only the service an object belongs to may say who sees it: the tenant's own API key, its developer project's own app
+ * token (server/auth.js checked the project), or the first-party service named after the tenant (svc:blog for blog's
+ * objects). A grant that lets another service write into the namespace does not reach this. Acting for one of the
+ * app's users (X-OV-User-Id), only that user's own objects, as a delete.
+ */
+function ownService(req, obj) {
+    const p = req.principal;
+    if (p && p.sub && !p.project_id && p.sub !== `svc:${obj.app_id}`) return false;
+    return canWrite(req, obj);
+}
+
+// Open or close a native object (2027-01-02, Blog's files: a draft's file opens when its post is published and closes
+// again when the post is taken back). Opening meets every rule an upload of that visibility meets; the same visibility
+// again is answered as it is, without an event, so a service's job can send it again after a timeout.
+router.put('/:id/visibility', upload, limits('media.object.visibility', { minute: 120, hour: 3000 }), async (req, res) => {
+    try {
+        const obj = await load(req, res, 'write');
+        if (!obj) return;
+        if (!ownService(req, obj)) return problem(res, 403, 'media.object.forbidden', 'Only the service this object belongs to can change who sees it');
+        const visibility = String((req.body && req.body.visibility) || '');
+        if (!model.VISIBILITIES.includes(visibility)) return problem(res, 400, 'media.object.invalid', 'visibility must be public, unlisted or private');
+        if (obj.legacy_ref) return problem(res, 409, 'media.object.legacy_managed', 'Videos, clips and files of the v1 API change who sees them through their v1 routes');
+        if (obj.lifecycle_status === 'deleted') return problem(res, 410, 'media.object.deleted', 'Object was deleted');
+        if (require('../jobs/derive').isSoundRender(obj)) return problem(res, 409, 'media.object.sound_managed', 'A sound\'s render follows its sound');
+        if (visibility === obj.visibility) return res.json(await model.objectPublic(obj));
+        if (visibility !== 'private') {
+            if (['sex_acts', 'minor_sexual'].includes(obj.review_category) || ['hidden', 'quarantined'].includes(obj.review_status)) {
+                return problem(res, 409, 'media.object.review_closed', 'The review closed this object; it stays private');
+            }
+            if (req.appId === 'locker') return problem(res, 422, 'media.locker.opaque', 'Locker stores private opaque files only');
+            if (obj.zone_id) return problem(res, 422, 'media.zone.private', 'a named zone holds private objects only');
+            const policy = await namespaces.effectivePolicy(req.appId, obj.namespace);
+            if (Array.isArray(policy.visibilities) && !policy.visibilities.includes(visibility)) return problem(res, 422, 'media.namespace.policy_denied', `${obj.namespace} takes visibilities ${policy.visibilities.join(', ') || '(none)'}`);
+            if (invariant.wouldViolate({ ...obj, visibility })) return problem(res, 422, 'media.invariant.public_object_too_large', `Public playback objects are limited to ${config.objects.publicMaxMb} MB`);
+        }
+        // A picture that was never cleared is pending (unserved) from the moment it opens until Vision answers.
+        const pending = visibility !== 'private' && obj.review_status !== 'clear' && review.reviewRequired({ ...obj, visibility });
+        const events = require('../events');
+        // The row decides, not what was read above: a review that closed it, or a delete, in the meantime wins.
+        const OPENABLE = "lifecycle_status != 'deleted' AND COALESCE(review_category, '') NOT IN ('sex_acts', 'minor_sexual') AND COALESCE(review_status, '') NOT IN ('hidden', 'quarantined')";
+        const done = await db.getDb().tx(async () => {
+            const row = await db.get(`UPDATE media_objects SET visibility = ?, updated_at = ov_now() WHERE id = ?
+                AND ${visibility === 'private' ? "lifecycle_status != 'deleted'" : OPENABLE} RETURNING id`, [visibility, obj.id]);
+            if (!row) return false;
+            if (pending) await db.run("UPDATE media_objects SET review_status = 'pending' WHERE id = ?", [obj.id]);
+            await invariant.record(await model.getObject(obj.id));
+            await events.recordObjectChanges();       // media.object.visibility_changed commits with the change
+            return true;
+        });
+        if (!done) return problem(res, 409, 'media.object.changed', 'The object was closed or deleted meanwhile; read it again');
+        events.kick();
+        // Closed: a public copy at the edge is the leak, so it is purged before the answer (written down first).
+        if (visibility === 'private') await require('../thumbnails/private-pictures').closeObject(obj.id);
+        let current = await model.getObject(obj.id);
+        // Only an opened one: a closed picture keeps its pending mark (reviewObject would clear a private one unreviewed).
+        if (visibility !== 'private' && current.review_status === 'pending') current = await review.reviewObject(current);
+        return res.json(await model.objectPublic(current));
+    } catch (err) {
+        console.error('[Objects] visibility error:', err.message);
+        return problem(res, 500, 'media.object.visibility_failed', 'Failed to change who sees the object');
+    }
 });
 
 // A quarter turn by hand (pictures, 2026-11-11 part 4): the owner of the picture, or a first-party service acting for
