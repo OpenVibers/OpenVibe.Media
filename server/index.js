@@ -385,7 +385,7 @@ const ready = (async () => {
         const broadcastRead = require('./broadcasts/read');
         const eventSecret = process.env.MEDIA_BROADCAST_EVENTS_SECRET || null;
         const broadcastService = broadcastRead.createReadService({ eventSecret });
-        const extraTools = [];
+        const extraTools = [...require('./sounds/mcp-tools').createSoundTools({ reads: broadcastService })];
         if (config.hls.enabled && timeline.clip) {
             const clipTools = require('./broadcasts/timeline-clip-tool');
             extraTools.push(clipTools.createTimelineClipTool({

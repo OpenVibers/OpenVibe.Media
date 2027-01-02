@@ -498,6 +498,54 @@ async function dropCopies(id, depth = 0) {
 const router = express.Router({ mergeParams: true });
 router.use(tenantCors);
 
+async function createSound(req, { key, title, visibility, recipe, checkBroadcasts }) {
+    const hash = recipes.bodyHash({ title, visibility, recipe });
+    // A sound the previous release stored for this app's user under their app-local owner (it did not resolve the
+    // Network subject) is the same request's answer: replayed (or 409) as it was, with no lookup, encode or second sound.
+    const local = makerOf(req);
+    const legacy = appLocalOwner(req, local);
+    const legacyPrior = () => (legacy ? db.get('SELECT * FROM media_sounds WHERE app_id = ? AND owner_subject = ? AND owner_user_id = ? AND idempotency_key = ?',
+        [req.appId, legacy, String(local.userId), String(key)]) : null);
+    const replayOf = (prior) => {
+        if (prior.request_hash !== hash) throw new recipes.SoundError(409, 'media.sound.idempotency_conflict', 'This Idempotency-Key was used for a different sound');
+        return { sound: prior, replayed: true };
+    };
+    const early = await legacyPrior();
+    if (early) {
+        const out = replayOf(early);
+        await checkSources(req, local, recipe);   // as any replay: may the maker (as that sound names them) still quote it
+        return out;
+    }
+    const maker = await storedMakerOf(req);
+    const chk = await checkSources(req, maker, recipe);
+    return db.getDb().tx(async () => {
+        await db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`media.sounds:${req.appId}:${maker.owner}`]);
+        // The previous release's lock on the app-local owner too (taken after this one, as by every caller here): a sound
+        // it is storing for this key meanwhile is found below, not made twice.
+        if (legacy && legacy !== maker.owner) await db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`media.sounds:${req.appId}:${legacy}`]);
+        const prior = await db.get('SELECT * FROM media_sounds WHERE app_id = ? AND owner_subject = ? AND idempotency_key = ?', [req.appId, maker.owner, String(key)])
+            || await legacyPrior();
+        if (prior) return replayOf(prior);
+        const id = `snd_${ids.ulid()}`;
+        const effective = await capVisibility(Object.keys(chk.objects), visibility);
+        // The sources again, now that capVisibility holds their rows (FOR SHARE) until the inputs below are stored: one
+        // deleted, hidden or made private to someone else since the check above is not quoted (a change after this
+        // waits for the inputs, then lowers or deletes the sound through trigger 0055).
+        const fresh = await jobs.loadSources(req.appId, recipe);
+        if (fresh.unavailable.length) throw Object.keys(fresh.renders).length ? quotesSound() : missingSource(fresh.unavailable[0]);
+        await mayQuote(req, maker, fresh.objects);
+        // The broadcast MCP surface is narrower: its caller must still own each recording.
+        if (checkBroadcasts) await checkBroadcasts();
+        await db.run(`INSERT INTO media_sounds (id, app_id, namespace, owner_subject, owner_user_id, title, visibility, idempotency_key, request_hash)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [id, req.appId, db.rootNamespace(req.appRow), maker.owner, maker.userId == null ? null : String(maker.userId), title, effective, String(key), hash]);
+        await addVersion(id, 1, recipe, chk.objects, maker.owner);
+        const sound = await db.get('SELECT * FROM media_sounds WHERE id = ?', [id]);
+        const r = await startPlayback(sound, 1, recipe, chk, maker);
+        return { sound, deduped: r.deduped };
+    });
+}
+
 router.post('/', transform, limits('media.sound.create', QUEUE), async (req, res) => {
     try {
         if (!makerOf(req)) return problem(res, 400, 'media.sound.invalid', 'X-OV-Subject must be a user subject');
@@ -508,49 +556,7 @@ router.post('/', transform, limits('media.sound.create', QUEUE), async (req, res
         const visibility = b.visibility == null ? 'private' : String(b.visibility);
         if (!(visibility in VISIBILITY_RANK)) return problem(res, 400, 'media.sound.invalid', 'visibility is public, unlisted or private');
         const recipe = recipes.validate(b.recipe);
-        const hash = recipes.bodyHash({ title, visibility, recipe });
-        // A sound the previous release stored for this app's user under their app-local owner (it did not resolve the
-        // Network subject) is the same request's answer: replayed (or 409) as it was, with no lookup, encode or second sound.
-        const local = makerOf(req);
-        const legacy = appLocalOwner(req, local);
-        const legacyPrior = () => (legacy ? db.get('SELECT * FROM media_sounds WHERE app_id = ? AND owner_subject = ? AND owner_user_id = ? AND idempotency_key = ?',
-            [req.appId, legacy, String(local.userId), String(key)]) : null);
-        const replayOf = (prior) => {
-            if (prior.request_hash !== hash) throw new recipes.SoundError(409, 'media.sound.idempotency_conflict', 'This Idempotency-Key was used for a different sound');
-            return { sound: prior, replayed: true };
-        };
-        const early = await legacyPrior();
-        if (early) {
-            const out = replayOf(early);
-            await checkSources(req, local, recipe);   // as any replay: may the maker (as that sound names them) still quote it
-            return res.set('Idempotent-Replayed', 'true').status(200).json({ sound: await view(out.sound) });
-        }
-        const maker = await storedMakerOf(req);
-        const chk = await checkSources(req, maker, recipe);
-        const out = await db.getDb().tx(async () => {
-            await db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`media.sounds:${req.appId}:${maker.owner}`]);
-            // The previous release's lock on the app-local owner too (taken after this one, as by every caller here): a sound
-            // it is storing for this key meanwhile is found below, not made twice.
-            if (legacy && legacy !== maker.owner) await db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`media.sounds:${req.appId}:${legacy}`]);
-            const prior = await db.get('SELECT * FROM media_sounds WHERE app_id = ? AND owner_subject = ? AND idempotency_key = ?', [req.appId, maker.owner, String(key)])
-                || await legacyPrior();
-            if (prior) return replayOf(prior);
-            const id = `snd_${ids.ulid()}`;
-            const effective = await capVisibility(Object.keys(chk.objects), visibility);
-            // The sources again, now that capVisibility holds their rows (FOR SHARE) until the inputs below are stored: one
-            // deleted, hidden or made private to someone else since the check above is not quoted (a change after this
-            // waits for the inputs, then lowers or deletes the sound through trigger 0055).
-            const fresh = await jobs.loadSources(req.appId, recipe);
-            if (fresh.unavailable.length) throw Object.keys(fresh.renders).length ? quotesSound() : missingSource(fresh.unavailable[0]);
-            await mayQuote(req, maker, fresh.objects);
-            await db.run(`INSERT INTO media_sounds (id, app_id, namespace, owner_subject, owner_user_id, title, visibility, idempotency_key, request_hash)
-                          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [id, req.appId, db.rootNamespace(req.appRow), maker.owner, maker.userId == null ? null : String(maker.userId), title, effective, String(key), hash]);
-            await addVersion(id, 1, recipe, chk.objects, maker.owner);
-            const sound = await db.get('SELECT * FROM media_sounds WHERE id = ?', [id]);
-            const r = await startPlayback(sound, 1, recipe, chk, maker);
-            return { sound, deduped: r.deduped };
-        });
+        const out = await createSound(req, { key, title, visibility, recipe });
         if (out.replayed) return res.set('Idempotent-Replayed', 'true').status(200).json({ sound: await view(out.sound) });
         require('../jobs/worker').kick();
         res.status(202).json({ sound: await view(out.sound), deduped: !!out.deduped });
@@ -902,3 +908,6 @@ module.exports.personOf = personOf;
 module.exports.ownedBy = ownedBy;
 module.exports.explorerSounds = explorerSounds;
 module.exports.explorerWithdraw = explorerWithdraw;
+module.exports.createSound = createSound;
+module.exports.headRecipe = headRecipe;
+module.exports.QUEUE = QUEUE;
