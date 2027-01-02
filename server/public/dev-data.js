@@ -194,18 +194,21 @@ function getTranscriptTimeline(appId, sel, limit) {
 function vodNotFound() { return { status: 404, body: { error: 'VOD not found' } }; }
 
 /** Transcript + AI overview for one existing VOD id. */
-function getVodTranscript(vodId) {
-    return cached(`vt:${vodId}`, async () => {
+async function getVodTranscript(vodId) {
+    const out = await cached(`vt:${vodId}`, async () => {
         const v = await db.get(`SELECT ${VOD_COLS}, app_id, is_public, clips_only FROM vods WHERE id = ?`, [vodId]);
         // Private (including legacy rows with no visibility and is_public = 0) and clips-only
         // source recordings answer exactly like a missing id — the same rule /v/:id applies.
         const hidden = v && ((v.visibility || (v.is_public ? 'public' : 'private')) === 'private' || v.clips_only);
-        if (!v || hidden) return vodNotFound();
+        if (!v || hidden || await db.isSandboxTenant(v.app_id)) return vodNotFound();
         let txs;
         try { txs = await _appTranscripts(v.app_id, [v.id]); }
         catch (err) { if (err instanceof UpstreamUnavailable) return _retryable(); throw err; }
         return { status: 200, body: { ..._vodEntry(v, { tx: txs[v.id] }), app_id: v.app_id, generated_at: new Date().toISOString() } };
     });
+    // A cached transcript must not bypass the current sandbox policy either.
+    if (out.status === 200 && await db.isSandboxTenant(out.body.app_id)) return vodNotFound();
+    return out;
 }
 
 /** A user's chat-related AI insight/timeline. sel: @username or numeric app user id. */
