@@ -645,6 +645,10 @@ const ready = (async () => {
         require('./vod/recording-clip-caps').sweep({ sharing: app.locals.sharing, log: console })
             .then((r) => { if (!r.skipped) console.log(`[Clips] recording clips: ${r.capped} of ${r.checked} capped at their recording's visibility${r.failed ? `, ${r.failed} left for the next boot` : ''}`); })
             .catch((err) => console.warn('[Clips] recording clip sweep stopped (tried again at the next boot):', err.message));
+        // Legacy clips attached to a VOD follow the same one-time narrowing as later VOD visibility changes.
+        require('./vod/vod-clip-caps').sweep({ sharing: app.locals.sharing, log: console })
+            .then((r) => { if (!r.skipped) console.log(`[Clips] VOD clips: ${r.capped} capped across ${r.checked} VOD(s)${r.failed ? `, ${r.failed} left for the next boot` : ''}`); })
+            .catch((err) => console.warn('[Clips] VOD clip sweep stopped (tried again at the next boot):', err.message));
         // Parts that joined a Private or Unlisted recording before #1021 kept their public visibility: once, each is
         // brought down to its recording's (vod/recording-part-caps.js); a failure leaves it for the next boot.
         require('./vod/recording-part-caps').sweep({ log: console })
