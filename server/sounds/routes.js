@@ -602,10 +602,15 @@ async function madeFrom(appId, maker, before, limit, explorer = false) {
     return { sounds: list, next_before: list.length === limit ? list[list.length - 1].id : null };
 }
 
+const EXPLORER_SOUNDS = 50;
 async function explorerSounds(subject, cursor) {
     if (!ids.isSubjectId('user', subject)) throw new Error('A user subject is required');
     const before = typeof cursor === 'string' && SOUND_ID.test(cursor) ? cursor : null;
-    return madeFrom(null, { owner: subject, userId: null }, before, 50, true);
+    // One more than a page is read, so "Next sounds" is offered only when there is a next sound: a list of exactly
+    // 50 (or 100) ends here rather than linking to an empty page.
+    const page = await madeFrom(null, { owner: subject, userId: null }, before, EXPLORER_SOUNDS + 1, true);
+    const sounds = page.sounds.slice(0, EXPLORER_SOUNDS);
+    return { sounds, next_before: page.sounds.length > EXPLORER_SOUNDS ? sounds[sounds.length - 1].id : null };
 }
 
 router.get('/', read, limits('media.sound.read'), async (req, res) => {
