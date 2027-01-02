@@ -9,14 +9,14 @@ const path = require('node:path');
 const http = require('node:http');
 const express = require('express');
 const { createRoutes } = require('../server/timelines/routes');
-const { isTimelinePreflight } = require('../server/timelines/preflight');
+const { isRoutePreflight } = require('../server/preflight');
 
 (async () => {
     const app = express();
     app.use(express.json({ limit: '4kb' }));
     // Same route-scoped OPTIONS exclusion the server mounts before the tenant API preflight.
     app.options(['/api/v1/:app/*', '/api/v2/:app/*'], (req, res, next) => {
-        if (isTimelinePreflight(req.path, req.get('Access-Control-Request-Method'))) return next();
+        if (isRoutePreflight(req.path, req.get('Access-Control-Request-Method'))) return next();
         res.set('X-Tenant-Options', '1');
         res.sendStatus(204);
     });
@@ -199,7 +199,7 @@ const { isTimelinePreflight } = require('../server/timelines/preflight');
         assert.strictEqual(put.status, 201);
         assert.strictEqual(put.headers.get('access-control-allow-origin'), '*', 'authenticated cross-origin marker write is readable');
         const index = fs.readFileSync(path.join(__dirname, '..', 'server', 'index.js'), 'utf8');
-        assert.ok(index.includes("isTimelinePreflight(req.path, req.get('Access-Control-Request-Method'))"), 'index excludes only real timeline endpoint/method pairs from the tenant OPTIONS handler');
+        assert.ok(index.includes("require('./preflight')") && index.includes("isRoutePreflight(req.path, req.get('Access-Control-Request-Method'))"), 'index uses the same route preflight decision as this test');
     } finally { await new Promise((r) => server.close(r)); }
     console.log('timeline cors: both mounts answer preflight for real timeline endpoint/method pairs, other paths stay tenant-owned, fallthrough has no wildcard CORS');
 })().catch((err) => { console.error(err.stack || err); process.exit(1); });
