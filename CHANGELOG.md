@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **The service an object belongs to can open or close it (2027-01-02).** `PUT /api/v2/:app/objects/:id/visibility`
+  with `{ visibility }`, so Blog can make a draft's files public when the post is published and private again when it
+  is taken back. Only the tenant's own key, its project's app token or `svc:<app>`; opening meets the upload rules, a
+  review's closing stands and a picture is reviewed first; a closed object is 404 at `/o/:id` at once and purged from
+  Cloudflare's cache (`/o/<id>` is now purged with an item's other addresses too). One `media.object.visibility_changed`
+  a change. `test/object-visibility.test.js`.
 - **Search hears about a private, renamed or deleted video or clip at once (2026-12-31).** `PUT` and `DELETE
   /api/v1/:app/vods/:id` and `/clips/:id` now queue the page's new Search document, or its
   `media.index_document.deleted` tombstone, before they answer, instead of at the next 10-minute sync. The same holds

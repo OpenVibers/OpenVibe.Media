@@ -698,7 +698,8 @@ model current. Full reference: **[docs/object-model.md](docs/object-model.md)**.
 - **Object projection** — C-75 was retired on 2026-10-10 after production drift was 0 of 3036 rows. Every write makes its media object in the same transaction (`server/objects/model.js` `withObject`). Operators retain `scripts/reconcile-objects.js` and `scripts/object-invariant.js` as checks ([details](docs/object-model.md#keeping-the-model-current-object-first-writes)).
 - **API** — `/api/v2/:app/objects`: init → `PUT /:id/content` (sha256, size,
   quota) → `/:id/complete`; `GET /:id`, cursor `GET /`, soft `DELETE /:id`
-  (bytes kept `MEDIA_DELETE_RETENTION_DAYS`), `/:id/restore`, `/:id/download`
+  (bytes kept `MEDIA_DELETE_RETENTION_DAYS`), `/:id/restore`, `PUT /:id/visibility`
+  (the owning service opens or closes a native object), `/:id/download`
   (302 for public, HMAC-signed short-lived URL for private —
   `MEDIA_SIGNING_SECRET`). App key, or a Network service token with
   `media.object.upload` / `media.object.read` for namespace `:app`;
