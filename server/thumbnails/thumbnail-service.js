@@ -702,9 +702,9 @@ async function openThumbnail(filePath) {
 }
 
 /** Both headers and the payload come from the same open file, including after an atomic rename. */
-async function sendFile(req, res, { file, stat }, contentType, cacheControl) {
+async function sendFile(req, res, { file, stat }, contentType, cacheControl, robots) {
     if (res.destroyed) return;
-    res.writeHead(200, { 'Content-Type': contentType, 'Content-Length': String(stat.size), 'Cache-Control': cacheControl, 'X-Robots-Tag': 'noindex' });
+    res.writeHead(200, { 'Content-Type': contentType, 'Content-Length': String(stat.size), 'Cache-Control': cacheControl, 'X-Robots-Tag': robots });
     if (req.method === 'HEAD') return res.end();
     // Start from byte zero even if a failed variant already read this handle.
     await pipeline(file.createReadStream({ start: 0 }), res);
@@ -782,7 +782,7 @@ async function currentThumbFor(filename) {
     return fs.existsSync(path.join(THUMB_DIR, name)) ? name : null;
 }
 
-async function serveThumbnail(req, res, { noStore = false } = {}) {
+async function serveThumbnail(req, res, { noStore = false, robots = 'noindex' } = {}) {
     if (require('../drill').refuseBytes(res)) return;   // a restore drill serves no stored file
     let original;
     let derivative;
@@ -803,7 +803,7 @@ async function serveThumbnail(req, res, { noStore = false } = {}) {
             if (!original && state === 'present') state = fileState(filename) === 'unknown' ? 'unknown' : 'absent';
         }
         if (state === 'unknown') {
-            res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '30', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' });
+            res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '30', 'Cache-Control': 'no-store', 'X-Robots-Tag': robots });
             return res.end('Thumbnail storage is unavailable right now');
         }
         if (publishable && !original && !noStore) {
@@ -814,7 +814,7 @@ async function serveThumbnail(req, res, { noStore = false } = {}) {
                     Location: `/t/${encodeURIComponent(current)}${qs ? `?${qs}` : ''}`,
                     // Short: the picture may be made again, and the old name must then lead to the newer one.
                     'Cache-Control': 'public, max-age=300',
-                    'X-Robots-Tag': 'noindex',
+                    'X-Robots-Tag': robots,
                 });
                 return res.end();
             }
@@ -829,7 +829,7 @@ async function serveThumbnail(req, res, { noStore = false } = {}) {
                 'Content-Type': 'image/jpeg',
                 'Content-Length': pixel.length,
                 'Cache-Control': 'no-cache',
-                'X-Robots-Tag': 'noindex',
+                'X-Robots-Tag': robots,
             });
             return res.end(pixel);
         }
@@ -851,11 +851,11 @@ async function serveThumbnail(req, res, { noStore = false } = {}) {
                 v = await variants().getThumbnail(filename, original.stat, spec, () => original.file.readFile());
                 if (v) derivative = await openThumbnail(v.file);
             } catch { /* busy, retired or unmakeable variant */ }
-            if (derivative) return await sendFile(req, res, derivative, v.type, cacheControl);
+            if (derivative) return await sendFile(req, res, derivative, v.type, cacheControl, robots);
             // Busy or unmakeable: the original, cached briefly so the variant is made on a later request.
-            return await sendFile(req, res, original, contentType, noStore ? 'private, no-store' : 'public, max-age=60');
+            return await sendFile(req, res, original, contentType, noStore ? 'private, no-store' : 'public, max-age=60', robots);
         }
-        await sendFile(req, res, original, contentType, cacheControl);
+        await sendFile(req, res, original, contentType, cacheControl, robots);
     } catch (err) {
         if (!res.headersSent && !res.destroyed) res.status(500).json({ error: 'Failed to serve thumbnail' });
     } finally {

@@ -617,10 +617,25 @@ router.get('/t/:id', optionalIdentity, sharingLib.attachViewer, async (req, res)
             return res.status(404).end();
         }
     }
+    // A picture is part of the recording or clip. Use only the existing uploader preference reading for its
+    // robots metadata; it never changes the admission, cache or byte-serving decisions below.
+    const pictureOptions = async (noStore = false) => {
+        if (!item || !aiTraining.enabled()) return { noStore };
+        let train = false;
+        try {
+            const kind = item[1];
+            const row = kind === 'vod'
+                ? await db.get('SELECT id, app_id, object_id, user_id FROM vods WHERE id = ?', [Number(item[2])])
+                : await db.get('SELECT id, app_id, object_id, user_id, vod_id FROM clips WHERE id = ?', [Number(item[2])]);
+            const owners = row ? await aiTraining.ownersOfRecord(kind, row) : [undefined];
+            train = await aiTraining.mayTrain(owners, { wait: false });
+        } catch { /* a missing preference is not permission to train */ }
+        return { noStore, robots: aiTraining.robots('noindex', train) };
+    };
     if (require('../thumbnails/preview-service').NAME_RE.test(previewName)) {
-        return require('../thumbnails/preview-service').servePreview(req, res, { noStore: gate.private });
+        return require('../thumbnails/preview-service').servePreview(req, res, await pictureOptions(gate.private));
     }
-    if (gate.private) return require('../thumbnails/thumbnail-service').serveThumbnail(req, res, { noStore: true });
+    if (gate.private) return require('../thumbnails/thumbnail-service').serveThumbnail(req, res, await pictureOptions(true));
     // A Specific-people recording's picture is part of it: only the owner and the people on its list may fetch
     // it, by the same check the watch page and its bytes use.
     try {
@@ -633,11 +648,11 @@ router.get('/t/:id', optionalIdentity, sharingLib.attachViewer, async (req, res)
                     res.set('Cache-Control', 'private, no-store');
                     return res.status(404).end();
                 }
-                return require('../thumbnails/thumbnail-service').serveThumbnail(req, res, { noStore: true });
+                return require('../thumbnails/thumbnail-service').serveThumbnail(req, res, await pictureOptions(true));
             }
         }
     } catch { /* the thumbnail service decides */ }
-    require('../thumbnails/thumbnail-service').serveThumbnail(req, res);
+    require('../thumbnails/thumbnail-service').serveThumbnail(req, res, await pictureOptions());
 });
 
 // ── Live frame API (public, dev-facing) ──────────────────────
