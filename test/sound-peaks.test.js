@@ -2,7 +2,8 @@
 /**
  * Sound peaks, GET /v1/sounds/:objectId/peaks (media.sound-peaks@1 from openvibe-contracts, server/sounds/peaks.js):
  * a real decode of a known tone, every answer checked against the released contract, the four levels and windows,
- * the switch off by default, private = missing, no sound is a 422 (never an empty waveform), one decode for two
+ * the switch off by default (a 404 an anon's page can read), private = missing (the same 404, CORS and all), only a
+ * public sound's answer to an anon kept by shared caches, no sound is a 422 (never an empty waveform), one decode for two
  * callers, a failed decode never cached, and access and the file checked again after the decode.
  */
 const assert = require('assert');
@@ -88,18 +89,25 @@ const jwt = require('jsonwebtoken');
     const valid = (body) => { const v = contracts.validate('media.sound-peaks@1', body); assert.ok(v.valid, JSON.stringify(v.errors)); };
 
     try {
-        // Off by default: with MEDIA_SOUND_PEAKS unset the route is not there.
+        // Off by default: with MEDIA_SOUND_PEAKS unset the route is not there. Its 404 is Media's own for a path nothing
+        // serves, with CORS, so the player on another site reads a 404 instead of logging a CORS error.
         const off = await serve(createRoutes({ service: createPeaksService({ frames }) }));
-        assert.strictEqual((await off(`/v1/sounds/${pub}/peaks`)).status, 404, 'the peaks route is off unless MEDIA_SOUND_PEAKS=1');
+        let r = await off(`/v1/sounds/${pub}/peaks`);
+        assert.strictEqual(r.status, 404, 'the peaks route is off unless MEDIA_SOUND_PEAKS=1');
+        assert.deepStrictEqual(r.body, { error: 'Not found' }, 'the switched-off 404 is the app\'s plain one');
+        assert.strictEqual(r.headers.get('access-control-allow-origin'), '*', 'a page on another site can read the switched-off 404');
+        assert.strictEqual(r.headers.get('cache-control'), null, 'the switched-off 404 is not made cacheable');
 
         const decode = counted();
         const get = await serve(createRoutes({ service: createPeaksService({ frames, decode }), enabled: true }));
 
-        // Level 0, the whole sound: 100 points of 20 ms, the tone in the first 50 and silence after.
-        let r = await get(`/v1/sounds/${pub}/peaks?level=0`);
+        // Level 0, the whole sound: 100 points of 20 ms, the tone in the first 50 and silence after. A public sound
+        // answered to an anon may be kept by the browser and shared caches across pages, apart from a signed-in read.
+        r = await get(`/v1/sounds/${pub}/peaks?level=0`);
         assert.strictEqual(r.status, 200, r.text.slice(0, 300));
         valid(r.body);
-        assert.strictEqual(r.headers.get('cache-control'), 'private, no-store');
+        assert.strictEqual(r.headers.get('cache-control'), 'public, max-age=300', 'a public sound\'s peaks are cacheable');
+        assert.strictEqual(r.headers.get('vary'), 'Authorization');
         assert.strictEqual(r.headers.get('access-control-allow-origin'), '*', 'an anonymous reader of a public sound gets CORS');
         assert.deepStrictEqual([r.body.object_id, r.body.version, r.body.bits, r.body.channels, r.body.sample_rate, r.body.samples_per_pixel, r.body.bucket_ms],
             [pub, 2, 8, 1, 8000, 160, 20]);
@@ -131,17 +139,31 @@ const jwt = require('jsonwebtoken');
             r = await get(`/v1/sounds/${pub}/peaks?${q}`);
             assert.strictEqual(r.status, 400, `${why} is refused: ${r.text}`);
             assert.strictEqual(r.body.code, 'sounds.invalid_request');
+            assert.strictEqual(r.headers.get('access-control-allow-origin'), '*', `an anon's page reads the refusal of ${why}`);
+            assert.strictEqual(r.headers.get('cache-control'), 'private, no-store', 'a refusal is never cached');
         }
+        // The same public sound read with a person's token is that person's answer: never kept by a shared cache.
+        r = await get(`/v1/sounds/${pub}/peaks`, { Authorization: 'Bearer ' + ownerToken });
+        assert.strictEqual(r.status, 200, r.text.slice(0, 300));
+        assert.strictEqual(r.headers.get('cache-control'), 'private, no-store', 'a signed-in read stays no-store');
+        assert.strictEqual(r.headers.get('access-control-allow-origin'), null);
 
-        // Private is missing to others, and no CORS tells them otherwise; the owner reads it.
+        // Private is missing to others: the anon's 404 carries CORS, like a missing sound's, and its body and headers are
+        // the missing one's to the byte, so nothing tells them apart. The owner reads it, never from a shared cache.
+        const headersOf = (res) => [...res.headers].filter(([k]) => !['date', 'connection', 'keep-alive'].includes(k));
         r = await get(`/v1/sounds/${priv}/peaks`);
         assert.strictEqual(r.status, 404);
         assert.strictEqual(r.body.code, 'resource.not_found');
-        assert.strictEqual(r.headers.get('access-control-allow-origin'), null);
+        assert.strictEqual(r.headers.get('access-control-allow-origin'), '*', 'an anon\'s page reads the 404 without a CORS error');
+        assert.strictEqual(r.headers.get('cache-control'), 'private, no-store', 'a 404 is never cached');
+        const missingSound = await get('/v1/sounds/med_01JAB2C3D4E5F6G7H8J9K0MNPQ/peaks');
+        assert.strictEqual(missingSound.status, 404, 'an unknown id is missing');
+        assert.strictEqual(missingSound.text, r.text, 'a private sound\'s 404 says what a missing one says');
+        assert.deepStrictEqual(headersOf(missingSound), headersOf(r), 'a private sound\'s 404 has the missing one\'s headers');
         r = await get(`/v1/sounds/${priv}/peaks`, { Authorization: 'Bearer ' + ownerToken });
         assert.strictEqual(r.status, 200, r.text);
         valid(r.body);
-        assert.strictEqual((await get('/v1/sounds/med_01JAB2C3D4E5F6G7H8J9K0MNPQ/peaks')).status, 404, 'an unknown id is missing');
+        assert.strictEqual(r.headers.get('cache-control'), 'private, no-store', 'a private sound\'s peaks are never kept by a shared cache');
 
         // A video without sound is a 422, never an empty waveform.
         r = await get(`/v1/sounds/${silent}/peaks`);
@@ -168,11 +190,14 @@ const jwt = require('jsonwebtoken');
                 valid(r.body);
                 assert.deepStrictEqual([r.body.object_id, r.body.length, r.body.duration_ms], [id, 100, 2000]);
                 assert.ok(r.body.data[1] >= 60 && r.body.data.slice(100).every((v) => v === 0), 'the audio file holds the tone, then silence');
+                // Only public is cacheable: an unlisted sound is read by whoever has its address, not by every cache.
+                assert.strictEqual(r.headers.get('cache-control'), id === upload ? 'public, max-age=300' : 'private, no-store', 'cacheable only when public');
             }
             for (const [headers, who] of [[{}, 'a signed-out caller'], [{ Authorization: 'Bearer ' + otherToken }, 'another account']]) {
                 r = await get(`/v1/sounds/${mine}/peaks`, headers);
                 assert.deepStrictEqual([r.status, r.body && r.body.code], [404, 'resource.not_found'], `a private audio file is missing to ${who}: ${r.text}`);
                 assert.ok(!r.text.includes('"data"'));
+                assert.strictEqual(r.headers.get('cache-control'), 'private, no-store');
             }
             r = await get(`/v1/sounds/${mine}/peaks`, { Authorization: 'Bearer ' + ownerToken });
             assert.strictEqual(r.status, 200, r.text.slice(0, 300));

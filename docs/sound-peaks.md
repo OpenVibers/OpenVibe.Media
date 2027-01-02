@@ -17,6 +17,13 @@ as is.
   recording is 409 `sounds.recording_open`. A file only in cloud storage is 409 `sounds.peaks_cold`. A gone file is
   410. More than 24 hours of audio is 422. A busy decoder is 429. A failed lookup or decode is 503. Failures are
   never cached.
+- **Browsers and caches.** The player on every site (`ov-audio.js`) asks as an anon, with credentials omitted. Every
+  answer to an anon carries `Access-Control-Allow-Origin: *`, the 404s included, so a page reads a missing, private
+  or switched-off sound as a plain 404 and its console stays clean. A private sound's 404 is the missing one's, byte
+  for byte and header for header. Switched off, the answer is Media's own `{"error":"Not found"}` 404 plus that one
+  header. Only a `public` sound answered to an anon is `Cache-Control: public, max-age=300` with `Vary: Authorization`,
+  so the browser keeps its peaks across pages. An unlisted or private sound, a read with a token and every refusal
+  stay `private, no-store`. A sound made private may still be drawn from a browser's cache for up to five minutes.
 - **Work.** Two callers of the same file share one decode. One decode runs at a time and eight may wait.
 
 Code: `server/sounds/peaks.js`, `server/sounds/peaks-routes.js`. Test: `test/sound-peaks.test.js`.
