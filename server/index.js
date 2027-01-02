@@ -340,6 +340,9 @@ const ready = (async () => {
         app.use('/a', attachments.publicRouter);
         if (!drill.enabled) app.locals.attachmentsCleanup = attachments.startCleanup();
     }
+    // What is in a file (file-view@1) for every site: a med_… object or an att_… attachment, read once in a worker
+    // thread and kept by reader number (server/previews/). Before /api/v1/:app, so `previews` is never a tenant.
+    app.use('/api/v1/previews', require('./previews/routes'));
     // The one view API (server/views/unified.js): every content kind, from a browser beacon on any site. It sits
     // before the tenant routes and takes no app key, cookie or user id — only a Network person token when the viewer
     // has one. /api/v1/:app/views below is the older app-facing counter and keeps answering (N-1).

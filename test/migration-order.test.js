@@ -29,7 +29,7 @@ const quiet = { log() {}, info() {}, warn() {}, error() {}, debug() {} };
 
     // The database immediately before the previous 0077 migration, preserving its existing fixture.
     const before = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-media-migration-order-'));
-    for (const f of files) if (!added.includes(f) && !lifetime.includes(f)) fs.copyFileSync(path.join(MIGRATIONS, f), path.join(before, f));
+    for (const f of files) if (!added.includes(f) && f < lifetime[0]) fs.copyFileSync(path.join(MIGRATIONS, f), path.join(before, f));
     const db = createDb({ pglite: true, service: 'media-migration-order-test', log: quiet });
     try {
         await db.migrate({ dir: before, log: quiet });
@@ -62,7 +62,10 @@ const quiet = { log() {}, info() {}, warn() {}, error() {}, debug() {} };
                 VALUES ('fixture','clip',$1,$2,1,$3,$4,$5)`, [id,actor,people,engaged,completed]);
         }
         const next = await db.migrate({ dir: MIGRATIONS, log: quiet });
-        assert.deepEqual(next.applied.map(m => m.id), [lifetime[0].slice(0,4)], 'only the membership migration is applied to main');
+        // Main: the membership migration, then the ones after it (0079 the kept file previews, server/previews/).
+        const later = files.filter((f) => f >= lifetime[0]).map((f) => f.slice(0, 4));
+        assert.deepEqual(next.applied.map(m => m.id), later, 'the membership migration and the ones after it are applied to main');
+        assert.strictEqual((await db.many("SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'media_file_previews'")).length, 1);
         assert.ok(lifetime[0].slice(0,4) > added[0].slice(0,4));
         const membership = await db.many('SELECT item_id,member_key,people,engaged,completed FROM content_view_lifetime_membership ORDER BY item_id');
         assert.deepEqual(membership.map(m=>[m.item_id,m.people,m.engaged,m.completed]),
