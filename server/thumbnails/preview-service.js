@@ -82,7 +82,7 @@ function parseRange(header, size) {
 
 /** GET /t/<name> — one stored preview. Range requests are answered (a <video> seeking asks for one). `noStore`: the
  *  route let the owner (or staff) see a private item's preview: never kept by a shared cache. */
-async function servePreview(req, res, { noStore = false } = {}) {
+async function servePreview(req, res, { noStore = false, robots = 'noindex' } = {}) {
     if (require('../drill').refuseBytes(res)) return;
     const name = path.basename(String(req.params.id || ''));
     const m = NAME_RE.exec(name);
@@ -99,7 +99,7 @@ async function servePreview(req, res, { noStore = false } = {}) {
         'Access-Control-Allow-Origin': '*',
         'Cross-Origin-Resource-Policy': 'cross-origin',
         'X-Content-Type-Options': 'nosniff',
-        'X-Robots-Tag': 'noindex',
+        'X-Robots-Tag': robots,
     });
     const range = parseRange(req.headers.range, stat.size);
     if (req.headers.range && !range) {
