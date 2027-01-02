@@ -142,7 +142,17 @@ The real numbers are for the item's creator, an admin or a first-party service t
 ## Privacy
 
 - **The item's counters** keep no identifier.
-- **The actor table** keeps a keyed hash of the person's canonical subject or the anonymous session id.
+- **The actor table** keeps a keyed hash of the person's canonical subject or the anonymous session id. Its detailed
+  windows, including times, watch progress and the new/returning split, still expire after 30 days.
+- **Lifetime membership** keeps only an item-scoped digest of that already keyed actor, plus three yes/no qualifications:
+  counted as a person, engaged, completed. No address, raw session, subject, delivering site, timestamp or reusable
+  cross-item actor key is stored there. These bits last with the item’s aggregate counts and prevent those three totals
+  from increasing for the same remembered viewer after the detailed window expires. Account erasure removes the signed-in
+  viewer's membership; deleting an item's aggregate removes its membership. Existing aggregate numbers are not decremented.
+  Anonymous sessions remain sessions, not durable identities of people across browsers. Previously pruned identities
+  cannot be reconstructed; existing totals are preserved, and the guarantee applies to qualifications still present at
+  migration or remembered afterwards. An old serving version does not use the new membership when counting; the new
+  guarantee begins when the new writer is in use.
 - **The per-address cap** hashes the address under a salt made from the secret and the UTC day. The salt is never stored, the rows are deleted after 2 days, and the same address cannot be matched across days or items.
 - **No address, user agent or raw session id** is stored, logged or put in an event.
 
