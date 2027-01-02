@@ -743,6 +743,7 @@ async function softDelete(obj, { by = null, allowInUse = false } = {}) {
                 WHERE id = ?`, [JSON.stringify(md), obj.id]);
         if (by === 'account_deleted') await require('../broadcasts/private-source').revokeObject(t, obj.id);
         await db.run(`UPDATE media_avatar_refs SET released_at = ov_now() WHERE object_id = ? AND released_at IS NULL`, [obj.id]);
+        await require('../previews/service').forget(obj.id);   // what is in it (excerpts, findings) goes with it
         await require('./namespaces').settle(obj.id);   // an upload deleted before it completed holds no quota
         await events.recordObjectChanges();       // media.object.deleted commits with the delete
     });
@@ -834,6 +835,7 @@ async function purgeOne(obj) {
     if (tl.pending) return false;
     // The turn receipts name who turned it (a user subject): they go once their files are gone.
     await db.run('DELETE FROM media_image_turn_receipts WHERE object_id = ?', [obj.id]);
+    await require('../previews/service').forget(obj.id);   // and its preview, deleted another way than softDelete
     md.purged_at = new Date().toISOString();
     await db.run('UPDATE media_objects SET metadata = ?, updated_at = ov_now() WHERE id = ?', [JSON.stringify(md), obj.id]);
     return true;

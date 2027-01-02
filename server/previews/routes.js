@@ -12,7 +12,9 @@
  * (the owner's, a private file) is `private, no-store`.
  *
  * Credentials are optional: a Network user JWT, or a first-party service token holding media.object.read with the
- * person named in X-OV-Subject (a site's server asking for its reader).
+ * person named in X-OV-Subject (a site's server asking for its reader). The named person is the service's word only:
+ * it makes them the owner of an object only in a namespace the token was granted (media.object.read there), and of
+ * an attachment only one this service brought in itself. Anywhere else the service reads as an anon.
  */
 'use strict';
 
@@ -49,21 +51,39 @@ router.use((req, res, next) => {
     next();
 });
 
-/** Who asks: { subject, principal } or nobody (an anon). A credential that is not one answers 401. */
+/** Who asks: { subject, principal, grant } or nobody (an anon); grant is a service token's claims. A credential that is not one answers 401. */
 async function who(req, res, next) {
     const h = String(req.headers.authorization || '');
-    if (!h.startsWith('Bearer ')) { req.person = { subject: null, principal: null }; return next(); }
+    if (!h.startsWith('Bearer ')) { req.person = { subject: null, principal: null, grant: null }; return next(); }
     const token = h.slice(7).trim();
     const svc = await auth.verifyServiceTokenResult(token);
     if (svc.ok && String(svc.claims.sub || '').startsWith('svc:')) {
         if (!capabilities.check(svc.claims, 'media.object.read').allowed) return problem(res, 403, 'capability.denied', 'media.object.read is not granted');
-        req.person = { subject: attachments.namedSubject(req), principal: svc.claims.sub };
+        req.person = { subject: attachments.namedSubject(req), principal: svc.claims.sub, grant: svc.claims };
         return next();
     }
     const user = await attachments.verifyUser(token);
     if (!user) return problem(res, 401, 'token.invalid', 'the token is not a valid Network person or media service token');
-    req.person = { subject: user.subject, principal: user.subject };
+    req.person = { subject: user.subject, principal: user.subject, grant: null };
     next();
+}
+
+/**
+ * Is this person the object's owner? A person's own JWT: their subject. A service naming a person: only where its token
+ * may read the object's namespace, as everywhere else in Media (auth.verbAllowed); the subject alone is not proof.
+ */
+async function ownsObject(obj, person) {
+    if (!person.subject || obj.owner_subject !== person.subject) return false;
+    if (!person.grant) return true;
+    if (!obj.namespace) return false;
+    const strict = await require('../objects/namespaces').isStrict(obj.app_id, obj.namespace);
+    return auth.verbAllowed(person.grant, 'read', obj.namespace, { strict }).allowed;
+}
+
+/** Is this person the attachment's owner? A person: their subject. A service: only one it brought in itself. */
+function ownsAttachment(row, person) {
+    if (person.grant) return !!(person.principal && row.principal === person.principal);
+    return !!(person.subject && (row.subject === person.subject || row.principal === person.subject));
 }
 
 /** What an object's preview needs and who may see it, or null when this person may not open it. */
@@ -71,7 +91,7 @@ async function sourceOf(id, person) {
     if (MED.test(id)) {
         const obj = await model.getObject(id);
         if (!obj || obj.lifecycle_status !== 'ready') return null;
-        const owner = !!(person.subject && obj.owner_subject === person.subject);
+        const owner = await ownsObject(obj, person);
         const open = obj.visibility !== 'private' && !await db.isSandboxTenant(obj.app_id) && !review.publicBlocked(obj, false, false);
         if (!open && !(owner && !review.publicBlocked(obj, true, false))) return null;
         if (await require('../sounds/routes').renderWithheld(obj)) return null;
@@ -84,7 +104,7 @@ async function sourceOf(id, person) {
     if (ATT.test(id)) {
         const row = await db.get('SELECT * FROM media_attachments WHERE id = ?', [id]);
         if (!row || Date.parse(row.expires_at) <= Date.now()) return null;
-        const owner = !!((person.subject && row.subject === person.subject) || (person.principal && row.principal === person.principal));
+        const owner = ownsAttachment(row, person);
         const shaped = attachments.shape(row);
         return { id, appId: 'attachments', name: row.name, mime: row.mime, bytes: Number(row.size_bytes) || 0,
             source: row.sha256 || `${row.size_bytes}:${row.created_at}`, file: path.join(path.resolve(config.attachments.path), row.id, row.stored_name),

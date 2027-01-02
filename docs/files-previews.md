@@ -26,6 +26,9 @@ are `private, no-store`, with no ETag and CORS for OpenVibe's own origins only.
 
 **Credentials** are optional: a Network user JWT, or a first-party service token holding `media.object.read` that
 names its reader in `X-OV-Subject` (a site's server asking for the person in front of it). A token that is not one is 401.
+The named person is only the service's word: it makes them the owner (a private or sandbox object, findings) of an
+object only in a namespace the token was granted (`media.object.read` for the object's namespace, as every other Media
+route), and of an attachment only one that service brought in itself. Anywhere else the service reads as an anon.
 
 **Reading.** The bytes go only through `readSafe()`: a worker thread with a hard stop (8 s) and a memory limit, at
 most 25 MB of the file. One object is read once at a time; an asker of newer bytes reads after the reading in flight,
@@ -36,3 +39,7 @@ are not on this host (only in cold storage) answers `problem` and is read once t
 **Kept** in `media_file_previews` by (object, reader number) with what the bytes were (their hash). New bytes are read
 again. A model from an older reader is answered at once and the file is read again in the background; the new model
 replaces it, so a better reader in openvibe-shared renews every old preview by itself.
+A model that could not read its file (the hard stop, a reader that failed: it says so in `problem`) is answered for
+10 minutes, then the file is read again in the background the same way, so a slow moment does not stick to the file.
+A kept model goes with its file: when the object is deleted or purged, the attachment deleted or expired, or the
+person's account deleted; a reading that ends after the delete writes nothing.
