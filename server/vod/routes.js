@@ -146,6 +146,8 @@ router.post('/:id/ingest/rtmp', tenantAuth({ verb: 'write' }), async (req, res) 
     try {
         const vod = await _getVodForWrite(req, res);
         if (!vod) return;
+        const why = _chunkRefusal(vod.id, vod);
+        if (why) return res.status(409).json({ error: why });
         const result = await recorder.startRtmp(vod, req.body?.rtmp_url);
         if (!result.ok) return res.status(result.status || 409).json({ error: result.error });
         res.status(202).json({ id: vod.id, status: 'recording' });
@@ -160,6 +162,8 @@ router.post('/:id/ingest/mpegts', tenantAuth({ verb: 'write' }), async (req, res
     try {
         const vod = await _getVodForWrite(req, res);
         if (!vod) return;
+        const why = _chunkRefusal(vod.id, vod);
+        if (why) return res.status(409).json({ error: why });
         const result = await recorder.startMpegts(vod, req.body?.url, req.body?.audio_url);
         if (!result.ok) return res.status(result.status || 409).json({ error: result.error });
         res.status(202).json({ id: vod.id, status: 'recording' });
@@ -206,6 +210,8 @@ router.post('/:id/ingest/rtp/start', tenantAuth({ verb: 'write' }), async (req, 
     try {
         const vod = await _getVodForWrite(req, res);
         if (!vod) return;
+        const why = _chunkRefusal(vod.id, vod);
+        if (why) return res.status(409).json({ error: why });
         const { video, audio } = req.body || {};
         const result = await recorder.startRtp(vod, video, audio);
         if (!result.ok) return res.status(409).json({ error: result.error });
@@ -232,7 +238,7 @@ router.post('/:id/ingest/rtp/stop', tenantAuth({ verb: 'write' }), async (req, r
 
 // ── Chunked upload (browser MediaRecorder; user JWT ok) ──────
 /**
- * Why a chunk with no open session may not be written, or null. A finalize of it is running, or the recording is
+ * Why a new ingest or a chunk with no open session may not be written, or null. A finalize of it is running, or the recording is
  * finished: appending would change a published file and its length. A recording that waits for its finalize retry
  * (jobs/vod-finalize.js needsFinalize) still takes a late chunk; that retry waits for it. No `row`: finalize
  * only (the caller answers a row that is gone as a missing VOD).
