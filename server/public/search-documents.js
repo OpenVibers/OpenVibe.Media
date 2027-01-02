@@ -47,25 +47,47 @@ function documentFor(kind, row) {
     return doc;
 }
 
-/** Send one document or tombstone when it changed. → 'sent' | 'tombstone' | 'unchanged' */
-async function send(kind, id, doc, now) {
+/** The page's document as the row is now, or null when it does not qualify (gone, private, unplayable, sandbox). */
+async function currentDoc(kind, id) {
+    const table = kind === 'vod' ? 'vods' : 'clips';
+    const cols = `id, app_id, title, description, duration_seconds, visibility, is_public, ${kind === 'clip' ? 'auto_generated, ' : ''}created_at`;
+    const row = await db.get(`SELECT ${cols} FROM ${table} WHERE id = ? AND ${crawl.WATCH_WHERE[kind]}`, [Number(id)]);
+    if (!row || (await crawl.sandboxApps()).has(row.app_id) || !pages.watchIndexable(kind, row)) return null;
+    return documentFor(kind, row);
+}
+
+/**
+ * Send one document or tombstone when it changed. → 'sent' | 'tombstone' | 'unchanged'
+ *
+ * `hint` (the periodic sync's batch copy) only skips the unchanged pages cheaply. Anything sent is decided under a
+ * lock on the page, from its row read inside that lock: two sends at once take turns, the revision only grows, and a
+ * send that read the row before it was made private or deleted can never follow that change's tombstone.
+ */
+async function send(kind, id, hint, now) {
     const d = db.getDb();
-    const prev = await d.prepare('SELECT hash, revision, deleted FROM search_doc_pushes WHERE kind = ? AND media_id = ?').get(kind, id);
-    if (!doc && (!prev || prev.deleted)) { stats.unchanged++; return 'unchanged'; }
-    const hash = doc ? hashOf(doc) : 'deleted';
-    if (prev && prev.hash === hash) { stats.unchanged++; return 'unchanged'; }
-    const revision = (prev ? prev.revision : 0) + 1;
+    const PREV = 'SELECT hash, revision, deleted FROM search_doc_pushes WHERE kind = ? AND media_id = ?';
+    if (hint !== undefined) {
+        const prev = await d.prepare(PREV).get(kind, id);
+        if (hint ? (prev && prev.hash === hashOf(hint)) : (!prev || prev.deleted)) { stats.unchanged++; return 'unchanged'; }
+    }
     const sid = String(id);
-    await d.tx(async () => {
+    const out = await d.tx(async () => {
+        await d.prepare('SELECT pg_advisory_xact_lock(hashtext(?))').get(`media.search_doc:${kind}:${sid}`);
+        const prev = await d.prepare(`${PREV} FOR UPDATE`).get(kind, id);
+        const doc = await currentDoc(kind, id);
+        if (!doc && (!prev || prev.deleted)) return 'unchanged';
+        const hash = doc ? hashOf(doc) : 'deleted';
+        if (prev && prev.hash === hash) return 'unchanged';
+        const revision = (prev ? Number(prev.revision) : 0) + 1;
         if (doc) await events.recordIndexDocument('media.index_document.upserted', { type: kind, id: sid, revision }, { ...doc, revision, updated_at: new Date(now).toISOString() });
         else await events.recordIndexDocument('media.index_document.deleted', { type: kind, id: sid, revision }, { type: kind, id: sid, revision });
         await d.prepare(`INSERT INTO search_doc_pushes (kind, media_id, hash, revision, deleted, pushed_at) VALUES (?, ?, ?, ?, ?, ov_now())
                    ON CONFLICT(kind, media_id) DO UPDATE SET hash = excluded.hash, revision = excluded.revision, deleted = excluded.deleted, pushed_at = excluded.pushed_at`)
             .run(kind, id, hash, revision, doc ? 0 : 1);
+        return doc ? 'sent' : 'tombstone';
     });
-    if (doc) { stats.sent++; return 'sent'; }
-    stats.tombstones++;
-    return 'tombstone';
+    stats[out === 'sent' ? 'sent' : out === 'tombstone' ? 'tombstones' : 'unchanged']++;
+    return out;
 }
 
 async function sync({ now = Date.now() } = {}) {
@@ -90,18 +112,23 @@ async function sync({ now = Date.now() } = {}) {
 }
 
 /**
- * Bring one page in line at once (a share audience change): send its new document while it is still
- * an indexable Everyone page, otherwise a tombstone. No-op while the outbox is off.
+ * Bring one page in line at once (a share audience change, a visibility change or a delete through the API): send
+ * its new document while it is still an indexable Everyone page, otherwise a tombstone. No-op while the outbox is off.
  */
 async function syncOne(kind, id, { now = Date.now() } = {}) {
     if (!(await events.status()).enabled) return 'off';
     if (!['vod', 'clip'].includes(kind)) return 'ignored';
-    const table = kind === 'vod' ? 'vods' : 'clips';
-    const cols = `id, app_id, title, description, duration_seconds, visibility, is_public, ${kind === 'clip' ? 'auto_generated, ' : ''}created_at`;
-    const row = await db.maybe(`SELECT ${cols} FROM ${table} WHERE id = ? AND ${crawl.WATCH_WHERE[kind]}`, [Number(id)]);
-    const sandbox = await crawl.sandboxApps();
-    const qualifies = !!row && !sandbox.has(row.app_id) && pages.watchIndexable(kind, row);
-    return await send(kind, id, qualifies ? documentFor(kind, row) : null, now);
+    return await send(kind, id, undefined, now);
+}
+
+/**
+ * syncOne for each id, right after a route changed or deleted the rows, and never throws: the change itself is done,
+ * and a page left out here is still caught by the next sync. Call it once the change committed.
+ */
+async function syncNow(kind, ids) {
+    for (const id of [].concat(ids)) {
+        try { await syncOne(kind, id); } catch (err) { stats.lastError = err.message; console.warn(`[Search] ${kind} ${id} not synced now:`, err.message); }
+    }
 }
 
 async function start() {
@@ -117,4 +144,4 @@ async function start() {
 function stop() { if (timer) clearInterval(timer); timer = null; }
 function status() { return { ...stats }; }
 
-module.exports = { start, stop, sync, syncOne, documentFor, status };
+module.exports = { start, stop, sync, syncOne, syncNow, documentFor, status };

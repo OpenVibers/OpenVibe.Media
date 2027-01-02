@@ -169,6 +169,15 @@ Rules for both job and historical backfill:
 
 - A non-null `owner_subject` is never overwritten. Every write is guarded by `owner_subject IS NULL`
   and by the owner it was resolved for.
+- A deleted account's subject is never written. That is any subject an `account_data_events` deletion
+  names, in `subject` or `outcome.subjects`. So media a deletion kept under a hold keeps no Network id
+  for the erased person, and is still found by its user id when the hold is released. The check is in
+  the same `UPDATE`, so a deletion recorded while Network was answering still wins. A deletion also
+  takes back an id the job wrote on a kept object while the deletion was running, and each job pass and
+  the hourly objects sweep take back one that landed after the deletion's record (the previous release's
+  job, a job batch that committed after the take-back, a stop between the record and the take-back). That
+  covers each kept object the deletion listed with its Live user id. A pass reports these objects as
+  `erased`.
 - Only the tenants whose user-id space is known are resolved (`SOURCE_SYSTEMS` in
   `server/objects/owner-subject.js`: `live` -> `live`). Others are reported and left alone.
 - A re-projection keeps the subject, unless it changes the owner (`owner_app`/`owner_user_id`). Then
@@ -556,7 +565,7 @@ While any hold applies:
   - Finalize never deletes a held recording that turned out empty (no file, or zero bytes): it keeps the row and the file and settles it as failed (`missing_file` / `zero_byte`, quarantined, `vod.failed`).
   - `deleteVodObjects` keeps the bytes.
   - A `BEFORE DELETE` trigger on each projected table, plus a trigger on `media_objects.lifecycle_status`, refuses the change, so paths nobody has hooked are still covered. The triggers are the `_v2` ones (clip-aware); an older database has its first-version guards replaced at start.
-- **No tier move.** `moveToCold`, `moveToHot`, `promoteToR2` and `demoteFromR2` return `{ ok: false, held: true }` (the admin moves answer it, R2 moves are logged as `refused`), and the sweep counts these as `skippedHeld` instead of errors. A held native object is never promoted to or demoted from the R2 cache either (logged as `refused`; a hold placed while its bytes were being copied wins, and the unrecorded copy is removed; a hold placed while a demotion checks the canonical copy wins too, and the R2 copy is kept). A hold placed while `demoteFromR2` checks (or copies back) the B2 copy, or while `moveToHot` downloads, wins the same way: nothing moves, the R2 copy and the row stay, and no downloaded file is left. A hold freezes an object's placement: `moveToHot` is refused too, because restoring flips the row to local and drops an R2 copy. A clip cut from a held VOD in B2/R2 is cut from the cloud copy instead of fetching the VOD home. Row updates that only record where the bytes already are (the sweep finding a local file gone while B2 has the copy, the legacy-tier migration) still happen: they move nothing.
+- **No tier move.** `moveToCold`, `moveToHot`, `promoteToR2` and `demoteFromR2` return `{ ok: false, held: true }` (the admin moves answer it, R2 moves are logged as `refused`), and the sweep counts these as `skippedHeld` instead of errors. A held native object is never promoted to or demoted from the R2 cache either (logged as `refused`; a hold placed while its bytes were being copied wins, and the unrecorded copy is removed; a hold placed while a demotion checks the canonical copy, or before it locks the rows to remove the R2 copy, wins too, and the R2 copy is kept; one placed after that waits for the demotion). A hold placed while `demoteFromR2` checks (or copies back) the B2 copy, or while `moveToHot` downloads, wins the same way: nothing moves, the R2 copy and the row stay, and no downloaded file is left. A hold freezes an object's placement: `moveToHot` is refused too, because restoring flips the row to local and drops an R2 copy. A clip cut from a held VOD in B2/R2 is cut from the cloud copy instead of fetching the VOD home. Row updates that only record where the bytes already are (the sweep finding a local file gone while B2 has the copy, the legacy-tier migration) still happen: they move nothing.
 
 **Staff routes** (`/api/v1/:app/admin/storage/holds`, the app key like every admin route; a call acting
 for one of the app's users, `X-OV-User-Id`, gets 403):
@@ -1078,15 +1087,24 @@ R2 copies are what its ceiling counts, so a ceiling on `game-asset` refuses that
 canonical copy is not verified on record (present, checked, not contradicted, and the object has a
 sha256: the `object.hash` job supplies it for older objects); then the gate (`dry_run`); then R2 must be
 available. The canonical copy is checked again (a local file is hashed and must match the sha256; a B2
-copy must answer a HEAD with the right size), uploaded (or copied from B2), and the R2 copy is HEADed and
+copy must answer a HEAD with the right size and, when it shows a SHA-256 upload receipt, one equal to the
+object's sha256; a copy that records a receipt must still show it, and only one stored before receipts is
+checked by size alone), uploaded (or copied from B2), and the R2 copy is HEADed and
 read back: its size and sha256 must match. Only then is the R2 location recorded `present` (with the
 checksum), which makes it the playback source. A copy that does not verify is deleted and never recorded
 (`failed`); a hold or a delete that arrived during the copy wins (`refused`, the copy removed).
 
 **Demotion** (`tiering.demote`): refused under a hold; then the gate (`dry_run`); then the canonical copy
-must check out now (hashed again, or HEAD for B2). A copy that does not (missing, changed) keeps the R2
-copy, which may be the last good one (`refused`). The R2 object is deleted, a HEAD must confirm it is gone
-(`failed` otherwise, and the location stays), and the location row is removed.
+must check out now (hashed again, or HEAD and receipt for B2, as above). A copy that does not (missing,
+changed, same-size other bytes) keeps the R2
+copy, which may be the last good one (`refused`). The check rests on the canonical row it was made against
+(its key, state and recorded receipt): a row that changed while it was checked (a receipt recorded during the
+B2 read-cap wait or the HEAD) is checked again, at most three times, then `refused`. The object row and the
+canonical location row (and, for a clip, its source VOD's object row) are then held locked, the object's holds
+are read again and the row compared once more while the R2 object is deleted, a HEAD confirms it is gone
+(`failed` otherwise, and the location stays) and the location row is removed; a change that got in before the
+lock restarts the check, a hold that got in before it refuses (`refused`, `held`: the R2 copy and its row stay),
+and a write or a hold placed during it (placing a hold locks the held object's row) waits until the demotion is over.
 
 **Decisions.** Every outcome goes to `media_object_tier_decisions` (`done`, `already`, `refused`,
 `failed`, `dry_run`) with the inputs it saw (`unique_viewers_7d`, `last_viewed_day`, size, kind,

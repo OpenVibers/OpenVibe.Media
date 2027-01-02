@@ -854,8 +854,9 @@ async function presignGet(provider, key, expiresInSeconds = 900, overrides = {})
 // ── Playback resolution ──────────────────────────────────────
 
 /**
- * Returns { kind: 'file', path } for local VODs or
- * { kind: 'redirect', url, provider } for offloaded ones.
+ * Returns { kind: 'file', path } for local VODs, { kind: 'redirect', url, provider } for offloaded ones,
+ * { kind: 'resting' } for a B2 copy past today's read allowance, { kind: 'unavailable', stored } when copies are
+ * stored but none could be served just now, and null when the VOD has no stored copy at all.
  *
  * Routes through the placement router (server/placement/router.js): the choice of provider is no
  * longer a property of `storage_provider` alone — it is the fastest healthy copy, with local
@@ -885,6 +886,10 @@ async function resolvePlayback(vod, { session = null, range = null, exclude = []
     const local = localPathForVod(vod);
     if (fs.existsSync(local)) return { kind: 'file', path: local, fallbacks: decision.fallbacks || [] };
     if (decision.resting) return { kind: 'resting' };
+    // Copies are stored but none could be served just now (every provider holding one is down, refused the presign,
+    // or has not passed its probe): "try again", not "missing". The router's count goes back so the caller can tell
+    // the two apart (public/routes.js answers it as objects/routes.js storageBusy does). No copy at all: null.
+    if (decision.stored > 0) return { kind: 'unavailable', stored: decision.stored, candidates: decision.candidates || [] };
     return null;
 }
 

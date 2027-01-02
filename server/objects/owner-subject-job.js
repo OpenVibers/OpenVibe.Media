@@ -30,6 +30,7 @@ async function runOnce({ resolver } = {}) {
         stats.last = r;
         stats.last_error = null;
         if (r.filled) console.log(`[OwnerSubject] filled owner_subject on ${r.filled} object(s) (${r.unresolvable} still unresolvable, via ${r.via})`);
+        if (r.erased) console.log(`[OwnerSubject] left ${r.erased} object(s) unnamed: their owner's account was deleted`);
         return r;
     } catch (err) {
         if (err.message !== stats.last_error) console.warn('[OwnerSubject] run failed (next run retries):', err.message);

@@ -231,6 +231,53 @@ router.post('/:id/ingest/rtp/stop', tenantAuth({ verb: 'write' }), async (req, r
 });
 
 // ── Chunked upload (browser MediaRecorder; user JWT ok) ──────
+/**
+ * Why a chunk with no open session may not be written, or null. A finalize of it is running, or the recording is
+ * finished: appending would change a published file and its length. A recording that waits for its finalize retry
+ * (jobs/vod-finalize.js needsFinalize) still takes a late chunk; that retry waits for it. No `row`: finalize
+ * only (the caller answers a row that is gone as a missing VOD).
+ */
+function _chunkRefusal(vodId, row) {
+    if (require('./finalize').isFinalizing(vodId)) return 'VOD is being finalized';
+    if (!row) return null;
+    if (row.file_path && !row.is_recording && !require('../jobs/vod-finalize').needsFinalize(row)) return 'VOD is already finished';
+    return null;
+}
+
+// The millisecond stamp a new chunked recording's file is named by, never one this process gave before: two first
+// chunks of a VOD in the same millisecond would otherwise name the same file (vod-<app>-<id>-<ms><ext>, the shape
+// recording-cleanup.js and orphans-report.js read).
+let _lastFileStamp = 0;
+/** Copy `src` to a new VOD file that did not exist before (never over another's); its path. */
+function _newVodFile(src, appId, vodId, ext) {
+    for (let tries = 0; ; tries++) {
+        _lastFileStamp = Math.max(Date.now(), _lastFileStamp + 1);
+        const p = path.resolve(config.vod.path, `vod-${appId}-${vodId}-${_lastFileStamp}${ext}`);
+        try { fs.copyFileSync(src, p, fs.constants.COPYFILE_EXCL); return p; } catch (err) {
+            if (err.code !== 'EEXIST' || tries >= 100) throw err;   // taken (a recorder of it, another process): the next
+        }
+    }
+}
+
+// Chunk writers of one VOD take turns, each through its commit or its undo (vodId → the last one's turn). An opener
+// shows its session before it commits (finalize and the idle checks see the upload); a chunk that appended to it
+// then would lose its bytes to the opener's undo, which truncates the file to its length before the opener wrote.
+// Stop (/complete, /finalize) takes a turn too, so it never takes an opener's session or reads the row before the
+// opener's commit or undo.
+const _chunkTurns = new Map();
+/** Run `fn` when every earlier chunk writer of the VOD in this process has finished. */
+async function _chunkTurn(vodId, fn) {
+    const before = _chunkTurns.get(vodId) || Promise.resolve();
+    let done;
+    const turn = before.then(() => new Promise((r) => { done = r; }));
+    _chunkTurns.set(vodId, turn);
+    await before;
+    try { return await fn(); } finally {
+        done();
+        if (_chunkTurns.get(vodId) === turn) _chunkTurns.delete(vodId);
+    }
+}
+
 router.post('/:id/chunks', tenantAuth({ verb: 'write', allowUser: true }), chunkUpload.single('chunk'), async (req, res) => {
     try {
         const vod = await _getVodForWrite(req, res);
@@ -239,35 +286,105 @@ router.post('/:id/chunks', tenantAuth({ verb: 'write', allowUser: true }), chunk
         const segmentId = Math.max(1, parseInt(req.body?.segmentId || req.query.segmentId || '1', 10) || 1);
 
         let rec = activeChunkUploads.get(vod.id);
-        if (!rec && vod.file_path && fs.existsSync(vod.file_path)) {
-            // Server restarted mid-upload — resume against the existing file.
-            rec = {
-                filePath: vod.file_path,
-                startTime: new Date(String(vod.created_at).replace(' ', 'T') + 'Z').getTime(),
-                chunkCount: 0,
-                currentSegmentId: segmentId,
-                currentSegmentPath: vod.file_path,
-            };
-            activeChunkUploads.set(vod.id, rec);
-        }
-
         if (!rec) {
-            // First chunk — establish the VOD file (contains the WebM header).
+            // No session here: a new recording, a resume after a restart, or a retried chunk that came after Stop.
+            // Read the row again after checking for a finalize, so a finalize that ended meanwhile is seen.
+            // A finalize that began during the read (and may have ended) wrote after it: what the read says is stale.
+            const busy = _chunkRefusal(vod.id);
+            const watch = require('./finalize').watchFinalize(vod.id);
+            let now = null;
+            try { if (!busy) now = await db.getVodById(vod.id, req.appId); } finally { watch.stop(); }
+            rec = activeChunkUploads.get(vod.id);
+            const why = busy || (!rec && (watch.ran ? 'VOD is being finalized' : _chunkRefusal(vod.id, now)));
+            if (!why && !rec && !now) {
+                tools.cleanupTempFile(req.file.path);
+                return res.status(404).json({ error: 'VOD not found' });
+            }
+            if (why) {
+                tools.cleanupTempFile(req.file.path);
+                return res.status(409).json({ error: why, code: 'media.vod.not_recording' });
+            }
+        }
+        // From here one chunk writer of this VOD at a time. The session is read again: one found above may be an
+        // opener's that has been undone since, and one opened since is committed now.
+        return await _chunkTurn(vod.id, async () => await _writeChunk(req, res, vod, segmentId));
+    } catch (err) {
+        console.error('[VOD] Chunk upload error:', err.message);
+        if (req.file) tools.cleanupTempFile(req.file.path);
+        res.status(500).json({ error: 'Failed to save chunk' });
+    }
+});
+
+/** Write one chunk of `vod` (its turn, see _chunkTurn): open the session, or append to the open one. */
+async function _writeChunk(req, res, vod, segmentId) {
+    try {
+        let rec = activeChunkUploads.get(vod.id);
+        if (!rec) {
+            // This chunk opens the session: a resume against the existing file (the server restarted mid-upload) or
+            // the first chunk. The row is locked from here through the write and its update, so a delete waits for
+            // them; one that came after the read above leaves no row here (404, nothing written). What is written
+            // goes by this locked row, not the one read before.
             const ext = VOD_MIME_TO_EXT[baseMediaType(req.file.mimetype)] || '.webm';
-            const filename = `vod-${req.appId}-${vod.id}-${Date.now()}${ext}`;
-            const filePath = path.resolve(config.vod.path, filename);
-            fs.copyFileSync(req.file.path, filePath);
-            tools.cleanupTempFile(req.file.path);
-
-            await objects.withObject('vod', vod.id, async () => await db.run('UPDATE vods SET file_path = ?, file_size = ?, is_recording = 1 WHERE id = ?',
-                [filePath, fs.statSync(filePath).size, vod.id]));
-
-            rec = { filePath, startTime: Date.now(), chunkCount: 1, currentSegmentId: segmentId, currentSegmentPath: filePath };
-            chunkSessions.markChunk(rec);
-            activeChunkUploads.set(vod.id, rec);
-
-            console.log(`[VOD] Chunked recording started: vod ${vod.id} (${req.appId})`);
-            return res.json({ vodId: vod.id, chunkIndex: 0, status: 'created' });
+            // The session is opened before the commit (finalize and the idle checks see the upload); no other chunk
+            // of this VOD writes until this one has committed or undone (_chunkTurn). A failed write takes the
+            // session back, and the bytes with it. A retried transaction writes once. Only a file this request made
+            // is removed: a chunk that finds another's session leaves that one's file alone.
+            let resumed = null;   // { path, before }: the file appended to, and its length before
+            let made = null;      // the new file this attempt made
+            let opened = null;
+            const undo = () => {
+                if (opened && activeChunkUploads.get(vod.id) === opened) activeChunkUploads.delete(vod.id);
+                opened = null;
+                if (resumed) { try { fs.truncateSync(resumed.path, resumed.before); } catch { /* */ } }
+                resumed = null;
+                if (made) tools.cleanupTempFile(made);
+                made = null;
+            };
+            let out;
+            try {
+                out = await objects.withObject('vod', (o) => (o.wrote ? vod.id : null), async () => {
+                    undo();
+                    const row = await db.get('SELECT * FROM vods WHERE id = ? AND app_id = ? FOR UPDATE', [vod.id, req.appId]);
+                    if (!row) return { gone: true };
+                    const why = _chunkRefusal(vod.id, row);
+                    if (why) return { why };
+                    const open = activeChunkUploads.get(vod.id);
+                    if (open) return { rec: open };   // another chunk opened it while this one waited for the row
+                    if (row.file_path && fs.existsSync(row.file_path)) {
+                        resumed = { path: row.file_path, before: fs.statSync(row.file_path).size };
+                        fs.appendFileSync(row.file_path, fs.readFileSync(req.file.path));
+                        opened = {
+                            filePath: row.file_path,
+                            startTime: new Date(String(row.created_at).replace(' ', 'T') + 'Z').getTime(),
+                            chunkCount: 1,
+                            currentSegmentId: segmentId,
+                            currentSegmentPath: row.file_path,
+                        };
+                        activeChunkUploads.set(vod.id, opened);
+                        const elapsed = Math.round((Date.now() - opened.startTime) / 1000);
+                        await db.run('UPDATE vods SET file_size = ?, duration_seconds = ? WHERE id = ?', [tools.getFileSizeSafe(row.file_path), elapsed, vod.id]);
+                        return { wrote: true, chunkIndex: 1, status: 'appended' };
+                    }
+                    // First chunk — establish the VOD file (contains the WebM header).
+                    made = _newVodFile(req.file.path, req.appId, vod.id, ext);
+                    opened = { filePath: made, startTime: Date.now(), chunkCount: 1, currentSegmentId: segmentId, currentSegmentPath: made };
+                    activeChunkUploads.set(vod.id, opened);
+                    await db.run('UPDATE vods SET file_path = ?, file_size = ?, is_recording = 1 WHERE id = ?', [made, fs.statSync(made).size, vod.id]);
+                    return { wrote: true, chunkIndex: 0, status: 'created' };
+                });
+            } catch (err) {
+                undo();
+                throw err;
+            }
+            if (!out.rec) tools.cleanupTempFile(req.file.path);
+            if (out.gone) return res.status(404).json({ error: 'VOD not found' });
+            if (out.why) return res.status(409).json({ error: out.why, code: 'media.vod.not_recording' });
+            if (out.wrote) {
+                chunkSessions.markChunk(opened);
+                if (out.status === 'created') console.log(`[VOD] Chunked recording started: vod ${vod.id} (${req.appId})`);
+                return res.json({ vodId: vod.id, chunkIndex: out.chunkIndex, status: out.status });
+            }
+            rec = out.rec;
         }
 
         if (rec.currentSegmentId !== segmentId) {
@@ -310,7 +427,12 @@ router.post('/:id/chunks', tenantAuth({ verb: 'write', allowUser: true }), chunk
         if (req.file) tools.cleanupTempFile(req.file.path);
         res.status(500).json({ error: 'Failed to save chunk' });
     }
-});
+}
+
+// VODs whose Stop (/complete, /finalize) is queued or running in this process, from before it takes its turn until
+// that turn ends.
+const _stopping = new Set();
+const NOTHING_TO_FINALIZE = 'Nothing to finalize (finalization already in progress or VOD discarded)';
 
 async function _finalizeHandler(req, res) {
     try {
@@ -323,13 +445,31 @@ async function _finalizeHandler(req, res) {
             return res.status(202).json({ id: vod.id, status: 'finalizing' });
         }
 
-        const chunkRec = activeChunkUploads.get(vod.id);
-        activeChunkUploads.delete(vod.id);
-        const result = await finalizeVod(vod.id, {
-            startTimeMs: chunkRec?.startTime,
-            segmentPath: chunkRec && chunkRec.currentSegmentPath !== chunkRec.filePath ? chunkRec.currentSegmentPath : null,
-        });
-        if (!result) return res.status(409).json({ error: 'Nothing to finalize (finalization already in progress or VOD discarded)' });
+        // A chunk writer's turn (_chunkTurn): Stop takes the session and the finalize reads the row only after every
+        // chunk of this VOD that came before it has committed or undone. A first chunk shows its session before it
+        // commits; a finalize that read the row then saw no file, deleted the row the chunk committed a moment later
+        // (answered 200) and left its file behind.
+        // One Stop of a VOD at a time, reserved before it queues: a second Stop queued behind the first's turn would
+        // run its own finalize once the first's had cleared its busy flag, and announce the recording twice. It is
+        // refused now, as it was when the busy flag alone answered it; so is a Stop while another finalize runs.
+        if (_stopping.has(vod.id) || require('./finalize').isFinalizing(vod.id)) {
+            return res.status(409).json({ error: NOTHING_TO_FINALIZE });
+        }
+        _stopping.add(vod.id);
+        let result;
+        try {
+            result = await _chunkTurn(vod.id, async () => {
+                const chunkRec = activeChunkUploads.get(vod.id);
+                activeChunkUploads.delete(vod.id);
+                return await finalizeVod(vod.id, {
+                    startTimeMs: chunkRec?.startTime,
+                    segmentPath: chunkRec && chunkRec.currentSegmentPath !== chunkRec.filePath ? chunkRec.currentSegmentPath : null,
+                });
+            });
+        } finally {
+            _stopping.delete(vod.id);
+        }
+        if (!result) return res.status(409).json({ error: NOTHING_TO_FINALIZE });
         res.json(require('../views/real').privateAnswer(res, { vod: await vodPublic(result, { readiness: true, counts: true, realFor: require('../views/real').tenantRealFor(req) }) }));
     } catch (err) {
         console.error('[VOD] Finalize error:', err.message);
@@ -502,6 +642,8 @@ router.put('/:id', tenantAuth({ verb: 'write' }), async (req, res) => {
         }
         // Made private: its thumbnail and previews get new names and the old addresses leave Cloudflare's cache.
         if (visibility !== undefined && (vod.visibility || (vod.is_public ? 'public' : 'private')) !== 'private') await require('../thumbnails/private-pictures').rename('vod', vod.id).catch((err) => console.warn('[VOD] pictures not renamed:', err.message));
+        // Search has its new words, or its tombstone, now (search-documents.js), not at the next 10-minute sync.
+        if (visibility !== undefined || title !== undefined || description !== undefined) await require('../public/search-documents').syncNow('vod', vod.id);
         // Made public (or already public): its watch page and the sitemap are indexable now.
         if (visibility !== undefined) await require('../indexnow-notify').pingWatch('vod', await db.getVodById(vod.id));
         res.json(require('../views/real').privateAnswer(res, { vod: await vodPublic(await db.getVodById(vod.id, req.appId), { readiness: true, counts: true, realFor: require('../views/real').tenantRealFor(req) }) }));
@@ -599,6 +741,10 @@ router.delete('/:id', tenantAuth({ verb: 'delete' }), async (req, res) => {
             if (done.changed) return res.status(409).json({ error: 'A clip was cut from this VOD just now: look again before deleting', code: 'media.delete.related_changed' });
             stopIngest();
             const bytes = _removeVodBytes(vod);
+            // Out of Search now: the VOD and each clip deleted with it.
+            const search = require('../public/search-documents');
+            await search.syncNow('vod', vod.id);
+            await search.syncNow('clip', done.related.clips.filter((c) => c.result === 'deleted').map((c) => c.id));
             const deletion = await deletionOutcome(bytes.stored, bytes.master);
             const left = done.notDone ? `; ${done.notDone} chosen item${done.notDone === 1 ? '' : 's'} kept (see related)` : '';
             return res.json({ message: `${deletionMessage(deletion)}${left}`, deletion, related: done.related });
@@ -609,6 +755,7 @@ router.delete('/:id', tenantAuth({ verb: 'delete' }), async (req, res) => {
         stopIngest();
         const { stored, master } = _removeVodBytes(vod);
         await db.run('DELETE FROM vods WHERE id = ?', [vod.id]);   // its object is marked deleted by the row-delete trigger, same statement
+        await require('../public/search-documents').syncNow('vod', vod.id);   // out of Search now
         const deletion = await deletionOutcome(stored, master);
         res.json({ message: deletionMessage(deletion), deletion });
     } catch (err) {

@@ -215,6 +215,50 @@ async function windowRows(obj, startMs, endMs, { derive = true, fresh = false } 
     return timeline.clipRows(timeline.joinRows(plan.rows, { lengths: plan.lengths }), startMs, endMs);
 }
 
+const RANK = { private: 0, unlisted: 1, public: 2 };
+/** A row's visibility as its readers see it: one of the three words, else is_public's (database.js, syncPart). */
+const shownOf = (v) => (v && RANK[v.visibility] != null ? v.visibility : (v && Number(v.is_public) ? 'public' : 'private'));
+
+/**
+ * A part that joins a recording (setParts, attachTimelineVod) gets the recording's visibility, so one added after its
+ * owner chose Private or Specific people does not start out public. Inside setParts' transaction, under the
+ * recording's lock (syncPart takes the same one). The recording's visibility is the lowest of its object and of the
+ * parts that stay (one left private before #886 counts); a recording formed now has its first part's. Each joining
+ * part more visible than that gets it: its row, its object and its share row, as syncPart sets the other parts. Never
+ * raised. A joining part is read again with its share row and row locked, in the share sheet's order (share row,
+ * then row), so a choice saved on it meanwhile is the one compared, and `byId` is refreshed for the checks and the
+ * recording object after this. A lowered part's own clips follow it (vod-clip-caps.js). Answers the lowered parts
+ * ([{ id, to }]) and clips ([{ id, to, kind: 'clip' }]).
+ */
+async function joinAtRecordingVisibility(rec, prior, list, byId) {
+    const ids = list.map((p) => p.vod_id);
+    const staying = rec ? new Set((await partsOf(rec.object_id)).map((p) => Number(p.vod_id))) : new Set();
+    const joining = ids.filter((id) => !staying.has(id)).sort((x, y) => x - y);
+    if (!joining.length) return [];
+    await db.all("SELECT resource_id FROM shares WHERE service = 'media' AND kind = 'vod' AND resource_id = ANY(?) ORDER BY resource_id FOR UPDATE",
+        [joining.map(String)]);
+    await db.all('SELECT id FROM vods WHERE id = ANY(?) ORDER BY id FOR UPDATE', [joining]);
+    for (const f of await db.all('SELECT id, visibility, is_public FROM vods WHERE id = ANY(?)', [ids])) {
+        const v = byId.get(Number(f.id));
+        if (v) Object.assign(v, { visibility: shownOf(f), is_public: f.is_public });
+    }
+    let base = rec ? (prior && RANK[prior.visibility] != null ? prior.visibility : 'private') : byId.get(ids[0]).visibility;
+    for (const id of staying) if (byId.has(id) && RANK[byId.get(id).visibility] < RANK[base]) base = byId.get(id).visibility;
+    const lowered = [];
+    for (const id of joining) {
+        const v = byId.get(id);
+        if (RANK[v.visibility] <= RANK[base]) continue;
+        await require('../sharing').syncShareAudience(db.getDb(), 'vod', id, base);
+        await db.setVodVisibility(id, base);   // the row and its object together
+        Object.assign(v, { visibility: base, is_public: base === 'public' ? 1 : 0 });
+        lowered.push({ id, to: base });
+        // Its own clips follow it down, as a PUT of it would lower them (vod-clip-caps.js): row, object, share row.
+        const syncAudience = async (kind, clipId, vis) => await require('../sharing').syncShareAudience(db.getDb(), kind, clipId, vis);
+        for (const c of await require('./vod-clip-caps').capInTx(id, { syncAudience })) lowered.push({ id: c.id, to: c.to, kind: 'clip' });
+    }
+    return lowered;
+}
+
 /** The title a recording shows: the first part's, without a " (Part 1)" the app may have added. */
 const baseTitle = (t) => String(t || 'Recording').replace(/\s*\(part \d+\)\s*$/i, '').slice(0, 200) || 'Recording';
 
@@ -247,6 +291,7 @@ async function setParts(appId, key, parts, { title = null, state = null, timelin
         // Older Live writers may send fewer than two parts. A verified recording
         // is not deleted, shortened or reassigned by those grouping messages.
         if (tracked && !timeline) return prior.id;
+        const lowered = list.length >= (timeline ? 1 : 2) ? await joinAtRecordingVisibility(rec, prior, list, byId) : [];
         if (timeline) {
             const first = byId.get(list[0]?.vod_id);
             if (!first || appId !== 'live' || String(key) !== 'stream:' + first.stream_id || first.user_id == null
@@ -279,14 +324,31 @@ async function setParts(appId, key, parts, { title = null, state = null, timelin
                 owner_app: appId, owner_user_id: first.user_id ?? null, mime_type: 'application/vnd.apple.mpegurl', metadata });
             await db.run('INSERT INTO media_recordings (object_id, app_id, group_key, state) VALUES (?, ?, ?, ?)', [id, appId, String(key), state === 'closed' ? 'closed' : 'open']);
         } else {
+            // A regroup never widens who may see the recording: the owner opens it through syncPart (PUT /vods/:id, the
+            // share sheet), which sets every part and the object. A part put first that joined before #1021 may still be
+            // public in a private recording (recording-part-caps.js brings it down); it only ever lowers the object.
             const obj = await model.getObject(id);
-            await model.updateObject(id, { metadata: { ...model.parseJson(obj.metadata, {}), ...metadata }, visibility: first.visibility || obj.visibility });
+            const was = RANK[obj.visibility] != null ? obj.visibility : 'private';
+            const visibility = RANK[first.visibility] != null && RANK[first.visibility] < RANK[was] ? first.visibility : was;
+            await model.updateObject(id, { metadata: { ...model.parseJson(obj.metadata, {}), ...metadata }, visibility });
             await db.run("UPDATE media_recordings SET state = COALESCE(?, state), updated_at = ov_now() WHERE object_id = ?", [state === 'closed' || state === 'open' ? state : null, id]);
         }
         await db.run('DELETE FROM media_recording_parts WHERE recording_object_id = ?', [id]);
         for (const [i, p] of list.entries()) {
             await db.run('INSERT INTO media_recording_parts (recording_object_id, seq, vod_id, gap_before_ms, stream_offset_ms) VALUES (?, ?, ?, ?, ?)',
                 [id, i + 1, p.vod_id, p.gap_before_ms, p.stream_offset_ms]);
+        }
+        if (lowered.length) {
+            const events = require('../events');
+            await events.recordObjectChanges();
+            events.kick();
+            const hidden = lowered.filter((x) => x.to === 'private');
+            if (hidden.length) {
+                raw.afterCommit(async () => {
+                    const pictures = require('../thumbnails/private-pictures');
+                    for (const x of hidden) await pictures.rename(x.kind || 'vod', x.id).catch((err) => console.warn('[Recordings] pictures not renamed:', err.message));
+                });
+            }
         }
         return id;
     });
@@ -343,6 +405,10 @@ async function close(appId, key) {
  * every part) changes first, in its own transaction, so a failure with the parts never leaves it behind; then the
  * other parts, each row with its object and (given `syncAudience`, sharing.js) its share row, the audience /v/<id>
  * obeys. The parts made private get new picture names once that commits.
+ *
+ * Any VOD, part of a recording or not: the clips cut from it (and from each other part) in its own time are never more
+ * visible than it, lowered last in their own transaction (vod-clip-caps.js), so a failure there throws and the app's
+ * retry of the same change lowers them then.
  */
 async function syncPart(vodId, { visibility, title, syncAudience = null } = {}) {
     const raw = db.getDb();
@@ -363,24 +429,38 @@ async function syncPart(vodId, { visibility, title, syncAudience = null } = {}) 
             await model.updateObject(p.recording_object_id, { metadata: { ...model.parseJson(obj.metadata, {}), title: baseTitle(title) } });
         }
     });
+    const vods = [Number(vodId)];
     if (visibility !== undefined) {
         await locked(async (p, vis) => {
             const others = await db.all(`SELECT p.vod_id, v.visibility, v.is_public FROM media_recording_parts p JOIN vods v ON v.id = p.vod_id
                 WHERE p.recording_object_id = ? AND p.vod_id <> ?`, [p.recording_object_id, Number(vodId)]);
+            vods.push(...others.map((o) => Number(o.vod_id)));
             const hidden = [];
+            const moved = [];
             for (const o of others) {
                 await db.setVodVisibility(o.vod_id, vis);   // the row and its object together
                 if (syncAudience) await syncAudience('vod', o.vod_id, vis);
+                if ((o.visibility || (Number(o.is_public) ? 'public' : 'private')) !== vis) moved.push(o.vod_id);
                 if (vis === 'private' && (o.visibility || (Number(o.is_public) ? 'public' : 'private')) !== 'private') hidden.push(o.vod_id);
             }
             // The clips cut in recording time over it are never more visible than it, as at their cut
             // (recording-clip-caps.js): lowered with the parts, in this transaction. Never raised.
             const hiddenClips = [];
+            const lowered = [];
             const caps = require('./recording-clip-caps');
             const clips = await db.all(`SELECT id FROM clips WHERE recording_object_id = ? AND ${caps.SHOWN} <> 'private' ORDER BY id`, [p.recording_object_id]);
             for (const c of clips) {
                 const done = await caps.capInTx(c.id, { syncAudience });
+                if (done) lowered.push(done.id);
                 if (done && done.to === 'private') hiddenClips.push(done.id);
+            }
+            // The other parts and the lowered clips are in line in Search once this commits (search-documents.js).
+            if (moved.length || lowered.length) {
+                raw.afterCommit(async () => {
+                    const search = require('../public/search-documents');
+                    await search.syncNow('vod', moved);
+                    await search.syncNow('clip', lowered);
+                });
             }
             // Made private: the parts' and clips' pictures get new names (thumbnails/private-pictures.js), once this commits.
             if (hidden.length || hiddenClips.length) {
@@ -388,6 +468,22 @@ async function syncPart(vodId, { visibility, title, syncAudience = null } = {}) 
                     const pictures = require('../thumbnails/private-pictures');
                     for (const id of hidden) await pictures.rename('vod', id).catch((err) => console.warn('[Recordings] pictures not renamed:', err.message));
                     for (const id of hiddenClips) await pictures.rename('clip', id).catch((err) => console.warn('[Recordings] clip pictures not renamed:', err.message));
+                });
+            }
+        });
+        await raw.tx(async () => {
+            // The recording first, as every change to it locks it (above, recording-clip-caps.js): then its VODs, then clips.
+            const p = await db.get('SELECT recording_object_id FROM media_recording_parts WHERE vod_id = ?', [Number(vodId)]);
+            if (p) await db.get('SELECT object_id FROM media_recordings WHERE object_id = ? FOR UPDATE', [p.recording_object_id]);
+            const hidden = [];
+            for (const id of vods) {
+                for (const c of await require('./vod-clip-caps').capInTx(id, { syncAudience })) if (c.to === 'private') hidden.push(c.id);
+            }
+            if (!outer) await require('../events').recordObjectChanges();
+            if (hidden.length) {
+                raw.afterCommit(async () => {
+                    const pictures = require('../thumbnails/private-pictures');
+                    for (const id of hidden) await pictures.rename('clip', id).catch((err) => console.warn('[Recordings] clip pictures not renamed:', err.message));
                 });
             }
         });

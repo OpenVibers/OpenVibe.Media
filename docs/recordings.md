@@ -89,6 +89,11 @@ replay, the transcript merge.
 - Lists show recordings, not parts. `include_parts=1` lists the parts too, for staff and tools.
 - Who may see a part is who may see the whole video. A change on one part, from `PUT /vods/:id` or the share sheet,
   goes to the recording's object and to every other part: its row, its object and its share row (`syncPart`).
+- A part that joins later (`setParts`, Live's timeline) gets the recording's visibility the same way, so one added
+  after Private does not start out public. A part that is already more private keeps its choice. A part that joined
+  before this rule and is more visible than its recording's object is brought down to it once at boot
+  (`vod/recording-part-caps.js`; `media_settings` key `recordings.part_caps_swept`). A regroup never widens the
+  recording's object, whichever part is put first: only the owner opens it, from a part's `PUT /vods/:id` or share sheet.
 
 **When a recording forms.** A part is created with the app's group key (Live: `stream:<id>`; any app may send its own).
 - **The first part** is the recording, with no new row: one id, nothing new to show.
@@ -158,7 +163,7 @@ A clip is a window over a recording: `{ recording, start_ms, end_ms }`. Every wa
   `recording`) waits for them and then makes the clip virtual over those parts, so a part outside the window is never
   needed. A touched part with no verified copy is still 409 `media.recording.not_ready`. A part whose earlier cut failed or
   was cancelled is cut afresh (a new job keyed on the clip's job, never the failed one replayed), and only that cut
-  failing fails the clip (`clip.failed`); a re-cut tries again with a fresh cut. The clip is never more visible than the recording: capped at its cut, and lowered with it when the recording is made unlisted or private later (`recordings.syncPart`). A re-cut (`POST …/clips/:id/recut`) of a
+  failing fails the clip (`clip.failed`); a re-cut tries again with a fresh cut. The clip is never more visible than the recording: capped at its cut, and lowered with it when the recording is made unlisted or private later (`recordings.syncPart`); so is a clip cut in a part's own time, and a clip of a VOD that is no recording (`vod-clip-caps.js`). A re-cut (`POST …/clips/:id/recut`) of a
   clip over a recording stays in recording time: virtual over the parts its window touches, or pending again on them,
   never cut from its first part alone; so is a trim (the narrower window of the recording's parts) and the retry sweep's
   retry of a failed one (pending again on its parts). A restart keeps a pending clip whose job still waits; one whose job is

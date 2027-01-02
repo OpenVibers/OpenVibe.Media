@@ -33,7 +33,10 @@
  *                           size, and the copy read back to the sha256, as before receipts) before it is
  *                           recorded present, which makes it the playback source; a copy that does not verify,
  *                           or that a hold or delete overtook, is removed again (it was never recorded)
- *   demote(id, ctx)         remove the R2 copy, after the canonical copy is confirmed good (hashed again)
+ *   demote(id, ctx)         remove the R2 copy, after the canonical copy is confirmed good (hashed again, or HEAD
+ *                           and receipt for B2) against the row it was read from, which stays locked, and is
+ *                           compared again (and the object's holds read again), while the R2 copy and its row
+ *                           are removed
  *   candidates({ appId })   what the policy would promote now, and what would refuse it (database only)
  *   report({ appId })       the operator views' part (database only), with the objects over promoteMaxSizeMb
  *                           that have the demand to promote counted apart (oversizeBlocked)
@@ -128,7 +131,8 @@ function canonicalUnverified(obj, locs) {
 
 /**
  * Check the canonical copy now: a local file must exist with the object's size and sha256; a B2 copy must
- * answer a HEAD with the object's size. → { ok, why, source: { file } | { b2key } }
+ * answer a HEAD with the object's size and, when it has one, a SHA-256 receipt equal to the object's sha256
+ * (a copy stored before receipts: its size). → { ok, why, source: { file } | { b2key } }
  */
 async function confirmCanonical(obj, loc) {
     if (!loc) return { ok: false, why: 'no canonical copy on record' };
@@ -148,6 +152,15 @@ async function confirmCanonical(obj, loc) {
         if (!head) return { ok: false, why: 'the canonical B2 copy is missing' };
         if (head.error) return { ok: false, why: `the canonical B2 copy could not be checked: ${head.error}` };
         if (head.size !== size) return { ok: false, why: `the canonical B2 copy is ${head.size} bytes, not ${size}` };
+        // B2's SHA-256 upload receipt (its sha256 file info) must name the object's bytes: same-size other bytes are
+        // not the object, and a demotion would delete the good R2 copy for them. A copy that records a receipt must
+        // still show it (a HEAD without one proves nothing). One stored before receipts shows and records none: size.
+        if (head.metadataSha256 && head.metadataSha256 !== obj.content_hash) {
+            return { ok: false, why: "the canonical B2 copy's SHA-256 receipt does not match the sha256 on record" };
+        }
+        if (!head.metadataSha256 && loc.provider_checksum) {
+            return { ok: false, why: 'the canonical B2 copy records a SHA-256 receipt but its HEAD names none' };
+        }
         return { ok: true, source: { b2key: loc.key } };
     }
     return { ok: false, why: `a canonical copy in ${loc.provider} cannot be checked here` };
@@ -348,6 +361,41 @@ async function promoteRefusal(obj, { locs, held }) {
 
 // ── Moves ────────────────────────────────────────────────────
 
+const CHECK_ROUNDS = 3;               // checks of a canonical copy whose row keeps changing before a demotion gives up
+
+/** The object and its canonical location as they are on record now ({ obj: null, loc: null } once removed). */
+async function canonicalNow(objectId) {
+    const obj = await model().getObject(objectId);
+    if (!obj) return { obj: null, loc: null };
+    return { obj, loc: canonicalLocation(obj, await model().listLocations(obj.id)) };
+}
+
+/** What a check of the canonical copy rests on: the object's sha256 and size, and the row's key, state and receipts. */
+function canonicalFingerprint({ obj, loc }) {
+    if (!obj) return 'removed';
+    return JSON.stringify([obj.canonical_provider || 'local', obj.content_hash || null, String(obj.size_bytes ?? ''),
+        loc ? [loc.id, loc.provider, loc.bucket || null, loc.key, loc.state, loc.checksum || null, loc.provider_checksum || null] : null]);
+}
+
+/**
+ * Check the canonical copy (confirmCanonical) until its row on record is the one the check was made against: a row that
+ * changed during the check (a receipt recorded, another key, another state) is checked again, CHECK_ROUNDS times at most.
+ * → { ok: true, checked: { obj, loc } } | { ok: false, why }
+ */
+async function settledCanonical(start) {
+    let checked = start;
+    for (let round = 1; ; round++) {
+        if (!checked.obj) return { ok: false, why: 'the object was removed while its canonical copy was checked' };
+        if (!checked.loc || checked.loc.provider === 'r2') return { ok: false, why: 'no canonical copy besides R2' };
+        const check = await confirmCanonical(checked.obj, checked.loc);
+        if (!check.ok) return { ok: false, why: check.why };
+        const now = await canonicalNow(checked.obj.id);
+        if (canonicalFingerprint(now) === canonicalFingerprint(checked)) return { ok: true, checked };
+        if (round >= CHECK_ROUNDS) return { ok: false, why: 'the canonical copy kept changing while it was checked' };
+        checked = now;
+    }
+}
+
 /**
  * Promote one native object to the R2 popularity cache and log the decision. ctx { trigger, reason, settings, pop }.
  * → { ok, outcome: done | already | refused | failed | dry_run, error?, bytes? }
@@ -449,36 +497,67 @@ async function demote(objectId, ctx = {}) {
     const reads = require('../placement/b2-reads');
     if (canon.provider === 'b2' && await reads.capRefused().catch(() => false)) return { ok: false, outcome: 'refused', deferred: true, retry_at: new Date(reads.resetsAt()).toISOString() };
     // The last good copy is never the one removed: the canonical copy must check out now. A dry run checks it too,
-    // so it proposes (and projects the freed R2 cost of) only the demotions a live sweep could make.
-    const check = await confirmCanonical(obj, canon);
-    if (!check.ok) return await log('refused', `${why}; refused: ${check.why}; the R2 copy is kept (it may be the last good copy)`, { error: check.why });
-    // A hold placed while the canonical copy was checked wins: placement stays as it is, the R2 copy is kept.
-    if (await model().isHeld(obj.id)) {
-        return await log('refused', `${why}; refused: the object was put under a hold while its canonical copy was checked (the R2 copy is kept)`, { error: 'held', held: true });
-    }
-    if (!settings.active) return await log('dry_run', `gate off (active = false): would demote: ${why}`);
-    await db.getDb().tx(async () => {
-        await events().recordPlacement('media.replica.draining', obj.app_id, subjectOf(obj), {
-            object_id: obj.id, app_id: obj.app_id || null, class: storagePolicy.classOf(obj), action: 'demote',
-            provider: 'r2', key: r2.key, ...(ctx.demand ? { demand: ctx.demand } : {}),
+    // so it proposes (and projects the freed R2 cost of) only the demotions a live sweep could make. The check rests on
+    // the canonical row it was made against (its key, state and recorded receipt): a row that changed since it was read
+    // (a receipt recorded during the B2 read-cap wait or the HEAD) is checked again, and the row is held locked, and
+    // compared once more, while the R2 copy and its row are removed. A change that wins the lock restarts the check.
+    // Holds are read again under the same lock: one that committed before it refuses, one placed after it waits.
+    let checked = { obj, loc: canon };
+    for (let attempt = 1; ; attempt++) {
+        const settled = await settledCanonical(checked);
+        if (!settled.ok) return await log('refused', `${why}; refused: ${settled.why}; the R2 copy is kept (it may be the last good copy)`, { error: settled.why });
+        checked = settled.checked;
+        // A hold placed while the canonical copy was checked wins: placement stays as it is, the R2 copy is kept.
+        if (await model().isHeld(obj.id)) {
+            return await log('refused', `${why}; refused: the object was put under a hold while its canonical copy was checked (the R2 copy is kept)`, { error: 'held', held: true });
+        }
+        if (!settings.active) return await log('dry_run', `gate off (active = false): would demote: ${why}`);
+        const out = await db.getDb().tx(async () => {
+            // The object row and the rows its holds are read from (a clip's source VOD), then its canonical location
+            // row: a write to the canonical row, and a hold placed on any of them (model.placeHold locks the row it
+            // holds), waits until the R2 copy is gone or kept.
+            await db.all(`SELECT id FROM media_objects WHERE id = @id
+                    OR id IN (SELECT r.to_object_id FROM media_relationships r WHERE r.from_object_id = @id AND r.relation = 'clip_of')
+                    OR id IN (SELECT v.object_id FROM clips c JOIN vods v ON v.id = c.vod_id WHERE c.object_id = @id)
+                ORDER BY id FOR UPDATE`, { id: obj.id });
+            await db.get('SELECT id FROM media_locations WHERE id = ? FOR UPDATE', [checked.loc.id]);
+            // A hold that committed after the check above and before these locks still freezes placement.
+            if ((await db.get(`SELECT ${db.heldSql('@id')} AS held`, { id: obj.id })).held) return { held: true };
+            const now = await canonicalNow(obj.id);
+            if (canonicalFingerprint(now) !== canonicalFingerprint(checked)) return { changed: now };
+            await events().recordPlacement('media.replica.draining', obj.app_id, subjectOf(obj), {
+                object_id: obj.id, app_id: obj.app_id || null, class: storagePolicy.classOf(obj), action: 'demote',
+                provider: 'r2', key: r2.key, ...(ctx.demand ? { demand: ctx.demand } : {}),
+            });
+            try {
+                await vs.deleteObject('r2', r2.key);
+                const still = await vs.headObject('r2', r2.key);
+                if (still) throw new Error('the R2 copy is still there after the delete');
+            } catch (err) {
+                return { failed: err };
+            }
+            await db.run('DELETE FROM media_locations WHERE id = ?', [r2.id]);
+            await model().setLocationState(checked.loc.id, { state: 'present', size_bytes: Number(checked.obj.size_bytes) });
+            await events().recordPlacement('media.replica.evicted', obj.app_id, subjectOf(obj), {
+                object_id: obj.id, app_id: obj.app_id || null, class: storagePolicy.classOf(obj), action: 'demote',
+                provider: 'r2', key: r2.key,
+            });
+            return { done: true };
         });
-    });
-    events().kick();
-    try {
-        await vs.deleteObject('r2', r2.key);
-        const still = await vs.headObject('r2', r2.key);
-        if (still) throw new Error('the R2 copy is still there after the delete');
-    } catch (err) {
-        return await log('failed', `${why}; the R2 copy could not be removed`, { error: err.message });
+        if (out.held) {
+            return await log('refused', `${why}; refused: the object was put under a hold before the R2 copy was removed (the R2 copy is kept)`, { error: 'held', held: true });
+        }
+        if (out.failed) {
+            events().kick();
+            return await log('failed', `${why}; the R2 copy could not be removed`, { error: out.failed.message });
+        }
+        if (out.done) break;
+        if (attempt >= CHECK_ROUNDS) {
+            const e = 'the canonical copy kept changing while it was checked';
+            return await log('refused', `${why}; refused: ${e}; the R2 copy is kept (it may be the last good copy)`, { error: e });
+        }
+        checked = out.changed;
     }
-    await db.getDb().tx(async () => {
-        await db.run('DELETE FROM media_locations WHERE id = ?', [r2.id]);
-        await model().setLocationState(canon.id, { state: 'present', size_bytes: Number(obj.size_bytes) });
-        await events().recordPlacement('media.replica.evicted', obj.app_id, subjectOf(obj), {
-            object_id: obj.id, app_id: obj.app_id || null, class: storagePolicy.classOf(obj), action: 'demote',
-            provider: 'r2', key: r2.key,
-        });
-    });
     events().kick();
     console.log(`[ObjectTiers] ${obj.id} (${obj.app_id}) demoted from R2 (${why})`);
     return await log('done', why);

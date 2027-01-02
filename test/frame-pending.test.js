@@ -4,7 +4,9 @@
  *
  * pending-202-then-ready: with pendingAfterMs set, a frame rebuild still running after that wait answers 202
  * frames.pending with Retry-After, no-store and no frame URL; a retry joins the same build (one extraction); once the
- * build ends the next read is 200 from the cache without a second extraction.
+ * build ends the next read is 200 from the cache without a second extraction. "Once the build ends" is awaited on the
+ * build itself (a direct service read without a pending answer joins the running build), never on a timer: the
+ * encode and cache write after ffmpeg take as long as a loaded machine makes them.
  * image-route-pending: the image route answers the same 202 JSON instead of bytes.
  * no-pending-for-missing: a missing object stays 404 in pending mode; nothing hints that it exists.
  * off-by-default: without pendingAfterMs the same slow build is awaited and answers 200, never 202.
@@ -60,9 +62,9 @@ const { spawnSync } = require('child_process');
         return id;
     };
 
-    // A derive whose ffmpeg waits on a gate, counting extractions and signalling when each one has finished.
+    // A derive whose ffmpeg waits on a gate, counting extractions.
     const gatedDerive = () => {
-        const g = { calls: 0, finished: [] };
+        const g = { calls: 0 };
         let open;
         g.gate = new Promise((r) => { open = r; });
         g.open = open;
@@ -70,11 +72,8 @@ const { spawnSync } = require('child_process');
         g.derive.ffmpeg = async (...args) => {
             g.calls++;
             await g.gate;
-            const out = await derive.ffmpeg(...args);
-            g.finished.forEach((f) => f());
-            return out;
+            return derive.ffmpeg(...args);
         };
-        g.whenFinished = () => new Promise((r) => g.finished.push(r));
         return g;
     };
 
@@ -103,6 +102,8 @@ const { spawnSync } = require('child_process');
         return g;
     };
 
+    // The reader the HTTP routes see without credentials; a direct service read as it waits for a running build.
+    const ANON = { type: 'anonymous' };
     const servers = [];
     const serve = async (service) => {
         const app = require('express')();
@@ -125,7 +126,8 @@ const { spawnSync } = require('child_process');
     try {
         // ── pending-202-then-ready ──
         const slow = gatedDerive();
-        const request = await serve(createFrameService({ deriveJobs: slow.derive, pendingAfterMs: 80 }));
+        const slowService = createFrameService({ deriveJobs: slow.derive, pendingAfterMs: 80 });
+        const request = await serve(slowService);
         const id = await mkImage('slow');
         const first = await request(`/v1/frames/${id}?at_ms=0`);
         assert.strictEqual(first.status, 202, first.text.slice(0, 300));
@@ -142,10 +144,8 @@ const { spawnSync } = require('child_process');
         assert.strictEqual(again.status, 202, 'still building: pending again');
         assert.strictEqual(slow.calls, 1, 'the retry joined the running build instead of starting another');
 
-        const finished = slow.whenFinished();
         slow.open();
-        await finished;
-        await new Promise((r) => setTimeout(r, 50));   // the encode and cache write after ffmpeg
+        await slowService.frameAt(id, 0, ANON);   // joins the running build and returns when it has ended
         const ready = await request(`/v1/frames/${id}?at_ms=0`);
         assert.strictEqual(ready.status, 200, ready.text.slice(0, 300));
         assert.ok(ready.body.frame && ready.body.frame.url, 'the finished build is served as a frame');
@@ -153,18 +153,18 @@ const { spawnSync } = require('child_process');
 
         // ── image-route-pending ──
         const slowImage = gatedDerive();
-        const requestImage = await serve(createFrameService({ deriveJobs: slowImage.derive, pendingAfterMs: 80 }));
+        const imageService = createFrameService({ deriveJobs: slowImage.derive, pendingAfterMs: 80 });
+        const requestImage = await serve(imageService);
         const imageId = await mkImage('slow-image');
         const img = await requestImage(`/v1/frames/${imageId}/image?at_ms=0`);
         assert.strictEqual(img.status, 202, img.text.slice(0, 300));
         assert.strictEqual(img.body.status, 'pending');
         assert.strictEqual(img.headers.get('retry-after'), '1');
-        const imageDone = slowImage.whenFinished();
         slowImage.open();
-        await imageDone;
-        await new Promise((r) => setTimeout(r, 50));
+        await imageService.frameImage(imageId, 0, ANON);
         const bytes = await requestImage(`/v1/frames/${imageId}/image?at_ms=0`);
-        assert.strictEqual(bytes.status, 200);
+        assert.strictEqual(bytes.status, 200, bytes.text.slice(0, 300));
+        assert.strictEqual(slowImage.calls, 1, 'the background build is reused, not rebuilt');
         assert.match(bytes.headers.get('content-type'), /^image\/webp/);
 
         // ── no-pending-for-missing ──
@@ -218,10 +218,11 @@ const { spawnSync } = require('child_process');
         stepped.release(2); stepped.release(3);
 
         // ── shaped-image-pending ──
-        // The answer wait is longer than any encode, so a read after the gate opens joins the finishing build instead
-        // of needing a sleep; while the gate is shut every read is still 202.
+        // While the gate is shut every read is 202; once it opens, both builds are awaited on themselves (direct service
+        // reads join them) before the HTTP reads, so a slow encode on a loaded machine cannot turn them into 202.
         const shaped = gatedDerive();
-        const requestShaped = await serve(createFrameService({ deriveJobs: shaped.derive, pendingAfterMs: 500 }));
+        const shapedService = createFrameService({ deriveJobs: shaped.derive, pendingAfterMs: 500 });
+        const requestShaped = await serve(shapedService);
         const shapedId = await mkImage('shaped');
         const cropped = await requestShaped(`/v1/frames/${shapedId}/image?at_ms=0&crop=0,0,0.5,0.5`);
         assert.strictEqual(cropped.status, 202, 'a slow cropped frame is pending: ' + cropped.text.slice(0, 300));
@@ -231,6 +232,8 @@ const { spawnSync } = require('child_process');
         assert.strictEqual(whole.status, 202, whole.text.slice(0, 300));
         assert.strictEqual(shaped.calls, 2, 'the whole frame is its own build, not the cropped one');
         shaped.open();
+        await shapedService.frameImage(shapedId, 0, ANON, { crop: '0,0,0.5,0.5' });
+        await shapedService.frameImage(shapedId, 0, ANON);
         const croppedReady = await requestShaped(`/v1/frames/${shapedId}/image?at_ms=0&crop=0,0,0.5,0.5`);
         assert.strictEqual(croppedReady.status, 200, croppedReady.text.slice(0, 300));
         const wholeReady = await requestShaped(`/v1/frames/${shapedId}/image?at_ms=0`);

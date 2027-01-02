@@ -256,7 +256,10 @@ function sendVirtualClipFile(req, res, record, closed, disposition, membersOnly 
 async function serveMediaRecord(kind, record, req, res) {
     const vodStorage = require('../vod/vod-storage');
 
-    const visibility = recordVisibility(record);
+    // A developer project's sandbox tenant is never public (ADR-014): its rows read as private whatever their column
+    // or a share row says, so only the owning app or a signed URL gets past the gate below, as on /f/:key.
+    const sandbox = await db.isSandboxTenant(record.app_id);
+    const visibility = sandbox ? 'private' : recordVisibility(record);
     const sharing = req.app && req.app.locals ? req.app.locals.sharing : null;
     // The share row is the audience authority for an item that has one; a legacy row keeps the column.
     let audience = visibility === 'private' ? 'private' : visibility === 'unlisted' ? 'link' : 'public';
@@ -264,7 +267,7 @@ async function serveMediaRecord(kind, record, req, res) {
     // A share read that failed leaves the column's audience for entry (as before), but is not evidence that the
     // item is public: the page then sends nothing out on its behalf (pages.relatedQueryAllowed).
     let shareRead = true;
-    if (sharing) {
+    if (sharing && !sandbox) {
         try {
             const share = await sharing.shareOf(kind, record.id);
             if (share && ['public', 'link', 'people', 'private'].includes(share.audience)) audience = share.audience;
@@ -292,6 +295,15 @@ async function serveMediaRecord(kind, record, req, res) {
         // recordings exist (and, through the basename form of /v, which file names are real).
         return notFound(req, res);
     }
+    // A reader let through a closed gate (private, a sandbox tenant's row, Specific people) by this row's own signed
+    // link keeps that signature on the page's player and download link: they come back here with ?raw=1 and would
+    // otherwise be refused while the link is still valid. The page's public metadata (og:video, structured data)
+    // keeps the bare URL, and the signature is only the one this request already carried and proved for this row.
+    let signedQuery = null;
+    if ((audience === 'private' || audience === 'people') && req.query && typeof req.query.exp === 'string' && typeof req.query.sig === 'string'
+        && require('../objects/signing').verifyMedia(kind, record.id, req.query.exp, req.query.sig)) {
+        signedQuery = `exp=${encodeURIComponent(String(req.query.exp))}&sig=${encodeURIComponent(String(req.query.sig))}`;
+    }
 
     // The uploader (for a clip, also the owner of its source VOD) turned off "Use my public posts for AI training"
     // (server/ai-training.js): noai, noimageai. The page may wait for the check; bytes take only the answer already
@@ -307,7 +319,7 @@ async function serveMediaRecord(kind, record, req, res) {
     if (kind === 'clip' && !record.file_path && record.storage_provider === 'timeline') {
         // A closed clip (private, or a sandbox tenant's) plays through a signed playlist: only a reader
         // holding a signed link can open it, and the canonical page cannot show it to them.
-        const closed = visibility === 'private' || await db.isSandboxTenant(record.app_id);
+        const closed = visibility === 'private';
         // A browser NAVIGATING to a shared virtual clip gets the canonical watch page (OpenVibe.Video for
         // Live's items, the owning app's page otherwise): a virtual clip has no bytes for a watch page of
         // its own — its player and download link name ?raw=1 bytes it does not have — and that page plays it.
@@ -349,7 +361,7 @@ async function serveMediaRecord(kind, record, req, res) {
         res.set('Cache-Control', cache.htmlHeaders(visibility === 'public' && audience === 'public' && shareRead ? { maxAge: 60, swr: 0 } : { private: true }));
         const captionLangs = await require('./captions').languagesForRecord(kind, record, req).catch(() => []);
         if (!train) require('openvibe-shared/agent-layer').noTraining(res);
-        return res.type('html').send(pages.renderWatchPage(kind, record, await require('../objects/readiness').forRow(record), captionLangs, { train, audience: shareRead ? audience : null }));
+        return res.type('html').send(pages.renderWatchPage(kind, record, await require('../objects/readiness').forRow(record), captionLangs, { train, audience: shareRead ? audience : null, signedQuery, sandbox }));
     }
     if (drill.refuseBytes(res)) return;
 
@@ -375,8 +387,10 @@ async function serveMediaRecord(kind, record, req, res) {
     }
 
     // Offloaded (B2/R2) — redirect to a presigned object-store URL. Range
-    // requests are handled natively by the object store.
-    if (!filePath && vodStorage.isRemote(record)) {
+    // requests are handled natively by the object store. A row restored to local disk keeps its B2 canonical copy
+    // (vod-storage moveToHot): when the disk copy is gone, its object's locations are asked too (placement/router.js
+    // reads them through object_id), so a retained cloud copy is served or "try again", not a missing recording.
+    if (!filePath && (vodStorage.isRemote(record) || record.object_id)) {
         const router = require('../placement/router');
         // The shield could not fetch this read (nginx handed it back): another copy, and no shield for this one.
         const shieldFailed = require('../placement/shield').failedOf(req);
@@ -415,6 +429,9 @@ async function serveMediaRecord(kind, record, req, res) {
         }
         if (plan?.kind === 'file') filePath = plan.path;
         if (plan?.kind === 'resting') return require('../placement/b2-reads').sendResting(res);
+        // A cloud copy is stored but could not be served just now: 503 + Retry-After, so a site's proxy or a player
+        // tries again instead of showing a missing recording. Reached only after the privacy checks above.
+        if (!filePath && plan?.kind === 'unavailable') return require('../objects/routes').storageBusy(res, plan, 'Media file unavailable');
     }
 
     if (!filePath) return res.status(404).json({ error: 'Media file unavailable' });
@@ -468,7 +485,7 @@ async function dvrSource(req, res) {
     if (drill.refuseBytes(res)) return null;
     if (!/^\d+$/.test(req.params.id)) { notFoundBytes(res); return null; }
     const vod = await db.getVodById(parseInt(req.params.id, 10));
-    if (!vod || vod.clips_only || !vod.is_recording || recordVisibility(vod) === 'private') { notFoundBytes(res); return null; }
+    if (!vod || vod.clips_only || !vod.is_recording || recordVisibility(vod) === 'private' || await db.isSandboxTenant(vod.app_id)) { notFoundBytes(res); return null; }
     const vodStorage = require('../vod/vod-storage');
     const filePath = [vodStorage.localPathForVod(vod), vod.file_path].find((p) => p && p.endsWith('.mp4') && fs.existsSync(p));
     if (!filePath) { notFoundBytes(res); return null; }
@@ -796,7 +813,7 @@ async function transcriptTraining(out) {
 /**
  * The recordings among `ids` whose words may go out now. The dev-data answers are kept 30 s, so the audience is read
  * here, after the kept answer and right before it is sent: a recording made private, turned into a clips-only source
- * or shared with Specific people since then is not in the set. `allowed` names the share audiences that may read
+ * or shared with Specific people since then is not in the set, and neither is a developer project's sandbox recording. `allowed` names the share audiences that may read
  * (the share row wins over the column, as on the watch page; a column-private row stays closed). The share rows are
  * read first and the vods row last, so a revoke on the row that lands while the share store answers is still seen.
  * A lookup that fails throws: the caller answers 503, never the kept words. → Set of ids.
@@ -806,11 +823,14 @@ async function transcriptReadableIds(req, ids, allowed) {
     if (!list.length) return new Set();
     const sharing = req.app && req.app.locals ? req.app.locals.sharing : null;
     const audiences = sharing ? await sharing.audiencesOf('vod', list) : null;
-    const rows = await db.all(`SELECT id, visibility, is_public, clips_only FROM vods WHERE id IN (${list.map(() => '?').join(',')})`, list);
+    const rows = await db.all(`SELECT id, app_id, visibility, is_public, clips_only FROM vods WHERE id IN (${list.map(() => '?').join(',')})`, list);
     const open = new Set();
     for (const row of rows) {
         const column = recordVisibility(row);
         if (row.clips_only || column === 'private') continue;
+        // A developer project's sandbox recording is never public (ADR-014), whatever its column or share row says: its
+        // words look missing here as its bytes do on /v/:id.
+        if (await db.isSandboxTenant(row.app_id)) continue;
         const audience = audiences ? audiences.get(Number(row.id)) : (column === 'unlisted' ? 'link' : 'public');
         if (allowed.includes(audience)) open.add(Number(row.id));
     }

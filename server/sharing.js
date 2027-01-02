@@ -47,6 +47,19 @@ function ownerOf(kind, row, object) {
     return { type: 'service', id: SERVICE };
 }
 
+/**
+ * A row's share audience set to its column's word (public, link, private), when it has a share row. The handle's
+ * syncAudience, and recordings.setParts for a part that joins without one (docs/recordings.md).
+ */
+async function syncShareAudience(db, kind, id, visibility) {
+    const next = TO_SDK[visibility] || 'private';
+    await db.tx(async (t) => {
+        const row = await t.maybe(`SELECT audience FROM shares WHERE service = $1 AND kind = $2 AND resource_id = $3 FOR UPDATE`, [SERVICE, kind, String(id)]);
+        if (!row || row.audience === next) return;
+        await t.exec('UPDATE shares SET audience = $1, revision = revision + 1 WHERE service = $2 AND kind = $3 AND resource_id = $4', [next, SERVICE, kind, String(id)]);
+    });
+}
+
 function tableOf(kind) { return kind === 'vod' ? 'vods' : 'clips'; }
 function columnOf(kind) { return kind === 'vod' ? 'vods' : 'clips'; }
 
@@ -115,7 +128,19 @@ function createSharing({ db = dbModule.getDb(), config = require('./config'), ev
             await tx.exec(`UPDATE ${table} SET visibility = $1, is_public = $2 WHERE id = $3`, [visibility, visibility === 'public' ? 1 : 0, row.id]);
         }
         const changed = row.visibility !== visibility;
+        // A VOD's own clips are never more visible than it (vod-clip-caps.js), lowered in this transaction: a lowering
+        // that fails fails the save, and the owner's next save of the same audience runs it again. After commit (below)
+        // a failure was only logged, and the same audience saved again is no change, so its clips stayed public.
+        let hiddenClips = [];
+        if (ref.kind === 'vod') {
+            const lowered = await require('./vod/vod-clip-caps').capInTx(row.id, { syncAudience });
+            if (lowered.length) await events.recordObjectChanges();
+            hiddenClips = lowered.filter((c) => c.to === 'private').map((c) => c.id);
+        }
         tx.afterCommit(async () => {
+            for (const id of hiddenClips) {
+                try { await require('./thumbnails/private-pictures').rename('clip', id); } catch (err) { log.warn('[Sharing] clip pictures not renamed:', err.message); }
+            }
             // A part of a recording (docs/recordings.md): the whole video follows, its recording object and every
             // other part with its share row, as PUT /vods/:id does. On every save, so a part left behind is caught up.
             if (ref.kind === 'vod') {
@@ -231,12 +256,7 @@ function createSharing({ db = dbModule.getDb(), config = require('./config'), ev
      * disagree). A `people` row moved by the owning app becomes that app's new column audience.
      */
     async function syncAudience(kind, id, visibility) {
-        const next = TO_SDK[visibility] || 'private';
-        await db.tx(async (t) => {
-            const row = await t.maybe(`SELECT audience FROM shares WHERE service = $1 AND kind = $2 AND resource_id = $3 FOR UPDATE`, [SERVICE, kind, String(id)]);
-            if (!row || row.audience === next) return;
-            await t.exec('UPDATE shares SET audience = $1, revision = revision + 1 WHERE service = $2 AND kind = $3 AND resource_id = $4', [next, SERVICE, kind, String(id)]);
-        });
+        await syncShareAudience(db, kind, id, visibility);
     }
 
         return {
@@ -322,4 +342,4 @@ function describeRef(db) {
     };
 }
 
-module.exports = { createSharing, describeRef, shareViewer, viewerClaims, attachViewer, refOf, AUDIENCES, TO_SDK, FROM_SDK, SERVICE, KINDS };
+module.exports = { createSharing, syncShareAudience, describeRef, shareViewer, viewerClaims, attachViewer, refOf, AUDIENCES, TO_SDK, FROM_SDK, SERVICE, KINDS };

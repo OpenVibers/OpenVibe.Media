@@ -48,8 +48,8 @@ without `DATABASE_URL`, development uses an embedded PGlite database in `data/pg
   export and deletion), OpenVibe.Live (`live.lineage.resolve`), OpenVibe.Events (the outbox relay and
   the account and revocation subscriptions)
 - Backblaze B2 and Cloudflare R2 (S3 API) when configured; `ffmpeg`/`ffprobe` on the host
-- `openvibe-contracts` v0.521.0, `openvibe-sdk` v0.266.0 (tokens, events outbox, usage readings, per-actor limits),
-  `openvibe-shared` v4.588.0, pinned by release tarball
+- `openvibe-contracts` v0.527.0, `openvibe-sdk` v0.274.0 (tokens, events outbox, usage readings, per-actor limits),
+  `openvibe-shared` v4.600.0, pinned by release tarball
 
 ## Capabilities
 
@@ -134,7 +134,7 @@ server/
                          storage.orphans.scan (monthly storage orphan report, service-wide, report only),
                          storage.move.cleanup (the alert for placement moves whose delete keeps failing, service-wide)
   client-ip.js           trust proxy = loopback; req.ip is the only client address
-(openvibe-shared v4.588.0, openvibe-contracts v0.521.0, openvibe-sdk v0.266.0: pinned release tarballs, installed by npm)
+(openvibe-shared v4.600.0, openvibe-contracts v0.527.0, openvibe-sdk v0.274.0: pinned release tarballs, installed by npm)
 scripts/smoke-test.sh    end-to-end smoke test (boots a temp instance)
 scripts/reconcile-objects.js / object-invariant.js / no-good-copy-report.js   object-model operator tools
 scripts/media-jobs.js     list jobs, run the size-invariant scan (dry run by default), approve/cancel proposals
@@ -251,7 +251,7 @@ and in `scripts/smoke-test.sh`.
 | POST | `/vods/:id/ingest/rtp/start` | `{ video: {payloadType, codec, clockRate, ssrc?, parameters?}, audio?: {…} }` → `{ videoPort, audioPort }` from UDP 12000-12199; point PlainRtpTransports at `127.0.0.1` (RTCP = port+1) |
 | POST | `/vods/:id/ingest/rtp/stop` | finalizes the recording |
 | GET | `/vods/:id/ingest` | whether this process records it now (`recording`, `row_recording`, `kind`, `since`, `bytes`, `file_age_ms`): after a restart the row still says recording while nothing does, so an app resumes at once |
-| POST | `/vods/:id/chunks` | multipart `chunk` (+`segmentId`), user JWT ok — browser MediaRecorder append flow |
+| POST | `/vods/:id/chunks` | multipart `chunk` (+`segmentId`), user JWT ok — browser MediaRecorder append flow; 409 `media.vod.not_recording` once the VOD is finished or being finalized |
 | POST | `/vods/:id/complete` | finalize chunked upload (user JWT ok) |
 | POST | `/vods/:id/finalize` | close recording; remux, probe, thumbnail, event |
 | POST | `/vods/:id/sprite` | the app's own stills as the finished recording's hover pictures, so Media decodes nothing ([server/vod/stills-sprite.js](server/vod/stills-sprite.js)). The app's own key or service token only (404 otherwise). Multipart: one `layout` JSON field `{ version: 1, tile_w: 160, tile_h: 90, sheets: [{ cols, rows, tiles: [{ index, at_ms }] }] }` (cols and rows 1-10, every index inside its sheet once, `at_ms` rising and within the recording) and one `sheet` image per entry (at most 48, 512 KB each, 8 MB in all), each exactly `cols×160` by `rows×90`; every image is decoded and stored again as a JPEG. **201** stored as the `sprite` variant (its access is the recording's), **200** unchanged when it already has one Media made or one of stills with as many tiles, **409** + `Retry-After` while it is not ready, **400** one sentence and nothing stored. `object.sprite` then skips the decode |
@@ -863,7 +863,7 @@ Rollback: ovhost puts the previous sha back by itself when `/api/ready` does not
 restart; afterwards `sudo ovhost rollback media --to <sha>`.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.521.0
-- openvibe-sdk: v0.266.0
-- openvibe-shared: v4.588.0
+- openvibe-contracts: v0.527.0
+- openvibe-sdk: v0.274.0
+- openvibe-shared: v4.600.0
 <!-- versions:end -->
