@@ -49,7 +49,7 @@ without `DATABASE_URL`, development uses an embedded PGlite database in `data/pg
   the account and revocation subscriptions)
 - Backblaze B2 and Cloudflare R2 (S3 API) when configured; `ffmpeg`/`ffprobe` on the host
 - `openvibe-contracts` v0.528.0, `openvibe-sdk` v0.274.0 (tokens, events outbox, usage readings, per-actor limits),
-  `openvibe-shared` v4.605.0, pinned by release tarball
+  `openvibe-shared` v4.608.0, pinned by release tarball
 
 ## Capabilities
 
@@ -134,7 +134,7 @@ server/
                          storage.orphans.scan (monthly storage orphan report, service-wide, report only),
                          storage.move.cleanup (the alert for placement moves whose delete keeps failing, service-wide)
   client-ip.js           trust proxy = loopback; req.ip is the only client address
-(openvibe-shared v4.605.0, openvibe-contracts v0.528.0, openvibe-sdk v0.274.0: pinned release tarballs, installed by npm)
+(openvibe-shared v4.608.0, openvibe-contracts v0.528.0, openvibe-sdk v0.274.0: pinned release tarballs, installed by npm)
 scripts/smoke-test.sh    end-to-end smoke test (boots a temp instance)
 scripts/reconcile-objects.js / object-invariant.js / no-good-copy-report.js   object-model operator tools
 scripts/media-jobs.js     list jobs, run the size-invariant scan (dry run by default), approve/cancel proposals
@@ -238,6 +238,13 @@ it is. Each is reached only with its service's Network service token, with grant
 key is issued or seeded: `MEDIA_APPS_SEED` and `MEDIA_APP_KEYS` are gone (compatibility register C-71), and migration
 `0006` emptied the key hashes the tenants still carried. App keys now exist only as test fixtures (`db.upsertApp`)
 and in `scripts/smoke-test.sh`.
+
+## Previews of files (`/api/v1/previews`, no tenant)
+
+`GET /api/v1/previews/:id` and `POST /api/v1/previews {ids}` answer what is in a `med_…` object or an `att_…`
+attachment as `file-view@1` (openvibe-shared/files, read in a worker thread and kept by reader number): for everyone
+when the bytes are public, for the owner only when they are private, findings for the owner only.
+See [docs/files-previews.md](docs/files-previews.md).
 
 ## API (all under `/api/v1/:app`)
 
@@ -691,7 +698,8 @@ model current. Full reference: **[docs/object-model.md](docs/object-model.md)**.
 - **Object projection** — C-75 was retired on 2026-10-10 after production drift was 0 of 3036 rows. Every write makes its media object in the same transaction (`server/objects/model.js` `withObject`). Operators retain `scripts/reconcile-objects.js` and `scripts/object-invariant.js` as checks ([details](docs/object-model.md#keeping-the-model-current-object-first-writes)).
 - **API** — `/api/v2/:app/objects`: init → `PUT /:id/content` (sha256, size,
   quota) → `/:id/complete`; `GET /:id`, cursor `GET /`, soft `DELETE /:id`
-  (bytes kept `MEDIA_DELETE_RETENTION_DAYS`), `/:id/restore`, `/:id/download`
+  (bytes kept `MEDIA_DELETE_RETENTION_DAYS`), `/:id/restore`, `PUT /:id/visibility`
+  (the owning service opens or closes a native object), `/:id/download`
   (302 for public, HMAC-signed short-lived URL for private —
   `MEDIA_SIGNING_SECRET`). App key, or a Network service token with
   `media.object.upload` / `media.object.read` for namespace `:app`;
@@ -865,5 +873,5 @@ restart; afterwards `sudo ovhost rollback media --to <sha>`.
 <!-- versions:start -->
 - openvibe-contracts: v0.528.0
 - openvibe-sdk: v0.274.0
-- openvibe-shared: v4.605.0
+- openvibe-shared: v4.608.0
 <!-- versions:end -->

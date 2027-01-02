@@ -5,6 +5,7 @@
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isMainThread } from 'node:worker_threads';
 
 const require = createRequire(import.meta.url);
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -22,7 +23,8 @@ const independent = new Set([
     'ops-names-chrome.test.js',
 ]);
 const testFile = path.relative(path.join(root, 'test'), path.resolve(process.argv[1] || '.'));
-if (!independent.has(testFile)) await prepareMediaDatabase();
+// A worker thread (openvibe-shared/files readSafe reads a file in one) inherits --import but never opens the database.
+if (isMainThread && !independent.has(testFile)) await prepareMediaDatabase();
 
 async function prepareMediaDatabase() {
     const { createTestDb } = require('openvibe-sdk/testing');
