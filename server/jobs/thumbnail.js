@@ -339,6 +339,8 @@ async function runInner(job) {
     // An audio-only source (a browser broadcast with no camera, Media#240) has no frame to take. Its picture is the
     // streamer's avatar card, made once here and stored like any thumbnail, and the row is marked audio_only. This used
     // to be a permanent `no_video` failure, which every page then asked about again (Live backed off to once a day).
+    // Only the source selected for an actual draw/probe, using its known bytes (not the rejected candidates).
+    if (source.kind === 'url') require('../placement/b2-reads').estimateJobRead(source.provider, 'thumbnail', recordedSize);
     if (await thumbService.hasVideoStream(source.value) === false) {
         const verifyAudioSource = async (current) => {
             const changed = () => new JobError('storage_unavailable', 'The thumbnail source changed; retry with the current media', { status: 503 });

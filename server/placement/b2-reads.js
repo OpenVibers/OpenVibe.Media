@@ -9,6 +9,8 @@
  *
  *   add(provider, purpose, bytes, { reads, now })   count bytes read from a provider (only B2 is counted); the day is
  *                                                   the UTC day of `now`, so a flush after midnight keeps it there
+ *   estimateJobRead(provider, purpose, size)    count a known source size for a processing job handed a remote source;
+ *                                                   estimated, not measured ffmpeg range bytes.
  *   meter(provider, purpose, body)                  the same stream, counting each chunk as it passes (one read)
  *   await readResponse(provider, purpose, res)      a fetch Response's body as a Buffer, each chunk counted as it
  *                                                   arrives (one read): a body cut halfway throws, what came counted
@@ -20,7 +22,7 @@
  *   await report({ now, days })                     today against the cap, by purpose, and the last `days` days
  *
  * The cap is the storage_tier setting b2DailyReadCapGb (200 GB, decimal like B2's own). Not counted yet: viewers
- * through the shield (nginx fetches those slices), presigned reads handed to ffmpeg or a viewer, and the small reads
+ * through the shield (nginx fetches those slices), other presigned reads, and the small reads
  * listed in `not_counted_yet`. A script that reads B2 flushes before it exits and spools what it could not write
  * (scripts/r2-eviction-drill.js).
  */
@@ -42,11 +44,12 @@ const PURPOSES = {
     playback: 'Packed playback through Media',
     download: 'Clip downloads remuxed through Media',
     pack: 'Packing segments',
+    thumbnail: 'Thumbnails (estimated source bytes)',
     preview: 'Previews and sprites',
     drill: 'Drills',
     other: 'Other',
 };
-const NOT_COUNTED_YET = ['Viewers through the shield (cache hit or miss)', 'Crawlers', 'Presigned links handed to ffmpeg (thumbnails, probes, cuts)',
+const NOT_COUNTED_YET = ['Viewers through the shield (cache hit or miss)', 'Crawlers', 'Other presigned ffmpeg reads (cuts, unmetered probes); actual range bytes on estimated job reads',
     'Presigned links handed to viewers', 'Image orientation backfill and SVG art reads', 'Provider health probes', 'The H15 repair script'];
 const GB = 1e9;
 const DAY_MS = 86400000;
@@ -129,6 +132,17 @@ function add(provider, purpose, bytes, { reads = 1, now = Date.now() } = {}) {
     b.reads += Math.max(0, Math.round(Number(reads) || 0));
     b.bytes += Math.max(0, Math.round(Number(bytes) || 0));
     pending.set(k, b);
+}
+
+/** A conservative source-size estimate, counted once per job run, not each ffmpeg range or probe. Callers book it
+ * immediately before ffmpeg/ffprobe first reads the source, after the checks that can still refuse the run (disk room,
+ * quota: jobs/derive.js bookRead), so a refused or deferred attempt adds nothing to the day.
+ * An unknown size is not evidence of bytes read. Ordinary resolutions and other stores remain uncounted.
+ */
+function estimateJobRead(provider, purpose, size) {
+    if (!['thumbnail', 'preview', 'rebuild'].includes(purpose)) return;
+    const bytes = Number(size);
+    if (Number.isSafeInteger(bytes) && bytes > 0) add(provider, purpose, bytes);
 }
 
 /** A pass-through of `body` that counts what it reads; errors and destroy() reach the source (pipeline). */
@@ -327,7 +341,7 @@ async function reportCounts({ now = Date.now(), days = 14 } = {}) {
         days: [...byDay.values()],
         purposes: PURPOSES,
         not_counted_yet: NOT_COUNTED_YET,
-        note: 'Service-wide: B2\'s cap is the account\'s, not one tenant\'s. Bytes are what came through each read\'s stream.',
+        note: 'Service-wide: B2\'s cap is the account\'s, not one tenant\'s. Stream reads count bytes received; thumbnail, preview and rebuild job estimates use the known source size instead of measured ffmpeg ranges.',
     };
 }
 
@@ -336,4 +350,4 @@ function held() { return [...pending.values()].map((b) => ({ ...b })); }
 
 function _reset() { pending = new Map(); refusedDay = null; }
 
-module.exports = { BACKGROUND, add, meter, readResponse, flush, spool, spoolDir, held, report, dayOf, PURPOSES, NOT_COUNTED_YET, room, requireRoom, noteRefusal, noteResponse, capRefused, waitError, isDeferred, sendResting, resetsAt, retrySeconds, _reset };
+module.exports = { BACKGROUND, add, estimateJobRead, meter, readResponse, flush, spool, spoolDir, held, report, dayOf, PURPOSES, NOT_COUNTED_YET, room, requireRoom, noteRefusal, noteResponse, capRefused, waitError, isDeferred, sendResting, resetsAt, retrySeconds, _reset };

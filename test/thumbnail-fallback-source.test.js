@@ -67,12 +67,17 @@ const path = require('path');
         thumbs.hasVideoStream = async () => true;
         thumbs.generateVodThumbnail = async () => null;
 
+        const reads = require('../server/placement/b2-reads');
+        reads._reset();
         const enq = await queue.enqueue({ appId: 'live', type: 'thumbnail.regenerate', params: { kind: 'vod', id: fallbackId }, maxAttempts: 1, createdBy: 'test' });
         await worker.runNow(enq.job.id);
         const job = await queue.get(enq.job.id);
         const result = queue.parseJson(job.result, {});
         assert.strictEqual(result.reason, 'media_unavailable', 'a frame could not be drawn from the remote fallback copy');
+        const counted = reads.held().filter(x => x.purpose === 'thumbnail');
+        assert.deepStrictEqual(counted.map(x => [x.reads, x.bytes]), [[1, 4096]], 'the selected processing source size is counted once');
         const source = await jobs.checkSource('live', 'vod', fallbackId);
+        assert.deepStrictEqual(reads.held().filter(x => x.purpose === 'thumbnail'), counted, 'a source check alone adds no estimate');
         assert.strictEqual(source.ok, true);
         assert.strictEqual(result.source_id, fallbackId);
         assert.strictEqual(result.source_sig, source.sourceSig, 'worker and sweeper fingerprint the selected B2 fallback through the real router');

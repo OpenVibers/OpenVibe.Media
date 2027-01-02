@@ -84,6 +84,7 @@ async function runWaveform(job, ctx) {
         throw new JobError('too_large', `A waveform decodes the whole audio track; this source is only in cloud storage and larger than ${REMOTE_MAX_BYTES / MB} MB`, { permanent: true });
     }
     await d.checkRoom(src, 8 * MB);
+    if (source.remote) require('../placement/b2-reads').estimateJobRead(source.provider, 'preview', source.readSize);
     const out = path.join(d.workDir(job.id), 'waveform.png');
     const r = await d.ffmpeg(['-y', '-nostdin', '-v', 'error', ...d.inputArgs(source), '-i', source.input,
         '-filter_complex', `[0:a:0]aformat=channel_layouts=mono,showwavespic=s=${p.width}x${p.height}:colors=#60a5fa:scale=sqrt[w]`, '-map', '[w]', '-frames:v', '1', out],
@@ -319,12 +320,14 @@ async function runSeekSprite(job, ctx, src, p) {
     if (!source && ctx.standIn) throw notLocal();
     if (!source) throw new JobError('media_unavailable', 'The source bytes are unavailable (no local file and no cloud copy)', { permanent: true });
     if (source.remote) {
-        // ffmpeg reads a presigned link: its bytes are not counted (b2-reads.js not_counted_yet), so an older object's
+        // ffmpeg ranges are not measured (the B2 source-size estimate is conservative), so an older object's
         // job does not start one once the background share of today's B2 reads is used; it waits for the next day.
         ctx.readUncounted = true;
         if (ctx.gentle) await require('../placement/b2-reads').requireRoom('b2', 'preview');
     }
     await d.checkRoom(src, 16 * MB);
+    // Count only after the existing allowance/room checks: a deferred job has not read its selected source.
+    if (source.remote) require('../placement/b2-reads').estimateJobRead(source.provider, 'preview', source.readSize);
     const meta = await streamsOf(source.input);
     const md = require('../objects/model').parseJson(src.metadata, {});
     const duration = meta.duration || Number(md.duration_seconds) || 0;
@@ -421,7 +424,7 @@ async function spriteDuration(src, segs, ctx = null) {
     const md = require('../objects/model').parseJson(src.metadata, {});
     const known = Number(md.duration_seconds) || 0;
     if (known > 0) return known;
-    const source = await d.resolveSource(src, { localOnly: !!(ctx && ctx.standIn) }).catch(() => null);
+    const source = await d.resolveSource(src, { localOnly: !!(ctx && ctx.standIn), readPurpose: 'preview' }).catch(() => null);
     if (source) {
         const meta = await streamsOf(source.input).catch(() => ({ duration: 0 }));
         if (Number(meta.duration) > 0) return Number(meta.duration);

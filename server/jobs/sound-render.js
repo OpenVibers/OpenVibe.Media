@@ -173,7 +173,7 @@ async function run(job, ctx) {
 
     const inputs = {};
     for (const [id, obj] of Object.entries(objects)) {
-        const source = await derive.resolveSource(obj);
+        const source = await derive.resolveSource(obj, { readPurpose: 'rebuild' });
         if (!source) throw new JobError('media_unavailable', `The bytes of ${id} are unavailable`, { permanent: true });
         const info = await derive.probeStreams(source, { signal: ctx.signal });
         if (!info.audio) throw new JobError('no_audio', `${id} has no sound`, { permanent: true });

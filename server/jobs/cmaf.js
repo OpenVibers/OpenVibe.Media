@@ -95,7 +95,7 @@ async function run(job, ctx) {
     // committed only while the file is still the one this run cut (read FOR SHARE in the commit's transaction, so a
     // re-cut's row update waits for it); otherwise nothing is published and the next request queues the new file's job.
     const version = await derive.fileVersion(src);
-    const source = await derive.resolveSource(src);
+    const source = await derive.resolveSource(src, { readPurpose: 'rebuild' });
     if (!source) throw new JobError('media_unavailable', 'The source bytes are unavailable (no local file and no cloud copy)', { permanent: true });
     let video = 'copy';
     let audio = 'copy';
