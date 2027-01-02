@@ -183,7 +183,8 @@ function createPeaksService({ frames, deriveJobs = derive, decode = decodeLevels
         }
     }
 
-    async function peaks(objectId, principal, { level = 1, fromMs = null, toMs = null } = {}) {
+    // The slice and whether its sound is public: only a public sound's peaks may be kept by a shared cache.
+    async function read(objectId, principal, { level = 1, fromMs = null, toMs = null } = {}) {
         if (!Number.isInteger(level) || level < 0 || level >= LEVELS_MS.length) throw peaksError(400, 'sounds.invalid_request', 'level must be 0, 1, 2 or 3');
         const before = await current(objectId, principal);
         const built = await build(before.key, before.source);
@@ -193,10 +194,10 @@ function createPeaksService({ frames, deriveJobs = derive, decode = decodeLevels
         const out = sliceOf(after.obj.id, built, level, fromMs, toMs);
         const check = contracts.validate(SCHEMA, out);
         if (!check.valid) throw peaksError(503, 'sounds.unavailable', 'The peaks did not match their contract');
-        return out;
+        return { body: out, public: after.obj.visibility === 'public' };
     }
 
-    return { peaks };
+    return { read, peaks: async (...args) => (await read(...args)).body };
 }
 
 module.exports = { createPeaksService, createLevelBuilder, mergeLevel, decodeLevels, sliceOf, peaksError, LEVELS_MS, SAMPLE_RATE };

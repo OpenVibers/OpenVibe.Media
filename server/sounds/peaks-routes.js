@@ -2,16 +2,25 @@
 
 // GET /v1/sounds/:objectId/peaks (media.sound-peaks@1, server/sounds/peaks.js). Off unless MEDIA_SOUND_PEAKS=1, and
 // never in a restore drill. Only /v1 is mounted: /api/v1/sounds/... would be the tenant path of an app named "sounds".
+// An anon reads every answer with CORS (the player on each site asks with credentials omitted), so a missing, private
+// or switched-off sound is a plain 404 to the page and never a CORS error in its console. Only a public sound's peaks
+// answered to an anon may be kept by shared caches; every other answer stays private, no-store.
 const express = require('express');
 const { http } = require('openvibe-contracts');
 const access = require('../timelines/access');
 
 const INT = /^(0|[1-9][0-9]{0,15})$/;
 const LEVEL = /^[0-3]$/;
+const PATH = '/v1/sounds/:objectId/peaks';
+const SHARED = 'public, max-age=300';   // five minutes, as a public preview: a sound made private stops being served from caches soon after
 
 function createRoutes({ service, authenticate = access.authenticate, enabled = !require('../drill').enabled && process.env.MEDIA_SOUND_PEAKS === '1' } = {}) {
     const root = express.Router();
-    if (!enabled) return root;
+    if (!enabled) {
+        // Off: Media's own 404 for a path nothing serves, readable by a page on another site.
+        root.get(PATH, (req, res) => { res.set('Access-Control-Allow-Origin', '*'); require('../not-found').notFound(req, res); });
+        return root;
+    }
     if (!service) throw new Error('sound peak routes need the peaks service');
     const router = express.Router();
     router.use((req, res, next) => { res.set('Cache-Control', 'private, no-store'); next(); });
@@ -41,6 +50,8 @@ function createRoutes({ service, authenticate = access.authenticate, enabled = !
     });
     router.get('/:objectId/peaks', async (req, res, next) => {
         let actor = null;
+        // Without Authorization the caller is an anon (access.authenticate); the same for every answer below.
+        if (!req.get('Authorization')) res.set('Access-Control-Allow-Origin', '*');
         try {
             const raw = req.query.level;
             if (raw !== undefined && (typeof raw !== 'string' || !LEVEL.test(raw))) throw bad('level must be 0, 1, 2 or 3');
@@ -48,13 +59,12 @@ function createRoutes({ service, authenticate = access.authenticate, enabled = !
             const fromMs = intOf(req, 'from_ms'), toMs = intOf(req, 'to_ms');
             if (fromMs != null && toMs != null && toMs <= fromMs) throw bad('to_ms must be greater than from_ms');
             actor = await authenticate(req, { allowDelegated: true });
-            const out = await service.peaks(req.params.objectId, actor, { level, fromMs, toMs });
-            if (actor.type === 'anonymous') res.set('Access-Control-Allow-Origin', '*');
-            return res.json(out);
+            const out = await service.read(req.params.objectId, actor, { level, fromMs, toMs });
+            if (actor.type === 'anonymous' && out.public) res.set('Cache-Control', SHARED).set('Vary', 'Authorization');
+            return res.json(out.body);
         } catch (err) {
             if (res.headersSent) return next(err);
-            // Anonymous browser readers may see refusals and retry answers; a denial stays without CORS, like missing.
-            if (actor && actor.type === 'anonymous' && err && [400, 409, 410, 422, 429, 503].includes(err.status)) res.set('Access-Control-Allow-Origin', '*');
+            // A private sound's 404 is the missing one's, CORS included, so it tells nobody that it exists.
             return fail(res, err);
         }
     });

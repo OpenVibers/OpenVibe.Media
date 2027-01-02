@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Sound peaks can be read and kept by every site (2027-01-02).** `GET /v1/sounds/:id/peaks` now sends
+  `Access-Control-Allow-Origin: *` on an anon's 404 (private and missing alike) and on the 404 while
+  `MEDIA_SOUND_PEAKS` is off. The player on another site then gets a plain 404 and the browser logs no CORS error. A
+  public sound's peaks, answered to an anon, are `Cache-Control: public, max-age=300` (`Vary: Authorization`), so pages
+  share them. Unlisted, private, signed-in reads and refusals stay `private, no-store`. `test/sound-peaks.test.js`.
 - **The service an object belongs to can open or close it (2027-01-02).** `PUT /api/v2/:app/objects/:id/visibility`
   with `{ visibility }`, so Blog can make a draft's files public when the post is published and private again when it
   is taken back. Only the tenant's own key, its project's app token or `svc:<app>`; opening meets the upload rules, a
