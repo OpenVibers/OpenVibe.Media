@@ -174,6 +174,21 @@ const { ids } = require('openvibe-contracts');
         assert.strictEqual(r.status, 200);
         assert.ok(typeof r.body.problem === 'string' && r.body.problem.length > 0, JSON.stringify(r.body));
 
+        // ── Many at once: two in hand at a time; an asker who waits too long hears "being read", uncached, and it is there later ──
+        let inHand = 0, most = 0, open;
+        const held = new Promise((res) => { open = res; });
+        service._setReader(async (bytes, opts) => { inHand++; most = Math.max(most, inHand); await held; inHand--; return require('openvibe-shared/files').readSafe(bytes, opts); });
+        service._wait(300);
+        const many = [];
+        for (const n of ['a', 'b', 'c', 'd', 'e', 'f']) many.push(await object('public', Buffer.from(`x,y\n${n},2\n`), `${n}.csv`));
+        r = await get(many[0]);
+        assert.deepStrictEqual([r.status, r.body.pending, r.headers.get('cache-control')], [200, true, 'private, no-store'], 'it is being read: said, and kept by nobody');
+        const list = (await batch(many)).body.previews;
+        assert.deepStrictEqual([list.length, list.every((m) => m.pending), most], [6, true, 2], 'six asked for, two in hand');
+        open(); service._wait(9000); await service._settled();
+        r = await get(many[5]);
+        assert.deepStrictEqual([r.body.kind, r.body.pending, most], ['table', undefined, 2], 'the reading went on without its asker');
+
         console.log('file-previews: ok');
     } finally {
         service._setReader(null);

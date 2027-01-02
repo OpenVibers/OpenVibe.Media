@@ -29,7 +29,8 @@ names its reader in `X-OV-Subject` (a site's server asking for the person in fro
 
 **Reading.** The bytes go only through `readSafe()`: a worker thread with a hard stop (8 s) and a memory limit, at
 most 25 MB of the file. One object is read once at a time; an asker of newer bytes reads after the reading in flight,
-never beside it. A file that cannot be read still answers a model, with plain words in `problem`. A file whose bytes
+never beside it. Two files are read at a time; an asker waits at most 9 s, then the answer says `pending: true` with "This file is
+being read" (never cached) and the reading goes on for the next one who asks. A file that cannot be read still answers a model, with plain words in `problem`. A file whose bytes
 are not on this host (only in cold storage) answers `problem` and is read once they are.
 
 **Kept** in `media_file_previews` by (object, reader number) with what the bytes were (their hash). New bytes are read

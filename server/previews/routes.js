@@ -106,7 +106,7 @@ async function previewFor(id, person) {
     const out = { ...m };
     if (!src.owner) delete out.findings;
     if (out.media && typeof out.media === 'object') out.media = { ...out.media, url: src.url, poster: out.media.poster || src.poster };
-    return { model: out, shared: src.open && !src.owner };
+    return { model: out, shared: src.open && !src.owner && !m.pending };   // "being read" is never kept by a cache
 }
 
 /** An answer for this credential alone: never kept outside, no ETag, no CORS for a foreign origin. */

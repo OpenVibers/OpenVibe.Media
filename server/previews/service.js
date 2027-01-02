@@ -22,6 +22,19 @@ const reading = new Map();   // object id -> the reading in flight
 
 let readImpl = (bytes, opts) => files.readSafe(bytes, opts);
 
+// At most this many files are in memory and being read at a time, whoever asks: a list of fifty large files waits its turn on the
+// disk, not fifty times 25 MB in this process.
+const AT_ONCE = 2;
+// An asker waits this long; then the answer is "being read" (pending) and the reading goes on for the next one who asks.
+let WAIT_MS = 9000;
+let running = 0;
+const queue = [];
+async function inTurn(fn) {
+    if (running >= AT_ONCE) await new Promise((ok) => queue.push(ok));   // the one that ends hands its place on
+    else running++;
+    try { return await fn(); } finally { const next = queue.shift(); if (next) next(); else running--; }
+}
+
 async function headOf(file) {
     const fh = await fs.promises.open(file, 'r');
     try {
@@ -61,7 +74,7 @@ async function readNow(src) {
 function readOnce(src) {
     const cur = reading.get(src.id);
     if (cur && cur.source === src.source) return cur.p;
-    const p = (cur ? cur.p.catch(() => {}) : Promise.resolve()).then(() => readNow(src))
+    const p = (cur ? cur.p.catch(() => {}) : Promise.resolve()).then(() => inTurn(() => readNow(src)))
         .finally(() => { if (reading.get(src.id) && reading.get(src.id).p === p) reading.delete(src.id); });
     reading.set(src.id, { source: src.source, p });
     return p;
@@ -80,7 +93,11 @@ async function modelOf(src) {
         readOnce(src).catch((err) => console.warn(`[Previews] Renewing ${src.id}:`, err.message));
         return keptModel;
     }
-    return readOnce(src);
+    let timer;
+    const late = new Promise((ok) => { timer = setTimeout(() => ok({ ...unread(src, 'This file is being read. Look again in a moment.'), pending: true }), WAIT_MS); });
+    const now = readOnce(src);
+    now.catch(() => {});        // when the asker has gone with "being read", its failure is nobody's unhandled rejection
+    try { return await Promise.race([now, late]); } finally { clearTimeout(timer); }
 }
 
 module.exports = {
@@ -89,6 +106,7 @@ module.exports = {
     modelOf,
     // Tests put a slow or counting reader in (it must still be a worker-backed one in production).
     _setReader(fn) { readImpl = fn || ((bytes, opts) => files.readSafe(bytes, opts)); },
+    _wait(ms) { WAIT_MS = ms; },
     _inFlight: () => reading.size,
     _settled: () => Promise.all([...reading.values()].map((r) => r.p.catch(() => {}))),
 };
