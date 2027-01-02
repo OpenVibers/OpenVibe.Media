@@ -1,0 +1,37 @@
+# Previews of files (`file-view@1`)
+
+Step D of "Files everywhere" (ask 166): Media says what is in a file, once, for every site. The model is
+`file-view@1` from `openvibe-shared/files` (its `docs/files.md`); sites draw it with `openvibe-shared/ov-files.js`.
+
+```
+GET  /api/v1/previews/:id          med_… or att_…  -> the model
+POST /api/v1/previews  { ids }     at most 50      -> { previews: [model, …] }, only the ones this reader may open
+```
+
+**Who sees what** is the rule Media already has for the bytes:
+
+| File | Who gets its preview |
+|---|---|
+| a `med_…` object, public or unlisted, ready, not in review, not in a sandbox tenant (`GET /o/:id`) | everyone |
+| a `med_…` object that is private, or in a developer-project sandbox | its owner (`owner_subject`) only |
+| an `att_…` attachment that has not expired (`GET /a/:id/:name`) | whoever holds its id |
+
+Anything else is the same 404 as a missing id; `POST` leaves it out of the list. **Findings** (how many e-mail
+addresses, IPs, phone numbers, cards and keys, and where, never a value) are in the answer for the file's owner only
+and are left out of every other answer.
+
+**Caching.** A public answer has an `ETag` (`If-None-Match` answers 304), `Cache-Control: public, max-age=300`, and
+`Access-Control-Allow-Origin: *`. An answer with the owner's findings, a private file's answer and every `POST` answer
+are `private, no-store`, with no ETag and CORS for OpenVibe's own origins only.
+
+**Credentials** are optional: a Network user JWT, or a first-party service token holding `media.object.read` that
+names its reader in `X-OV-Subject` (a site's server asking for the person in front of it). A token that is not one is 401.
+
+**Reading.** The bytes go only through `readSafe()`: a worker thread with a hard stop (8 s) and a memory limit, at
+most 25 MB of the file. One object is read once at a time; an asker of newer bytes reads after the reading in flight,
+never beside it. A file that cannot be read still answers a model, with plain words in `problem`. A file whose bytes
+are not on this host (only in cold storage) answers `problem` and is read once they are.
+
+**Kept** in `media_file_previews` by (object, reader number) with what the bytes were (their hash). New bytes are read
+again. A model from an older reader is answered at once and the file is read again in the background; the new model
+replaces it, so a better reader in openvibe-shared renews every old preview by itself.
