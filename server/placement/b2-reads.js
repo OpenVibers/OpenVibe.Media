@@ -134,7 +134,9 @@ function add(provider, purpose, bytes, { reads = 1, now = Date.now() } = {}) {
     pending.set(k, b);
 }
 
-/** A conservative source-size estimate, counted once per job/source selection, not each ffmpeg range or probe.
+/** A conservative source-size estimate, counted once per job run, not each ffmpeg range or probe. Callers book it
+ * immediately before ffmpeg/ffprobe first reads the source, after the checks that can still refuse the run (disk room,
+ * quota: jobs/derive.js bookRead), so a refused or deferred attempt adds nothing to the day.
  * An unknown size is not evidence of bytes read. Ordinary resolutions and other stores remain uncounted.
  */
 function estimateJobRead(provider, purpose, size) {

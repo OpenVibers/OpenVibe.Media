@@ -83,7 +83,25 @@ function existing(p) {
  * All provider choice is the placement router (server/placement/router.js); no hard-coded order.
  * `localOnly` (stand-in.js: this server reads nothing remote): only a file that is there on this disk, else null.
  */
-async function resolveSource(obj, { localOnly = false, readPurpose = null } = {}) {
+async function resolveSource(obj, { localOnly = false, readPurpose = null, deferRead = false } = {}) {
+    const source = await selectSource(obj, { localOnly });
+    if (source && source.remote && readPurpose) {
+        source.readPurpose = readPurpose;
+        // `deferRead`: the caller still has checks that can refuse the job (disk room, quota); it books with
+        // bookRead(source) immediately before its first probe or read, so a refused attempt counts nothing.
+        if (!deferRead) bookRead(source);
+    }
+    return source;
+}
+
+/** Count a job's selected remote source once (b2-reads.js estimateJobRead), just before ffmpeg/ffprobe first reads it. */
+function bookRead(source) {
+    if (!source || !source.remote || !source.readPurpose || source.readBooked) return;
+    source.readBooked = true;
+    require('../placement/b2-reads').estimateJobRead(source.provider, source.readPurpose, source.readSize);
+}
+
+async function selectSource(obj, { localOnly = false } = {}) {
     const vodStorage = require('../vod/vod-storage');
     const router = require('../placement/router');
     const ref = model.parseLegacyRef(obj.legacy_ref);
@@ -95,7 +113,7 @@ async function resolveSource(obj, { localOnly = false, readPurpose = null } = {}
             : existing(row.file_path) || existing(path.join(path.resolve(config.vod.clipsPath), path.basename(row.file_path)));
         if (local) return { input: local, name: row.file_path };
         if (localOnly) return null;
-        const src = await vodStorage.resolveMediaSource(row, { deferResting: true, readPurpose });
+        const src = await vodStorage.resolveMediaSource(row, { deferResting: true });
         return src ? { input: src.value, name: row.file_path, remote: src.kind === 'url', ...(src.kind === 'url' ? { provider: src.provider, readSize: row.file_size } : {}) } : null;
     }
     const locs = await model.listLocations(obj.id);
@@ -114,10 +132,7 @@ async function resolveSource(obj, { localOnly = false, readPurpose = null } = {}
             continue;
         }
         const url = await vodStorage.presignGet(provider, loc.key, 6 * 3600).catch(() => null);
-        if (url) {
-            if (readPurpose) require('../placement/b2-reads').estimateJobRead(provider, readPurpose, obj.size_bytes);
-            return { input: url, name: loc.key, remote: true, provider, readSize: obj.size_bytes };
-        }
+        if (url) return { input: url, name: loc.key, remote: true, provider, readSize: obj.size_bytes };
     }
     // A known B2 copy is still there. Only after trying the other candidates do we wait for
     // the next UTC allowance; the worker refunds this claim rather than failing permanently.
@@ -415,10 +430,11 @@ function validateSplit({ obj, params }) {
 
 async function runSplit(job, ctx) {
     const src = await loadSource(job);
-    const source = await resolveSource(src, { readPurpose: 'rebuild' });
+    const source = await resolveSource(src, { readPurpose: 'rebuild', deferRead: true });
     if (!source) throw new JobError('media_unavailable', 'The source bytes are unavailable (no local file and no cloud copy)', { permanent: true });
     const md = model.parseJson(src.metadata, {});
-    const duration = Number(md.duration_seconds) || await probeDuration(source.input);
+    let duration = Number(md.duration_seconds);
+    if (!duration) { bookRead(source); duration = await probeDuration(source.input); }     // the probe is the first read
     if (!(duration > 0)) throw new JobError('duration_unknown', 'The source duration is unknown: remux it first (object.remux)', { permanent: true });
     const parts = job.params.segment_seconds
         ? Math.min(MAX_PARTS, Math.ceil(duration / Number(job.params.segment_seconds)))
@@ -442,6 +458,7 @@ async function runSplit(job, ctx) {
         const out = path.join(dir, `part-${part}${ext}`);
         // A cloud source is presigned again for every part: a long split outlives one presigned URL.
         const src2 = part === 1 || !source.remote ? source : (await resolveSource(src)) || source;
+        bookRead(source);      // once per run, after the room check: a refused or finished run read nothing
         const r = await ffmpeg(['-y', '-nostdin', '-v', 'error', ...inputArgs(src2), '-ss', String(start), '-i', src2.input, '-t', String(len),
             '-map', '0:v?', '-map', '0:a?', '-c', 'copy', '-avoid_negative_ts', 'make_zero', ...(ext === '.mp4' ? ['-movflags', '+faststart'] : []), out],
         { signal: ctx.signal, timeoutMs: budgetMs((Number(src.size_bytes) || 0) / parts * 2) });
@@ -483,9 +500,10 @@ async function runRemux(job, ctx) {
         cleanupWork(job.id);
         return { source_id: src.id, method: 'remux', ...ctx.checkpoint, source_unchanged: true };
     }
-    const source = await resolveSource(src, { readPurpose: 'rebuild' });
+    const source = await resolveSource(src, { readPurpose: 'rebuild', deferRead: true });
     if (!source) throw new JobError('media_unavailable', 'The source bytes are unavailable (no local file and no cloud copy)', { permanent: true });
     await checkRoom(src, Number(src.size_bytes) || 0);
+    bookRead(source);          // after the room check: an attempt refused for disk or quota read nothing
     const ext = extFor(src, source.name);
     const out = path.join(workDir(job.id), `remux${ext}`);
     const r = await ffmpeg(['-y', '-nostdin', '-v', 'error', ...inputArgs(source), '-i', source.input, '-map', '0:v?', '-map', '0:a?', '-c', 'copy',
@@ -510,7 +528,7 @@ async function runRemux(job, ctx) {
 module.exports = {
     split: { lane: 'heavy', maxAttempts: 3, timeoutMs: 6 * 3600 * 1000, needsObject: true, validate: validateSplit, run: runSplit },
     remux: { lane: 'heavy', maxAttempts: 3, timeoutMs: 3 * 3600 * 1000, needsObject: true, validate: validateRemux, run: runRemux },
-    resolveSource, fileVersion, isMediaObject, isSoundRender, extFor, MAX_PARTS,
+    resolveSource, bookRead, fileVersion, isMediaObject, isSoundRender, extFor, MAX_PARTS,
     // for the preview jobs (previews.js)
     loadSource, adopt, ffmpeg, inputArgs, probeDuration, workDir, cleanupWork, sweepWork, existing, checkRoom, freeAfterRemovals,
     // and object.cmaf (cmaf.js)
