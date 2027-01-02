@@ -96,7 +96,7 @@ host/database (Host). Private data: anyone who may not see an item gets the same
   events are emitted.
 - Capabilities (audience `openvibe.media`): `media.object.upload|read|list|delete`, `media.upload.create`,
   `media.derivative.create|read`, `media.lifecycle.read|transition`, `media.resource.read|control` (first-party
-  authority index/control), `media.object.s3` (an access key), `media.access_key.manage`, `media.zone.provision`.
+  authority index/control), `media.object.lookup` (first-party: is a photo/clip a named person's own and open to the link), `media.object.s3` (an access key), `media.access_key.manage`, `media.zone.provision`.
   Outbound: `live.lineage.resolve`, `identity.subject.resolve`, `network.account.export.contribute|deletion.confirm`,
   `events.event.publish|subscription.manage`.
 - Bearer secrets live only in `/etc/openvibe/media.env` (0600) and appear in code/docs by name only.

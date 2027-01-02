@@ -85,6 +85,33 @@ that has to delete one anyway passes `allowInUse` to `softDelete`; no HTTP route
 
 Every v2 route that takes `:id` accepts either form. Native v2 objects have `legacy_ref = NULL`.
 
+### Whether an item is a person's own and open to the link
+
+`POST /internal/objects/lookup` (`server/objects/lookup.js`) answers a first-party service that was handed a photo
+(`/o/<id>`) or a clip (`/c/<id>`) by a person: is it that person's own, and may anyone with the link open it?
+OpenVibe.Tours' trip diary asks before an item goes on a trip. Loopback only and a Network service token for audience
+`openvibe.media` with its own grant, `media.object.lookup` (the same guard as the routes above); no token is 401,
+another grant 403, a request through the proxy 404.
+
+```
+POST /internal/objects/lookup
+{ "refs": [{ "kind": "photo", "id": "med_…", "subject": "usr_…" }, { "kind": "clip", "id": "42", "subject": "usr_…" }] }
+→ { "items": [{ "kind": "photo", "id": "med_…", "found": true, "type": "photo", "owner_subject": "usr_…", "audience": "link" },
+              { "kind": "clip", "id": "42", "found": false }] }
+```
+
+One to 100 refs, each naming the person (`subject`) it must belong to; anything else is 400 `media.lookup.bad_request`.
+One item comes back for every ref, in the order asked. `found` is true only when the item is the kind asked (a photo is
+an uploaded `file` object with a raster image type, never SVG; a clip is a ready clip), the public routes would serve it
+to an anon holding the link (`server/public/read-rules.js`: `objectGate` is GET `/o/:id`'s own rule, `recordAudience`
+the one `/v` and `/c` use, the share row first), it is under no hold, and its owner is exactly that subject (a clip's
+owner is its object's, which a share transfer moves). `owner_subject` is then the subject that was asked, echoed, and
+`audience` is `public` or `link`. Every other ref (unknown, removed, private, shared with specific people, waiting for
+or hidden by a review, held, in a developer sandbox, another type, another person's) is `{ kind, id, found: false }`
+and nothing more, so the lookup never tells anyone that a closed item exists or who owns it. It never answers a URL,
+a title or a date. A lookup Media could not finish (the database, an unreadable share row) is 503
+`media.lookup.unavailable`, never a `found: false`.
+
 ### How a row maps to its object
 
 `model.sync(kind, id)` derives the object and its locations from the row as it is at that moment

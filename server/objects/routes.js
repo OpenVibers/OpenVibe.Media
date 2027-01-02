@@ -1432,20 +1432,13 @@ publicRouter.get('/:id', async (req, res) => {
         const listener = !!hearOf;
         const signed = (!!req.query.sig && signing.verifyDownload(obj.id, req.query.exp, req.query.sig)) || listener;
         const operator = !!req.query.sig && signing.verifyOperator(obj.id, req.query.exp, req.query.sig);
-        // A pending review, a quarantine and a hidden sex-act object are indistinguishable from missing,
-        // exactly like a private object. A signed read opens a sex-act object for its owner; a separate,
-        // 60-second operator signature opens either hidden category for the review page (and is logged).
-        if (review.publicBlocked(obj, signed && !listener, operator)) return res.status(404).json({ error: 'Not found' });
-        // Private objects (and every developer-project sandbox object) are indistinguishable from
-        // missing ones without a valid signature — checked before the lifecycle answers, or a 410
-        // for a deleted private object would still say it existed.
-        const sandbox = await db.isSandboxTenant(obj.app_id);
-        if ((obj.visibility === 'private' || sandbox) && !signed && !operator) return res.status(404).json({ error: 'Not found' });
-        if (obj.lifecycle_status === 'deleted') return res.status(410).json({ error: 'Gone' });
-        if (obj.lifecycle_status !== 'ready') return res.status(404).json({ error: 'Not found' });
-        // A sound's render, or a copy of one, asked again on every read: an address signed before its sound was taken back
-        // or a source went private or hidden stops now, not at its expiry (server/sounds/routes.js).
-        if (await require('../sounds/routes').renderWithheld(obj)) return res.status(404).json({ error: 'Not found' });
+        // Review holds, private and sandbox objects, the lifecycle and withheld sound renders: the one public read
+        // rule (public/read-rules.js objectGate), also the internal object lookup's. A separate, 60-second operator
+        // signature opens either hidden review category for the review page (and is logged).
+        const gate = await require('../public/read-rules').objectGate(obj, { signed, listener, operator });
+        if (gate.answer === 'gone') return res.status(410).json({ error: 'Gone' });
+        if (gate.answer !== 'ok') return res.status(404).json({ error: 'Not found' });
+        const sandbox = gate.sandbox;
         // A listener's link is checked as a listener of the sound it names: it stops once that sound or a source is
         // private, also by the maker, and plays only a render that sound plays (sounds/routes.js renderServable).
         if (listener && !await require('../sounds/routes').renderServable(obj, { listener, soundId: hearOf })) return res.status(404).json({ error: 'Not found' });
