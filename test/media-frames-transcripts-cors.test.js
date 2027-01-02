@@ -9,7 +9,7 @@ const http = require('node:http');
 const express = require('express');
 const { createRoutes: framesRoutes } = require('../server/frames/routes');
 const { createRoutes: transcriptRoutes } = require('../server/transcripts/routes');
-const { isFrameReadPreflight } = require('../server/frames/preflight');
+const { isRoutePreflight } = require('../server/preflight');
 const { isTranscriptReadPreflight } = require('../server/transcripts/preflight');
 
 (async () => {
@@ -18,8 +18,7 @@ const { isTranscriptReadPreflight } = require('../server/transcripts/preflight')
     const app = express();
     app.options(['/api/v1/:app/*', '/api/v2/:app/*'], (req, res, next) => {
         const method = req.get('Access-Control-Request-Method');
-        if (/^\/api\/v1\/frames\/[^/]+\/search\/?$/.test(req.path) || isFrameReadPreflight(req.path, method)
-            || isTranscriptReadPreflight(req.path, method)) return next();
+        if (isRoutePreflight(req.path, method)) return next();
         res.set('X-Tenant-Options', '1');
         res.sendStatus(204);
     });
@@ -40,6 +39,7 @@ const { isTranscriptReadPreflight } = require('../server/transcripts/preflight')
             [`/frames/${OBJECT}/image?at_ms=1000`, 'GET', 'OPTIONS, GET', 'GET, OPTIONS'],
             [`/frames/${OBJECT}/assets/leaf.webp`, 'GET', 'OPTIONS, GET', 'GET, OPTIONS'],
             [`/frames/${OBJECT}/search`, 'POST', 'OPTIONS, POST', 'POST, OPTIONS'],
+            [`/frames/${OBJECT}/batch`, 'POST', 'OPTIONS, POST', 'POST, OPTIONS'],
             [`/transcripts/${OBJECT}`, 'GET', 'OPTIONS, GET', 'GET, OPTIONS'],
             [`/transcripts/${OBJECT}.vtt`, 'GET', 'OPTIONS, GET', 'GET, OPTIONS'],
             [`/transcripts/${OBJECT}.srt`, 'GET', 'OPTIONS, GET', 'GET, OPTIONS'],
