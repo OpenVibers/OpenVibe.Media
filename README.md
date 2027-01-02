@@ -66,6 +66,7 @@ key ([Tenancy & auth](#tenancy--auth)).
 | `media.object.s3` | public (an access key) | the S3 surface at `s3.openvibe.media` ([docs/s3.md](docs/s3.md)) | PutObject, GetObject, HeadObject, DeleteObject(s), ListObjects(V2), ListBuckets, HeadBucket, presigned GET/PUT; a bucket is a zone |
 | `media.access_key.manage` | first-party | `POST/GET/DELETE /api/v1/projects/:project/access-keys` | S3 access keys for a project admin, the secret shown once (Zone's console, Services) |
 | `media.zone.provision` | first-party (Zone) | `PUT/GET /internal/zones/:id` | OpenVibe.Zone's zone records, applied by revision; usage and deletion progress |
+| `media.object.lookup` | first-party (Tours) | `POST /internal/objects/lookup` | whether each of up to 100 photos or clips is the named person's own and open to anyone with its link; everything else answers `found: false` and nothing more ([docs/object-model.md](docs/object-model.md#whether-an-item-is-a-persons-own-and-open-to-the-link)). Network grants it to Tours |
 
 Called elsewhere, as the service principal `media` (the OAuth client `media`):
 

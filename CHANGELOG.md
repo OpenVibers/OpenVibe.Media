@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A site can ask whether a photo or clip is its person's own and open to people with the link (2027-01-02).**
+  `POST /internal/objects/lookup`, loopback and a service token with its own grant `media.object.lookup`, for
+  OpenVibe.Tours' trip diary: up to 100 refs, each naming its person. An item answers `found: true` with its type,
+  that person and `public`/`link` only when it is theirs and the public routes would open it; anything else is
+  `found: false` and nothing more. GET `/o/:id`, `/v` and `/c` now read the same rules from one place
+  (`server/public/read-rules.js`). `test/object-lookup.test.js`.
 - **The service an object belongs to can open or close it (2027-01-02).** `PUT /api/v2/:app/objects/:id/visibility`
   with `{ visibility }`, so Blog can make a draft's files public when the post is published and private again when it
   is taken back. Only the tenant's own key, its project's app token or `svc:<app>`; opening meets the upload rules, a

@@ -61,10 +61,9 @@ async function trackUniqueView(kind, id, req, ownerUserId = null) {
     try { if (views.isInitialPlaybackRequest(req)) await views.recordView(kind, id, { req, ownerUserId }); } catch { /* non-critical */ }
 }
 
-/** public | unlisted | private. Rows without a visibility fall back to is_public (0 = private). */
-function recordVisibility(record) {
-    return record.visibility || (record.is_public ? 'public' : 'private');
-}
+// public | unlisted | private, and who may open a row: one set of rules (read-rules.js) for these routes and the
+// internal object lookup.
+const { recordVisibility, recordAudience } = require('./read-rules');
 
 /**
  * The single "no such thing" answer for every id-addressed route, used for private items too. A browser that
@@ -258,22 +257,11 @@ async function serveMediaRecord(kind, record, req, res) {
 
     // A developer project's sandbox tenant is never public (ADR-014): its rows read as private whatever their column
     // or a share row says, so only the owning app or a signed URL gets past the gate below, as on /f/:key.
-    const sandbox = await db.isSandboxTenant(record.app_id);
-    const visibility = sandbox ? 'private' : recordVisibility(record);
-    const sharing = req.app && req.app.locals ? req.app.locals.sharing : null;
     // The share row is the audience authority for an item that has one; a legacy row keeps the column.
-    let audience = visibility === 'private' ? 'private' : visibility === 'unlisted' ? 'link' : 'public';
-    let onList = false;
     // A share read that failed leaves the column's audience for entry (as before), but is not evidence that the
     // item is public: the page then sends nothing out on its behalf (pages.relatedQueryAllowed).
-    let shareRead = true;
-    if (sharing && !sandbox) {
-        try {
-            const share = await sharing.shareOf(kind, record.id);
-            if (share && ['public', 'link', 'people', 'private'].includes(share.audience)) audience = share.audience;
-            if (audience === 'people' || audience === 'private') onList = await sharing.canView(kind, record.id, req.shareClaims);
-        } catch (err) { shareRead = false; console.warn('[Public] share audience:', err.message); }
-    }
+    const sharing = req.app && req.app.locals ? req.app.locals.sharing : null;
+    const { sandbox, visibility, audience, onList, shareRead } = await recordAudience(kind, record, { sharing, claims: req.shareClaims === undefined ? null : req.shareClaims });
     // A member of a Specific-people item reads it like its owner; everybody else gets exactly the answer
     // a missing id gets — on the page as the gate, on the bytes as a 404 (never a 403 that names it).
     if (audience === 'people' && !onList && !canAccessPrivate(record, req, kind)) {
